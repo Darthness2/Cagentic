@@ -1,7 +1,7 @@
-"""One product across three surfaces.
+"""One product across its surfaces.
 
-The iOS app, the gateway's web page and the browser extension are separate codebases that a user
-experiences as one thing. They already shared a palette and a spacing scale; what made them read
+The gateway's web page and the browser extension (and, before it was shelved off main, the iOS
+app) are separate codebases that a user experiences as one thing. They already shared a palette and a spacing scale; what made them read
 as different products was the type — the app was set in Space Grotesk and Plus Jakarta Sans while
 both browser surfaces were on system-UI and Inter.
 
@@ -14,16 +14,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "cagentic" / "gateway_assets"
 EXTENSION = ROOT / "extension"
-IOS = ROOT / "iOS" / "Cagentic"
 
 WEB_CSS = (WEB / "app.css").read_text(encoding="utf-8")
 EXTENSION_CSS = (EXTENSION / "theme.css").read_text(encoding="utf-8")
-IOS_THEME = (IOS / "DesignSystem" / "CagenticTheme.swift").read_text(encoding="utf-8")
 
 # The three faces, split by what the text is rather than where it sits.
 UI_FACE = "Space Grotesk"
@@ -48,12 +44,9 @@ def test_every_surface_names_the_same_three_faces() -> None:
     for name, source in (
         ("web", WEB_CSS),
         ("extension", EXTENSION_CSS),
-        ("ios", IOS_THEME),
     ):
         for face in (UI_FACE, READING_FACE, CODE_FACE):
-            # iOS spells them as PostScript names, without the spaces.
-            spelling = face.replace(" ", "") if source is IOS_THEME else face
-            assert spelling in source, f"{name} does not use {face}"
+            assert face in source, f"{name} does not use {face}"
 
 
 def test_both_browser_surfaces_ship_the_faces_they_name() -> None:
@@ -63,21 +56,6 @@ def test_both_browser_surfaces_ship_the_faces_they_name() -> None:
     for directory in (WEB / "fonts", EXTENSION / "fonts"):
         present = {path.stem for path in directory.glob("*.woff2")}
         assert set(FONT_FILES) <= present, f"{directory} is missing {set(FONT_FILES) - present}"
-
-
-def test_the_faces_are_the_same_files_the_app_ships() -> None:
-    # Same glyphs, not merely the same family name — a differently-cut copy of a font with the
-    # same name is a divergence nobody would think to look for. fontTools is the generator's
-    # dependency rather than the project's, so this checks when it happens to be installed.
-    ttlib = pytest.importorskip("fontTools.ttLib", reason="fontTools is a tool dependency")
-    TTFont = ttlib.TTFont
-
-    app_fonts = IOS / "Resources" / "Fonts"
-    for stem in FONT_FILES:
-        source = TTFont(app_fonts / f"{stem}.ttf")
-        web = TTFont(WEB / "fonts" / f"{stem}.woff2")
-        assert source["maxp"].numGlyphs == web["maxp"].numGlyphs, stem
-        assert source["OS/2"].usWeightClass == web["OS/2"].usWeightClass, stem
 
 
 def test_the_web_splits_type_by_role_the_way_the_app_does() -> None:

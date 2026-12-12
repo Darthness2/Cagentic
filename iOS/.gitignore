@@ -1,7 +1,0 @@
-.DS_Store
-DerivedData/
-xcuserdata/
-*.xcuserstate
-*.xcresult
-.build/
-.swiftpm/

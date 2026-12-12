@@ -17,15 +17,14 @@ cagentic/            the Python package and CLI
   services/            compact.py (context management), transcript.py
   storage.py config.py persistence and configuration
 extension/           unpacked Chrome extension (browser bridge)
-iOS/                 native SwiftUI client — XcodeGen, project.yml is the source
-design-system/       brand + gateway tokens, shared with iOS/design-system
+design-system/       brand + gateway tokens
 tests/               pytest suite
 run.py               source-tree launcher; daemon.py is the gateway-only variant
 ```
 
-`extension/` and `iOS/` are clients of the gateway's HTTP+SSE surface and are
-**not covered by pytest** — a payload change can break them silently. Exercise
-them by hand and say so in the PR.
+`extension/` is a client of the gateway's HTTP+SSE surface and is
+**not covered by pytest** — a payload change can break it silently. Exercise
+it by hand and say so in the PR.
 
 ## Build, Test, and Development Commands
 

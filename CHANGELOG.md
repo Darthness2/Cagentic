@@ -6,6 +6,15 @@ publishes a release.
 
 ## Unreleased
 
+### Removed — the iOS app is shelved off `main`
+
+The SwiftUI client (`iOS/`, ~26k lines) had no CI or pytest coverage and needs a
+Mac to work on, so it was the part most likely to break unnoticed. It is the
+lowest priority while the desktop experience comes first. Nothing is lost:
+`git checkout 2378967 -- iOS` restores it. The gateway API it used, and the
+LAN-only mDNS advertiser, stay as they are. The source font TTFs went with it;
+the committed woff2 copies in the gateway and extension are now the shipped fonts.
+
 ### Changed — Python 3.10 is now the minimum
 
 Python 3.9 reached end-of-life in October 2025, and GitHub's current Ubuntu
