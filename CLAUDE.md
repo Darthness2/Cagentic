@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Cagentic is a local-first personal assistant: a terminal REPL, a web gateway, a
-and a Chrome extension (a native iOS client is shelved off `main`), all driving one tool-calling loop
-against Ollama, OpenAI, or Anthropic. It has since absorbed a full coding agent
+Cagentic is a local-first personal assistant: a terminal REPL, a web gateway and
+a Chrome extension (a native iOS client is shelved off `main`), all driving
+one tool-calling loop against Ollama, OpenAI, or Anthropic. It has since absorbed a full coding agent
 (Collama) and a "personal OS" layer — goals, calendar, deadlines, inbox,
 routines.
 
