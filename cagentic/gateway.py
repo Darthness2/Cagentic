@@ -96,6 +96,7 @@ def _site_origins(raw: object) -> frozenset[str]:
         out.add(f"https://{parsed.hostname.lower()}{port}")
     return frozenset(out)
 
+
 # The web command catalog is intentionally smaller than the terminal catalog:
 # chat save/delete/resend already have dedicated controls, and terminal-only
 # Terminal-only commands such as /login and /gateway have no honest web equivalent.

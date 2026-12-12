@@ -29,6 +29,7 @@ cagentic/            the Python package — everything below is under here
 extension/           unpacked Chrome extension talking to browser.py
 iOS/                 native SwiftUI client (XcodeGen: project.yml → .xcodeproj)
 design-system/       brand + gateway design tokens, shared with iOS/design-system
+site/                cagentic.app: static page that finds a local gateway (/api/presence)
 tests/               pytest suite, ~55 files
 run.py               source-tree launcher: bootstraps .venv, then the REPL
 daemon.py            gateway-only launcher: same bootstrap, never enters the REPL

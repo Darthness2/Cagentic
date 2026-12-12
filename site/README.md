@@ -1,0 +1,48 @@
+# cagentic.app
+
+The public page for Cagentic: plain HTML, CSS and JS with no build step, in
+keeping with the rest of the repo. Fonts are copies of the gateway's
+(`cagentic/gateway_assets/fonts/`), so the page and the app read as one product.
+
+## What it does
+
+- **Finds Cagentic on the visitor's computer.** The browser calls
+  `GET http://127.0.0.1:8700/api/presence` (then 8701–8704). The gateway answers
+  only origins in `gateway.site_origins` (default `https://cagentic.app`) and
+  only with its version and model names. "Open Cagentic" is a plain link to the
+  local UI, which authenticates itself; the page never sees the token.
+- **Finds Ollama.** `GET 127.0.0.1:11434/api/tags` works only if the visitor
+  added this site to `OLLAMA_ORIGINS`; otherwise a no-cors request still proves
+  Ollama is running, and the page shows the one-line command to allow it.
+- **Plays a recorded demo** of real tool runs (real tool names and labels from
+  `tool_labels.py`), labelled as recorded. With a readable Ollama the visitor can
+  also chat with their own model, labelled as plain chat without tools.
+
+Nothing is sent to any server but the visitor's own machine. No analytics.
+
+## Browsers
+
+| Browser | Reaching localhost from an https page |
+|---|---|
+| Chrome, Edge | Works. One "local network access" prompt per site. Fetches pass `targetAddressSpace: "loopback"`. |
+| Firefox | Recent versions ask a similar question. Not tested here. |
+| Safari | May block silently. The page then says "nothing found" and keeps the plain localhost link. |
+
+The page only checks without a click when the permission is already granted, so
+a first-time visitor never gets a prompt they didn't ask for.
+
+## Run it locally
+
+```bash
+python -m http.server 4173 -d site
+```
+
+A page on `localhost` counts as local, so the gateway answers it without any
+allowlist entry.
+
+## Hosting
+
+Static files only. Any static host works; set the custom domain to
+`cagentic.app` once it's registered. If the site lives on another origin
+(a preview URL, `www.`), add it to `gateway.site_origins` in
+`~/.config/cagentic/config.json`. Exact `https://` origins only.
