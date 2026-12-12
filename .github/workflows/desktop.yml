@@ -1,0 +1,59 @@
+name: Desktop
+
+# Builds the Windows desktop app (Cagentic.exe, a portable zip and the installer) with the same
+# script a local build uses, then runs the frozen exe's self-test — the failures packaging
+# introduces (a data file left behind, a lazily imported module not collected) only show up in
+# the built app, never in the test suite. On a v* tag the installer is attached to the release.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "cagentic/**"
+      - "packaging/**"
+      - "pyproject.toml"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[desktop]" pyinstaller
+      - name: Install Inno Setup if the runner lacks it
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+      - run: python packaging/windows/build.py
+      - name: Self-test the frozen app
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\Cagentic\Cagentic.exe -ArgumentList '--self-test' -Wait -PassThru
+          $log = Join-Path $env:USERPROFILE '.config\cagentic\logs\desktop.log'
+          if (Test-Path $log) { Get-Content $log -Tail 40 }
+          if ($p.ExitCode -ne 0) { throw "self-test exited $($p.ExitCode)" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cagentic-windows
+          path: |
+            dist/Cagentic-Setup-*.exe
+            dist/Cagentic-*-portable.zip
+          if-no-files-found: error
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "Cagentic ${GITHUB_REF_NAME#v}" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/Cagentic-Setup-*.exe dist/Cagentic-*-portable.zip --clobber

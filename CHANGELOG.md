@@ -6,6 +6,20 @@ publishes a release.
 
 ## Unreleased
 
+### Added — the desktop app
+
+`cagentic-desktop` (and `python run.py --desktop`) opens the gateway's UI in a
+native window through pywebview: WebView2 on Windows, WKWebView on macOS. It is
+an optional extra (`cagentic[desktop]`), so the core install keeps its four
+dependencies. A branded first screen covers startup and first-run setup:
+starting an installed Ollama, linking to the download when it is missing, and
+pulling a starter model with progress. The app allows one instance, remembers
+its window size and theme, and darkens the Windows title bar along with the
+page. A Windows build (PyInstaller, plus an Inno Setup installer that needs no
+administrator) is produced by `packaging/windows/build.py` and by the new
+*Desktop* workflow, which self-tests the frozen exe and attaches the installer
+to `v*` releases.
+
 ### Changed — Python 3.10 is now the minimum
 
 Python 3.9 reached end-of-life in October 2025, and GitHub's current Ubuntu
