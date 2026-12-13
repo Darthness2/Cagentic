@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__, config, desktop_background
+from . import __version__, config, desktop_background, updater
 
 _log = logging.getLogger("cagentic.desktop")
 
@@ -333,6 +333,27 @@ def apply_windows_chrome(hwnd: int, dark: bool) -> None:
 # ---------------------------------------------------------------------- single instance -----
 
 
+RUNNING_MUTEX = "CagenticDesktopRunning"
+_running_mutex: object = None
+
+
+def _hold_running_mutex() -> None:
+    """Hold a named mutex for as long as this process lives, so the installer can see us.
+
+    An in-app update launches the installer just before quitting; installer.iss waits for this
+    mutex to disappear before replacing files. Windows releases it when the process exits,
+    however it exits. The name must match installer.iss.
+    """
+    global _running_mutex
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            _running_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, RUNNING_MUTEX)  # type: ignore[attr-defined]
+        except Exception:
+            _log.debug("couldn't create the running mutex", exc_info=True)
+
+
 class SingleInstance:
     """One window per user. A second launch asks the first to come forward, then exits.
 
@@ -501,6 +522,20 @@ class DesktopApi:
     def open_logs(self) -> None:
         open_folder(self._app.log_path.parent)
 
+    def check_for_updates(self) -> None:
+        threading.Thread(target=self._app.updates.check_now, daemon=True).start()
+
+    def install_update(self) -> None:
+        self._app.updates.install()
+
+    def dismiss_update(self) -> None:
+        self._app.updates.dismiss()
+
+    def open_release_notes(self) -> None:
+        page = self._app.updates.state.get("release_page")
+        if isinstance(page, str) and page.startswith(f"https://github.com/{updater.REPO}/"):
+            webbrowser.open(page)
+
     def theme_changed(self, theme: str) -> None:
         """The app reports its resolved theme so the title bar (and next launch) can follow."""
         if theme in ("dark", "light"):
@@ -526,6 +561,10 @@ class DesktopApp:
         self.tray: desktop_background.Tray | None = None
         self.background = False  # launched at sign-in: no window until something needs one
         self._quitting = False
+        self._window_hidden = False
+        self.updates = updater.UpdateManager(
+            on_change=self._push_update_state, on_restart=self._restart_for_update
+        )
 
     # -- splash ------------------------------------------------------------
 
@@ -609,6 +648,39 @@ class DesktopApp:
 
     def on_loaded(self) -> None:
         self._loaded.set()
+        if self.gateway is not None:
+            # Off the event thread: evaluate_js waits on the page, and the page is still settling.
+            threading.Thread(target=self._inject_update_card, daemon=True).start()
+
+    # -- updates -----------------------------------------------------------
+
+    def _inject_update_card(self) -> None:
+        try:
+            script = _asset_path("update.js").read_text(encoding="utf-8")
+            self.window.evaluate_js(script)
+            self._push_update_state(self.updates.state)
+        except Exception:
+            _log.debug("could not add the update card", exc_info=True)
+
+    def _push_update_state(self, state: dict) -> None:
+        if self.window is None or self.gateway is None:
+            return
+        try:
+            self.window.evaluate_js(
+                f"window.cagenticUpdate && cagenticUpdate.render({json.dumps(state)})"
+            )
+        except Exception:
+            _log.debug("could not update the update card", exc_info=True)
+        if state.get("step") == "available" and self._window_hidden and self.tray is not None:
+            self.tray.notify(f"Cagentic {state.get('version')} is available. Open it to update.")
+
+    def check_updates_from_tray(self) -> None:
+        self.bring_forward()
+        threading.Thread(target=self.updates.check_now, daemon=True).start()
+
+    def _restart_for_update(self) -> None:
+        """The installer is running: quit for real so it can replace the files, then it reopens us."""
+        self.quit()
 
     def on_resized(self, width: int, height: int) -> None:
         self._geometry.update(width=int(width), height=int(height))
@@ -637,6 +709,7 @@ class DesktopApp:
         return False
 
     def _hide(self) -> None:
+        self._window_hidden = True
         try:
             self.window.hide()
         except Exception:
@@ -645,6 +718,7 @@ class DesktopApp:
     def quit(self) -> None:
         """Quit for real: from the tray menu, which is the only Quit while the tray runs."""
         self._quitting = True
+        self.updates.stop()
         if self.tray is not None:
             self.tray.stop()
         try:
@@ -670,6 +744,7 @@ class DesktopApp:
         window = self.window
         if window is None:
             return
+        self._window_hidden = False
         try:
             window.show()
             window.restore()
@@ -827,6 +902,7 @@ class DesktopApp:
         self.gateway = gateway
         _log.info("gateway ready on port %s", gateway.port)
         self.window.load_url(url)
+        self.updates.start()
 
 
 def _show_fatal(message: str) -> None:
@@ -944,6 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app = DesktopApp(log_path)
     app.background = background
+    app._window_hidden = background and desktop_background.tray_supported()
     instance = SingleInstance(on_show=app.bring_forward)
     if background and instance.signal_existing_quietly():
         return 0  # a sign-in launch while Cagentic is already running: nothing to do
@@ -951,6 +1028,7 @@ def main(argv: list[str] | None = None) -> int:
         _log.info("another window is already open; brought it forward")
         return 0
     instance.claim()
+    _hold_running_mutex()
 
     prefs = app.prefs
     width = max(int(prefs.get("width") or 1280), 760)
@@ -993,7 +1071,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if desktop_background.tray_supported():
         tray = desktop_background.Tray(
-            _asset_path("cagentic.png"), on_open=app.bring_forward, on_quit=app.quit
+            _asset_path("cagentic.png"),
+            on_open=app.bring_forward,
+            on_quit=app.quit,
+            on_check_updates=app.check_updates_from_tray,
         )
         if tray.start():
             app.tray = tray

@@ -65,8 +65,33 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\Cagentic.exe"; Description: "{cm:LaunchProgram,Cagentic}"; Flags: nowait postinstall skipifsilent
+; An in-app update runs this installer silently with /RELAUNCH=1 (updater.py). Silent installs
+; skip the line above, so this one reopens Cagentic where the old version closed.
+Filename: "{app}\Cagentic.exe"; Flags: nowait runasoriginaluser; Check: ShouldRelaunch
 
 [Code]
+function ShouldRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
+// An in-app update starts this installer a moment before the app quits. Copying files while
+// the old exe still holds them fails with "Error opening file for writing" (AnyGear hit exactly
+// that), so wait up to 15 s for the mutex the app holds while it runs (desktop.py) to go away.
+// CloseApplications stays as the fallback if it never does.
+function InitializeSetup: Boolean;
+var
+  Waited: Integer;
+begin
+  Waited := 0;
+  while ShouldRelaunch and CheckForMutexes('CagenticDesktopRunning') and (Waited < 15000) do
+  begin
+    Sleep(250);
+    Waited := Waited + 250;
+  end;
+  Result := True;
+end;
+
 // The tray toggle can turn sign-in start on after install, where Inno never saw it, so the
 // uninstaller removes the value itself rather than relying on the [Registry] flag.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

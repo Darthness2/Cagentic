@@ -148,10 +148,12 @@ class Tray:
         icon_path: Path,
         on_open: Callable[[], None],
         on_quit: Callable[[], None],
+        on_check_updates: Callable[[], None] | None = None,
     ) -> None:
         self._icon_path = icon_path
         self._on_open = on_open
         self._on_quit = on_quit
+        self._on_check_updates = on_check_updates
         self._icon: Any = None
 
     def start(self) -> bool:
@@ -168,6 +170,11 @@ class Tray:
                     self._toggle_autostart,
                     checked=lambda item: autostart_enabled(),
                     visible=autostart_supported(),
+                ),
+                pystray.MenuItem(
+                    "Check for updates",
+                    self._check_updates,
+                    visible=self._on_check_updates is not None,
                 ),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quit Cagentic", self._quit),
@@ -204,6 +211,10 @@ class Tray:
 
     def _toggle_autostart(self, icon: Any = None, item: Any = None) -> None:
         set_autostart(not autostart_enabled())
+
+    def _check_updates(self, icon: Any = None, item: Any = None) -> None:
+        if self._on_check_updates is not None:
+            self._on_check_updates()
 
     def _quit(self, icon: Any = None, item: Any = None) -> None:
         self._on_quit()
