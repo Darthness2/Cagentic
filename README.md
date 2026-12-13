@@ -117,10 +117,13 @@ not running, links to the download if it isn't, and offers to fetch a starter
 model if you have none, with a progress bar. After that it opens straight into
 your chats. Launching it again brings the open window forward.
 
-The window runs its own gateway and stops it when you close the window. If you
-want the gateway (and the Chrome extension) available with the window closed,
-use the background service (`cagentic --install-service`) as before. If the app
-won't start, its log is `~/.config/cagentic/logs/desktop.log`.
+Closing the window doesn't quit Cagentic: it keeps running in the system tray,
+so routines fire and the Chrome extension stays connected. Open it again from
+the tray icon (or by launching it again), and quit it from the tray menu. The
+same menu has **Start when I sign in**, which launches Cagentic hidden in the
+tray at sign-in; the Windows installer offers it as a checkbox too. On macOS,
+or a Linux desktop without a tray, closing the window quits. If the app won't
+start, its log is `~/.config/cagentic/logs/desktop.log`.
 
 To build the Windows app yourself:
 

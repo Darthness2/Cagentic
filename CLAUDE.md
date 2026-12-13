@@ -111,6 +111,8 @@ front end is a renderer of that stream:
   is handed the gateway through `RuntimeOptions.on_gateway` / `stop_event`
   (which also switches auto-reload off). Its first screen and first-run setup
   are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`.
+  `desktop_background.py` keeps it resident: closing hides to a pystray tray
+  icon, and start-at-sign-in (Run key / XDG autostart) launches `--background`.
 - `extension/` is a client of the gateway's HTTP+SSE surface, not a separate
   loop. A change to the SSE payload shape can break it silently — it isn't
   covered by pytest. (So was the iOS app, shelved off `main` at the commit
