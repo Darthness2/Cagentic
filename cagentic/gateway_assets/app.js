@@ -3211,7 +3211,7 @@ const THEME_MEDIA=window.matchMedia('(prefers-color-scheme: dark)');
 function syncThemeChrome(t){
   const dark=t==='dark'||(t==='auto'&&THEME_MEDIA.matches);
   const meta=document.querySelector('meta[name="theme-color"]');
-  if(meta) meta.content=dark?'#0a0c10':'#f7f9fb';
+  if(meta) meta.content=dark?'#000000':'#ffffff';
   // The favicon linked in the markup follows the OS, which is the right default before this
   // runs — but the page's theme is its own setting, so once it is known the tab follows that
   // instead. Point at the explicit file rather than redrawing the mark here: one generator owns

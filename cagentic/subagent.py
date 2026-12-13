@@ -142,6 +142,7 @@ def fork_subagent(
             if tool_groups
             else (set(parent.state.tool_groups) if parent.state.tool_groups else None)
         ),
+        tool_allowlist=parent.state.tool_allowlist,
         # Fresh permission cache — a black-box sub-agent must not inherit or
         # mutate the parent's approvals. Unlike the fields above this one is a
         # record of answers already given, not a restriction, so starting empty

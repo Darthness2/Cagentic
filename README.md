@@ -117,10 +117,13 @@ not running, links to the download if it isn't, and offers to fetch a starter
 model if you have none, with a progress bar. After that it opens straight into
 your chats. Launching it again brings the open window forward.
 
-The window runs its own gateway and stops it when you close the window. If you
-want the gateway (and the Chrome extension) available with the window closed,
-use the background service (`cagentic --install-service`) as before. If the app
-won't start, its log is `~/.config/cagentic/logs/desktop.log`.
+Closing the window doesn't quit Cagentic: it keeps running in the system tray,
+so routines fire and the Chrome extension stays connected. Open it again from
+the tray icon (or by launching it again), and quit it from the tray menu. The
+same menu has **Start when I sign in**, which launches Cagentic hidden in the
+tray at sign-in; the Windows installer offers it as a checkbox too. On macOS,
+or a Linux desktop without a tray, closing the window quits. If the app won't
+start, its log is `~/.config/cagentic/logs/desktop.log`.
 
 To build the Windows app yourself:
 
@@ -500,9 +503,9 @@ Calendar connections can refresh automatically in the background. Connector cred
 
 The unified inbox combines manual capture with standards-based IMAP ingestion. Email sync imports unread message headers—sender, subject, date, message ID, and size metadata—without downloading message bodies or attachments. Read, done, archived, priority, and snooze state remain local and survive provider refreshes.
 
-Proactive routines put useful thinking on a local schedule: daily planning, inbox triage, weekly review, or a custom prompt. A routine uses the configured model when it is available and falls back to a deterministic local briefing when it is not, then stores the result in the notification center.
+Proactive routines put useful work on a local schedule: daily planning, inbox triage, weekly review, or a custom prompt. A routine runs through the same agent loop as chat, unattended, so it can act as well as summarize — but with a fixed toolset chosen for nobody watching: it reads your local goals, calendar, inbox, reminders, notes and chats, and may only make *additive* local changes (save or append a note, add a reminder, block calendar time, capture an inbox item). No deletes or overwrites, no shell, files, browser, MCP, web, or routine edits, and your yolo and approval settings are not inherited — synced email is other people's text, and a fetch is an exfiltration channel once it is in the context. Every change a routine makes is listed in its notification. To give routines more, list extra tool names under `proactive.routine_tools` in `config.json`; those run without asking. A routine scheduled while you are mid-chat waits for the turn to finish, and if the model is unavailable it falls back to a deterministic local briefing. Results go to the notification center.
 
-The proactive monitor also watches for overdue deadlines, events starting soon, schedule conflicts, and goals at risk. Alerts are durable and deduplicated, and can optionally be delivered as native desktop notifications. Both monitoring and desktop delivery can be disabled in Settings.
+The proactive monitor also watches for overdue deadlines, events starting soon, schedule conflicts, and goals at risk. Alerts are durable and deduplicated, and can optionally be delivered as native desktop notifications (macOS, Linux via `notify-send`, and Windows toasts through the built-in Windows PowerShell, shown under its name). Both monitoring and desktop delivery can be disabled in Settings.
 
 The frontend is shipped as package assets rather than embedded in Python. API chat requests may include a saved session `id`; those sessions run through isolated actors with separate engines, message buffers, workspace boundaries, repository defaults, and locks.
 

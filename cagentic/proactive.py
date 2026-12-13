@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import secrets
 import subprocess
 import sys
@@ -189,6 +190,48 @@ def scan(
     return created
 
 
+# Windows toast through PowerShell's WinRT bridge — no dependency, nothing to
+# install. Two choices worth knowing about:
+# * The app id is Windows PowerShell's own registered AppUserModelID. A toast
+#   from an id with no Start-menu shortcut behind it is silently dropped on
+#   Windows 10/11, and registering one means writing a shortcut; borrowing
+#   PowerShell's means the toast says "Windows PowerShell" but actually shows.
+# * Title and body travel in environment variables and become XML text nodes
+#   inside the script, never spliced into the command line — they come from
+#   inbox items and model output, i.e. other people's text.
+_WINDOWS_TOAST_APP_ID = (
+    "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"
+)
+_WINDOWS_TOAST_SCRIPT = (
+    "$ErrorActionPreference='Stop';"
+    "[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];"
+    "[void][Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom,ContentType=WindowsRuntime];"
+    "$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+    "[Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+    "$n=$t.GetElementsByTagName('text');"
+    "[void]$n.Item(0).AppendChild($t.CreateTextNode($env:CAGENTIC_TOAST_TITLE));"
+    "[void]$n.Item(1).AppendChild($t.CreateTextNode($env:CAGENTIC_TOAST_BODY));"
+    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+    "$env:CAGENTIC_TOAST_APP).Show([Windows.UI.Notifications.ToastNotification]::new($t))"
+)
+
+
+def _windows_toast_command() -> list[str]:
+    # Windows PowerShell 5.1 specifically: the WinRT type accelerators above
+    # are gone in PowerShell 7 (pwsh), and 5.1 ships with every Windows 10/11.
+    return [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        _WINDOWS_TOAST_SCRIPT,
+    ]
+
+
 def _desktop_notify(item: dict) -> None:
     title = str(item.get("title") or "Cagentic")[:120]
     body = str(item.get("body") or "")[:500]
@@ -201,6 +244,23 @@ def _desktop_notify(item: dict) -> None:
                 timeout=5,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+            )
+        elif os.name == "nt":
+            env = dict(os.environ)
+            env.update(
+                CAGENTIC_TOAST_TITLE=title,
+                CAGENTIC_TOAST_BODY=body,
+                CAGENTIC_TOAST_APP=_WINDOWS_TOAST_APP_ID,
+            )
+            subprocess.run(
+                _windows_toast_command(),
+                check=False,
+                timeout=10,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                # No console window flashing up behind a background daemon.
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         elif sys.platform.startswith("linux"):
             subprocess.run(
@@ -223,7 +283,9 @@ class ProactiveMonitor:
         *,
         browser_connected: Callable[[], bool] | None = None,
         on_notification: Callable[[dict], None] | None = None,
-        on_routine: Callable[[dict], str] | None = None,
+        # Returns the routine's output, or None to defer it to a later tick
+        # (the gateway does that while a chat turn is running).
+        on_routine: Callable[[dict], str | None] | None = None,
     ) -> None:
         raw_proactive_cfg = config.get("proactive")
         proactive_cfg = raw_proactive_cfg if isinstance(raw_proactive_cfg, dict) else {}
@@ -281,7 +343,7 @@ class ProactiveMonitor:
         email_results = inbox.sync_due_email()
         routine_results: list[dict] = []
         for routine in routines.due_routines():
-            output = ""
+            output: str | None = ""
             error = ""
             try:
                 output = (
@@ -289,6 +351,10 @@ class ProactiveMonitor:
                     if self.on_routine
                     else routines.fallback_output(routine)
                 )
+                if output is None:
+                    # Deferred, not run: leave last_run_key alone so the next
+                    # tick picks it up again.
+                    continue
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
                 output = routines.fallback_output(routine)

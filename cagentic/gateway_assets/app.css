@@ -1990,7 +1990,7 @@ body {
   color: var(--accent); animation: none;
 }
 .j-avatar .ico { width: 22px; height: 22px; stroke-width: 2.2; }
-/* Matches the app: Plus Jakarta Sans at 17px with the 4pt the app adds between lines. */
+/* The reading line height, set once in --lh-body. */
 .msg-body { line-height: var(--lh-body); }
 .msg-body p { margin-bottom: var(--s-3); }
 /* The app's markdown heading levels: title2, title3, headline. */

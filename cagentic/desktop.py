@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__, config
+from . import __version__, config, desktop_background
 
 _log = logging.getLogger("cagentic.desktop")
 
@@ -347,8 +347,15 @@ class SingleInstance:
         self._server: socket.socket | None = None
         self._key = secrets.token_hex(16)
 
+    def signal_existing_quietly(self) -> bool:
+        """True if another instance is running, without asking it to show its window."""
+        return self._send("ping")
+
     def signal_existing(self) -> bool:
         """True if another instance answered and was asked to show itself."""
+        return self._send("show")
+
+    def _send(self, verb: str) -> bool:
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
             port, key = int(data["port"]), str(data["key"])
@@ -356,7 +363,7 @@ class SingleInstance:
             return False
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1.0) as conn:
-                conn.sendall(f"{key} show\n".encode())
+                conn.sendall(f"{key} {verb}\n".encode())
                 conn.settimeout(2.0)
                 return conn.recv(16).strip() == b"ok"
         except OSError:
@@ -387,7 +394,9 @@ class SingleInstance:
                 try:
                     conn.settimeout(2.0)
                     line = conn.recv(128).decode("utf-8", "replace").strip()
-                    if line == f"{self._key} show":
+                    if line == f"{self._key} ping":
+                        conn.sendall(b"ok\n")
+                    elif line == f"{self._key} show":
                         conn.sendall(b"ok\n")
                         self._on_show()
                 except OSError:
@@ -514,6 +523,9 @@ class DesktopApp:
         self._runtime_code: int | None = None
         self._ollama_host = "http://localhost:11434"
         self._geometry: dict[str, int] = {}
+        self.tray: desktop_background.Tray | None = None
+        self.background = False  # launched at sign-in: no window until something needs one
+        self._quitting = False
 
     # -- splash ------------------------------------------------------------
 
@@ -604,10 +616,52 @@ class DesktopApp:
     def on_moved(self, x: int, y: int) -> None:
         self._geometry.update(x=int(x), y=int(y))
 
-    def on_closed(self) -> None:
+    def on_closing(self) -> bool:
+        """Closing the window hides it while the tray can bring it back; Quit is in the tray.
+
+        Returning False cancels the close. The hide itself runs on another thread because
+        this handler runs inside WinForms' own closing event.
+        """
+        if self._quitting or self.tray is None or not self.tray.running:
+            return True
+        self._remember_geometry()
+        threading.Thread(target=self._hide, name="cagentic-hide", daemon=True).start()
+        if not self.prefs.get("tray_hint_shown"):
+            # Once, the first time: a window that vanishes without a word reads as a crash.
+            self.prefs["tray_hint_shown"] = True
+            save_prefs(self.prefs)
+            self.tray.notify(
+                "Cagentic is still running, so routines and the browser extension keep "
+                "working. Open or quit it from the tray icon."
+            )
+        return False
+
+    def _hide(self) -> None:
+        try:
+            self.window.hide()
+        except Exception:
+            _log.debug("could not hide the window", exc_info=True)
+
+    def quit(self) -> None:
+        """Quit for real: from the tray menu, which is the only Quit while the tray runs."""
+        self._quitting = True
+        if self.tray is not None:
+            self.tray.stop()
+        try:
+            self.window.destroy()
+        except Exception:
+            _log.debug("window already gone", exc_info=True)
+            self.on_closed()
+
+    def _remember_geometry(self) -> None:
         if self._geometry:
             self.prefs.update(self._geometry)
         save_prefs(self.prefs)
+
+    def on_closed(self) -> None:
+        self._remember_geometry()
+        if self.tray is not None:
+            self.tray.stop()
         self._pull_cancel.set()
         self._stop.set()
         self._retry.set()
@@ -617,8 +671,8 @@ class DesktopApp:
         if window is None:
             return
         try:
-            window.restore()
             window.show()
+            window.restore()
             # Toggling on-top is the portable way to take focus from the window that has it.
             window.on_top = True
             window.on_top = False
@@ -632,6 +686,11 @@ class DesktopApp:
         try:
             while not self._stop.is_set():
                 model = self._prepare()
+                if model is None and self.background:
+                    # A setup screen is up (Ollama missing, no model); in a sign-in launch
+                    # nobody would see it, so this is the moment the window has to appear.
+                    self.background = False
+                    self.bring_forward()
                 if model is not None:
                     self._run(model)
                     if self.gateway is not None or self._stop.is_set():
@@ -801,6 +860,9 @@ def self_test() -> int:
         import webview  # noqa: F401
     except Exception as exc:
         failures.append(f"pywebview unavailable: {exc}")
+    if sys.platform == "win32" and not desktop_background.tray_supported():
+        # Without it, closing the window quits instead of going to the tray.
+        failures.append("pystray (the tray icon) is not in the build")
 
     if sys.platform == "win32":
         # Load the window icon the way pywebview's WinForms window does. A PNG-compressed .ico
@@ -859,6 +921,7 @@ def main(argv: list[str] | None = None) -> int:
     if "--self-test" in args:
         return self_test()
     debug = "--debug" in args
+    background = desktop_background.BACKGROUND_FLAG in args
 
     try:
         import webview
@@ -880,7 +943,10 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     app = DesktopApp(log_path)
+    app.background = background
     instance = SingleInstance(on_show=app.bring_forward)
+    if background and instance.signal_existing_quietly():
+        return 0  # a sign-in launch while Cagentic is already running: nothing to do
     if instance.signal_existing():
         _log.info("another window is already open; brought it forward")
         return 0
@@ -910,6 +976,9 @@ def main(argv: list[str] | None = None) -> int:
         min_size=(760, 520),
         background_color=BACKGROUND[app.theme],
         text_select=True,
+        # A sign-in launch starts the gateway with no window; the tray or a second launch
+        # shows it. Without a tray to reopen it from, hidden would mean unreachable.
+        hidden=background and desktop_background.tray_supported(),
     )
     if window is None:
         _show_fatal("Cagentic couldn't create its window.")
@@ -920,6 +989,14 @@ def main(argv: list[str] | None = None) -> int:
     window.events.resized += app.on_resized
     window.events.moved += app.on_moved
     window.events.closed += app.on_closed
+    window.events.closing += app.on_closing
+
+    if desktop_background.tray_supported():
+        tray = desktop_background.Tray(
+            _asset_path("cagentic.png"), on_open=app.bring_forward, on_quit=app.quit
+        )
+        if tray.start():
+            app.tray = tray
 
     storage = _desktop_dir() / "webview"
     # Named outright on Windows so a machine without WebView2 fails loudly below rather than

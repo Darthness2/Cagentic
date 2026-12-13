@@ -1111,6 +1111,9 @@ class QueryEngine:
     def _tool_schemas(self) -> list[dict]:
         """The schemas actually offered to the model this turn."""
         schemas = all_tool_schemas(self.state.tool_groups, compact=self.compact_schemas)
+        allowlist = getattr(self.state, "tool_allowlist", None)
+        if allowlist is not None:
+            schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) in allowlist]
         if getattr(self.state, "panels_enabled", True):
             return schemas
         return [s for s in schemas if ((s.get("function") or {}).get("name")) not in _PANEL_TOOLS]

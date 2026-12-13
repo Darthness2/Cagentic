@@ -96,6 +96,14 @@ class AppState:
     # None means "use tools.DEFAULT_GROUPS".
     tool_groups: set[str] | None = None
 
+    # When set, the ONLY tools this agent has — a narrower cut than tool_groups,
+    # for an agent that must not hold a whole group. Built for unattended
+    # routines (routine_agent.py): `life` holds routine_delete and
+    # email_connection_create next to the harmless reads, and a group filter
+    # cannot take the one without the others. Enforced at the gate
+    # (permissions.tool_is_enabled), not just in the schemas offered.
+    tool_allowlist: frozenset[str] | None = None
+
     # Edit history for /undo, /diff and /rewind: list of
     #   {"ts", "path", "before", "after", "op", "turn"}
     # `turn` groups edits by the user turn that caused them, which is what

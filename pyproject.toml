@@ -45,7 +45,8 @@ performance = ["tiktoken>=0.7"]
 code = ["pygments>=2.17"]
 # The desktop app (cagentic-desktop): the gateway UI in a native window. Optional because the
 # core install stays at four dependencies; the Windows build bundles it for people without Python.
-desktop = ["pywebview>=5.3"]
+# pystray is the tray icon that keeps the app running with its window closed.
+desktop = ["pywebview>=5.3", "pystray>=0.19"]
 
 [project.urls]
 Homepage = "https://github.com/Darthness2/Cagentic"
