@@ -15,20 +15,21 @@
   --tint: rgba(255, 255, 255, .045);
   --text: #ededed;
   --text-2: #a1a1a1;
-  --text-3: #8f8f8f;
-  --border: #2e2e2e;
+  --text-3: #858585;
+  --border: #262626;
+  --border-strong: #3d3d3d;
   --line: #262626;
   --accent: #ededed;
   --on-accent: #000000;
-  --ok: #8ecf95;
-  --warn: #d9c069;
-  --err: #d98a87;
-  --dot-ok: #3fb950;
+  --ok: #3ecf8e;
+  --warn: #f5a524;
+  --err: #ff5a5f;
+  --dot-ok: var(--ok);
   --ui: "Geist", ui-sans-serif, system-ui, sans-serif;
   --code: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --ease: cubic-bezier(.2, .7, .2, 1);
   --fast: 120ms;
-  --slow: 240ms;
+  --slow: 200ms;
   color-scheme: dark;
 }
 
@@ -37,17 +38,18 @@
     --bg: #ffffff;
     --raised: #fafafa;
     --tint: rgba(0, 0, 0, .035);
-    --text: #171717;
-    --text-2: #4d4d4d;
-    --text-3: #666666;
+    --text: #0a0a0a;
+    --text-2: #5c5c5c;
+    --text-3: #6e6e6e;
     --border: #e5e5e5;
-    --line: #ebebeb;
-    --accent: #171717;
+    --border-strong: #cfcfcf;
+    --line: #e5e5e5;
+    --accent: #0a0a0a;
     --on-accent: #ffffff;
-    --ok: #2f7d43;
-    --warn: #8a6d10;
-    --err: #b03a35;
-    --dot-ok: #2f9e44;
+    --ok: #0f8a5f;
+    --warn: #a35f00;
+    --err: #d12f35;
+    --dot-ok: var(--ok);
     color-scheme: light;
   }
 }
@@ -78,6 +80,9 @@ code.inline { padding: 1px 6px; border-radius: 6px; background: var(--tint); }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); flex: none; }
 .dot-ok { background: var(--dot-ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dot-ok) 22%, transparent); }
 
+/* Tokens match design-system/cagentic-gateway/MASTER.md (aligned with AnyGear):
+   6px controls, 10px panels, 120ms hover, 200ms open, borders not shadows. */
+
 /* -- top bar ------------------------------------------------------------- */
 .top { position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 85%, transparent); backdrop-filter: saturate(1.4) blur(10px); border-bottom: 1px solid var(--line); }
 .top-row { display: flex; align-items: center; justify-content: space-between; height: 52px; }
@@ -87,11 +92,11 @@ code.inline { padding: 1px 6px; border-radius: 6px; background: var(--tint); }
 .top-nav a { color: var(--text-2); text-decoration: none; font-size: 14px; transition: color var(--fast); }
 .top-nav a:hover { color: var(--text); }
 .top-nav .nav-cta { color: var(--text); font-weight: 500; padding: 7px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--raised); }
-.top-nav .nav-cta:hover { background: var(--tint); }
+.top-nav .nav-cta:hover { background: var(--tint); border-color: var(--border-strong); }
 
 /* -- buttons ------------------------------------------------------------- */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; flex: none; height: 36px; padding: 0 16px; border-radius: 6px; border: 1px solid var(--border); background: var(--raised); color: var(--text); font: 500 14px/1 var(--ui); text-decoration: none; white-space: nowrap; cursor: pointer; transition: background var(--fast), border-color var(--fast), opacity var(--fast); }
-.btn:hover { background: var(--tint); }
+.btn:hover { background: var(--tint); border-color: var(--border-strong); }
 .btn-primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .btn-primary:hover { background: color-mix(in srgb, var(--accent) 85%, var(--bg)); }
 .btn[disabled] { opacity: .45; cursor: default; }
@@ -163,7 +168,7 @@ code.inline { padding: 1px 6px; border-radius: 6px; background: var(--tint); }
 .tabs button { font: 500 13px/1 var(--ui); padding: 8px 10px; border-radius: 6px; border: 1px solid transparent; background: none; color: var(--text-3); cursor: pointer; }
 .tabs button[aria-selected="true"] { color: var(--text); border-color: var(--border); background: var(--tint); }
 
-.cmd { display: flex; align-items: flex-start; gap: 8px; padding: 10px 10px 10px 14px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+.cmd { display: flex; align-items: flex-start; gap: 8px; padding: 10px 10px 10px 14px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); }
 .cmd[hidden] { display: none; }
 .cmd code { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-all; line-height: 1.6; color: var(--text); padding-top: 4px; }
 .copy { flex: none; font: 500 12px/1 var(--ui); padding: 7px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--raised); color: var(--text-2); cursor: pointer; min-width: 62px; }
@@ -207,7 +212,7 @@ code.inline { padding: 1px 6px; border-radius: 6px; background: var(--tint); }
 .chat-empty svg { width: 36px; height: 36px; color: var(--border); }
 
 .msg { max-width: 72ch; animation: rise var(--slow) var(--ease); }
-.msg-user { align-self: flex-end; background: var(--tint); border: 1px solid var(--line); padding: 9px 14px; border-radius: 12px 12px 4px 12px; font-size: 15px; }
+.msg-user { align-self: flex-end; background: var(--tint); border: 1px solid var(--line); padding: 9px 14px; border-radius: 10px 10px 4px 10px; font-size: 15px; }
 .msg-bot { font-size: 15px; line-height: 1.6; color: var(--text); }
 .msg-bot p + p, .msg-bot p + ul, .msg-bot ul + p, .msg-bot table + p { margin-top: 10px; }
 .msg-bot ul { margin: 0; padding-left: 20px; }
@@ -238,7 +243,8 @@ code.inline { padding: 1px 6px; border-radius: 6px; background: var(--tint); }
 .ask-actions .btn { height: 32px; padding: 0 12px; font-size: 13px; }
 
 .composer { display: flex; gap: 10px; padding: 12px; border-top: 1px solid var(--line); }
-.composer input { flex: 1; min-width: 0; height: 40px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--raised); color: var(--text); font: 400 15px/1 var(--ui); }
+.composer input { flex: 1; min-width: 0; height: 40px; padding: 0 14px; border-radius: 6px; border: 1px solid var(--border); background: var(--raised); color: var(--text); font: 400 15px/1 var(--ui); }
+.composer input:hover { border-color: var(--border-strong); }
 .composer input:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .composer .btn { height: 40px; }
 
