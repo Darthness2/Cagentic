@@ -38,6 +38,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import (
     command_utils,
+    hardware,
     inbox,
     model_hub,
     permissions,
@@ -1813,20 +1814,33 @@ class Gateway:
             "groups": groups,
         }
 
+    def model_recommendations(self) -> dict:
+        """This machine and the library models picked for it, for the browser's first tab."""
+        hw = hardware.detect()
+        return {"hardware": hardware.describe(hw), "picks": model_hub.recommend(hw)}
+
     def hub_search(self, query: str, sort: str) -> dict:
         try:
-            return {"results": model_hub.search_hf(query, sort)}
+            # Twice the rows that are shown: re-uploads of one model fold into a single entry,
+            # and a page of thirty must not shrink to a handful because of it.
+            found = model_hub.search_hf(query, sort, limit=60)
+            return {"results": model_hub.group_repos(found)[:30]}
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}
 
     def hub_files(self, repo: str) -> dict:
         try:
-            return model_hub.hf_files(repo)
+            return model_hub.fit_quants(model_hub.hf_files(repo), hardware.detect())
         except model_hub.HubError as exc:
             return {"error": str(exc), "quants": []}
 
     def library_search(self, query: str) -> dict:
-        return {"results": model_hub.search_library(query)}
+        hw = hardware.detect()
+        results = []
+        for entry in model_hub.search_library(query):
+            fits, best = model_hub.library_fits(entry, hw)
+            results.append({**entry, "fits": fits, "best": best})
+        return {"results": results}
 
     def start_pull(self, model: str, label: str = "") -> tuple[dict, int]:
         try:
@@ -3428,6 +3442,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"error": str(exc)}, status=exc.status)
         elif path == "/api/models/catalog":
             self._json(self._gw().model_catalog())
+        elif path == "/api/models/recommended":
+            self._json(self._gw().model_recommendations())
         elif path == "/api/models/installed":
             self._json(self._gw().installed_models())
         elif path == "/api/models/pulls":

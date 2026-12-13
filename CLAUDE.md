@@ -282,6 +282,12 @@ Hugging Face search filtered to GGUF, a curated Ollama library list (ollama.com
 has no search API, so it is data in that file), and downloads that are plain
 `ollama pull` calls — `hf.co/<user>/<repo>:<quant>` for Hub files. No new
 dependency and no second runtime: a downloaded model is an ordinary Ollama tag.
+Its first tab, "For this PC", is `hardware.py` (memory and graphics card read with the stdlib;
+unknown stays unknown, never guessed) feeding `model_hub.recommend()`, and the same
+`hardware.fit()` labels every download as runs well / runs slowly / too big. Hugging Face
+results pass through `group_repos()`, which folds re-uploads of one model (same
+`base_model:quantized:` tag, or names that differ only by packaging) into one row with the rest
+under `variants`.
 `PullManager` runs pulls on daemon threads and the page polls
 `/api/models/pulls`, so a download outlives the dialog; `Gateway.is_busy` reports
 a running pull so nothing restarts the app mid-download.

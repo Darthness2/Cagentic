@@ -615,7 +615,8 @@
         <h2 id="modelsTitle">Discover and download</h2>
       </div>
       <div class="mb-tabs" role="tablist" aria-label="Model sources">
-        <button class="mb-tab" id="mbTabHf" type="button" role="tab" data-tab="hf" aria-selected="true" aria-controls="mbPanel">Hugging Face</button>
+        <button class="mb-tab" id="mbTabRec" type="button" role="tab" data-tab="recommended" aria-selected="true" aria-controls="mbPanel">For this PC</button>
+        <button class="mb-tab" id="mbTabHf" type="button" role="tab" data-tab="hf" aria-selected="false" aria-controls="mbPanel">Hugging Face</button>
         <button class="mb-tab" id="mbTabLib" type="button" role="tab" data-tab="library" aria-selected="false" aria-controls="mbPanel">Ollama library</button>
         <button class="mb-tab" id="mbTabInstalled" type="button" role="tab" data-tab="installed" aria-selected="false" aria-controls="mbPanel">Installed <span id="mbInstalledCount" class="mb-count"></span></button>
       </div>
@@ -635,7 +636,7 @@
         <option value="updated">Recently updated</option>
       </select>
     </div>
-    <div id="mbPanel" class="mb-body" role="tabpanel" aria-labelledby="mbTabHf">
+    <div id="mbPanel" class="mb-body" role="tabpanel" aria-labelledby="mbTabRec">
       <div id="mbList" class="mb-list" role="listbox" aria-label="Models"></div>
       <div id="mbDetail" class="mb-detail" aria-live="polite"></div>
     </div>
