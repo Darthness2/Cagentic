@@ -256,12 +256,12 @@ def test_creating_a_notebook_is_never_blocked(tmp_path):
     ).startswith("OK:")
 
 
-# -- the container bind address is not LAN mode ------------------------------
+# -- only LAN mode opens the gateway beyond this computer ---------------------
 #
-# The container image has to listen on 0.0.0.0 to be reachable through a
-# published port at all. Doing that by setting gateway.lan would have taken the
-# anti-DNS-rebinding Host check off with it, for every containerised gateway,
-# invisibly. These pin the two apart.
+# The gateway runs inside the desktop app. A bind override (gateway.bind /
+# CAGENTIC_GATEWAY_BIND) existed only for the container image, which is gone;
+# left in, it would be a way to listen on every interface without the LAN
+# opt-in and its consent prompt.
 
 
 def _gw(tmp_path, monkeypatch, cfg):
@@ -286,12 +286,10 @@ def _gw(tmp_path, monkeypatch, cfg):
 
 
 def test_the_default_gateway_is_loopback_only(tmp_path, monkeypatch):
-    monkeypatch.delenv("CAGENTIC_GATEWAY_BIND", raising=False)
     assert _gw(tmp_path, monkeypatch, {}).bind == "127.0.0.1"
 
 
 def test_lan_mode_still_binds_every_interface(tmp_path, monkeypatch):
-    monkeypatch.delenv("CAGENTIC_GATEWAY_BIND", raising=False)
     assert _gw(tmp_path, monkeypatch, {"gateway": {"lan": True}}).bind == "0.0.0.0"
 
 
@@ -302,15 +300,11 @@ def test_lan_mode_still_binds_every_interface(tmp_path, monkeypatch):
         ({}, "0.0.0.0"),
     ],
 )
-def test_binding_every_interface_does_not_turn_on_lan_mode(tmp_path, monkeypatch, cfg, env):
+def test_the_old_container_bind_override_cannot_widen_it(tmp_path, monkeypatch, cfg, env):
     if env is None:
         monkeypatch.delenv("CAGENTIC_GATEWAY_BIND", raising=False)
     else:
         monkeypatch.setenv("CAGENTIC_GATEWAY_BIND", env)
-
     gw = _gw(tmp_path, monkeypatch, cfg)
-
-    assert gw.bind == "0.0.0.0"
-    # lan is what relaxes the Host check and starts mDNS advertising; a bind
-    # override must touch neither.
+    assert gw.bind == "127.0.0.1"
     assert gw.lan is False

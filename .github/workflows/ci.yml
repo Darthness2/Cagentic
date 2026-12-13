@@ -26,8 +26,8 @@ jobs:
   # and the code carries real branches CI never reached: the Windows POSIX-shell
   # hunt and taskkill fallback (tools.py, mcp_client.py), the sandbox backends
   # (sandbox.py: Seatbelt on macOS, bubblewrap on Linux), the persistent shell
-  # pool that is POSIX-only (shell_session.py), and the launchd/systemd split in
-  # service.py. Those are exactly the places a regression hides.
+  # pool that is POSIX-only (shell_session.py). Those are exactly the places a
+  # regression hides.
   test:
     name: ${{ matrix.os }} · py${{ matrix.python }}
     runs-on: ${{ matrix.os }}

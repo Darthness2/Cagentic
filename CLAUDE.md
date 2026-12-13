@@ -4,8 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Cagentic is a local-first personal assistant: a terminal REPL, a web gateway and
-a Chrome extension (a native iOS client is shelved off `main`), all driving
+Cagentic is a local-first personal assistant: a terminal REPL and a desktop app,
+where the desktop app is also the gateway (for a Chrome extension and paired
+phones; a native iOS client is shelved off `main`), all driving
 one tool-calling loop against Ollama, OpenAI, or Anthropic. It has since absorbed a full coding agent
 (Collama) and a "personal OS" layer — goals, calendar, deadlines, inbox,
 routines.
@@ -29,9 +30,7 @@ cagentic/            the Python package — everything below is under here
 extension/           unpacked Chrome extension talking to browser.py
 design-system/       brand + gateway design tokens
 tests/               pytest suite, ~55 files
-run.py               source-tree launcher: bootstraps .venv, then the REPL
-daemon.py            gateway-only launcher: same bootstrap, never enters the REPL
-Dockerfile           the same gateway daemon as a container (docker-compose.yml)
+run.py               source-tree launcher: bootstraps .venv, then the REPL (--desktop: the app)
 ```
 
 ## Commands
@@ -40,7 +39,7 @@ Dockerfile           the same gateway daemon as a container (docker-compose.yml)
 python run.py                 # run from source — bootstraps .venv, pip install -e ., starts the REPL
 python run.py --install       # force reinstall deps into .venv
 python run.py -p "hello"      # extra args forward to the CLI
-python daemon.py              # gateway on :8700, no REPL, no attached console
+python run.py --desktop       # the desktop app, which is also the gateway on :8700
 ```
 
 `run.py` re-execs itself inside `.venv` if it isn't already there, so never
@@ -51,7 +50,6 @@ The installed entry point (`pip install -e .`) is `cagentic` → `cagentic.cli:m
 ```bash
 cagentic -m qwen2.5:7b -C ~/work --yolo
 cagentic -p "hello" --json         # noninteractive one-shot
-cagentic --serve --port 8700       # headless gateway, no REPL
 cagentic --doctor --json           # scriptable install/connectivity diagnostics
 cagentic --setup                   # explicit interactive first-run wizard
 cagentic --sessions                # list sessions without starting a provider
@@ -102,14 +100,19 @@ front end is a renderer of that stream:
 
 - `agent.py` — `Agent` wraps `QueryEngine` and renders events to the terminal
   (`render_event`); the REPL in `cli.py` calls `Agent.turn()`.
-- `gateway.py` — owns a **second** `QueryEngine` over the *same* `AppState`, and
+- `gateway.py` — the gateway, which runs **only inside the desktop app** (window
+  or tray); there is no standalone mode (`--serve`, the login service,
+  `daemon.py` and the container were removed in Dec 2026), and the terminal
+  never hosts one: its `/token` asks the running app over
+  `open_pairing_on_running_gateway`. It owns a **second** `QueryEngine` over the
+  *same* `AppState`, and
   maps the same events to SSE. Its UI is no longer embedded strings: it lives in
   `cagentic/gateway_assets/` (`index.html`, `app.css`, `app.js`, shipped via
   `[tool.setuptools.package-data]`) and is read through `_asset_text()`.
-- `desktop.py` — the gateway's UI in a native pywebview window (the optional
-  `desktop` extra). It runs `_run_runtime` in serve mode on a worker thread and
-  is handed the gateway through `RuntimeOptions.on_gateway` / `stop_event`
-  (which also switches auto-reload off). Its first screen and first-run setup
+- `desktop.py` — the desktop app: the gateway's UI in a native pywebview window
+  (the optional `desktop` extra). It runs `_run_runtime` in `desktop` mode on a
+  worker thread and is handed the gateway through `RuntimeOptions.on_gateway` /
+  `stop_event`; `desktop` mode is refused without that host. Its first screen and first-run setup
   are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`.
   `desktop_background.py` keeps it resident: closing hides to a pystray tray
   icon, and start-at-sign-in (Run key / XDG autostart) launches `--background`.
@@ -204,30 +207,12 @@ native reasoning knob. Thresholds (`COMPACT_TOKENS`, `COMPACT_KEEP_RECENT`,
 `LOOP_THRESHOLD`) are constants at the top of `engine.py`, commented with why
 they were retuned; read those before changing them.
 
-### The background service and auto-reload
+### Staying resident
 
-`service.py` installs `cagentic --serve` as a launchd agent / systemd user unit.
-Because that daemon outlives every edit, `autoreload.py` polls the *installed
-package directory* (`Path(cagentic.__file__).parent` — so it self-corrects to
-whatever tree the process actually imported) and `os.execv`s the process when
-it changes. exec rather than exit-and-be-restarted: launchd's
-`ThrottleInterval` would cost a 30s outage and systemd's `Restart=on-failure`
-wouldn't restart a clean exit at all.
-
-It refuses to restart mid-turn (`Gateway.is_busy`), before the tree settles, or
-into code that fails `compile()` — that last one matters because a supervisor
-will happily restart a crash-looping process forever. Wired only into the
-`serve_mode` branch of `_run_runtime`; the REPL's `/gateway` shares its process
-and must never be re-execed.
-
-The same daemon also ships as a container (`Dockerfile`, `docker-compose.yml`)
-— an alternative to the login service, not a replacement; `--install-service`
-is untouched. Two constraints shaped it and shouldn't be undone:
-`CAGENTIC_GATEWAY_BIND=0.0.0.0` (not `gateway.lan`) because `lan` *also* drops
-the anti-DNS-rebinding Host check and a container published to `127.0.0.1`
-still wants it; and no bubblewrap in the image, because `bwrap` without user
-namespaces is a sandbox that is present but broken — worse than the honest
-`backend() == "none"` the container falls back to.
+There is no headless daemon, login service or container. The always-on gateway
+is the desktop app in the tray (`desktop_background.py`): closing the window
+hides it, and start-at-sign-in launches it with `--background`. Don't add a
+second way to run the gateway; the terminal pairs through the running app.
 
 ### Persistence, and the import graph
 
@@ -296,7 +281,7 @@ has no search API, so it is data in that file), and downloads that are plain
 dependency and no second runtime: a downloaded model is an ordinary Ollama tag.
 `PullManager` runs pulls on daemon threads and the page polls
 `/api/models/pulls`, so a download outlives the dialog; `Gateway.is_busy` reports
-a running pull so the auto-reloader won't re-exec mid-download.
+a running pull so nothing restarts the app mid-download.
 
 ### Sub-agents and teams
 
@@ -353,7 +338,7 @@ before when only one of them did.
   `_restore_eol` rather than `Path.read_text` / `write_text`.
 - Comments explain *why*, usually citing the bug that motivated the code. Match
   that; don't strip them. The module docstrings in `sandbox.py`, `discovery.py`
-  and `autoreload.py` are the house style: what it does, and what trade it made.
+  and `desktop_background.py` are the house style: what it does, and what trade it made.
 - Terminal output goes through `ui.py` — its palette, markers (`✦ ◦ · ↳ ✓ ✗ ❀`),
   `ui.sync_write` (shared paint lock with the status bar and spinners), and the
   UTF-8/ANSI setup at import. Never `print()` escape codes directly.

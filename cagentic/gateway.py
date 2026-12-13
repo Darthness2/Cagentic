@@ -1,13 +1,22 @@
-"""/gateway — a local web app for Cagentic.
+"""The gateway — the desktop app's server, and the way in for everything else.
 
-Starts an HTTP server (default port 8700) that serves a polished chat UI
-and runs the full agent behind it: the same tools, notes, reminders, MCP
-servers, browser control — everything the terminal REPL can do.
+It runs inside the Cagentic desktop app, whether its window is open or it is
+sitting in the tray (`desktop.py`, `desktop_background.py`). There is no
+standalone gateway any more: no `--serve`, no login service, no container, and
+the terminal never hosts one. The desktop app *is* the gateway.
 
-The app has a sidebar of saved chats, a settings panel, and streams each
-turn token-by-token. Rich visual output opens in a responsive workspace.
-Tools that need approval surface an Approve / Deny prompt right in the
-page. Bound to localhost only.
+From that one process it serves:
+
+- the app's own window (pywebview pointed at this server);
+- the Chrome extension's side panel, which frames the same page;
+- phones and other devices on the LAN, opt-in (``gateway.lan``), found over
+  mDNS (`discovery.py`) and paired with a short code (``/token``).
+
+It runs the full agent behind a polished chat UI: the same tools, notes,
+reminders, MCP servers and browser control as the terminal REPL, over the same
+shared AppState. Each turn streams token-by-token, and tools that need approval
+surface an Approve / Deny prompt in the page. Loopback only unless LAN mode is
+switched on, and every /api/* request needs the secret token either way.
 """
 
 from __future__ import annotations
@@ -17,7 +26,6 @@ import errno
 import json
 import logging
 import math
-import os
 import re
 import secrets
 import threading
@@ -66,7 +74,7 @@ _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
 
 # The web command catalog is intentionally smaller than the terminal catalog:
 # chat save/delete/resend already have dedicated controls, and terminal-only
-# Terminal-only commands such as /login and /gateway have no honest web equivalent.
+# Terminal-only commands such as /login have no honest web equivalent.
 GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("help", "", "show web slash commands"),
     ("new", "[title]", "start a new chat"),
@@ -374,17 +382,10 @@ class Gateway:
         raw_lan = gw_cfg.get("lan", False)
         self.lan = raw_lan if isinstance(raw_lan, bool) else False
 
-        # Which interface to listen on, independent of `lan`. A container has
-        # to bind 0.0.0.0 to be reachable at all — the *publish* rule
-        # (`-p 127.0.0.1:8700:8700`) is what keeps it loopback-only — but it is
-        # not on the LAN, so it must keep the anti-rebinding Host check that
-        # `lan` turns off. Conflating the two would silently drop that check
-        # for every containerised gateway. Env first so an image can set it
-        # without pre-seeding the user's config volume.
-        env_bind = os.environ.get("CAGENTIC_GATEWAY_BIND", "").strip()
-        raw_bind = gw_cfg.get("bind")
-        cfg_bind = raw_bind.strip() if isinstance(raw_bind, str) else ""
-        self.bind = env_bind or cfg_bind or ("0.0.0.0" if self.lan else "127.0.0.1")
+        # The interface follows `lan` and nothing else. A separate bind override
+        # existed only for the container image, which is gone; leaving it would
+        # be a way to listen on every interface without the LAN opt-in.
+        self.bind = "0.0.0.0" if self.lan else "127.0.0.1"
 
         # Restore the persisted effort dial (set live via /api/effort).
         effort = str(config.get("effort") or "").strip().lower()
@@ -481,9 +482,7 @@ class Gateway:
             return False
         # Loopback by default — the gateway exposes the full assistant
         # (shell, files, browser, MCP). LAN binding is an explicit opt-in
-        # (config gateway.lan=true) and keeps the token requirement; a bare
-        # interface override (gateway.bind / CAGENTIC_GATEWAY_BIND, used by the
-        # container image) changes the socket only, not the checks.
+        # (config gateway.lan=true) and keeps the token requirement.
         bind = self.bind
         raw_gw_cfg = self.config.get("gateway")
         gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}
@@ -975,13 +974,13 @@ class Gateway:
     def is_busy(self) -> bool:
         """Is a turn in flight, on the main engine or any saved-session actor?
 
-        Used by the auto-reloader to avoid restarting the daemon out from under
-        a request. Non-blocking and best-effort: a false negative costs at most
-        one dropped reply, and the reloader re-checks every second anyway.
+        What anything that would restart the app (an update, say) should ask
+        first. Non-blocking and best-effort: a false negative costs at most one
+        dropped reply.
         """
         if self._turn_lock.locked() or self._routine_lock.locked():
             return True
-        # A re-exec would kill a model download mid-stream. Ollama keeps the
+        # A restart would kill a model download mid-stream. Ollama keeps the
         # layers, but the user would see their progress bar silently vanish.
         if self.pulls.active():
             return True
@@ -1721,21 +1720,23 @@ class Gateway:
         }, 200
 
     @staticmethod
-    def open_pairing_on_running_gateway(port: int, token: str) -> tuple[dict | None, str | None]:
-        """Ask an already-running gateway to open a pairing window.
+    def open_pairing_on_running_gateway(
+        port: int, token: str, path: str = "/api/pair/open"
+    ) -> tuple[dict | None, str | None]:
+        """Ask the running desktop app (the gateway) to open a pairing window.
 
-        The gateway usually runs as a background service, in its own process. A
-        second one started here would advertise a different port and hand out a
-        different token, so the phone could pair with an instance that dies when
-        this terminal does. Talking to the one that is already there avoids that
-        entirely — when its token matches the pinned one.
+        This is how the terminal's /token works: the gateway lives in the
+        desktop app's process, so the terminal talks to it rather than starting
+        a second one that would advertise another port with another token and
+        die with the terminal. Only works when its token matches the pinned one.
+        `path` is ``/api/pair/cancel`` to close the window instead.
         """
         import json as _json
         import urllib.error
         import urllib.request
 
         request = urllib.request.Request(
-            f"http://127.0.0.1:{int(port)}/api/pair/open",
+            f"http://127.0.0.1:{int(port)}{path}",
             data=b"{}",
             headers={"Content-Type": "application/json", "X-Cagentic-Token": str(token)},
             method="POST",
@@ -2787,9 +2788,9 @@ class Gateway:
                 return {
                     "ok": False,
                     "text": (
-                        "this gateway only listens on the computer itself, so a phone cannot "
+                        "Cagentic only listens on this computer right now, so a phone cannot "
                         "reach it. Set gateway.lan to true (or run /token in the terminal, "
-                        "which offers to do it for you) and restart the gateway."
+                        "which offers to do it for you), then quit and reopen the app."
                     ),
                 }
             pairing = self.begin_pairing()

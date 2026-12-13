@@ -6,6 +6,20 @@ publishes a release.
 
 ## Unreleased
 
+### Changed — the desktop app is the gateway
+
+There is no standalone gateway any more. The desktop app is it: while it runs,
+window open or in the tray, it serves the Chrome extension's side panel, a
+browser tab on `localhost:8700`, and (with LAN mode on) paired phones found
+over mDNS. Removed: `cagentic --serve`, `cagentic serve`, `--port`,
+`--install-service` / `--uninstall-service` and `cagentic service`, `daemon.py`,
+the Docker image, auto-reload (it only watched the daemon), the REPL's
+`/gateway`, and the `gateway.bind` / `CAGENTIC_GATEWAY_BIND` override (it
+existed for the container and could widen the gateway without LAN mode). The
+terminal's `/token` now asks the running desktop app for a pairing code instead
+of starting a gateway of its own, and says so when the app isn't running. For
+an always-on gateway, keep the app in the tray with "Start when I sign in".
+
 ### Added — the desktop app updates itself
 
 Modelled on AnyGear's updater. Each tagged release now also publishes a signed

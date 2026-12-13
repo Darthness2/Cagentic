@@ -9,7 +9,6 @@ from typing import Any
 _BOOLEAN_SETTINGS = {
     "browser.enabled",
     "gateway.auto_port",
-    "gateway.auto_reload",
     "gateway.auto_start",
     "gateway.lan",
     "insecure_ssl",

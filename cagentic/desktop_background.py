@@ -1,10 +1,10 @@
 """Keeping the desktop app alive without its window: the tray icon and starting at sign-in.
 
-Closing the window hides it; Cagentic keeps running behind a tray icon, so routines fire, the
-Chrome extension stays connected and the next open is instant. Quit is in the tray menu. This is
-what makes the app a resident application rather than a launcher around a web server — and on
-Windows it is the always-on story `--install-service` never had, since that only covers launchd
-and systemd.
+Closing the window hides it; Cagentic keeps running behind a tray icon, so the gateway stays up
+for the Chrome extension and paired phones, routines fire, and the next open is instant. Quit is
+in the tray menu. This is what makes the app a resident application rather than a launcher
+around a web server, and it is Cagentic's only always-on mode: there is no standalone gateway
+or login service.
 
 The tray is pystray (part of the `desktop` extra, never the core install). Where it can't run —
 macOS, where it would fight pywebview for the main thread, or a Linux desktop without a tray —

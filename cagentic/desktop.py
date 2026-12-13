@@ -1,13 +1,16 @@
-"""Cagentic as a desktop app: the gateway's own UI in a native window.
+"""Cagentic as a desktop app — and the gateway everything else connects to.
 
 The window is the operating system's webview (WebView2 on Windows, WKWebView on macOS, GTK or Qt
-on Linux) through pywebview, pointed at a gateway this process starts for itself. That is the
-whole trade: no second UI codebase to keep in step — Electron and Tauri were both ruled out for
-exactly that — and the window, the browser tab and the Chrome extension stay three views of one
-gateway. pywebview is an optional extra (`pip install cagentic[desktop]`), so the core install
+on Linux) through pywebview, pointed at the gateway this process starts for itself
+(`gateway.py`). That is the whole trade: no second UI codebase to keep in step — Electron and
+Tauri were both ruled out for exactly that. There is no standalone gateway any more (no
+`--serve`, no login service, no container): this process is it. While the app runs, window open
+or in the tray, the same gateway serves the Chrome extension's side panel and, with LAN mode on,
+phones paired through `/token`. The desktop app and the terminal are the two ways to run
+Cagentic. pywebview is an optional extra (`pip install cagentic[desktop]`), so the core install
 keeps its four dependencies; the Windows build bundles it.
 
-What the shell adds on top of the gateway is the part a browser tab can't do:
+What the shell adds on top of the gateway:
 
 - a branded first screen the instant the window opens, while the runtime boots behind it;
 - first-run setup in that screen: start Ollama if it is installed but not running, point at the
@@ -19,8 +22,8 @@ What the shell adds on top of the gateway is the part a browser tab can't do:
   window's size and place remembered between launches, and a log file in place of the console a
   windowed build doesn't have.
 
-Closing the window stops its gateway. Someone who wants the gateway always on — for the extension
-with the window closed — has `cagentic --install-service` for that, unchanged.
+Closing the window hides it to the tray where there is one (`desktop_background.py`), so the
+gateway, routines and the extension keep running; quitting stops the gateway with it.
 """
 
 from __future__ import annotations
@@ -866,7 +869,7 @@ class DesktopApp:
         self.status("Opening Cagentic…")
         self._runtime = threading.current_thread()
         options = cli.RuntimeOptions(
-            mode="serve",
+            mode="desktop",
             model=model,
             # The home folder, as a launched app should: the working directory of a Start-menu
             # shortcut is the install folder, which would make the app's own files the workspace.
