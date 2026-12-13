@@ -26,6 +26,7 @@ import errno
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import threading
@@ -62,6 +63,7 @@ from .providers import (
 )
 from .services.compact import SUMMARY_MARKER, auto_compact
 from .token_count import count_messages
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS
 from .workspaces import WorkspaceError, WorkspacePolicy
 
 if TYPE_CHECKING:
@@ -97,6 +99,49 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("set", "<key> <value>", "set a validated config value"),
     ("diag", "", "show runtime diagnostics"),
 )
+# Settings > Personalization > Response style. Like the effort dial, it steers a
+# model with no native knob by adding a short section to the system prompt;
+# "default" adds nothing, so an untouched install sends the prompt it always did.
+_MODEL_GROUP_LABELS = (
+    ("local", "On this computer"),
+    ("openai", "OpenAI"),
+    ("anthropic", "Anthropic"),
+)
+_HF_PREFIXES = ("hf.co/", "huggingface.co/")
+
+
+def model_display_name(spec: str) -> tuple[str, str]:
+    """What the picker shows for a model spec: ``(name, owner)``.
+
+    A provider prefix is dropped because the group heading already says it. A Hugging Face tag
+    (`hf.co/<owner>/<repo>-GGUF:<quant>`) is named by its repository, with the owner returned
+    separately: the full tag is too long for a menu row and its quantization is shown as a
+    fact beside the name. Anything that doesn't have that shape is shown as it is spelled.
+    """
+    name = re.sub(r"^(anthropic|openai|ollama):", "", spec or "")
+    for prefix in _HF_PREFIXES:
+        if name.startswith(prefix):
+            parts = name[len(prefix) :].split("/")
+            if len(parts) != 2 or not all(parts):
+                return name, ""
+            repo = parts[1].split(":", 1)[0]
+            repo = re.sub(r"[-_.]gguf$", "", repo, flags=re.IGNORECASE) or repo
+            return repo, parts[0]
+    return name, ""
+
+
+RESPONSE_STYLES = ("default", "concise", "detailed")
+_RESPONSE_STYLE_PROMPTS = {
+    "concise": (
+        "Response style: concise. Lead with the answer. Skip preamble, restating the "
+        "question, and closing summaries. Keep replies as short as the question allows."
+    ),
+    "detailed": (
+        "Response style: detailed. Explain the reasoning behind the answer, include the "
+        "context and examples that help, and give longer answers clear structure."
+    ),
+}
+
 GATEWAY_COMMAND_NAMES = frozenset(name for name, _args, _hint in GATEWAY_COMMANDS)
 _GATEWAY_ARGUMENTS = {name: args for name, args, _hint in GATEWAY_COMMANDS}
 
@@ -461,6 +506,10 @@ class Gateway:
         self._user_system_prompt = (
             configured_prompt.strip() if isinstance(configured_prompt, str) else ""
         )
+        configured_style = str(config.get("response_style") or "").strip().lower()
+        self._response_style = (
+            configured_style if configured_style in RESPONSE_STYLES else "default"
+        )
         self._rebuild_suffix()
         # Wire up widget action callback — emits SSE widget events
         self._setup_widget_action()
@@ -758,6 +807,9 @@ class Gateway:
         prompt = self._user_system_prompt if system_prompt is None else system_prompt
         if prompt:
             parts.append(prompt)
+        style = _RESPONSE_STYLE_PROMPTS.get(self._response_style)
+        if style:
+            parts.append(style)
         if self.panels_enabled if panels is None else panels:
             parts.append(_HUD_INSTRUCTIONS)
         parts.append(personal_os.system_context())
@@ -1381,7 +1433,9 @@ class Gateway:
                 model or engine.model, ask, options={"temperature": 0.2}
             )
             lines = _clean(reply.get("content") or "").strip().strip("\"'").splitlines()
-            title = lines[0].strip()[:60] if lines else ""
+            # A model often answers in Markdown even when asked for plain words, and
+            # "**Binary search**" then sat in the sidebar with its asterisks.
+            title = re.sub(r"[*_`#]+", "", lines[0]).strip()[:60] if lines else ""
         except Exception:
             _log.warning("autotitle: model call failed, falling back", exc_info=True)
             title = ""
@@ -1564,7 +1618,95 @@ class Gateway:
                 proactive_cfg.get("desktop_notifications", True), True
             ),
             "system_prompt": self._user_system_prompt or "",
+            "response_style": self._response_style,
+            "effort": getattr(self.agent.state, "effort", "medium"),
+            "tool_groups": self._tool_group_settings(),
+            "providers": self._provider_settings(all_provider_models),
+            "lan": command_utils.boolean_value(gw_cfg.get("lan", False), False),
+            "lan_active": self.lan,
+            "lan_url": self.lan_url() if self.lan else "",
+            "workspace": str(self.agent.state.workspace),
+            "version": __import__("cagentic").__version__,
         }
+
+    # The settings page shows the tool groups by what they let the assistant do,
+    # not by their internal names. A group missing from this table still appears
+    # (under its own name), so adding one to TOOL_GROUPS cannot hide it.
+    _TOOL_GROUP_LABELS: dict[str, tuple[str, str]] = {
+        "files": ("Files", "Read, search and edit files in the workspace"),
+        "web": ("Web", "Search the web and fetch pages"),
+        "shell": ("Shell", "Run commands, each one confined to the workspace"),
+        "coding": ("Coding", "Code-aware edits, diffs and project checks"),
+        "git": ("Git", "Status, diffs, commits and branches"),
+        "github": ("GitHub", "Issues, pull requests and repository files"),
+        "workspace": ("Workspaces", "Switch folders and work in isolated copies"),
+        "tasks": ("Tasks", "Keep a task list for longer jobs"),
+        "planning": ("Planning", "Draft a plan before acting"),
+        "subagent": ("Sub-agents", "Hand part of a job to a helper"),
+        "teams": ("Teams", "Long-lived teammates with their own inbox"),
+        "notes": ("Notes", "Save and search notes and past chats"),
+        "reminders": ("Reminders", "Set and manage reminders"),
+        "life": ("Goals and calendar", "Goals, deadlines and calendar events"),
+        "browser": ("Browser", "See and act in Chrome through the extension"),
+        "mcp": ("MCP servers", "Tools from the MCP servers you configured"),
+        "interaction": ("Questions", "Ask you a question when a choice is yours"),
+        "widgets": ("Charts and tables", "Draw charts, tables and cards in replies"),
+        "system": ("System", "Time, diagnostics and environment facts"),
+    }
+
+    def _tool_group_settings(self) -> list[dict]:
+        active = (
+            self.agent.state.tool_groups
+            if self.agent.state.tool_groups is not None
+            else DEFAULT_GROUPS
+        )
+        groups = []
+        for name, names in TOOL_GROUPS.items():
+            label, hint = self._TOOL_GROUP_LABELS.get(name, (name.capitalize(), ""))
+            groups.append(
+                {
+                    "name": name,
+                    "label": label,
+                    "hint": hint,
+                    "tools": len(names),
+                    "enabled": name in active,
+                }
+            )
+        return groups
+
+    @staticmethod
+    def _key_hint(key: object) -> str:
+        """The last four characters, so a saved key can be recognised without being shown."""
+        text = key.strip() if isinstance(key, str) else ""
+        return text[-4:] if len(text) >= 12 else ""
+
+    def _provider_settings(self, models: dict[str, list[str]]) -> dict:
+        """What the settings page needs to know about each provider. Never the key itself."""
+        cfg = self.config
+        out: dict[str, dict] = {
+            "ollama": {
+                "host": os.environ.get("OLLAMA_HOST") or str(cfg.get("host") or ""),
+                "host_from_env": bool(os.environ.get("OLLAMA_HOST")),
+                "models": len(models.get("ollama") or []),
+            }
+        }
+        for provider, env in (("openai", "OPENAI_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY")):
+            env_key = os.environ.get(env)
+            saved = _config.get_value(cfg, f"providers.{provider}.api_key")
+            key = env_key or saved
+            out[provider] = {
+                "configured": bool(isinstance(key, str) and key.strip()),
+                "key_hint": self._key_hint(key),
+                "from_env": bool(env_key),
+                "models": len(models.get(provider) or []),
+            }
+        base_url = _config.get_value(cfg, "providers.openai.base_url", "")
+        out["openai"]["base_url"] = (
+            base_url
+            if isinstance(base_url, str) and base_url.strip()
+            else "https://api.openai.com/v1"
+        )
+        return out
 
     # -- model browser --------------------------------------------------------
 
@@ -1607,6 +1749,69 @@ class Gateway:
             )
         models.sort(key=lambda x: x["modified"], reverse=True)
         return {"available": True, "models": models, "active": self._model_spec}
+
+    def model_catalog(self) -> dict:
+        """Every model that can be switched to, grouped by where it runs, for the picker.
+
+        Unlike `installed_models` this never fails as a whole: Ollama being down only empties
+        the facts about local models (and says so in `local_available`), because the cloud
+        models and the one in use still have to be choosable.
+        """
+        from .ollama_client import OllamaError
+
+        listed = _all_models(self.config, cached_only=True)
+        facts: dict[str, dict] = {}
+        local_available = True
+        try:
+            for m in _build_client(self.config, "ollama").list_models_detailed():
+                raw_details = m.get("details")
+                details: dict = raw_details if isinstance(raw_details, dict) else {}
+                facts[str(m.get("name"))] = {
+                    "size": int(m.get("size") or 0),
+                    "params": details.get("parameter_size") or "",
+                    "quant": details.get("quantization_level") or "",
+                }
+        except (OllamaError, RuntimeError, OSError):
+            local_available = False
+
+        specs: dict[str, list[str]] = {
+            "local": list(dict.fromkeys([*(listed.get("ollama") or []), *facts])),
+            "openai": list(listed.get("openai") or []),
+            "anthropic": list(listed.get("anthropic") or []),
+        }
+        current = self._model_spec
+        if current and not any(current in group for group in specs.values()):
+            # The model in use always has a row, or the menu would show nothing ticked.
+            prefix = current.split(":", 1)[0]
+            specs[prefix if prefix in ("openai", "anthropic") else "local"].insert(0, current)
+
+        groups = []
+        for group_id, label in _MODEL_GROUP_LABELS:
+            rows = []
+            for spec in specs[group_id]:
+                name, owner = model_display_name(spec)
+                bare = re.sub(r"^ollama:", "", spec)
+                rows.append(
+                    {
+                        "spec": spec,
+                        "name": name,
+                        "owner": owner,
+                        "source": "huggingface"
+                        if bare.startswith(_HF_PREFIXES)
+                        else group_id
+                        if group_id != "local"
+                        else "ollama",
+                        **facts.get(bare, {"size": 0, "params": "", "quant": ""}),
+                    }
+                )
+            if rows:
+                groups.append({"id": group_id, "label": label, "models": rows})
+        return {
+            "active": current,
+            "effort": self.agent.state.effort or "",
+            "local_available": local_available,
+            "groups": groups,
+        }
 
     def hub_search(self, query: str, sort: str) -> dict:
         try:
@@ -1856,6 +2061,62 @@ class Gateway:
             self._user_system_prompt = str(data["system_prompt"]).strip()
             self._rebuild_suffix()
             cfg["system_prompt"] = self._user_system_prompt
+        if "response_style" in data:
+            style = str(data.get("response_style") or "").strip().lower()
+            if style in RESPONSE_STYLES:
+                self._response_style = style
+                cfg["response_style"] = style
+                self._rebuild_suffix()
+            else:
+                errors.append(f"response_style must be one of {', '.join(RESPONSE_STYLES)}")
+        if "effort" in data:
+            result = self.set_effort(str(data.get("effort") or ""))
+            if result.get("error"):
+                errors.append(str(result["error"]))
+        if "tool_groups" in data:
+            error = self._update_tool_groups(data["tool_groups"])
+            if error:
+                errors.append(error)
+        if "lan" in data:
+            enabled = incoming_bool("lan")
+            if enabled is not None:
+                # Read once, when the gateway binds: the page says it applies after a restart.
+                _config.set_value(cfg, "gateway.lan", enabled)
+        providers_changed = False
+        if "ollama_host" in data:
+            error = self._update_ollama_host(data["ollama_host"])
+            if error:
+                errors.append(error)
+            else:
+                providers_changed = True
+        for provider in ("openai", "anthropic"):
+            field = f"{provider}_api_key"
+            if field not in data:
+                continue
+            raw_key = data[field]
+            if raw_key is not None and not isinstance(raw_key, str):
+                errors.append(f"{field} must be text")
+                continue
+            # Empty removes the saved key. The key is stored and never sent back.
+            key = (raw_key or "").strip() or None
+            if key and (len(key) > 512 or any(ch.isspace() for ch in key)):
+                errors.append("That doesn't look like an API key.")
+                continue
+            _config.set_value(cfg, f"providers.{provider}.api_key", key)
+            providers_changed = True
+        if "openai_base_url" in data:
+            base_url = str(data.get("openai_base_url") or "").strip()
+            if not base_url:
+                base_url = "https://api.openai.com/v1"
+            if urlparse(base_url).scheme in ("http", "https") and urlparse(base_url).netloc:
+                _config.set_value(cfg, "providers.openai.base_url", base_url.rstrip("/"))
+                providers_changed = True
+            else:
+                errors.append("The OpenAI base URL must start with http:// or https://")
+        if providers_changed:
+            # Ask every provider again, so a new key's models are in the picker by
+            # the time this request returns rather than a minute later.
+            self._refresh_model_list()
         try:
             _config.save(cfg)
         except Exception:
@@ -1864,6 +2125,107 @@ class Gateway:
         if errors:
             result["error"] = "; ".join(errors)
         return result
+
+    def _update_tool_groups(self, changes: object) -> str | None:
+        """Turn tool groups on or off from the settings page: ``{name: bool}``."""
+        if not isinstance(changes, dict):
+            return "tool_groups must map a group name to true or false"
+        state = self.agent.state
+        groups = set(state.tool_groups if state.tool_groups is not None else DEFAULT_GROUPS)
+        for name, enabled in changes.items():
+            if name not in TOOL_GROUPS or not isinstance(enabled, bool):
+                return f"unknown tool group '{name}'"
+            if enabled:
+                groups.add(name)
+            else:
+                groups.discard(name)
+        state.update(tool_groups=groups)
+        _config.set_value(self.config, "tool_groups", sorted(groups))
+        self._refresh_shared_prompts()
+        return None
+
+    def _update_ollama_host(self, raw: object) -> str | None:
+        """Point Cagentic at another Ollama. Applies to the running client when one is in use."""
+        from .ollama_client import OllamaClient
+
+        host = str(raw or "").strip() or "http://localhost:11434"
+        if "://" not in host:
+            host = "http://" + host
+        parsed = urlparse(host)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return "The Ollama address must look like http://localhost:11434"
+        if os.environ.get("OLLAMA_HOST"):
+            return "OLLAMA_HOST is set in the environment and overrides this setting."
+        self.config["host"] = host.rstrip("/")
+        for client in {id(c): c for c in (self.agent.client, self.engine.client)}.values():
+            if isinstance(client, OllamaClient):
+                try:
+                    client.host = host
+                    self.config["host"] = client.host
+                except Exception as exc:
+                    return f"That address couldn't be used: {exc}"
+        return None
+
+    def delete_all_chats(self) -> dict:
+        """Delete every saved chat and start a fresh one. There is no undo."""
+        locked = self._interrupt_turn()
+        if not locked:
+            return {"error": "Cagentic is still working on the previous message."}
+        try:
+            with self._actors_lock:
+                if any(actor["lock"].locked() for actor in self._actors.values()):
+                    return {"error": "a chat is busy in another request"}
+                self._actors.clear()
+            # Detach the chat on screen first, or the save that precedes opening a
+            # new one would write it straight back (the same trap delete_chat avoids).
+            self._detach_current_session()
+            removed = 0
+            for entry in sessions.list_all():
+                chat_id = entry["id"]
+                if sessions.delete(chat_id):
+                    removed += 1
+                for proj in projects.list_all():
+                    if chat_id in proj.get("chats", []):
+                        projects.remove_chat(proj["id"], chat_id)
+            self._new_chat_unlocked()
+            return {
+                "removed": removed,
+                "chats": self.list_chats(),
+                "current": self.current_chat(),
+                "projects": self.list_projects(),
+            }
+        finally:
+            self._turn_lock.release()
+
+    def export_chats(self) -> dict:
+        """Every saved chat as one JSON document, for the settings page's export."""
+        self._save_current()
+        chats = []
+        for entry in sessions.list_all():
+            session = sessions.load(entry["id"])
+            if not session:
+                continue
+            chats.append(
+                {
+                    "id": session.get("id"),
+                    "title": session.get("title"),
+                    "model": session.get("model"),
+                    "created_at": session.get("created_at"),
+                    "updated_at": session.get("updated_at"),
+                    "project": session.get("project"),
+                    "messages": [
+                        {"role": m.get("role"), "content": m.get("content")}
+                        for m in session.get("messages") or []
+                        if m.get("role") in ("user", "assistant") and m.get("content")
+                    ],
+                }
+            )
+        return {
+            "app": "Cagentic",
+            "version": __import__("cagentic").__version__,
+            "exported_at": int(time.time()),
+            "chats": chats,
+        }
 
     def set_model(self, model: str) -> dict:
         """Switch the active model instantly (used by the header dropdown).
@@ -1920,6 +2282,11 @@ class Gateway:
             "current": self.current_chat(),
             "settings": settings,
             "projects": self.list_projects(),
+            # The composer lists these when "/" is typed, from the same catalogue
+            # _handle_cmd answers to.
+            "commands": [
+                {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
+            ],
             # Collama-compat keys, kept for existing API clients.
             "workspace": str(self.agent.state.workspace),
             "effort": getattr(self.agent.state, "effort", "medium"),
@@ -2482,7 +2849,7 @@ class Gateway:
         interactive terminal commands do not have safe web equivalents.
         """
         from . import config as _cfg
-        from .tools import DEFAULT_GROUPS, TOOL_GROUPS, _all_tools
+        from .tools import _all_tools
 
         cmd = cmd.lstrip("/").lower()
         arg1 = arg1.strip()
@@ -3046,6 +3413,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().bootstrap())
         elif path == "/api/settings":
             self._json(self._gw().get_settings())
+        elif path == "/api/chats/export":
+            self._json(self._gw().export_chats())
         elif path == "/api/projects":
             self._json(self._gw().list_projects())
         elif path == "/api/sessions":
@@ -3057,6 +3426,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(self._gw().browse_workspace((qs.get("path") or [""])[0]))
             except WorkspaceError as exc:
                 self._json({"error": str(exc)}, status=exc.status)
+        elif path == "/api/models/catalog":
+            self._json(self._gw().model_catalog())
         elif path == "/api/models/installed":
             self._json(self._gw().installed_models())
         elif path == "/api/models/pulls":
@@ -3282,6 +3653,15 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chats/delete":
             self._json(gw.delete_chat(str(self._body().get("id", ""))))
+            return
+        if path == "/api/chats/delete-all":
+            # The page confirms first; the flag keeps a stray or replayed POST from
+            # emptying the history.
+            if self._body().get("confirm") is not True:
+                self._json({"error": "confirmation required"}, status=400)
+                return
+            result = gw.delete_all_chats()
+            self._json(result, status=409 if result.get("error") else 200)
             return
         if path == "/api/chats/rename":
             b = self._body()

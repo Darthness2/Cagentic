@@ -21,6 +21,37 @@ let state = {
   _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true,
 };
 
+// ---- PREFERENCES (this device) ------------------------------------------------
+// How the app looks and feels on this screen: text size, width, density, the
+// send key. Kept in localStorage rather than the gateway's config because a
+// paired phone and the desktop window share one gateway and should not have to
+// share a text size. Applied as data attributes on <html>, which app.css reads.
+const PREF_DEFAULTS={textSize:'default',width:'default',density:'comfortable',codeWrap:false,
+  showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1'};
+let prefs={...PREF_DEFAULTS};
+try{
+  const saved=JSON.parse(localStorage.getItem('cagentic_prefs')||'{}');
+  for(const k of Object.keys(PREF_DEFAULTS)) if(typeof saved[k]===typeof PREF_DEFAULTS[k]) prefs[k]=saved[k];
+}catch(e){}
+function applyPrefs(){
+  const d=document.documentElement.dataset;
+  d.text=prefs.textSize; d.width=prefs.width; d.density=prefs.density;
+  d.codewrap=prefs.codeWrap?'on':'off'; d.stats=prefs.showStats?'on':'off';
+  d.motion=prefs.reduceMotion?'reduce':'auto'; d.starters=prefs.starters?'on':'off';
+  const hint=document.getElementById('hintText');
+  if(hint){
+    const mod=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'')?'\u2318':'Ctrl';
+    hint.textContent=prefs.sendKey==='mod'?mod+'+Enter to send \u2022 Enter for a new line':'Enter to send \u2022 Shift+Enter for a new line';
+  }
+}
+function setPref(key,value){
+  if(!(key in PREF_DEFAULTS)) return;
+  prefs[key]=value;
+  try{ localStorage.setItem('cagentic_prefs',JSON.stringify(prefs)); }catch(e){}
+  applyPrefs();
+}
+applyPrefs();
+
 // ---- CLOCK / ORB (retired) --------------------------------------------------
 // A wall clock and a 220-particle canvas orb were the two loudest pieces of
 // HUD decoration: neither told the user anything about their conversation, and
@@ -1605,10 +1636,12 @@ const REPLY_ACTIONS_HTML=
   '<button class="msg-act-btn" type="button" data-act="regen" title="Regenerate this reply" aria-label="Regenerate this reply">'+_ICO.redo+'<span>Regenerate</span></button>';
 function _wireCopy(btn, getText){
   btn.onclick=()=>{
-    const label=btn.querySelector('span');
+    const label=btn.querySelector('span'), icon=btn.querySelector('use');
     copyText(getText()).then(()=>{
       const was=label.textContent; label.textContent='Copied'; btn.classList.add('did-copy');
-      setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy');},1400);
+      // The label is hidden on the icon-only toolbar, so the icon answers too.
+      if(icon) icon.setAttribute('href','#i-check');
+      setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy');},1400);
     }).catch(()=>{ label.textContent='Failed'; });
   };
 }
@@ -2174,14 +2207,16 @@ function handle(ev){
       if(usage.cache_read) parts.push(fmtTokens(usage.cache_read)+' cached');
       /* spent is null when the model has no known rate \u2014 show nothing rather
          than implying the turn was free. */
-      if(d.cost&&d.cost.spent!=null){
+      if(d.cost&&d.cost.spent!=null&&d.cost.spent>0){
         let money=fmtCost(d.cost.spent);
         if(d.cost.saved>=0.005) money+=' (saved '+fmtCost(d.cost.saved)+')';
         parts.push(money);
       }
       if(live.turnStart){
-        const elapsed=((Date.now()-live.turnStart)/1000).toFixed(1);
-        parts.push(elapsed+'s');
+        const seconds=(Date.now()-live.turnStart)/1000;
+        parts.push(seconds.toFixed(1)+'s');
+        // Speed is the number people compare local models by.
+        if(usage.output>=20&&seconds>=1) parts.push(Math.round(usage.output/seconds)+' tok/s');
       }
       row.innerHTML=parts.map(esc).join('<span class="ds-sep">\u00b7</span>');
       const actions=live.row&&live.row.querySelector('.msg-actions.reply');
@@ -2254,7 +2289,7 @@ function speak(text){
   const next=()=>{
     if(run!==_speechRun||at>=chunks.length){ window.__jSpeak=false; return; }
     const u=new SpeechSynthesisUtterance(chunks[at++]); if(voice) u.voice=voice;
-    u.rate=1.0; u.pitch=0.9; u.onend=next; u.onerror=()=>{window.__jSpeak=false;};
+    u.rate=parseFloat(prefs.voiceRate)||1; u.pitch=0.9; u.onend=next; u.onerror=()=>{window.__jSpeak=false;};
     window.__jSpeak=true; speechSynthesis.speak(u);
   };
   next();
@@ -2487,9 +2522,10 @@ $('#projConfigSave').onclick=async()=>{
 };
 
 // ---- SESSIONS ---------------------------------------------------------------
+function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+/g,' ').trim(); }
 function currentTitle(){ const c=state.chats.find(c=>c.id===state.currentId); return c?c.title:'New Chat'; }
 function setConversationTitle(value){
-  let title=(value||'New chat').trim()||'New chat';
+  let title=plainTitle(value)||'New chat';
   if(title.toLowerCase()==='new chat') title='New chat';
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
@@ -2543,7 +2579,7 @@ function renderSessions(){
   // --- Projects expandable group ---
   const projGrp=document.createElement('div'); projGrp.className='sess-group';
   const projHead=document.createElement('div'); projHead.className='sess-group-head'+(state._openProjectsRoot?' open':'');
-  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-dot" style="background:var(--accent)"></span><span class="sg-name">Projects</span><span class="sg-count">'+state.projects.length+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
+  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Projects</span><span class="sg-count">'+state.projects.length+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
   wireDisclosure(projHead.querySelector('.sg-disclosure'),state._openProjectsRoot,'projects','projects-root',()=>{
     state._openProjectsRoot=!state._openProjectsRoot; renderSessions();
   });
@@ -2581,7 +2617,7 @@ function renderSessions(){
   // --- Chats expandable group ---
   const chatGrp=document.createElement('div'); chatGrp.className='sess-group';
   const chatHead=document.createElement('div'); chatHead.className='sess-group-head'+(state._openUnaffiliated!==false?' open':'');
-  chatHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-dot" style="background:var(--text-dim)"></span><span class="sg-name">Chats</span><span class="sg-count">'+unaffiliated.length+'</span></button>';
+  chatHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Chats</span></button>';
   wireDisclosure(chatHead.querySelector('.sg-disclosure'),state._openUnaffiliated!==false,'chats','chats-root',()=>{
     state._openUnaffiliated=state._openUnaffiliated===false?true:false;
     renderSessions();
@@ -2593,14 +2629,37 @@ function renderSessions(){
   if(!unaffiliated.length){
     chatBody.innerHTML='<div class="empty-hint">No chats yet</div>';
   } else {
-    unaffiliated.forEach(c=>{ chatBody.appendChild(makeChatItem(c)); });
+    // Grouped by when each chat was last used, newest first: a long history is
+    // found by "that was last week" far more often than by its title.
+    let bucket='';
+    [...unaffiliated].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0)).forEach(c=>{
+      const label=chatDateBucket(c.updated_at);
+      if(label!==bucket){
+        bucket=label;
+        const head=document.createElement('div'); head.className='sess-date'; head.textContent=label;
+        chatBody.appendChild(head);
+      }
+      chatBody.appendChild(makeChatItem(c));
+    });
   }
   chatGrp.appendChild(chatBody);
   list.appendChild(chatGrp);
 }
+function chatDateBucket(ts){
+  const then=new Date((+ts||0)*1000), now=new Date();
+  const day=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();
+  const days=Math.round((day(now)-day(then))/86400000);
+  if(!ts||days<=0) return 'Today';
+  if(days===1) return 'Yesterday';
+  if(days<=7) return 'Previous 7 days';
+  if(days<=30) return 'Previous 30 days';
+  return then.getFullYear()===now.getFullYear()
+    ? then.toLocaleString(undefined,{month:'long'})
+    : then.toLocaleString(undefined,{month:'long',year:'numeric'});
+}
 function makeChatItem(c){
   const item=document.createElement('div'); item.className='chat-item-j'+(c.id===state.currentId?' active':'');
-  item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(c.title)+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(c.title)+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
+  item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(plainTitle(c.title))+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(plainTitle(c.title))+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
   item.querySelector('.ci-title').onclick=()=>loadChat(c.id);
   item.querySelector('.ci-menu-btn').onclick=e=>{ e.stopPropagation(); showCtx(e,c.id); };
   return item;
@@ -2701,7 +2760,8 @@ function setBootReady(ready){
   }
   syncComposerState();
 }
-function setModelBadge(m){ const n=$('#msName'); if(n) n.textContent=(m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
+function modelLabel(m){ return (m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
+function setModelBadge(m){ const n=$('#msName'); if(!n) return; n.textContent=modelShortName(m); const sw=$('#modelSwitch'); if(sw) sw.title=m?'Model: '+m:'Switch model'; }
 async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
@@ -2709,7 +2769,7 @@ async function boot(){
     const b=await api('/api/bootstrap');
     if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'Bootstrap response is incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
-    state.userName=b.user_name||'';
+    state.userName=b.user_name||''; state.commands=b.commands||[];
     setModelBadge(b.model);
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     renderModelMenu();
@@ -2766,55 +2826,141 @@ async function refreshChats(){
 }
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
-function renderModelMenu(){
-  const menu=$('#modelMenu'); const models=state.settings.models||[];
-  if(!models.length){ menu.innerHTML='<div class="mm-item">'+esc(state.settings.model||'No models available')+'</div>'; appendBrowseEntry(menu); return; }
-  menu.innerHTML=models.map(m=>'<button class="mm-item'+(m===state.settings.model?' active':'')+'" type="button" role="menuitemradio" aria-checked="'+(m===state.settings.model?'true':'false')+'" data-m="'+esc(m)+'">'+
-    '<span class="mm-tick" aria-hidden="true">'+(m===state.settings.model?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+esc(m)+'</button>').join('');
-  menu.querySelectorAll('.mm-item').forEach(it=>{ if(it.dataset.m) it.onclick=()=>switchModel(it.dataset.m); });
-  appendBrowseEntry(menu);
+// The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
+// and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
+const mm={catalog:null,seq:0,at:0,rows:[]};
+const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
+function fallbackCatalog(){
+  const by={local:[],openai:[],anthropic:[]};
+  (state.settings.models||[]).forEach(m=>{
+    const p=/^(openai|anthropic):/.exec(m);
+    by[p?p[1]:'local'].push({spec:m,name:modelLabel(m),owner:'',source:'',size:0,params:'',quant:''});
+  });
+  return {active:state.settings.model,effort:state.settings.effort||'',local_available:true,
+    groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
 }
-function appendBrowseEntry(menu){
-  menu.insertAdjacentHTML('beforeend','<div class="mm-sep" role="separator"></div><button class="mm-item mm-browse" type="button" role="menuitem"><span class="mm-tick" aria-hidden="true"><svg class="ico sm"><use href="#i-cube"/></svg></span>Browse and download models\u2026</button>');
-  menu.querySelector('.mm-browse').onclick=()=>openModels();
+async function loadModelCatalog(){
+  const seq=++mm.seq;
+  try{
+    const c=await api('/api/models/catalog');
+    if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
+    mm.catalog=c; setModelBadge(state.settings.model);
+    if(!$('#modelMenu').classList.contains('hidden')) renderModelMenu();
+  }catch(e){}
+}
+function modelMenuFilter(catalog,query){
+  const terms=(query||'').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if(!terms.length) return catalog.groups;
+  return catalog.groups.map(g=>({...g,models:g.models.filter(m=>{
+    const hay=[m.spec,m.name,m.owner,g.label,m.params,m.quant,m.source==='huggingface'?'hugging face':''].join(' ').toLowerCase();
+    return terms.every(t=>hay.includes(t));
+  })})).filter(g=>g.models.length);
+}
+function mmSize(n){ return n>=1e9?(n/1e9).toFixed(1)+' GB':n>=1e6?Math.round(n/1e6)+' MB':''; }
+function modelShortName(spec){
+  const groups=(mm.catalog&&mm.catalog.groups)||[];
+  for(const g of groups){ const hit=g.models.find(m=>m.spec===spec); if(hit) return hit.name; }
+  return modelLabel(spec);
+}
+function renderModelMenu(){
+  const list=$('#mmList'); if(!list) return;
+  const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value;
+  const groups=modelMenuFilter(catalog,query);
+  let html='', n=0;
+  if(catalog.local_available===false&&!query.trim()) html+='<div class="mm-note">Ollama isn’t running, so the models on this computer can’t be listed.</div>';
+  groups.forEach(g=>{
+    html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';
+    g.models.forEach(m=>{
+      const on=m.spec===active;
+      const sub=[m.owner,m.source==='huggingface'?'Hugging Face':''].filter(Boolean).join(' · ');
+      const meta=[m.params,m.quant,mmSize(m.size)].filter(Boolean).join(' · ');
+      html+='<button class="mm-item'+(on?' active':'')+'" type="button" role="option" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(m.spec)+'">'+
+        '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
+        '<span class="mm-text"><span class="mm-name">'+esc(m.name)+'</span>'+(sub?'<span class="mm-sub">'+esc(sub)+'</span>':'')+'</span>'+
+        (meta?'<span class="mm-meta">'+esc(meta)+'</span>':'')+'</button>';
+      n++;
+    });
+  });
+  if(!n) html+='<div class="mm-empty">'+(query.trim()?'No models match “'+esc(query.trim())+'”.':'No models yet. Download one, or add a provider.')+'</div>';
+  list.innerHTML=html;
+  mm.rows=[...list.querySelectorAll('.mm-item')];
+  mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
+  const current=mm.rows.findIndex(it=>it.dataset.m===active);
+  modelMenuMark(query.trim()||current<0?0:current,true);
+  stSetRadio($('#mmEffort'),catalog.effort||state.settings.effort||'');
+}
+function modelMenuMark(i,scroll){
+  if(!mm.rows.length){ mm.at=-1; $('#mmSearch').removeAttribute('aria-activedescendant'); return; }
+  mm.at=(i+mm.rows.length)%mm.rows.length;
+  mm.rows.forEach((it,k)=>it.classList.toggle('cursor',k===mm.at));
+  $('#mmSearch').setAttribute('aria-activedescendant',mm.rows[mm.at].id);
+  if(scroll) mm.rows[mm.at].scrollIntoView({block:'nearest'});
 }
 async function switchModel(m){
   if(!state.bootReady) return;
   closeModelMenu();
+  if(m===state.settings.model) return;
   try{
     const r=await api('/api/model',{model:m});
-    state.settings.model=r.model; setModelBadge(r.model); renderModelMenu();
-    addNote('Model switched to '+r.model); setConnectionState('online');
+    state.settings.model=r.model; if(mm.catalog) mm.catalog.active=r.model;
+    setModelBadge(r.model); renderModelMenu();
+    addNote('Model switched to '+modelShortName(r.model)); setConnectionState('online');
   }catch(e){ addNote(e.message||'The model could not be switched.',true); }
+}
+async function setMenuEffort(level){
+  const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
+  stSetRadio(group,level);
+  try{
+    const r=await api('/api/effort',{effort:level});
+    state.settings.effort=r.effort; if(mm.catalog) mm.catalog.effort=r.effort;
+  }catch(e){ stSetRadio(group,before); addNote(e.message||'Effort could not be changed.',true); }
+}
+function toggleModelMenu(){
+  const menu=$('#modelMenu'), opening=menu.classList.contains('hidden');
+  if(!opening){ closeModelMenu(); return; }
+  closeHeaderMenu();
+  $('#mmSearch').value='';
+  menu.classList.remove('hidden');
+  $('#modelSwitch').setAttribute('aria-expanded','true');
+  renderModelMenu();
+  loadModelCatalog();
+  requestAnimationFrame(()=>$('#mmSearch').focus());
 }
 function closeModelMenu(){
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
 }
-function toggleModelMenu(){
-  const menu=$('#modelMenu'), opening=menu.classList.contains('hidden');
-  menu.classList.toggle('hidden',!opening);
-  $('#modelSwitch').setAttribute('aria-expanded',opening?'true':'false');
-  if(opening) requestAnimationFrame(()=>menu.querySelector('.mm-item.active, .mm-item')?.focus());
-}
 $('#modelSwitch').onclick=e=>{ e.stopPropagation(); toggleModelMenu(); };
 $('#modelSwitch').addEventListener('keydown',e=>{
   if(e.target!==e.currentTarget) return;
-  if(e.key==='Enter'||e.key===' '||e.key==='ArrowDown'){
+  if(e.key==='ArrowDown'){
     e.preventDefault(); if($('#modelMenu').classList.contains('hidden')) toggleModelMenu();
   }
 });
 document.addEventListener('click',closeModelMenu);
 $('#modelMenu').onclick=e=>e.stopPropagation();
-$('#modelMenu').addEventListener('keydown',e=>{
-  const items=[...e.currentTarget.querySelectorAll('.mm-item[data-m], .mm-browse')]; if(!items.length) return;
-  const at=Math.max(0,items.indexOf(document.activeElement));
-  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
-    e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
-  } else if(e.key==='Home'){ e.preventDefault(); items[0].focus(); }
-  else if(e.key==='End'){ e.preventDefault(); items[items.length-1].focus(); }
-  else if(e.key==='Escape'){ e.preventDefault(); closeModelMenu(); $('#modelSwitch').focus(); }
+$('#mmSearch').addEventListener('input',renderModelMenu);
+$('#mmSearch').addEventListener('keydown',e=>{
+  if(e.isComposing) return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); modelMenuMark(mm.at+(e.key==='ArrowDown'?1:-1),true); }
+  else if(e.key==='Home'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(0,true); }
+  else if(e.key==='End'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(mm.rows.length-1,true); }
+  else if(e.key==='Enter'){ e.preventDefault(); const it=mm.rows[mm.at]; if(it) switchModel(it.dataset.m); }
 });
+$('#modelMenu').addEventListener('keydown',e=>{
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); $('#modelSwitch').focus(); }
+});
+$('#mmEffort').addEventListener('click',e=>{
+  const b=e.target.closest('[data-effort]'); if(b&&b.getAttribute('aria-checked')!=='true') setMenuEffort(b.dataset.effort);
+});
+$('#mmEffort').addEventListener('keydown',e=>{
+  if(e.key!=='ArrowRight'&&e.key!=='ArrowLeft') return;
+  const all=[...e.currentTarget.querySelectorAll('[data-effort]')], at=Math.max(0,all.indexOf(document.activeElement));
+  const next=all[(at+(e.key==='ArrowRight'?1:-1)+all.length)%all.length];
+  e.preventDefault(); next.focus(); setMenuEffort(next.dataset.effort);
+});
+$('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
+$('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models'); };
 
 // ---- COMPACT HEADER ACTIONS -------------------------------------------------
 function closeHeaderMenu(restoreFocus=false){
@@ -2912,55 +3058,6 @@ function syncWorkspaceMode(){ _syncWorkspacePane(); syncSidebarUI(); }
 if(WORKSPACE_OVERLAY_MEDIA.addEventListener) WORKSPACE_OVERLAY_MEDIA.addEventListener('change',syncWorkspaceMode);
 else WORKSPACE_OVERLAY_MEDIA.addListener(syncWorkspaceMode);
 window.addEventListener('resize',()=>requestAnimationFrame(clampHudWindows));
-function openSettings(){
-  if(!state.bootReady) return;
-  let returnFocus=document.activeElement;
-  if($('#headerMenu').contains(returnFocus)) returnFocus=$('#headerMenuBtn');
-  if(!SIDEBAR_MEDIA.matches&&$('#sessionsPanel').contains(returnFocus)) returnFocus=$('#logsBtn');
-  closeSessions(false,false);
-  const s=state.settings, sel=$('#setModel'); sel.innerHTML='';
-  (s.models&&s.models.length?s.models:[s.model]).forEach(m=>{
-    const o=document.createElement('option'); o.value=m; o.textContent=m; if(m===s.model) o.selected=true; sel.appendChild(o);
-  });
-  $('#setName').value=s.user_name||'';
-  $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature).toFixed(2);
-  $('#setStream').checked=!!s.stream; $('#setYolo').checked=!!s.yolo;
-  $('#setGwPort').value=s.gateway_port||8700;
-  $('#setGwAuto').checked=!!(s.gateway_auto_start!==false);
-  $('#setPanels').checked=!!(s.panels!==false);
-  $('#setProactive').checked=!!(s.proactive_enabled!==false);
-  $('#setDesktopNotifications').checked=!!(s.desktop_notifications!==false);
-  $('#setSysPrompt').value=s.system_prompt||'';
-  const status=$('#settingsStatus'); if(status){ status.textContent=''; status.classList.remove('error'); }
-  populateVoiceSelect();
-  openDialog('#settingsModal','#setModel',returnFocus);
-}
-function closeSettings(){ closeDialog('#settingsModal'); }
-async function saveSettings(){
-  const save=$('#saveSettings'), status=$('#settingsStatus');
-  save.disabled=true; save.textContent='Saving\u2026';
-  if(status){ status.textContent='Saving settings\u2026'; status.classList.remove('error'); }
-  state.voiceName=$('#setVoice').value||'';
-  try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(e){}
-  try{
-    state.settings=await api('/api/settings',{
-      model:$('#setModel').value, user_name:$('#setName').value, temperature:parseFloat($('#setTemp').value),
-      stream:$('#setStream').checked, yolo:$('#setYolo').checked,
-      gateway_port:parseInt($('#setGwPort').value)||8700,
-      gateway_auto_start:$('#setGwAuto').checked,
-      panels:$('#setPanels').checked,
-      proactive_enabled:$('#setProactive').checked,
-      desktop_notifications:$('#setDesktopNotifications').checked,
-      system_prompt:$('#setSysPrompt').value });
-    state.userName=state.settings.user_name||$('#setName').value.trim();
-    setModelBadge(state.settings.model); renderModelMenu(); setConnectionState('online'); closeSettings();
-  }catch(e){
-    if(status){ status.textContent=e.message||'Settings could not be saved. Try again.'; status.classList.add('error'); }
-  }finally{
-    save.disabled=false; save.textContent='Save changes';
-  }
-}
-
 // ---- VOICE OUT TOGGLE -------------------------------------------------------
 function toggleVoiceOut(){
   state.voiceOut=!state.voiceOut;
@@ -2969,6 +3066,7 @@ function toggleVoiceOut(){
   vb.setAttribute('aria-pressed', state.voiceOut?'true':'false');
   vb.title='Read replies aloud: '+(state.voiceOut?'on':'off');
   const stateLabel=$('#voiceOutState'); if(stateLabel) stateLabel.textContent=state.voiceOut?'On':'Off';
+  const pref=$('#prefVoiceOut'); if(pref) pref.checked=state.voiceOut;
   if(!state.voiceOut && window.speechSynthesis){ _speechRun++; speechSynthesis.cancel(); window.__jSpeak=false; }
   try{ localStorage.setItem('cagentic_voiceout', state.voiceOut?'1':'0'); }catch(e){}
 }
@@ -3242,7 +3340,7 @@ function desktopThemeChanged(dark){
 (function(){
   const kbd=document.getElementById('newChatKbd');
   const mac=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-  if(kbd&&mac) kbd.textContent='\u2318 K';
+  if(kbd) kbd.textContent=mac?'\u21e7 \u2318 O':'Ctrl \u21e7 O';
 })();
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme',t);
@@ -3255,6 +3353,7 @@ function applyTheme(t){
   }
   const stateLabel=$('#themeState');
   if(stateLabel) stateLabel.textContent=t==='auto'?'System':t.charAt(0).toUpperCase()+t.slice(1);
+  const tiles=document.querySelector('.theme-tiles'); if(tiles&&typeof stSetRadio==='function') stSetRadio(tiles,t);
   try{ localStorage.setItem('cagentic_theme',t); }catch(e){}
 }
 function cycleTheme(){
@@ -3283,7 +3382,12 @@ function submit(){
   send(outgoing.message,{displayText:typed,attachments:outgoing.attachments});
 }
 input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); });
-input.addEventListener('keydown', e=>{ if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit();} });
+input.addEventListener('keydown', e=>{
+  if(e.key!=='Enter'||e.isComposing) return;
+  // Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
+  const sends=prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey;
+  if(sends){ e.preventDefault(); submit(); }
+});
 sendBtn.onclick=submit;
 $('#stopBtn').onclick=abortGeneration;
 $('#micBtn').onclick=toggleMic;
@@ -3296,7 +3400,7 @@ $('#voiceOutBtn').onclick=()=>{ toggleVoiceOut(); closeHeaderMenu(true); };
 
 $('#closeSessionsBtn').onclick=()=>closeSessions(true);
 $('#sidebarNewChatBtn').onclick=newChat;
-$('#sidebarSettingsBtn').onclick=openSettings;
+$('#sidebarSettingsBtn').onclick=()=>openSettings();
 $('#newProjectModalClose').onclick=closeNewProjectModal;
 $('#newProjectCancel').onclick=closeNewProjectModal;
 $('#newProjectOk').onclick=async()=>{
@@ -3308,18 +3412,16 @@ $('#newProjectOk').onclick=async()=>{
 $('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#newProjectOk').click(); });
 $('#backdrop').onclick=()=>{closeSessions();};
 $('#closeSettings').onclick=closeSettings;
-$('#cancelSettings').onclick=closeSettings;
-$('#saveSettings').onclick=saveSettings;
-$('#setTemp').addEventListener('input',e=>{$('#tempVal').textContent=(+e.target.value).toFixed(2);});
 $('#settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal')closeSettings();});
 document.addEventListener('keydown',e=>{
   // Dialogs own the keyboard while open; global chat shortcuts must not
   // create a conversation or open another surface behind the modal.
   if(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open')) return;
   if(_visibleDialog()&&e.key!=='Escape') return;
-  if((e.ctrlKey||e.metaKey)&&e.key==='k'){ e.preventDefault(); newChat(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='m'){ e.preventDefault(); toggleMic(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.key==='s'){ e.preventDefault(); openSettings(); return; }
+  if((e.ctrlKey||e.metaKey)&&(e.key==='s'||e.key===',')){ e.preventDefault(); openSettings(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='f'){ e.preventDefault(); openSessions(); $('#chatSearch').focus(); return; }
   if(e.key==='Escape'){
     // Stop takes priority: mid-generation, Escape should mean "stop", which is
@@ -3330,6 +3432,7 @@ document.addEventListener('keydown',e=>{
     else if(!$('#renameModal').classList.contains('hidden')) closeRename();
     else if(!$('#projectModal').classList.contains('hidden')) closeProjectPicker();
     else if(!$('#projConfigModal').classList.contains('hidden')) closeProjectConfig();
+    else if(!$('#paletteModal').classList.contains('hidden')) closePalette();
     else if(!$('#settingsModal').classList.contains('hidden')) closeSettings();
     else if(!$('#modelsModal').classList.contains('hidden')) closeModels();
     else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
@@ -3338,6 +3441,490 @@ document.addEventListener('keydown',e=>{
     else closeModelMenu();
   }
 });
+
+// ---- SETTINGS -----------------------------------------------------------------
+// Sections on the left, one pane at a time, and no Save button: each control
+// applies as it changes and the header says "Saved". The one-form dialog this
+// replaces sent every field on Save, so a single rejected value (a bad port)
+// held back the nine that were fine.
+const ST_PANES={general:'General',appearance:'Appearance',personalization:'Personalization',models:'Models',
+  tools:'Tools',voice:'Voice',notifications:'Notifications',devices:'Devices',shortcuts:'Shortcuts',data:'Data',about:'About'};
+let _stPane='general', _stStatusTimer=null, _stPairTimer=null;
+function stStatus(text,isErr){
+  const el=$('#settingsStatus'); if(!el) return;
+  clearTimeout(_stStatusTimer);
+  el.textContent=text||''; el.classList.toggle('error',!!isErr);
+  if(text&&!isErr) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
+}
+function stSelectPane(name,{focus=false}={}){
+  if(!ST_PANES[name]) name='general';
+  _stPane=name;
+  document.querySelectorAll('.st-tab').forEach(t=>{
+    const on=t.dataset.pane===name;
+    t.classList.toggle('active',on); t.setAttribute('aria-selected',on?'true':'false'); t.tabIndex=on?0:-1;
+    if(on&&focus) t.focus();
+  });
+  document.querySelectorAll('.st-pane').forEach(p=>{ p.hidden=p.dataset.pane!==name; });
+  $('#stPaneTitle').textContent=ST_PANES[name];
+  $('#stBody').scrollTop=0;
+  try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
+}
+// One request per change. On failure the control goes back to what the gateway
+// last confirmed, so the page never shows a value that was not saved.
+async function saveSetting(patch){
+  stStatus('Saving…');
+  try{
+    state.settings=await api('/api/settings',patch);
+    stAfterSave(); stStatus('Saved'); setConnectionState('online');
+    return true;
+  }catch(e){
+    stStatus(e.message||'Settings could not be saved. Try again.',true);
+    try{ state.settings=await api('/api/settings'); }catch(_){}
+    stFill();
+    return false;
+  }
+}
+function stAfterSave(){
+  const s=state.settings;
+  state.userName=s.user_name||'';
+  setModelBadge(s.model); renderModelMenu();
+  const title=document.querySelector('.j-empty-title');
+  if(title){ const who=state.userName.trim().split(/\s+/)[0]; title.textContent='What should we work on'+(who?', '+who:'')+'?'; }
+  stFill();
+}
+function stSetRadio(group,value){
+  group.querySelectorAll('[role="radio"]').forEach(b=>{
+    const on=b.dataset.value===String(value);
+    b.setAttribute('aria-checked',on?'true':'false'); b.tabIndex=on?0:-1;
+  });
+  if(!group.querySelector('[role="radio"][tabindex="0"]')){ const first=group.querySelector('[role="radio"]'); if(first) first.tabIndex=0; }
+}
+// Fill every control from what is known. Skips the field being typed in, so a
+// save triggered elsewhere cannot overwrite a half-written name or prompt.
+function stFill(){
+  const s=state.settings||{}, active=document.activeElement;
+  const set=(id,value)=>{ const el=$('#'+id); if(el&&el!==active) el.value=value; };
+  const check=(id,on)=>{ const el=$('#'+id); if(el) el.checked=!!on; };
+  set('setName',s.user_name||'');
+  const sel=$('#setModel');
+  if(sel&&sel!==active){
+    sel.innerHTML='';
+    (s.models&&s.models.length?s.models:[s.model]).forEach(m=>{
+      const o=document.createElement('option'); o.value=m; o.textContent=modelLabel(m); if(m===s.model) o.selected=true; sel.appendChild(o);
+    });
+  }
+  if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
+  check('setStream',s.stream); check('setYolo',s.yolo);
+  check('setPanels',s.panels!==false);
+  check('setProactive',s.proactive_enabled!==false);
+  check('setDesktopNotifications',s.desktop_notifications!==false);
+  set('setGwPort',s.gateway_port||8700);
+  set('setSysPrompt',s.system_prompt||''); stPromptCount();
+  check('setLan',s.lan);
+  document.querySelectorAll('#settingsModal [role="radiogroup"][data-setting]').forEach(g=>stSetRadio(g,s[g.dataset.setting]||'default'));
+  document.querySelectorAll('#settingsModal [role="radiogroup"][data-pref]').forEach(g=>{
+    stSetRadio(g,g.dataset.pref==='theme'?(document.documentElement.dataset.theme||'auto'):prefs[g.dataset.pref]);
+  });
+  document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{ c.checked=!!prefs[c.dataset.pref]; });
+  check('prefVoiceOut',state.voiceOut);
+  $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
+  $('#stVersion').textContent=s.version||'--';
+  // Network access is read once, when the app starts listening.
+  const pending=!!s.lan!==!!s.lan_active;
+  $('#stLanHint').textContent=pending
+    ? 'Quit and reopen Cagentic to '+(s.lan?'start':'stop')+' listening on your network.'
+    : 'Lets a phone on the same Wi-Fi reach Cagentic. Every device still has to pair with a code.';
+  $('#stLanHint').classList.toggle('pending',pending);
+  $('#stLanAddressRow').hidden=!s.lan_active;
+  $('#stLanAddress').textContent=s.lan_url||'';
+  $('#stPairBtn').disabled=!s.lan_active;
+  if(!_stPairTimer) $('#stPairHint').textContent=s.lan_active
+    ? 'Shows a one-time code to enter on the device.'
+    : 'Turn on network access above and restart Cagentic first.';
+  stRenderProviders(); stRenderToolGroups();
+}
+function stPromptCount(){
+  const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
+  out.textContent=ta.value.length?ta.value.length.toLocaleString()+' / 8,000':'';
+}
+function stRenderProviders(){
+  const info=(state.settings&&state.settings.providers)||{};
+  document.querySelectorAll('.st-provider').forEach(card=>{
+    const name=card.dataset.provider, p=info[name]||{};
+    const stateEl=card.querySelector('.st-provider-state'), dot=card.querySelector('.st-dot');
+    const count=p.models?p.models+' model'+(p.models===1?'':'s'):'';
+    let label, on, saved=false;
+    if(name==='ollama'){
+      on=p.models>0; label=on?count:'No models found';
+      const host=$('#setOllamaHost');
+      if(host!==document.activeElement) host.value=p.host||'';
+      host.disabled=!!p.host_from_env;
+      card.querySelector('[data-act="save-host"]').disabled=!!p.host_from_env;
+      if(p.host_from_env) label+=' · set by OLLAMA_HOST';
+    } else {
+      // A saved key that lists no models is most often a wrong key, so it does not
+      // get the green dot a working one does.
+      saved=!!p.configured; on=saved&&p.models>0;
+      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count)
+        :'Key saved, but no models came back. Check the key.';
+      const key=card.querySelector('input[type="password"]');
+      key.placeholder=p.from_env?'Set by an environment variable':(saved?'Enter a new key to replace it':(name==='openai'?'sk-...':'sk-ant-...'));
+      key.disabled=!!p.from_env;
+      card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
+      const remove=card.querySelector('[data-act="remove-key"]');
+      remove.hidden=!saved||!!p.from_env;
+      if(name==='openai'){ const base=$('#setOpenaiBase'); if(base!==document.activeElement) base.value=p.base_url||''; }
+    }
+    stateEl.textContent=label; dot.classList.toggle('on',!!on);
+  });
+}
+function stRenderToolGroups(){
+  const host=$('#stToolGroups'); if(!host) return;
+  const groups=(state.settings&&state.settings.tool_groups)||[];
+  host.innerHTML=groups.map(g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+
+    '<span class="st-tag">'+g.tools+' tool'+(g.tools===1?'':'s')+'</span></label>'+(g.hint?'<small>'+esc(g.hint)+'</small>':'')+'</div>'+
+    '<label class="toggle"><input id="tg-'+esc(g.name)+'" type="checkbox" data-group="'+esc(g.name)+'"'+(g.enabled?' checked':'')+' /><span></span></label></div>').join('');
+  host.querySelectorAll('input[data-group]').forEach(c=>{
+    c.onchange=()=>saveSetting({tool_groups:{[c.dataset.group]:c.checked}});
+  });
+}
+const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
+const MOD_KEY=IS_MAC?'⌘':'Ctrl';
+document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
+function stRenderKeys(){
+  const send=prefs.sendKey==='mod';
+  const keys=[
+    ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
+    ['New line',send?['Enter']:['Shift','Enter']],
+    ['Stop a response',['Esc']],
+    ['Search and commands',[MOD_KEY,'K']],
+    ['New chat',[MOD_KEY,'Shift','O']],
+    ['Search chats in the sidebar',[MOD_KEY,'F']],
+    ['Open settings',[MOD_KEY,',']],
+    ['Voice input',[MOD_KEY,'M']],
+    ['Edit your last message',['hover it, then Edit']],
+    ['Close a dialog or menu',['Esc']],
+  ];
+  $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+
+    '<span class="st-combo">'+combo.map(k=>k.length>6?'<span class="st-combo-text">'+esc(k)+'</span>':'<kbd>'+esc(k)+'</kbd>').join('')+'</span></div>').join('');
+  document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
+}
+function openSettings(pane){
+  if(!state.bootReady) return;
+  let returnFocus=document.activeElement;
+  if($('#headerMenu').contains(returnFocus)) returnFocus=$('#headerMenuBtn');
+  if(!SIDEBAR_MEDIA.matches&&$('#sessionsPanel').contains(returnFocus)) returnFocus=$('#logsBtn');
+  closeSessions(false,false);
+  let remembered='general';
+  try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
+  stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill();
+  stSelectPane(typeof pane==='string'?pane:remembered);
+  openDialog('#settingsModal','.st-tab.active',returnFocus);
+  // Providers and model counts change outside this page (a download finishing,
+  // Ollama starting), so ask again rather than showing what boot saw.
+  api('/api/settings').then(s=>{ state.settings=s; stFill(); }).catch(()=>{});
+}
+function closeSettings(){
+  // A prompt still inside its typing pause is saved rather than dropped.
+  if(_stPromptTimer){ clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:$('#setSysPrompt').value}); }
+  closeDialog('#settingsModal');
+}
+function stDesktopFill(){
+  const api_=IS_DESKTOP&&window.pywebview&&window.pywebview.api;
+  const group=$('#stDesktopGeneral');
+  if(!api_||!api_.autostart){ if(group) group.hidden=true; return; }
+  api_.autostart().then(r=>{
+    group.hidden=!(r&&r.supported);
+    $('#setAutostart').checked=!!(r&&r.enabled);
+  }).catch(()=>{ group.hidden=true; });
+}
+
+// -- wiring --
+document.querySelectorAll('.st-tab').forEach(t=>{ t.onclick=()=>stSelectPane(t.dataset.pane); });
+$('.st-tabs').addEventListener('keydown',e=>{
+  const tabs=[...document.querySelectorAll('.st-tab')], at=tabs.findIndex(t=>t.dataset.pane===_stPane);
+  let next=-1;
+  if(e.key==='ArrowDown'||e.key==='ArrowRight') next=(at+1)%tabs.length;
+  else if(e.key==='ArrowUp'||e.key==='ArrowLeft') next=(at-1+tabs.length)%tabs.length;
+  else if(e.key==='Home') next=0; else if(e.key==='End') next=tabs.length-1;
+  if(next<0) return;
+  e.preventDefault(); stSelectPane(tabs[next].dataset.pane,{focus:true});
+});
+// Segmented controls and the theme tiles are radio groups: click or arrow keys.
+function stPickRadio(group,value){
+  stSetRadio(group,value);
+  if(group.dataset.pref==='theme') applyTheme(value);
+  else if(group.dataset.pref){ setPref(group.dataset.pref,value); if(group.dataset.pref==='sendKey') stRenderKeys(); }
+  else if(group.dataset.setting) saveSetting({[group.dataset.setting]:value});
+}
+document.querySelectorAll('#settingsModal [role="radiogroup"]').forEach(group=>{
+  group.addEventListener('click',e=>{
+    const b=e.target.closest('[role="radio"]'); if(b&&group.contains(b)) stPickRadio(group,b.dataset.value);
+  });
+  group.addEventListener('keydown',e=>{
+    const items=[...group.querySelectorAll('[role="radio"]')], at=items.indexOf(document.activeElement);
+    if(at<0) return;
+    let next=-1;
+    if(e.key==='ArrowRight'||e.key==='ArrowDown') next=(at+1)%items.length;
+    else if(e.key==='ArrowLeft'||e.key==='ArrowUp') next=(at-1+items.length)%items.length;
+    if(next<0) return;
+    e.preventDefault(); e.stopPropagation(); stPickRadio(group,items[next].dataset.value); items[next].focus();
+  });
+});
+document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{
+  c.onchange=()=>setPref(c.dataset.pref,c.checked);
+});
+document.querySelectorAll('#settingsModal input[type="checkbox"][data-setting]').forEach(c=>{
+  c.onchange=()=>saveSetting({[c.dataset.setting]:c.checked});
+});
+$('#setName').addEventListener('change',e=>saveSetting({user_name:e.target.value}));
+$('#setModel').addEventListener('change',e=>saveSetting({model:e.target.value}));
+$('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target.value).toFixed(2); });
+$('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));
+$('#setGwPort').addEventListener('change',e=>{
+  const port=parseInt(e.target.value,10);
+  if(!(port>=1&&port<=65535)){ stStatus('The port must be a number from 1 to 65535.',true); stFill(); return; }
+  saveSetting({gateway_port:port});
+});
+// Custom instructions save themselves after a pause in typing, and on leaving the field.
+let _stPromptTimer=null;
+$('#setSysPrompt').addEventListener('input',e=>{
+  stPromptCount(); clearTimeout(_stPromptTimer);
+  _stPromptTimer=setTimeout(()=>{ _stPromptTimer=null; saveSetting({system_prompt:e.target.value}); },900);
+});
+$('#setSysPrompt').addEventListener('blur',e=>{
+  if(!_stPromptTimer) return;
+  clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:e.target.value});
+});
+$('#stProviders').addEventListener('click',async e=>{
+  const btn=e.target.closest('button[data-act]'); if(!btn) return;
+  const card=btn.closest('.st-provider'), provider=card.dataset.provider, act=btn.dataset.act;
+  const key=card.querySelector('input[type="password"]');
+  let patch=null;
+  if(act==='save-host') patch={ollama_host:$('#setOllamaHost').value.trim()};
+  else if(act==='save-base') patch={openai_base_url:$('#setOpenaiBase').value.trim()};
+  else if(act==='save-key'){
+    if(!key.value.trim()){ key.focus(); stStatus('Paste the key first.',true); return; }
+    patch={[provider+'_api_key']:key.value.trim()};
+  } else if(act==='remove-key') patch={[provider+'_api_key']:''};
+  if(!patch) return;
+  btn.disabled=true;
+  const ok=await saveSetting(patch);
+  btn.disabled=false;
+  // Clear the field either way: a key is never left sitting in the page.
+  if(key&&(act==='save-key'||act==='remove-key')) key.value='';
+  if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
+});
+$('#stProviders').addEventListener('keydown',e=>{
+  if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
+  e.preventDefault();
+  const row=e.target.closest('.st-inline'); const btn=row&&row.querySelector('button[data-act]'); if(btn) btn.click();
+});
+$('#stBrowseModels').onclick=()=>{ closeSettings(); openModels(); };
+$('#prefVoiceOut').onchange=()=>toggleVoiceOut();
+$('#setVoice').addEventListener('change',e=>{
+  state.voiceName=e.target.value||'';
+  try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(_){}
+});
+$('#stVoiceTest').onclick=()=>speak('This is how Cagentic sounds when it reads a reply aloud.');
+$('#setAutostart').onchange=e=>{
+  const api_=window.pywebview&&window.pywebview.api; if(!api_||!api_.set_autostart) return;
+  api_.set_autostart(e.target.checked).then(r=>{ e.target.checked=!!(r&&r.enabled); stStatus('Saved'); })
+    .catch(()=>stStatus('That could not be changed.',true));
+};
+$('#stOpenData').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_data_folder) a.open_data_folder(); };
+$('#stOpenLogs').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_logs) a.open_logs(); };
+// Pairing: a one-time code, shown with the time it has left.
+function stPairStop(){
+  clearInterval(_stPairTimer); _stPairTimer=null;
+  $('#stPair').classList.add('hidden'); $('#stPairBtn').classList.remove('hidden');
+}
+$('#stPairBtn').onclick=async()=>{
+  try{
+    const r=await api('/api/pair/open',{});
+    let left=+r.expires_in||120;
+    $('#stPairCode').textContent=String(r.code||'').replace(/(\d{3})(\d{3})/,'$1 $2');
+    $('#stPair').classList.remove('hidden'); $('#stPairBtn').classList.add('hidden');
+    $('#stPairHint').textContent='On the device, choose "'+(r.name||'this computer')+'" and enter the code.';
+    const tick=()=>{
+      if(left<=0){ stPairStop(); stFill(); return; }
+      $('#stPairLeft').textContent='Expires in '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'); left--;
+    };
+    clearInterval(_stPairTimer); tick(); _stPairTimer=setInterval(tick,1000);
+  }catch(e){ stStatus(e.message||'Pairing could not be started.',true); }
+};
+$('#stPairCancel').onclick=async()=>{ try{ await api('/api/pair/cancel',{}); }catch(e){} stPairStop(); stFill(); };
+$('#stExport').onclick=async()=>{
+  const btn=$('#stExport'); btn.disabled=true;
+  try{
+    const data=await api('/api/chats/export');
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+    a.download='cagentic-chats-'+new Date().toISOString().slice(0,10)+'.json';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+    const n=(data.chats||[]).length; stStatus('Exported '+n+' chat'+(n===1?'':'s'));
+  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  btn.disabled=false;
+};
+$('#stDeleteAll').onclick=()=>{
+  const n=state.chats.length;
+  showConfirm('Delete all '+n+' chat'+(n===1?'':'s')+'? Projects are kept, but every conversation is removed from this computer. This can\'t be undone.',async()=>{
+    try{
+      const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
+      state.chats=r.chats||[]; state.projects=r.projects||state.projects;
+      clearViewport(); setCurrent(current); renderSessions();
+      stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
+    }catch(e){ stStatus(e.message||'The chats could not be deleted.',true); }
+  });
+};
+
+// ---- COMMAND PALETTE ----------------------------------------------------------
+// Ctrl/Cmd+K: one box that finds a chat, switches model, or runs an action.
+// Titles match instantly from what the sidebar already holds; message text is
+// searched on the gateway after a short pause and merged in below.
+const pal={items:[],at:0,timer:null,seq:0};
+function paletteActions(){
+  const chosen=document.documentElement.dataset.theme||'auto';
+  const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
+  const acts=[
+    {icon:'i-plus',label:'New chat',hint:MOD_KEY+' ⇧ O',run:()=>newChat()},
+    {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
+    {icon:'i-cube',label:'Browse and download models',run:()=>openModels()},
+    {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
+    {icon:'i-sidebar',label:'Toggle sidebar',run:()=>toggleSessions()},
+    {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
+    {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',run:()=>toggleVoiceOut()},
+    {icon:'i-keyboard',label:'Keyboard shortcuts',run:()=>openSettings('shortcuts')},
+    {icon:'i-theme',label:'Appearance settings',run:()=>openSettings('appearance')},
+    {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
+  ];
+  (state.settings.models||[]).forEach(m=>{
+    if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelLabel(m),group:'Models',run:()=>switchModel(m)});
+  });
+  return acts.map(a=>({group:'Actions',...a}));
+}
+function paletteCompute(q,found){
+  const needle=q.trim().toLowerCase();
+  const hit=text=>!needle||String(text).toLowerCase().includes(needle);
+  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0))
+    .filter(c=>hit(plainTitle(c.title))).slice(0,needle?8:5)
+    .map(c=>({group:needle?'Chats':'Recent chats',icon:'i-chat',label:plainTitle(c.title),hint:chatDateBucket(c.updated_at),run:()=>loadChat(c.id)}));
+  const known=new Set(state.chats.filter(c=>hit(plainTitle(c.title))).map(c=>c.id));
+  const inText=(found||[]).filter(r=>!known.has(r.id)).slice(0,6)
+    .map(r=>({group:'In messages',icon:'i-search',label:plainTitle(r.title),sub:r.snippet||'',run:()=>loadChat(r.id)}));
+  const actions=paletteActions().filter(a=>hit(a.label));
+  // With nothing typed the actions lead, since that is what Ctrl+K is reached for
+  // first; once there is a query, the chats it names come first.
+  return needle?[...chats,...inText,...actions]:[...actions.filter(a=>a.group==='Actions').slice(0,5),...chats];
+}
+function paletteRender(){
+  const list=$('#paletteList'), q=$('#paletteInput').value;
+  if(!pal.items.length){
+    list.innerHTML='<div class="pal-empty">Nothing matches “'+esc(q.trim())+'”</div>'; return;
+  }
+  pal.at=Math.max(0,Math.min(pal.at,pal.items.length-1));
+  let group='', html='';
+  pal.items.forEach((it,i)=>{
+    if(it.group!==group){ group=it.group; html+='<div class="pal-group">'+esc(group)+'</div>'; }
+    html+='<button class="pal-item'+(i===pal.at?' active':'')+'" type="button" role="option" id="pal-'+i+'" aria-selected="'+(i===pal.at)+'" data-i="'+i+'">'+
+      '<svg class="ico sm" aria-hidden="true"><use href="#'+it.icon+'"/></svg>'+
+      '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,q.trim())+'</span>'+
+      (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,q.trim())+'</span>':'')+'</span>'+
+      (it.hint?'<span class="pal-hint">'+esc(it.hint)+'</span>':'')+'</button>';
+  });
+  list.innerHTML=html;
+  $('#paletteInput').setAttribute('aria-activedescendant','pal-'+pal.at);
+  const active=list.querySelector('.pal-item.active'); if(active) active.scrollIntoView({block:'nearest'});
+}
+function paletteUpdate(){
+  const q=$('#paletteInput').value, seq=++pal.seq;
+  pal.items=paletteCompute(q); pal.at=0; paletteRender();
+  clearTimeout(pal.timer);
+  if(q.trim().length<2) return;
+  pal.timer=setTimeout(async()=>{
+    try{
+      const r=await api('/api/chats/search',{query:q.trim()});
+      if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
+      const keep=pal.at; pal.items=paletteCompute(q,r.results||[]); pal.at=keep; paletteRender();
+    }catch(e){}
+  },220);
+}
+function openPalette(){
+  if(!state.bootReady||!$('#paletteModal').classList.contains('hidden')) return;
+  $('#paletteInput').value='';
+  openDialog('#paletteModal','#paletteInput');
+  paletteUpdate();
+}
+function closePalette(){ clearTimeout(pal.timer); pal.seq++; closeDialog('#paletteModal'); }
+function paletteRun(i){
+  const it=pal.items[i]; if(!it) return;
+  closePalette();
+  // After the dialog has closed and handed focus back, so an action that opens
+  // its own dialog (settings, the model browser) is not fighting that.
+  setTimeout(()=>it.run(),0);
+}
+$('#paletteInput').addEventListener('input',paletteUpdate);
+$('#paletteInput').addEventListener('keydown',e=>{
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault(); if(!pal.items.length) return;
+    pal.at=(pal.at+(e.key==='ArrowDown'?1:-1)+pal.items.length)%pal.items.length; paletteRender();
+  } else if(e.key==='Enter'){ e.preventDefault(); paletteRun(pal.at); }
+  else if(e.key==='Tab'){ e.preventDefault(); }
+});
+$('#paletteList').addEventListener('click',e=>{ const b=e.target.closest('.pal-item'); if(b) paletteRun(+b.dataset.i); });
+$('#paletteList').addEventListener('mousemove',e=>{
+  const b=e.target.closest('.pal-item'); if(!b||+b.dataset.i===pal.at) return;
+  pal.at=+b.dataset.i;
+  $('#paletteList').querySelectorAll('.pal-item').forEach(x=>{ const on=x===b; x.classList.toggle('active',on); x.setAttribute('aria-selected',on); });
+});
+$('#paletteModal').addEventListener('click',e=>{ if(e.target.id==='paletteModal') closePalette(); });
+$('#sidebarPaletteBtn').onclick=()=>openPalette();
+
+// ---- SLASH COMMANDS -----------------------------------------------------------
+// Typing "/" lists what the gateway accepts, so the commands are discoverable
+// instead of something you had to read /help to learn. The list comes from the
+// gateway's own catalogue (GATEWAY_COMMANDS), so it cannot drift from it.
+const slash={items:[],at:0};
+function slashClose(){ slash.items=[]; $('#slashMenu').classList.add('hidden'); input.removeAttribute('aria-activedescendant'); }
+function slashUpdate(){
+  const m=/^\/([a-z]*)$/i.exec(input.value);
+  if(!m||!(state.commands||[]).length){ slashClose(); return; }
+  const typed=m[1].toLowerCase();
+  slash.items=state.commands.filter(c=>c.name.startsWith(typed));
+  if(!slash.items.length){ slashClose(); return; }
+  slash.at=Math.min(slash.at,slash.items.length-1);
+  const menu=$('#slashMenu');
+  menu.innerHTML=slash.items.map((c,i)=>'<button class="slash-item'+(i===slash.at?' active':'')+'" type="button" role="option" id="slash-'+i+'" aria-selected="'+(i===slash.at)+'" data-i="'+i+'">'+
+    '<span class="slash-name">/'+esc(c.name)+(c.args?' <span class="slash-args">'+esc(c.args)+'</span>':'')+'</span>'+
+    '<span class="slash-hint">'+esc(c.hint)+'</span></button>').join('');
+  menu.classList.remove('hidden');
+  input.setAttribute('aria-activedescendant','slash-'+slash.at);
+  const active=menu.querySelector('.slash-item.active'); if(active) active.scrollIntoView({block:'nearest'});
+}
+function slashPick(i){
+  const c=slash.items[i]; if(!c) return;
+  // A command with arguments is completed and left for the rest to be typed;
+  // one without is ready to send.
+  input.value='/'+c.name+(c.args?' ':'');
+  slashClose(); autoGrow(); syncComposerState(); input.focus();
+}
+input.addEventListener('input',()=>{ slash.at=0; slashUpdate(); });
+input.addEventListener('blur',()=>setTimeout(slashClose,120));
+// Capture phase, so the menu takes Enter and the arrows before the composer's
+// own handler treats Enter as "send".
+input.addEventListener('keydown',e=>{
+  if(!slash.items.length) return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault(); e.stopImmediatePropagation();
+    slash.at=(slash.at+(e.key==='ArrowDown'?1:-1)+slash.items.length)%slash.items.length; slashUpdate();
+  } else if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey)){
+    const c=slash.items[slash.at];
+    // Enter on a fully typed, argument-free command just sends it.
+    if(e.key==='Enter'&&c&&!c.args&&input.value==='/'+c.name){ slashClose(); return; }
+    e.preventDefault(); e.stopImmediatePropagation(); slashPick(slash.at);
+  } else if(e.key==='Escape'){ e.preventDefault(); e.stopImmediatePropagation(); slashClose(); }
+},true);
+$('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.slash-item'); if(b){ e.preventDefault(); slashPick(+b.dataset.i); } });
 
 // ---- MODEL BROWSER ----------------------------------------------------------
 // LM Studio-style discovery inside the app: live Hugging Face search (GGUF

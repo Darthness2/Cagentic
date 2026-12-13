@@ -325,6 +325,13 @@ before when only one of them did.
 - **New web slash command** — `gateway.GATEWAY_COMMANDS`, `Gateway._handle_cmd()`,
   and the command-matrix tests. Don't add a web command when an existing chat
   control is the clearer interaction.
+- **New setting** — a field in `Gateway.get_settings()`, a branch in
+  `update_settings()` that accepts it *alone* (each control posts only its own
+  field; there is no Save button), a row in the right `st-pane` of `index.html`
+  with `data-setting="<field>"`, and a case in `tests/test_settings_system.py`.
+  Looks-only choices (text size, width, send key) are per-device instead:
+  `PREF_DEFAULTS` in `app.js`, a `data-*` attribute set by `applyPrefs()`, and a
+  `:root[data-…]` rule in `app.css`. A secret is stored and never sent back.
 - **New provider capability** — every client in `providers.py` exposes the same
   four methods; adding a fifth means adding it to all three.
 - **New persisted subsystem** — SQLite-only via `storage.py` with its own
