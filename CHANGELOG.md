@@ -15,7 +15,7 @@ restart** (no pop-up). The installer is downloaded, its SHA-256 and size are
 checked against an Ed25519 signature made with a key held only as a GitHub
 secret (`cagentic/ed25519.py`, pure Python, so no new dependency), and only then
 run silently; it waits for the app to exit and reopens it. A failed background
-check stays silent; a manual one (tray: **Check for updates**) explains itself.
+check stays silent; a manual one (tray, or Settings → Updates) explains itself.
 Releases now need `packaging/release/notes/<version>.md`, which becomes the
 release body and the card's "What's new"; `packaging/release/README.md` is the
 release checklist. `CAGENTIC_FAKE_UPDATE=1` shows the card without a release.

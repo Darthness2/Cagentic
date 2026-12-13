@@ -336,6 +336,9 @@ def test_the_update_card_ships():
     assert desktop._asset_path("update.js").is_file()
     text = desktop._asset_path("update.js").read_text(encoding="utf-8")
     assert "Update and restart" in text and "Restarting to finish" in text
+    assert "#settingsModal .modal-body" in text  # the Settings "Updates" row
+    page = (ROOT / "cagentic" / "gateway_assets" / "index.html").read_text(encoding="utf-8")
+    assert 'id="settingsModal"' in page and 'class="modal-body"' in page
 
 
 def test_the_installer_waits_for_the_app_and_reopens_it():

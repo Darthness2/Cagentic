@@ -6,7 +6,8 @@
  * so it takes on whatever theme the page is in without a stylesheet of its own to keep in step.
  *
  * Python drives it through window.cagenticUpdate.render(state); buttons call back through
- * window.pywebview.api. Same states and wording as AnyGear's updater.
+ * window.pywebview.api. Same states and wording as AnyGear's updater. The same state also
+ * drives an "Updates" row added to the Settings dialog.
  */
 (function () {
   'use strict';
@@ -69,7 +70,65 @@
     return el;
   }
 
+  // The Settings "Updates" row (AnyGear's Settings > Updates): the version, where the update
+  // stands, and the one action that fits. Added here rather than in index.html for the same
+  // reason as the card: a browser tab on the gateway has nothing to update.
+  function settingsRow(s) {
+    var body = document.querySelector('#settingsModal .modal-body');
+    if (!body) return;
+    var row = document.getElementById('cu-settings');
+    if (!row) {
+      row = document.createElement('div');
+      row.id = 'cu-settings';
+      var divider = document.createElement('hr');
+      divider.className = 'settings-divider';
+      row.appendChild(divider);
+      row.appendChild(text('div', 'section-label', 'Updates'));
+      var field = document.createElement('div');
+      field.className = 'field row';
+      var label = text('span', 'field-label', '');
+      label.id = 'cu-settings-text';
+      var btn = text('button', 'btn-ghost', '');
+      btn.id = 'cu-settings-btn';
+      btn.type = 'button';
+      field.appendChild(label);
+      field.appendChild(btn);
+      row.appendChild(field);
+      var hint = text('div', 'field-hint', 'Cagentic checks for a new version when it opens and every six hours.');
+      row.appendChild(hint);
+      body.appendChild(row);
+    }
+    var step = (s && s.step) || 'idle';
+    var label2 = document.getElementById('cu-settings-text');
+    var btn2 = document.getElementById('cu-settings-btn');
+    var version = 'Cagentic ' + ((s && s.current) || '');
+    var status = {
+      checking: ' · checking…',
+      current: ' · up to date',
+      available: ' · ' + (s && s.version) + ' is available',
+      downloading: ' · downloading ' + (s && s.version) + '…',
+      restarting: ' · restarting to finish…',
+      error: ' · couldn’t update'
+    }[step] || '';
+    label2.textContent = version + status;
+    var busy = step === 'checking' || step === 'downloading' || step === 'restarting';
+    btn2.disabled = busy;
+    // Primary only when there is something to install, as AnyGear's Settings row does.
+    btn2.className = step === 'available' ? 'btn-primary' : 'btn-ghost';
+    if (step === 'available' && s.can_install) {
+      btn2.textContent = 'Update and restart';
+      btn2.onclick = function () { call('install_update'); };
+    } else if (step === 'available') {
+      btn2.textContent = 'Get the update';
+      btn2.onclick = function () { call('open_release_notes'); };
+    } else {
+      btn2.textContent = step === 'error' ? 'Try again' : 'Check for updates';
+      btn2.onclick = function () { call('check_for_updates'); };
+    }
+  }
+
   function render(s) {
+    try { settingsRow(s); } catch (e) { /* the card matters more than the row */ }
     clearTimeout(hideTimer);
     var step = s && s.step;
     if (!step || step === 'idle') { remove(); return; }

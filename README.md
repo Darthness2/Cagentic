@@ -129,8 +129,8 @@ The installed Windows app updates itself. It checks GitHub for a new release
 when it opens and every six hours; when there is one, a card in the corner says
 **Cagentic 0.2.0 is available** with an **Update and restart** button, which
 downloads the installer, checks it, installs it with only a progress bar and
-reopens Cagentic. **Later** hides the card until the next version, and the tray
-menu has **Check for updates**. The installer isn't code-signed, so each release
+reopens Cagentic. **Later** hides the card until the next version; Settings →
+Updates and the tray menu both have **Check for updates**. The installer isn't code-signed, so each release
 is signed with the project's own key instead, and the app runs nothing that
 doesn't carry that signature. Releasing is in
 [`packaging/release/README.md`](packaging/release/README.md).
