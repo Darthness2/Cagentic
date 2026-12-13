@@ -121,6 +121,7 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
     assert results == [
         {
             "id": "bartowski/Qwen-GGUF",
+            "base": "",
             "author": "bartowski",
             "name": "Qwen-GGUF",
             "downloads": 12,

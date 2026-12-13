@@ -30,6 +30,8 @@ from typing import Any, Callable
 
 import requests
 
+from . import hardware
+
 _log = logging.getLogger(__name__)
 
 HF_API = "https://huggingface.co/api"
@@ -137,6 +139,8 @@ def _hf_get(path: str, params: Any = None) -> Any:
 
 # ----------------------------------------------------------- Hugging Face --
 
+_QUANTIZED_OF = "base_model:quantized:"
+
 _EXPAND = ("author", "downloads", "likes", "gated", "lastModified", "pipeline_tag", "tags", "gguf")
 
 
@@ -148,8 +152,12 @@ def _repo_summary(item: dict) -> dict | None:
     raw_gguf = item.get("gguf")
     gguf: dict = raw_gguf if isinstance(raw_gguf, dict) else {}
     tags = [t for t in item.get("tags") or [] if isinstance(t, str)]
+    # Only "a quantization of X" makes two repositories the same model. A fine-tune, merge or
+    # adapter also names what it started from, and it is a different model.
+    base = next((t[len(_QUANTIZED_OF) :] for t in tags if t.startswith(_QUANTIZED_OF)), "")
     return {
         "id": repo,
+        "base": base if "/" in base else "",
         "author": item.get("author") or author,
         "name": name,
         "downloads": int(item.get("downloads") or 0),
@@ -193,6 +201,76 @@ def search_hf(query: str = "", sort: str = "trending", limit: int = 30) -> list[
         return [s for s in (_repo_summary(i) for i in data if isinstance(i, dict)) if s]
 
     return _cached(f"search\0{query.lower()}\0{sort_key}\0{limit}", fetch)
+
+
+# What a re-upload adds to the name of the model it repackages: the format, the quantization
+# and the "imatrix" marker some quantizers use. Stripped so two uploads of one model compare
+# equal; parameter counts and words like "coder" or "instruct" are left, since those are
+# different models.
+_REPACK_RX = re.compile(
+    r"[-_.](?:gguf|imatrix|i1|I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|FP16|F32)(?=$|[-_.])", re.IGNORECASE
+)
+
+
+def _model_key(summary: dict) -> str:
+    base = str(summary.get("base") or "")
+    name = base.rsplit("/", 1)[-1] if base else str(summary.get("name") or "")
+    previous = None
+    while previous != name:
+        previous, name = name, _REPACK_RX.sub("", name)
+    return re.sub(r"[^a-z0-9]+", "", name.lower()) or str(summary.get("id") or "").lower()
+
+
+def group_repos(results: list[dict]) -> list[dict]:
+    """One entry per model: re-uploads of the same weights fold under a single row.
+
+    A popular model is quantized and uploaded by a dozen accounts, and a search used to show
+    all of them one after another. Repositories that declare the same base model (or, when they
+    declare none, whose names differ only by packaging) become one entry with the rest under
+    `variants`, most downloaded first, so nothing is hidden for good. The model's own maker
+    leads when they publish a GGUF; otherwise the most downloaded upload does. Groups keep the
+    position of their first member, so the Hub's ranking survives.
+    """
+    groups: dict[str, list[dict]] = {}
+    for item in results:
+        groups.setdefault(_model_key(item), []).append(item)
+    out = []
+    for members in groups.values():
+        maker = ""
+        for member in members:
+            base = str(member.get("base") or "")
+            if base:
+                maker = base.split("/", 1)[0].lower()
+                break
+
+        def rank(member: dict) -> tuple[int, int]:
+            own = bool(maker) and str(member.get("author") or "").lower() == maker
+            return (0 if own else 1, -int(member.get("downloads") or 0))
+
+        ordered = sorted(members, key=rank)
+        out.append({**ordered[0], "variants": [dict(m) for m in ordered[1:]]})
+    return out
+
+
+def fit_quants(info: dict, hw: hardware.Hardware) -> dict:
+    """`hf_files` output with a fit per file and the recommendation moved to one that fits.
+
+    Returns a copy: the listing it is given is cached and shared between requests.
+    """
+    quants = [{**q, "fit": hardware.fit(hw, int(q.get("size") or 0))} for q in info["quants"]]
+    recommended = info.get("recommended") or ""
+    for wanted in ("good", "slow"):
+        fitting = [q for q in quants if q["fit"] == wanted]
+        if fitting:
+            best = min(fitting, key=lambda q: (_quant_rank(q["quant"]), -int(q["size"] or 0)))
+            recommended = best["model"]
+            break
+    else:
+        # Nothing is known to fit. If that is because nothing fits, the smallest file is the
+        # only honest suggestion; if the machine is unknown, the usual default stands.
+        if quants and all(q["fit"] == "no" for q in quants):
+            recommended = min(quants, key=lambda q: int(q["size"] or 0))["model"]
+    return {**info, "quants": quants, "recommended": recommended}
 
 
 def quant_of(filename: str) -> str:
@@ -436,6 +514,143 @@ OLLAMA_LIBRARY: list[dict] = [
         "caps": ["embedding"],
     },
 ]
+
+
+# Bytes per parameter of the 4-bit build Ollama serves by default (qwen3:8b is 5.2 GB for
+# 8.2B parameters). Only used to sort library sizes into what fits; the download shows the
+# real size as it runs.
+_Q4_BYTES_PER_PARAM = 0.65
+
+
+def tag_params(tag: str) -> float:
+    """The parameter count a size tag names: '8b' is 8e9, '270m' is 2.7e8, 'e4b' is 4e9."""
+    match = re.search(r"(\d+(?:\.\d+)?)([bm])$", (tag or "").lower())
+    if not match:
+        return 0.0
+    return float(match.group(1)) * (1e9 if match.group(2) == "b" else 1e6)
+
+
+def tag_bytes(tag: str) -> int:
+    return int(tag_params(tag) * _Q4_BYTES_PER_PARAM)
+
+
+def library_fits(entry: dict, hw: hardware.Hardware) -> tuple[dict[str, str], str]:
+    """Each size of a library family as a fit, and the largest that runs well ('' if none)."""
+    fits = {size: hardware.fit(hw, tag_bytes(size)) for size in entry["sizes"]}
+    good = [size for size in entry["sizes"] if fits[size] == "good"]
+    return fits, max(good, key=tag_bytes, default="")
+
+
+def _is_general(entry: dict) -> bool:
+    name = entry["name"]
+    return (
+        "tools" in entry["caps"]
+        and "embedding" not in entry["caps"]
+        and not any(word in name for word in ("coder", "ocr", "embed", "-vl"))
+    )
+
+
+def _maker(name: str) -> str:
+    match = re.match(r"[a-z]+", name)
+    return match.group(0) if match else name
+
+
+# With nothing read from the machine, suggest what an 8 GB laptop without a graphics card
+# could load. It is labelled "unknown" rather than "runs well".
+_REFERENCE = hardware.Hardware(ram=8 * hardware.GB)
+
+
+def recommend(hw: hardware.Hardware) -> list[dict]:
+    """A handful of library models picked for this machine, the main suggestion first.
+
+    Roles: `best` (the largest general model that runs well), `alt` (the same from another
+    maker, because models differ in voice as much as in size), `fast` (a step down, for quick
+    answers), `code`, and `vision` when the main pick can't read images. Every pick is a tag
+    from `OLLAMA_LIBRARY`, sized by `hardware.fit`, so nothing is suggested that the same
+    page would then mark as too big.
+    """
+    known = hw.ram > 0
+    machine = hw if known else _REFERENCE
+    picks: list[dict] = []
+    taken: set[str] = set()
+
+    def add(entry: dict, size: str, role: str, why: str) -> None:
+        model = f"{entry['name']}:{size}"
+        if model in taken:
+            return
+        taken.add(model)
+        picks.append(
+            {
+                "model": model,
+                "family": entry["name"],
+                "role": role,
+                "why": why,
+                "desc": entry["desc"],
+                "caps": list(entry["caps"]),
+                "size": tag_bytes(size),
+                "fit": "good" if known else "unknown",
+            }
+        )
+
+    general = [e for e in OLLAMA_LIBRARY if _is_general(e)]
+    best_entry: dict | None = None
+    best_size = ""
+    for entry in general:
+        size = library_fits(entry, machine)[1]
+        if size:
+            best_entry, best_size = entry, size
+            break
+    if best_entry is None:
+        return picks
+    add(
+        best_entry,
+        best_size,
+        "best",
+        f"The largest {best_entry['name']} that runs well on this computer."
+        if known
+        else "A safe start for most computers.",
+    )
+
+    for entry in general:
+        if _maker(entry["name"]) == _maker(best_entry["name"]):
+            continue
+        size = library_fits(entry, machine)[1]
+        if size:
+            add(entry, size, "alt", "A different maker's model of about the same weight.")
+            break
+
+    smaller = [
+        s
+        for s in best_entry["sizes"]
+        if 0 < tag_bytes(s) <= tag_bytes(best_size) * 0.6
+        and tag_params(s) >= 1e9
+        and hardware.fit(machine, tag_bytes(s)) == "good"
+    ]
+    if smaller:
+        add(
+            best_entry,
+            max(smaller, key=tag_bytes),
+            "fast",
+            "Smaller and quicker, for everyday questions.",
+        )
+
+    for entry in OLLAMA_LIBRARY:
+        if "coder" not in entry["name"]:
+            continue
+        size = library_fits(entry, machine)[1]
+        if size:
+            add(entry, size, "code", "Tuned for writing and fixing code.")
+            break
+
+    if "vision" not in best_entry["caps"]:
+        for entry in OLLAMA_LIBRARY:
+            if "vision" not in entry["caps"] or "ocr" in entry["name"]:
+                continue
+            size = library_fits(entry, machine)[1]
+            if size:
+                add(entry, size, "vision", "Reads images and screenshots.")
+                break
+    return picks
 
 
 def search_library(query: str = "") -> list[dict]:
