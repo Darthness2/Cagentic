@@ -345,7 +345,8 @@ function compactOrb(){ /* no-op: the orb is gone */ }
 // framework, so this small shared helper provides initial focus, trapping and
 // return-to-opener behavior for every modal instead of duplicating it six times.
 const _dialogReturnFocus=new WeakMap();
-function _visibleDialog(){ return document.querySelector('.modal:not(.hidden)'); }
+// The last open dialog is the top one: the confirm can stack over the model browser.
+function _visibleDialog(){ const open=document.querySelectorAll('.modal:not(.hidden)'); return open[open.length-1]||null; }
 function _focusableIn(el){
   return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
     .filter(node=>!node.hidden&&node.getClientRects().length);
@@ -2700,7 +2701,7 @@ function setBootReady(ready){
   }
   syncComposerState();
 }
-function setModelBadge(m){ const n=$('#msName'); if(n) n.textContent=(m||'').replace(/^(anthropic|openai|ollama):/,''); }
+function setModelBadge(m){ const n=$('#msName'); if(n) n.textContent=(m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
 async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
@@ -2767,10 +2768,15 @@ async function refreshChats(){
 // ---- MODEL SWITCHER ---------------------------------------------------------
 function renderModelMenu(){
   const menu=$('#modelMenu'); const models=state.settings.models||[];
-  if(!models.length){ menu.innerHTML='<div class="mm-item">'+esc(state.settings.model||'No models available')+'</div>'; return; }
+  if(!models.length){ menu.innerHTML='<div class="mm-item">'+esc(state.settings.model||'No models available')+'</div>'; appendBrowseEntry(menu); return; }
   menu.innerHTML=models.map(m=>'<button class="mm-item'+(m===state.settings.model?' active':'')+'" type="button" role="menuitemradio" aria-checked="'+(m===state.settings.model?'true':'false')+'" data-m="'+esc(m)+'">'+
     '<span class="mm-tick" aria-hidden="true">'+(m===state.settings.model?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+esc(m)+'</button>').join('');
   menu.querySelectorAll('.mm-item').forEach(it=>{ if(it.dataset.m) it.onclick=()=>switchModel(it.dataset.m); });
+  appendBrowseEntry(menu);
+}
+function appendBrowseEntry(menu){
+  menu.insertAdjacentHTML('beforeend','<div class="mm-sep" role="separator"></div><button class="mm-item mm-browse" type="button" role="menuitem"><span class="mm-tick" aria-hidden="true"><svg class="ico sm"><use href="#i-cube"/></svg></span>Browse and download models\u2026</button>');
+  menu.querySelector('.mm-browse').onclick=()=>openModels();
 }
 async function switchModel(m){
   if(!state.bootReady) return;
@@ -2801,7 +2807,7 @@ $('#modelSwitch').addEventListener('keydown',e=>{
 document.addEventListener('click',closeModelMenu);
 $('#modelMenu').onclick=e=>e.stopPropagation();
 $('#modelMenu').addEventListener('keydown',e=>{
-  const items=[...e.currentTarget.querySelectorAll('.mm-item[data-m]')]; if(!items.length) return;
+  const items=[...e.currentTarget.querySelectorAll('.mm-item[data-m], .mm-browse')]; if(!items.length) return;
   const at=Math.max(0,items.indexOf(document.activeElement));
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
     e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
@@ -3325,12 +3331,450 @@ document.addEventListener('keydown',e=>{
     else if(!$('#projectModal').classList.contains('hidden')) closeProjectPicker();
     else if(!$('#projConfigModal').classList.contains('hidden')) closeProjectConfig();
     else if(!$('#settingsModal').classList.contains('hidden')) closeSettings();
+    else if(!$('#modelsModal').classList.contains('hidden')) closeModels();
     else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
     else if(!$('#headerMenu').classList.contains('hidden')) closeHeaderMenu(true);
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
     else closeModelMenu();
   }
 });
+
+// ---- MODEL BROWSER ----------------------------------------------------------
+// LM Studio-style discovery inside the app: live Hugging Face search (GGUF
+// only), the Ollama library, and what's installed. Every download is an
+// `ollama pull` that the gateway runs on its own thread, so this page only
+// polls progress — closing the dialog, or the tab, doesn't stop a download.
+const mb={
+  tab:'hf', query:{hf:'',library:''}, sort:'trending', results:[], selected:null,
+  files:{}, installed:[], ollamaUp:true, ollamaReason:'', pulls:[], pollTimer:null,
+  searchTimer:null, seq:0, shape:null, loading:false, error:'', narrowDetail:false, lastDone:new Set(),
+};
+function mbBytes(n){
+  n=+n||0; if(!n) return '';
+  const u=['B','KB','MB','GB','TB']; let i=0; while(n>=1024&&i<u.length-1){ n/=1024; i++; }
+  return (n>=100||i===0?Math.round(n):n.toFixed(1))+' '+u[i];
+}
+function mbCount(n){
+  n=+n||0;
+  if(n>=1e6) return (n/1e6).toFixed(n>=1e7?0:1).replace(/\.0$/,'')+'M';
+  if(n>=1e3) return (n/1e3).toFixed(n>=1e4?0:1).replace(/\.0$/,'')+'K';
+  return String(n);
+}
+function mbParams(n){
+  n=+n||0; if(!n) return '';
+  if(n>=1e9) return (n/1e9).toFixed(n>=1e10?0:1).replace(/\.0$/,'')+'B';
+  return Math.round(n/1e6)+'M';
+}
+function mbAgo(iso){
+  const t=Date.parse(iso||''); if(!t) return '';
+  const d=Math.max(0,(Date.now()-t)/1000);
+  if(d<3600) return Math.max(1,Math.round(d/60))+'m ago';
+  if(d<86400) return Math.round(d/3600)+'h ago';
+  if(d<86400*30) return Math.round(d/86400)+'d ago';
+  if(d<86400*365) return Math.round(d/86400/30)+'mo ago';
+  return Math.round(d/86400/365)+'y ago';
+}
+// A stable hue per publisher, so bartowski's repos look like bartowski's at a glance.
+function mbHue(s){ let h=0; for(const c of s||'') h=(h*31+c.charCodeAt(0))>>>0; return h%360; }
+function mbAvatar(name){
+  const letter=esc((name||'?').replace(/[^A-Za-z0-9]/g,'').charAt(0).toUpperCase()||'?');
+  return '<span class="mb-avatar" style="--h:'+mbHue(name)+'" aria-hidden="true">'+letter+'</span>';
+}
+function mbKey(name){ return (name||'').toLowerCase().replace(/:latest$/,''); }
+function mbInstalledSet(){ return new Set(mb.installed.map(m=>mbKey(m.name))); }
+function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
+function mbCaps(caps){
+  const label={vision:'Vision',tools:'Tools',thinking:'Reasoning',embedding:'Embedding',gated:'Gated'};
+  const icon={vision:'i-eye',gated:'i-lock'};
+  return (caps||[]).map(c=>'<span class="mb-cap mb-cap-'+esc(c)+'">'+(icon[c]?'<svg class="ico" aria-hidden="true"><use href="#'+icon[c]+'"/></svg>':'')+esc(label[c]||c)+'</span>').join('');
+}
+
+function openModels(tab){
+  closeHeaderMenu(); closeModelMenu();
+  if(tab) mb.tab=tab;
+  openDialog('#modelsModal','#mbSearch');
+  mbSelectTab(mb.tab,{focus:false});
+  mbRefreshInstalled();
+  mbPoll();
+}
+function closeModels(){ closeDialog('#modelsModal'); }
+function mbSelectTab(tab,{focus=true}={}){
+  mb.tab=tab; mb.selected=null; mb.narrowDetail=false; mb.error='';
+  $('#modelsModal .mb-card').classList.remove('mb-show-detail');
+  document.querySelectorAll('.mb-tab').forEach(b=>{
+    const on=b.dataset.tab===tab; b.setAttribute('aria-selected',on?'true':'false'); b.tabIndex=on?0:-1;
+    if(on) $('#mbPanel').setAttribute('aria-labelledby',b.id);
+  });
+  const search=$('#mbSearch');
+  search.value=tab==='installed'?'':(mb.query[tab]||'');
+  search.placeholder={hf:'Search Hugging Face for GGUF models',library:'Search the Ollama library, or type any model name',installed:'Filter installed models'}[tab];
+  $('#mbSort').hidden=tab!=='hf';
+  $('#modelsModal .mb-card').dataset.tab=tab;
+  if(tab==='hf') mbSearchHf();
+  else if(tab==='library') mbSearchLibrary();
+  else mbRenderInstalled();
+  if(focus) search.focus();
+}
+function mbSkeleton(n){
+  return Array.from({length:n},()=>'<div class="mb-row mb-skel" aria-hidden="true"><span class="mb-avatar"></span><span class="mb-skel-lines"><i></i><i></i></span></div>').join('');
+}
+function mbEmpty(icon,title,body,action){
+  return '<div class="mb-empty"><span class="mb-empty-icon" aria-hidden="true"><svg class="ico"><use href="#'+icon+'"/></svg></span>'+
+    '<strong>'+esc(title)+'</strong><p>'+body+'</p>'+(action||'')+'</div>';
+}
+
+// -- Hugging Face --
+async function mbSearchHf(){
+  const seq=++mb.seq; mb.loading=true; mb.error='';
+  $('#mbList').innerHTML=mbSkeleton(7);
+  if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
+  try{
+    const q=encodeURIComponent(mb.query.hf||''), sort=encodeURIComponent(mb.sort);
+    const r=await api('/api/models/hf/search?q='+q+'&sort='+sort);
+    if(seq!==mb.seq) return;
+    mb.results=r.results||[];
+  }catch(e){
+    if(seq!==mb.seq) return;
+    mb.results=[]; mb.error=e.message||'Hugging Face could not be searched.';
+  }
+  mb.loading=false; mbRenderHfList();
+}
+function mbHfIntro(){
+  return '<div class="mb-intro">'+
+    '<span class="mb-intro-mark" aria-hidden="true"><svg class="ico"><use href="#i-cube"/></svg></span>'+
+    '<h3>Run any GGUF model from Hugging Face</h3>'+
+    '<p>Pick a model on the left to see its files. Downloads go through Ollama, so a model you download here works everywhere Cagentic does.</p>'+
+    '<ul class="mb-tips"><li><strong>Q4_K_M</strong> is the best balance of quality and size for most machines.</li>'+
+    '<li>Pick a file smaller than your free memory (GPU memory if you have one).</li>'+
+    '<li>Larger quants like <strong>Q8_0</strong> are closer to the original but need more memory.</li></ul></div>';
+}
+function mbRenderHfList(){
+  const list=$('#mbList');
+  if(mb.error){
+    list.innerHTML=mbEmpty('i-warning','Hugging Face is unreachable',esc(mb.error),'<button class="btn-ghost mb-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>');
+    list.querySelector('.mb-retry').onclick=mbSearchHf; return;
+  }
+  if(!mb.results.length){
+    list.innerHTML=mbEmpty('i-search','No GGUF models found','Try a model family such as <em>qwen</em>, <em>gemma</em> or <em>llama</em>.'); return;
+  }
+  list.innerHTML=mb.results.map((m,i)=>{
+    const meta=[mbParams(m.params)&&mbParams(m.params)+' params', m.context_length?Math.round(m.context_length/1024)+'K context':'', mbAgo(m.updated)].filter(Boolean);
+    const caps=[]; if(m.vision) caps.push('vision'); if(m.gated) caps.push('gated');
+    return '<button class="mb-row'+(mb.selected===m.id?' active':'')+'" type="button" role="option" aria-selected="'+(mb.selected===m.id)+'" data-i="'+i+'">'+
+      mbAvatar(m.author)+
+      '<span class="mb-row-main"><span class="mb-row-title">'+esc(m.name)+'</span>'+
+      '<span class="mb-row-sub">'+esc(m.author)+(meta.length?' · '+esc(meta.join(' · ')):'')+'</span>'+
+      (caps.length?'<span class="mb-caps">'+mbCaps(caps)+'</span>':'')+'</span>'+
+      '<span class="mb-row-stats"><span title="Downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'+
+      '<span title="Likes"><svg class="ico" aria-hidden="true"><use href="#i-heart"/></svg>'+mbCount(m.likes)+'</span></span></button>';
+  }).join('');
+  list.querySelectorAll('.mb-row').forEach(b=>b.onclick=()=>mbOpenRepo(mb.results[+b.dataset.i]));
+}
+async function mbOpenRepo(m){
+  if(!m) return;
+  mb.selected=m.id; mb.narrowDetail=true;
+  $('#modelsModal .mb-card').classList.add('mb-show-detail');
+  document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mb.results[+b.dataset.i]?.id===m.id; b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
+  const head='<div class="mb-detail-head">'+
+    '<button class="icon-btn mb-back" type="button" aria-label="Back to results"><svg class="ico" aria-hidden="true"><use href="#i-back"/></svg></button>'+
+    mbAvatar(m.author)+'<div class="mb-detail-title"><h3>'+esc(m.name)+'</h3><span>'+esc(m.author)+'</span></div>'+
+    '<a class="btn-ghost mb-ext" href="https://huggingface.co/'+esc(m.id)+'" target="_blank" rel="noopener noreferrer">Model card<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>';
+  const facts=[
+    ['Downloads',mbCount(m.downloads)],['Likes',mbCount(m.likes)],
+    ['Parameters',mbParams(m.params)||'—'],['Context',m.context_length?Math.round(m.context_length/1024)+'K tokens':'—'],
+    ['Architecture',m.architecture||'—'],['Updated',mbAgo(m.updated)||'—'],
+  ];
+  const factHtml='<dl class="mb-facts">'+facts.map(f=>'<div><dt>'+esc(f[0])+'</dt><dd>'+esc(f[1])+'</dd></div>').join('')+'</dl>';
+  const gated=m.gated?'<div class="mb-callout warn"><svg class="ico sm" aria-hidden="true"><use href="#i-lock"/></svg><span>This repository is gated. Accept its licence on Hugging Face and add your Ollama public key to your Hugging Face account before downloading.</span></div>':'';
+  $('#mbDetail').innerHTML=head+factHtml+gated+'<div class="mb-section-label">Files</div><div class="mb-quants" id="mbQuants">'+mbSkeleton(4)+'</div>';
+  $('#mbDetail').querySelector('.mb-back').onclick=mbBack;
+  const repo=m.id;
+  try{
+    if(!mb.files[repo]) mb.files[repo]=await api('/api/models/hf/files?repo='+encodeURIComponent(repo));
+    if(mb.selected===repo) mbRenderQuants(repo);
+  }catch(e){
+    if(mb.selected!==repo) return;
+    $('#mbQuants').innerHTML=mbEmpty('i-warning','Files could not be listed',esc(e.message||'Try again.'));
+  }
+}
+function mbBack(){
+  mb.narrowDetail=false; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
+  requestAnimationFrame(()=>$('#mbList .mb-row.active, #mbList .mb-row')?.focus());
+}
+function mbActionButton(model,label){
+  const pull=mbPull(model);
+  if(pull&&pull.state==='running'){
+    const pct=pull.total?Math.floor(pull.completed/pull.total*100):0;
+    return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(model)+'"><i style="width:'+pct+'%"></i><b>'+(pull.total?pct+'%':'Starting')+'</b></span>';
+  }
+  if(mbInstalledSet().has(mbKey(model))){
+    const active=mbKey(state.settings.model)===mbKey(model);
+    return active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>'
+      :'<button class="mb-btn" type="button" data-use="'+esc(model)+'">Use</button>';
+  }
+  return '<button class="mb-btn primary" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
+}
+function mbBindActions(root){
+  root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>mbStartPull(b.dataset.pull,b.dataset.label));
+  root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use));
+  root.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>mbDelete(b.dataset.delete));
+}
+function mbRenderQuants(repo){
+  const box=$('#mbQuants'), info=mb.files[repo]; if(!box||!info) return;
+  if(!info.quants||!info.quants.length){
+    box.innerHTML=mbEmpty('i-cube','No downloadable GGUF files','This repository doesn’t have a GGUF file Ollama can pull.'); return;
+  }
+  const name=repo.split('/').pop();
+  box.innerHTML=info.quants.map(q=>{
+    const rec=q.model===info.recommended;
+    return '<div class="mb-quant'+(rec?' recommended':'')+'">'+
+      '<span class="mb-quant-name"><code>'+esc(q.label)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+(q.split?'<span class="mb-cap" title="Split across '+q.files.length+' files">Split</span>':'')+'</span>'+
+      '<span class="mb-quant-size">'+esc(mbBytes(q.size))+'</span>'+
+      '<span class="mb-quant-action">'+mbActionButton(q.model,name+' '+q.label)+'</span></div>';
+  }).join('')+(info.vision?'<p class="mb-footnote"><svg class="ico sm" aria-hidden="true"><use href="#i-eye"/></svg>Includes a vision projector, so this model can read images.</p>':'');
+  mbBindActions(box);
+}
+
+// -- Ollama library --
+async function mbSearchLibrary(){
+  const seq=++mb.seq;
+  try{
+    const r=await api('/api/models/library?q='+encodeURIComponent(mb.query.library||''));
+    if(seq!==mb.seq) return;
+    mb.results=r.results||[];
+  }catch(e){ if(seq!==mb.seq) return; mb.results=[]; }
+  mbRenderLibraryList();
+  if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
+}
+function mbLibraryIntro(){
+  return '<div class="mb-intro"><span class="mb-intro-mark" aria-hidden="true"><svg class="ico"><use href="#i-cube"/></svg></span>'+
+    '<h3>Ollama’s model library</h3><p>Popular open models, packaged and tuned by Ollama. Choose a family to pick a size.</p>'+
+    '<ul class="mb-tips"><li>Smaller sizes (1b to 8b) run on most laptops.</li><li>Models marked <strong>Tools</strong> can use Cagentic’s tools: files, web, calendar and more.</li>'+
+    '<li>Know the exact name? Type it in the search box, like <code>qwen3:8b</code>.</li></ul></div>';
+}
+function mbRenderLibraryList(){
+  const list=$('#mbList'), q=(mb.query.library||'').trim();
+  let html='';
+  if(q&&/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(q)){
+    html+='<div class="mb-direct"><span class="mb-direct-text"><span>Download by name</span><code>'+esc(q)+'</code></span>'+mbActionButton(q,q)+'</div>';
+  }
+  if(!mb.results.length){
+    list.innerHTML=html+mbEmpty('i-search','Not in the curated list','Ollama has hundreds more models. If you know the name, download it above.');
+    mbBindActions(list); return;
+  }
+  html+=mb.results.map((m,i)=>'<button class="mb-row'+(mb.selected===m.name?' active':'')+'" type="button" role="option" aria-selected="'+(mb.selected===m.name)+'" data-i="'+i+'">'+
+    mbAvatar(m.name)+'<span class="mb-row-main"><span class="mb-row-title">'+esc(m.name)+'</span>'+
+    '<span class="mb-row-sub mb-row-desc">'+esc(m.desc)+'</span>'+
+    '<span class="mb-caps">'+mbCaps(m.caps)+(m.sizes.length?'<span class="mb-cap mb-cap-size">'+esc(m.sizes[0]+(m.sizes.length>1?' – '+m.sizes[m.sizes.length-1]:''))+'</span>':'')+'</span></span></button>').join('');
+  list.innerHTML=html;
+  mbBindActions(list);
+  list.querySelectorAll('.mb-row').forEach(b=>b.onclick=()=>mbOpenFamily(mb.results[+b.dataset.i]));
+}
+function mbOpenFamily(m){
+  if(!m) return;
+  mb.selected=m.name; mb.narrowDetail=true;
+  $('#modelsModal .mb-card').classList.add('mb-show-detail');
+  document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mb.results[+b.dataset.i]?.name===m.name; b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
+  mbRenderFamily();
+}
+function mbRenderFamily(){
+  const m=mb.results.find(r=>r.name===mb.selected); if(!m) return;
+  const tags=m.sizes.length?m.sizes.map(s=>m.name+':'+s):[m.name];
+  $('#mbDetail').innerHTML='<div class="mb-detail-head">'+
+    '<button class="icon-btn mb-back" type="button" aria-label="Back to results"><svg class="ico" aria-hidden="true"><use href="#i-back"/></svg></button>'+
+    mbAvatar(m.name)+'<div class="mb-detail-title"><h3>'+esc(m.name)+'</h3><span>Ollama library</span></div>'+
+    '<a class="btn-ghost mb-ext" href="'+esc(m.url)+'" target="_blank" rel="noopener noreferrer">Details<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>'+
+    '<p class="mb-desc">'+esc(m.desc)+'</p>'+(m.caps.length?'<div class="mb-caps lg">'+mbCaps(m.caps)+'</div>':'')+
+    '<div class="mb-section-label">Sizes</div><div class="mb-quants">'+
+    tags.map(t=>'<div class="mb-quant"><span class="mb-quant-name"><code>'+esc(t)+'</code></span><span class="mb-quant-size"></span><span class="mb-quant-action">'+mbActionButton(t,t)+'</span></div>').join('')+'</div>'+
+    '<p class="mb-footnote">The number is the parameter count. Roughly, a 4-bit model needs about 0.6 GB of memory per billion parameters.</p>';
+  $('#mbDetail').querySelector('.mb-back').onclick=mbBack;
+  mbBindActions($('#mbDetail'));
+}
+
+// -- Installed --
+async function mbRefreshInstalled(){
+  try{
+    const r=await api('/api/models/installed');
+    mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
+  }catch(e){ mb.ollamaUp=false; mb.ollamaReason=e.message||''; }
+  const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
+  mbRerender();
+}
+function mbRenderInstalled(){
+  const list=$('#mbList'), q=($('#mbSearch').value||'').trim().toLowerCase();
+  $('#mbDetail').innerHTML='';
+  if(!mb.ollamaUp){
+    list.innerHTML=mbEmpty('i-warning','Ollama isn’t running','Local models are run by Ollama. Start it (or <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer">install it</a>), then try again.',
+      '<button class="btn-ghost mb-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Check again</button>');
+    list.querySelector('.mb-retry').onclick=mbRefreshInstalled; return;
+  }
+  const rows=mb.installed.filter(m=>!q||m.name.toLowerCase().includes(q));
+  if(!rows.length){
+    list.innerHTML=q?mbEmpty('i-search','No installed model matches','Clear the filter to see everything you have.')
+      :mbEmpty('i-cube','No local models yet','Download one from Hugging Face or the Ollama library to chat offline.','<button class="btn-primary mb-go-hf" type="button">Browse Hugging Face</button>');
+    list.querySelector('.mb-go-hf')?.addEventListener('click',()=>mbSelectTab('hf'));
+    return;
+  }
+  const total=mb.installed.reduce((a,m)=>a+(m.size||0),0);
+  list.innerHTML='<div class="mb-installed-summary">'+mb.installed.length+' model'+(mb.installed.length===1?'':'s')+' · '+esc(mbBytes(total))+' on disk</div>'+rows.map(m=>{
+    const active=mbKey(state.settings.model)===mbKey(m.name);
+    const meta=[m.params,m.quant,mbBytes(m.size),m.modified?'added '+mbAgo(m.modified):''].filter(Boolean).join(' · ');
+    const label=m.name.replace(/^(hf\.co|huggingface\.co)\//,'');
+    return '<div class="mb-row mb-installed'+(active?' active':'')+'">'+mbAvatar(label)+
+      '<span class="mb-row-main"><span class="mb-row-title">'+esc(label)+'</span><span class="mb-row-sub">'+esc(meta)+'</span>'+
+      '<span class="mb-caps"><span class="mb-cap">'+(m.source==='huggingface'?'Hugging Face':'Ollama')+'</span>'+(m.family?'<span class="mb-cap">'+esc(m.family)+'</span>':'')+'</span></span>'+
+      '<span class="mb-row-actions">'+(active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':'<button class="mb-btn" type="button" data-use="'+esc(m.name)+'">Use</button>')+
+      '<button class="icon-btn mb-del" type="button" data-delete="'+esc(m.name)+'" aria-label="Delete '+esc(label)+'" title="Delete"'+(active?' disabled':'')+'><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button></span></div>';
+  }).join('');
+  mbBindActions(list);
+}
+function mbRerender(){
+  if($('#modelsModal').classList.contains('hidden')) return;
+  if(mb.tab==='installed'){ mbRenderInstalled(); return; }
+  if(mb.tab==='hf'&&mb.selected) mbRenderQuants(mb.selected);
+  if(mb.tab==='library'){ mbRenderLibraryList(); if(mb.selected) mbRenderFamily(); }
+}
+
+// -- actions --
+async function mbStartPull(model,label){
+  mb.lastDone.delete(model);
+  try{
+    const r=await api('/api/models/pull',{model,label});
+    mb.pulls=r.pulls||mb.pulls; mb.shape=null; mbRenderDownloads(); mbRerender(); mbPoll();
+  }catch(e){ mbToast(e.message||'The download could not start.',true); }
+}
+async function mbUse(model){
+  try{
+    const r=await api('/api/model',{model});
+    state.settings.model=r.model; setModelBadge(r.model);
+    await mbRefreshSettings();
+    mbToast('Now using '+r.model.replace(/^(hf\.co|huggingface\.co)\//,''));
+    mbRerender(); mbRenderDownloads();
+  }catch(e){ mbToast(e.message||'The model could not be switched.',true); }
+}
+function mbDelete(model){
+  const label=model.replace(/^(hf\.co|huggingface\.co)\//,'');
+  $('#confirmOk').textContent='Delete';
+  showConfirm('Delete '+label+'? It will be removed from Ollama and free its disk space. You can download it again later.',async()=>{
+    try{
+      const r=await api('/api/models/delete',{model});
+      mb.installed=r.models||[]; if(r.settings){ state.settings=r.settings; renderModelMenu(); }
+      $('#mbInstalledCount').textContent=mb.installed.length?String(mb.installed.length):'';
+      mbRerender(); mbToast('Deleted '+label);
+    }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
+  });
+}
+async function mbRefreshSettings(){
+  try{ state.settings=await api('/api/settings'); renderModelMenu(); }catch(e){}
+}
+function mbToast(text,isErr){
+  let t=$('#mbToast');
+  if(!t){ t=document.createElement('div'); t.id='mbToast'; t.className='mb-toast'; t.setAttribute('role','status'); t.setAttribute('aria-live','polite'); $('#modelsModal .mb-card').appendChild(t); }
+  t.textContent=text; t.classList.toggle('err',!!isErr); t.classList.add('show');
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),3200);
+  if($('#modelsModal').classList.contains('hidden')) addNote(text,isErr);
+}
+
+// -- downloads --
+async function mbPoll(){
+  clearTimeout(mb.pollTimer);
+  try{
+    const r=await api('/api/models/pulls'); const before=mb.pulls; mb.pulls=r.pulls||[];
+    for(const p of mb.pulls){
+      const was=before.find(b=>b.model===p.model);
+      if(p.state==='done'&&!mb.lastDone.has(p.model)&&was&&was.state==='running'){
+        mb.lastDone.add(p.model);
+        await mbRefreshInstalled(); await mbRefreshSettings();
+        mbToast((p.label||p.model)+' is ready to use');
+      } else if(p.state==='error'&&was&&was.state==='running'){
+        mbToast(p.error||'A download failed.',true);
+      }
+    }
+  }catch(e){}
+  // Re-render only when a download starts, ends or changes state; between those
+  // the bars are moved in place, so a 700ms poll never steals focus or hover.
+  const shape=mb.pulls.map(p=>p.model+'\u0000'+p.state).join('\u0001');
+  if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); }
+  else mbUpdateProgress();
+  const running=mb.pulls.some(p=>p.state==='running');
+  const badge=$('#sidebarPullBadge');
+  if(badge){ badge.classList.toggle('hidden',!running); badge.textContent=running?String(mb.pulls.filter(p=>p.state==='running').length):''; }
+  if(running||!$('#modelsModal').classList.contains('hidden')) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
+}
+function mbUpdateProgress(){
+  for(const p of mb.pulls){
+    if(p.state!=='running') continue;
+    const pct=p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0;
+    document.querySelectorAll('#modelsModal [data-model]').forEach(el=>{
+      if(el.dataset.model!==p.model) return;
+      const bar=el.querySelector('i'); if(bar) bar.style.width=pct+'%';
+      el.setAttribute('aria-valuenow',pct);
+      el.classList.toggle('indeterminate',!p.total);
+      const label=el.querySelector('b'); if(label) label.textContent=p.total?pct+'%':'Starting';
+      const meta=el.closest('.mb-dl')?.querySelector('.mb-dl-meta');
+      if(meta) meta.textContent=p.status+(p.total?' \u00b7 '+mbBytes(p.completed)+' of '+mbBytes(p.total):'');
+    });
+  }
+}
+function mbRenderDownloads(){
+  const box=$('#mbDownloads'); if(!box) return;
+  if(!mb.pulls.length){ box.classList.add('hidden'); box.innerHTML=''; return; }
+  box.classList.remove('hidden');
+  box.innerHTML='<div class="mb-dl-head">Downloads</div>'+mb.pulls.map(p=>{
+    const pct=p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0;
+    const running=p.state==='running';
+    const sizes=p.total?mbBytes(p.completed)+' of '+mbBytes(p.total):'';
+    const name=(p.label||p.model).replace(/^(hf\.co|huggingface\.co)\//,'');
+    let action='';
+    if(running) action='<button class="icon-btn mb-dl-x" type="button" data-cancel="'+esc(p.model)+'" aria-label="Cancel download of '+esc(name)+'" title="Cancel"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
+    else if(p.state==='done') action=(mbKey(state.settings.model)===mbKey(p.model)?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':'<button class="mb-btn primary" type="button" data-use="'+esc(p.model)+'">Use now</button>')+
+      '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
+    else action=(p.state==='error'||p.state==='cancelled'?'<button class="mb-btn" type="button" data-pull="'+esc(p.model)+'" data-label="'+esc(p.label||'')+'">'+(p.state==='error'?'Retry':'Resume')+'</button>':'')+
+      '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
+    return '<div class="mb-dl mb-dl-'+esc(p.state)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
+      '<span class="mb-dl-meta">'+esc(p.state==='error'?(p.error||p.status):p.status)+(running&&sizes?' · '+esc(sizes):'')+'</span>'+
+      '<span class="mb-dl-actions">'+action+'</span></div>'+
+      (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="'+esc(name)+'"><i style="width:'+pct+'%"></i></div>':'')+'</div>';
+  }).join('');
+  box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/cancel',{model:b.dataset.cancel}); mb.pulls=r.pulls||mb.pulls; mbRenderDownloads(); }catch(e){} });
+  box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/dismiss',{model:b.dataset.dismiss}); mb.pulls=r.pulls||[]; mbRenderDownloads(); mbRerender(); }catch(e){} });
+  mbBindActions(box);
+}
+
+// -- wiring --
+$('#modelsClose').onclick=closeModels;
+$('#modelsModal').addEventListener('click',e=>{ if(e.target.id==='modelsModal') closeModels(); });
+$('#modelsMenuBtn').onclick=()=>openModels();
+$('#sidebarModelsBtn').onclick=()=>openModels();
+document.querySelectorAll('.mb-tab').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.tab));
+$('.mb-tabs').addEventListener('keydown',e=>{
+  if(e.key!=='ArrowRight'&&e.key!=='ArrowLeft') return;
+  const tabs=[...document.querySelectorAll('.mb-tab')], at=tabs.findIndex(t=>t.dataset.tab===mb.tab);
+  const next=tabs[(at+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];
+  e.preventDefault(); mbSelectTab(next.dataset.tab,{focus:false}); next.focus();
+});
+$('#mbSearch').addEventListener('input',e=>{
+  const v=e.target.value;
+  if(mb.tab==='installed'){ mbRenderInstalled(); return; }
+  mb.query[mb.tab]=v; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
+  clearTimeout(mb.searchTimer);
+  mb.searchTimer=setTimeout(()=>mb.tab==='hf'?mbSearchHf():mbSearchLibrary(), mb.tab==='hf'?350:80);
+});
+$('#mbSearch').addEventListener('keydown',e=>{
+  if(e.key==='ArrowDown'){ const first=$('#mbList .mb-row, #mbList button'); if(first){ e.preventDefault(); first.focus(); } }
+});
+$('#mbList').addEventListener('keydown',e=>{
+  if(e.key!=='ArrowDown'&&e.key!=='ArrowUp') return;
+  const rows=[...$('#mbList').querySelectorAll('button.mb-row')]; const at=rows.indexOf(document.activeElement);
+  if(at<0) return; e.preventDefault();
+  if(e.key==='ArrowUp'&&at===0){ $('#mbSearch').focus(); return; }
+  rows[Math.min(rows.length-1,Math.max(0,at+(e.key==='ArrowDown'?1:-1)))].focus();
+});
+$('#mbSort').addEventListener('change',e=>{ mb.sort=e.target.value; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail'); mbSearchHf(); });
+// Pick up downloads that were started before this page loaded (another tab,
+// or a reload mid-download) so their progress is never invisible.
+mbPoll();
 
 
 try{

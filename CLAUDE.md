@@ -278,6 +278,17 @@ locally — `Gateway._run_proactive_routine` still runs them), `integrations.py`
 (read-only iCalendar / CalDAV — open standards, no vendor SDKs), and
 `inbox.py` (local capture + standards-based email ingestion).
 
+### The model browser
+
+`model_hub.py` backs the gateway's Models dialog (LM Studio-style): live
+Hugging Face search filtered to GGUF, a curated Ollama library list (ollama.com
+has no search API, so it is data in that file), and downloads that are plain
+`ollama pull` calls — `hf.co/<user>/<repo>:<quant>` for Hub files. No new
+dependency and no second runtime: a downloaded model is an ordinary Ollama tag.
+`PullManager` runs pulls on daemon threads and the page polls
+`/api/models/pulls`, so a download outlives the dialog; `Gateway.is_busy` reports
+a running pull so the auto-reloader won't re-exec mid-download.
+
 ### Sub-agents and teams
 
 `subagent.py` forks a child `QueryEngine` with fresh `messages[]`, inherited
