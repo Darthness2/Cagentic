@@ -5,6 +5,7 @@ Usage:
     python run.py              # start Cagentic (auto-installs deps on first run)
     python run.py --install    # force install / upgrade dependencies only
     python run.py --check      # check if dependencies are satisfied
+    python run.py --desktop    # open the desktop app (installs its one extra on first use)
 
 Any additional arguments are forwarded to Cagentic, e.g.:
     python run.py --model llama3.2
@@ -128,6 +129,24 @@ def _install_deps() -> bool:
     return True
 
 
+def _run_desktop(args: list[str]) -> int:
+    """Open the desktop window, installing pywebview (the `desktop` extra) the first time."""
+    try:
+        import webview  # noqa: F401
+    except ImportError:
+        print("Installing the desktop extra (pywebview)…")
+        try:
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", "-e", f"{REPO_ROOT}[desktop]", "--quiet"]
+            )
+        except subprocess.CalledProcessError as exc:
+            print(f"ERROR: could not install pywebview (exit {exc.returncode}).", file=sys.stderr)
+            return 1
+    from cagentic.desktop import main
+
+    return main(args)
+
+
 def _run_cagentic(args: list[str]) -> int:
     """Invoke the Cagentic CLI entry point."""
     from cagentic.cli import main
@@ -173,6 +192,8 @@ def main() -> int:
         if force_install and not args:
             return 0
 
+    if "--desktop" in args:
+        return _run_desktop([arg for arg in args if arg != "--desktop"])
     return _run_cagentic(args)
 
 

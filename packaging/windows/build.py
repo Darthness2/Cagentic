@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Build the Windows desktop app: Cagentic.exe, a portable zip, and the installer.
+
+    python -m pip install -e ".[desktop]" pyinstaller
+    python packaging/windows/build.py
+
+Writes to dist/:
+    dist/Cagentic/                       the app folder (Cagentic.exe and its runtime)
+    dist/Cagentic-<version>-portable.zip that folder, zipped, for running without installing
+    dist/Cagentic-Setup-<version>.exe    the installer, when Inno Setup (iscc) is available
+
+The same script runs in CI (.github/workflows/desktop.yml), so a local build and a release
+build are the same build.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+DIST = ROOT / "dist"
+BUILD = ROOT / "build"
+
+
+def version() -> str:
+    sys.path.insert(0, str(ROOT))
+    import cagentic
+
+    return cagentic.__version__
+
+
+def write_version_info(ver: str) -> Path:
+    """The Details tab of the exe's Properties, and what SmartScreen and Task Manager show."""
+    parts = [int(p) if p.isdigit() else 0 for p in ver.split(".")[:3]]
+    while len(parts) < 4:
+        parts.append(0)
+    numbers = tuple(parts[:4])
+    text = f"""VSVersionInfo(
+  ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}, mask=0x3f, flags=0x0, OS=0x40004,
+                    fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable('040904B0', [
+      StringStruct('CompanyName', 'Cagentic'),
+      StringStruct('FileDescription', 'Cagentic'),
+      StringStruct('FileVersion', '{ver}'),
+      StringStruct('InternalName', 'Cagentic'),
+      StringStruct('LegalCopyright', 'MIT License'),
+      StringStruct('OriginalFilename', 'Cagentic.exe'),
+      StringStruct('ProductName', 'Cagentic'),
+      StringStruct('ProductVersion', '{ver}')])]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+"""
+    BUILD.mkdir(exist_ok=True)
+    path = BUILD / "version_info.txt"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def find_iscc() -> str | None:
+    found = shutil.which("iscc")
+    if found:
+        return found
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")):
+        if base:
+            candidate = Path(base) / "Inno Setup 6" / "ISCC.exe"
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def main() -> int:
+    ver = version()
+    print(f"Building Cagentic {ver}")
+    write_version_info(ver)
+    subprocess.check_call(
+        [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--noconfirm",
+            "--clean",
+            "--distpath",
+            str(DIST),
+            "--workpath",
+            str(BUILD / "pyinstaller"),
+            str(HERE / "cagentic.spec"),
+        ],
+        cwd=ROOT,
+    )
+    app_dir = DIST / "Cagentic"
+    if not (app_dir / "Cagentic.exe").is_file() and sys.platform == "win32":
+        print("PyInstaller finished but Cagentic.exe is missing", file=sys.stderr)
+        return 1
+
+    archive = shutil.make_archive(
+        str(DIST / f"Cagentic-{ver}-portable"), "zip", root_dir=DIST, base_dir="Cagentic"
+    )
+    print(f"  {Path(archive).relative_to(ROOT)}")
+
+    iscc = find_iscc()
+    if iscc is None:
+        print("  Inno Setup not found; skipping the installer (https://jrsoftware.org/isdl.php)")
+        return 0
+    subprocess.check_call([iscc, f"/DAppVersion={ver}", str(HERE / "installer.iss")], cwd=HERE)
+    print(f"  dist/Cagentic-Setup-{ver}.exe")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

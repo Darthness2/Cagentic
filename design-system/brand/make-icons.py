@@ -151,6 +151,33 @@ def make_web_fonts() -> None:
     print(f"  {len(faces)} faces x {len(WEB_FONT_TARGETS)} targets  {total // 1024}KB total")
 
 
+# Every size Windows asks an .ico for: the taskbar, title bar, Start menu, Explorer views and the
+# installer each pick a different one, and a size that is missing gets scaled from its neighbour —
+# which is how a two-pixel ring turns into a grey smudge in the title bar.
+ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
+
+
+def make_desktop_icons() -> None:
+    """The desktop app's icons: the Windows .ico and the PNG the window and installer use.
+
+    The card style, as on the extension, rather than the iOS full-bleed square: nothing on a
+    Windows taskbar or a Linux dock masks the corners, so a square would read as a tile.
+    """
+    out = ROOT / "cagentic/desktop_assets"
+    frames = [render(size, DARK[0], DARK[1], card=True) for size in ICO_SIZES]
+    out.mkdir(parents=True, exist_ok=True)
+    # Each size rendered on its own and handed over as-is: Pillow would otherwise downscale the
+    # 256 for every entry, and the small ones are exactly where that blurs.
+    frames[-1].save(
+        out / "cagentic.ico",
+        format="ICO",
+        sizes=[(s, s) for s in ICO_SIZES],
+        append_images=frames[:-1],
+    )
+    print(f"  {(out / 'cagentic.ico').relative_to(ROOT)}")
+    write(render(512, DARK[0], DARK[1], card=True), out / "cagentic.png")
+
+
 def write_ios_icons(icons: Path) -> None:
     # Only the default appearance is opaque. iOS draws its own backdrop behind the dark and
     # tinted variants and expects to receive just the artwork, which is also why the tinted one
@@ -162,6 +189,9 @@ def write_ios_icons(icons: Path) -> None:
 
 
 def main() -> None:
+    print("desktop app")
+    make_desktop_icons()
+
     # The iOS app is shelved off main (it lives on in git history); only redraw its icon when a
     # checkout that still has it runs this, rather than recreating a stray iOS/ tree.
     icons = ROOT / "iOS/Cagentic/Resources/Assets.xcassets/AppIcon.appiconset"

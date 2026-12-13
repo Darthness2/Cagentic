@@ -106,6 +106,11 @@ front end is a renderer of that stream:
   maps the same events to SSE. Its UI is no longer embedded strings: it lives in
   `cagentic/gateway_assets/` (`index.html`, `app.css`, `app.js`, shipped via
   `[tool.setuptools.package-data]`) and is read through `_asset_text()`.
+- `desktop.py` — the gateway's UI in a native pywebview window (the optional
+  `desktop` extra). It runs `_run_runtime` in serve mode on a worker thread and
+  is handed the gateway through `RuntimeOptions.on_gateway` / `stop_event`
+  (which also switches auto-reload off). Its first screen and first-run setup
+  are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`.
 - `extension/` is a client of the gateway's HTTP+SSE surface, not a separate
   loop. A change to the SSE payload shape can break it silently — it isn't
   covered by pytest. (So was the iOS app, shelved off `main` at the commit
@@ -272,6 +277,17 @@ notification inbox), `routines.py` (user-defined scheduled routines evaluated
 locally — `Gateway._run_proactive_routine` still runs them), `integrations.py`
 (read-only iCalendar / CalDAV — open standards, no vendor SDKs), and
 `inbox.py` (local capture + standards-based email ingestion).
+
+### The model browser
+
+`model_hub.py` backs the gateway's Models dialog (LM Studio-style): live
+Hugging Face search filtered to GGUF, a curated Ollama library list (ollama.com
+has no search API, so it is data in that file), and downloads that are plain
+`ollama pull` calls — `hf.co/<user>/<repo>:<quant>` for Hub files. No new
+dependency and no second runtime: a downloaded model is an ordinary Ollama tag.
+`PullManager` runs pulls on daemon threads and the page polls
+`/api/models/pulls`, so a download outlives the dialog; `Gateway.is_busy` reports
+a running pull so the auto-reloader won't re-exec mid-download.
 
 ### Sub-agents and teams
 

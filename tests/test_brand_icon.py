@@ -53,6 +53,7 @@ def test_every_surface_draws_the_same_mark(mark_path: str) -> None:
         EXTENSION / "icons" / "cagentic-mark.svg",
         EXTENSION / "popup.html",
         EXTENSION / "sidepanel.html",
+        ROOT / "cagentic" / "desktop_assets" / "splash.html",
     ]
     missing = [
         str(path.relative_to(ROOT))

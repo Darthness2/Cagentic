@@ -100,6 +100,35 @@ Optional extras: `cagentic[code]` adds syntax highlighting for code blocks,
 `cagentic[performance]` sharpens token counting with tiktoken. Neither
 changes what Cagentic can do — the core stays at four runtime dependencies.
 
+## Desktop app
+
+Cagentic also runs as a desktop app: the same interface as the web UI, in its
+own window, with no terminal and no browser tab.
+
+- **Windows, no Python needed:** download `Cagentic-Setup-<version>.exe` from
+  the [releases](https://github.com/Darthness2/Cagentic/releases) (or the
+  `cagentic-windows` artifact of the latest *Desktop* workflow run) and run it.
+  It installs for your user only, so it never asks for an administrator.
+- **From source, any platform:** `python run.py --desktop`, or
+  `pip install "cagentic[desktop]"` and then `cagentic-desktop`.
+
+On first launch it finds Ollama for you: it starts Ollama if it is installed but
+not running, links to the download if it isn't, and offers to fetch a starter
+model if you have none, with a progress bar. After that it opens straight into
+your chats. Launching it again brings the open window forward.
+
+The window runs its own gateway and stops it when you close the window. If you
+want the gateway (and the Chrome extension) available with the window closed,
+use the background service (`cagentic --install-service`) as before. If the app
+won't start, its log is `~/.config/cagentic/logs/desktop.log`.
+
+To build the Windows app yourself:
+
+```bash
+python -m pip install -e ".[desktop]" pyinstaller
+python packaging/windows/build.py   # dist/Cagentic/, a portable zip, and the installer if Inno Setup is installed
+```
+
 ## Quickstart
 
 ```bash
