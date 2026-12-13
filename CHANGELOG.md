@@ -20,6 +20,17 @@ Releases now need `packaging/release/notes/<version>.md`, which becomes the
 release body and the card's "What's new"; `packaging/release/README.md` is the
 release checklist. `CAGENTIC_FAKE_UPDATE=1` shows the card without a release.
 
+### Changed — one design language with AnyGear
+
+The palette, radii, easing and durations now match AnyGear's tokens value for
+value, so the two products read as siblings: brighter status colors, 6px
+controls and 10px panels, borders instead of shadows on anything that sits in
+the page. Model tags, versions, shortcuts and token counts are set in Geist
+Mono; a live status dot carries a halo; the Models toast shows its remaining
+time; the home screen gets one faint grid behind the greeting. The composer is
+a panel rather than a pill. `design-system/cagentic-gateway/MASTER.md` records
+the shared principles and where Cagentic differs on purpose.
+
 ### Changed — the brand is black and white
 
 The cool-blue identity is gone. The page is pure black or pure white, the

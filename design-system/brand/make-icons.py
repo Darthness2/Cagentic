@@ -45,7 +45,7 @@ LIGHT = ("#FFFFFF", "#000000")
 DARK = ("#000000", "#FFFFFF")
 # The icon sits on a card rather than bleeding to the edge, because neither a browser
 # toolbar nor a taskbar masks it — and a black card needs a hairline to exist on black.
-EXTENSION_BORDER = "#2E2E2E"
+EXTENSION_BORDER = "#3D3D3D"
 
 ROOT = Path(__file__).resolve().parents[2]
 

@@ -386,11 +386,11 @@ def _build_pt_session(
             "completion-menu": "bg:#0a0a0a #a1a1a1",
             "completion-menu.completion": "bg:#0a0a0a #a1a1a1",
             "completion-menu.completion.current": "bg:#ededed #000000 bold",
-            "completion-menu.meta": "bg:#0a0a0a #8f8f8f",
+            "completion-menu.meta": "bg:#0a0a0a #858585",
             "completion-menu.meta.current": "bg:#ededed #4d4d4d",
             "scrollbar.background": "bg:#0a0a0a",
-            "scrollbar.button": "bg:#2e2e2e",
-            "bottom-toolbar": "bg:#000000 #8f8f8f",
+            "scrollbar.button": "bg:#262626",
+            "bottom-toolbar": "bg:#000000 #858585",
         }
     )
 

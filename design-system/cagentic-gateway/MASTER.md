@@ -5,6 +5,27 @@ and desktop app. The shipped gateway palette is the source of truth. Page-specif
 guidance in `pages/` may refine layout, but it must not replace these brand, color,
 typography, state, or accessibility rules.
 
+## One language with AnyGear
+
+Cagentic and AnyGear (github.com/Darthness2/anygear) are the same owner's products and are
+meant to read as siblings. AnyGear's `DESIGN.md` and `src/styles/tokens.css` are the reference
+this file follows: the palette, radii, easing and durations below are its values, and its
+principles are adopted here in Cagentic's terms.
+
+1. Black, white and grey do the work. Hierarchy comes from contrast, weight and space.
+2. Color means state, never decoration.
+3. Lines, not shadows. Surfaces are separated by 1px borders; a shadow is reserved for what
+   floats above the page (menus, dialogs, toasts).
+4. Technical facts are set in mono: model tags, versions, shortcuts, token counts, ports,
+   commands. Prose and labels never are.
+5. One futuristic gesture per screen. The home screen has a faint 64px grid behind the
+   greeting; every other screen stays plain. Do not add a second.
+6. The conversation is the hero. Screens lead with what was said, not with app chrome.
+
+Where Cagentic differs on purpose: the mark is its own, the reading size is 16px with a 72ch
+measure because a chat is prose, and token names keep Cagentic's own spelling (`--text-2`, not
+`--fg-muted`) so the stylesheet did not have to be rewritten to adopt the values.
+
 ## Product character
 
 Cagentic is a calm local AI workspace. It should feel capable and precise without
@@ -44,15 +65,16 @@ looking like a security console, a game HUD, or a generic purple SaaS dashboard.
 | Stage / deepest surface | `#000000` | `#ffffff` | terminal background |
 | Raised surface (menus, code, dialogs) | `#0a0a0a` | `#fafafa` | default background |
 | Elevated tint | `rgba(255,255,255,.045)` | `rgba(0,0,0,.035)` | default background |
-| Primary text | `#ededed` | `#171717` | `255` |
-| Secondary text | `#a1a1a1` | `#4d4d4d` | `248` |
-| Tertiary text | `#8f8f8f` | `#666666` | `245` |
-| Border | `#2e2e2e` | `#e5e5e5` | `240` when structural color is needed |
-| Accent / focus | `#ededed` | `#171717` | bold default foreground |
+| Primary text | `#ededed` | `#0a0a0a` | `255` |
+| Secondary text | `#a1a1a1` | `#5c5c5c` | `248` |
+| Tertiary text | `#858585` | `#6e6e6e` | `245` |
+| Border | `#262626` | `#e5e5e5` | `240` when structural color is needed |
+| Strong border (hover, focus) | `#3d3d3d` | `#cfcfcf` | `240` |
+| Accent / focus | `#ededed` | `#0a0a0a` | bold default foreground |
 | On accent | `#000000` | `#ffffff` | terminal background |
-| Success | `#8ecf95` | `#2f7d43` | `114` |
-| Warning | `#d9c069` | `#8a6d10` | `179` |
-| Error | `#d98a87` | `#b03a35` | `174` |
+| Success | `#3ecf8e` | `#0f8a5f` | `114` |
+| Warning | `#f5a524` | `#a35f00` | `179` |
+| Error | `#ff5a5f` | `#d12f35` | `174` |
 
 Rules:
 
@@ -84,7 +106,7 @@ sits beside them as `OFL.txt`), identical in `cagentic/gateway_assets/fonts` and
 Static weights rather than one variable file per family: a browser only fetches a `@font-face`
 source when a glyph actually needs it, so seven small files cost less than two large ones.
 
-- Reading copy is 16px at a 1.5 line height, with a maximum 72ch measure.
+- Reading copy is 16px at a 1.6 line height, with a maximum 72ch measure.
 - Code is 14px.
 - Product chrome uses 12/13/16/20/22/28px roles. Avoid text below 12px.
 - Headings tighten as they grow: about -0.02em at 20px and up.
@@ -96,12 +118,15 @@ source when a glyph actually needs it, so seven small files cost less than two l
 ## Layout tokens
 
 - Spacing: 4, 8, 12, 16, 24, 32, 48px.
-- Radii: 8px controls, 12px cards, 16px sheets, pill only for true pills.
+- Radii: 6px controls and inputs, 10px panels and dialogs, full only for pills and status dots.
 - Icon controls: at least 44x44px on touch layouts; at least 36x36px in compact
   desktop extension chrome.
 - Borders separate adjacent regions. Shadows are reserved for floating layers.
-- Motion: 120ms for local feedback, 240ms for disclosure/sheet movement, using a
-  calm ease-out curve. Respect reduced motion everywhere.
+- Motion: 120ms for hover and press, 200ms for open and close, eased with
+  `cubic-bezier(.2, .7, .2, 1)`. Motion answers an action; nothing loops for decoration.
+  Respect reduced motion everywhere.
+- A live status dot carries a soft halo of its own color; a stopped one does not.
+- A toast shows how long it stays with a thin bar along its bottom edge.
 
 ## Cross-surface mapping
 
@@ -126,6 +151,16 @@ source when a glyph actually needs it, so seven small files cost less than two l
   success/warning/error palette.
 - No boxes around ordinary conversation. Use short rules, indentation, and a
   stable marker vocabulary (`●`, `·`, `→`, `✓`, `×`, `!`).
+
+## Writing
+
+- Plain words from the user's side: "model", "download", "memory", not protocol names.
+- Buttons say what happens ("Download", "Save changes"), and the confirmation reuses the
+  word ("Downloaded", "Saved").
+- Errors say what happened and what to do, without apologizing: "Ollama isn't running.
+  Start it, then try again."
+- Be honest about state. Something unsupported or experimental says so.
+- Sentence case everywhere. No all-caps labels.
 
 ## Interaction and accessibility
 

@@ -74,12 +74,12 @@
   --accent-glow:rgba(255,255,255,.16);
   --text:     var(--text-hi);
   --text-2:   #a1a1a1;
-  --text-dim: #8f8f8f;
-  --ok:       #8ecf95;
-  --warn:     #d9c069;
-  --hot:      #d98a87;
-  --border:   #2e2e2e;
-  --border-h: rgba(255,255,255,.42);
+  --text-dim: #858585;
+  --ok:       #3ecf8e;
+  --warn:     #f5a524;
+  --hot:      #ff5a5f;
+  --border:   #262626;
+  --border-h: #3d3d3d;
   --panel-bg: rgba(10,10,10,.96);
   /* Surfaces the newer components sit on, expressed once so the light theme
      only has to override these rather than every rule that uses them. */
@@ -97,8 +97,8 @@
   --ui:   var(--sans);
   --mono: var(--sans);
   --code: "Geist Mono", ui-monospace, "SF Mono", Consolas, monospace;
-  --ease: cubic-bezier(.22,.61,.36,1);
-  --ease-out: cubic-bezier(.16,1,.3,1);
+  --ease: cubic-bezier(.2,.7,.2,1);
+  --ease-out: cubic-bezier(.2,.7,.2,1);
 
   /* ---- Type scale -------------------------------------------------------
      The message body was 12px; claude.ai and chatgpt.com set theirs at ~16px.
@@ -114,7 +114,7 @@
   --fs-2xl:  28px;
   --fs-code: 14px;   /* Geist Mono is wide for its size; 16px read larger than the prose */
   --lh-tight: 1.35;
-  --lh-body:  1.5;
+  --lh-body:  1.6;
   /* Reading measure. Long lines are the other half of readability; the
      transcript was previously free to run the full window width. */
   --measure: 72ch;
@@ -133,25 +133,25 @@
   /* ---- Radius ------------------------------------------------------------
      Was eleven different values (1,2,3,4,6,8,10,12,14,20,999), which is why
      corners looked arbitrary. Four, applied by role. */
-  --r-control: 8px;
-  --r-card:    12px;
-  --r-sheet:   16px;
+  --r-control: 6px;
+  --r-card:    10px;
+  --r-sheet:   10px;
   --r-pill:    999px;
 
   /* ---- Elevation ---------------------------------------------------------
      Separation by shadow rather than a 1px outline on every surface. */
-  --e-1: 0 1px 2px rgba(0,0,0,.18);
-  --e-2: 0 2px 8px rgba(0,0,0,.22);
+  --e-1: 0 0 0 transparent;
+  --e-2: 0 0 0 transparent;
   --e-3: 0 8px 28px rgba(0,0,0,.32);
 
   /* ---- Motion ------------------------------------------------------------ */
   --t-fast: 120ms;
-  --t-slow: 240ms;
+  --t-slow: 200ms;
   /* Syntax colors, themed alongside everything else. */
   --hl-key: #ededed;
-  --hl-str: #8ecf95;
-  --hl-num: #d9c069;
-  --hl-com: #8f8f8f;
+  --hl-str: #3ecf8e;
+  --hl-num: #f5a524;
+  --hl-com: #858585;
   --hl-fn:  #c4c4c4;
   --text-hi:  #ededed;
   --elev-1:   rgba(0,0,0,.62);
@@ -164,7 +164,7 @@
   --sh-2:     rgba(0,0,0,.5);
   --sh-3:     rgba(0,0,0,.65);
   --scrim:    rgba(0,0,0,.8);
-  --bubble-bg:#1f1f1f;
+  --bubble-bg:#1a1a1a;
   --bubble-fg:#ededed;
   --code-fg:  #ededed;
   --on-accent:#000000;
@@ -182,28 +182,28 @@
 @media (prefers-color-scheme: light) {
   :root[data-theme="auto"] {
     --bg:       #ffffff;
-    --accent:   #171717;
+    --accent:   #0a0a0a;
     --accent-dim:rgba(0,0,0,.05);
     --accent-glow:rgba(0,0,0,.12);
-    --text:     #171717;
-    --text-2:   #4d4d4d;
-    --text-dim: #666666;
-    --ok:       #2f7d43;
-    --warn:     #8a6d10;
-    --hot:      #b03a35;
+    --text:     #0a0a0a;
+    --text-2:   #5c5c5c;
+    --text-dim: #6e6e6e;
+    --ok:       #0f8a5f;
+    --warn:     #a35f00;
+    --hot:      #d12f35;
     --border:   #e5e5e5;
-    --border-h: rgba(0,0,0,.45);
+    --border-h: #cfcfcf;
     --panel-bg: rgba(255,255,255,.98);
     --surface:  rgba(0,0,0,.035);
     --surface-2:rgba(0,0,0,.06);
     --header-bg:rgba(255,255,255,.86);
     --shadow-lg: 0 18px 44px rgba(0,0,0,.14);
-    --hl-key: #171717;
-    --hl-str: #2f7d43;
-    --hl-num: #8a6d10;
-    --hl-com: #666666;
-    --hl-fn:  #4d4d4d;
-    --text-hi:  #000000;
+    --hl-key: #0a0a0a;
+    --hl-str: #0f8a5f;
+    --hl-num: #a35f00;
+    --hl-com: #6e6e6e;
+    --hl-fn:  #5c5c5c;
+    --text-hi:  #0a0a0a;
     --elev-1:   rgba(255,255,255,.72);
     --elev-2:   rgba(255,255,255,.86);
     --elev-3:   rgba(255,255,255,.97);
@@ -215,40 +215,40 @@
     --sh-3:     rgba(0,0,0,.18);
     --scrim:    rgba(0,0,0,.4);
     --bubble-bg:#f2f2f2;
-    --bubble-fg:#171717;
-    --code-fg:  #171717;
+    --bubble-fg:#0a0a0a;
+    --code-fg:  #0a0a0a;
     --on-accent:#ffffff;
     --on-hot:   #ffffff;
     --stage-bg: #ffffff;
-  --e-1: 0 1px 2px rgba(0,0,0,.06);
-  --e-2: 0 2px 8px rgba(0,0,0,.08);
+  --e-1: 0 0 0 transparent;
+  --e-2: 0 0 0 transparent;
   --e-3: 0 8px 28px rgba(0,0,0,.12);
   }
 }
 :root[data-theme="light"] {
   --bg:       #ffffff;
-  --accent:   #171717;
+  --accent:   #0a0a0a;
   --accent-dim:rgba(0,0,0,.05);
   --accent-glow:rgba(0,0,0,.12);
-  --text:     #171717;
-  --text-2:   #4d4d4d;
-  --text-dim: #666666;
-  --ok:       #2f7d43;
-  --warn:     #8a6d10;
-  --hot:      #b03a35;
+  --text:     #0a0a0a;
+  --text-2:   #5c5c5c;
+  --text-dim: #6e6e6e;
+  --ok:       #0f8a5f;
+  --warn:     #a35f00;
+  --hot:      #d12f35;
   --border:   #e5e5e5;
-  --border-h: rgba(0,0,0,.45);
+  --border-h: #cfcfcf;
   --panel-bg: rgba(255,255,255,.98);
   --surface:  rgba(0,0,0,.035);
   --surface-2:rgba(0,0,0,.06);
   --header-bg:rgba(255,255,255,.86);
   --shadow-lg: 0 18px 44px rgba(0,0,0,.14);
-  --hl-key: #171717;
-  --hl-str: #2f7d43;
-  --hl-num: #8a6d10;
-  --hl-com: #666666;
-  --hl-fn:  #4d4d4d;
-  --text-hi:  #000000;
+  --hl-key: #0a0a0a;
+  --hl-str: #0f8a5f;
+  --hl-num: #a35f00;
+  --hl-com: #6e6e6e;
+  --hl-fn:  #5c5c5c;
+  --text-hi:  #0a0a0a;
   --elev-1:   rgba(255,255,255,.72);
   --elev-2:   rgba(255,255,255,.86);
   --elev-3:   rgba(255,255,255,.97);
@@ -260,13 +260,13 @@
   --sh-3:     rgba(0,0,0,.18);
   --scrim:    rgba(0,0,0,.4);
   --bubble-bg:#f2f2f2;
-  --bubble-fg:#171717;
-  --code-fg:  #171717;
+  --bubble-fg:#0a0a0a;
+  --code-fg:  #0a0a0a;
   --on-accent:#ffffff;
   --on-hot:   #ffffff;
   --stage-bg: #ffffff;
-  --e-1: 0 1px 2px rgba(0,0,0,.06);
-  --e-2: 0 2px 8px rgba(0,0,0,.08);
+  --e-1: 0 0 0 transparent;
+  --e-2: 0 0 0 transparent;
   --e-3: 0 8px 28px rgba(0,0,0,.12);
 }
 @media (prefers-reduced-motion: reduce) {
@@ -447,7 +447,7 @@ body {
 .msg-act-btn svg { opacity: .85; }
 .msg-act-btn:hover { color: var(--accent); background: var(--accent-dim); border-color: var(--border); }
 .msg-act-btn.did-copy { color: var(--ok); }
-.msg-act-btn.del-btn:hover { color: var(--hot); background: rgba(217,138,135,.1); border-color: rgba(217,138,135,.3); }
+.msg-act-btn.del-btn:hover { color: var(--hot); background: rgba(255,90,95,.1); border-color: rgba(255,90,95,.3); }
 /* Touch pointers get no hover, so never hide the toolbar there. */
 @media (hover: none) {
   .msg-actions { opacity: 1; transform: none; }
@@ -459,9 +459,9 @@ body {
   outline: none; box-sizing: border-box;
 }
 .edit-save { color: var(--ok) !important; border-color: var(--ok) !important; }
-.edit-save:hover { background: rgba(142,207,149,.12) !important; }
+.edit-save:hover { background: rgba(62,207,142,.12) !important; }
 .edit-cancel { color: var(--hot) !important; border-color: var(--hot) !important; }
-.edit-cancel:hover { background: rgba(217,138,135,.12) !important; }
+.edit-cancel:hover { background: rgba(255,90,95,.12) !important; }
 /* Avatar left, body and its toolbar stacked to the right — so the reply's
    actions sit under the text the way the user's do, rather than floating
    beside the first line. */
@@ -559,7 +559,7 @@ body {
 .tool-row.ok  .tres { color: var(--ok); }
 .tool-row.bad .tres { color: var(--hot); }
 .tool-row.pending .tres { color: var(--warn); animation: pulse 1s ease infinite; }
-.tool-row.pending { background: rgba(217,192,105,.04); }
+.tool-row.pending { background: rgba(245,165,36,.04); }
 @keyframes pulse { 50% { opacity: .3; } }
 
 /* thinking */
@@ -584,7 +584,7 @@ body {
 .token-stats.ctx-hot .ctx-text { color: var(--hot); }
 
 /* plan / note / error / permission */
-.plan-box { margin: 9px 0; padding: 11px 14px; border: 1px solid rgba(217,192,105,.3); background: rgba(217,192,105,.03); }
+.plan-box { margin: 9px 0; padding: 11px 14px; border: 1px solid rgba(245,165,36,.3); background: rgba(245,165,36,.03); }
 .plan-box .ph { color: var(--warn); font-size: var(--fs-xs); margin-bottom: 7px; }
 .plan-box ol { padding-left: 16px; color: var(--text-2); font-size: var(--fs-sm); }
 .plan-box li { margin: 3px 0; }
@@ -609,9 +609,9 @@ body {
 }
 .note-row { font-size: var(--fs-xs); color: var(--text-dim); padding: 3px 0; }
 .note-row.err { color: var(--hot); }
-.perm-box { margin: 9px 0; padding: 11px 14px; border: 1px solid rgba(217,192,105,.4); border-left: 2px solid var(--warn); background: rgba(217,192,105,.03); }
+.perm-box { margin: 9px 0; padding: 11px 14px; border: 1px solid rgba(245,165,36,.4); border-left: 2px solid var(--warn); background: rgba(245,165,36,.03); }
 .perm-box .pq { font-size: var(--fs-sm); color: var(--text); margin-bottom: 9px; }
-.perm-box code { color: var(--warn); background: rgba(217,192,105,.08); padding: 1px 5px; }
+.perm-box code { color: var(--warn); background: rgba(245,165,36,.08); padding: 1px 5px; }
 .ask-row { display: flex; gap: var(--s-2); margin-top: var(--s-2); }
 .ask-input {
   flex: 1; min-width: 0; padding: 8px 10px;
@@ -622,9 +622,9 @@ body {
 .ask-input:focus { border-color: var(--accent); outline: none; }
 .perm-btns { display: flex; gap: 8px; }
 .perm-btns button { border: 1px solid; padding: 6px 12px; cursor: pointer; font: var(--fs-xs) var(--ui); }
-.perm-btns .yes    { background: rgba(142,207,149,.07);  color: var(--ok);  border-color: rgba(142,207,149,.4); }
-.perm-btns .yes:hover { background: rgba(142,207,149,.18); }
-.perm-btns .always { background: rgba(217,192,105,.07);  color: var(--warn); border-color: rgba(217,192,105,.4); }
+.perm-btns .yes    { background: rgba(62,207,142,.07);  color: var(--ok);  border-color: rgba(62,207,142,.4); }
+.perm-btns .yes:hover { background: rgba(62,207,142,.18); }
+.perm-btns .always { background: rgba(245,165,36,.07);  color: var(--warn); border-color: rgba(245,165,36,.4); }
 .perm-btns .no     { background: transparent; color: var(--text-2); border-color: var(--border); }
 .perm-decided      { font-size: var(--fs-xs); color: var(--text-dim); }
 /* Patch preview inside an approval prompt. Scrolls on its own so a wide diff
@@ -647,7 +647,7 @@ body {
   padding: 3px 8px; border-radius: var(--r-pill); font-size: var(--fs-xs);
   background: var(--surface); border: 1px solid var(--border); color: var(--text-2);
 }
-.perm-fact.warn { color: var(--warn); border-color: rgba(217,192,105,.4); }
+.perm-fact.warn { color: var(--warn); border-color: rgba(245,165,36,.4); }
 .perm-btns { flex-wrap: wrap; }
 .perm-btns .rule { background: var(--accent-dim); color: var(--accent); border-color: var(--border-h); }
 .perm-btns .rule:hover { background: var(--accent-glow); }
@@ -712,7 +712,7 @@ body {
 .attach-chip .ac-meta { color: var(--text-dim); font-size: var(--fs-xs); flex-shrink: 0; }
 .attach-chip.pending { opacity: .7; }
 .attach-chip.pending .ac-meta { color: var(--accent); }
-.attach-chip.failed { border-color: rgba(217,138,135,.5); }
+.attach-chip.failed { border-color: rgba(255,90,95,.5); }
 .attach-chip.failed .ac-meta { color: var(--hot); }
 .attach-chip .ac-x {
   background: transparent; border: 0; color: var(--text-dim); cursor: pointer;
@@ -880,8 +880,8 @@ body {
 .vp-web-item .snip { font-size: var(--fs-xs); color: var(--text-2); line-height: 1.5; }
 .vp-alert { padding: 10px 12px; border-left: 2px solid; }
 .vp-alert.info { border-color: var(--accent); background: var(--surface); }
-.vp-alert.warn { border-color: var(--warn); background: rgba(217,192,105,.05); }
-.vp-alert.critical { border-color: var(--hot); background: rgba(217,138,135,.07); }
+.vp-alert.warn { border-color: var(--warn); background: rgba(245,165,36,.05); }
+.vp-alert.critical { border-color: var(--hot); background: rgba(255,90,95,.07); }
 .vp-alert .at { font-size: var(--fs-xs); color: var(--text-hi); margin-bottom: 4px; }
 .vp-alert .ax { font-size: var(--fs-xs); color: var(--text-2); line-height: 1.5; }
 .vp-prog-row { margin: 7px 0; }
@@ -1010,7 +1010,7 @@ body {
   transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
 .icon-action:hover { background: var(--surface); color: var(--text); }
-.icon-action.listening { color: var(--ok); background: rgba(142,207,149,.12); }
+.icon-action.listening { color: var(--ok); background: rgba(62,207,142,.12); }
 
 /* Send is the one place the brand colour is allowed to be a fill. */
 .exec-btn {
@@ -1388,7 +1388,7 @@ body {
   border: 1px solid; line-height: 1.5;
 }
 .sw-stocks .st-chip.st-ex { color: var(--text-2); border-color: var(--border-h); background: var(--surface); }
-.sw-stocks .st-chip.st-ms-open   { color: var(--ok);  border-color: rgba(142,207,149,.35); background: rgba(142,207,149,.06); }
+.sw-stocks .st-chip.st-ms-open   { color: var(--ok);  border-color: rgba(62,207,142,.35); background: rgba(62,207,142,.06); }
 .sw-stocks .st-chip.st-ms-closed { color: var(--text-2); border-color: var(--border); background: rgba(255,255,255,.02); }
 .sw-stocks .st-head-r { text-align: right; flex-shrink: 0; }
 .sw-stocks .st-price {
@@ -1447,7 +1447,7 @@ body {
 }
 .sw-stocks .st-range-track {
   position: absolute; inset: 0;
-  background: linear-gradient(90deg, rgba(217,138,135,.35), rgba(217,192,105,.4), rgba(142,207,149,.35));
+  background: linear-gradient(90deg, rgba(255,90,95,.35), rgba(245,165,36,.4), rgba(62,207,142,.35));
   border-radius: 1px; opacity: .6;
 }
 .sw-stocks .st-range-fill {
@@ -1531,7 +1531,7 @@ body {
   background: linear-gradient(135deg, var(--accent-glow), transparent 70%);
   transition: background .6s var(--ease);
 }
-.sw-weather.ww-tone-day .ww-hero::before   { background: linear-gradient(135deg, var(--accent-glow), rgba(217,192,105,.04) 70%); }
+.sw-weather.ww-tone-day .ww-hero::before   { background: linear-gradient(135deg, var(--accent-glow), rgba(245,165,36,.04) 70%); }
 .sw-weather.ww-tone-cloud .ww-hero::before { background: linear-gradient(135deg, rgba(176,166,186,.22), rgba(120,110,130,.05) 70%); }
 .sw-weather.ww-tone-rain .ww-hero::before  { background: linear-gradient(135deg, rgba(110,140,180,.28), rgba(70,90,130,.08) 70%); }
 .sw-weather.ww-tone-snow .ww-hero::before  { background: linear-gradient(135deg, rgba(220,225,235,.25), rgba(180,190,210,.06) 70%); }
@@ -1626,7 +1626,7 @@ body {
 
 .sw-weather .ww-sun {
   padding: 8px 14px 12px; border-top: 1px solid var(--border);
-  background: linear-gradient(180deg, rgba(217,192,105,.04), transparent);
+  background: linear-gradient(180deg, rgba(245,165,36,.04), transparent);
 }
 .sw-weather .ww-sun-svg { width: 100%; height: 58px; display: block; }
 
@@ -1648,7 +1648,7 @@ body {
 .sw-sports .sx-status-lbl {
   padding: 2px 7px; font-weight: 700; line-height: 1.4;
 }
-.sw-sports .sx-live   { color: var(--text-hi); background: var(--hot); box-shadow: 0 0 8px rgba(217,138,135,.4); }
+.sw-sports .sx-live   { color: var(--text-hi); background: var(--hot); box-shadow: 0 0 8px rgba(255,90,95,.4); }
 .sw-sports .sx-final  { color: var(--text-2); background: rgba(255,255,255,.04); border: 1px solid var(--border); padding: 1px 6px; }
 .sw-sports .sx-sched  { color: var(--text-2); }
 .sw-sports .sx-time   { color: var(--text-2); font-size: var(--fs-xs); margin-left: auto; font-family: var(--mono); }
@@ -2442,7 +2442,7 @@ body {
 @keyframes spin { to { transform: rotate(360deg); } }
 .boot-icon {
   width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center;
-  border-radius: var(--r-control); background: rgba(217,138,135,.1); color: var(--hot);
+  border-radius: var(--r-control); background: rgba(255,90,95,.1); color: var(--hot);
 }
 .boot-retry { display: inline-flex; align-items: center; gap: var(--s-2); margin-left: 52px; }
 
@@ -2460,8 +2460,8 @@ body {
 .user-attachment-size { color: var(--text-dim); white-space: nowrap; }
 
 .setting-risk {
-  margin-bottom: 0; padding: var(--s-3); border: 1px solid rgba(217,192,105,.28);
-  border-radius: var(--r-control); background: rgba(217,192,105,.055);
+  margin-bottom: 0; padding: var(--s-3); border: 1px solid rgba(245,165,36,.28);
+  border-radius: var(--r-control); background: rgba(245,165,36,.055);
 }
 .field-hint.warning { margin-top: calc(-1 * var(--s-2)); color: var(--warn); line-height: 1.5; }
 .settings-status { margin-right: auto; color: var(--text-2); font-size: var(--fs-xs); }
@@ -2789,3 +2789,77 @@ div.mb-row { cursor: default; }
   .mb-skel-lines i, .mb-bar.indeterminate i, .sidebar-pull-badge { animation: none; }
   .mb-detail, .mb-toast, .mb-bar i, .mb-inline-progress i { transition: none; }
 }
+
+/* ===== One language with AnyGear ==============================================
+   Cagentic and AnyGear are the same owner's products and are meant to read as siblings: the
+   tokens above already carry AnyGear's palette, radii, easing and durations. These are the
+   rules of its design language that are habits rather than values, applied here once instead
+   of scattered through the file. See design-system/cagentic-gateway/MASTER.md. */
+
+/* Technical facts are set in mono: model tags, versions, shortcuts, token counts, the language
+   of a code block. Prose and labels never are. The slashed zero is what tells 0 from O in a
+   model tag such as qwen3:8b-q4_K_M. */
+.ms-name, .mm-item, .gateway-version, kbd, .done-stats, .token-stats .ctx-text,
+.cb-lang, .mb-quant-name, .mb-quant-size, .mb-cap-size, .mb-dl-name, .mb-dl-meta, .mb-row-stats {
+  font-family: var(--code); font-feature-settings: "zero" 1;
+}
+/* Sentence case everywhere. The language label was the page's one all-caps string. */
+.cb-lang { text-transform: none; }
+
+/* Headings tighten as they grow. */
+.msg-body h1, .msg-body h2, .msg-body h3, .panel-hdr, .modal-title, .mb-heading h2, .mb-detail-title, .mb-intro h3 {
+  letter-spacing: -.02em;
+}
+
+/* A live status dot carries a soft halo of its own colour; a stopped or failed one does not, so
+   "running" is readable from the edge of the eye without the dot having to move. */
+.ms-dot:not(.off):not(.loading):not(.offline),
+.gateway-status-dot.online {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
+}
+
+/* The primary button is the inverted one, and it answers a hover by stepping down to the muted
+   foreground rather than by fading — an opacity change on a white button over black reads as
+   the button being disabled. */
+.mb-btn.primary:hover { opacity: 1; background: var(--text-2); }
+
+/* The one futuristic gesture on the home screen: a faint grid behind the greeting, fading out
+   to nothing on every side. Every other screen stays plain. */
+:root { --grid-line: rgb(255 255 255 / .045); }
+:root[data-theme="light"] { --grid-line: rgb(0 0 0 / .05); }
+@media (prefers-color-scheme: light) { :root[data-theme="auto"] { --grid-line: rgb(0 0 0 / .05); } }
+.j-empty { position: relative; isolation: isolate; }
+.j-empty::before {
+  content: ""; position: absolute; z-index: -1; pointer-events: none;
+  inset: -200px -30vw auto; height: 640px;
+  background-image:
+    linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+  background-size: 64px 64px; background-position: center top;
+  -webkit-mask-image: radial-gradient(50% 50% at 50% 45%, #000 0%, transparent 100%);
+          mask-image: radial-gradient(50% 50% at 50% 45%, #000 0%, transparent 100%);
+}
+
+/* A toast shows how long it will stay: a thin bar along its bottom edge runs down over the same
+   3.2s the script waits before hiding it. Square-cornered like every other floating panel —
+   the pill made it the one rounded thing on the page. */
+.mb-toast {
+  border-radius: var(--r-control); overflow: hidden;
+  background: var(--panel-bg); color: var(--text); border: 1px solid var(--border-h);
+}
+.mb-toast::after {
+  content: ""; position: absolute; left: 0; bottom: 0; height: 2px; width: 100%;
+  background: var(--text-dim); transform-origin: left; transform: scaleX(0);
+}
+.mb-toast.show::after { animation: toastTimer 3.2s linear forwards; }
+.mb-toast.err { background: var(--panel-bg); color: var(--text); border-color: var(--hot); }
+.mb-toast.err::after { background: var(--hot); }
+@keyframes toastTimer { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+
+/* Lines, not shadows: a surface is separated by its 1px border, and a shadow is kept for what
+   floats above the page (menus, dialogs, toasts). The composer sits in the page, so focus is
+   shown by its border stepping up to the strong line. It is also a panel, not a pill — full
+   radius is for pills and status dots only. */
+.cmd-box, .cmd-box:focus-within,
+#app.empty-chat .cmd-box, #app.empty-chat .cmd-box:focus-within { box-shadow: none; border-radius: var(--r-card); }
+#app.empty-chat .icon-action, #app.empty-chat .exec-btn { border-radius: var(--r-control); }

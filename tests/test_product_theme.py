@@ -18,7 +18,7 @@ def test_gateway_uses_the_black_and_white_palette() -> None:
 
     for dark, light in (
         ("#000000", "#ffffff"),
-        ("#ededed", "#171717"),
+        ("#ededed", "#0a0a0a"),
     ):
         assert dark in gateway and light in gateway
 
@@ -28,9 +28,9 @@ def test_gateway_and_extension_share_semantic_state_colors() -> None:
     extension = (EXTENSION / "theme.css").read_text(encoding="utf-8")
 
     for dark, light in (
-        ("#8ecf95", "#2f7d43"),
-        ("#d9c069", "#8a6d10"),
-        ("#d98a87", "#b03a35"),
+        ("#3ecf8e", "#0f8a5f"),
+        ("#f5a524", "#a35f00"),
+        ("#ff5a5f", "#d12f35"),
     ):
         assert dark in gateway and light in gateway
         assert dark in extension and light in extension
@@ -42,10 +42,12 @@ def test_gateway_and_extension_share_the_product_palette() -> None:
 
     for dark, light in (
         ("#000000", "#ffffff"),
-        ("#ededed", "#171717"),
-        ("#a1a1a1", "#4d4d4d"),
-        ("#8f8f8f", "#666666"),
-        ("#2e2e2e", "#e5e5e5"),
+        # AnyGear's tokens, value for value: the two products share one palette.
+        ("#ededed", "#0a0a0a"),
+        ("#a1a1a1", "#5c5c5c"),
+        ("#858585", "#6e6e6e"),
+        ("#262626", "#e5e5e5"),
+        ("#3d3d3d", "#cfcfcf"),
     ):
         assert dark in gateway and light in gateway
         assert dark in extension and light in extension
