@@ -6,6 +6,37 @@ publishes a release.
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-13
+
+### Added — model recommendations for this computer
+
+The model browser opens on **For this PC**: Cagentic reads your memory and
+graphics card (standard library only: the Windows registry and
+GlobalMemoryStatusEx, nvidia-smi, /proc and sysfs on Linux, unified memory on
+Apple silicon) and recommends library models that fit. Every Hugging Face file
+and library size is labelled **Runs well**, **Runs slowly** or **Too big**, and
+the suggested quantization drops below Q4_K_M when that wouldn't load.
+
+### Changed — one row per model in Hugging Face search
+
+Re-uploads of the same weights are folded into one row, led by the model's own
+maker; the others are under **Other versions** when you open it.
+
+### Changed — a new model picker
+
+Models are grouped by where they run (this computer, OpenAI, Anthropic), with
+parameters, quantization and size for local ones, search as you type, and the
+effort dial under the list.
+
+### Changed — Settings and chat
+
+Settings is eleven sections that save each change as you make it, with new
+provider setup (Ollama address, OpenAI and Anthropic keys), tool toggles,
+response style, chat export and delete-all; the Updates row is under About.
+Chats are grouped by date, Ctrl/Cmd+K opens a command palette (New chat moves to
+Ctrl/Cmd+Shift+O), and typing "/" lists commands. Local replies show tokens per
+second instead of $0.00.
+
 ## 0.2.0 — 2026-12-13
 
 ### Added — the terminal ships inside the desktop app
