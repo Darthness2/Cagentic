@@ -6,6 +6,15 @@ publishes a release.
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-13
+
+### Added — the terminal ships inside the desktop app
+
+The Windows installer now includes the `cagentic` command (a console twin of
+`Cagentic.exe` sharing its runtime) and puts the app folder on your PATH, so one
+in-app update covers the app and the terminal. An update waits until open
+terminal sessions close before installing.
+
 ### Changed — the desktop app is the gateway
 
 There is no standalone gateway any more. The desktop app is it: while it runs,
@@ -19,6 +28,8 @@ existed for the container and could widen the gateway without LAN mode). The
 terminal's `/token` now asks the running desktop app for a pairing code instead
 of starting a gateway of its own, and says so when the app isn't running. For
 an always-on gateway, keep the app in the tray with "Start when I sign in".
+
+## 0.1.0 — 2026-12-13
 
 ### Added — the desktop app updates itself
 
