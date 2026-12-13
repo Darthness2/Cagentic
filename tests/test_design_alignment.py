@@ -79,7 +79,7 @@ def test_the_shared_geometry_has_not_drifted() -> None:
         # The stylesheets pad token values into columns, so match on the declaration not the text.
         return re.search(rf"{re.escape(token)}:\s*{re.escape(value)}\s*;", css) is not None
 
-    for token, value in (("--r-control", "8px"), ("--r-card", "12px"), ("--r-sheet", "16px")):
+    for token, value in (("--r-control", "6px"), ("--r-card", "10px"), ("--r-sheet", "10px")):
         assert declares(WEB_CSS, token, value), token
         assert declares(EXTENSION_CSS, f"--cag-r-{token.removeprefix('--r-')}", value), token
     # The app's Spacing scale, in the same order.
