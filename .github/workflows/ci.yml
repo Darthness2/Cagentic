@@ -54,8 +54,14 @@ jobs:
   # Publishing is gated on a v* tag and on the whole matrix being green, so a
   # tag can never ship something the tests have not seen. Uses PyPI's trusted
   # publishing, which needs the id-token permission and no stored secret.
+  #
+  # It also waits on the repository variable PUBLISH_PYPI being "true": the trusted
+  # publisher has never been set up on PyPI, so v0.1.0 and v0.2.0 both ended with a
+  # red "invalid-publisher" job that said nothing about the release itself (the
+  # desktop installer ships from desktop.yml regardless). Set the variable once PyPI
+  # is configured.
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_PYPI == 'true'
     needs: [lint, test]
     runs-on: ubuntu-latest
     environment: pypi
