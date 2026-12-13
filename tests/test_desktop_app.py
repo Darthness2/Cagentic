@@ -313,3 +313,24 @@ def test_the_self_test_passes_from_source(monkeypatch, capsys):
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", "")
     pytest.importorskip("webview", reason="the desktop extra isn't installed")
     assert desktop.self_test() == 0
+
+
+def test_windows_gets_an_ico_and_every_entry_is_a_bitmap(monkeypatch):
+    """The first Windows launch crashed: pywebview handed a PNG to System.Drawing.Icon.
+
+    .NET Framework's Icon also refuses PNG-compressed entries inside an .ico, so the file has to
+    be classic bitmaps throughout, not just carry the right extension.
+    """
+    import struct
+
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    assert desktop.window_icon_name() == "cagentic.ico"
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+    assert desktop.window_icon_name() == "cagentic.png"
+
+    data = desktop._asset_path("cagentic.ico").read_bytes()
+    reserved, kind, count = struct.unpack("<HHH", data[:6])
+    assert (reserved, kind) == (0, 1) and count >= 8
+    for i in range(count):
+        size, offset = struct.unpack("<II", data[6 + 16 * i + 8 : 6 + 16 * i + 16])
+        assert data[offset : offset + 4] != b"\x89PNG", f"entry {i} is PNG-compressed"
