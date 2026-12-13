@@ -3212,7 +3212,32 @@ function syncThemeChrome(t){
   // the artwork, and a second copy in JS would be free to drift from it.
   const icon=document.querySelector('link[rel="icon"]');
   if(icon) icon.href=dark?'/favicon-dark.svg':'/favicon-light.svg';
+  desktopThemeChanged(dark);
 }
+// ---- DESKTOP SHELL ------------------------------------------------------------
+// Inside the desktop app (cagentic/desktop.py) the page sits in a native window whose title bar
+// is drawn by the OS. Reporting the resolved theme lets the shell darken that bar with the page,
+// and open the next launch in the same theme. A no-op in a browser tab.
+const IS_DESKTOP=new URLSearchParams(location.search).get('shell')==='desktop';
+if(IS_DESKTOP) document.documentElement.classList.add('shell-desktop');
+let _desktopDark=null;
+function desktopThemeChanged(dark){
+  if(!IS_DESKTOP) return;
+  _desktopDark=dark;
+  const send=()=>{
+    const api=window.pywebview&&window.pywebview.api;
+    if(api&&api.theme_changed) api.theme_changed(_desktopDark?'dark':'light');
+  };
+  if(window.pywebview&&window.pywebview.api) send();
+  else window.addEventListener('pywebviewready',send,{once:true});
+}
+// The shortcut hint used to say ⌘ K everywhere; the handler accepts Ctrl or ⌘, so the hint
+// names whichever key this keyboard actually has.
+(function(){
+  const kbd=document.getElementById('newChatKbd');
+  const mac=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
+  if(kbd&&mac) kbd.textContent='\u2318 K';
+})();
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme',t);
   syncThemeChrome(t);

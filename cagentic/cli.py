@@ -121,6 +121,11 @@ class RuntimeOptions:
     stream_json: bool = False
     # The real stdout, held while human-facing output is redirected to stderr.
     stream_sink: Any = None
+    # Embedding host for serve mode (the desktop window). It is handed the
+    # running Gateway instead of the terminal parking on it, and owns the stop
+    # event that ends the run when its window closes.
+    on_gateway: Any = None
+    stop_event: Any = None
 
 
 def _search_sessions(query: str) -> list[dict]:
@@ -2849,7 +2854,13 @@ def _run_runtime(args: RuntimeOptions) -> int:
             logger.warning("shutdown: gateway stop failed", exc_info=True)
 
     atexit.register(_shutdown)
-    for sig_name in ("SIGTERM", "SIGBREAK", "SIGHUP"):
+    import threading
+
+    # signal.signal() only works on the main thread. The desktop app runs this
+    # whole function on a worker so its GUI can own the main thread, and every
+    # attempt here used to log a ValueError traceback per signal.
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    for sig_name in ("SIGTERM", "SIGBREAK", "SIGHUP") if on_main_thread else ():
         sig = getattr(signal, sig_name, None)
         if sig is None:
             continue
@@ -2876,24 +2887,28 @@ def _run_runtime(args: RuntimeOptions) -> int:
         # the background gateway keeps serving yesterday's code. Only in serve
         # mode — the REPL's own `/gateway on` shares this process, and
         # re-execing would kill the user's session.
+        # Never under an embedding host: re-execing would take its window down
+        # with it, and a frozen desktop build has no source tree to watch.
+        embedded = args.on_gateway is not None
         reloader = None
-        if _configured_bool(cfg, "gateway.auto_reload", True):
+        if not embedded and _configured_bool(cfg, "gateway.auto_reload", True):
             from .autoreload import GatewayReloader
 
             reloader = GatewayReloader(is_busy=gw.is_busy, shutdown=gw.stop)
             reloader.start()
             ui.meta(f"watching {reloader.root} — restarts on code change")
 
-        try:
-            import threading
+        if embedded:
+            args.on_gateway(gw)
 
+        try:
             # Park the main thread with a short-timeout poll rather than
             # Event().wait() with no timeout: on Windows an unbounded wait
             # blocks in a non-interruptible C-level call, so SIGINT (Ctrl-C)
             # never raises KeyboardInterrupt and the gateway can't be stopped
             # with Ctrl-C. Returning to Python every 0.5s lets the default
             # SIGINT handler fire.
-            stop = threading.Event()
+            stop = args.stop_event or threading.Event()
             while not stop.wait(0.5):
                 pass
         except KeyboardInterrupt:
