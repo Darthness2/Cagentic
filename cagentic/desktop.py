@@ -539,6 +539,28 @@ class DesktopApi:
         if isinstance(page, str) and page.startswith(f"https://github.com/{updater.REPO}/"):
             webbrowser.open(page)
 
+    def autostart(self) -> dict:
+        """Settings > General: whether "Start when I sign in" can be offered, and its state."""
+        from . import desktop_background
+
+        return {
+            "supported": desktop_background.autostart_supported(),
+            "enabled": desktop_background.autostart_enabled(),
+        }
+
+    def set_autostart(self, enabled: bool) -> dict:
+        from . import desktop_background
+
+        if desktop_background.autostart_supported():
+            desktop_background.set_autostart(bool(enabled))
+        return self.autostart()
+
+    def open_data_folder(self) -> None:
+        """Settings > Data: the folder holding the config, chats and notes."""
+        from . import config
+
+        open_folder(config.config_dir())
+
     def theme_changed(self, theme: str) -> None:
         """The app reports its resolved theme so the title bar (and next launch) can follow."""
         if theme in ("dark", "light"):

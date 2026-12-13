@@ -21,6 +21,37 @@ let state = {
   _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true,
 };
 
+// ---- PREFERENCES (this device) ------------------------------------------------
+// How the app looks and feels on this screen: text size, width, density, the
+// send key. Kept in localStorage rather than the gateway's config because a
+// paired phone and the desktop window share one gateway and should not have to
+// share a text size. Applied as data attributes on <html>, which app.css reads.
+const PREF_DEFAULTS={textSize:'default',width:'default',density:'comfortable',codeWrap:false,
+  showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1'};
+let prefs={...PREF_DEFAULTS};
+try{
+  const saved=JSON.parse(localStorage.getItem('cagentic_prefs')||'{}');
+  for(const k of Object.keys(PREF_DEFAULTS)) if(typeof saved[k]===typeof PREF_DEFAULTS[k]) prefs[k]=saved[k];
+}catch(e){}
+function applyPrefs(){
+  const d=document.documentElement.dataset;
+  d.text=prefs.textSize; d.width=prefs.width; d.density=prefs.density;
+  d.codewrap=prefs.codeWrap?'on':'off'; d.stats=prefs.showStats?'on':'off';
+  d.motion=prefs.reduceMotion?'reduce':'auto'; d.starters=prefs.starters?'on':'off';
+  const hint=document.getElementById('hintText');
+  if(hint){
+    const mod=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'')?'\u2318':'Ctrl';
+    hint.textContent=prefs.sendKey==='mod'?mod+'+Enter to send \u2022 Enter for a new line':'Enter to send \u2022 Shift+Enter for a new line';
+  }
+}
+function setPref(key,value){
+  if(!(key in PREF_DEFAULTS)) return;
+  prefs[key]=value;
+  try{ localStorage.setItem('cagentic_prefs',JSON.stringify(prefs)); }catch(e){}
+  applyPrefs();
+}
+applyPrefs();
+
 // ---- CLOCK / ORB (retired) --------------------------------------------------
 // A wall clock and a 220-particle canvas orb were the two loudest pieces of
 // HUD decoration: neither told the user anything about their conversation, and
@@ -2254,7 +2285,7 @@ function speak(text){
   const next=()=>{
     if(run!==_speechRun||at>=chunks.length){ window.__jSpeak=false; return; }
     const u=new SpeechSynthesisUtterance(chunks[at++]); if(voice) u.voice=voice;
-    u.rate=1.0; u.pitch=0.9; u.onend=next; u.onerror=()=>{window.__jSpeak=false;};
+    u.rate=parseFloat(prefs.voiceRate)||1; u.pitch=0.9; u.onend=next; u.onerror=()=>{window.__jSpeak=false;};
     window.__jSpeak=true; speechSynthesis.speak(u);
   };
   next();
@@ -2701,7 +2732,8 @@ function setBootReady(ready){
   }
   syncComposerState();
 }
-function setModelBadge(m){ const n=$('#msName'); if(n) n.textContent=(m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
+function modelLabel(m){ return (m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
+function setModelBadge(m){ const n=$('#msName'); if(n) n.textContent=modelLabel(m); }
 async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
@@ -2912,55 +2944,6 @@ function syncWorkspaceMode(){ _syncWorkspacePane(); syncSidebarUI(); }
 if(WORKSPACE_OVERLAY_MEDIA.addEventListener) WORKSPACE_OVERLAY_MEDIA.addEventListener('change',syncWorkspaceMode);
 else WORKSPACE_OVERLAY_MEDIA.addListener(syncWorkspaceMode);
 window.addEventListener('resize',()=>requestAnimationFrame(clampHudWindows));
-function openSettings(){
-  if(!state.bootReady) return;
-  let returnFocus=document.activeElement;
-  if($('#headerMenu').contains(returnFocus)) returnFocus=$('#headerMenuBtn');
-  if(!SIDEBAR_MEDIA.matches&&$('#sessionsPanel').contains(returnFocus)) returnFocus=$('#logsBtn');
-  closeSessions(false,false);
-  const s=state.settings, sel=$('#setModel'); sel.innerHTML='';
-  (s.models&&s.models.length?s.models:[s.model]).forEach(m=>{
-    const o=document.createElement('option'); o.value=m; o.textContent=m; if(m===s.model) o.selected=true; sel.appendChild(o);
-  });
-  $('#setName').value=s.user_name||'';
-  $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature).toFixed(2);
-  $('#setStream').checked=!!s.stream; $('#setYolo').checked=!!s.yolo;
-  $('#setGwPort').value=s.gateway_port||8700;
-  $('#setGwAuto').checked=!!(s.gateway_auto_start!==false);
-  $('#setPanels').checked=!!(s.panels!==false);
-  $('#setProactive').checked=!!(s.proactive_enabled!==false);
-  $('#setDesktopNotifications').checked=!!(s.desktop_notifications!==false);
-  $('#setSysPrompt').value=s.system_prompt||'';
-  const status=$('#settingsStatus'); if(status){ status.textContent=''; status.classList.remove('error'); }
-  populateVoiceSelect();
-  openDialog('#settingsModal','#setModel',returnFocus);
-}
-function closeSettings(){ closeDialog('#settingsModal'); }
-async function saveSettings(){
-  const save=$('#saveSettings'), status=$('#settingsStatus');
-  save.disabled=true; save.textContent='Saving\u2026';
-  if(status){ status.textContent='Saving settings\u2026'; status.classList.remove('error'); }
-  state.voiceName=$('#setVoice').value||'';
-  try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(e){}
-  try{
-    state.settings=await api('/api/settings',{
-      model:$('#setModel').value, user_name:$('#setName').value, temperature:parseFloat($('#setTemp').value),
-      stream:$('#setStream').checked, yolo:$('#setYolo').checked,
-      gateway_port:parseInt($('#setGwPort').value)||8700,
-      gateway_auto_start:$('#setGwAuto').checked,
-      panels:$('#setPanels').checked,
-      proactive_enabled:$('#setProactive').checked,
-      desktop_notifications:$('#setDesktopNotifications').checked,
-      system_prompt:$('#setSysPrompt').value });
-    state.userName=state.settings.user_name||$('#setName').value.trim();
-    setModelBadge(state.settings.model); renderModelMenu(); setConnectionState('online'); closeSettings();
-  }catch(e){
-    if(status){ status.textContent=e.message||'Settings could not be saved. Try again.'; status.classList.add('error'); }
-  }finally{
-    save.disabled=false; save.textContent='Save changes';
-  }
-}
-
 // ---- VOICE OUT TOGGLE -------------------------------------------------------
 function toggleVoiceOut(){
   state.voiceOut=!state.voiceOut;
@@ -2969,6 +2952,7 @@ function toggleVoiceOut(){
   vb.setAttribute('aria-pressed', state.voiceOut?'true':'false');
   vb.title='Read replies aloud: '+(state.voiceOut?'on':'off');
   const stateLabel=$('#voiceOutState'); if(stateLabel) stateLabel.textContent=state.voiceOut?'On':'Off';
+  const pref=$('#prefVoiceOut'); if(pref) pref.checked=state.voiceOut;
   if(!state.voiceOut && window.speechSynthesis){ _speechRun++; speechSynthesis.cancel(); window.__jSpeak=false; }
   try{ localStorage.setItem('cagentic_voiceout', state.voiceOut?'1':'0'); }catch(e){}
 }
@@ -3255,6 +3239,7 @@ function applyTheme(t){
   }
   const stateLabel=$('#themeState');
   if(stateLabel) stateLabel.textContent=t==='auto'?'System':t.charAt(0).toUpperCase()+t.slice(1);
+  const tiles=document.querySelector('.theme-tiles'); if(tiles&&typeof stSetRadio==='function') stSetRadio(tiles,t);
   try{ localStorage.setItem('cagentic_theme',t); }catch(e){}
 }
 function cycleTheme(){
@@ -3283,7 +3268,12 @@ function submit(){
   send(outgoing.message,{displayText:typed,attachments:outgoing.attachments});
 }
 input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); });
-input.addEventListener('keydown', e=>{ if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit();} });
+input.addEventListener('keydown', e=>{
+  if(e.key!=='Enter'||e.isComposing) return;
+  // Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
+  const sends=prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey;
+  if(sends){ e.preventDefault(); submit(); }
+});
 sendBtn.onclick=submit;
 $('#stopBtn').onclick=abortGeneration;
 $('#micBtn').onclick=toggleMic;
@@ -3296,7 +3286,7 @@ $('#voiceOutBtn').onclick=()=>{ toggleVoiceOut(); closeHeaderMenu(true); };
 
 $('#closeSessionsBtn').onclick=()=>closeSessions(true);
 $('#sidebarNewChatBtn').onclick=newChat;
-$('#sidebarSettingsBtn').onclick=openSettings;
+$('#sidebarSettingsBtn').onclick=()=>openSettings();
 $('#newProjectModalClose').onclick=closeNewProjectModal;
 $('#newProjectCancel').onclick=closeNewProjectModal;
 $('#newProjectOk').onclick=async()=>{
@@ -3308,9 +3298,6 @@ $('#newProjectOk').onclick=async()=>{
 $('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#newProjectOk').click(); });
 $('#backdrop').onclick=()=>{closeSessions();};
 $('#closeSettings').onclick=closeSettings;
-$('#cancelSettings').onclick=closeSettings;
-$('#saveSettings').onclick=saveSettings;
-$('#setTemp').addEventListener('input',e=>{$('#tempVal').textContent=(+e.target.value).toFixed(2);});
 $('#settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal')closeSettings();});
 document.addEventListener('keydown',e=>{
   // Dialogs own the keyboard while open; global chat shortcuts must not
@@ -3319,7 +3306,7 @@ document.addEventListener('keydown',e=>{
   if(_visibleDialog()&&e.key!=='Escape') return;
   if((e.ctrlKey||e.metaKey)&&e.key==='k'){ e.preventDefault(); newChat(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='m'){ e.preventDefault(); toggleMic(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.key==='s'){ e.preventDefault(); openSettings(); return; }
+  if((e.ctrlKey||e.metaKey)&&(e.key==='s'||e.key===',')){ e.preventDefault(); openSettings(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='f'){ e.preventDefault(); openSessions(); $('#chatSearch').focus(); return; }
   if(e.key==='Escape'){
     // Stop takes priority: mid-generation, Escape should mean "stop", which is
@@ -3338,6 +3325,340 @@ document.addEventListener('keydown',e=>{
     else closeModelMenu();
   }
 });
+
+// ---- SETTINGS -----------------------------------------------------------------
+// Sections on the left, one pane at a time, and no Save button: each control
+// applies as it changes and the header says "Saved". The one-form dialog this
+// replaces sent every field on Save, so a single rejected value (a bad port)
+// held back the nine that were fine.
+const ST_PANES={general:'General',appearance:'Appearance',personalization:'Personalization',models:'Models',
+  tools:'Tools',voice:'Voice',notifications:'Notifications',devices:'Devices',shortcuts:'Shortcuts',data:'Data',about:'About'};
+let _stPane='general', _stStatusTimer=null, _stPairTimer=null;
+function stStatus(text,isErr){
+  const el=$('#settingsStatus'); if(!el) return;
+  clearTimeout(_stStatusTimer);
+  el.textContent=text||''; el.classList.toggle('error',!!isErr);
+  if(text&&!isErr) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
+}
+function stSelectPane(name,{focus=false}={}){
+  if(!ST_PANES[name]) name='general';
+  _stPane=name;
+  document.querySelectorAll('.st-tab').forEach(t=>{
+    const on=t.dataset.pane===name;
+    t.classList.toggle('active',on); t.setAttribute('aria-selected',on?'true':'false'); t.tabIndex=on?0:-1;
+    if(on&&focus) t.focus();
+  });
+  document.querySelectorAll('.st-pane').forEach(p=>{ p.hidden=p.dataset.pane!==name; });
+  $('#stPaneTitle').textContent=ST_PANES[name];
+  $('#stBody').scrollTop=0;
+  try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
+}
+// One request per change. On failure the control goes back to what the gateway
+// last confirmed, so the page never shows a value that was not saved.
+async function saveSetting(patch){
+  stStatus('Saving…');
+  try{
+    state.settings=await api('/api/settings',patch);
+    stAfterSave(); stStatus('Saved'); setConnectionState('online');
+    return true;
+  }catch(e){
+    stStatus(e.message||'Settings could not be saved. Try again.',true);
+    try{ state.settings=await api('/api/settings'); }catch(_){}
+    stFill();
+    return false;
+  }
+}
+function stAfterSave(){
+  const s=state.settings;
+  state.userName=s.user_name||'';
+  setModelBadge(s.model); renderModelMenu();
+  const title=document.querySelector('.j-empty-title');
+  if(title){ const who=state.userName.trim().split(/\s+/)[0]; title.textContent='What should we work on'+(who?', '+who:'')+'?'; }
+  stFill();
+}
+function stSetRadio(group,value){
+  group.querySelectorAll('[role="radio"]').forEach(b=>{
+    const on=b.dataset.value===String(value);
+    b.setAttribute('aria-checked',on?'true':'false'); b.tabIndex=on?0:-1;
+  });
+  if(!group.querySelector('[role="radio"][tabindex="0"]')){ const first=group.querySelector('[role="radio"]'); if(first) first.tabIndex=0; }
+}
+// Fill every control from what is known. Skips the field being typed in, so a
+// save triggered elsewhere cannot overwrite a half-written name or prompt.
+function stFill(){
+  const s=state.settings||{}, active=document.activeElement;
+  const set=(id,value)=>{ const el=$('#'+id); if(el&&el!==active) el.value=value; };
+  const check=(id,on)=>{ const el=$('#'+id); if(el) el.checked=!!on; };
+  set('setName',s.user_name||'');
+  const sel=$('#setModel');
+  if(sel&&sel!==active){
+    sel.innerHTML='';
+    (s.models&&s.models.length?s.models:[s.model]).forEach(m=>{
+      const o=document.createElement('option'); o.value=m; o.textContent=modelLabel(m); if(m===s.model) o.selected=true; sel.appendChild(o);
+    });
+  }
+  if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
+  check('setStream',s.stream); check('setYolo',s.yolo);
+  check('setPanels',s.panels!==false);
+  check('setProactive',s.proactive_enabled!==false);
+  check('setDesktopNotifications',s.desktop_notifications!==false);
+  set('setGwPort',s.gateway_port||8700);
+  set('setSysPrompt',s.system_prompt||''); stPromptCount();
+  check('setLan',s.lan);
+  document.querySelectorAll('#settingsModal [role="radiogroup"][data-setting]').forEach(g=>stSetRadio(g,s[g.dataset.setting]||'default'));
+  document.querySelectorAll('#settingsModal [role="radiogroup"][data-pref]').forEach(g=>{
+    stSetRadio(g,g.dataset.pref==='theme'?(document.documentElement.dataset.theme||'auto'):prefs[g.dataset.pref]);
+  });
+  document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{ c.checked=!!prefs[c.dataset.pref]; });
+  check('prefVoiceOut',state.voiceOut);
+  $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
+  $('#stVersion').textContent=s.version||'--';
+  // Network access is read once, when the app starts listening.
+  const pending=!!s.lan!==!!s.lan_active;
+  $('#stLanHint').textContent=pending
+    ? 'Quit and reopen Cagentic to '+(s.lan?'start':'stop')+' listening on your network.'
+    : 'Lets a phone on the same Wi-Fi reach Cagentic. Every device still has to pair with a code.';
+  $('#stLanHint').classList.toggle('pending',pending);
+  $('#stLanAddressRow').hidden=!s.lan_active;
+  $('#stLanAddress').textContent=s.lan_url||'';
+  $('#stPairBtn').disabled=!s.lan_active;
+  if(!_stPairTimer) $('#stPairHint').textContent=s.lan_active
+    ? 'Shows a one-time code to enter on the device.'
+    : 'Turn on network access above and restart Cagentic first.';
+  stRenderProviders(); stRenderToolGroups();
+}
+function stPromptCount(){
+  const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
+  out.textContent=ta.value.length?ta.value.length.toLocaleString()+' / 8,000':'';
+}
+function stRenderProviders(){
+  const info=(state.settings&&state.settings.providers)||{};
+  document.querySelectorAll('.st-provider').forEach(card=>{
+    const name=card.dataset.provider, p=info[name]||{};
+    const stateEl=card.querySelector('.st-provider-state'), dot=card.querySelector('.st-dot');
+    const count=p.models?p.models+' model'+(p.models===1?'':'s'):'';
+    let label, on, saved=false;
+    if(name==='ollama'){
+      on=p.models>0; label=on?count:'No models found';
+      const host=$('#setOllamaHost');
+      if(host!==document.activeElement) host.value=p.host||'';
+      host.disabled=!!p.host_from_env;
+      card.querySelector('[data-act="save-host"]').disabled=!!p.host_from_env;
+      if(p.host_from_env) label+=' · set by OLLAMA_HOST';
+    } else {
+      // A saved key that lists no models is most often a wrong key, so it does not
+      // get the green dot a working one does.
+      saved=!!p.configured; on=saved&&p.models>0;
+      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count)
+        :'Key saved, but no models came back. Check the key.';
+      const key=card.querySelector('input[type="password"]');
+      key.placeholder=p.from_env?'Set by an environment variable':(saved?'Enter a new key to replace it':(name==='openai'?'sk-...':'sk-ant-...'));
+      key.disabled=!!p.from_env;
+      card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
+      const remove=card.querySelector('[data-act="remove-key"]');
+      remove.hidden=!saved||!!p.from_env;
+      if(name==='openai'){ const base=$('#setOpenaiBase'); if(base!==document.activeElement) base.value=p.base_url||''; }
+    }
+    stateEl.textContent=label; dot.classList.toggle('on',!!on);
+  });
+}
+function stRenderToolGroups(){
+  const host=$('#stToolGroups'); if(!host) return;
+  const groups=(state.settings&&state.settings.tool_groups)||[];
+  host.innerHTML=groups.map(g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+
+    '<span class="st-tag">'+g.tools+' tool'+(g.tools===1?'':'s')+'</span></label>'+(g.hint?'<small>'+esc(g.hint)+'</small>':'')+'</div>'+
+    '<label class="toggle"><input id="tg-'+esc(g.name)+'" type="checkbox" data-group="'+esc(g.name)+'"'+(g.enabled?' checked':'')+' /><span></span></label></div>').join('');
+  host.querySelectorAll('input[data-group]').forEach(c=>{
+    c.onchange=()=>saveSetting({tool_groups:{[c.dataset.group]:c.checked}});
+  });
+}
+const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
+const MOD_KEY=IS_MAC?'⌘':'Ctrl';
+function stRenderKeys(){
+  const send=prefs.sendKey==='mod';
+  const keys=[
+    ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
+    ['New line',send?['Enter']:['Shift','Enter']],
+    ['Stop a response',['Esc']],
+    ['New chat',[MOD_KEY,'K']],
+    ['Search chats',[MOD_KEY,'F']],
+    ['Open settings',[MOD_KEY,',']],
+    ['Voice input',[MOD_KEY,'M']],
+    ['Edit your last message',['hover it, then Edit']],
+    ['Close a dialog or menu',['Esc']],
+  ];
+  $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+
+    '<span class="st-combo">'+combo.map(k=>k.length>6?'<span class="st-combo-text">'+esc(k)+'</span>':'<kbd>'+esc(k)+'</kbd>').join('')+'</span></div>').join('');
+  document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
+}
+function openSettings(pane){
+  if(!state.bootReady) return;
+  let returnFocus=document.activeElement;
+  if($('#headerMenu').contains(returnFocus)) returnFocus=$('#headerMenuBtn');
+  if(!SIDEBAR_MEDIA.matches&&$('#sessionsPanel').contains(returnFocus)) returnFocus=$('#logsBtn');
+  closeSessions(false,false);
+  let remembered='general';
+  try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
+  stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill();
+  stSelectPane(typeof pane==='string'?pane:remembered);
+  openDialog('#settingsModal','.st-tab.active',returnFocus);
+  // Providers and model counts change outside this page (a download finishing,
+  // Ollama starting), so ask again rather than showing what boot saw.
+  api('/api/settings').then(s=>{ state.settings=s; stFill(); }).catch(()=>{});
+}
+function closeSettings(){
+  // A prompt still inside its typing pause is saved rather than dropped.
+  if(_stPromptTimer){ clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:$('#setSysPrompt').value}); }
+  closeDialog('#settingsModal');
+}
+function stDesktopFill(){
+  const api_=IS_DESKTOP&&window.pywebview&&window.pywebview.api;
+  const group=$('#stDesktopGeneral');
+  if(!api_||!api_.autostart){ if(group) group.hidden=true; return; }
+  api_.autostart().then(r=>{
+    group.hidden=!(r&&r.supported);
+    $('#setAutostart').checked=!!(r&&r.enabled);
+  }).catch(()=>{ group.hidden=true; });
+}
+
+// -- wiring --
+document.querySelectorAll('.st-tab').forEach(t=>{ t.onclick=()=>stSelectPane(t.dataset.pane); });
+$('.st-tabs').addEventListener('keydown',e=>{
+  const tabs=[...document.querySelectorAll('.st-tab')], at=tabs.findIndex(t=>t.dataset.pane===_stPane);
+  let next=-1;
+  if(e.key==='ArrowDown'||e.key==='ArrowRight') next=(at+1)%tabs.length;
+  else if(e.key==='ArrowUp'||e.key==='ArrowLeft') next=(at-1+tabs.length)%tabs.length;
+  else if(e.key==='Home') next=0; else if(e.key==='End') next=tabs.length-1;
+  if(next<0) return;
+  e.preventDefault(); stSelectPane(tabs[next].dataset.pane,{focus:true});
+});
+// Segmented controls and the theme tiles are radio groups: click or arrow keys.
+function stPickRadio(group,value){
+  stSetRadio(group,value);
+  if(group.dataset.pref==='theme') applyTheme(value);
+  else if(group.dataset.pref){ setPref(group.dataset.pref,value); if(group.dataset.pref==='sendKey') stRenderKeys(); }
+  else if(group.dataset.setting) saveSetting({[group.dataset.setting]:value});
+}
+document.querySelectorAll('#settingsModal [role="radiogroup"]').forEach(group=>{
+  group.addEventListener('click',e=>{
+    const b=e.target.closest('[role="radio"]'); if(b&&group.contains(b)) stPickRadio(group,b.dataset.value);
+  });
+  group.addEventListener('keydown',e=>{
+    const items=[...group.querySelectorAll('[role="radio"]')], at=items.indexOf(document.activeElement);
+    if(at<0) return;
+    let next=-1;
+    if(e.key==='ArrowRight'||e.key==='ArrowDown') next=(at+1)%items.length;
+    else if(e.key==='ArrowLeft'||e.key==='ArrowUp') next=(at-1+items.length)%items.length;
+    if(next<0) return;
+    e.preventDefault(); e.stopPropagation(); stPickRadio(group,items[next].dataset.value); items[next].focus();
+  });
+});
+document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{
+  c.onchange=()=>setPref(c.dataset.pref,c.checked);
+});
+document.querySelectorAll('#settingsModal input[type="checkbox"][data-setting]').forEach(c=>{
+  c.onchange=()=>saveSetting({[c.dataset.setting]:c.checked});
+});
+$('#setName').addEventListener('change',e=>saveSetting({user_name:e.target.value}));
+$('#setModel').addEventListener('change',e=>saveSetting({model:e.target.value}));
+$('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target.value).toFixed(2); });
+$('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));
+$('#setGwPort').addEventListener('change',e=>{
+  const port=parseInt(e.target.value,10);
+  if(!(port>=1&&port<=65535)){ stStatus('The port must be a number from 1 to 65535.',true); stFill(); return; }
+  saveSetting({gateway_port:port});
+});
+// Custom instructions save themselves after a pause in typing, and on leaving the field.
+let _stPromptTimer=null;
+$('#setSysPrompt').addEventListener('input',e=>{
+  stPromptCount(); clearTimeout(_stPromptTimer);
+  _stPromptTimer=setTimeout(()=>{ _stPromptTimer=null; saveSetting({system_prompt:e.target.value}); },900);
+});
+$('#setSysPrompt').addEventListener('blur',e=>{
+  if(!_stPromptTimer) return;
+  clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:e.target.value});
+});
+$('#stProviders').addEventListener('click',async e=>{
+  const btn=e.target.closest('button[data-act]'); if(!btn) return;
+  const card=btn.closest('.st-provider'), provider=card.dataset.provider, act=btn.dataset.act;
+  const key=card.querySelector('input[type="password"]');
+  let patch=null;
+  if(act==='save-host') patch={ollama_host:$('#setOllamaHost').value.trim()};
+  else if(act==='save-base') patch={openai_base_url:$('#setOpenaiBase').value.trim()};
+  else if(act==='save-key'){
+    if(!key.value.trim()){ key.focus(); stStatus('Paste the key first.',true); return; }
+    patch={[provider+'_api_key']:key.value.trim()};
+  } else if(act==='remove-key') patch={[provider+'_api_key']:''};
+  if(!patch) return;
+  btn.disabled=true;
+  const ok=await saveSetting(patch);
+  btn.disabled=false;
+  // Clear the field either way: a key is never left sitting in the page.
+  if(key&&(act==='save-key'||act==='remove-key')) key.value='';
+  if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
+});
+$('#stProviders').addEventListener('keydown',e=>{
+  if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
+  e.preventDefault();
+  const row=e.target.closest('.st-inline'); const btn=row&&row.querySelector('button[data-act]'); if(btn) btn.click();
+});
+$('#stBrowseModels').onclick=()=>{ closeSettings(); openModels(); };
+$('#prefVoiceOut').onchange=()=>toggleVoiceOut();
+$('#setVoice').addEventListener('change',e=>{
+  state.voiceName=e.target.value||'';
+  try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(_){}
+});
+$('#stVoiceTest').onclick=()=>speak('This is how Cagentic sounds when it reads a reply aloud.');
+$('#setAutostart').onchange=e=>{
+  const api_=window.pywebview&&window.pywebview.api; if(!api_||!api_.set_autostart) return;
+  api_.set_autostart(e.target.checked).then(r=>{ e.target.checked=!!(r&&r.enabled); stStatus('Saved'); })
+    .catch(()=>stStatus('That could not be changed.',true));
+};
+$('#stOpenData').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_data_folder) a.open_data_folder(); };
+$('#stOpenLogs').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_logs) a.open_logs(); };
+// Pairing: a one-time code, shown with the time it has left.
+function stPairStop(){
+  clearInterval(_stPairTimer); _stPairTimer=null;
+  $('#stPair').classList.add('hidden'); $('#stPairBtn').classList.remove('hidden');
+}
+$('#stPairBtn').onclick=async()=>{
+  try{
+    const r=await api('/api/pair/open',{});
+    let left=+r.expires_in||120;
+    $('#stPairCode').textContent=String(r.code||'').replace(/(\d{3})(\d{3})/,'$1 $2');
+    $('#stPair').classList.remove('hidden'); $('#stPairBtn').classList.add('hidden');
+    $('#stPairHint').textContent='On the device, choose "'+(r.name||'this computer')+'" and enter the code.';
+    const tick=()=>{
+      if(left<=0){ stPairStop(); stFill(); return; }
+      $('#stPairLeft').textContent='Expires in '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'); left--;
+    };
+    clearInterval(_stPairTimer); tick(); _stPairTimer=setInterval(tick,1000);
+  }catch(e){ stStatus(e.message||'Pairing could not be started.',true); }
+};
+$('#stPairCancel').onclick=async()=>{ try{ await api('/api/pair/cancel',{}); }catch(e){} stPairStop(); stFill(); };
+$('#stExport').onclick=async()=>{
+  const btn=$('#stExport'); btn.disabled=true;
+  try{
+    const data=await api('/api/chats/export');
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+    a.download='cagentic-chats-'+new Date().toISOString().slice(0,10)+'.json';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+    const n=(data.chats||[]).length; stStatus('Exported '+n+' chat'+(n===1?'':'s'));
+  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  btn.disabled=false;
+};
+$('#stDeleteAll').onclick=()=>{
+  const n=state.chats.length;
+  showConfirm('Delete all '+n+' chat'+(n===1?'':'s')+'? Projects are kept, but every conversation is removed from this computer. This can\'t be undone.',async()=>{
+    try{
+      const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
+      state.chats=r.chats||[]; state.projects=r.projects||state.projects;
+      clearViewport(); setCurrent(current); renderSessions();
+      stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
+    }catch(e){ stStatus(e.message||'The chats could not be deleted.',true); }
+  });
+};
 
 // ---- MODEL BROWSER ----------------------------------------------------------
 // LM Studio-style discovery inside the app: live Hugging Face search (GGUF

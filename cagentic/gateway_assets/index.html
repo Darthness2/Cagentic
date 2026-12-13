@@ -47,6 +47,14 @@
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></symbol>
+  <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 0 0 5 5L11 20a2.1 2.1 0 0 1-3-3l8.5-8.5a4 4 0 0 0-2-2z"/><path d="m14.5 6.5 3-3"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20a2 2 0 0 0 4 0"/></symbol>
+  <symbol id="i-devices" viewBox="0 0 24 24"><rect x="3" y="5" width="12" height="10" rx="1.5"/><path d="M6 19h6M9 15v4"/><rect x="16" y="9" width="5" height="10" rx="1.2"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/></symbol>
+  <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="2.5"/><path d="M5 6v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5v-6"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.01"/></symbol>
   <symbol id="i-mark" viewBox="0 0 24 24"><path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86"/></symbol>
 </defs></svg>
 
@@ -225,78 +233,354 @@
 
 <div id="backdrop" class="backdrop hidden"></div>
 
-<!-- Settings modal -->
+<!-- Settings. Sections on the left, one pane on the right, and no Save button:
+     a change applies as it is made, the way it does in every app people already
+     know. The old dialog was a single scrolling form, which hid most of what the
+     app can do behind a scrollbar and made one typo cost a whole form. -->
 <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
-  <div class="modal-card">
-    <div class="modal-head">
-      <span class="panel-hdr" id="settingsTitle">Settings</span>
-      <button id="closeSettings" class="icon-btn" type="button" aria-label="Close settings"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
-    </div>
-    <div class="modal-body">
-      <div class="field">
-        <label class="field-label" for="setModel">Model</label>
-        <select id="setModel"></select>
+  <div class="modal-card st-card">
+    <nav class="st-nav" aria-label="Settings sections">
+      <h2 class="st-nav-title" id="settingsTitle">Settings</h2>
+      <div class="st-tabs" role="tablist" aria-orientation="vertical" aria-labelledby="settingsTitle">
+        <button class="st-tab" type="button" role="tab" id="stTab-general" data-pane="general" aria-controls="stPane-general"><svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg><span>General</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-appearance" data-pane="appearance" aria-controls="stPane-appearance"><svg class="ico" aria-hidden="true"><use href="#i-theme"/></svg><span>Appearance</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-personalization" data-pane="personalization" aria-controls="stPane-personalization"><svg class="ico" aria-hidden="true"><use href="#i-user"/></svg><span>Personalization</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-models" data-pane="models" aria-controls="stPane-models"><svg class="ico" aria-hidden="true"><use href="#i-cube"/></svg><span>Models</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-tools" data-pane="tools" aria-controls="stPane-tools"><svg class="ico" aria-hidden="true"><use href="#i-tool"/></svg><span>Tools</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-voice" data-pane="voice" aria-controls="stPane-voice"><svg class="ico" aria-hidden="true"><use href="#i-volume"/></svg><span>Voice</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-notifications" data-pane="notifications" aria-controls="stPane-notifications"><svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg><span>Notifications</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-devices" data-pane="devices" aria-controls="stPane-devices"><svg class="ico" aria-hidden="true"><use href="#i-devices"/></svg><span>Devices</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-shortcuts" data-pane="shortcuts" aria-controls="stPane-shortcuts"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg><span>Shortcuts</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-data" data-pane="data" aria-controls="stPane-data"><svg class="ico" aria-hidden="true"><use href="#i-database"/></svg><span>Data</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-about" data-pane="about" aria-controls="stPane-about"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>About</span></button>
       </div>
-      <div class="field">
-        <label class="field-label" for="setName">Your name</label>
-        <input id="setName" type="text" placeholder="Your name" />
+    </nav>
+    <div class="st-main">
+      <div class="st-head">
+        <h3 class="st-pane-title" id="stPaneTitle">General</h3>
+        <span id="settingsStatus" class="settings-status" role="status" aria-live="polite"></span>
+        <button id="closeSettings" class="icon-btn" type="button" aria-label="Close settings"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
-      <div class="field">
-        <label class="field-label" for="setTemp">Temperature &nbsp;<em id="tempVal">0.40</em></label>
-        <input id="setTemp" type="range" min="0" max="1.5" step="0.05" />
+      <div class="modal-body st-body" id="stBody">
+
+        <section class="st-pane" id="stPane-general" role="tabpanel" aria-labelledby="stTab-general" data-pane="general">
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="setName">Your name</label><small>How Cagentic greets and addresses you.</small></div>
+              <input id="setName" class="st-input" type="text" placeholder="Your name" autocomplete="off" data-setting="user_name" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><span id="lblSendKey">Send messages with</span><small>The other key combination starts a new line.</small></div>
+              <div class="seg" role="radiogroup" aria-labelledby="lblSendKey" data-pref="sendKey">
+                <button type="button" role="radio" data-value="enter">Enter</button>
+                <button type="button" role="radio" data-value="mod"><span class="mod-key">Ctrl</span>+Enter</button>
+              </div>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="prefStarters">Suggestions on a new chat</label><small>Show a few starting points under the message box.</small></div>
+              <label class="toggle"><input id="prefStarters" type="checkbox" data-pref="starters" /><span></span></label>
+            </div>
+          </div>
+          <div class="st-group desktop-only" id="stDesktopGeneral">
+            <div class="st-row">
+              <div class="st-label"><label for="setAutostart">Start when I sign in</label><small>Cagentic opens in the tray, so reminders, routines and paired devices keep working.</small></div>
+              <label class="toggle"><input id="setAutostart" type="checkbox" /><span></span></label>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><span>Workspace</span><small>The folder Cagentic reads and edits files in.</small></div>
+              <code class="st-value" id="stWorkspace"></code>
+            </div>
+          </div>
+        </section>
+
+        <section class="st-pane" id="stPane-appearance" role="tabpanel" aria-labelledby="stTab-appearance" data-pane="appearance" hidden>
+          <div class="st-block">
+            <div class="st-block-label" id="lblTheme">Theme</div>
+            <div class="theme-tiles" role="radiogroup" aria-labelledby="lblTheme" data-pref="theme">
+              <button type="button" role="radio" class="theme-tile" data-value="auto"><span class="tt-art tt-auto" aria-hidden="true"><i></i><i></i></span><span class="tt-name">System</span></button>
+              <button type="button" role="radio" class="theme-tile" data-value="dark"><span class="tt-art tt-dark" aria-hidden="true"><i></i></span><span class="tt-name">Dark</span></button>
+              <button type="button" role="radio" class="theme-tile" data-value="light"><span class="tt-art tt-light" aria-hidden="true"><i></i></span><span class="tt-name">Light</span></button>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><span id="lblTextSize">Text size</span><small>The size of messages in a conversation.</small></div>
+              <div class="seg" role="radiogroup" aria-labelledby="lblTextSize" data-pref="textSize">
+                <button type="button" role="radio" data-value="small">Small</button>
+                <button type="button" role="radio" data-value="default">Default</button>
+                <button type="button" role="radio" data-value="large">Large</button>
+              </div>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><span id="lblWidth">Conversation width</span><small>How wide messages run on a large window.</small></div>
+              <div class="seg" role="radiogroup" aria-labelledby="lblWidth" data-pref="width">
+                <button type="button" role="radio" data-value="narrow">Narrow</button>
+                <button type="button" role="radio" data-value="default">Default</button>
+                <button type="button" role="radio" data-value="wide">Wide</button>
+              </div>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><span id="lblDensity">Density</span><small>Compact fits more of a conversation on screen.</small></div>
+              <div class="seg" role="radiogroup" aria-labelledby="lblDensity" data-pref="density">
+                <button type="button" role="radio" data-value="comfortable">Comfortable</button>
+                <button type="button" role="radio" data-value="compact">Compact</button>
+              </div>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="prefCodeWrap">Wrap long lines in code</label><small>Off scrolls sideways instead.</small></div>
+              <label class="toggle"><input id="prefCodeWrap" type="checkbox" data-pref="codeWrap" /><span></span></label>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="prefStats">Show reply details</label><small>Tokens and time under each reply.</small></div>
+              <label class="toggle"><input id="prefStats" type="checkbox" data-pref="showStats" /><span></span></label>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="prefMotion">Reduce motion</label><small>Turn off transitions and the typing cursor. Your system setting is always respected.</small></div>
+              <label class="toggle"><input id="prefMotion" type="checkbox" data-pref="reduceMotion" /><span></span></label>
+            </div>
+          </div>
+          <p class="st-note">Appearance is saved on this device, so a paired phone can keep its own.</p>
+        </section>
+
+        <section class="st-pane" id="stPane-personalization" role="tabpanel" aria-labelledby="stTab-personalization" data-pane="personalization" hidden>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><span id="lblStyle">Response style</span><small>How much Cagentic says by default.</small></div>
+              <div class="seg" role="radiogroup" aria-labelledby="lblStyle" data-setting="response_style">
+                <button type="button" role="radio" data-value="concise">Concise</button>
+                <button type="button" role="radio" data-value="default">Default</button>
+                <button type="button" role="radio" data-value="detailed">Detailed</button>
+              </div>
+            </div>
+          </div>
+          <div class="st-block">
+            <label class="st-block-label" for="setSysPrompt">Custom instructions</label>
+            <p class="st-block-hint">Anything Cagentic should know or do in every chat: what you work on, how you like answers, what to avoid.</p>
+            <textarea id="setSysPrompt" class="st-textarea" rows="8" maxlength="8000" placeholder="For example: I'm a student learning Python. Explain things step by step and show short examples." data-setting="system_prompt"></textarea>
+            <div class="st-block-foot"><span id="sysPromptCount" class="st-count"></span></div>
+          </div>
+          <p class="st-note">A project can add its own instructions on top of these from its menu in the sidebar.</p>
+        </section>
+
+        <section class="st-pane" id="stPane-models" role="tabpanel" aria-labelledby="stTab-models" data-pane="models" hidden>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="setModel">Default model</label><small>Used for new chats. Switch any chat from the model menu.</small></div>
+              <select id="setModel" class="st-select" data-setting="model"></select>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><span id="lblEffort">Effort</span><small>How hard the model works before it answers. Higher is slower.</small></div>
+              <div class="seg" role="radiogroup" aria-labelledby="lblEffort" data-setting="effort">
+                <button type="button" role="radio" data-value="low">Low</button>
+                <button type="button" role="radio" data-value="medium">Medium</button>
+                <button type="button" role="radio" data-value="high">High</button>
+              </div>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="setTemp">Temperature</label><small>Lower is more predictable, higher is more varied.</small></div>
+              <div class="st-range"><input id="setTemp" type="range" min="0" max="1.5" step="0.05" data-setting="temperature" /><output id="tempVal" for="setTemp">0.40</output></div>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="setStream">Stream responses</label><small>Show a reply as it is written rather than all at once.</small></div>
+              <label class="toggle"><input id="setStream" type="checkbox" data-setting="stream" /><span></span></label>
+            </div>
+          </div>
+
+          <div class="st-section-head">
+            <h4>Providers</h4>
+            <button id="stBrowseModels" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Browse and download models</button>
+          </div>
+          <div class="st-group" id="stProviders">
+            <div class="st-provider" data-provider="ollama">
+              <div class="st-provider-head">
+                <span class="st-dot" aria-hidden="true"></span>
+                <strong>Ollama</strong><span class="st-provider-kind">On this computer</span>
+                <span class="st-provider-state"></span>
+              </div>
+              <div class="st-provider-body">
+                <label class="st-mini-label" for="setOllamaHost">Address</label>
+                <div class="st-inline">
+                  <input id="setOllamaHost" class="st-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="http://localhost:11434" />
+                  <button class="st-btn" type="button" data-act="save-host">Save</button>
+                </div>
+                <small class="st-provider-note">Runs local models, including the ones you download from Hugging Face.</small>
+              </div>
+            </div>
+            <div class="st-provider" data-provider="openai">
+              <div class="st-provider-head">
+                <span class="st-dot" aria-hidden="true"></span>
+                <strong>OpenAI</strong><span class="st-provider-kind">Cloud, or any compatible service</span>
+                <span class="st-provider-state"></span>
+              </div>
+              <div class="st-provider-body">
+                <label class="st-mini-label" for="setOpenaiKey">API key</label>
+                <div class="st-inline">
+                  <input id="setOpenaiKey" class="st-input mono" type="password" spellcheck="false" autocomplete="off" placeholder="sk-..." />
+                  <button class="st-btn" type="button" data-act="save-key">Save</button>
+                  <button class="st-btn quiet" type="button" data-act="remove-key">Remove</button>
+                </div>
+                <label class="st-mini-label" for="setOpenaiBase">API address</label>
+                <div class="st-inline">
+                  <input id="setOpenaiBase" class="st-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.openai.com/v1" />
+                  <button class="st-btn" type="button" data-act="save-base">Save</button>
+                </div>
+                <small class="st-provider-note">Point the address at any OpenAI-compatible service to use it here, such as Hugging Face's router (<code>https://router.huggingface.co/v1</code>) with a Hugging Face token as the key.</small>
+              </div>
+            </div>
+            <div class="st-provider" data-provider="anthropic">
+              <div class="st-provider-head">
+                <span class="st-dot" aria-hidden="true"></span>
+                <strong>Anthropic</strong><span class="st-provider-kind">Cloud</span>
+                <span class="st-provider-state"></span>
+              </div>
+              <div class="st-provider-body">
+                <label class="st-mini-label" for="setAnthropicKey">API key</label>
+                <div class="st-inline">
+                  <input id="setAnthropicKey" class="st-input mono" type="password" spellcheck="false" autocomplete="off" placeholder="sk-ant-..." />
+                  <button class="st-btn" type="button" data-act="save-key">Save</button>
+                  <button class="st-btn quiet" type="button" data-act="remove-key">Remove</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <p class="st-note">Keys are stored in Cagentic's config file on this computer and are never shown again after saving.</p>
+        </section>
+
+        <section class="st-pane" id="stPane-tools" role="tabpanel" aria-labelledby="stTab-tools" data-pane="tools" hidden>
+          <div class="st-group">
+            <div class="st-row st-risk">
+              <div class="st-label"><label for="setYolo">Auto-approve tool actions</label><small id="setYoloHint">Skips the confirmation before tools make changes. Leave this off unless you trust the active workspace and prompt.</small></div>
+              <label class="toggle"><input id="setYolo" type="checkbox" aria-describedby="setYoloHint" data-setting="yolo" /><span></span></label>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="setPanels">Charts and tables in replies</label><small>Lets the model draw visual panels. Off also frees up context.</small></div>
+              <label class="toggle"><input id="setPanels" type="checkbox" data-setting="panels" /><span></span></label>
+            </div>
+          </div>
+          <div class="st-section-head"><h4>What Cagentic can use</h4></div>
+          <div class="st-group" id="stToolGroups"></div>
+          <p class="st-note">Fewer tools leave more room for the conversation, which matters most on small local models.</p>
+        </section>
+
+        <section class="st-pane" id="stPane-voice" role="tabpanel" aria-labelledby="stTab-voice" data-pane="voice" hidden>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="prefVoiceOut">Read replies aloud</label><small>Speak each reply when it finishes.</small></div>
+              <label class="toggle"><input id="prefVoiceOut" type="checkbox" /><span></span></label>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="setVoice">Voice</label><small>Voices come from this device.</small></div>
+              <select id="setVoice" class="st-select"></select>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><span id="lblRate">Speaking speed</span></div>
+              <div class="seg" role="radiogroup" aria-labelledby="lblRate" data-pref="voiceRate">
+                <button type="button" role="radio" data-value="0.85">Slow</button>
+                <button type="button" role="radio" data-value="1">Normal</button>
+                <button type="button" role="radio" data-value="1.25">Fast</button>
+              </div>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><span>Preview</span><small>Hear the voice and speed you picked.</small></div>
+              <button id="stVoiceTest" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-volume"/></svg>Play sample</button>
+            </div>
+          </div>
+          <p class="st-note">Voice input uses the microphone button in the message box. What you say is always shown for review before it is sent.</p>
+        </section>
+
+        <section class="st-pane" id="stPane-notifications" role="tabpanel" aria-labelledby="stTab-notifications" data-pane="notifications" hidden>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="setProactive">Watch my schedule and deadlines</label><small>Cagentic checks reminders, deadlines and routines in the background.</small></div>
+              <label class="toggle"><input id="setProactive" type="checkbox" data-setting="proactive_enabled" /><span></span></label>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show a system notification when something needs you.</small></div>
+              <label class="toggle"><input id="setDesktopNotifications" type="checkbox" data-setting="desktop_notifications" /><span></span></label>
+            </div>
+          </div>
+        </section>
+
+        <section class="st-pane" id="stPane-devices" role="tabpanel" aria-labelledby="stTab-devices" data-pane="devices" hidden>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="setLan">Allow devices on my network</label><small id="stLanHint">Lets a phone on the same Wi-Fi reach Cagentic. Every device still has to pair with a code.</small></div>
+              <label class="toggle"><input id="setLan" type="checkbox" data-setting="lan" /><span></span></label>
+            </div>
+            <div class="st-row" id="stLanAddressRow" hidden>
+              <div class="st-label"><span>Address</span><small>What a device connects to.</small></div>
+              <code class="st-value" id="stLanAddress"></code>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><span>Pair a device</span><small id="stPairHint">Shows a one-time code to enter on the device.</small></div>
+              <button id="stPairBtn" class="st-btn" type="button">Show pairing code</button>
+            </div>
+            <div class="st-pair hidden" id="stPair" role="status" aria-live="polite">
+              <div class="st-pair-code" id="stPairCode"></div>
+              <div class="st-pair-meta"><span id="stPairLeft"></span><button id="stPairCancel" class="st-btn quiet" type="button">Cancel</button></div>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="setGwPort">Port</label><small>Applies the next time Cagentic starts.</small></div>
+              <input id="setGwPort" class="st-input mono narrow" type="number" min="1" max="65535" placeholder="8700" data-setting="gateway_port" />
+            </div>
+          </div>
+          <p class="st-note">The desktop app is what devices and the Chrome extension connect to. Keep it running in the tray to stay reachable.</p>
+        </section>
+
+        <section class="st-pane" id="stPane-shortcuts" role="tabpanel" aria-labelledby="stTab-shortcuts" data-pane="shortcuts" hidden>
+          <div class="st-group st-keys" id="stKeys"></div>
+        </section>
+
+        <section class="st-pane" id="stPane-data" role="tabpanel" aria-labelledby="stTab-data" data-pane="data" hidden>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><span>Export chats</span><small>Save every conversation as one JSON file.</small></div>
+              <button id="stExport" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Export</button>
+            </div>
+            <div class="st-row desktop-only">
+              <div class="st-label"><span>Data folder</span><small>Where chats, notes and settings are kept on this computer.</small></div>
+              <button id="stOpenData" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg>Open folder</button>
+            </div>
+            <div class="st-row desktop-only">
+              <div class="st-label"><span>Logs</span><small>Useful when something goes wrong.</small></div>
+              <button id="stOpenLogs" class="st-btn" type="button">Open logs</button>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><span>Delete all chats</span><small>Removes every conversation from this computer. This can't be undone.</small></div>
+              <button id="stDeleteAll" class="st-btn danger" type="button">Delete all</button>
+            </div>
+          </div>
+          <p class="st-note">Everything stays on this computer. Nothing is uploaded unless you use a cloud model.</p>
+        </section>
+
+        <section class="st-pane" id="stPane-about" role="tabpanel" aria-labelledby="stTab-about" data-pane="about" hidden>
+          <div class="st-about">
+            <span class="brand-mark" aria-hidden="true"><svg class="ico"><use href="#i-mark"/></svg></span>
+            <div><strong>Cagentic</strong><span class="st-about-version">Version <code id="stVersion">--</code></span></div>
+          </div>
+          <div class="st-group" id="stUpdatesHost"></div>
+          <div class="st-group">
+            <a class="st-row st-link" href="https://github.com/Darthness2/Cagentic" target="_blank" rel="noopener noreferrer">
+              <div class="st-label"><span>Source code</span><small>github.com/Darthness2/Cagentic</small></div>
+              <svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg>
+            </a>
+            <a class="st-row st-link" href="https://github.com/Darthness2/Cagentic/releases" target="_blank" rel="noopener noreferrer">
+              <div class="st-label"><span>Release notes</span><small>What changed in each version.</small></div>
+              <svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg>
+            </a>
+          </div>
+          <p class="st-note">Set in Geist and Geist Mono, used under the SIL Open Font License.</p>
+        </section>
+
       </div>
-      <div class="field">
-        <label class="field-label" for="setVoice">Voice (TTS)</label>
-        <select id="setVoice"></select>
-      </div>
-      <div class="field row">
-        <label class="field-label" for="setStream">Stream responses</label>
-        <label class="toggle"><input id="setStream" type="checkbox" /><span></span></label>
-      </div>
-      <div class="field row setting-risk">
-        <label class="field-label" for="setYolo">Auto-approve tool actions</label>
-        <label class="toggle"><input id="setYolo" type="checkbox" aria-describedby="setYoloHint" /><span></span></label>
-      </div>
-      <div id="setYoloHint" class="field-hint warning">Skips confirmation before tools make changes. Leave this off unless you trust the active workspace and prompt.</div>
-      <hr class="settings-divider" />
-      <div class="section-label">Gateway</div>
-      <div class="field">
-        <label class="field-label" for="setGwPort">Port</label>
-        <input id="setGwPort" type="number" min="1" max="65535" placeholder="8700" />
-      </div>
-      <div class="field row">
-        <label class="field-label" for="setGwAuto">Auto-start on launch</label>
-        <label class="toggle"><input id="setGwAuto" type="checkbox" /><span></span></label>
-      </div>
-      <div class="field-hint">Port takes effect next launch. Auto-start can be toggled anytime.</div>
-      <hr class="settings-divider" />
-      <div class="section-label">Visual panels</div>
-      <div class="field row">
-        <label class="field-label" for="setPanels">Charts and tables in replies</label>
-        <label class="toggle"><input id="setPanels" type="checkbox" /><span></span></label>
-      </div>
-      <div class="field-hint">Only this page draws panels. Turning them off keeps the model from producing them at all, which also frees up context.</div>
-      <hr class="settings-divider" />
-      <div class="section-label">Proactive assistant</div>
-      <div class="field row">
-        <label class="field-label" for="setProactive">Monitor schedule and deadlines</label>
-        <label class="toggle"><input id="setProactive" type="checkbox" /><span></span></label>
-      </div>
-      <div class="field row">
-        <label class="field-label" for="setDesktopNotifications">Desktop notifications</label>
-        <label class="toggle"><input id="setDesktopNotifications" type="checkbox" /><span></span></label>
-      </div>
-      <hr class="settings-divider" />
-      <div class="section-label">System prompt</div>
-      <div class="field">
-        <label class="field-label" for="setSysPrompt">Custom instructions</label>
-        <textarea id="setSysPrompt" rows="4" placeholder="Additional instructions appended to the system prompt&#8230;"></textarea>
-      </div>
-    </div>
-    <div class="modal-foot">
-      <span id="settingsStatus" class="settings-status" role="status" aria-live="polite"></span>
-      <button id="cancelSettings" class="btn-ghost" type="button">Cancel</button>
-      <button id="saveSettings" class="btn-primary" type="button">Save changes</button>
     </div>
   </div>
 </div>

@@ -74,28 +74,25 @@
   // stands, and the one action that fits. Added here rather than in index.html for the same
   // reason as the card: a browser tab on the gateway has nothing to update.
   function settingsRow(s) {
-    var body = document.querySelector('#settingsModal .modal-body');
+    // Settings > About has a place set aside for this; the older single-pane dialog did not.
+    var body = document.getElementById('stUpdatesHost') || document.querySelector('#settingsModal .modal-body');
     if (!body) return;
     var row = document.getElementById('cu-settings');
     if (!row) {
       row = document.createElement('div');
       row.id = 'cu-settings';
-      var divider = document.createElement('hr');
-      divider.className = 'settings-divider';
-      row.appendChild(divider);
-      row.appendChild(text('div', 'section-label', 'Updates'));
-      var field = document.createElement('div');
-      field.className = 'field row';
-      var label = text('span', 'field-label', '');
+      row.className = 'st-row';
+      var side = document.createElement('div');
+      side.className = 'st-label';
+      var label = text('span', '', '');
       label.id = 'cu-settings-text';
-      var btn = text('button', 'btn-ghost', '');
+      side.appendChild(label);
+      side.appendChild(text('small', '', 'Cagentic checks for a new version when it opens and every six hours.'));
+      var btn = text('button', 'st-btn', '');
       btn.id = 'cu-settings-btn';
       btn.type = 'button';
-      field.appendChild(label);
-      field.appendChild(btn);
-      row.appendChild(field);
-      var hint = text('div', 'field-hint', 'Cagentic checks for a new version when it opens and every six hours.');
-      row.appendChild(hint);
+      row.appendChild(side);
+      row.appendChild(btn);
       body.appendChild(row);
     }
     var step = (s && s.step) || 'idle';
@@ -115,7 +112,7 @@
     var busy = step === 'checking' || step === 'downloading' || step === 'waiting' || step === 'restarting';
     btn2.disabled = busy;
     // Primary only when there is something to install, as AnyGear's Settings row does.
-    btn2.className = step === 'available' ? 'btn-primary' : 'btn-ghost';
+    btn2.className = step === 'available' ? 'st-btn primary' : 'st-btn';
     if (step === 'available' && s.can_install) {
       btn2.textContent = 'Update and restart';
       btn2.onclick = function () { call('install_update'); };
