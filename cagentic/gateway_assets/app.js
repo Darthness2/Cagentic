@@ -2925,8 +2925,6 @@ function openSettings(){
   $('#setName').value=s.user_name||'';
   $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature).toFixed(2);
   $('#setStream').checked=!!s.stream; $('#setYolo').checked=!!s.yolo;
-  $('#setGwPort').value=s.gateway_port||8700;
-  $('#setGwAuto').checked=!!(s.gateway_auto_start!==false);
   $('#setPanels').checked=!!(s.panels!==false);
   $('#setProactive').checked=!!(s.proactive_enabled!==false);
   $('#setDesktopNotifications').checked=!!(s.desktop_notifications!==false);
@@ -2946,8 +2944,6 @@ async function saveSettings(){
     state.settings=await api('/api/settings',{
       model:$('#setModel').value, user_name:$('#setName').value, temperature:parseFloat($('#setTemp').value),
       stream:$('#setStream').checked, yolo:$('#setYolo').checked,
-      gateway_port:parseInt($('#setGwPort').value)||8700,
-      gateway_auto_start:$('#setGwAuto').checked,
       panels:$('#setPanels').checked,
       proactive_enabled:$('#setProactive').checked,
       desktop_notifications:$('#setDesktopNotifications').checked,

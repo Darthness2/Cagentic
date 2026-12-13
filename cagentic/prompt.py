@@ -80,8 +80,6 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         [
             ("/mcp", "[server]", "MCP servers, or one server's tools"),
             ("/browser", "", "Chrome extension status + setup"),
-            ("/gateway", "[on|off]", "start or stop the web UI"),
-            ("/token", "[off]", "pair a phone with this computer"),
             ("/login", "<service>", "save a key using a hidden prompt"),
             ("/logout", "<service>", "remove a saved key"),
             ("/whoami", "", "show the authenticated GitHub user"),
@@ -380,7 +378,7 @@ def _build_pt_session(
             if _safe_for_history(string):
                 super().store_string(string)
 
-    # Restrained black-and-white completion menu matching the web gateway.
+    # Restrained black-and-white completion menu matching the desktop app.
     style = Style.from_dict(
         {
             "completion-menu": "bg:#0a0a0a #a1a1a1",

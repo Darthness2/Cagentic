@@ -60,7 +60,7 @@ Name: "{autodesktop}\Cagentic"; Filename: "{app}\Cagentic.exe"; AppUserModelID: 
 
 [Registry]
 ; The same value the tray's "Start when I sign in" toggle writes (desktop_background.py), so
-; the two stay one setting. --background starts the gateway with the window hidden in the tray.
+; the two stay one setting. --background starts the app with the window hidden in the tray.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Cagentic"; ValueData: """{app}\Cagentic.exe"" --background"; Tasks: autostart
 
 [Run]

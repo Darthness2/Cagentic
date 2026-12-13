@@ -1,13 +1,24 @@
-"""/gateway — a local web app for Cagentic.
+"""The desktop app's backend: the local server behind its window.
 
-Starts an HTTP server (default port 8700) that serves a polished chat UI
-and runs the full agent behind it: the same tools, notes, reminders, MCP
-servers, browser control — everything the terminal REPL can do.
+This used to be "the gateway", a web UI any browser could open on
+localhost:8700 (and, opted in, on the LAN). It is now private to the desktop
+app: desktop.py starts it in-process and loads it into its pywebview window,
+and nothing else is meant to talk to it. That is why there is no LAN mode, no
+pinned token, no phone pairing and no mDNS advertising any more.
 
-The app has a sidebar of saved chats, a settings panel, and streams each
-turn token-by-token. Rich visual output opens in a responsive workspace.
-Tools that need approval surface an Approve / Deny prompt right in the
-page. Bound to localhost only.
+It is still an HTTP server rather than a pywebview js_api bridge because the
+UI is a streaming chat over fetch + SSE, and rewriting that transport would
+have been a second UI to keep in step for no gain. What keeps it private:
+
+- it binds 127.0.0.1 only, with the anti-DNS-rebinding Host check and the
+  cross-origin check on every request;
+- every /api/* call needs a per-process random token;
+- the page itself (which carries that token) is served only to a request that
+  already knows it: the desktop window opens ``/?key=<token>``, so a browser
+  tab pointed at the port gets a short "open the desktop app" page instead.
+
+It runs the full agent: the same tools, notes, reminders, MCP servers and
+browser control as the terminal REPL, over the same shared AppState.
 """
 
 from __future__ import annotations
@@ -17,14 +28,12 @@ import errno
 import json
 import logging
 import math
-import os
 import re
 import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
 from . import (
@@ -56,9 +65,6 @@ from .services.compact import SUMMARY_MARKER, auto_compact
 from .token_count import count_messages
 from .workspaces import WorkspaceError, WorkspacePolicy
 
-if TYPE_CHECKING:
-    from .discovery import ServiceAdvertiser
-
 _log = logging.getLogger(__name__)
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
@@ -66,7 +72,7 @@ _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
 
 # The web command catalog is intentionally smaller than the terminal catalog:
 # chat save/delete/resend already have dedicated controls, and terminal-only
-# Terminal-only commands such as /login and /gateway have no honest web equivalent.
+# Terminal-only commands such as /login have no honest web equivalent.
 GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("help", "", "show web slash commands"),
     ("new", "[title]", "start a new chat"),
@@ -84,7 +90,6 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("mcp", "[server]", "list MCP servers or one server's tools"),
     ("name", "[name]", "show or set your name"),
     ("host", "[url]", "show or change the Ollama host"),
-    ("token", "[off]", "pair a phone with this computer"),
     ("config", "", "show redacted configuration"),
     ("set", "<key> <value>", "set a validated config value"),
     ("diag", "", "show runtime diagnostics"),
@@ -144,8 +149,6 @@ _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 # pipeline can read them back; see Gateway.save_upload.
 UPLOAD_DIR = ".cagentic/uploads"
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
-# One page of browser context; a whole article would swamp the turn.
-MAX_PAGE_CONTEXT = 8000
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 _UNSAFE_NAME_RX = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -346,45 +349,13 @@ class Gateway:
         )
         _warm_model_cache(config)
 
-        # Per-process secret required on every /api/* request. Bound to
-        # localhost only, but this token defends against other local users
-        # and (with the Host/Origin checks) against DNS-rebinding / CSRF.
-        # A stable token can be pinned via config gateway.token so paired
-        # clients survive gateway restarts.
-        raw_gw_cfg = config.get("gateway")
-        gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}
-        raw_token = gw_cfg.get("token")
-        pinned = raw_token.strip() if isinstance(raw_token, str) else ""
-        self.token = pinned or secrets.token_urlsafe(32)
-
-        # A pairing window is opened deliberately (/token) and closes on the
-        # first success, after five wrong codes, or on expiry — whichever comes
-        # first. The code is only ever a bearer of the real token, never a
-        # credential in its own right.
-        self._pair_lock = threading.Lock()
-        self._pair_code: str | None = None
-        self._pair_expires_at = 0.0
-        self._pair_attempts = 0
-        self.advertiser: ServiceAdvertiser | None = None
-
-        # Opt-in LAN exposure (config gateway.lan=true): binds all interfaces
-        # so other machines on the network can connect. Every /api/* request
-        # still requires the secret token — set gateway.token and enter it on
-        # the device. Off by default: loopback only.
-        raw_lan = gw_cfg.get("lan", False)
-        self.lan = raw_lan if isinstance(raw_lan, bool) else False
-
-        # Which interface to listen on, independent of `lan`. A container has
-        # to bind 0.0.0.0 to be reachable at all — the *publish* rule
-        # (`-p 127.0.0.1:8700:8700`) is what keeps it loopback-only — but it is
-        # not on the LAN, so it must keep the anti-rebinding Host check that
-        # `lan` turns off. Conflating the two would silently drop that check
-        # for every containerised gateway. Env first so an image can set it
-        # without pre-seeding the user's config volume.
-        env_bind = os.environ.get("CAGENTIC_GATEWAY_BIND", "").strip()
-        raw_bind = gw_cfg.get("bind")
-        cfg_bind = raw_bind.strip() if isinstance(raw_bind, str) else ""
-        self.bind = env_bind or cfg_bind or ("0.0.0.0" if self.lan else "127.0.0.1")
+        # Per-process secret required on every /api/* request, and the key the
+        # desktop window presents to be served the page at all. Never pinned in
+        # config any more: nothing outside this process has a reason to know it.
+        # Bound to loopback, so this defends against other local users and (with
+        # the Host/Origin checks) against DNS-rebinding / CSRF.
+        self.token = secrets.token_urlsafe(32)
+        self.bind = "127.0.0.1"
 
         # Restore the persisted effort dial (set live via /api/effort).
         effort = str(config.get("effort") or "").strip().lower()
@@ -434,11 +405,6 @@ class Gateway:
         self._ask_pending: set[str] = set()
         self._ask_answers: dict[str, str] = {}
 
-        # Page context queued by the extension side panel, folded into the
-        # next message the user sends.
-        self._context_lock = threading.Lock()
-        self._pending_context: list[str] = []
-
         # The gateway's own engine — a separate conversation, but the SAME
         # shared state (notes, reminders, browser bridge, MCP, workspace).
         from .engine import QueryEngine
@@ -479,11 +445,8 @@ class Gateway:
         ):
             self.error = f"invalid gateway port {self.requested_port!r}; expected 1-65535"
             return False
-        # Loopback by default — the gateway exposes the full assistant
-        # (shell, files, browser, MCP). LAN binding is an explicit opt-in
-        # (config gateway.lan=true) and keeps the token requirement; a bare
-        # interface override (gateway.bind / CAGENTIC_GATEWAY_BIND, used by the
-        # container image) changes the socket only, not the checks.
+        # Loopback only — this server exposes the full assistant (shell, files,
+        # browser, MCP) and exists solely for the desktop window.
         bind = self.bind
         raw_gw_cfg = self.config.get("gateway")
         gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}
@@ -521,43 +484,10 @@ class Gateway:
         self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
         self.proactive_monitor.start()
-        self._start_advertising()
         return True
-
-    def _start_advertising(self) -> None:
-        """Announce this gateway on the LAN so devices can find it by name.
-
-        Only in LAN mode: a loopback-only gateway is unreachable from anywhere
-        else, and advertising it would put an entry in every browser's list that
-        can never be connected to.
-        """
-        if not self.lan:
-            return
-        try:
-            from .discovery import ServiceAdvertiser
-
-            advertiser = ServiceAdvertiser(
-                port=self.port,
-                txt={
-                    "v": str(__import__("cagentic").__version__),
-                    "path": "/api",
-                    "auth": "token",
-                },
-            )
-            if advertiser.start():
-                self.advertiser = advertiser
-        except Exception:
-            # Discovery is a convenience; the gateway still works without it.
-            _log.warning("could not advertise the gateway over mDNS", exc_info=True)
 
     def stop(self) -> None:
         self.proactive_monitor.stop()
-        if self.advertiser is not None:
-            try:
-                self.advertiser.stop()
-            except Exception:
-                _log.debug("error stopping mDNS advertiser", exc_info=True)
-            self.advertiser = None
         if self._server is not None:
             try:
                 self._server.shutdown()
@@ -571,7 +501,12 @@ class Gateway:
         return self._server is not None
 
     def url(self) -> str:
-        return f"http://localhost:{self.port}"
+        """The address the desktop window opens: it carries the page key.
+
+        127.0.0.1 rather than localhost: on Windows "localhost" can try ::1
+        first, and this binds IPv4 — a second of nothing on every launch.
+        """
+        return f"http://127.0.0.1:{self.port}/?key={self.token}"
 
     def _browser_connected(self) -> bool:
         browser = getattr(self.agent.state, "browser", None)
@@ -975,13 +910,13 @@ class Gateway:
     def is_busy(self) -> bool:
         """Is a turn in flight, on the main engine or any saved-session actor?
 
-        Used by the auto-reloader to avoid restarting the daemon out from under
-        a request. Non-blocking and best-effort: a false negative costs at most
-        one dropped reply, and the reloader re-checks every second anyway.
+        What anything that would restart the app (an update, say) should ask
+        first. Non-blocking and best-effort: a false negative costs at most one
+        dropped reply.
         """
         if self._turn_lock.locked() or self._routine_lock.locked():
             return True
-        # A re-exec would kill a model download mid-stream. Ollama keeps the
+        # A restart would kill a model download mid-stream. Ollama keeps the
         # layers, but the user would see their progress bar silently vanish.
         if self.pulls.active():
             return True
@@ -1039,33 +974,6 @@ class Gateway:
                         msg["tool_details"] = _tool_details(tool_calls, messages, i + 1)
                     out.append(msg)
         return out
-
-    def add_page_context(self, text: str) -> dict:
-        """Queue browser page context to ride along with the next message.
-
-        Used by the extension's side panel "Add page" button. Held rather than
-        sent immediately because context on its own isn't a turn — the user
-        still has to say what they want done with it.
-        """
-        text = (text or "").strip()
-        if not text:
-            return {"ok": False, "error": "empty context"}
-        if len(text) > MAX_PAGE_CONTEXT:
-            text = text[:MAX_PAGE_CONTEXT] + "\n…(truncated)"
-        with self._context_lock:
-            self._pending_context.append(text)
-            del self._pending_context[:-4]  # keep the last few, not a backlog
-            pending = len(self._pending_context)
-        return {"ok": True, "pending": pending}
-
-    def _consume_pending_context(self, message: str) -> str:
-        """Prepend and clear any queued page context. Called once per turn."""
-        with self._context_lock:
-            if not self._pending_context:
-                return message
-            blocks = list(self._pending_context)
-            self._pending_context.clear()
-        return "\n\n".join(blocks) + "\n\n" + message
 
     def search_chats(self, query: str, limit: int = 40) -> dict:
         """Title+content search over saved chats, for the sidebar's search box.
@@ -1537,17 +1445,8 @@ class Gateway:
         models = list(dict.fromkeys(models))
         if current not in models:
             models.insert(0, current)
-        raw_gw_cfg = self.config.get("gateway")
-        gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}
         raw_proactive_cfg = self.config.get("proactive")
         proactive_cfg = raw_proactive_cfg if isinstance(raw_proactive_cfg, dict) else {}
-        try:
-            raw_port = gw_cfg.get("port", 8700)
-            gateway_port = 0 if isinstance(raw_port, bool) else int(raw_port)
-        except (TypeError, ValueError):
-            gateway_port = 8700
-        if not 1 <= gateway_port <= 65535:
-            gateway_port = 8700
         return {
             "model": current,
             "models": models,
@@ -1555,8 +1454,6 @@ class Gateway:
             "user_name": self.agent.state.user_name or "",
             "stream": self.engine.stream,
             "yolo": self.agent.state.yolo,
-            "gateway_port": gateway_port,
-            "gateway_auto_start": command_utils.boolean_value(gw_cfg.get("auto_start", True), True),
             "panels": self.panels_enabled,
             "proactive_enabled": command_utils.boolean_value(
                 proactive_cfg.get("enabled", True), True
@@ -1646,126 +1543,6 @@ class Gateway:
         self._refresh_model_list()
         return {**self.installed_models(), "settings": self.get_settings()}, 200
 
-    # -- pairing ------------------------------------------------------------
-
-    PAIR_WINDOW_SECONDS = 120
-    PAIR_MAX_ATTEMPTS = 5
-
-    def begin_pairing(self) -> dict:
-        """Open a short window in which a device can trade a code for the token.
-
-        Returns everything a person needs to read out loud: the code, how long
-        it lasts, and the address the device should end up talking to.
-        """
-        code = f"{secrets.randbelow(1_000_000):06d}"
-        with self._pair_lock:
-            self._pair_code = code
-            self._pair_expires_at = time.monotonic() + self.PAIR_WINDOW_SECONDS
-            self._pair_attempts = 0
-        return {
-            "code": code,
-            "expires_in": self.PAIR_WINDOW_SECONDS,
-            "name": self.advertised_name(),
-            "address": self.lan_url(),
-            "lan": self.lan,
-        }
-
-    def cancel_pairing(self) -> None:
-        with self._pair_lock:
-            self._pair_code = None
-            self._pair_expires_at = 0.0
-            self._pair_attempts = 0
-
-    def pairing_status(self) -> dict:
-        """Whether a window is open, and how much of it is left."""
-        with self._pair_lock:
-            remaining = self._pair_expires_at - time.monotonic()
-            if self._pair_code is None or remaining <= 0:
-                return {"open": False, "expires_in": 0}
-            return {
-                "open": True,
-                "code": self._pair_code,
-                "expires_in": int(remaining),
-                "attempts_left": self.PAIR_MAX_ATTEMPTS - self._pair_attempts,
-            }
-
-    def redeem_pairing_code(self, supplied: str) -> tuple[dict, int]:
-        """Trade a correct code for the gateway token.
-
-        The comparison is constant-time and the window is destroyed on the first
-        success, so a code is worth exactly one device. Wrong guesses are
-        counted, not merely rejected: five closes the window rather than letting
-        a caller walk the six-digit space.
-        """
-        supplied = "".join(ch for ch in str(supplied) if ch.isdigit())
-        with self._pair_lock:
-            expired = self._pair_code is None or time.monotonic() > self._pair_expires_at
-            if expired:
-                self._pair_code = None
-                return {"error": "no pairing is in progress; run /token on the computer"}, 409
-            self._pair_attempts += 1
-            if self._pair_attempts > self.PAIR_MAX_ATTEMPTS:
-                self._pair_code = None
-                return {"error": "too many attempts; run /token on the computer again"}, 429
-            if not secrets.compare_digest(supplied, str(self._pair_code)):
-                remaining = self.PAIR_MAX_ATTEMPTS - self._pair_attempts
-                _log.warning("rejected an incorrect pairing code")
-                return {"error": f"that code is not right ({remaining} tries left)"}, 403
-            self._pair_code = None
-            self._pair_expires_at = 0.0
-        _log.info("paired a new device")
-        return {
-            "token": self.token,
-            "name": self.advertised_name(),
-            "version": __import__("cagentic").__version__,
-        }, 200
-
-    @staticmethod
-    def open_pairing_on_running_gateway(port: int, token: str) -> tuple[dict | None, str | None]:
-        """Ask an already-running gateway to open a pairing window.
-
-        The gateway usually runs as a background service, in its own process. A
-        second one started here would advertise a different port and hand out a
-        different token, so the phone could pair with an instance that dies when
-        this terminal does. Talking to the one that is already there avoids that
-        entirely — when its token matches the pinned one.
-        """
-        import json as _json
-        import urllib.error
-        import urllib.request
-
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{int(port)}/api/pair/open",
-            data=b"{}",
-            headers={"Content-Type": "application/json", "X-Cagentic-Token": str(token)},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=5) as response:
-                return _json.loads(response.read() or b"{}"), None
-        except urllib.error.HTTPError as exc:
-            if exc.code in (401, 403):
-                # It is running with an older, unpinned token, so it predates the
-                # token that was just written to the config.
-                return None, "stale-token"
-            return None, f"http {exc.code}"
-        except (OSError, ValueError):
-            return None, "unreachable"
-
-    def advertised_name(self) -> str:
-        from .discovery import machine_name
-
-        return machine_name()
-
-    def lan_url(self) -> str:
-        """The address a phone should use, rather than the loopback one."""
-        from .discovery import local_ipv4
-
-        address = local_ipv4()
-        if address is None:
-            return self.url()
-        return f"http://{address}:{self.port}"
-
     def abort_generation(self) -> None:
         """Abort the current streaming generation."""
         self.engine._abort_turn = True
@@ -1816,20 +1593,6 @@ class Gateway:
             if enabled is not None:
                 self.agent.state.update(yolo=enabled)
                 cfg["yolo"] = enabled
-        if "gateway_port" in data:
-            try:
-                raw_port = data["gateway_port"]
-                if isinstance(raw_port, bool):
-                    raise ValueError
-                port = int(raw_port)
-                if 1 <= port <= 65535:
-                    _config.set_value(cfg, "gateway.port", port)
-            except (TypeError, ValueError):
-                _log.warning("ignoring invalid gateway_port %r", data.get("gateway_port"))
-        if "gateway_auto_start" in data:
-            enabled = incoming_bool("gateway_auto_start")
-            if enabled is not None:
-                _config.set_value(cfg, "gateway.auto_start", enabled)
         if "panels" in data:
             enabled = incoming_bool("panels")
             if enabled is not None:
@@ -2284,7 +2047,7 @@ class Gateway:
             # Refresh the user's live goals/calendar context before every turn.
             self._rebuild_suffix()
             display_message = message
-            model_message = self._consume_pending_context(message)
+            model_message = message
             # Inside the turn lock, so the chat's own profile and approval mode apply to this
             # turn and are put back before anything else uses the shared engine.
             with self._chat_settings_applied(
@@ -2779,30 +2542,6 @@ class Gateway:
             except Exception as e:
                 return {"ok": False, "text": f"error: {e}"}
 
-        if cmd == "token":
-            if arg1.lower() in ("off", "cancel", "stop"):
-                self.cancel_pairing()
-                return {"ok": True, "text": "pairing cancelled."}
-            if not self.lan:
-                return {
-                    "ok": False,
-                    "text": (
-                        "this gateway only listens on the computer itself, so a phone cannot "
-                        "reach it. Set gateway.lan to true (or run /token in the terminal, "
-                        "which offers to do it for you) and restart the gateway."
-                    ),
-                }
-            pairing = self.begin_pairing()
-            minutes = max(1, pairing["expires_in"] // 60)
-            return {
-                "ok": True,
-                "text": (
-                    f"pairing code {pairing['code']} — good for {minutes} minute(s).\n"
-                    f'On the phone: add a Cagentic gateway, pick "{pairing["name"]}" from the '
-                    f"list, and enter the code. If it is not listed, use {pairing['address']}."
-                ),
-            }
-
         if cmd == "notes":
             from . import notes as _notes
 
@@ -2955,10 +2694,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         """Gate every /api/* request against DNS-rebinding, cross-origin
         (CSRF), and the per-process secret token. Returns True if allowed."""
-        # In LAN mode (explicit opt-in) the Host header is the PC's LAN
-        # address, so the loopback-Host check can't apply — the secret token
-        # below is the gate. Loopback mode keeps the anti-rebinding check.
-        if not self._gw().lan and not self._host_is_local():
+        if not self._host_is_local():
             _log.warning("rejected request with non-local Host header")
             return False
         if not self._origin_ok():
@@ -3022,9 +2758,15 @@ class _Handler(BaseHTTPRequestHandler):
                 self._deny()
                 return
             if path == "/":
-                # Inject the per-session token so the page's fetch()/SSE can
-                # authenticate. Done at serve time since _HTML is a constant.
+                # The page carries the API token, so it is served only to the
+                # desktop window, which opens it with ?key=<token>. Anything
+                # else that finds the port (a browser tab, another program) gets
+                # a pointer to the app instead of the assistant.
                 token = self._gw().token
+                keys = parse_qs(urlparse(self.path).query).get("key") or [""]
+                if not secrets.compare_digest(str(keys[0]), str(token)):
+                    self._send(_DESKTOP_ONLY_HTML.encode("utf-8"), "text/html; charset=utf-8", 403)
+                    return
                 html = _HTML.replace("{{CAGENTIC_TOKEN}}", token)
                 self._send(html.encode("utf-8"), "text/html; charset=utf-8")
             elif path == "/app.css":
@@ -3088,34 +2830,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?")[0]
-        # Pairing is the single route that cannot carry the token, because
-        # handing the token over is what it exists to do. It stays gated by a
-        # six-digit code that is only valid inside a two-minute window the user
-        # opened deliberately, by an attempt limit, and by the same cross-origin
-        # check as everything else — a page in a browser must not be able to
-        # walk codes on the user's behalf.
-        if path == "/api/pair":
-            if not self._origin_ok():
-                self._deny()
-                return
-            body = self._body()
-            result, status = self._gw().redeem_pairing_code(str(body.get("code", "")))
-            self._json(result, status=status)
-            return
-        # Every other POST route lives under /api/* — require auth (token + Host
+        # Every POST route lives under /api/* — require auth (token + Host
         # + Origin) before doing anything. This blocks CSRF and unauthenticated
         # access to the shell/files/browser the assistant can drive.
         if not self._authorized():
             self._deny()
             return
         gw = self._gw()
-        if path == "/api/pair/open":
-            self._json(gw.begin_pairing())
-            return
-        if path == "/api/pair/cancel":
-            gw.cancel_pairing()
-            self._json({"ok": True})
-            return
         if path == "/api/abort":
             gw.abort_generation()
             self._json({"ok": True})
@@ -3351,10 +3072,6 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             )
             return
-        if path == "/api/context/page":
-            b = self._body()
-            self._json(gw.add_page_context(str(b.get("text") or "")))
-            return
         if path == "/api/chats/search":
             b = self._body()
             self._json(gw.search_chats(str(b.get("query") or "")))
@@ -3450,6 +3167,26 @@ def _asset_text(name: str) -> str:
 _HTML = _asset_text("index.html")
 _CSS = _asset_text("app.css")
 _JS = _asset_text("app.js")
+# What a browser tab gets if it finds the desktop app's port. Inline styles only
+# (the CSP allows them) and no script: it has nothing to do but say where to go.
+_DESKTOP_ONLY_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Cagentic</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#000;color:#fff;
+       font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+  main{max-width:28rem;padding:2rem;text-align:center}
+  h1{font-size:1.25rem;font-weight:600;margin:0 0 .5rem}
+  p{margin:.25rem 0;color:#bbb}
+  code{color:#fff}
+  @media (prefers-color-scheme: light){body{background:#fff;color:#000}p{color:#555}code{color:#000}}
+</style></head>
+<body><main>
+  <h1>Cagentic runs in its desktop app</h1>
+  <p>This address belongs to the Cagentic desktop app and only opens inside it.</p>
+  <p>Open the app, or use <code>cagentic</code> in a terminal.</p>
+</main></body></html>
+"""
 # Three, because the page's theme is its own setting and not the operating system's: the
 # media-query one is what the markup links so the tab is right before any script runs, and the
 # explicit pair is what the theme switch points at once the reader has chosen.

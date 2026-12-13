@@ -157,18 +157,6 @@ async function setCurrentSite(kind) {
   await saveSites();
 }
 
-// Opening the side panel must happen synchronously inside the click handler —
-// Chrome rejects sidePanel.open() once the call stack loses its user gesture.
-$("openPanel").addEventListener("click", async () => {
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    await chrome.sidePanel.open({ windowId: tab.windowId });
-    window.close();
-  } catch (e) {
-    console.warn("Cagentic: could not open the side panel", e);
-  }
-});
-
 $("allowSite").addEventListener("click", () => setCurrentSite("allow"));
 $("denySite").addEventListener("click", () => setCurrentSite("deny"));
 

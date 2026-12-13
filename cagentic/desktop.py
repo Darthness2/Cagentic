@@ -1,26 +1,28 @@
-"""Cagentic as a desktop app: the gateway's own UI in a native window.
+"""Cagentic as a desktop app: its web UI in a native window.
 
 The window is the operating system's webview (WebView2 on Windows, WKWebView on macOS, GTK or Qt
-on Linux) through pywebview, pointed at a gateway this process starts for itself. That is the
-whole trade: no second UI codebase to keep in step — Electron and Tauri were both ruled out for
-exactly that — and the window, the browser tab and the Chrome extension stay three views of one
-gateway. pywebview is an optional extra (`pip install cagentic[desktop]`), so the core install
+on Linux) through pywebview, pointed at a local server this process starts for itself
+(`gateway.py`). That is the whole trade: no second UI codebase to keep in step — Electron and
+Tauri were both ruled out for exactly that. The server is private to this window: loopback only,
+and its page is served only to a request carrying the per-process key the window opens it with,
+so a browser tab pointed at the port gets nothing. The desktop app and the terminal are the two
+ways in. pywebview is an optional extra (`pip install cagentic[desktop]`), so the core install
 keeps its four dependencies; the Windows build bundles it.
 
-What the shell adds on top of the gateway is the part a browser tab can't do:
+What the shell adds on top of the web UI:
 
 - a branded first screen the instant the window opens, while the runtime boots behind it;
 - first-run setup in that screen: start Ollama if it is installed but not running, point at the
   download if it isn't, and fetch a starter model when there are none — so someone who has never
   seen a terminal gets from double-click to a chat;
 - one instance: launching it again brings the existing window forward instead of starting a
-  second gateway;
+  second backend;
 - native chrome that follows the app's theme (the Windows title bar goes dark with it), the
   window's size and place remembered between launches, and a log file in place of the console a
   windowed build doesn't have.
 
-Closing the window stops its gateway. Someone who wants the gateway always on — for the extension
-with the window closed — has `cagentic --install-service` for that, unchanged.
+Closing the window hides it to the tray where there is one (`desktop_background.py`), so routines
+keep running; quitting stops the backend with it.
 """
 
 from __future__ import annotations
@@ -866,7 +868,7 @@ class DesktopApp:
         self.status("Opening Cagentic…")
         self._runtime = threading.current_thread()
         options = cli.RuntimeOptions(
-            mode="serve",
+            mode="desktop",
             model=model,
             # The home folder, as a launched app should: the working directory of a Start-menu
             # shortcut is the install folder, which would make the app's own files the workspace.
@@ -891,16 +893,16 @@ class DesktopApp:
             )
 
     def _on_gateway(self, gateway: Any) -> None:
-        # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
-        # ::1 first, and the gateway binds IPv4 — a second of nothing on every launch.
-        url = f"http://127.0.0.1:{gateway.port}/?shell=desktop"
+        # The server's own URL carries the key its page is served for; shell=desktop is what the
+        # page keys its desktop-only behaviour on.
+        url = f"{gateway.url()}&shell=desktop"
         try:
             self.window.evaluate_js("window.cagenticSplash && cagenticSplash.leave()")
             time.sleep(0.28)  # the splash's fade-out
         except Exception:
             pass
         self.gateway = gateway
-        _log.info("gateway ready on port %s", gateway.port)
+        _log.info("local server ready on port %s", gateway.port)
         self.window.load_url(url)
         self.updates.start()
 
@@ -920,7 +922,7 @@ def _show_fatal(message: str) -> None:
 
 
 def self_test() -> int:
-    """Check a build without opening a window: assets are present and a gateway serves them.
+    """Check a build without opening a window: assets are present and the backend serves them.
 
     What the Windows build job runs against the frozen exe — the failures a packager introduces
     (a data file left out, a module not collected) all show up here, and none need a display.
@@ -970,7 +972,7 @@ def self_test() -> int:
         failures.append(f"gateway did not start: {gateway.error}")
     else:
         try:
-            for path in ("/", "/app.css", "/app.js", "/favicon.svg"):
+            for path in (f"/?key={gateway.token}", "/app.css", "/app.js", "/favicon.svg"):
                 with urllib.request.urlopen(
                     f"http://127.0.0.1:{gateway.port}{path}", timeout=10
                 ) as r:

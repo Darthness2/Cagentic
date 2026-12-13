@@ -103,15 +103,7 @@ _DEFAULTS: dict[str, Any] = {
         "port": 8700,
         "auto_port": True,  # try the next 20 ports when the preferred one is occupied
         "workspace_roots": None,
-        # Restart `cagentic --serve` when the installed package's source
-        # changes. Only affects the standalone daemon (the background service);
-        # the REPL's own /gateway shares that process and is never re-execed.
-        "auto_reload": True,
-        # Interface to listen on. None means "loopback, unless gateway.lan".
-        # Set to "0.0.0.0" only where something else bounds reachability — the
-        # container image does this and publishes the port to 127.0.0.1.
-        "bind": None,
-    },  # /gateway web UI
+    },  # the desktop app's private local server (still keyed "gateway")
     "proactive": {
         "enabled": True,
         "interval": 60,
@@ -262,7 +254,7 @@ def redact_secrets(cfg: dict) -> dict:
 
     Masks: github.token, providers.<name>.api_key, SMTP/email password,
     and MCP server env secrets. Safe to print (e.g. /config) or expose to
-    the gateway. Never mutates the input.
+    the desktop app's web UI. Never mutates the input.
     """
 
     def visit(value: Any) -> Any:

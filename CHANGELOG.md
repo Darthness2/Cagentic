@@ -6,6 +6,24 @@ publishes a release.
 
 ## Unreleased
 
+### Removed — the web gateway
+
+Cagentic is now two things: the terminal and the desktop app. The standalone
+web gateway is gone, and with it `cagentic --serve`, `cagentic serve`, `--port`,
+`--install-service` / `--uninstall-service` and `cagentic service`, `daemon.py`,
+the Docker image, the REPL's `/gateway` and `/token`, LAN mode (`--lan`,
+`gateway.lan`), pinned gateway tokens, phone pairing, mDNS advertising,
+auto-reload, and the Settings → Gateway section. The Chrome extension keeps its
+browser control but loses its chat side panel.
+
+The desktop app still serves its interface from a small local server inside the
+app, but that server now binds `127.0.0.1` only and hands its page only to the
+app's own window (which opens it with a per-process key), so a browser tab
+pointed at the port gets a "Cagentic runs in its desktop app" page instead of
+the assistant. Old `gateway.lan`, `gateway.bind`, `gateway.token` and
+`CAGENTIC_GATEWAY_BIND` settings are ignored. The always-on mode is the desktop
+app in the tray with "Start when I sign in".
+
 ### Added — the desktop app updates itself
 
 Modelled on AnyGear's updater. Each tagged release now also publishes a signed
