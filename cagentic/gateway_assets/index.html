@@ -55,6 +55,7 @@
   <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/></symbol>
   <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="2.5"/><path d="M5 6v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5v-6"/></symbol>
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.01"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 5h14v10H10l-5 4z"/></symbol>
   <symbol id="i-mark" viewBox="0 0 24 24"><path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86"/></symbol>
 </defs></svg>
 
@@ -82,10 +83,9 @@
     </div>
     <div class="conversation-heading">
       <h1 id="conversationTitle">New chat</h1>
-      <span>Local AI assistant</span>
     </div>
     <div class="hdr-right">
-      <button class="icon-btn hdr-icon" id="newMissionBtn" type="button" title="New chat (Ctrl+K)" aria-label="New chat">
+      <button class="icon-btn hdr-icon" id="newMissionBtn" type="button" title="New chat (Ctrl+Shift+O)" aria-label="New chat">
         <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
       </button>
       <div class="header-actions">
@@ -131,12 +131,13 @@
   <section class="cmd-area" aria-label="Message composer">
     <div id="attachBar" class="attach-bar hidden"></div>
     <div class="cmd-box" id="cmdBox">
+      <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Commands"></div>
       <button id="attachBtn" class="icon-action" type="button" title="Attach files (or drag & drop / paste)" aria-label="Attach files">
         <svg class="ico" aria-hidden="true"><use href="#i-attach"/></svg>
       </button>
       <input id="fileInput" type="file" multiple hidden />
       <label class="sr-only" for="input">Message Cagentic</label>
-      <textarea id="input" rows="1" placeholder="Ask Cagentic&#8230;"></textarea>
+      <textarea id="input" rows="1" placeholder="Ask Cagentic&#8230;" aria-controls="slashMenu" aria-autocomplete="list"></textarea>
       <button id="micBtn" class="icon-action" type="button" title="Voice input (Ctrl+M)" aria-label="Voice input">
         <svg class="ico" aria-hidden="true"><use href="#i-mic"/></svg>
       </button>
@@ -204,12 +205,13 @@
   <button id="sidebarNewChatBtn" class="sidebar-new-chat" type="button">
     <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
     <span>New chat</span>
-    <kbd id="newChatKbd">Ctrl K</kbd>
+    <kbd id="newChatKbd">Ctrl &#8679; O</kbd>
   </button>
   <div class="sessions-search">
     <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
     <label class="sr-only" for="chatSearch">Search chats</label>
     <input id="chatSearch" type="search" placeholder="Search chats" autocomplete="off" spellcheck="false" />
+    <button id="sidebarPaletteBtn" class="search-kbd" type="button" title="Search and commands" aria-label="Open search and commands" aria-haspopup="dialog"><kbd><span class="mod-key">Ctrl</span> K</kbd></button>
     <button id="chatSearchClear" class="icon-btn sm hidden" type="button" title="Clear search" aria-label="Clear chat search"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
   </div>
   <div id="sessionList" class="session-list"></div>
@@ -620,6 +622,21 @@
       <div id="mbDetail" class="mb-detail" aria-live="polite"></div>
     </div>
     <div id="mbDownloads" class="mb-downloads hidden" role="region" aria-label="Downloads"></div>
+  </div>
+</div>
+
+<!-- Command palette (Ctrl/Cmd+K): find a chat, switch model, or run an action.
+     Before the confirm so that still stacks above everything. -->
+<div id="paletteModal" class="modal pal-modal hidden" role="dialog" aria-modal="true" aria-label="Search and commands">
+  <div class="modal-card pal-card">
+    <div class="pal-search">
+      <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
+      <label class="sr-only" for="paletteInput">Search chats and commands</label>
+      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, or type a command" autocomplete="off" spellcheck="false" />
+      <kbd>Esc</kbd>
+    </div>
+    <div id="paletteList" class="pal-list" role="listbox" aria-label="Results"></div>
+    <div class="pal-foot"><span><kbd>&uarr;</kbd><kbd>&darr;</kbd> to move</span><span><kbd>Enter</kbd> to open</span></div>
   </div>
 </div>
 

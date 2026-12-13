@@ -1636,10 +1636,12 @@ const REPLY_ACTIONS_HTML=
   '<button class="msg-act-btn" type="button" data-act="regen" title="Regenerate this reply" aria-label="Regenerate this reply">'+_ICO.redo+'<span>Regenerate</span></button>';
 function _wireCopy(btn, getText){
   btn.onclick=()=>{
-    const label=btn.querySelector('span');
+    const label=btn.querySelector('span'), icon=btn.querySelector('use');
     copyText(getText()).then(()=>{
       const was=label.textContent; label.textContent='Copied'; btn.classList.add('did-copy');
-      setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy');},1400);
+      // The label is hidden on the icon-only toolbar, so the icon answers too.
+      if(icon) icon.setAttribute('href','#i-check');
+      setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy');},1400);
     }).catch(()=>{ label.textContent='Failed'; });
   };
 }
@@ -2205,14 +2207,16 @@ function handle(ev){
       if(usage.cache_read) parts.push(fmtTokens(usage.cache_read)+' cached');
       /* spent is null when the model has no known rate \u2014 show nothing rather
          than implying the turn was free. */
-      if(d.cost&&d.cost.spent!=null){
+      if(d.cost&&d.cost.spent!=null&&d.cost.spent>0){
         let money=fmtCost(d.cost.spent);
         if(d.cost.saved>=0.005) money+=' (saved '+fmtCost(d.cost.saved)+')';
         parts.push(money);
       }
       if(live.turnStart){
-        const elapsed=((Date.now()-live.turnStart)/1000).toFixed(1);
-        parts.push(elapsed+'s');
+        const seconds=(Date.now()-live.turnStart)/1000;
+        parts.push(seconds.toFixed(1)+'s');
+        // Speed is the number people compare local models by.
+        if(usage.output>=20&&seconds>=1) parts.push(Math.round(usage.output/seconds)+' tok/s');
       }
       row.innerHTML=parts.map(esc).join('<span class="ds-sep">\u00b7</span>');
       const actions=live.row&&live.row.querySelector('.msg-actions.reply');
@@ -2518,9 +2522,10 @@ $('#projConfigSave').onclick=async()=>{
 };
 
 // ---- SESSIONS ---------------------------------------------------------------
+function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+/g,' ').trim(); }
 function currentTitle(){ const c=state.chats.find(c=>c.id===state.currentId); return c?c.title:'New Chat'; }
 function setConversationTitle(value){
-  let title=(value||'New chat').trim()||'New chat';
+  let title=plainTitle(value)||'New chat';
   if(title.toLowerCase()==='new chat') title='New chat';
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
@@ -2574,7 +2579,7 @@ function renderSessions(){
   // --- Projects expandable group ---
   const projGrp=document.createElement('div'); projGrp.className='sess-group';
   const projHead=document.createElement('div'); projHead.className='sess-group-head'+(state._openProjectsRoot?' open':'');
-  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-dot" style="background:var(--accent)"></span><span class="sg-name">Projects</span><span class="sg-count">'+state.projects.length+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
+  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Projects</span><span class="sg-count">'+state.projects.length+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
   wireDisclosure(projHead.querySelector('.sg-disclosure'),state._openProjectsRoot,'projects','projects-root',()=>{
     state._openProjectsRoot=!state._openProjectsRoot; renderSessions();
   });
@@ -2612,7 +2617,7 @@ function renderSessions(){
   // --- Chats expandable group ---
   const chatGrp=document.createElement('div'); chatGrp.className='sess-group';
   const chatHead=document.createElement('div'); chatHead.className='sess-group-head'+(state._openUnaffiliated!==false?' open':'');
-  chatHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-dot" style="background:var(--text-dim)"></span><span class="sg-name">Chats</span><span class="sg-count">'+unaffiliated.length+'</span></button>';
+  chatHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Chats</span></button>';
   wireDisclosure(chatHead.querySelector('.sg-disclosure'),state._openUnaffiliated!==false,'chats','chats-root',()=>{
     state._openUnaffiliated=state._openUnaffiliated===false?true:false;
     renderSessions();
@@ -2624,14 +2629,37 @@ function renderSessions(){
   if(!unaffiliated.length){
     chatBody.innerHTML='<div class="empty-hint">No chats yet</div>';
   } else {
-    unaffiliated.forEach(c=>{ chatBody.appendChild(makeChatItem(c)); });
+    // Grouped by when each chat was last used, newest first: a long history is
+    // found by "that was last week" far more often than by its title.
+    let bucket='';
+    [...unaffiliated].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0)).forEach(c=>{
+      const label=chatDateBucket(c.updated_at);
+      if(label!==bucket){
+        bucket=label;
+        const head=document.createElement('div'); head.className='sess-date'; head.textContent=label;
+        chatBody.appendChild(head);
+      }
+      chatBody.appendChild(makeChatItem(c));
+    });
   }
   chatGrp.appendChild(chatBody);
   list.appendChild(chatGrp);
 }
+function chatDateBucket(ts){
+  const then=new Date((+ts||0)*1000), now=new Date();
+  const day=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();
+  const days=Math.round((day(now)-day(then))/86400000);
+  if(!ts||days<=0) return 'Today';
+  if(days===1) return 'Yesterday';
+  if(days<=7) return 'Previous 7 days';
+  if(days<=30) return 'Previous 30 days';
+  return then.getFullYear()===now.getFullYear()
+    ? then.toLocaleString(undefined,{month:'long'})
+    : then.toLocaleString(undefined,{month:'long',year:'numeric'});
+}
 function makeChatItem(c){
   const item=document.createElement('div'); item.className='chat-item-j'+(c.id===state.currentId?' active':'');
-  item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(c.title)+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(c.title)+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
+  item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(plainTitle(c.title))+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(plainTitle(c.title))+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
   item.querySelector('.ci-title').onclick=()=>loadChat(c.id);
   item.querySelector('.ci-menu-btn').onclick=e=>{ e.stopPropagation(); showCtx(e,c.id); };
   return item;
@@ -2741,7 +2769,7 @@ async function boot(){
     const b=await api('/api/bootstrap');
     if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'Bootstrap response is incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
-    state.userName=b.user_name||'';
+    state.userName=b.user_name||''; state.commands=b.commands||[];
     setModelBadge(b.model);
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     renderModelMenu();
@@ -3226,7 +3254,7 @@ function desktopThemeChanged(dark){
 (function(){
   const kbd=document.getElementById('newChatKbd');
   const mac=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-  if(kbd&&mac) kbd.textContent='\u2318 K';
+  if(kbd) kbd.textContent=mac?'\u21e7 \u2318 O':'Ctrl \u21e7 O';
 })();
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme',t);
@@ -3304,7 +3332,8 @@ document.addEventListener('keydown',e=>{
   // create a conversation or open another surface behind the modal.
   if(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open')) return;
   if(_visibleDialog()&&e.key!=='Escape') return;
-  if((e.ctrlKey||e.metaKey)&&e.key==='k'){ e.preventDefault(); newChat(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='m'){ e.preventDefault(); toggleMic(); return; }
   if((e.ctrlKey||e.metaKey)&&(e.key==='s'||e.key===',')){ e.preventDefault(); openSettings(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='f'){ e.preventDefault(); openSessions(); $('#chatSearch').focus(); return; }
@@ -3317,6 +3346,7 @@ document.addEventListener('keydown',e=>{
     else if(!$('#renameModal').classList.contains('hidden')) closeRename();
     else if(!$('#projectModal').classList.contains('hidden')) closeProjectPicker();
     else if(!$('#projConfigModal').classList.contains('hidden')) closeProjectConfig();
+    else if(!$('#paletteModal').classList.contains('hidden')) closePalette();
     else if(!$('#settingsModal').classList.contains('hidden')) closeSettings();
     else if(!$('#modelsModal').classList.contains('hidden')) closeModels();
     else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
@@ -3474,14 +3504,16 @@ function stRenderToolGroups(){
 }
 const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
 const MOD_KEY=IS_MAC?'⌘':'Ctrl';
+document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
 function stRenderKeys(){
   const send=prefs.sendKey==='mod';
   const keys=[
     ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
     ['New line',send?['Enter']:['Shift','Enter']],
     ['Stop a response',['Esc']],
-    ['New chat',[MOD_KEY,'K']],
-    ['Search chats',[MOD_KEY,'F']],
+    ['Search and commands',[MOD_KEY,'K']],
+    ['New chat',[MOD_KEY,'Shift','O']],
+    ['Search chats in the sidebar',[MOD_KEY,'F']],
     ['Open settings',[MOD_KEY,',']],
     ['Voice input',[MOD_KEY,'M']],
     ['Edit your last message',['hover it, then Edit']],
@@ -3659,6 +3691,154 @@ $('#stDeleteAll').onclick=()=>{
     }catch(e){ stStatus(e.message||'The chats could not be deleted.',true); }
   });
 };
+
+// ---- COMMAND PALETTE ----------------------------------------------------------
+// Ctrl/Cmd+K: one box that finds a chat, switches model, or runs an action.
+// Titles match instantly from what the sidebar already holds; message text is
+// searched on the gateway after a short pause and merged in below.
+const pal={items:[],at:0,timer:null,seq:0};
+function paletteActions(){
+  const chosen=document.documentElement.dataset.theme||'auto';
+  const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
+  const acts=[
+    {icon:'i-plus',label:'New chat',hint:MOD_KEY+' ⇧ O',run:()=>newChat()},
+    {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
+    {icon:'i-cube',label:'Browse and download models',run:()=>openModels()},
+    {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
+    {icon:'i-sidebar',label:'Toggle sidebar',run:()=>toggleSessions()},
+    {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
+    {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',run:()=>toggleVoiceOut()},
+    {icon:'i-keyboard',label:'Keyboard shortcuts',run:()=>openSettings('shortcuts')},
+    {icon:'i-theme',label:'Appearance settings',run:()=>openSettings('appearance')},
+    {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
+  ];
+  (state.settings.models||[]).forEach(m=>{
+    if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelLabel(m),group:'Models',run:()=>switchModel(m)});
+  });
+  return acts.map(a=>({group:'Actions',...a}));
+}
+function paletteCompute(q,found){
+  const needle=q.trim().toLowerCase();
+  const hit=text=>!needle||String(text).toLowerCase().includes(needle);
+  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0))
+    .filter(c=>hit(plainTitle(c.title))).slice(0,needle?8:5)
+    .map(c=>({group:needle?'Chats':'Recent chats',icon:'i-chat',label:plainTitle(c.title),hint:chatDateBucket(c.updated_at),run:()=>loadChat(c.id)}));
+  const known=new Set(state.chats.filter(c=>hit(plainTitle(c.title))).map(c=>c.id));
+  const inText=(found||[]).filter(r=>!known.has(r.id)).slice(0,6)
+    .map(r=>({group:'In messages',icon:'i-search',label:plainTitle(r.title),sub:r.snippet||'',run:()=>loadChat(r.id)}));
+  const actions=paletteActions().filter(a=>hit(a.label));
+  // With nothing typed the actions lead, since that is what Ctrl+K is reached for
+  // first; once there is a query, the chats it names come first.
+  return needle?[...chats,...inText,...actions]:[...actions.filter(a=>a.group==='Actions').slice(0,5),...chats];
+}
+function paletteRender(){
+  const list=$('#paletteList'), q=$('#paletteInput').value;
+  if(!pal.items.length){
+    list.innerHTML='<div class="pal-empty">Nothing matches “'+esc(q.trim())+'”</div>'; return;
+  }
+  pal.at=Math.max(0,Math.min(pal.at,pal.items.length-1));
+  let group='', html='';
+  pal.items.forEach((it,i)=>{
+    if(it.group!==group){ group=it.group; html+='<div class="pal-group">'+esc(group)+'</div>'; }
+    html+='<button class="pal-item'+(i===pal.at?' active':'')+'" type="button" role="option" id="pal-'+i+'" aria-selected="'+(i===pal.at)+'" data-i="'+i+'">'+
+      '<svg class="ico sm" aria-hidden="true"><use href="#'+it.icon+'"/></svg>'+
+      '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,q.trim())+'</span>'+
+      (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,q.trim())+'</span>':'')+'</span>'+
+      (it.hint?'<span class="pal-hint">'+esc(it.hint)+'</span>':'')+'</button>';
+  });
+  list.innerHTML=html;
+  $('#paletteInput').setAttribute('aria-activedescendant','pal-'+pal.at);
+  const active=list.querySelector('.pal-item.active'); if(active) active.scrollIntoView({block:'nearest'});
+}
+function paletteUpdate(){
+  const q=$('#paletteInput').value, seq=++pal.seq;
+  pal.items=paletteCompute(q); pal.at=0; paletteRender();
+  clearTimeout(pal.timer);
+  if(q.trim().length<2) return;
+  pal.timer=setTimeout(async()=>{
+    try{
+      const r=await api('/api/chats/search',{query:q.trim()});
+      if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
+      const keep=pal.at; pal.items=paletteCompute(q,r.results||[]); pal.at=keep; paletteRender();
+    }catch(e){}
+  },220);
+}
+function openPalette(){
+  if(!state.bootReady||!$('#paletteModal').classList.contains('hidden')) return;
+  $('#paletteInput').value='';
+  openDialog('#paletteModal','#paletteInput');
+  paletteUpdate();
+}
+function closePalette(){ clearTimeout(pal.timer); pal.seq++; closeDialog('#paletteModal'); }
+function paletteRun(i){
+  const it=pal.items[i]; if(!it) return;
+  closePalette();
+  // After the dialog has closed and handed focus back, so an action that opens
+  // its own dialog (settings, the model browser) is not fighting that.
+  setTimeout(()=>it.run(),0);
+}
+$('#paletteInput').addEventListener('input',paletteUpdate);
+$('#paletteInput').addEventListener('keydown',e=>{
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault(); if(!pal.items.length) return;
+    pal.at=(pal.at+(e.key==='ArrowDown'?1:-1)+pal.items.length)%pal.items.length; paletteRender();
+  } else if(e.key==='Enter'){ e.preventDefault(); paletteRun(pal.at); }
+  else if(e.key==='Tab'){ e.preventDefault(); }
+});
+$('#paletteList').addEventListener('click',e=>{ const b=e.target.closest('.pal-item'); if(b) paletteRun(+b.dataset.i); });
+$('#paletteList').addEventListener('mousemove',e=>{
+  const b=e.target.closest('.pal-item'); if(!b||+b.dataset.i===pal.at) return;
+  pal.at=+b.dataset.i;
+  $('#paletteList').querySelectorAll('.pal-item').forEach(x=>{ const on=x===b; x.classList.toggle('active',on); x.setAttribute('aria-selected',on); });
+});
+$('#paletteModal').addEventListener('click',e=>{ if(e.target.id==='paletteModal') closePalette(); });
+$('#sidebarPaletteBtn').onclick=()=>openPalette();
+
+// ---- SLASH COMMANDS -----------------------------------------------------------
+// Typing "/" lists what the gateway accepts, so the commands are discoverable
+// instead of something you had to read /help to learn. The list comes from the
+// gateway's own catalogue (GATEWAY_COMMANDS), so it cannot drift from it.
+const slash={items:[],at:0};
+function slashClose(){ slash.items=[]; $('#slashMenu').classList.add('hidden'); input.removeAttribute('aria-activedescendant'); }
+function slashUpdate(){
+  const m=/^\/([a-z]*)$/i.exec(input.value);
+  if(!m||!(state.commands||[]).length){ slashClose(); return; }
+  const typed=m[1].toLowerCase();
+  slash.items=state.commands.filter(c=>c.name.startsWith(typed));
+  if(!slash.items.length){ slashClose(); return; }
+  slash.at=Math.min(slash.at,slash.items.length-1);
+  const menu=$('#slashMenu');
+  menu.innerHTML=slash.items.map((c,i)=>'<button class="slash-item'+(i===slash.at?' active':'')+'" type="button" role="option" id="slash-'+i+'" aria-selected="'+(i===slash.at)+'" data-i="'+i+'">'+
+    '<span class="slash-name">/'+esc(c.name)+(c.args?' <span class="slash-args">'+esc(c.args)+'</span>':'')+'</span>'+
+    '<span class="slash-hint">'+esc(c.hint)+'</span></button>').join('');
+  menu.classList.remove('hidden');
+  input.setAttribute('aria-activedescendant','slash-'+slash.at);
+  const active=menu.querySelector('.slash-item.active'); if(active) active.scrollIntoView({block:'nearest'});
+}
+function slashPick(i){
+  const c=slash.items[i]; if(!c) return;
+  // A command with arguments is completed and left for the rest to be typed;
+  // one without is ready to send.
+  input.value='/'+c.name+(c.args?' ':'');
+  slashClose(); autoGrow(); syncComposerState(); input.focus();
+}
+input.addEventListener('input',()=>{ slash.at=0; slashUpdate(); });
+input.addEventListener('blur',()=>setTimeout(slashClose,120));
+// Capture phase, so the menu takes Enter and the arrows before the composer's
+// own handler treats Enter as "send".
+input.addEventListener('keydown',e=>{
+  if(!slash.items.length) return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault(); e.stopImmediatePropagation();
+    slash.at=(slash.at+(e.key==='ArrowDown'?1:-1)+slash.items.length)%slash.items.length; slashUpdate();
+  } else if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey)){
+    const c=slash.items[slash.at];
+    // Enter on a fully typed, argument-free command just sends it.
+    if(e.key==='Enter'&&c&&!c.args&&input.value==='/'+c.name){ slashClose(); return; }
+    e.preventDefault(); e.stopImmediatePropagation(); slashPick(slash.at);
+  } else if(e.key==='Escape'){ e.preventDefault(); e.stopImmediatePropagation(); slashClose(); }
+},true);
+$('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.slash-item'); if(b){ e.preventDefault(); slashPick(+b.dataset.i); } });
 
 // ---- MODEL BROWSER ----------------------------------------------------------
 // LM Studio-style discovery inside the app: live Hugging Face search (GGUF

@@ -1405,7 +1405,9 @@ class Gateway:
                 model or engine.model, ask, options={"temperature": 0.2}
             )
             lines = _clean(reply.get("content") or "").strip().strip("\"'").splitlines()
-            title = lines[0].strip()[:60] if lines else ""
+            # A model often answers in Markdown even when asked for plain words, and
+            # "**Binary search**" then sat in the sidebar with its asterisks.
+            title = re.sub(r"[*_`#]+", "", lines[0]).strip()[:60] if lines else ""
         except Exception:
             _log.warning("autotitle: model call failed, falling back", exc_info=True)
             title = ""
@@ -2189,6 +2191,11 @@ class Gateway:
             "current": self.current_chat(),
             "settings": settings,
             "projects": self.list_projects(),
+            # The composer lists these when "/" is typed, from the same catalogue
+            # _handle_cmd answers to.
+            "commands": [
+                {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
+            ],
             # Collama-compat keys, kept for existing API clients.
             "workspace": str(self.agent.state.workspace),
             "effort": getattr(self.agent.state, "effort", "medium"),

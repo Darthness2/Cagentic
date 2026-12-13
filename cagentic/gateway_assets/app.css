@@ -3074,3 +3074,71 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 }
 .st-btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .st-btn.primary:hover { background: var(--text-2); border-color: var(--text-2); }
+
+/* ===== Chat polish ===========================================================
+   Sidebar date groups, the command palette, the "/" menu and quieter message
+   actions. */
+.sess-date { padding: var(--s-3) var(--s-2) var(--s-1); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 500; }
+.sess-date:first-child { padding-top: var(--s-1); }
+.search-kbd { background: transparent; border: 0; padding: 0; cursor: pointer; flex: none; display: inline-flex; }
+.search-kbd kbd, .pal-search kbd, .pal-foot kbd {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border: 1px solid var(--border);
+  border-radius: var(--r-control); color: var(--text-dim); font: var(--fs-xs) var(--code); white-space: nowrap;
+}
+.search-kbd:hover kbd { border-color: var(--border-h); color: var(--text); }
+.search-kbd:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-control); }
+#chatSearch:not(:placeholder-shown) ~ .search-kbd { display: none; }
+
+/* Message actions: icons only, always there under the latest reply and on
+   hover for the rest, so the transcript is not a column of buttons. */
+.msg-act-btn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.msg-act-btn { position: relative; width: 32px; justify-content: center; padding: 0; }
+.msg-act-btn.edit-save span, .msg-act-btn.edit-cancel span { position: static; width: auto; height: auto; clip: auto; }
+.msg-act-btn.edit-save, .msg-act-btn.edit-cancel { width: auto; padding: var(--s-1) var(--s-2); }
+.j-thread > .msg-row.assistant:last-child .msg-actions { opacity: 1; transform: none; }
+.conversation-heading h1 { font-weight: 500; }
+
+/* Command palette: sits high in the window like every launcher. */
+.modal.pal-modal { align-items: flex-start; padding-top: min(18vh, 140px); }
+.modal-card.pal-card { width: 620px; max-width: calc(100vw - var(--s-5)); display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow-lg); }
+.pal-search { display: flex; align-items: center; gap: var(--s-3); height: 52px; padding: 0 var(--s-4); border-bottom: 1px solid var(--border); color: var(--text-dim); }
+.pal-search input { flex: 1; min-width: 0; height: 100%; background: transparent; border: 0; outline: 0; color: var(--text); font: var(--fs-base) var(--ui); }
+.pal-search input::placeholder { color: var(--text-dim); }
+.pal-list { max-height: min(52vh, 420px); overflow-y: auto; padding: var(--s-2); }
+.pal-group { padding: var(--s-2) var(--s-2) var(--s-1); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 500; }
+.pal-item {
+  display: flex; align-items: center; gap: var(--s-3); width: 100%; min-height: 38px; padding: 6px var(--s-2);
+  background: transparent; border: 0; border-radius: var(--r-control); cursor: pointer; text-align: left;
+  color: var(--text-2); font: var(--fs-sm) var(--ui);
+}
+.pal-item .ico { color: var(--text-dim); }
+.pal-item.active { background: var(--surface-2); color: var(--text); }
+.pal-item.active .ico { color: var(--text); }
+.pal-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.pal-label, .pal-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pal-sub { color: var(--text-dim); font-size: var(--fs-xs); }
+.pal-hint { flex: none; color: var(--text-dim); font: var(--fs-xs) var(--code); }
+.pal-item mark, .pal-sub mark { background: transparent; color: var(--text); font-weight: 600; }
+.pal-empty { padding: var(--s-6) var(--s-4); text-align: center; color: var(--text-dim); font-size: var(--fs-sm); }
+.pal-foot { display: flex; gap: var(--s-4); padding: var(--s-2) var(--s-4); border-top: 1px solid var(--border); color: var(--text-dim); font-size: var(--fs-xs); }
+.pal-foot span { display: inline-flex; align-items: center; gap: var(--s-1); }
+
+/* "/" commands, anchored to the top edge of the composer. */
+.cmd-box { position: relative; overflow: visible; }
+.slash-menu {
+  position: absolute; left: -1px; right: -1px; bottom: calc(100% + var(--s-2)); z-index: 40;
+  max-height: 264px; overflow-y: auto; padding: var(--s-1);
+  background: var(--code-bg); border: 1px solid var(--border-h); border-radius: var(--r-card); box-shadow: var(--shadow-lg);
+}
+.slash-item {
+  display: flex; align-items: baseline; gap: var(--s-4); width: 100%; padding: 7px var(--s-3);
+  background: transparent; border: 0; border-radius: var(--r-control); cursor: pointer; text-align: left;
+}
+.slash-item.active { background: var(--surface-2); }
+.slash-name { flex: none; min-width: 190px; color: var(--text); font: var(--fs-xs) var(--code); }
+.slash-args { color: var(--text-dim); }
+.slash-hint { color: var(--text-2); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 760px) { .slash-name { min-width: 0; } .slash-item { flex-direction: column; gap: 2px; } }
+/* On the home screen the composer sits mid-window with the greeting above it, so the list opens downward. */
+#app.empty-chat .slash-menu { bottom: auto; top: calc(100% + var(--s-2)); }
+.search-kbd kbd { gap: 4px; }
