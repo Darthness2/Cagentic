@@ -6,6 +6,20 @@ publishes a release.
 
 ## Unreleased
 
+### Added — the desktop app updates itself
+
+Modelled on AnyGear's updater. Each tagged release now also publishes a signed
+`latest.json`; the installed Windows app checks it on launch and every six
+hours and, when a newer version exists, shows a card with **Update and
+restart** (no pop-up). The installer is downloaded, its SHA-256 and size are
+checked against an Ed25519 signature made with a key held only as a GitHub
+secret (`cagentic/ed25519.py`, pure Python, so no new dependency), and only then
+run silently; it waits for the app to exit and reopens it. A failed background
+check stays silent; a manual one (tray, or Settings → Updates) explains itself.
+Releases now need `packaging/release/notes/<version>.md`, which becomes the
+release body and the card's "What's new"; `packaging/release/README.md` is the
+release checklist. `CAGENTIC_FAKE_UPDATE=1` shows the card without a release.
+
 ### Changed — one design language with AnyGear
 
 The palette, radii, easing and durations now match AnyGear's tokens value for

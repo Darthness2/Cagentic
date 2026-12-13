@@ -81,6 +81,8 @@ cagentic = [
     "desktop_assets/*.html",
     "desktop_assets/*.png",
     "desktop_assets/*.ico",
+    "desktop_assets/*.js",
+    "update_key.pub",
 ]
 
 [tool.ruff]

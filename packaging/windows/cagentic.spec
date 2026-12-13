@@ -18,6 +18,9 @@ datas = [
     (str(ROOT / "cagentic" / "gateway_assets"), "cagentic/gateway_assets"),
     (str(ROOT / "cagentic" / "desktop_assets"), "cagentic/desktop_assets"),
 ]
+# The update key's public half, once one exists (packaging/release/make_update_key.py).
+if (ROOT / "cagentic" / "update_key.pub").is_file():
+    datas.append((str(ROOT / "cagentic" / "update_key.pub"), "cagentic"))
 
 a = Analysis(  # noqa: F821
     [str(ROOT / "packaging" / "windows" / "entry.py")],
