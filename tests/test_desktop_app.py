@@ -334,3 +334,117 @@ def test_windows_gets_an_ico_and_every_entry_is_a_bitmap(monkeypatch):
     for i in range(count):
         size, offset = struct.unpack("<II", data[6 + 16 * i + 8 : 6 + 16 * i + 16])
         assert data[offset : offset + 4] != b"\x89PNG", f"entry {i} is PNG-compressed"
+
+
+# ---------------------------------------------------------------- running in the background -
+
+
+class TrayStub:
+    def __init__(self) -> None:
+        self.running = True
+        self.notes: list[str] = []
+        self.stopped = False
+
+    def notify(self, message: str) -> None:
+        self.notes.append(message)
+
+    def stop(self) -> None:
+        self.stopped = True
+        self.running = False
+
+
+class HideableWindow(FakeWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden = threading.Event()
+        self.destroyed = False
+        self.shown = 0
+
+    def hide(self) -> None:
+        self.hidden.set()
+
+    def show(self) -> None:
+        self.shown += 1
+
+    def restore(self) -> None:
+        pass
+
+    def destroy(self) -> None:
+        self.destroyed = True
+
+
+def test_closing_the_window_hides_it_to_the_tray(tmp_path):
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = HideableWindow()
+    app.tray = TrayStub()
+    assert app.on_closing() is False, "the close must be cancelled"
+    assert app.window.hidden.wait(2)
+    assert not app._stop.is_set(), "the gateway keeps running"
+    assert len(app.tray.notes) == 1
+    app.on_closing()
+    assert len(app.tray.notes) == 1, "the hint is shown once, not at every close"
+
+
+def test_without_a_tray_closing_quits(tmp_path):
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = HideableWindow()
+    assert app.on_closing() is True
+
+
+def test_quit_from_the_tray_really_closes(tmp_path):
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = HideableWindow()
+    app.tray = TrayStub()
+    app.quit()
+    assert app.tray.stopped and app.window.destroyed
+    assert app.on_closing() is True, "the close that destroy() triggers must go through"
+
+
+def test_a_sign_in_launch_shows_the_window_when_setup_needs_the_person(tmp_path, monkeypatch):
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", lambda self: [])
+    app = desktop.DesktopApp(tmp_path / "log")
+    window = HideableWindow()
+    app.window = window
+    app.on_loaded()
+    app.background = True
+    monkeypatch.setattr(
+        app, "_retry", type("E", (), {"wait": lambda s: app._stop.set(), "clear": lambda s: None})()
+    )
+    app.boot()
+    assert window.shown == 1 and app.background is False
+
+
+def test_a_sign_in_launch_does_not_pop_an_open_window():
+    shown = threading.Event()
+    first = desktop.SingleInstance(on_show=shown.set)
+    first.claim()
+    try:
+        assert desktop.SingleInstance(on_show=lambda: None).signal_existing_quietly()
+        assert not shown.wait(0.3)
+    finally:
+        first.release()
+
+
+def test_start_at_sign_in_round_trips_on_linux(monkeypatch):
+    from cagentic import desktop_background as bg
+
+    monkeypatch.setattr(bg.sys, "platform", "linux")
+    assert bg.autostart_supported()
+    assert bg.set_autostart(True) and bg.autostart_enabled()
+    text = bg._xdg_autostart_file().read_text(encoding="utf-8")
+    assert "--background" in text and "cagentic.desktop" in text
+    assert bg.set_autostart(False) and not bg.autostart_enabled()
+
+
+def test_the_sign_in_command_starts_hidden_and_windowless(monkeypatch, tmp_path):
+    from cagentic import desktop_background as bg
+
+    monkeypatch.setattr(bg.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(bg.sys, "executable", r"C:\Program Files\Cagentic\Cagentic.exe")
+    command = bg.launch_command()
+    assert command[-1] == "--background"
+    # The installer writes exactly this form, so the tray toggle and the installer agree.
+    assert (
+        bg._windows_command_line(command)
+        == r'"C:\Program Files\Cagentic\Cagentic.exe" --background'
+    )

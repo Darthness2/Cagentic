@@ -1,0 +1,209 @@
+"""Keeping the desktop app alive without its window: the tray icon and starting at sign-in.
+
+Closing the window hides it; Cagentic keeps running behind a tray icon, so routines fire, the
+Chrome extension stays connected and the next open is instant. Quit is in the tray menu. This is
+what makes the app a resident application rather than a launcher around a web server — and on
+Windows it is the always-on story `--install-service` never had, since that only covers launchd
+and systemd.
+
+The tray is pystray (part of the `desktop` extra, never the core install). Where it can't run —
+macOS, where it would fight pywebview for the main thread, or a Linux desktop without a tray —
+the app falls back to quitting on close, which is the honest behaviour when there is nowhere to
+reopen it from.
+
+Starting at sign-in is a per-user registry Run entry on Windows and an XDG autostart file on
+Linux: both are what the OS's own startup settings list and let the person switch off, unlike a
+scheduled task or a service hidden from them. It launches with `--background`, which starts the
+gateway without showing the window.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shlex
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+_log = logging.getLogger("cagentic.desktop")
+
+AUTOSTART_NAME = "Cagentic"
+BACKGROUND_FLAG = "--background"
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+# ------------------------------------------------------------------------------ autostart ---
+
+
+def launch_command() -> list[str]:
+    """How to start this app again, hidden — the frozen exe, or this interpreter from source."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, BACKGROUND_FLAG]
+    python = Path(sys.executable)
+    if sys.platform == "win32":
+        # pythonw: python.exe would open a console window at every sign-in.
+        windowless = python.with_name("pythonw.exe")
+        if windowless.is_file():
+            python = windowless
+    return [str(python), "-m", "cagentic.desktop", BACKGROUND_FLAG]
+
+
+def _windows_command_line(args: list[str]) -> str:
+    return " ".join(f'"{a}"' if " " in a or not a else a for a in args)
+
+
+def _xdg_autostart_file() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "autostart" / "cagentic.desktop"
+
+
+def autostart_supported() -> bool:
+    return sys.platform == "win32" or sys.platform.startswith("linux")
+
+
+def autostart_enabled() -> bool:
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:  # type: ignore[attr-defined]
+                winreg.QueryValueEx(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
+            return True
+        except OSError:
+            return False
+    if sys.platform.startswith("linux"):
+        return _xdg_autostart_file().is_file()
+    return False
+
+
+def set_autostart(enabled: bool) -> bool:
+    """Turn starting at sign-in on or off. True if the change took."""
+    try:
+        if sys.platform == "win32":
+            import winreg
+
+            with winreg.OpenKey(  # type: ignore[attr-defined]
+                winreg.HKEY_CURRENT_USER,  # type: ignore[attr-defined]
+                _RUN_KEY,
+                0,
+                winreg.KEY_SET_VALUE,  # type: ignore[attr-defined]
+            ) as key:
+                if enabled:
+                    winreg.SetValueEx(  # type: ignore[attr-defined]
+                        key,
+                        AUTOSTART_NAME,
+                        0,
+                        winreg.REG_SZ,  # type: ignore[attr-defined]
+                        _windows_command_line(launch_command()),
+                    )
+                else:
+                    try:
+                        winreg.DeleteValue(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
+                    except FileNotFoundError:
+                        pass
+            return True
+        if sys.platform.startswith("linux"):
+            path = _xdg_autostart_file()
+            if enabled:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=Cagentic\n"
+                    "Comment=Your local AI assistant, ready in the tray\n"
+                    f"Exec={shlex.join(launch_command())}\n"
+                    "X-GNOME-Autostart-enabled=true\n",
+                    encoding="utf-8",
+                )
+            else:
+                path.unlink(missing_ok=True)
+            return True
+    except OSError:
+        _log.warning("could not change start-at-sign-in", exc_info=True)
+    return False
+
+
+# ------------------------------------------------------------------------------ the tray ----
+
+
+def tray_supported() -> bool:
+    """Whether a tray icon can run alongside the window on this platform."""
+    if sys.platform == "darwin":
+        # pystray's macOS backend needs the main thread, which pywebview's Cocoa loop owns.
+        return False
+    try:
+        import pystray  # noqa: F401
+    except Exception:  # ImportError, or an X11/appindicator failure on import
+        return False
+    return True
+
+
+class Tray:
+    """The tray icon and its menu. Every callback runs off the GUI thread."""
+
+    def __init__(
+        self,
+        icon_path: Path,
+        on_open: Callable[[], None],
+        on_quit: Callable[[], None],
+    ) -> None:
+        self._icon_path = icon_path
+        self._on_open = on_open
+        self._on_quit = on_quit
+        self._icon: Any = None
+
+    def start(self) -> bool:
+        try:
+            import pystray
+            from PIL import Image
+
+            image = Image.open(self._icon_path)
+            menu = pystray.Menu(
+                # default=True: what a double-click on the icon does, and the bold entry.
+                pystray.MenuItem("Open Cagentic", self._open, default=True),
+                pystray.MenuItem(
+                    "Start when I sign in",
+                    self._toggle_autostart,
+                    checked=lambda item: autostart_enabled(),
+                    visible=autostart_supported(),
+                ),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Quit Cagentic", self._quit),
+            )
+            self._icon = pystray.Icon("cagentic", image, "Cagentic", menu)
+            threading.Thread(target=self._icon.run, name="cagentic-tray", daemon=True).start()
+            return True
+        except Exception:
+            _log.warning("tray icon unavailable; closing the window will quit", exc_info=True)
+            self._icon = None
+            return False
+
+    @property
+    def running(self) -> bool:
+        return self._icon is not None
+
+    def notify(self, message: str) -> None:
+        try:
+            if self._icon is not None:
+                self._icon.notify(message, "Cagentic")
+        except Exception:
+            _log.debug("tray notification failed", exc_info=True)
+
+    def stop(self) -> None:
+        icon, self._icon = self._icon, None
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                _log.debug("tray stop failed", exc_info=True)
+
+    def _open(self, icon: Any = None, item: Any = None) -> None:
+        self._on_open()
+
+    def _toggle_autostart(self, icon: Any = None, item: Any = None) -> None:
+        set_autostart(not autostart_enabled())
+
+    def _quit(self, icon: Any = None, item: Any = None) -> None:
+        self._on_quit()

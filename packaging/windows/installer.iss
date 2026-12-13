@@ -42,6 +42,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostart"; Description: "Start Cagentic in the background when I sign in"; GroupDescription: "Background:"
 
 [Files]
 Source: "{#Root}\dist\Cagentic\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -57,5 +58,19 @@ Type: filesandordirs; Name: "{app}\_internal"
 Name: "{autoprograms}\Cagentic"; Filename: "{app}\Cagentic.exe"; AppUserModelID: "Cagentic.Desktop"
 Name: "{autodesktop}\Cagentic"; Filename: "{app}\Cagentic.exe"; AppUserModelID: "Cagentic.Desktop"; Tasks: desktopicon
 
+[Registry]
+; The same value the tray's "Start when I sign in" toggle writes (desktop_background.py), so
+; the two stay one setting. --background starts the gateway with the window hidden in the tray.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Cagentic"; ValueData: """{app}\Cagentic.exe"" --background"; Tasks: autostart
+
 [Run]
 Filename: "{app}\Cagentic.exe"; Description: "{cm:LaunchProgram,Cagentic}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+// The tray toggle can turn sign-in start on after install, where Inno never saw it, so the
+// uninstaller removes the value itself rather than relying on the [Registry] flag.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Cagentic');
+end;

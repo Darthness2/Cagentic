@@ -6,6 +6,16 @@ publishes a release.
 
 ## Unreleased
 
+### Added — the desktop app keeps running in the tray
+
+Closing the desktop window now hides it to a tray icon instead of quitting, so
+routines and the Chrome extension keep working; the tray menu reopens or quits
+it. **Start when I sign in** (in the tray menu, and as an installer option)
+launches it with `--background`: the gateway starts with no window, and the
+window appears on its own only if first-run setup needs the person. On Windows
+this is the always-on mode `--install-service` never covered. The tray is
+pystray, added to the `desktop` extra; the core stays at four dependencies.
+
 ### Added — the desktop app
 
 `cagentic-desktop` (and `python run.py --desktop`) opens the gateway's UI in a

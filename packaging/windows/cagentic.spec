@@ -25,7 +25,8 @@ a = Analysis(  # noqa: F821
     datas=datas,
     # The runtime imports a good part of itself lazily (tool groups, providers, services), so
     # static analysis alone misses modules that only load once a chat asks for them.
-    hiddenimports=collect_submodules("cagentic"),
+    # pystray picks its platform backend by name at import time, out of PyInstaller's sight.
+    hiddenimports=collect_submodules("cagentic") + collect_submodules("pystray"),
     # The window is WebView2 through pythonnet; none of the other GUI toolkits pywebview can
     # drive are needed, and each would add tens of megabytes.
     excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6", "gi", "cefpython3"],
