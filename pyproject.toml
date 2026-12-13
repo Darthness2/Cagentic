@@ -77,6 +77,7 @@ cagentic = [
     "gateway_assets/*.js",
     "gateway_assets/*.svg",
     "gateway_assets/fonts/*.woff2",
+    "gateway_assets/fonts/OFL.txt",
     "desktop_assets/*.html",
     "desktop_assets/*.png",
     "desktop_assets/*.ico",

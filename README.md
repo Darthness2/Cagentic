@@ -554,7 +554,7 @@ Sessions, projects, tasks, and reminders are indexed transactionally in `~/.conf
 
 ## Look & feel
 
-Cagentic uses a restrained graphite-and-blue terminal system shared with the
+Cagentic uses a restrained black-and-white terminal system shared with the
 web gateway, with a compact startup summary that preserves scrollback. Help,
 sessions, diagnostics, tool activity, and Markdown responses reflow for narrow
 terminals; `NO_COLOR=1`

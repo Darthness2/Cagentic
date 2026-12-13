@@ -50,7 +50,7 @@ WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2
 
 # The page's two backgrounds, so neither the native window nor the title bar flashes a colour the
 # app never uses while the first paint is on its way. Same values as app.css --bg.
-BACKGROUND = {"dark": "#0a0c10", "light": "#f7f9fb"}
+BACKGROUND = {"dark": "#000000", "light": "#ffffff"}
 
 
 # --------------------------------------------------------------------------- starter models --

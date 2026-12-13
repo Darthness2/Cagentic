@@ -1,120 +1,102 @@
-/* The three faces the product is set in, shared byte-for-byte with the iOS app — they are
-   generated from the same files by design-system/brand/make-icons.py. Matching colours and
-   spacing count for nothing while the type is somebody else's, and this is the single thing that
-   made the app and the page read as different products.
+/* One family, two cuts: Geist for everything that is read, Geist Mono for everything that is
+   code. The product used to split chrome and conversation across two sans faces; in a black and
+   white identity the type is most of what there is to see, and two near-identical sans faces
+   side by side read as a mistake rather than a system.
 
    Static weights rather than one variable file per family: a browser only fetches a source when
-   a glyph actually needs it, so ten small files cost less than three large ones downloaded
+   a glyph actually needs it, so seven small files cost less than two large ones downloaded
    whether or not the page ever renders semibold.
 
    `font-display: swap` — a local gateway serves these in milliseconds, and blocking first paint
    on a font when the page is already on screen would be the wrong trade. */
 @font-face {
-  font-family: 'Space Grotesk';
-  src: url('/fonts/SpaceGrotesk-Regular.woff2') format('woff2');
+  font-family: 'Geist';
+  src: url('/fonts/Geist-Regular.woff2') format('woff2');
   font-weight: 400;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'Space Grotesk';
-  src: url('/fonts/SpaceGrotesk-Medium.woff2') format('woff2');
+  font-family: 'Geist';
+  src: url('/fonts/Geist-Medium.woff2') format('woff2');
   font-weight: 500;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'Space Grotesk';
-  src: url('/fonts/SpaceGrotesk-SemiBold.woff2') format('woff2');
+  font-family: 'Geist';
+  src: url('/fonts/Geist-SemiBold.woff2') format('woff2');
   font-weight: 600;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'Space Grotesk';
-  src: url('/fonts/SpaceGrotesk-Bold.woff2') format('woff2');
+  font-family: 'Geist';
+  src: url('/fonts/Geist-Bold.woff2') format('woff2');
   font-weight: 700;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'Plus Jakarta Sans';
-  src: url('/fonts/PlusJakartaSans-Regular.woff2') format('woff2');
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'Plus Jakarta Sans';
-  src: url('/fonts/PlusJakartaSans-Medium.woff2') format('woff2');
-  font-weight: 500;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'Plus Jakarta Sans';
-  src: url('/fonts/PlusJakartaSans-SemiBold.woff2') format('woff2');
-  font-weight: 600;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'Plus Jakarta Sans';
-  src: url('/fonts/PlusJakartaSans-Bold.woff2') format('woff2');
-  font-weight: 700;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'Plus Jakarta Sans';
-  src: url('/fonts/PlusJakartaSans-Italic.woff2') format('woff2');
+  font-family: 'Geist';
+  src: url('/fonts/Geist-Italic.woff2') format('woff2');
   font-weight: 400;
   font-style: italic;
   font-display: swap;
 }
 @font-face {
-  font-family: 'JetBrains Mono';
-  src: url('/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-family: 'Geist Mono';
+  src: url('/fonts/GeistMono-Regular.woff2') format('woff2');
   font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Geist Mono';
+  src: url('/fonts/GeistMono-Medium.woff2') format('woff2');
+  font-weight: 500;
   font-style: normal;
   font-display: swap;
 }
 
 
-/* ===== Cagentic — terminal theme =================================
-   One cool-blue brand hue; semantic colors carry state only.
-   Depth comes from layered surfaces, translucent bubbles, and soft shadows.
+/* ===== Cagentic — black and white =================================
+   No brand hue: the accent is the text colour itself (near-white on black,
+   near-black on white), so emphasis comes from contrast and weight. The only
+   colours on the page are the semantic ones, which is what lets them mean
+   something. Depth comes from layered neutral surfaces and hairlines.
    --mono is the historical name for the UI face; it now points at the
    sans stack. Real monospace lives in --code, used for code & payloads. */
 :root {
-  --bg:       #0a0c10;
-  --accent:   #7cc4ff;
-  --accent-dim:rgba(124,196,255,.08);
-  --accent-glow:rgba(124,196,255,.18);
+  --bg:       #000000;
+  --accent:   #ededed;
+  --accent-dim:rgba(255,255,255,.07);
+  --accent-glow:rgba(255,255,255,.16);
   --text:     var(--text-hi);
-  --text-2:   #b9c2ce;
-  --text-dim: #8f9baa;
+  --text-2:   #a1a1a1;
+  --text-dim: #8f8f8f;
   --ok:       #8ecf95;
   --warn:     #d9c069;
   --hot:      #d98a87;
-  --border:   #27313c;
-  --border-h: rgba(124,196,255,.38);
-  --panel-bg: rgba(16,20,26,.94);
+  --border:   #2e2e2e;
+  --border-h: rgba(255,255,255,.42);
+  --panel-bg: rgba(10,10,10,.96);
   /* Surfaces the newer components sit on, expressed once so the light theme
      only has to override these rather than every rule that uses them. */
-  --surface:  rgba(255,255,255,.028);
-  --surface-2:rgba(0,0,0,.22);
+  --surface:  rgba(255,255,255,.045);
+  --surface-2:rgba(255,255,255,.07);
   --header-bg:var(--elev-2);
-  --shadow-lg: 0 18px 50px rgba(0,0,0,.5);
-  /* Three faces split by what the text *is*, matching the iOS app exactly:
-     --ui for chrome, --reading for what was said, --code for payloads. */
-  --sans: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --reading: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --shadow-lg: 0 18px 50px rgba(0,0,0,.7);
+  /* Tokens split by what the text *is*: --ui for chrome, --reading for what was
+     said, --code for payloads. The first two name the same family now; the split
+     stays so the conversation can be retuned without touching the chrome. */
+  --sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --reading: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   /* --mono is the historical name for the UI face, kept so older rules keep
      resolving while they migrate to --ui. Real monospace is --code. */
   --ui:   var(--sans);
   --mono: var(--sans);
-  --code: "JetBrains Mono", ui-monospace, "SF Mono", Consolas, monospace;
+  --code: "Geist Mono", ui-monospace, "SF Mono", Consolas, monospace;
   --ease: cubic-bezier(.22,.61,.36,1);
   --ease-out: cubic-bezier(.16,1,.3,1);
 
@@ -126,14 +108,12 @@
      (12px) should appear outside deliberate metadata. */
   --fs-xs:   12px;
   --fs-sm:   13px;
-  --fs-base: 17px;   /* message body — the app's `.body`, so a reply is the same size on both */
-  --fs-lg:   20px;   /* the app's `.title3` */
+  --fs-base: 16px;   /* message body. Was 17px for Plus Jakarta Sans; Geist runs wider */
+  --fs-lg:   20px;
   --fs-xl:   22px;
   --fs-2xl:  28px;
-  --fs-code: 16px;   /* the app's `.callout`, which is what it sets code blocks in */
+  --fs-code: 14px;   /* Geist Mono is wide for its size; 16px read larger than the prose */
   --lh-tight: 1.35;
-  /* Plus Jakarta Sans sets about 1.26x its size, and the app adds 4pt between lines on a 17pt
-     body — 25.4/17. Matched here so a paragraph has the same colour on the page as in the app. */
   --lh-body:  1.5;
   /* Reading measure. Long lines are the other half of readability; the
      transcript was previously free to run the full window width. */
@@ -168,32 +148,32 @@
   --t-fast: 120ms;
   --t-slow: 240ms;
   /* Syntax colors, themed alongside everything else. */
-  --hl-key: #7cc4ff;
+  --hl-key: #ededed;
   --hl-str: #8ecf95;
   --hl-num: #d9c069;
-  --hl-com: #8f9baa;
-  --hl-fn:  #86b6de;
-  --text-hi:  #e7edf4;
-  --elev-1:   rgba(10,12,16,.62);
-  --elev-2:   rgba(10,12,16,.78);
-  --elev-3:   rgba(10,12,16,.93);
-  --elev-4:   rgba(10,12,16,.97);
-  --code-bg:  rgba(7,10,14,.96);
-  --code-head:rgba(20,25,31,.9);
+  --hl-com: #8f8f8f;
+  --hl-fn:  #c4c4c4;
+  --text-hi:  #ededed;
+  --elev-1:   rgba(0,0,0,.62);
+  --elev-2:   rgba(0,0,0,.78);
+  --elev-3:   rgba(10,10,10,.94);
+  --elev-4:   rgba(10,10,10,.98);
+  --code-bg:  #0a0a0a;
+  --code-head:#141414;
   --sh-1:     rgba(0,0,0,.35);
   --sh-2:     rgba(0,0,0,.5);
   --sh-3:     rgba(0,0,0,.65);
-  --scrim:    rgba(4,6,9,.84);
-  --bubble-bg:rgba(49,113,166,.24);
-  --bubble-fg:#e0f1ff;
-  --code-fg:  #d8e2ec;
-  --on-accent:#06101a;
-  --on-hot:   #071018;
-  --stage-bg: #06080b;
+  --scrim:    rgba(0,0,0,.8);
+  --bubble-bg:#1f1f1f;
+  --bubble-fg:#ededed;
+  --code-fg:  #ededed;
+  --on-accent:#000000;
+  --on-hot:   #000000;
+  --stage-bg: #000000;
 }
 
-/* Light theme. The same cool-blue identity sits on neutral white surfaces,
-   rather than tinting the entire interface. Applied
+/* Light theme. The dark theme inverted, not re-tinted: pure white, near-black
+   ink, and the same semantic colours darkened to hold their contrast. Applied
    both by explicit choice (data-theme=light) and by following the OS when the
    user hasn't chosen (data-theme=auto, the default). */
 :root[data-theme="auto"] { color-scheme: light dark; }
@@ -201,93 +181,93 @@
 :root[data-theme="dark"] { color-scheme: dark; }
 @media (prefers-color-scheme: light) {
   :root[data-theme="auto"] {
-    --bg:       #f7f9fb;
-    --accent:   #0969da;
-    --accent-dim:rgba(9,105,218,.07);
-    --accent-glow:rgba(9,105,218,.15);
-    --text:     #111820;
-    --text-2:   #46515d;
-    --text-dim: #596675;
+    --bg:       #ffffff;
+    --accent:   #171717;
+    --accent-dim:rgba(0,0,0,.05);
+    --accent-glow:rgba(0,0,0,.12);
+    --text:     #171717;
+    --text-2:   #4d4d4d;
+    --text-dim: #666666;
     --ok:       #2f7d43;
     --warn:     #8a6d10;
     --hot:      #b03a35;
-    --border:   #d0d7de;
-    --border-h: rgba(9,105,218,.42);
-    --panel-bg: rgba(255,255,255,.97);
-    --surface:  rgba(0,0,0,.022);
-    --surface-2:rgba(0,0,0,.045);
-    --header-bg:rgba(255,255,255,.82);
-    --shadow-lg: 0 18px 44px rgba(31,45,61,.16);
-    --hl-key: #0969da;
+    --border:   #e5e5e5;
+    --border-h: rgba(0,0,0,.45);
+    --panel-bg: rgba(255,255,255,.98);
+    --surface:  rgba(0,0,0,.035);
+    --surface-2:rgba(0,0,0,.06);
+    --header-bg:rgba(255,255,255,.86);
+    --shadow-lg: 0 18px 44px rgba(0,0,0,.14);
+    --hl-key: #171717;
     --hl-str: #2f7d43;
-    --hl-num: #9a6b00;
-    --hl-com: #596675;
-    --hl-fn:  #2a6ea8;
-    --text-hi:  #0b1118;
+    --hl-num: #8a6d10;
+    --hl-com: #666666;
+    --hl-fn:  #4d4d4d;
+    --text-hi:  #000000;
     --elev-1:   rgba(255,255,255,.72);
-    --elev-2:   rgba(255,255,255,.85);
-    --elev-3:   rgba(255,255,255,.96);
+    --elev-2:   rgba(255,255,255,.86);
+    --elev-3:   rgba(255,255,255,.97);
     --elev-4:   #ffffff;
-    --code-bg:  #f0f4f8;
-    --code-head:#e5ebf1;
-    --sh-1:     rgba(31,45,61,.10);
-    --sh-2:     rgba(31,45,61,.16);
-    --sh-3:     rgba(31,45,61,.22);
-    --scrim:    rgba(17,24,32,.42);
-    --bubble-bg:rgba(9,105,218,.09);
-    --bubble-fg:#172b3c;
-    --code-fg:  #243444;
+    --code-bg:  #fafafa;
+    --code-head:#f2f2f2;
+    --sh-1:     rgba(0,0,0,.08);
+    --sh-2:     rgba(0,0,0,.12);
+    --sh-3:     rgba(0,0,0,.18);
+    --scrim:    rgba(0,0,0,.4);
+    --bubble-bg:#f2f2f2;
+    --bubble-fg:#171717;
+    --code-fg:  #171717;
     --on-accent:#ffffff;
     --on-hot:   #ffffff;
     --stage-bg: #ffffff;
-  --e-1: 0 1px 2px rgba(31,45,61,.08);
-  --e-2: 0 2px 8px rgba(31,45,61,.10);
-  --e-3: 0 8px 28px rgba(31,45,61,.14);
+  --e-1: 0 1px 2px rgba(0,0,0,.06);
+  --e-2: 0 2px 8px rgba(0,0,0,.08);
+  --e-3: 0 8px 28px rgba(0,0,0,.12);
   }
 }
 :root[data-theme="light"] {
-  --bg:       #f7f9fb;
-  --accent:   #0969da;
-  --accent-dim:rgba(9,105,218,.07);
-  --accent-glow:rgba(9,105,218,.15);
-  --text:     #111820;
-  --text-2:   #46515d;
-  --text-dim: #596675;
+  --bg:       #ffffff;
+  --accent:   #171717;
+  --accent-dim:rgba(0,0,0,.05);
+  --accent-glow:rgba(0,0,0,.12);
+  --text:     #171717;
+  --text-2:   #4d4d4d;
+  --text-dim: #666666;
   --ok:       #2f7d43;
   --warn:     #8a6d10;
   --hot:      #b03a35;
-  --border:   #d0d7de;
-  --border-h: rgba(9,105,218,.42);
-  --panel-bg: rgba(255,255,255,.97);
-  --surface:  rgba(0,0,0,.022);
-  --surface-2:rgba(0,0,0,.045);
-  --header-bg:rgba(255,255,255,.82);
-  --shadow-lg: 0 18px 44px rgba(31,45,61,.16);
-  --hl-key: #0969da;
+  --border:   #e5e5e5;
+  --border-h: rgba(0,0,0,.45);
+  --panel-bg: rgba(255,255,255,.98);
+  --surface:  rgba(0,0,0,.035);
+  --surface-2:rgba(0,0,0,.06);
+  --header-bg:rgba(255,255,255,.86);
+  --shadow-lg: 0 18px 44px rgba(0,0,0,.14);
+  --hl-key: #171717;
   --hl-str: #2f7d43;
-  --hl-num: #9a6b00;
-  --hl-com: #596675;
-  --hl-fn:  #2a6ea8;
-  --text-hi:  #0b1118;
+  --hl-num: #8a6d10;
+  --hl-com: #666666;
+  --hl-fn:  #4d4d4d;
+  --text-hi:  #000000;
   --elev-1:   rgba(255,255,255,.72);
-  --elev-2:   rgba(255,255,255,.85);
-  --elev-3:   rgba(255,255,255,.96);
+  --elev-2:   rgba(255,255,255,.86);
+  --elev-3:   rgba(255,255,255,.97);
   --elev-4:   #ffffff;
-  --code-bg:  #f0f4f8;
-  --code-head:#e5ebf1;
-  --sh-1:     rgba(31,45,61,.10);
-  --sh-2:     rgba(31,45,61,.16);
-  --sh-3:     rgba(31,45,61,.22);
-  --scrim:    rgba(17,24,32,.42);
-  --bubble-bg:rgba(9,105,218,.09);
-  --bubble-fg:#172b3c;
-  --code-fg:  #243444;
+  --code-bg:  #fafafa;
+  --code-head:#f2f2f2;
+  --sh-1:     rgba(0,0,0,.08);
+  --sh-2:     rgba(0,0,0,.12);
+  --sh-3:     rgba(0,0,0,.18);
+  --scrim:    rgba(0,0,0,.4);
+  --bubble-bg:#f2f2f2;
+  --bubble-fg:#171717;
+  --code-fg:  #171717;
   --on-accent:#ffffff;
   --on-hot:   #ffffff;
   --stage-bg: #ffffff;
-  --e-1: 0 1px 2px rgba(31,45,61,.08);
-  --e-2: 0 2px 8px rgba(31,45,61,.10);
-  --e-3: 0 8px 28px rgba(31,45,61,.14);
+  --e-1: 0 1px 2px rgba(0,0,0,.06);
+  --e-2: 0 2px 8px rgba(0,0,0,.08);
+  --e-3: 0 8px 28px rgba(0,0,0,.12);
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
@@ -509,8 +489,10 @@ body {
 .msg-body h3 { font-size: var(--fs-sm); color: var(--text-hi); margin: 12px 0 5px; }
 .msg-body code { color: var(--accent); background: var(--accent-dim); padding: 1px 5px; font-size: var(--fs-sm); }
 .msg-body strong { color: var(--text-hi); }
-.msg-body a { color: var(--accent); text-decoration: none; }
-.msg-body a:hover { text-decoration: underline; }
+/* Underlined at rest: with no brand hue the accent is the text colour, so colour alone no longer
+   tells a link from the sentence around it. */
+.msg-body a { color: var(--accent); text-decoration: underline; text-decoration-color: var(--text-dim); text-underline-offset: 3px; }
+.msg-body a:hover { text-decoration-color: currentColor; }
 .msg-body ul { padding-left: 18px; margin: 6px 0; }
 /* Secondary, as the app draws them. Accent markers made every list read as a call to action and
    put the loudest colour on the page next to ordinary prose. */
@@ -1535,9 +1517,6 @@ body {
 }
 .sw-stocks .st-news-sep { opacity: .6; }
 
-/* crypto variant — same chassis, slight tint */
-.sw-stocks.sw-crypto { background: linear-gradient(180deg, rgba(142,100,120,.04), transparent 30%); }
-.sw-stocks.sw-crypto .st-head { background: linear-gradient(180deg, rgba(217,138,135,.08), rgba(217,138,135,0) 80%); }
 
 /* ---- WEATHER ---- */
 .sw-weather { padding: 0; position: relative; overflow: hidden; }
@@ -1636,7 +1615,7 @@ body {
 }
 .sw-weather .ww-fcbar-fill {
   position: absolute; top: 0; bottom: 0;
-  background: linear-gradient(90deg, #9dc4d6, #d9c069 50%, #d98a87);
+  background: var(--text-2);
   border-radius: 1px;
 }
 .sw-weather .ww-fcp {
@@ -2011,7 +1990,7 @@ body {
   color: var(--accent); animation: none;
 }
 .j-avatar .ico { width: 22px; height: 22px; stroke-width: 2.2; }
-/* Matches the app: Plus Jakarta Sans at 17px with the 4pt the app adds between lines. */
+/* The reading line height, set once in --lh-body. */
 .msg-body { line-height: var(--lh-body); }
 .msg-body p { margin-bottom: var(--s-3); }
 /* The app's markdown heading levels: title2, title3, headline. */
@@ -2616,16 +2595,14 @@ div.mb-row { cursor: default; }
 .mb-row.active { background: var(--accent-dim); border-color: var(--border-h); }
 .mb-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .mb-avatar {
-  --h: 210; flex: none; width: 34px; height: 34px; border-radius: 10px;
+  /* A letter on a neutral tile. These were hue-per-publisher gradients, which made the model list
+     the one colourful thing in a black and white product — and the hue carried no meaning. */
+  flex: none; width: 34px; height: 34px; border-radius: var(--r-control);
   display: inline-flex; align-items: center; justify-content: center;
-  font: 600 14px var(--ui); color: hsl(var(--h) 70% 82%);
-  background: linear-gradient(140deg, hsl(var(--h) 45% 32% / .9), hsl(calc(var(--h) + 40) 45% 22% / .9));
-  box-shadow: inset 0 0 0 1px hsl(var(--h) 60% 70% / .18);
+  font: 600 14px var(--ui); color: var(--text);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--border);
 }
-@media (prefers-color-scheme: light) {
-  :root[data-theme="auto"] .mb-avatar { color: hsl(var(--h) 55% 30%); background: hsl(var(--h) 70% 92%); box-shadow: inset 0 0 0 1px hsl(var(--h) 50% 50% / .18); }
-}
-:root[data-theme="light"] .mb-avatar { color: hsl(var(--h) 55% 30%); background: hsl(var(--h) 70% 92%); box-shadow: inset 0 0 0 1px hsl(var(--h) 50% 50% / .18); }
 .mb-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .mb-row-title { font: 500 var(--fs-sm) var(--ui); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mb-row-sub { font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

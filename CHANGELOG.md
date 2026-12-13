@@ -6,6 +6,19 @@ publishes a release.
 
 ## Unreleased
 
+### Changed — the brand is black and white
+
+The cool-blue identity is gone. The page is pure black or pure white, the
+accent is the text color itself, and the only colors left are the ones that
+mean something (ready, warning, error). Type is one family, Geist with Geist
+Mono for code (bundled, SIL Open Font License), replacing Space Grotesk, Plus
+Jakarta Sans and JetBrains Mono; the message body moves from 17px to 16px and
+code from 16px to 14px to suit it. The ring mark keeps its shape and is redrawn
+in black and white for the favicon and the desktop and extension icons. The
+gateway UI, the desktop splash, the Models dialog, the extension and the
+terminal palette all follow; the terminal accent is now the bold default
+foreground rather than a fixed hue, so it holds on light terminals too.
+
 ### Added — the desktop app keeps running in the tray
 
 Closing the desktop window now hides it to a tray icon instead of quitting, so
