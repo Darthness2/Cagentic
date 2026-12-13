@@ -380,17 +380,17 @@ def _build_pt_session(
             if _safe_for_history(string):
                 super().store_string(string)
 
-    # Restrained graphite/blue completion menu matching the web gateway.
+    # Restrained black-and-white completion menu matching the web gateway.
     style = Style.from_dict(
         {
-            "completion-menu": "bg:#10141a #b9c2ce",
-            "completion-menu.completion": "bg:#10141a #b9c2ce",
-            "completion-menu.completion.current": "bg:#132636 #e7edf4 bold",
-            "completion-menu.meta": "bg:#10141a #8f9baa",
-            "completion-menu.meta.current": "bg:#132636 #b9c2ce",
-            "scrollbar.background": "bg:#10141a",
-            "scrollbar.button": "bg:#27313c",
-            "bottom-toolbar": "bg:#0a0c10 #8f9baa",
+            "completion-menu": "bg:#0a0a0a #a1a1a1",
+            "completion-menu.completion": "bg:#0a0a0a #a1a1a1",
+            "completion-menu.completion.current": "bg:#ededed #000000 bold",
+            "completion-menu.meta": "bg:#0a0a0a #8f8f8f",
+            "completion-menu.meta.current": "bg:#ededed #4d4d4d",
+            "scrollbar.background": "bg:#0a0a0a",
+            "scrollbar.button": "bg:#2e2e2e",
+            "bottom-toolbar": "bg:#000000 #8f8f8f",
         }
     )
 

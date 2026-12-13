@@ -185,7 +185,7 @@ def test_touch_layouts_keep_controls_at_least_44_pixels() -> None:
 def test_explicit_themes_control_native_widgets_and_danger_contrast() -> None:
     assert ':root[data-theme="light"] { color-scheme: light; }' in _CSS
     assert ':root[data-theme="dark"] { color-scheme: dark; }' in _CSS
-    assert "--on-hot:   #071018;" in _CSS
+    assert "--on-hot:   #000000;" in _CSS
     assert "background: var(--hot); color: var(--on-hot)" in _CSS
 
 
