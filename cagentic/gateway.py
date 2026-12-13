@@ -394,6 +394,10 @@ class Gateway:
         # Simple in-memory rate limit for the email-verification endpoint:
         # list of monotonic timestamps of recent sends.
         self._turn_lock = threading.Lock()
+        # Held while a scheduled routine runs; separate from the turn lock so a
+        # routine never makes chat answer "still working" (see
+        # _run_proactive_routine), but still visible to is_busy.
+        self._routine_lock = threading.Lock()
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
         self._thread_context = threading.local()
@@ -975,7 +979,7 @@ class Gateway:
         a request. Non-blocking and best-effort: a false negative costs at most
         one dropped reply, and the reloader re-checks every second anyway.
         """
-        if self._turn_lock.locked():
+        if self._turn_lock.locked() or self._routine_lock.locked():
             return True
         # A re-exec would kill a model download mid-stream. Ollama keeps the
         # layers, but the user would see their progress bar silently vanish.
@@ -1485,32 +1489,40 @@ class Gateway:
 
     # -- personal OS --------------------------------------------------------
 
-    def _run_proactive_routine(self, routine: dict) -> str:
-        """Run isolated proactive inference without touching chat history."""
-        if not self._turn_lock.acquire(blocking=False):
-            return routines.fallback_output(routine)
+    def _run_proactive_routine(self, routine: dict) -> str | None:
+        """Run one due routine as an unattended agent turn (routine_agent.py).
+
+        Returns None to defer: while a chat turn is running the routine waits
+        for the next monitor tick instead of competing with it for the model.
+        It used to take the turn lock and, when that was busy, record the
+        canned fallback as the day's run — so chatting at 8:00 silently cost
+        you the morning plan. It no longer holds the turn lock either: a
+        routine that can call tools takes long enough that the user's next
+        message would have bounced off "still working" for the whole run.
+        """
+        if self._turn_lock.locked():
+            return None
+        if not self._routine_lock.acquire(blocking=False):
+            return None
         try:
-            result = self.agent.client.chat(
-                model=self.agent.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are Cagentic's proactive personal-OS planner. "
-                            "Use only the supplied local context, be concise, and propose concrete actions."
-                        ),
-                    },
-                    {"role": "user", "content": routines.build_prompt(routine)},
-                ],
-                tools=None,
-                options={"temperature": 0.2},
+            from . import routine_agent, subagent
+
+            run = routine_agent.run_routine(
+                routines.build_prompt(routine),
+                # Its own client where the shared one is not thread-safe (the
+                # cloud clients' requests.Session) — a chat may start mid-run.
+                client=subagent._client_for(self.engine, None),
+                model=self.engine.model,
+                config=self.config,
+                workspace=self._default_workspace,
+                home=self.engine.state.home,
+                tools_enabled=self.engine.state.tools_enabled,
+                permission_rules=self.engine.state.permission_rules,
             )
-            return _clean(str(result.get("content") or "")) or routines.fallback_output(routine)
-        except Exception:
-            _log.warning("proactive routine model call failed; using fallback", exc_info=True)
-            return routines.fallback_output(routine)
+            run.text = _clean(run.text)
+            return run.render()
         finally:
-            self._turn_lock.release()
+            self._routine_lock.release()
 
     # -- settings -----------------------------------------------------------
 
