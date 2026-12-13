@@ -347,6 +347,106 @@ def test_the_installer_waits_for_the_app_and_reopens_it():
     assert f"CheckForMutexes('{desktop.RUNNING_MUTEX}')" in iss
 
 
+# ---------------------------------------------------------- the bundled terminal CLI -------
+# The installer replaces cagentic.com along with the app, so an update must never start while a
+# terminal session is running from those files: that would end someone's conversation.
+
+
+def test_the_update_waits_for_open_terminal_sessions(monkeypatch, tmp_path):
+    update = updater.parse_manifest(signed(), KEY)
+    installer = tmp_path / "setup.exe"
+    open_sessions = [3]
+    launched: list[tuple[Path, int]] = []
+
+    def cli_running():
+        open_sessions[0] = max(0, open_sessions[0] - 1)
+        return open_sessions[0] > 0
+
+    monkeypatch.setattr(updater, "WAIT_FOR_CLI_SECONDS", 0.01)
+    monkeypatch.setattr(updater, "download", lambda u, progress, cancelled=None: installer)
+    monkeypatch.setattr(
+        updater, "launch_installer", lambda p: launched.append((p, open_sessions[0]))
+    )
+    states: list[dict] = []
+    restarted = threading.Event()
+    mgr = updater.UpdateManager(
+        states.append, restarted.set, checker=lambda: update, cli_running=cli_running
+    )
+    mgr.check_now()
+    mgr.install()
+    assert restarted.wait(5)
+    assert launched == [(installer, 0)]
+    steps = [s["step"] for s in states]
+    assert steps.index("waiting") < steps.index("restarting")
+
+
+def test_quitting_while_waiting_for_a_terminal_never_installs(monkeypatch, tmp_path):
+    update = updater.parse_manifest(signed(), KEY)
+    monkeypatch.setattr(updater, "WAIT_FOR_CLI_SECONDS", 0.01)
+    monkeypatch.setattr(updater, "download", lambda u, progress, cancelled=None: tmp_path / "s.exe")
+    monkeypatch.setattr(updater, "launch_installer", lambda p: pytest.fail("installed"))
+    states: list[dict] = []
+    restarted = threading.Event()
+    mgr = updater.UpdateManager(
+        states.append, restarted.set, checker=lambda: update, cli_running=lambda: True
+    )
+    mgr.check_now()
+    mgr.install()
+    for _ in range(100):
+        if states[-1]["step"] == "waiting":
+            break
+        threading.Event().wait(0.02)
+    assert states[-1]["step"] == "waiting"
+    mgr.stop()
+    threading.Event().wait(0.1)
+    assert not restarted.is_set()
+
+
+def test_a_terminal_started_mid_install_waits_for_it(monkeypatch, capsys):
+    held = iter([True, True, False])
+    created: list[str] = []
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    monkeypatch.setattr(
+        updater, "_mutex_exists", lambda name: name == updater.SETUP_MUTEX and next(held)
+    )
+
+    class Kernel32:
+        def CreateMutexW(self, attrs, owned, name):
+            created.append(name)
+            return 1
+
+    import ctypes
+
+    monkeypatch.setattr(ctypes, "windll", type("W", (), {"kernel32": Kernel32()})(), raising=False)
+    updater.enter_cli_session(sleep=lambda s: None)
+    assert "installing an update" in capsys.readouterr().err
+    assert created == [updater.CLI_MUTEX]
+
+
+def test_the_cli_ships_in_the_app_folder_on_path():
+    spec = (ROOT / "packaging" / "windows" / "cagentic.spec").read_text(encoding="utf-8")
+    assert 'name="cagentic-cli"' in spec and "console=True" in spec
+    assert "COLLECT(exe, cli_exe," in spec
+    build = (ROOT / "packaging" / "windows" / "build.py").read_text(encoding="utf-8")
+    assert '"cagentic.com"' in build
+    iss = (ROOT / "packaging" / "windows" / "installer.iss").read_text(encoding="utf-8")
+    assert f"CheckForMutexes('{updater.CLI_MUTEX}')" in iss
+    assert f"SetupMutex={updater.SETUP_MUTEX}" in iss
+    assert 'Name: "addtopath"' in iss and "ChangesEnvironment=yes" in iss
+    assert "RemoveAppFromPath;" in iss.split("procedure CurUninstallStepChanged")[1]
+
+
+def test_the_entry_script_picks_cli_or_window_by_its_own_name():
+    path = ROOT / "packaging" / "windows" / "entry.py"
+    module_spec = importlib.util.spec_from_file_location("cagentic_entry", path)
+    entry = importlib.util.module_from_spec(module_spec)
+    assert module_spec.loader is not None
+    module_spec.loader.exec_module(entry)
+    assert entry.is_cli(r"C:\Users\m\AppData\Local\Programs\Cagentic\cagentic.com")
+    assert entry.is_cli("/tmp/dist/Cagentic/cagentic-cli")
+    assert not entry.is_cli(r"C:\Users\m\AppData\Local\Programs\Cagentic\Cagentic.exe")
+
+
 def load_sign_update():
     path = ROOT / "packaging" / "release" / "sign_update.py"
     spec = importlib.util.spec_from_file_location("sign_update", path)

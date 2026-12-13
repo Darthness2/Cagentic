@@ -42,6 +42,20 @@ jobs:
           $log = Join-Path $env:USERPROFILE '.config\cagentic\logs\desktop.log'
           if (Test-Path $log) { Get-Content $log -Tail 40 }
           if ($p.ExitCode -ne 0) { throw "self-test exited $($p.ExitCode)" }
+      # The terminal CLI ships in the same folder and must report the same version, or one update
+      # wouldn't move both. --doctor --json exercises the CLI's imports without a model.
+      - name: Self-test the bundled CLI
+        shell: pwsh
+        run: |
+          $expected = python -c "import cagentic; print(cagentic.__version__)"
+          $got = (& dist\Cagentic\cagentic.com --version | Out-String).Trim()
+          Write-Output "cagentic.com --version: $got"
+          if ($LASTEXITCODE -ne 0) { throw "cagentic.com --version exited $LASTEXITCODE" }
+          if (-not $got.Contains($expected)) { throw "CLI reports '$got', expected $expected" }
+          & dist\Cagentic\cagentic.com --doctor --json | Out-Null
+          # 1 is "something to fix" (no model on a CI runner); only a crash fails the step.
+          if ($LASTEXITCODE -gt 1) { throw "cagentic.com --doctor exited $LASTEXITCODE" }
+          exit 0
       - uses: actions/upload-artifact@v7
         with:
           name: cagentic-windows

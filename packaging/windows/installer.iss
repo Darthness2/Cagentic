@@ -36,6 +36,12 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 ; A running copy holds its files open; ask it to close rather than failing halfway.
 CloseApplications=yes
+; Held while files are being replaced, so a `cagentic` started meanwhile waits for the new
+; version instead of loading half of each (updater.enter_cli_session).
+SetupMutex=CagenticSetupRunning
+; The installer puts {app} on the user's PATH for the terminal CLI; tell open Explorer windows
+; so terminals started from now on see it.
+ChangesEnvironment=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -43,6 +49,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "autostart"; Description: "Start Cagentic in the background when I sign in"; GroupDescription: "Background:"
+; cagentic.com, the terminal CLI, ships beside Cagentic.exe from the same build, so one update
+; keeps both on one version. Windows tries .COM before .EXE, so `cagentic` in a terminal runs
+; the CLI and never opens the window. Inno remembers deselected tasks, so an update from a
+; version without this task gets its default (on), and one where it was unticked keeps it off.
+Name: "addtopath"; Description: "Add the cagentic command to PATH, for terminals"; GroupDescription: "Terminal:"
 
 [Files]
 Source: "{#Root}\dist\Cagentic\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -78,13 +89,17 @@ end;
 // An in-app update starts this installer a moment before the app quits. Copying files while
 // the old exe still holds them fails with "Error opening file for writing" (AnyGear hit exactly
 // that), so wait up to 15 s for the mutex the app holds while it runs (desktop.py) to go away.
-// CloseApplications stays as the fallback if it never does.
+// The app has already waited for terminal sessions to close (updater.py), but one could open
+// in the moment between, so give that up to a minute too: CloseApplications, the fallback,
+// would end the session mid-conversation.
 function InitializeSetup: Boolean;
 var
   Waited: Integer;
 begin
   Waited := 0;
-  while ShouldRelaunch and CheckForMutexes('CagenticDesktopRunning') and (Waited < 15000) do
+  while ShouldRelaunch and (Waited < 60000) and
+        ((CheckForMutexes('CagenticDesktopRunning') and (Waited < 15000)) or
+         CheckForMutexes('CagenticCliRunning')) do
   begin
     Sleep(250);
     Waited := Waited + 250;
@@ -92,10 +107,67 @@ begin
   Result := True;
 end;
 
+// ---- PATH, for the terminal CLI ----
+// Written in code rather than [Registry] so an empty or missing user Path doesn't gain a stray
+// leading ';', and so uninstall removes exactly our entry and nothing else.
+
+const
+  EnvKey = 'Environment';
+
+function PathHasDir(Paths, Dir: string): Boolean;
+begin
+  Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Paths) + ';') > 0;
+end;
+
+procedure AddAppToPath;
+var
+  Paths, Dir: string;
+begin
+  Dir := ExpandConstant('{app}');
+  if not RegQueryStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Paths) then
+    Paths := '';
+  if PathHasDir(Paths, Dir) then
+    exit;
+  if (Paths <> '') and (Copy(Paths, Length(Paths), 1) <> ';') then
+    Paths := Paths + ';';
+  RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Paths + Dir);
+end;
+
+procedure RemoveAppFromPath;
+var
+  Paths, Dir: string;
+  P: Integer;
+begin
+  Dir := ExpandConstant('{app}');
+  if not RegQueryStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Paths) then
+    exit;
+  Paths := ';' + Paths + ';';
+  P := Pos(';' + Uppercase(Dir) + ';', Uppercase(Paths));
+  if P = 0 then
+    exit;
+  Delete(Paths, P, Length(Dir) + 1);
+  Paths := Copy(Paths, 2, Length(Paths) - 2);
+  RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Paths);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    if WizardIsTaskSelected('addtopath') then
+      AddAppToPath
+    else
+      RemoveAppFromPath;
+  end;
+end;
+
 // The tray toggle can turn sign-in start on after install, where Inno never saw it, so the
 // uninstaller removes the value itself rather than relying on the [Registry] flag.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Cagentic');
+    RemoveAppFromPath;
+  end;
 end;

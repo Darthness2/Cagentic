@@ -48,4 +48,19 @@ exe = EXE(  # noqa: F821
     # UPX-packed binaries are a reliable antivirus false positive and save little here.
     upx=False,
 )
-coll = COLLECT(exe, a.binaries, a.datas, name="Cagentic", upx=False)  # noqa: F821
+# The terminal CLI: the same script and archive as a console executable, in the same folder, so
+# it shares the runtime above and every update moves the desktop app and the CLI together.
+# Named cagentic-cli here because Cagentic.exe and cagentic.exe are one file on Windows;
+# build.py renames it cagentic.com afterwards (see entry.py for why .com).
+cli_exe = EXE(  # noqa: F821
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="cagentic-cli",
+    icon=str(ICON),
+    version=str(VERSION_FILE) if VERSION_FILE.is_file() else None,
+    console=True,
+    upx=False,
+)
+coll = COLLECT(exe, cli_exe, a.binaries, a.datas, name="Cagentic", upx=False)  # noqa: F821

@@ -107,11 +107,12 @@
       current: ' · up to date',
       available: ' · ' + (s && s.version) + ' is available',
       downloading: ' · downloading ' + (s && s.version) + '…',
+      waiting: ' · ' + (s && s.version) + ' installs when your terminal sessions close',
       restarting: ' · restarting to finish…',
       error: ' · couldn’t update'
     }[step] || '';
     label2.textContent = version + status;
-    var busy = step === 'checking' || step === 'downloading' || step === 'restarting';
+    var busy = step === 'checking' || step === 'downloading' || step === 'waiting' || step === 'restarting';
     btn2.disabled = busy;
     // Primary only when there is something to install, as AnyGear's Settings row does.
     btn2.className = step === 'available' ? 'btn-primary' : 'btn-ghost';
@@ -168,6 +169,15 @@
       fill.style.width = pct + '%';
       bar.appendChild(fill);
       el.appendChild(bar);
+      return;
+    }
+    // The installer also replaces the terminal CLI, so it holds off while `cagentic` is open in
+    // a terminal rather than ending that conversation (updater.py, enter_cli_session).
+    if (step === 'waiting') {
+      el.appendChild(text('p', 'cu-title', 'Cagentic ' + s.version + ' is ready'));
+      el.appendChild(text('p', 'cu-note',
+        'It installs as soon as you close Cagentic in your terminal, then reopens here.'));
+      el.lastChild.style.marginBottom = '0';
       return;
     }
     if (step === 'checking') { el.appendChild(text('p', 'cu-title', 'Checking for updates…')); return; }
