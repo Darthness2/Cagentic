@@ -4,16 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Cagentic is a local-first personal assistant with exactly two front ends: a
-terminal REPL and a desktop app. A Chrome extension gives the agent browser
-control (it is a tool, not a chat window). Both front ends drive
+Cagentic is a local-first personal assistant: a terminal REPL and a desktop app,
+where the desktop app is also the gateway (for a Chrome extension and paired
+phones; a native iOS client is shelved off `main`), all driving
 one tool-calling loop against Ollama, OpenAI, or Anthropic. It has since absorbed a full coding agent
 (Collama) and a "personal OS" layer — goals, calendar, deadlines, inbox,
 routines.
 
 Runtime dependencies are deliberately four (`click`, `requests`, `prompt_toolkit`,
 `pypdf`) — no LLM SDKs, no web framework. The provider clients, the JSON-RPC MCP
-client, the desktop app's local HTTP server and the browser bridge are all
+client, the HTTP gateway, the mDNS responder and the browser bridge are all
 hand-rolled on the stdlib. `tiktoken` is an optional extra (`.[performance]`)
 that only sharpens token counting.
 
@@ -28,7 +28,7 @@ cagentic/            the Python package — everything below is under here
   services/          compact.py (context management), transcript.py
   gateway_assets/    the web UI: index.html, app.css, app.js (package-data)
 extension/           unpacked Chrome extension talking to browser.py
-design-system/       brand + web UI design tokens
+design-system/       brand + gateway design tokens
 tests/               pytest suite, ~55 files
 run.py               source-tree launcher: bootstraps .venv, then the REPL (--desktop: the app)
 ```
@@ -39,7 +39,7 @@ run.py               source-tree launcher: bootstraps .venv, then the REPL (--de
 python run.py                 # run from source — bootstraps .venv, pip install -e ., starts the REPL
 python run.py --install       # force reinstall deps into .venv
 python run.py -p "hello"      # extra args forward to the CLI
-python run.py --desktop       # the desktop app (installs the desktop extra on first use)
+python run.py --desktop       # the desktop app, which is also the gateway on :8700
 ```
 
 `run.py` re-execs itself inside `.venv` if it isn't already there, so never
@@ -91,7 +91,7 @@ keeping its call sites is exactly the failure this repo has hit before.
 
 ## Architecture
 
-### One loop, two front ends
+### One loop, four front ends
 
 `engine.py` → `QueryEngine.submit_message()` is *the* agent loop and it is
 UI-free: it yields `Message(kind, data, task_id)` events (`delta`, `thinking`,
@@ -100,11 +100,19 @@ front end is a renderer of that stream:
 
 - `agent.py` — `Agent` wraps `QueryEngine` and renders events to the terminal
   (`render_event`); the REPL in `cli.py` calls `Agent.turn()`.
-- `desktop.py` — the desktop app: a native pywebview window (the optional
-  `desktop` extra) around the web UI. It runs `_run_runtime` in `desktop` mode
-  on a worker thread and is handed the local server through
-  `RuntimeOptions.on_gateway` / `stop_event`. `desktop` mode is refused without
-  that host — it is never reachable from the command line. Its first screen and first-run setup
+- `gateway.py` — the gateway, which runs **only inside the desktop app** (window
+  or tray); there is no standalone mode (`--serve`, the login service,
+  `daemon.py` and the container were removed in Dec 2026), and the terminal
+  never hosts one: its `/token` asks the running app over
+  `open_pairing_on_running_gateway`. It owns a **second** `QueryEngine` over the
+  *same* `AppState`, and
+  maps the same events to SSE. Its UI is no longer embedded strings: it lives in
+  `cagentic/gateway_assets/` (`index.html`, `app.css`, `app.js`, shipped via
+  `[tool.setuptools.package-data]`) and is read through `_asset_text()`.
+- `desktop.py` — the desktop app: the gateway's UI in a native pywebview window
+  (the optional `desktop` extra). It runs `_run_runtime` in `desktop` mode on a
+  worker thread and is handed the gateway through `RuntimeOptions.on_gateway` /
+  `stop_event`; `desktop` mode is refused without that host. Its first screen and first-run setup
   are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`.
   `desktop_background.py` keeps it resident: closing hides to a pystray tray
   icon, and start-at-sign-in (Run key / XDG autostart) launches `--background`.
@@ -113,27 +121,13 @@ front end is a renderer of that stream:
   `desktop_assets/update.js`, injected by the shell so it doesn't touch the
   gateway UI. `signed_message()` is a contract with every installed copy: never
   change it, and never commit the private key.
-- `gateway.py` — the desktop window's backend, still named for what it used to
-  be (a standalone web gateway, removed in Dec 2026 along with `--serve`, the
-  login service, the container, LAN mode, phone pairing and mDNS). It owns a
-  **second** `QueryEngine` over the *same* `AppState` and maps the same events
-  to SSE. It binds `127.0.0.1` only, needs a per-process token on `/api/*`, and
-  serves its page only to a request carrying that token as `?key=` (what
-  `Gateway.url()` returns and the window opens), so a browser tab gets a
-  "desktop app only" page. Its UI lives in `cagentic/gateway_assets/`
-  (`index.html`, `app.css`, `app.js`, shipped via
-  `[tool.setuptools.package-data]`) and is read through `_asset_text()`.
-- `extension/` is the browser-control bridge for `browser.py`, not a chat
-  client (its side panel went with the gateway). It isn't covered by pytest.
-  (The iOS app was shelved off `main` at the commit after 2378967; restore it
-  with `git checkout 2378967 -- iOS`. It needs the removed gateway.)
+- `extension/` is a client of the gateway's HTTP+SSE surface, not a separate
+  loop. A change to the SSE payload shape can break it silently — it isn't
+  covered by pytest. (So was the iOS app, shelved off `main` at the commit
+  after 2378967; restore it with `git checkout 2378967 -- iOS`.)
 
 Adding an event kind means touching `EventKind`, `agent.render_event`, and the
 gateway's SSE mapping together.
-
-Don't bring back a way to reach the web UI outside the desktop window (a
-`--serve` flag, LAN binding, a pinned token): Cagentic is deliberately the
-terminal and the desktop app only.
 
 ### State and permissions
 
@@ -215,10 +209,10 @@ they were retuned; read those before changing them.
 
 ### Staying resident
 
-There is no headless daemon, login service or container any more. The always-on
-mode is the desktop app in the tray (`desktop_background.py`): closing the
-window hides it, and start-at-sign-in launches it with `--background`, which is
-what keeps routines and the browser bridge running.
+There is no headless daemon, login service or container. The always-on gateway
+is the desktop app in the tray (`desktop_background.py`): closing the window
+hides it, and start-at-sign-in launches it with `--background`. Don't add a
+second way to run the gateway; the terminal pairs through the running app.
 
 ### Persistence, and the import graph
 
@@ -280,7 +274,7 @@ reads and additive writes enforced by `AppState.tool_allowlist`), `integrations.
 
 ### The model browser
 
-`model_hub.py` backs the desktop app's Models dialog (LM Studio-style): live
+`model_hub.py` backs the gateway's Models dialog (LM Studio-style): live
 Hugging Face search filtered to GGUF, a curated Ollama library list (ollama.com
 has no search API, so it is data in that file), and downloads that are plain
 `ollama pull` calls — `hf.co/<user>/<repo>:<quant>` for Hub files. No new
@@ -298,14 +292,17 @@ mailboxes; `coordinator.py` ticks them, forking a sub-agent per teammate with
 non-empty mail. Exposed as `agent_call` / `agent_call_async` and the `teams`
 group.
 
-### Workspaces and the browser bridge
+### Workspaces, the browser bridge, and discovery
 
-`workspaces.py` enforces canonical, allow-listed workspace roots (the desktop
-app can switch directories, so this is a real boundary). `browser.py` runs an HTTP server
+`workspaces.py` enforces canonical, allow-listed workspace roots (the gateway can
+switch directories, so this is a real boundary). `browser.py` runs an HTTP server
 bound to `127.0.0.1` that the unpacked `extension/` long-polls; reads are
-unprompted, anything that acts goes through the permission gate. The desktop
-app's server additionally requires a per-process token plus Host/Origin checks
-on `/api/*`, and serves its page only to its own window.
+unprompted, anything that acts goes through the permission gate. The gateway
+additionally requires a per-process token plus Host/Origin checks on `/api/*`,
+and LAN exposure is opt-in (`gateway.lan` + `gateway.token`).
+`discovery.py` is a hand-rolled mDNS *responder* only (IPv4, `_cagentic._tcp.local.`)
+so a LAN client can find the gateway (it was built for the shelved iOS app, and runs only
+in LAN mode); it never browses.
 
 ## Change recipes
 
@@ -340,8 +337,8 @@ before when only one of them did.
   CRLF file survives an edit. Use `_read_text_robust` / `_write_text_raw` /
   `_restore_eol` rather than `Path.read_text` / `write_text`.
 - Comments explain *why*, usually citing the bug that motivated the code. Match
-  that; don't strip them. The module docstrings in `sandbox.py`,
-  `desktop_background.py` and `gateway.py` are the house style: what it does, and what trade it made.
+  that; don't strip them. The module docstrings in `sandbox.py`, `discovery.py`
+  and `desktop_background.py` are the house style: what it does, and what trade it made.
 - Terminal output goes through `ui.py` — its palette, markers (`✦ ◦ · ↳ ✓ ✗ ❀`),
   `ui.sync_write` (shared paint lock with the status bar and spinners), and the
   UTF-8/ANSI setup at import. Never `print()` escape codes directly.

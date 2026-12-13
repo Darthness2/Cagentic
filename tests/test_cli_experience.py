@@ -193,7 +193,6 @@ def test_gateway_model_commands_use_the_same_numbered_selector(tmp_path, monkeyp
         ["--serve"],
         ["--port", "8700"],
         ["--install-service"],
-        ["setup", "--lan"],
         ["--threshold", "0.5"],
         ["--format", "json"],
         ["context", "session", "--threshold", "1.1"],
@@ -218,9 +217,8 @@ def test_cli_help_is_grouped_and_includes_examples(capsys):
     assert "doctor" in output
     assert "-p, --prompt" in output
     assert "--doctor" in output
-    # The standalone web gateway is gone: Cagentic is the terminal and the desktop app.
+    # No standalone gateway: the desktop app is the gateway.
     assert "serve" not in output
-    assert "--serve" not in output
     assert "install-service" not in output
     assert "Examples:" in output
 
@@ -1339,6 +1337,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/rules": "/rules",
         "/mcp": "/mcp",
         "/browser": "/browser",
+        "/token": "/token off",
         "/login": "/login",
         "/logout": "/logout",
         "/whoami": "/whoami",
@@ -1433,6 +1432,7 @@ def test_gateway_catalog_help_and_handlers_stay_in_sync(tmp_path, monkeypatch):
         "mcp": (),
         "name": (),
         "host": (),
+        "token": ("off",),
         "config": (),
         "set": ("temperature", "0.5"),
         "diag": (),
@@ -1530,3 +1530,51 @@ def test_gateway_frontend_reindexes_users_after_history_truncation():
         Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets" / "app.js"
     ).read_text(encoding="utf-8")
     assert "_userMsgIdx=thread.querySelectorAll('.msg-row.user').length" in source
+
+
+# -- /token talks to the desktop app, which is the gateway -------------------
+
+
+def _run_token(tmp_path, monkeypatch, cfg, remote):
+    agent = _agent(tmp_path, monkeypatch)
+    calls: list[tuple] = []
+
+    def fake_open(port, token, path="/api/pair/open"):
+        calls.append((port, token, path))
+        return remote
+
+    monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
+    monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
+    monkeypatch.setattr(Gateway, "open_pairing_on_running_gateway", staticmethod(fake_open))
+    monkeypatch.setattr(cli.ui, "input_prompt", lambda *_a, **_k: "y")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/token", "/quit"))
+    assert cli.repl(agent, cfg) == 0
+    return calls
+
+
+def test_terminal_token_asks_the_running_desktop_app_for_a_code(tmp_path, monkeypatch, capsys):
+    cfg = {"gateway": {"lan": True, "token": "pinned", "port": 8711}}
+    remote = ({"code": "123456", "expires_in": 120, "name": "pc", "address": "http://x"}, None)
+    calls = _run_token(tmp_path, monkeypatch, cfg, remote)
+    assert calls == [(8711, "pinned", "/api/pair/open")]
+    assert "123456" in capsys.readouterr().out
+
+
+def test_terminal_token_never_starts_a_gateway_of_its_own(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        Gateway, "start", lambda self: pytest.fail("the terminal must not host the gateway")
+    )
+    cfg = {"gateway": {"lan": True, "token": "pinned"}}
+    _run_token(tmp_path, monkeypatch, cfg, (None, "unreachable"))
+    out = " ".join(capsys.readouterr().out.split())
+    assert "desktop app isn't running" in out
+
+
+def test_terminal_token_pins_a_token_and_asks_for_a_restart(tmp_path, monkeypatch, capsys):
+    cfg: dict = {}
+    calls = _run_token(tmp_path, monkeypatch, cfg, (None, "stale-token"))
+    assert cfg["gateway"]["lan"] is True
+    assert cfg["gateway"]["token"]
+    assert calls and calls[0][1] == cfg["gateway"]["token"]
+    out = " ".join(capsys.readouterr().out.split())
+    assert "open it again" in out

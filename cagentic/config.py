@@ -103,7 +103,7 @@ _DEFAULTS: dict[str, Any] = {
         "port": 8700,
         "auto_port": True,  # try the next 20 ports when the preferred one is occupied
         "workspace_roots": None,
-    },  # the desktop app's private local server (still keyed "gateway")
+    },  # the gateway, which runs inside the desktop app
     "proactive": {
         "enabled": True,
         "interval": 60,
@@ -254,7 +254,7 @@ def redact_secrets(cfg: dict) -> dict:
 
     Masks: github.token, providers.<name>.api_key, SMTP/email password,
     and MCP server env secrets. Safe to print (e.g. /config) or expose to
-    the desktop app's web UI. Never mutates the input.
+    the gateway. Never mutates the input.
     """
 
     def visit(value: Any) -> Any:

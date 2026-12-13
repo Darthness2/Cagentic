@@ -62,7 +62,7 @@
 
 /* Shared Cagentic extension tokens. These mirror the live gateway palette in
    cagentic/gateway_assets/app.css. Keep this intentionally small: the popup
-   stays native to its job while sharing one identity. */
+   and side panel remain native to their jobs while sharing one identity. */
 :root {
   color-scheme: dark;
   --cag-bg: #000000;

@@ -244,6 +244,71 @@ class TestUploads(_GatewayCase):
         self.assertEqual(rendered, [{"role": "user", "content": prompt}])
 
 
+class TestPageContext(_GatewayCase):
+    def test_context_rides_along_with_the_next_message(self) -> None:
+        self.gw.add_page_context("Context from the page:\n- URL: https://x.test")
+        merged = self.gw._consume_pending_context("what does this say?")
+        self.assertIn("https://x.test", merged)
+        self.assertTrue(merged.endswith("what does this say?"))
+
+    def test_it_is_consumed_once(self) -> None:
+        self.gw.add_page_context("page one")
+        self.gw._consume_pending_context("first")
+        self.assertEqual(self.gw._consume_pending_context("second"), "second")
+
+    def test_empty_context_is_refused(self) -> None:
+        self.assertFalse(self.gw.add_page_context("   ")["ok"])
+
+    def test_oversized_context_is_truncated_not_dropped(self) -> None:
+        from cagentic.gateway import MAX_PAGE_CONTEXT
+
+        self.gw.add_page_context("x" * (MAX_PAGE_CONTEXT * 2))
+        merged = self.gw._consume_pending_context("go")
+        self.assertIn("truncated", merged)
+        self.assertLess(len(merged), MAX_PAGE_CONTEXT * 2)
+
+    def test_backlog_is_bounded(self) -> None:
+        for i in range(12):
+            self.gw.add_page_context(f"page {i}")
+        merged = self.gw._consume_pending_context("go")
+        self.assertNotIn("page 0", merged)
+        self.assertIn("page 11", merged)
+
+    def test_saved_history_keeps_the_composer_text_not_expanded_page_context(self) -> None:
+        messages = [
+            {
+                "role": "user",
+                "content": "Context from the page:\nsecret details\n\nwhat does this say?",
+                "_display_content": "what does this say?",
+            }
+        ]
+        self.assertEqual(
+            self.gw.render_messages(messages),
+            [{"role": "user", "content": "what does this say?"}],
+        )
+
+    def test_model_context_and_saved_display_text_are_kept_separate(self) -> None:
+        client = _ReplyClient()
+        self.gw.engine.client = client
+
+        events = list(
+            self.gw.engine.submit_message(
+                "Context from the page:\nsecret details\n\nwhat does this say?",
+                display_prompt="what does this say?",
+            )
+        )
+
+        stored_user = next(m for m in self.gw.engine.messages if m.get("role") == "user")
+        provider_user = next(m for m in client.messages if m.get("role") == "user")
+        self.assertIn("secret details", stored_user["content"])
+        self.assertIn("secret details", provider_user["content"])
+        self.assertEqual(stored_user["_display_content"], "what does this say?")
+        self.assertNotIn("_display_content", provider_user)
+        self.assertEqual(
+            next(e.data["text"] for e in events if e.kind == "user"), "what does this say?"
+        )
+
+
 class TestPersistedTranscriptRendering(_GatewayCase):
     def test_tool_summaries_and_results_survive_reload(self) -> None:
         messages = [

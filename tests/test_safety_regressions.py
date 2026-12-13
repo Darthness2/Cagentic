@@ -256,12 +256,12 @@ def test_creating_a_notebook_is_never_blocked(tmp_path):
     ).startswith("OK:")
 
 
-# -- the desktop app's local server is private to its window -----------------
+# -- only LAN mode opens the gateway beyond this computer ---------------------
 #
-# This used to be the web gateway: any browser on the machine could open it,
-# LAN mode opened it to the network, a pinned token let paired phones in, and a
-# container bound it to 0.0.0.0. Cagentic is now the terminal and the desktop
-# app, so none of those may come back through an old config file.
+# The gateway runs inside the desktop app. A bind override (gateway.bind /
+# CAGENTIC_GATEWAY_BIND) existed only for the container image, which is gone;
+# left in, it would be a way to listen on every interface without the LAN
+# opt-in and its consent prompt.
 
 
 def _gw(tmp_path, monkeypatch, cfg):
@@ -285,88 +285,26 @@ def _gw(tmp_path, monkeypatch, cfg):
     return Gateway(agent, cfg, port=18993)
 
 
-def test_the_local_server_is_loopback_only(tmp_path, monkeypatch):
+def test_the_default_gateway_is_loopback_only(tmp_path, monkeypatch):
     assert _gw(tmp_path, monkeypatch, {}).bind == "127.0.0.1"
+
+
+def test_lan_mode_still_binds_every_interface(tmp_path, monkeypatch):
+    assert _gw(tmp_path, monkeypatch, {"gateway": {"lan": True}}).bind == "0.0.0.0"
 
 
 @pytest.mark.parametrize(
     "cfg, env",
     [
-        ({"gateway": {"lan": True}}, None),
         ({"gateway": {"bind": "0.0.0.0"}}, None),
         ({}, "0.0.0.0"),
     ],
 )
-def test_old_lan_and_bind_settings_cannot_widen_it(tmp_path, monkeypatch, cfg, env):
+def test_the_old_container_bind_override_cannot_widen_it(tmp_path, monkeypatch, cfg, env):
     if env is None:
         monkeypatch.delenv("CAGENTIC_GATEWAY_BIND", raising=False)
     else:
         monkeypatch.setenv("CAGENTIC_GATEWAY_BIND", env)
     gw = _gw(tmp_path, monkeypatch, cfg)
     assert gw.bind == "127.0.0.1"
-    assert not hasattr(gw, "lan")
-
-
-def test_a_pinned_token_from_an_old_config_is_ignored(tmp_path, monkeypatch):
-    gw = _gw(tmp_path, monkeypatch, {"gateway": {"token": "paired-phone-token"}})
-    assert gw.token != "paired-phone-token"
-
-
-def test_the_page_is_served_only_to_the_desktop_window(tmp_path, monkeypatch):
-    import http.client
-
-    gw = _gw(tmp_path, monkeypatch, {"gateway": {"auto_port": True}})
-    assert gw.start()
-    try:
-
-        def get(path, host="127.0.0.1"):
-            conn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
-            conn.request("GET", path, headers={"Host": f"{host}:{gw.port}"})
-            response = conn.getresponse()
-            body = response.read().decode("utf-8")
-            conn.close()
-            return response.status, body
-
-        # A browser tab that finds the port gets a pointer, never the token.
-        status, body = get("/")
-        assert status == 403
-        assert "desktop app" in body
-        assert gw.token not in body
-        status, body = get("/?key=wrong")
-        assert status == 403 and gw.token not in body
-
-        # The window opens the server's own URL, which carries the key.
-        assert gw.url().startswith(f"http://127.0.0.1:{gw.port}/?key=")
-        status, body = get(gw.url().split(str(gw.port), 1)[1])
-        assert status == 200
-        assert gw.token in body
-
-        # The key does not bypass the anti-DNS-rebinding Host check.
-        status, _body = get(f"/?key={gw.token}", host="attacker.example")
-        assert status == 403
-    finally:
-        gw.stop()
-
-
-def test_phone_pairing_is_gone(tmp_path, monkeypatch):
-    import http.client
-
-    gw = _gw(tmp_path, monkeypatch, {"gateway": {"auto_port": True}})
-    assert gw.start()
-    try:
-        conn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
-        conn.request(
-            "POST",
-            "/api/pair",
-            body=b'{"code": "000000"}',
-            headers={"Content-Type": "application/json"},
-        )
-        response = conn.getresponse()
-        body = response.read()
-        conn.close()
-        # Unauthenticated now, like every other route: no code trades for the token.
-        assert response.status == 403
-        assert gw.token.encode() not in body
-    finally:
-        gw.stop()
-    assert not hasattr(gw, "begin_pairing")
+    assert gw.lan is False

@@ -1,8 +1,7 @@
 # Cagentic product design system
 
-This is the shared visual contract for the desktop app (its web UI, still served
-from `cagentic/gateway_assets/`), CLI and browser extension. The shipped web UI
-palette is the source of truth. Page-specific
+This is the shared visual contract for the web gateway, CLI, browser extension,
+and desktop app. The shipped gateway palette is the source of truth. Page-specific
 guidance in `pages/` may refine layout, but it must not replace these brand, color,
 typography, state, or accessibility rules.
 
@@ -131,7 +130,7 @@ source when a glyph actually needs it, so seven small files cost less than two l
 
 ## Cross-surface mapping
 
-### Desktop app (web UI)
+### Web gateway
 
 - This is the fullest expression of the system: persistent chat navigation,
   content-first conversation, one live composer, and dual themes.
@@ -141,6 +140,8 @@ source when a glyph actually needs it, so seven small files cost less than two l
 
 - The popup is a compact connection and permission surface, not a miniature
   analytics dashboard.
+- The side panel shell uses the same mark, stage colors, type hierarchy, and
+  control treatment as the gateway inside its frame.
 - Assistant activity injected into a page uses the gateway's dark-theme accent.
 
 ### CLI
@@ -183,9 +184,9 @@ source when a glyph actually needs it, so seven small files cost less than two l
 
 ## Release checks
 
-- Compare the desktop app, popup, and CLI output side by side.
+- Compare gateway, popup, side panel, and CLI output side by side.
 - Verify dark and light web/extension themes independently.
-- Verify narrow window sizes and a full-size desktop window.
+- Verify 320/375px narrow layouts and a desktop gateway viewport.
 - Verify keyboard focus, labels, reduced motion, offline/loading/disabled states,
   and no horizontal overflow.
 - Run frontend contract tests plus terminal UI tests before shipping.

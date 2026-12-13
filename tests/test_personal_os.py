@@ -79,7 +79,7 @@ def test_gateway_uses_next_port_when_configured_port_is_busy(tmp_path, monkeypat
     assert attempts == [8700, 8701]
     assert gateway.port == 8701
     assert gateway.port_fallback is True
-    assert gateway.url() == f"http://127.0.0.1:8701/?key={gateway.token}"
+    assert gateway.url() == "http://localhost:8701"
     assert "already in use" in gateway.start_notice
     gateway.stop()
 

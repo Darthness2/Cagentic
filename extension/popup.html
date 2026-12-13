@@ -19,6 +19,24 @@
   }
   header { padding: 16px 16px 12px; }
 
+  .panel-btn {
+    display: flex;
+    width: calc(100% - 32px);
+    min-height: 44px;
+    margin: 0 16px 12px;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    border: 1px solid transparent;
+    border-radius: var(--cag-r-control);
+    background: var(--cag-accent);
+    color: var(--cag-on-accent);
+    cursor: pointer;
+    font-weight: 650;
+    transition: opacity var(--cag-fast) var(--cag-ease);
+  }
+  .panel-btn:hover { opacity: .9; }
+  .panel-btn svg,
   .button-icon {
     width: 16px;
     height: 16px;
@@ -170,7 +188,8 @@
   }
   .site-btn.danger:hover { border-color: var(--cag-error); color: var(--cag-error); }
   .site-btn:disabled,
-  .save-btn:disabled { opacity: .5; cursor: default; }
+  .save-btn:disabled,
+  .panel-btn:disabled { opacity: .5; cursor: default; }
 
   footer {
     margin-top: 4px;
@@ -220,6 +239,11 @@
       </span>
     </div>
   </header>
+
+  <button id="openPanel" class="panel-btn">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3zM15 4v16"/></svg>
+    Open chat panel
+  </button>
 
   <div class="status-card" role="status" aria-live="polite">
     <span class="dot" id="dot" aria-hidden="true"></span>

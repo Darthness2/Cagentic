@@ -1,4 +1,4 @@
-"""Shared parsing and validation for terminal and desktop-app slash commands."""
+"""Shared parsing and validation for terminal and gateway commands."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from typing import Any
 _BOOLEAN_SETTINGS = {
     "browser.enabled",
     "gateway.auto_port",
+    "gateway.auto_start",
+    "gateway.lan",
     "insecure_ssl",
     "ollama.stream",
     "proactive.desktop_notifications",

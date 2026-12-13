@@ -17,8 +17,8 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   reaches a hosted one over Streamable HTTP (JSON or SSE, session id carried for
   you). The protocol revision is negotiated, falling back for older servers.
 - **Controls your browser** — a companion Chrome extension lets Cagentic read pages, open tabs, click links, and fill forms in your actual browser.
-- **Desktop app** — the full assistant in its own window, with tool approvals shown right in the conversation. It and the terminal are the two ways to use Cagentic.
-- **Rich answers in the app** — the assistant can draw bar/line/pie charts, tables, stat blocks and progress bars in a responsive output workspace instead of dumping an ASCII table into the chat.
+- **Desktop app, and the gateway** — the full assistant in its own window, with tool approvals shown right in the conversation. While it runs (window open or in the tray) it is also the gateway the Chrome extension's side panel and paired phones connect to.
+- **Rich answers in the tab** — the assistant can draw bar/line/pie charts, tables, stat blocks and progress bars in a responsive output workspace instead of dumping an ASCII table into the chat.
 - **Personal OS data** — goals, calendar events, deadlines, a unified inbox and scheduled AI routines are stored locally and available to the assistant as tools (the `life` group). Ask for them in chat; there is no separate dashboard to keep in sync.
 - **Conversations persist** — sessions auto-save to `~/.config/cagentic/sessions/`. `/resume` to come back to one.
 - **Background jobs** — slow shell commands run in the background; their output gets injected back into the conversation when they finish.
@@ -43,6 +43,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   entirely) or declare an MCP server (which is a command Cagentic spawns). Both are
   honoured only from the gitignored `settings.local.json`. Denies work from either.
 - **Multi-provider** — use Ollama locally, or connect OpenAI and Anthropic for cloud models when you need more power.
+- **LAN access & phone pairing** — `/token` (in the terminal or the app) turns on LAN mode with your consent and shows a pairing code; the desktop app has to be running, since it is the gateway. LAN exposure is off by default and the token is required on every request.
 
 ## Requirements
 
@@ -101,11 +102,10 @@ changes what Cagentic can do — the core stays at four runtime dependencies.
 
 ## Desktop app
 
-Cagentic runs as a desktop app as well as in the terminal: the full assistant in
-its own window, with no terminal needed. Those are the two ways in. There is no
-separate web gateway any more: the window's interface is served by a small
-server inside the app that listens on `127.0.0.1` only and hands its page only
-to the app's own window, so a browser tab pointed at it gets nothing.
+Cagentic runs as a desktop app as well as in the terminal. The desktop app is
+also **the gateway**: while it is running, window open or in the tray, it serves
+the Chrome extension's side panel, a browser tab at `http://localhost:8700`, and
+(with LAN mode on) paired phones. There is no separate gateway to start.
 
 - **Windows, no Python needed:** download `Cagentic-Setup-<version>.exe` from
   the [releases](https://github.com/Darthness2/Cagentic/releases) (or the
@@ -254,12 +254,13 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | `/remind clear` | mark every active reminder done |
 | `/name <your name>` | tell the assistant what to call you |
 
-### MCP & browser
+### MCP, browser & web
 | | |
 |---|---|
 | `/mcp` | list configured MCP servers |
 | `/mcp <server>` | list tools on that server |
 | `/browser` | Chrome extension status + setup steps |
+| `/token` | pair a phone with the desktop app (`/token off` to cancel) |
 
 ### Conversation
 | | |
@@ -351,13 +352,27 @@ Run `/browser` in the REPL any time to check the connection or get the exact fol
 
 Browser tools include `browser_status`, `browser_tabs`, `browser_read`, `browser_open`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_links`, `browser_download`, `browser_eval`, and `browser_close`. The bridge port is configurable (`browser.port` in config, default `8765`); set the matching port in the extension's popup if you change it.
 
-## Chat in the desktop app
+## The gateway — the desktop app
 
-The desktop app runs its own conversation (separate from the terminal session)
-but shares your notes, reminders, and connected services. Type `/help` in its
-composer for its focused command list. Chat saving is automatic, and the message
-**resend**, **edit**, and **delete** controls replace `/save` and `/undo`;
-`/retry` regenerates the latest reply.
+The gateway is the desktop app. It starts with the app and keeps running while
+the app sits in the tray, so the extension's side panel and paired phones stay
+connected with the window closed. Turn on **Start when I sign in** in the tray
+menu to have it there from login.
+
+It runs its own conversation (separate from the terminal session) but shares
+your notes, reminders, and connected services. The port is `gateway.port` in
+config (default `8700`), loopback only unless LAN mode is on. If that port is
+busy it tries the next 20; set `gateway.auto_port` to `false` to fail instead.
+
+Type `/help` in its composer for its focused command list. Chat saving is
+automatic, and the message **resend**, **edit**, and **delete** controls
+replace `/save` and `/undo`; `/retry` regenerates the latest reply.
+
+**Pairing a phone:** run `/token` in the terminal or in the app. It asks before
+turning on LAN mode, pins a token so pairings survive restarts, and shows a
+six-digit code that works once, for two minutes. The phone finds the computer
+over mDNS. If `/token` just switched LAN mode on, quit the app from the tray and
+open it again first.
 
 ### Automation
 
@@ -409,7 +424,7 @@ It refuses if you've edited a file yourself since Cagentic wrote it.
 
 ### Personal OS in chat
 
-The desktop app is a chat surface, not a dashboard — there are no separate
+The gateway is a chat surface, not a dashboard — there are no separate
 workspace pages to keep in sync. Ask for your inbox, calendar, deadlines,
 goals, or routines in the conversation and the assistant reads and writes the
 same local data through the `inbox_*`, `calendar_event_*`, `goal_*`,
@@ -426,7 +441,7 @@ Calendars can synchronize directly:
 - **CalDAV** connects to standards-compatible providers for import-only, publish-only, or two-way event sync.
 - **Export .ics** in Planner exports the local Cagentic calendar for transfer or subscription elsewhere.
 
-Calendar connections can refresh automatically in the background. Connector credentials are stored only in the local SQLite database, whose files are restricted to the current OS user, and credential fields are never returned by the desktop app's APIs.
+Calendar connections can refresh automatically in the background. Connector credentials are stored only in the local SQLite database, whose files are restricted to the current OS user, and credential fields are never returned by gateway APIs.
 
 The unified inbox combines manual capture with standards-based IMAP ingestion. Email sync imports unread message headers—sender, subject, date, message ID, and size metadata—without downloading message bodies or attachments. Read, done, archived, priority, and snooze state remain local and survive provider refreshes.
 
@@ -482,7 +497,7 @@ Sessions, projects, tasks, and reminders are indexed transactionally in `~/.conf
 ## Look & feel
 
 Cagentic uses a restrained black-and-white terminal system shared with the
-desktop app, with a compact startup summary that preserves scrollback. Help,
+web gateway, with a compact startup summary that preserves scrollback. Help,
 sessions, diagnostics, tool activity, and Markdown responses reflow for narrow
 terminals; `NO_COLOR=1`
 produces clean plain text rather than exposing Markdown syntax.

@@ -145,9 +145,6 @@ def test_the_window_moves_to_the_gateway_once_it_is_up(tmp_path, monkeypatch):
     class FakeGateway:
         port = 18765
 
-        def url(self):
-            return "http://127.0.0.1:18765/?key=k"
-
     seen = {}
 
     def fake_runtime(options):
@@ -162,8 +159,8 @@ def test_the_window_moves_to_the_gateway_once_it_is_up(tmp_path, monkeypatch):
     assert seen["options"].mode == "desktop"
     assert seen["options"].stop_event is app._stop
     assert seen["options"].cwd == Path.home(), "never the install folder a shortcut starts in"
-    # The server's own URL (it carries the page key), plus the desktop marker.
-    assert window.loaded_url == "http://127.0.0.1:18765/?key=k&shell=desktop"
+    # IPv4 literal: "localhost" can try ::1 first on Windows and the gateway binds IPv4.
+    assert window.loaded_url == "http://127.0.0.1:18765/?shell=desktop"
 
 
 def test_a_runtime_that_dies_early_shows_an_error_not_a_frozen_splash(tmp_path, monkeypatch):
@@ -244,7 +241,7 @@ def test_window_preferences_round_trip():
 # ---------------------------------------------------------------- the cli hook -------------
 
 
-def test_desktop_mode_hands_the_window_its_local_server(tmp_path, monkeypatch):
+def test_desktop_mode_hands_the_window_its_gateway(tmp_path, monkeypatch):
     """No terminal parking, and it ends when the window's stop event is set."""
     import socket
 
@@ -282,11 +279,11 @@ def test_desktop_mode_hands_the_window_its_local_server(tmp_path, monkeypatch):
     assert not worker.is_alive()
     assert result["code"] == 0
     assert got["port"] >= port
-    assert got["bind"] == "127.0.0.1"
+    assert got["bind"] == "127.0.0.1", "loopback unless LAN mode is switched on"
 
 
 def test_desktop_mode_is_refused_without_a_window():
-    """The local server only exists to back the desktop window; nothing else may start it."""
+    """The gateway lives in the desktop app; there is no standalone mode to start it in."""
     with pytest.raises(ValueError):
         cli._run_runtime(cli.RuntimeOptions(mode="desktop", model="llama3.2"))
 

@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import secrets
 import sys
 import textwrap
 import time
@@ -120,8 +121,8 @@ class RuntimeOptions:
     # The real stdout, held while human-facing output is redirected to stderr.
     stream_sink: Any = None
     # Desktop mode only: the window that hosts the app. It is handed the
-    # running local server instead of the terminal parking on it, and owns the
-    # stop event that ends the run when its window closes.
+    # running gateway instead of the terminal parking on it, and owns the stop
+    # event that ends the run when the app quits.
     on_gateway: Any = None
     stop_event: Any = None
 
@@ -160,6 +161,13 @@ def _setup_wizard(cfg: dict, *, dry_run: bool = False) -> bool:
     roots = ui.input_prompt("Allowed workspace roots (separate with OS path separator)").strip()
     if roots:
         config.set_value(cfg, "gateway.workspace_roots", roots.split(os.pathsep))
+    lan = ui.input_prompt("Enable LAN gateway access?", "y/N").strip().lower()
+    if lan in ("y", "yes"):
+        config.set_value(cfg, "gateway.lan", True)
+        if not config.get_value(cfg, "gateway.token"):
+            import secrets
+
+            config.set_value(cfg, "gateway.token", secrets.token_urlsafe(32))
     if dry_run:
         ui.info(f"dry run: would save setup to {config.config_path()} · no settings changed")
     else:
@@ -1388,6 +1396,74 @@ def repl(
                         marker="4",
                     )
                 continue
+            if cmd == "token":
+                from .gateway import Gateway
+
+                # The gateway is the desktop app: it runs in the tray and is
+                # what a phone pairs with. The terminal never hosts one, so this
+                # only walks the settings and asks the running app for a code.
+                configured_port = _configured_port(cfg, "gateway", 8700)
+                pinned = str(config.get_value(cfg, "gateway.token") or "")
+                if arg1.lower() in ("off", "cancel", "stop"):
+                    Gateway.open_pairing_on_running_gateway(
+                        configured_port, pinned, path="/api/pair/cancel"
+                    )
+                    ui.info("pairing cancelled.")
+                    continue
+
+                # Pairing needs a gateway a phone can actually reach, so this
+                # walks the two settings that used to be a hand-edit of
+                # config.json — with consent, because LAN binding widens who can
+                # talk to the assistant.
+                needs_restart = False
+                if not command_utils.boolean_value(config.get_value(cfg, "gateway.lan"), False):
+                    ui.info(
+                        "Right now the desktop app only listens on this computer, so a phone "
+                        "can't reach it."
+                    )
+                    answer = ui.input_prompt(
+                        "Let devices on your Wi-Fi connect to this computer?", "y/N"
+                    )
+                    if answer.strip().lower() not in ("y", "yes"):
+                        ui.info("left the desktop app on this computer only.")
+                        continue
+                    config.set_value(cfg, "gateway.lan", True)
+                    needs_restart = True
+                if not pinned.strip():
+                    # Without a pinned token the app mints a new one on every
+                    # restart, and every paired device breaks each time.
+                    pinned = secrets.token_urlsafe(32)
+                    config.set_value(cfg, "gateway.token", pinned)
+                    needs_restart = True
+                try:
+                    config.save(cfg)
+                except (OSError, TypeError, ValueError) as exc:
+                    ui.error(f"could not save the gateway settings: {exc}")
+                    continue
+
+                remote, failure = Gateway.open_pairing_on_running_gateway(configured_port, pinned)
+                if remote is not None:
+                    minutes = max(1, int(remote.get("expires_in", 120)) // 60)
+                    ui.info(f"pairing code:  {remote.get('code', '')}")
+                    ui.info(
+                        f"good for {minutes} minute(s) · this computer is "
+                        f'"{remote.get("name", "")}"'
+                    )
+                    ui.info(
+                        "On the phone: add a Cagentic gateway and pick this computer "
+                        "from the list, then enter the code."
+                    )
+                    if remote.get("address"):
+                        ui.info(f"not listed? enter {remote['address']} by hand.")
+                    continue
+                if failure == "stale-token" or (needs_restart and failure != "unreachable"):
+                    ui.warn("the desktop app is running with older gateway settings.")
+                    ui.info("quit it from the tray, open it again, then run /token again.")
+                    continue
+                ui.warn("the Cagentic desktop app isn't running, and it is the gateway.")
+                ui.info("open it (it can stay in the tray), then run /token again.")
+                continue
+
             if cmd == "plan":
                 plan_enabled = command_utils.switch_value(arg1, agent.state.plan_mode)
                 if plan_enabled is None:
@@ -2416,7 +2492,7 @@ def _list_models_with_retry(client, attempts: int = 5, delay: float = 2.0):
 def _run_runtime(args: RuntimeOptions) -> int:
     """Run chat, one-shot, or the desktop app's backend after Click has validated syntax."""
     # "desktop" is reached only from desktop.py, never from the command line:
-    # the web UI's server exists to back the desktop window and nothing else.
+    # the gateway lives in the desktop app (window or tray), not as its own mode.
     desktop_mode = args.mode == "desktop"
     if desktop_mode and args.on_gateway is None:
         raise ValueError("desktop mode needs the window that hosts it (on_gateway)")
@@ -2650,10 +2726,10 @@ def _run_runtime(args: RuntimeOptions) -> int:
         else:
             ui.warn(f"browser bridge: {bridge.error}")
 
-    # The desktop window's local server, when this run is the desktop app.
+    # The gateway, when this run is the desktop app (it is the gateway).
     gateway_holder: dict = {"server": None}
 
-    # Shutdown handlers: unload model + shut down MCP / browser / local server.
+    # Shutdown handlers: unload model + shut down MCP / browser / gateway.
     import atexit
     import signal
 
@@ -2686,7 +2762,7 @@ def _run_runtime(args: RuntimeOptions) -> int:
             if gateway_holder["server"] is not None:
                 gateway_holder["server"].stop()
         except Exception:
-            logger.warning("shutdown: local server stop failed", exc_info=True)
+            logger.warning("shutdown: gateway stop failed", exc_info=True)
 
     atexit.register(_shutdown)
     import threading
@@ -2709,7 +2785,7 @@ def _run_runtime(args: RuntimeOptions) -> int:
 
         gw = Gateway(agent, cfg, port=_configured_port(cfg, "gateway", 8700))
         if not gw.start():
-            ui.error(f"the desktop app's local server couldn't start: {gw.error}")
+            ui.error(f"the gateway couldn't start: {gw.error}")
             return 1
         gateway_holder["server"] = gw
         if gw.start_notice:
@@ -2928,6 +3004,7 @@ def _prepare_setup(
     model: str | None,
     name: str | None,
     workspace_roots: tuple[Path, ...],
+    lan: bool | None,
 ) -> tuple[dict, list[str]]:
     working = copy.deepcopy(cfg)
     changes: list[str] = []
@@ -2944,6 +3021,14 @@ def _prepare_setup(
             [str(path.resolve()) for path in workspace_roots],
         )
         changes.append("gateway.workspace_roots")
+    if lan is not None:
+        config.set_value(working, "gateway.lan", lan)
+        changes.append("gateway.lan")
+        if lan and not config.get_value(working, "gateway.token"):
+            import secrets
+
+            config.set_value(working, "gateway.token", secrets.token_urlsafe(32))
+            changes.append("gateway.token (generated)")
     return working, changes
 
 
@@ -3066,8 +3151,9 @@ _DEBUG_ACTIVE = False
         path_type=Path,
     ),
     metavar="DIR",
-    help="Allowed workspace root for --setup; repeat for multiple roots.",
+    help="Allowed gateway root for --setup; repeat for multiple roots.",
 )
+@click.option("--lan/--no-lan", default=None, help="Enable or disable LAN access in --setup.")
 @click.option("--dry-run", is_flag=True, help="Preview mutations without saving changes.")
 @click.option("--json", "json_output", is_flag=True, help="Emit machine-readable JSON.")
 @click.option(
@@ -3107,6 +3193,7 @@ def cli(
     reset_config: bool,
     threshold: float,
     workspace_roots: tuple[Path, ...],
+    lan: bool | None,
     dry_run: bool,
     json_output: bool,
     output_format: str | None,
@@ -3172,6 +3259,7 @@ def cli(
         reset_config=reset_config,
         threshold=threshold,
         workspace_roots=workspace_roots,
+        lan=lan,
         dry_run=dry_run,
         json_output=json_output,
         output_format=output_format,
@@ -3382,8 +3470,9 @@ def compact_command(
         path_type=Path,
     ),
     metavar="DIR",
-    help="Allowed workspace root; repeat for multiple roots.",
+    help="Allowed gateway workspace root; repeat for multiple roots.",
 )
+@click.option("--lan/--no-lan", default=None, help="Enable or disable LAN gateway access.")
 @click.option(
     "--interactive",
     is_flag=True,
@@ -3395,6 +3484,7 @@ def setup_command(
     model: str | None,
     name: str | None,
     workspace_roots: tuple[Path, ...],
+    lan: bool | None,
     interactive: bool,
     dry_run: bool,
     output_format: str,
@@ -3405,6 +3495,7 @@ def setup_command(
         model=model,
         name=name,
         workspace_roots=workspace_roots,
+        lan=lan,
     )
     if interactive:
         if output_format == "json":
@@ -3588,6 +3679,7 @@ def _run_classic_cli(
     reset_config: bool,
     threshold: float,
     workspace_roots: tuple[Path, ...],
+    lan: bool | None,
     dry_run: bool,
     json_output: bool,
     output_format: str | None,
@@ -3645,8 +3737,8 @@ def _run_classic_cli(
         raise click.UsageError(f"--dry-run has no effect with {selected_mode}")
     if token_stdin and login_service is None:
         raise click.UsageError("--token-stdin requires --login SERVICE")
-    if workspace_roots and not setup:
-        raise click.UsageError("--workspace-root requires --setup")
+    if (workspace_roots or lan is not None) and not setup:
+        raise click.UsageError("--workspace-root and --lan/--no-lan require --setup")
 
     if completion is not None:
         if selected_format == "json":
@@ -3669,6 +3761,7 @@ def _run_classic_cli(
             model=model,
             name=name,
             workspace_roots=workspace_roots,
+            lan=lan,
         )
         try:
             return 0 if _setup_wizard(prepared, dry_run=dry_run) else 1

@@ -6,23 +6,19 @@ publishes a release.
 
 ## Unreleased
 
-### Removed — the web gateway
+### Changed — the desktop app is the gateway
 
-Cagentic is now two things: the terminal and the desktop app. The standalone
-web gateway is gone, and with it `cagentic --serve`, `cagentic serve`, `--port`,
+There is no standalone gateway any more. The desktop app is it: while it runs,
+window open or in the tray, it serves the Chrome extension's side panel, a
+browser tab on `localhost:8700`, and (with LAN mode on) paired phones found
+over mDNS. Removed: `cagentic --serve`, `cagentic serve`, `--port`,
 `--install-service` / `--uninstall-service` and `cagentic service`, `daemon.py`,
-the Docker image, the REPL's `/gateway` and `/token`, LAN mode (`--lan`,
-`gateway.lan`), pinned gateway tokens, phone pairing, mDNS advertising,
-auto-reload, and the Settings → Gateway section. The Chrome extension keeps its
-browser control but loses its chat side panel.
-
-The desktop app still serves its interface from a small local server inside the
-app, but that server now binds `127.0.0.1` only and hands its page only to the
-app's own window (which opens it with a per-process key), so a browser tab
-pointed at the port gets a "Cagentic runs in its desktop app" page instead of
-the assistant. Old `gateway.lan`, `gateway.bind`, `gateway.token` and
-`CAGENTIC_GATEWAY_BIND` settings are ignored. The always-on mode is the desktop
-app in the tray with "Start when I sign in".
+the Docker image, auto-reload (it only watched the daemon), the REPL's
+`/gateway`, and the `gateway.bind` / `CAGENTIC_GATEWAY_BIND` override (it
+existed for the container and could widen the gateway without LAN mode). The
+terminal's `/token` now asks the running desktop app for a pairing code instead
+of starting a gateway of its own, and says so when the app isn't running. For
+an always-on gateway, keep the app in the tray with "Start when I sign in".
 
 ### Added — the desktop app updates itself
 

@@ -43,7 +43,7 @@ performance = ["tiktoken>=0.7"]
 # Syntax highlighting for fenced code blocks in the terminal. Optional on
 # purpose: without it those blocks render exactly as they always did.
 code = ["pygments>=2.17"]
-# The desktop app (cagentic-desktop): the web UI in a native window. Optional because the
+# The desktop app (cagentic-desktop): the gateway UI in a native window. Optional because the
 # core install stays at four dependencies; the Windows build bundles it for people without Python.
 # pystray is the tray icon that keeps the app running with its window closed.
 desktop = ["pywebview>=5.3", "pystray>=0.19"]

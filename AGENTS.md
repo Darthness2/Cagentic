@@ -13,23 +13,23 @@ cagentic/            the Python package and CLI
   engine.py            the agent loop — UI-free, yields events
   agent.py ui.py cli.py   terminal rendering, REPL, slash commands
   desktop.py           the desktop app (pywebview window, tray, updates)
-  gateway.py           the desktop window's private local server (HTTP + SSE)
+  gateway.py           the gateway (HTTP + SSE), run inside the desktop app
   gateway_assets/      its frontend — shipped as package-data, not embedded strings
   services/            compact.py (context management), transcript.py
   storage.py config.py persistence and configuration
 extension/           unpacked Chrome extension (browser bridge)
-design-system/       brand + web UI tokens
+design-system/       brand + gateway tokens
 tests/               pytest suite
 run.py               source-tree launcher (`--desktop` opens the desktop app)
 ```
 
-Cagentic is the terminal and the desktop app, nothing else: there is no
-standalone web gateway, `--serve`, login service or container. `gateway.py`
-only ever runs inside the desktop app and serves its page only to that window.
+The gateway runs only inside the desktop app (window or tray): there is no
+`--serve`, login service, `daemon.py` or container, and the terminal never
+hosts one. Its `/token` talks to the running app.
 
-`extension/` is the browser-control bridge (`browser.py`), not a chat client,
-and is **not covered by pytest** — a protocol change can break it silently.
-Exercise it by hand and say so in the PR.
+`extension/` is a client of the gateway's HTTP+SSE surface and is
+**not covered by pytest** — a payload change can break it silently. Exercise
+it by hand and say so in the PR.
 
 ## Build, Test, and Development Commands
 
@@ -148,11 +148,10 @@ move the `## Unreleased` section under it before tagging.
   `.cagentic/settings.local.json`; a cloned repo must never be able to grant
   itself unattended shell. Deny rules may come from either file, since they can
   only restrict. Apply this reasoning to any new setting that widens capability.
-- The desktop app's local server stays loopback-only, with a per-process token
-  and the Host/Origin checks. Don't reintroduce LAN mode, a pinned token or a
-  way for a browser tab to load its page.
+- Keep gateway LAN exposure disabled unless a token and Host/Origin protections
+  are configured.
 - Test file operations inside an allowed workspace root — `workspaces.py` is a
-  real boundary because the desktop app can switch directories.
+  real boundary because the gateway can switch directories.
 - A degraded security control must stay **visible**. `sandbox.py` reports when it
   falls back to unconfined, because a sandbox that silently isn't there is worse
   than none; hold new controls to the same rule.
