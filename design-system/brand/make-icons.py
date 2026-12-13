@@ -166,11 +166,17 @@ def make_desktop_icons() -> None:
     out.mkdir(parents=True, exist_ok=True)
     # Each size rendered on its own and handed over as-is: Pillow would otherwise downscale the
     # 256 for every entry, and the small ones are exactly where that blurs.
+    #
+    # Classic BMP entries, not Pillow's default PNG-compressed ones. .NET Framework's
+    # System.Drawing.Icon — what pywebview's WinForms window loads its icon through — rejects a
+    # PNG entry with "Argument 'picture' must be a picture that can be used as a Icon", which
+    # crashed the first real launch on Windows. Every Windows icon consumer reads BMP entries.
     frames[-1].save(
         out / "cagentic.ico",
         format="ICO",
         sizes=[(s, s) for s in ICO_SIZES],
         append_images=frames[:-1],
+        bitmap_format="bmp",
     )
     print(f"  {(out / 'cagentic.ico').relative_to(ROOT)}")
     write(render(512, DARK[0], DARK[1], card=True), out / "cagentic.png")

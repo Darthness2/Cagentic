@@ -446,6 +446,11 @@ def _asset_path(name: str) -> Path:
     return Path(str(files("cagentic") / "desktop_assets" / name))
 
 
+def window_icon_name() -> str:
+    """The icon file the window should be given on this platform."""
+    return "cagentic.ico" if sys.platform == "win32" else "cagentic.png"
+
+
 def open_folder(path: Path) -> None:
     try:
         if sys.platform == "win32":
@@ -587,22 +592,8 @@ class DesktopApp:
         if self.window is not None:
             apply_windows_chrome(self._hwnd(), self.theme == "dark")
 
-    def _set_windows_icon(self) -> None:
-        """When run from source the process is python.exe, whose icon the window would show."""
-        if sys.platform != "win32" or getattr(sys, "frozen", False):
-            return
-        try:
-            import System.Drawing  # via pythonnet, which pywebview uses on Windows
-
-            native = getattr(self.window, "native", None)
-            if native is not None:
-                native.Icon = System.Drawing.Icon(str(_asset_path("cagentic.ico")))
-        except Exception:
-            _log.debug("could not set the window icon", exc_info=True)
-
     def on_shown(self) -> None:
         self._apply_chrome()
-        self._set_windows_icon()
 
     def on_loaded(self) -> None:
         self._loaded.set()
@@ -811,6 +802,19 @@ def self_test() -> int:
     except Exception as exc:
         failures.append(f"pywebview unavailable: {exc}")
 
+    if sys.platform == "win32":
+        # Load the window icon the way pywebview's WinForms window does. A PNG-compressed .ico
+        # passed every other check and then crashed the first real launch on Windows here.
+        try:
+            import clr  # pythonnet, which pywebview's Windows backend runs on
+
+            clr.AddReference("System.Drawing")
+            from System.Drawing import Icon
+
+            Icon(str(_asset_path(window_icon_name()))).Dispose()
+        except Exception as exc:
+            failures.append(f"window icon unusable by System.Drawing: {exc}")
+
     tmp = Path(tempfile.mkdtemp(prefix="cagentic-selftest-"))
     os.environ["XDG_CONFIG_HOME"] = str(tmp / "config")
     (tmp / "work").mkdir()
@@ -930,7 +934,9 @@ def main(argv: list[str] | None = None) -> int:
             # and a private profile would forget them at every launch.
             private_mode=False,
             storage_path=str(storage),
-            icon=str(_asset_path("cagentic.png")),
+            # WinForms loads this through System.Drawing.Icon, which takes only an .ico — the
+            # PNG crashed the window on its first Windows launch. GTK and Qt want the PNG.
+            icon=str(_asset_path(window_icon_name())),
         )
     except Exception as exc:
         _log.exception("the window could not open")
