@@ -1,120 +1,102 @@
-/* The three faces the product is set in, shared byte-for-byte with the iOS app — they are
-   generated from the same files by design-system/brand/make-icons.py. Matching colours and
-   spacing count for nothing while the type is somebody else's, and this is the single thing that
-   made the app and the page read as different products.
+/* One family, two cuts: Geist for everything that is read, Geist Mono for everything that is
+   code. The product used to split chrome and conversation across two sans faces; in a black and
+   white identity the type is most of what there is to see, and two near-identical sans faces
+   side by side read as a mistake rather than a system.
 
    Static weights rather than one variable file per family: a browser only fetches a source when
-   a glyph actually needs it, so ten small files cost less than three large ones downloaded
+   a glyph actually needs it, so seven small files cost less than two large ones downloaded
    whether or not the page ever renders semibold.
 
    `font-display: swap` — a local gateway serves these in milliseconds, and blocking first paint
    on a font when the page is already on screen would be the wrong trade. */
 @font-face {
-  font-family: 'Space Grotesk';
-  src: url('/fonts/SpaceGrotesk-Regular.woff2') format('woff2');
+  font-family: 'Geist';
+  src: url('/fonts/Geist-Regular.woff2') format('woff2');
   font-weight: 400;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'Space Grotesk';
-  src: url('/fonts/SpaceGrotesk-Medium.woff2') format('woff2');
+  font-family: 'Geist';
+  src: url('/fonts/Geist-Medium.woff2') format('woff2');
   font-weight: 500;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'Space Grotesk';
-  src: url('/fonts/SpaceGrotesk-SemiBold.woff2') format('woff2');
+  font-family: 'Geist';
+  src: url('/fonts/Geist-SemiBold.woff2') format('woff2');
   font-weight: 600;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'Space Grotesk';
-  src: url('/fonts/SpaceGrotesk-Bold.woff2') format('woff2');
+  font-family: 'Geist';
+  src: url('/fonts/Geist-Bold.woff2') format('woff2');
   font-weight: 700;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'Plus Jakarta Sans';
-  src: url('/fonts/PlusJakartaSans-Regular.woff2') format('woff2');
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'Plus Jakarta Sans';
-  src: url('/fonts/PlusJakartaSans-Medium.woff2') format('woff2');
-  font-weight: 500;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'Plus Jakarta Sans';
-  src: url('/fonts/PlusJakartaSans-SemiBold.woff2') format('woff2');
-  font-weight: 600;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'Plus Jakarta Sans';
-  src: url('/fonts/PlusJakartaSans-Bold.woff2') format('woff2');
-  font-weight: 700;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'Plus Jakarta Sans';
-  src: url('/fonts/PlusJakartaSans-Italic.woff2') format('woff2');
+  font-family: 'Geist';
+  src: url('/fonts/Geist-Italic.woff2') format('woff2');
   font-weight: 400;
   font-style: italic;
   font-display: swap;
 }
 @font-face {
-  font-family: 'JetBrains Mono';
-  src: url('/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-family: 'Geist Mono';
+  src: url('/fonts/GeistMono-Regular.woff2') format('woff2');
   font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Geist Mono';
+  src: url('/fonts/GeistMono-Medium.woff2') format('woff2');
+  font-weight: 500;
   font-style: normal;
   font-display: swap;
 }
 
 
-/* ===== Cagentic — terminal theme =================================
-   One cool-blue brand hue; semantic colors carry state only.
-   Depth comes from layered surfaces, translucent bubbles, and soft shadows.
+/* ===== Cagentic — black and white =================================
+   No brand hue: the accent is the text colour itself (near-white on black,
+   near-black on white), so emphasis comes from contrast and weight. The only
+   colours on the page are the semantic ones, which is what lets them mean
+   something. Depth comes from layered neutral surfaces and hairlines.
    --mono is the historical name for the UI face; it now points at the
    sans stack. Real monospace lives in --code, used for code & payloads. */
 :root {
-  --bg:       #0a0c10;
-  --accent:   #7cc4ff;
-  --accent-dim:rgba(124,196,255,.08);
-  --accent-glow:rgba(124,196,255,.18);
+  --bg:       #000000;
+  --accent:   #ededed;
+  --accent-dim:rgba(255,255,255,.07);
+  --accent-glow:rgba(255,255,255,.16);
   --text:     var(--text-hi);
-  --text-2:   #b9c2ce;
-  --text-dim: #8f9baa;
+  --text-2:   #a1a1a1;
+  --text-dim: #8f8f8f;
   --ok:       #8ecf95;
   --warn:     #d9c069;
   --hot:      #d98a87;
-  --border:   #27313c;
-  --border-h: rgba(124,196,255,.38);
-  --panel-bg: rgba(16,20,26,.94);
+  --border:   #2e2e2e;
+  --border-h: rgba(255,255,255,.42);
+  --panel-bg: rgba(10,10,10,.96);
   /* Surfaces the newer components sit on, expressed once so the light theme
      only has to override these rather than every rule that uses them. */
-  --surface:  rgba(255,255,255,.028);
-  --surface-2:rgba(0,0,0,.22);
+  --surface:  rgba(255,255,255,.045);
+  --surface-2:rgba(255,255,255,.07);
   --header-bg:var(--elev-2);
-  --shadow-lg: 0 18px 50px rgba(0,0,0,.5);
-  /* Three faces split by what the text *is*, matching the iOS app exactly:
-     --ui for chrome, --reading for what was said, --code for payloads. */
-  --sans: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --reading: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --shadow-lg: 0 18px 50px rgba(0,0,0,.7);
+  /* Tokens split by what the text *is*: --ui for chrome, --reading for what was
+     said, --code for payloads. The first two name the same family now; the split
+     stays so the conversation can be retuned without touching the chrome. */
+  --sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --reading: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   /* --mono is the historical name for the UI face, kept so older rules keep
      resolving while they migrate to --ui. Real monospace is --code. */
   --ui:   var(--sans);
   --mono: var(--sans);
-  --code: "JetBrains Mono", ui-monospace, "SF Mono", Consolas, monospace;
+  --code: "Geist Mono", ui-monospace, "SF Mono", Consolas, monospace;
   --ease: cubic-bezier(.22,.61,.36,1);
   --ease-out: cubic-bezier(.16,1,.3,1);
 
@@ -126,14 +108,12 @@
      (12px) should appear outside deliberate metadata. */
   --fs-xs:   12px;
   --fs-sm:   13px;
-  --fs-base: 17px;   /* message body — the app's `.body`, so a reply is the same size on both */
-  --fs-lg:   20px;   /* the app's `.title3` */
+  --fs-base: 16px;   /* message body. Was 17px for Plus Jakarta Sans; Geist runs wider */
+  --fs-lg:   20px;
   --fs-xl:   22px;
   --fs-2xl:  28px;
-  --fs-code: 16px;   /* the app's `.callout`, which is what it sets code blocks in */
+  --fs-code: 14px;   /* Geist Mono is wide for its size; 16px read larger than the prose */
   --lh-tight: 1.35;
-  /* Plus Jakarta Sans sets about 1.26x its size, and the app adds 4pt between lines on a 17pt
-     body — 25.4/17. Matched here so a paragraph has the same colour on the page as in the app. */
   --lh-body:  1.5;
   /* Reading measure. Long lines are the other half of readability; the
      transcript was previously free to run the full window width. */
@@ -168,32 +148,32 @@
   --t-fast: 120ms;
   --t-slow: 240ms;
   /* Syntax colors, themed alongside everything else. */
-  --hl-key: #7cc4ff;
+  --hl-key: #ededed;
   --hl-str: #8ecf95;
   --hl-num: #d9c069;
-  --hl-com: #8f9baa;
-  --hl-fn:  #86b6de;
-  --text-hi:  #e7edf4;
-  --elev-1:   rgba(10,12,16,.62);
-  --elev-2:   rgba(10,12,16,.78);
-  --elev-3:   rgba(10,12,16,.93);
-  --elev-4:   rgba(10,12,16,.97);
-  --code-bg:  rgba(7,10,14,.96);
-  --code-head:rgba(20,25,31,.9);
+  --hl-com: #8f8f8f;
+  --hl-fn:  #c4c4c4;
+  --text-hi:  #ededed;
+  --elev-1:   rgba(0,0,0,.62);
+  --elev-2:   rgba(0,0,0,.78);
+  --elev-3:   rgba(10,10,10,.94);
+  --elev-4:   rgba(10,10,10,.98);
+  --code-bg:  #0a0a0a;
+  --code-head:#141414;
   --sh-1:     rgba(0,0,0,.35);
   --sh-2:     rgba(0,0,0,.5);
   --sh-3:     rgba(0,0,0,.65);
-  --scrim:    rgba(4,6,9,.84);
-  --bubble-bg:rgba(49,113,166,.24);
-  --bubble-fg:#e0f1ff;
-  --code-fg:  #d8e2ec;
-  --on-accent:#06101a;
-  --on-hot:   #071018;
-  --stage-bg: #06080b;
+  --scrim:    rgba(0,0,0,.8);
+  --bubble-bg:#1f1f1f;
+  --bubble-fg:#ededed;
+  --code-fg:  #ededed;
+  --on-accent:#000000;
+  --on-hot:   #000000;
+  --stage-bg: #000000;
 }
 
-/* Light theme. The same cool-blue identity sits on neutral white surfaces,
-   rather than tinting the entire interface. Applied
+/* Light theme. The dark theme inverted, not re-tinted: pure white, near-black
+   ink, and the same semantic colours darkened to hold their contrast. Applied
    both by explicit choice (data-theme=light) and by following the OS when the
    user hasn't chosen (data-theme=auto, the default). */
 :root[data-theme="auto"] { color-scheme: light dark; }
@@ -201,93 +181,93 @@
 :root[data-theme="dark"] { color-scheme: dark; }
 @media (prefers-color-scheme: light) {
   :root[data-theme="auto"] {
-    --bg:       #f7f9fb;
-    --accent:   #0969da;
-    --accent-dim:rgba(9,105,218,.07);
-    --accent-glow:rgba(9,105,218,.15);
-    --text:     #111820;
-    --text-2:   #46515d;
-    --text-dim: #596675;
+    --bg:       #ffffff;
+    --accent:   #171717;
+    --accent-dim:rgba(0,0,0,.05);
+    --accent-glow:rgba(0,0,0,.12);
+    --text:     #171717;
+    --text-2:   #4d4d4d;
+    --text-dim: #666666;
     --ok:       #2f7d43;
     --warn:     #8a6d10;
     --hot:      #b03a35;
-    --border:   #d0d7de;
-    --border-h: rgba(9,105,218,.42);
-    --panel-bg: rgba(255,255,255,.97);
-    --surface:  rgba(0,0,0,.022);
-    --surface-2:rgba(0,0,0,.045);
-    --header-bg:rgba(255,255,255,.82);
-    --shadow-lg: 0 18px 44px rgba(31,45,61,.16);
-    --hl-key: #0969da;
+    --border:   #e5e5e5;
+    --border-h: rgba(0,0,0,.45);
+    --panel-bg: rgba(255,255,255,.98);
+    --surface:  rgba(0,0,0,.035);
+    --surface-2:rgba(0,0,0,.06);
+    --header-bg:rgba(255,255,255,.86);
+    --shadow-lg: 0 18px 44px rgba(0,0,0,.14);
+    --hl-key: #171717;
     --hl-str: #2f7d43;
-    --hl-num: #9a6b00;
-    --hl-com: #596675;
-    --hl-fn:  #2a6ea8;
-    --text-hi:  #0b1118;
+    --hl-num: #8a6d10;
+    --hl-com: #666666;
+    --hl-fn:  #4d4d4d;
+    --text-hi:  #000000;
     --elev-1:   rgba(255,255,255,.72);
-    --elev-2:   rgba(255,255,255,.85);
-    --elev-3:   rgba(255,255,255,.96);
+    --elev-2:   rgba(255,255,255,.86);
+    --elev-3:   rgba(255,255,255,.97);
     --elev-4:   #ffffff;
-    --code-bg:  #f0f4f8;
-    --code-head:#e5ebf1;
-    --sh-1:     rgba(31,45,61,.10);
-    --sh-2:     rgba(31,45,61,.16);
-    --sh-3:     rgba(31,45,61,.22);
-    --scrim:    rgba(17,24,32,.42);
-    --bubble-bg:rgba(9,105,218,.09);
-    --bubble-fg:#172b3c;
-    --code-fg:  #243444;
+    --code-bg:  #fafafa;
+    --code-head:#f2f2f2;
+    --sh-1:     rgba(0,0,0,.08);
+    --sh-2:     rgba(0,0,0,.12);
+    --sh-3:     rgba(0,0,0,.18);
+    --scrim:    rgba(0,0,0,.4);
+    --bubble-bg:#f2f2f2;
+    --bubble-fg:#171717;
+    --code-fg:  #171717;
     --on-accent:#ffffff;
     --on-hot:   #ffffff;
     --stage-bg: #ffffff;
-  --e-1: 0 1px 2px rgba(31,45,61,.08);
-  --e-2: 0 2px 8px rgba(31,45,61,.10);
-  --e-3: 0 8px 28px rgba(31,45,61,.14);
+  --e-1: 0 1px 2px rgba(0,0,0,.06);
+  --e-2: 0 2px 8px rgba(0,0,0,.08);
+  --e-3: 0 8px 28px rgba(0,0,0,.12);
   }
 }
 :root[data-theme="light"] {
-  --bg:       #f7f9fb;
-  --accent:   #0969da;
-  --accent-dim:rgba(9,105,218,.07);
-  --accent-glow:rgba(9,105,218,.15);
-  --text:     #111820;
-  --text-2:   #46515d;
-  --text-dim: #596675;
+  --bg:       #ffffff;
+  --accent:   #171717;
+  --accent-dim:rgba(0,0,0,.05);
+  --accent-glow:rgba(0,0,0,.12);
+  --text:     #171717;
+  --text-2:   #4d4d4d;
+  --text-dim: #666666;
   --ok:       #2f7d43;
   --warn:     #8a6d10;
   --hot:      #b03a35;
-  --border:   #d0d7de;
-  --border-h: rgba(9,105,218,.42);
-  --panel-bg: rgba(255,255,255,.97);
-  --surface:  rgba(0,0,0,.022);
-  --surface-2:rgba(0,0,0,.045);
-  --header-bg:rgba(255,255,255,.82);
-  --shadow-lg: 0 18px 44px rgba(31,45,61,.16);
-  --hl-key: #0969da;
+  --border:   #e5e5e5;
+  --border-h: rgba(0,0,0,.45);
+  --panel-bg: rgba(255,255,255,.98);
+  --surface:  rgba(0,0,0,.035);
+  --surface-2:rgba(0,0,0,.06);
+  --header-bg:rgba(255,255,255,.86);
+  --shadow-lg: 0 18px 44px rgba(0,0,0,.14);
+  --hl-key: #171717;
   --hl-str: #2f7d43;
-  --hl-num: #9a6b00;
-  --hl-com: #596675;
-  --hl-fn:  #2a6ea8;
-  --text-hi:  #0b1118;
+  --hl-num: #8a6d10;
+  --hl-com: #666666;
+  --hl-fn:  #4d4d4d;
+  --text-hi:  #000000;
   --elev-1:   rgba(255,255,255,.72);
-  --elev-2:   rgba(255,255,255,.85);
-  --elev-3:   rgba(255,255,255,.96);
+  --elev-2:   rgba(255,255,255,.86);
+  --elev-3:   rgba(255,255,255,.97);
   --elev-4:   #ffffff;
-  --code-bg:  #f0f4f8;
-  --code-head:#e5ebf1;
-  --sh-1:     rgba(31,45,61,.10);
-  --sh-2:     rgba(31,45,61,.16);
-  --sh-3:     rgba(31,45,61,.22);
-  --scrim:    rgba(17,24,32,.42);
-  --bubble-bg:rgba(9,105,218,.09);
-  --bubble-fg:#172b3c;
-  --code-fg:  #243444;
+  --code-bg:  #fafafa;
+  --code-head:#f2f2f2;
+  --sh-1:     rgba(0,0,0,.08);
+  --sh-2:     rgba(0,0,0,.12);
+  --sh-3:     rgba(0,0,0,.18);
+  --scrim:    rgba(0,0,0,.4);
+  --bubble-bg:#f2f2f2;
+  --bubble-fg:#171717;
+  --code-fg:  #171717;
   --on-accent:#ffffff;
   --on-hot:   #ffffff;
   --stage-bg: #ffffff;
-  --e-1: 0 1px 2px rgba(31,45,61,.08);
-  --e-2: 0 2px 8px rgba(31,45,61,.10);
-  --e-3: 0 8px 28px rgba(31,45,61,.14);
+  --e-1: 0 1px 2px rgba(0,0,0,.06);
+  --e-2: 0 2px 8px rgba(0,0,0,.08);
+  --e-3: 0 8px 28px rgba(0,0,0,.12);
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
@@ -509,8 +489,10 @@ body {
 .msg-body h3 { font-size: var(--fs-sm); color: var(--text-hi); margin: 12px 0 5px; }
 .msg-body code { color: var(--accent); background: var(--accent-dim); padding: 1px 5px; font-size: var(--fs-sm); }
 .msg-body strong { color: var(--text-hi); }
-.msg-body a { color: var(--accent); text-decoration: none; }
-.msg-body a:hover { text-decoration: underline; }
+/* Underlined at rest: with no brand hue the accent is the text colour, so colour alone no longer
+   tells a link from the sentence around it. */
+.msg-body a { color: var(--accent); text-decoration: underline; text-decoration-color: var(--text-dim); text-underline-offset: 3px; }
+.msg-body a:hover { text-decoration-color: currentColor; }
 .msg-body ul { padding-left: 18px; margin: 6px 0; }
 /* Secondary, as the app draws them. Accent markers made every list read as a call to action and
    put the loudest colour on the page next to ordinary prose. */
@@ -1535,9 +1517,6 @@ body {
 }
 .sw-stocks .st-news-sep { opacity: .6; }
 
-/* crypto variant — same chassis, slight tint */
-.sw-stocks.sw-crypto { background: linear-gradient(180deg, rgba(142,100,120,.04), transparent 30%); }
-.sw-stocks.sw-crypto .st-head { background: linear-gradient(180deg, rgba(217,138,135,.08), rgba(217,138,135,0) 80%); }
 
 /* ---- WEATHER ---- */
 .sw-weather { padding: 0; position: relative; overflow: hidden; }
@@ -1636,7 +1615,7 @@ body {
 }
 .sw-weather .ww-fcbar-fill {
   position: absolute; top: 0; bottom: 0;
-  background: linear-gradient(90deg, #9dc4d6, #d9c069 50%, #d98a87);
+  background: var(--text-2);
   border-radius: 1px;
 }
 .sw-weather .ww-fcp {
@@ -2011,7 +1990,7 @@ body {
   color: var(--accent); animation: none;
 }
 .j-avatar .ico { width: 22px; height: 22px; stroke-width: 2.2; }
-/* Matches the app: Plus Jakarta Sans at 17px with the 4pt the app adds between lines. */
+/* The reading line height, set once in --lh-body. */
 .msg-body { line-height: var(--lh-body); }
 .msg-body p { margin-bottom: var(--s-3); }
 /* The app's markdown heading levels: title2, title3, headline. */
@@ -2538,4 +2517,275 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .ms-dot.loading, .gateway-status-dot.loading, .boot-spinner { animation: none; }
   .hud-window { animation: none; }
+}
+
+/* ===== Model browser ===================================================
+   A two-pane sheet: results on the left, the chosen model's files on the
+   right, downloads docked along the bottom. Same surfaces, radii and type as
+   the rest of the app, so it reads as part of it rather than a bolted-on
+   store. Below 760px the panes stack and the detail slides over the list. */
+.mb-card {
+  width: min(1040px, calc(100vw - var(--s-6))); max-width: none;
+  height: min(760px, calc(100dvh - var(--s-6)));
+  display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto;
+  overflow: hidden; position: relative;
+}
+.mb-head {
+  display: flex; align-items: center; gap: var(--s-4);
+  padding: var(--s-4) var(--s-4) var(--s-3) var(--s-5);
+}
+.mb-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mb-kicker { font: 600 var(--fs-xs) var(--ui); color: var(--accent); }
+.mb-heading h2 { margin: 0; font: 600 var(--fs-lg) var(--ui); letter-spacing: -.015em; color: var(--text); white-space: nowrap; }
+.mb-tabs {
+  display: inline-flex; gap: 2px; margin-left: auto; padding: 3px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-pill);
+}
+.mb-tab {
+  border: 0; background: transparent; color: var(--text-2); cursor: pointer;
+  font: 500 var(--fs-sm) var(--ui); padding: 6px var(--s-3); border-radius: var(--r-pill);
+  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+.mb-tab:hover { color: var(--text); }
+.mb-tab[aria-selected="true"] { background: var(--elev-4); color: var(--text); box-shadow: var(--e-1); }
+.mb-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mb-count:not(:empty) {
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--r-pill);
+  background: var(--accent-dim); color: var(--accent); font-size: var(--fs-xs); line-height: 18px; text-align: center;
+}
+
+.mb-toolbar { display: flex; gap: var(--s-2); padding: 0 var(--s-5) var(--s-3); }
+.mb-search {
+  flex: 1; display: flex; align-items: center; gap: var(--s-2); min-height: 42px;
+  padding: 0 var(--s-3); background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--r-control); color: var(--text-dim);
+  transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+}
+.mb-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
+.mb-search input {
+  flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
+  color: var(--text); font: var(--fs-sm) var(--ui);
+}
+.mb-search input::-webkit-search-cancel-button { filter: grayscale(1); opacity: .6; }
+.mb-sort {
+  min-height: 42px; padding: 0 var(--s-3); background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--r-control); font: var(--fs-sm) var(--ui); cursor: pointer;
+}
+.mb-sort:focus { outline: 0; border-color: var(--accent); }
+
+.mb-body {
+  display: grid; grid-template-columns: minmax(300px, 42%) minmax(0, 1fr);
+  min-height: 0; border-top: 1px solid var(--border);
+}
+.mb-card[data-tab="installed"] .mb-body { grid-template-columns: 1fr; }
+.mb-card[data-tab="installed"] .mb-detail { display: none; }
+.mb-list { overflow-y: auto; padding: var(--s-2); border-right: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; }
+.mb-card[data-tab="installed"] .mb-list { border-right: 0; padding: var(--s-3) var(--s-5); }
+.mb-detail { overflow-y: auto; padding: var(--s-5); background: var(--surface); min-width: 0; }
+
+.mb-row {
+  display: flex; align-items: flex-start; gap: var(--s-3); width: 100%;
+  padding: 10px var(--s-3); border: 1px solid transparent; border-radius: var(--r-card);
+  background: transparent; color: var(--text); text-align: left; cursor: pointer; font-family: var(--ui);
+  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+div.mb-row { cursor: default; }
+.mb-row:hover { background: var(--surface); }
+.mb-row.active { background: var(--accent-dim); border-color: var(--border-h); }
+.mb-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.mb-avatar {
+  /* A letter on a neutral tile. These were hue-per-publisher gradients, which made the model list
+     the one colourful thing in a black and white product — and the hue carried no meaning. */
+  flex: none; width: 34px; height: 34px; border-radius: var(--r-control);
+  display: inline-flex; align-items: center; justify-content: center;
+  font: 600 14px var(--ui); color: var(--text);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.mb-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.mb-row-title { font: 500 var(--fs-sm) var(--ui); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mb-row-sub { font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mb-row-desc { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.45; }
+.mb-row-stats { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; font: var(--fs-xs) var(--ui); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.mb-row-stats span { display: inline-flex; align-items: center; gap: 4px; }
+.mb-row-stats .ico { width: 12px; height: 12px; }
+.mb-row-actions { flex: none; display: flex; align-items: center; gap: var(--s-1); align-self: center; }
+.mb-installed { align-items: center; padding-block: var(--s-3); }
+.mb-installed + .mb-installed { border-top-color: transparent; }
+.mb-installed-summary { font-size: var(--fs-xs); color: var(--text-dim); padding: 0 var(--s-3) var(--s-2); }
+.mb-del { color: var(--text-dim); }
+.mb-del:hover:not([disabled]) { color: var(--hot); background: var(--surface); }
+.mb-del[disabled] { opacity: .35; cursor: not-allowed; }
+
+.mb-caps { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.mb-caps.lg { margin: 0 0 var(--s-4); }
+.mb-cap {
+  display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px;
+  border-radius: var(--r-pill); border: 1px solid var(--border); color: var(--text-2);
+  font: 500 var(--fs-xs) var(--ui); white-space: nowrap;
+}
+.mb-cap .ico { width: 11px; height: 11px; }
+.mb-cap-vision { color: var(--accent); border-color: var(--border-h); }
+.mb-cap-tools { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+.mb-cap-thinking { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.mb-cap-gated { color: var(--hot); border-color: color-mix(in srgb, var(--hot) 40%, transparent); }
+.mb-cap-size { color: var(--text-dim); }
+
+.mb-direct {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--s-3);
+  margin: 2px 0 var(--s-2); padding: var(--s-3); border-radius: var(--r-card);
+  border: 1px dashed var(--border-h); background: var(--accent-dim);
+}
+.mb-direct-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: var(--fs-xs); color: var(--text-2); }
+.mb-direct code { font: var(--fs-sm) var(--code); color: var(--text); overflow: hidden; text-overflow: ellipsis; }
+
+.mb-detail-head { display: flex; align-items: center; gap: var(--s-3); margin-bottom: var(--s-4); }
+.mb-detail-head .mb-avatar { width: 44px; height: 44px; border-radius: var(--r-card); font-size: 18px; }
+.mb-detail-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mb-detail-title h3 { margin: 0; font: 600 var(--fs-lg) var(--ui); letter-spacing: -.015em; overflow-wrap: anywhere; color: var(--text); }
+.mb-detail-title span { font-size: var(--fs-sm); color: var(--text-dim); }
+.mb-back { display: none; }
+.mb-ext { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; white-space: nowrap; }
+.mb-desc { margin: 0 0 var(--s-3); color: var(--text-2); font: var(--fs-sm)/1.6 var(--reading); }
+.mb-facts {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; margin: 0 0 var(--s-4);
+  background: var(--border); border: 1px solid var(--border); border-radius: var(--r-card); overflow: hidden;
+}
+.mb-facts div { background: var(--elev-4); padding: 10px var(--s-3); min-width: 0; }
+.mb-facts dt { font-size: var(--fs-xs); color: var(--text-dim); margin-bottom: 2px; }
+.mb-facts dd { margin: 0; font: 500 var(--fs-sm) var(--ui); color: var(--text); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mb-section-label { font: 600 var(--fs-xs) var(--ui); color: var(--text-2); margin: var(--s-2) 0 var(--s-2); }
+.mb-callout { display: flex; gap: var(--s-2); align-items: flex-start; padding: 10px var(--s-3); border-radius: var(--r-control); font-size: var(--fs-xs); line-height: 1.5; margin-bottom: var(--s-3); }
+.mb-callout.warn { background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--text); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); }
+.mb-callout .ico { flex: none; margin-top: 2px; color: var(--warn); }
+
+.mb-quants { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--r-card); overflow: hidden; background: var(--elev-4); }
+.mb-quants > .mb-row.mb-skel { border-radius: 0; }
+.mb-quant {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto 128px; align-items: center; gap: var(--s-3);
+  min-height: 52px; padding: var(--s-2) var(--s-3);
+}
+.mb-quant + .mb-quant { border-top: 1px solid var(--border); }
+.mb-quant.recommended { background: var(--accent-dim); }
+.mb-quant-name { display: flex; align-items: center; gap: var(--s-2); min-width: 0; flex-wrap: wrap; }
+.mb-quant-name code { font: var(--fs-sm) var(--code); color: var(--text); overflow-wrap: anywhere; }
+.mb-quant-size { font: var(--fs-sm) var(--ui); color: var(--text-2); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.mb-quant-action { display: flex; justify-content: flex-end; }
+.mb-rec { font: 600 var(--fs-xs) var(--ui); color: var(--on-accent); background: var(--accent); padding: 2px 7px; border-radius: var(--r-pill); }
+.mb-footnote { display: flex; gap: 6px; align-items: flex-start; margin: var(--s-3) 0 0; font-size: var(--fs-xs); color: var(--text-dim); line-height: 1.5; }
+.mb-footnote .ico { flex: none; margin-top: 1px; }
+
+.mb-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px;
+  padding: 0 var(--s-3); border-radius: var(--r-control); cursor: pointer; white-space: nowrap;
+  font: 500 var(--fs-sm) var(--ui); color: var(--text); background: var(--surface);
+  border: 1px solid var(--border);
+  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), opacity var(--t-fast) var(--ease);
+}
+.mb-btn:hover { border-color: var(--border-h); background: var(--accent-dim); }
+.mb-btn.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+.mb-btn.primary:hover { opacity: .88; background: var(--accent); }
+.mb-btn .ico { width: 14px; height: 14px; }
+.mb-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mb-state-pill { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: var(--r-pill); font: 500 var(--fs-xs) var(--ui); white-space: nowrap; }
+.mb-state-pill.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.mb-state-pill .ico { width: 13px; height: 13px; }
+.mb-inline-progress {
+  position: relative; width: 116px; height: 28px; border-radius: var(--r-control); overflow: hidden;
+  background: var(--surface-2); border: 1px solid var(--border-h);
+}
+.mb-inline-progress i { position: absolute; inset: 0 auto 0 0; background: var(--accent-glow); transition: width .5s var(--ease); }
+.mb-inline-progress b { position: relative; display: flex; height: 100%; align-items: center; justify-content: center; font: 500 var(--fs-xs) var(--ui); color: var(--accent); font-variant-numeric: tabular-nums; }
+
+.mb-intro { max-width: 440px; margin: clamp(var(--s-4), 6vh, var(--s-7)) auto 0; text-align: center; color: var(--text-2); }
+.mb-intro h3 { margin: var(--s-3) 0 var(--s-2); font: 600 var(--fs-lg) var(--ui); color: var(--text); letter-spacing: -.015em; }
+.mb-intro p { margin: 0 0 var(--s-4); font: var(--fs-sm)/1.6 var(--reading); }
+.mb-intro-mark {
+  width: 48px; height: 48px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: var(--r-card); background: var(--accent-dim); color: var(--accent); border: 1px solid var(--border-h);
+}
+.mb-intro-mark .ico { width: 24px; height: 24px; }
+.mb-tips { list-style: none; margin: 0; padding: 0; text-align: left; display: flex; flex-direction: column; gap: var(--s-2); }
+.mb-tips li {
+  position: relative; padding: 10px var(--s-3) 10px 34px; border-radius: var(--r-control);
+  background: var(--elev-4); border: 1px solid var(--border); font: var(--fs-xs)/1.5 var(--reading);
+}
+.mb-tips li::before { content: ''; position: absolute; left: 14px; top: 16px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.mb-tips strong, .mb-tips code { color: var(--text); }
+.mb-tips code { font-family: var(--code); }
+
+.mb-empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s-2); padding: var(--s-7) var(--s-4); color: var(--text-dim); }
+.mb-empty strong { color: var(--text); font: 600 var(--fs-sm) var(--ui); }
+.mb-empty p { margin: 0; max-width: 34ch; font-size: var(--fs-xs); line-height: 1.55; }
+.mb-empty a { color: var(--accent); }
+.mb-empty-icon { width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; border-radius: var(--r-card); background: var(--surface-2); color: var(--text-2); margin-bottom: var(--s-1); }
+.mb-empty .btn-ghost, .mb-empty .btn-primary { margin-top: var(--s-2); display: inline-flex; align-items: center; gap: 6px; }
+
+.mb-skel { pointer-events: none; }
+.mb-skel .mb-avatar { background: var(--surface-2); box-shadow: none; }
+.mb-skel-lines { flex: 1; display: flex; flex-direction: column; gap: 8px; padding-top: 4px; }
+.mb-skel-lines i { display: block; height: 10px; border-radius: 5px; background: linear-gradient(90deg, var(--surface-2), var(--surface), var(--surface-2)); background-size: 200% 100%; animation: mbShimmer 1.4s linear infinite; }
+.mb-skel-lines i:first-child { width: 58%; }
+.mb-skel-lines i:last-child { width: 36%; }
+@keyframes mbShimmer { to { background-position: -200% 0; } }
+
+.mb-downloads { border-top: 1px solid var(--border); background: var(--elev-3); padding: var(--s-2) var(--s-5) var(--s-3); max-height: 190px; overflow-y: auto; }
+.mb-dl-head { font: 600 var(--fs-xs) var(--ui); color: var(--text-2); padding: var(--s-1) 0 var(--s-2); }
+.mb-dl { padding: var(--s-2) 0; }
+.mb-dl + .mb-dl { border-top: 1px solid var(--border); }
+.mb-dl-top { display: flex; align-items: center; gap: var(--s-3); min-height: 32px; }
+.mb-dl-name { font: 500 var(--fs-sm) var(--ui); color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+.mb-dl-meta { flex: 1; min-width: 0; font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mb-dl-error .mb-dl-meta { color: var(--hot); white-space: normal; }
+.mb-dl-done .mb-dl-meta { color: var(--ok); }
+.mb-dl-actions { display: flex; align-items: center; gap: var(--s-1); flex: none; }
+.mb-dl-x { width: 32px; height: 32px; color: var(--text-dim); }
+.mb-bar { position: relative; height: 4px; margin-top: 6px; border-radius: 2px; background: var(--surface-2); overflow: hidden; }
+.mb-bar i { position: absolute; inset: 0 auto 0 0; border-radius: 2px; background: var(--accent); transition: width .5s var(--ease); }
+.mb-bar.indeterminate i { width: 30% !important; animation: mbSlide 1.2s var(--ease) infinite; }
+@keyframes mbSlide { from { left: -30%; } to { left: 100%; } }
+
+.mb-toast {
+  position: absolute; left: 50%; bottom: var(--s-4); transform: translate(-50%, 12px); opacity: 0; pointer-events: none;
+  padding: 10px var(--s-4); border-radius: var(--r-pill); background: var(--text); color: var(--bg);
+  font: 500 var(--fs-sm) var(--ui); box-shadow: var(--e-3); max-width: calc(100% - var(--s-6)); text-align: center;
+  transition: opacity var(--t-slow) var(--ease-out), transform var(--t-slow) var(--ease-out);
+}
+.mb-toast.show { opacity: 1; transform: translate(-50%, 0); }
+.mb-toast.err { background: var(--hot); color: var(--on-hot); }
+
+.mm-sep { height: 1px; background: var(--border); margin: var(--s-1) var(--s-1); }
+.mm-browse { color: var(--accent) !important; }
+.mm-browse .mm-tick { color: var(--accent); }
+.sidebar-pull-badge {
+  margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--r-pill);
+  background: var(--accent); color: var(--on-accent); font: 600 var(--fs-xs)/18px var(--ui); text-align: center;
+  animation: pulse 1.6s var(--ease) infinite;
+}
+
+@media (max-width: 860px) {
+  .mb-head { flex-wrap: wrap; }
+  .mb-tabs { order: 3; margin-left: 0; width: 100%; justify-content: stretch; }
+  .mb-tab { flex: 1; justify-content: center; }
+  #modelsClose { margin-left: auto; }
+}
+@media (max-width: 760px) {
+  .mb-card { width: calc(100vw - 16px); height: calc(100dvh - 16px); }
+  .mb-head, .mb-toolbar, .mb-downloads { padding-inline: var(--s-3); }
+  .mb-body { grid-template-columns: 1fr; position: relative; }
+  .mb-list { border-right: 0; }
+  .mb-detail { position: absolute; inset: 0; z-index: 1; transform: translateX(100%); visibility: hidden; transition: transform var(--t-slow) var(--ease-out), visibility 0s linear var(--t-slow); background: var(--bg); padding: var(--s-4); }
+  .mb-card.mb-show-detail .mb-detail { visibility: visible; transition: transform var(--t-slow) var(--ease-out); }
+  .mb-card.mb-show-detail .mb-detail { transform: none; }
+  .mb-back { display: inline-flex; }
+  .mb-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mb-quant { grid-template-columns: minmax(0, 1fr) auto; }
+  .mb-quant-action { grid-column: 1 / -1; justify-content: stretch; }
+  .mb-quant-action > * { flex: 1; }
+  .mb-row-stats { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mb-skel-lines i, .mb-bar.indeterminate i, .sidebar-pull-badge { animation: none; }
+  .mb-detail, .mb-toast, .mb-bar i, .mb-inline-progress i { transition: none; }
 }

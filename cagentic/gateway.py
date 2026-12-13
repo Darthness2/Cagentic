@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 from . import (
     command_utils,
     inbox,
+    model_hub,
     permissions,
     personal_os,
     proactive,
@@ -435,6 +436,10 @@ class Gateway:
         # Simple in-memory rate limit for the email-verification endpoint:
         # list of monotonic timestamps of recent sends.
         self._turn_lock = threading.Lock()
+        # Held while a scheduled routine runs; separate from the turn lock so a
+        # routine never makes chat answer "still working" (see
+        # _run_proactive_routine), but still visible to is_busy.
+        self._routine_lock = threading.Lock()
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
         self._thread_context = threading.local()
@@ -445,6 +450,12 @@ class Gateway:
             config,
             browser_connected=self._browser_connected,
             on_routine=self._run_proactive_routine,
+        )
+        # Model downloads (the model browser). They run on their own threads so
+        # a pull survives the dialog — and the browser tab — that started it.
+        self.pulls = model_hub.PullManager(
+            lambda: _build_client(self.config, "ollama"),
+            on_change=self._refresh_model_list,
         )
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
@@ -1010,7 +1021,11 @@ class Gateway:
         a request. Non-blocking and best-effort: a false negative costs at most
         one dropped reply, and the reloader re-checks every second anyway.
         """
-        if self._turn_lock.locked():
+        if self._turn_lock.locked() or self._routine_lock.locked():
+            return True
+        # A re-exec would kill a model download mid-stream. Ollama keeps the
+        # layers, but the user would see their progress bar silently vanish.
+        if self.pulls.active():
             return True
         with self._actors_lock:
             actors = list(self._actors.values())
@@ -1516,32 +1531,40 @@ class Gateway:
 
     # -- personal OS --------------------------------------------------------
 
-    def _run_proactive_routine(self, routine: dict) -> str:
-        """Run isolated proactive inference without touching chat history."""
-        if not self._turn_lock.acquire(blocking=False):
-            return routines.fallback_output(routine)
+    def _run_proactive_routine(self, routine: dict) -> str | None:
+        """Run one due routine as an unattended agent turn (routine_agent.py).
+
+        Returns None to defer: while a chat turn is running the routine waits
+        for the next monitor tick instead of competing with it for the model.
+        It used to take the turn lock and, when that was busy, record the
+        canned fallback as the day's run — so chatting at 8:00 silently cost
+        you the morning plan. It no longer holds the turn lock either: a
+        routine that can call tools takes long enough that the user's next
+        message would have bounced off "still working" for the whole run.
+        """
+        if self._turn_lock.locked():
+            return None
+        if not self._routine_lock.acquire(blocking=False):
+            return None
         try:
-            result = self.agent.client.chat(
-                model=self.agent.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are Cagentic's proactive personal-OS planner. "
-                            "Use only the supplied local context, be concise, and propose concrete actions."
-                        ),
-                    },
-                    {"role": "user", "content": routines.build_prompt(routine)},
-                ],
-                tools=None,
-                options={"temperature": 0.2},
+            from . import routine_agent, subagent
+
+            run = routine_agent.run_routine(
+                routines.build_prompt(routine),
+                # Its own client where the shared one is not thread-safe (the
+                # cloud clients' requests.Session) — a chat may start mid-run.
+                client=subagent._client_for(self.engine, None),
+                model=self.engine.model,
+                config=self.config,
+                workspace=self._default_workspace,
+                home=self.engine.state.home,
+                tools_enabled=self.engine.state.tools_enabled,
+                permission_rules=self.engine.state.permission_rules,
             )
-            return _clean(str(result.get("content") or "")) or routines.fallback_output(routine)
-        except Exception:
-            _log.warning("proactive routine model call failed; using fallback", exc_info=True)
-            return routines.fallback_output(routine)
+            run.text = _clean(run.text)
+            return run.render()
         finally:
-            self._turn_lock.release()
+            self._routine_lock.release()
 
     # -- settings -----------------------------------------------------------
 
@@ -1585,6 +1608,85 @@ class Gateway:
             ),
             "system_prompt": self._user_system_prompt or "",
         }
+
+    # -- model browser --------------------------------------------------------
+
+    def _refresh_model_list(self) -> None:
+        """Re-ask every provider for its models, so a fresh download shows up."""
+        _all_models(self.config, max_age=0)
+
+    def installed_models(self) -> dict:
+        """Ollama's installed models with size and quantization, for the browser."""
+        from .ollama_client import OllamaError
+
+        try:
+            client = _build_client(self.config, "ollama")
+            raw = client.list_models_detailed()
+        except (OllamaError, RuntimeError) as exc:
+            return {
+                "available": False,
+                "reason": str(exc),
+                "models": [],
+                "active": self._model_spec,
+            }
+        models = []
+        for m in raw:
+            raw_details = m.get("details")
+            details: dict = raw_details if isinstance(raw_details, dict) else {}
+            name = str(m.get("name"))
+            models.append(
+                {
+                    "name": name,
+                    "size": int(m.get("size") or 0),
+                    "modified": m.get("modified_at") or "",
+                    "family": details.get("family") or "",
+                    "params": details.get("parameter_size") or "",
+                    "quant": details.get("quantization_level") or "",
+                    "format": details.get("format") or "",
+                    "source": "huggingface"
+                    if name.startswith(("hf.co/", "huggingface.co/"))
+                    else "ollama",
+                }
+            )
+        models.sort(key=lambda x: x["modified"], reverse=True)
+        return {"available": True, "models": models, "active": self._model_spec}
+
+    def hub_search(self, query: str, sort: str) -> dict:
+        try:
+            return {"results": model_hub.search_hf(query, sort)}
+        except model_hub.HubError as exc:
+            return {"error": str(exc), "results": []}
+
+    def hub_files(self, repo: str) -> dict:
+        try:
+            return model_hub.hf_files(repo)
+        except model_hub.HubError as exc:
+            return {"error": str(exc), "quants": []}
+
+    def library_search(self, query: str) -> dict:
+        return {"results": model_hub.search_library(query)}
+
+    def start_pull(self, model: str, label: str = "") -> tuple[dict, int]:
+        try:
+            entry = self.pulls.start(model, label)
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
+        return {"pull": entry, "pulls": self.pulls.list()}, 200
+
+    def delete_local_model(self, model: str) -> tuple[dict, int]:
+        from .ollama_client import OllamaError
+
+        model = (model or "").strip()
+        if not model_hub.valid_model_name(model):
+            return {"error": "That isn't a valid model name."}, 400
+        if model == self._model_spec:
+            return {"error": "That model is in use. Switch to another model first."}, 409
+        try:
+            _build_client(self.config, "ollama").delete_model(model)
+        except (OllamaError, RuntimeError) as exc:
+            return {"error": str(exc)}, 502
+        self._refresh_model_list()
+        return {**self.installed_models(), "settings": self.get_settings()}, 200
 
     # -- pairing ------------------------------------------------------------
 
@@ -3051,6 +3153,19 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(self._gw().browse_workspace((qs.get("path") or [""])[0]))
             except WorkspaceError as exc:
                 self._json({"error": str(exc)}, status=exc.status)
+        elif path == "/api/models/installed":
+            self._json(self._gw().installed_models())
+        elif path == "/api/models/pulls":
+            self._json({"pulls": self._gw().pulls.list()})
+        elif path == "/api/models/library":
+            qs = parse_qs(urlparse(self.path).query)
+            self._json(self._gw().library_search((qs.get("q") or [""])[0]))
+        elif path == "/api/models/hf/search":
+            qs = parse_qs(urlparse(self.path).query)
+            self._json(self._gw().hub_search((qs.get("q") or [""])[0], (qs.get("sort") or [""])[0]))
+        elif path == "/api/models/hf/files":
+            qs = parse_qs(urlparse(self.path).query)
+            self._json(self._gw().hub_files((qs.get("repo") or [""])[0]))
         elif path == "/api/github/user":
             self._json(self._gw().github_user())
         elif path == "/api/github/repos":
@@ -3274,6 +3389,28 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             result = gw.update_settings(self._body())
             self._json(result, status=400 if result.get("error") else 200)
+            return
+        if path == "/api/models/pull":
+            data = self._body()
+            result, status = self._gw().start_pull(
+                str(data.get("model") or ""), str(data.get("label") or "")
+            )
+            self._json(result, status=status)
+            return
+        if path == "/api/models/pull/cancel":
+            data = self._body()
+            self._gw().pulls.cancel(str(data.get("model") or ""))
+            self._json({"pulls": self._gw().pulls.list()})
+            return
+        if path == "/api/models/pull/dismiss":
+            data = self._body()
+            self._gw().pulls.dismiss(str(data.get("model") or ""))
+            self._json({"pulls": self._gw().pulls.list()})
+            return
+        if path == "/api/models/delete":
+            data = self._body()
+            result, status = self._gw().delete_local_model(str(data.get("model") or ""))
+            self._json(result, status=status)
             return
         if path == "/api/model":
             self._json(gw.set_model(str(self._body().get("model", ""))))

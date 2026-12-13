@@ -11,16 +11,14 @@ from cagentic import ui
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = ROOT / "cagentic" / "gateway_assets"
 EXTENSION = ROOT / "extension"
-IOS = ROOT / "iOS" / "Cagentic"
 
 
-def test_gateway_uses_the_cli_inspired_terminal_palette() -> None:
+def test_gateway_uses_the_black_and_white_palette() -> None:
     gateway = (GATEWAY / "app.css").read_text(encoding="utf-8")
 
     for dark, light in (
-        ("#0a0c10", "#f7f9fb"),
-        ("#7cc4ff", "#0969da"),
-        ("#e7edf4", "#111820"),
+        ("#000000", "#ffffff"),
+        ("#ededed", "#171717"),
     ):
         assert dark in gateway and light in gateway
 
@@ -38,25 +36,22 @@ def test_gateway_and_extension_share_semantic_state_colors() -> None:
         assert dark in extension and light in extension
 
 
-def test_gateway_extension_and_ios_share_the_product_palette() -> None:
+def test_gateway_and_extension_share_the_product_palette() -> None:
     gateway = (GATEWAY / "app.css").read_text(encoding="utf-8").lower()
     extension = (EXTENSION / "theme.css").read_text(encoding="utf-8").lower()
-    ios = (IOS / "DesignSystem" / "CagenticTheme.swift").read_text(encoding="utf-8").lower()
 
     for dark, light in (
-        ("#0a0c10", "#f7f9fb"),
-        ("#7cc4ff", "#0969da"),
-        ("#e7edf4", "#111820"),
-        ("#b9c2ce", "#46515d"),
-        ("#8f9baa", "#596675"),
-        ("#27313c", "#d0d7de"),
+        ("#000000", "#ffffff"),
+        ("#ededed", "#171717"),
+        ("#a1a1a1", "#4d4d4d"),
+        ("#8f8f8f", "#666666"),
+        ("#2e2e2e", "#e5e5e5"),
     ):
         assert dark in gateway and light in gateway
         assert dark in extension and light in extension
-        assert dark.removeprefix("#") in ios and light.removeprefix("#") in ios
 
     background = (EXTENSION / "background.js").read_text(encoding="utf-8").lower()
-    assert 'const cag_accent = "#7cc4ff"' in background
+    assert 'const cag_accent = "#ededed"' in background
 
 
 def test_extension_shells_use_one_flat_brand_system() -> None:
@@ -76,6 +71,30 @@ def test_extension_shells_use_one_flat_brand_system() -> None:
         assert "letter-spacing:" not in shell
 
 
+def test_the_brand_has_no_hue_of_its_own() -> None:
+    # The cool blue the product wore before the black and white rebrand. A leftover copy is one
+    # blue button on one screen, which is exactly the kind of thing nobody opens to check.
+    blues = ("#7cc4ff", "#0969da", "124,196,255", "124, 196, 255", "9,105,218", "9, 105, 218")
+    paths = (
+        GATEWAY / "app.css",
+        GATEWAY / "favicon.svg",
+        ROOT / "cagentic" / "desktop_assets" / "splash.html",
+        ROOT / "cagentic" / "personal_os.py",
+        ROOT / "cagentic" / "projects.py",
+        ROOT / "cagentic" / "prompt.py",
+        EXTENSION / "background.js",
+        EXTENSION / "icons" / "cagentic-mark.svg",
+        EXTENSION / "popup.html",
+        EXTENSION / "sidepanel.html",
+        EXTENSION / "theme.css",
+        ROOT / "design-system" / "brand" / "make-icons.py",
+        ROOT / "design-system" / "cagentic-gateway" / "MASTER.md",
+    )
+    for path in paths:
+        content = path.read_text(encoding="utf-8").lower()
+        assert all(value not in content for value in blues), path
+
+
 def test_legacy_warm_accents_are_gone_from_product_surfaces() -> None:
     paths = (
         ROOT / "cagentic" / "gateway.py",
@@ -89,7 +108,6 @@ def test_legacy_warm_accents_are_gone_from_product_surfaces() -> None:
         EXTENSION / "popup.html",
         EXTENSION / "sidepanel.html",
         EXTENSION / "theme.css",
-        IOS / "DesignSystem" / "CagenticTheme.swift",
         ROOT / "design-system" / "brand" / "make-icons.py",
     )
     legacy = (
@@ -112,9 +130,11 @@ def test_legacy_warm_accents_are_gone_from_product_surfaces() -> None:
 
 
 def test_cli_palette_is_the_terminal_mapping_of_the_product_roles() -> None:
-    assert ui.ACCENT == "\033[38;5;117m"
-    assert ui.ACCENT_BRIGHT == "\033[38;5;153m"
-    assert ui.STRUCTURE == "\033[38;5;67m"
+    # Weight, not hue: the accent is the terminal's own foreground set bold, so it survives a
+    # light terminal where a fixed white would disappear.
+    assert ui.ACCENT == "\033[1;39m"
+    assert ui.ACCENT_BRIGHT == "\033[1;97m"
+    assert ui.STRUCTURE == "\033[38;5;240m"
     assert ui.PRIMARY_TEXT == "\033[38;5;255m"
     assert ui.SECONDARY_TEXT == "\033[38;5;248m"
     assert ui.TERTIARY_TEXT == "\033[38;5;245m"

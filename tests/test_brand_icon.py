@@ -1,6 +1,6 @@
 """The brand mark, and the one definition every copy of it comes from.
 
-The mark appears on six surfaces: the iOS app icon and its in-app shape, the gateway's inline
+The mark appears on the gateway's inline
 symbol and favicon, and the browser extension's toolbar icons and shells. They are generated from
 `design-system/brand/make-icons.py` rather than drawn one at a time — the icon this one replaced
 had drifted into two Swift generators and three hand-pasted copies of its path.
@@ -22,8 +22,9 @@ GATEWAY_ASSETS = ROOT / "cagentic" / "gateway_assets"
 EXTENSION = ROOT / "extension"
 GENERATOR = ROOT / "design-system" / "brand" / "make-icons.py"
 
-LIGHT_BACKGROUND, LIGHT_MARK = "#F7F9FB", "#0969DA"
-DARK_BACKGROUND, DARK_MARK = "#0A0C10", "#7CC4FF"
+# Black and white only: the brand has no hue of its own.
+LIGHT_BACKGROUND, LIGHT_MARK = "#FFFFFF", "#000000"
+DARK_BACKGROUND, DARK_MARK = "#000000", "#FFFFFF"
 
 
 def canonical_path() -> str:
@@ -31,7 +32,8 @@ def canonical_path() -> str:
 
     Read from a committed artifact rather than by running the generator, which needs Pillow —
     a tool dependency, not a project one. What matters here is that every surface carries the
-    same path; `BrandMarkTests` on the iOS side is what ties the geometry back to the generator.
+    same path. (The iOS app's `BrandMarkTests` tied the geometry back to the generator; that app
+    is shelved off main.)
     """
     svg = (GATEWAY_ASSETS / "favicon-dark.svg").read_text(encoding="utf-8")
     match = re.search(r'\sd="(M[^"]+)"', svg)
@@ -52,6 +54,7 @@ def test_every_surface_draws_the_same_mark(mark_path: str) -> None:
         EXTENSION / "icons" / "cagentic-mark.svg",
         EXTENSION / "popup.html",
         EXTENSION / "sidepanel.html",
+        ROOT / "cagentic" / "desktop_assets" / "splash.html",
     ]
     missing = [
         str(path.relative_to(ROOT))

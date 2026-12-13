@@ -1,0 +1,1041 @@
+"""Cagentic as a desktop app: the gateway's own UI in a native window.
+
+The window is the operating system's webview (WebView2 on Windows, WKWebView on macOS, GTK or Qt
+on Linux) through pywebview, pointed at a gateway this process starts for itself. That is the
+whole trade: no second UI codebase to keep in step — Electron and Tauri were both ruled out for
+exactly that — and the window, the browser tab and the Chrome extension stay three views of one
+gateway. pywebview is an optional extra (`pip install cagentic[desktop]`), so the core install
+keeps its four dependencies; the Windows build bundles it.
+
+What the shell adds on top of the gateway is the part a browser tab can't do:
+
+- a branded first screen the instant the window opens, while the runtime boots behind it;
+- first-run setup in that screen: start Ollama if it is installed but not running, point at the
+  download if it isn't, and fetch a starter model when there are none — so someone who has never
+  seen a terminal gets from double-click to a chat;
+- one instance: launching it again brings the existing window forward instead of starting a
+  second gateway;
+- native chrome that follows the app's theme (the Windows title bar goes dark with it), the
+  window's size and place remembered between launches, and a log file in place of the console a
+  windowed build doesn't have.
+
+Closing the window stops its gateway. Someone who wants the gateway always on — for the extension
+with the window closed — has `cagentic --install-service` for that, unchanged.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from . import __version__, config, desktop_background
+
+_log = logging.getLogger("cagentic.desktop")
+
+APP_ID = "Cagentic.Desktop"
+OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
+WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2/"
+
+# The page's two backgrounds, so neither the native window nor the title bar flashes a colour the
+# app never uses while the first paint is on its way. Same values as app.css --bg.
+BACKGROUND = {"dark": "#000000", "light": "#ffffff"}
+
+
+# --------------------------------------------------------------------------- starter models --
+
+
+@dataclass(frozen=True)
+class StarterModel:
+    id: str
+    name: str
+    blurb: str
+    size: str
+    min_ram_gb: int
+
+
+# Two, because the choice that matters on first run is size against capability and more options
+# would only hide that. Both call tools natively, which the agent loop leans on; a model that
+# can't would fall back to the text protocol and feel worse than it is. Anything else is a
+# download away from the model menu once the app is open.
+STARTER_MODELS = (
+    StarterModel(
+        "qwen3:8b",
+        "Qwen 3 · 8B",
+        "Sharper reasoning and tool use. Best with 16 GB of memory.",
+        "5.2 GB",
+        16,
+    ),
+    StarterModel(
+        "llama3.2",
+        "Llama 3.2 · 3B",
+        "Quick and light. Runs well on almost any recent computer.",
+        "2.0 GB",
+        0,
+    ),
+)
+
+# When models are installed but none is configured, the first of these families present wins.
+# Ordered by how well they drive the agent loop, not by size.
+_PREFERRED_FAMILIES = ("qwen3", "qwen2.5", "llama3.3", "llama3.2", "llama3.1", "mistral", "gemma3")
+
+
+def total_memory_gb() -> float | None:
+    """Physical memory, to order the starter models. None when it can't be read."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatus()
+            status.dwLength = ctypes.sizeof(_MemoryStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
+                return status.ullTotalPhys / 1024**3
+            return None
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        return pages * page_size / 1024**3
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def starter_models(memory_gb: float | None) -> list[StarterModel]:
+    """The starter models, the one this machine can run comfortably first."""
+    models = list(STARTER_MODELS)
+    if memory_gb is None or memory_gb < STARTER_MODELS[0].min_ram_gb:
+        models.sort(key=lambda m: m.min_ram_gb)
+    return models
+
+
+def pick_installed_model(names: list[str]) -> str | None:
+    """A sensible default from what Ollama already has, or None if nothing can chat."""
+    # Embedding models answer /api/tags like any other and can't hold a conversation.
+    chat = [n for n in names if "embed" not in n.lower()]
+    for family in _PREFERRED_FAMILIES:
+        for name in chat:
+            if name.lower().split("/")[-1].startswith(family):
+                return name
+    return chat[0] if chat else None
+
+
+# ------------------------------------------------------------------------------ ollama ------
+
+
+def _is_local_host(host: str) -> bool:
+    from urllib.parse import urlparse
+
+    hostname = (urlparse(host if "://" in host else f"http://{host}").hostname or "").lower()
+    return hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "")
+
+
+def ollama_launch_command() -> list[str] | None:
+    """How to start an installed-but-idle Ollama, or None if it isn't installed.
+
+    The desktop app is preferred over a bare `ollama serve` where there is one: it is what the
+    person installed, it puts Ollama in the tray where they expect it, and it keeps running
+    after Cagentic closes the way it would have if they had started it themselves.
+    """
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA", "")
+        app = Path(local) / "Programs" / "Ollama" / "ollama app.exe"
+        if local and app.is_file():
+            return [str(app)]
+    elif sys.platform == "darwin":
+        if Path("/Applications/Ollama.app").is_dir():
+            return ["open", "-g", "-a", "Ollama"]
+    binary = shutil.which("ollama")
+    return [binary, "serve"] if binary else None
+
+
+def start_ollama(command: list[str]) -> bool:
+    """Start Ollama detached from this process, so closing Cagentic leaves it running."""
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        flags = 0
+        for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+            flags |= getattr(subprocess, name, 0)
+        kwargs["creationflags"] = flags
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(command, **kwargs)  # noqa: S603 - a fixed, located binary
+        return True
+    except OSError:
+        _log.warning("could not start Ollama with %s", command, exc_info=True)
+        return False
+
+
+class PullCancelled(Exception):
+    pass
+
+
+def pull_model(
+    host: str,
+    model: str,
+    on_progress: Callable[[dict], None],
+    cancelled: threading.Event,
+) -> None:
+    """Download a model through Ollama's /api/pull, reporting combined progress.
+
+    Ollama streams one line per layer update; the totals here add the layers up, so the bar
+    describes the whole download rather than restarting at every layer.
+    """
+    import requests
+
+    layers: dict[str, tuple[int, int]] = {}
+    started = time.monotonic()
+    with requests.post(
+        f"{host.rstrip('/')}/api/pull",
+        json={"model": model, "stream": True},
+        stream=True,
+        timeout=(10, 120),
+    ) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if cancelled.is_set():
+                raise PullCancelled()
+            if not line:
+                continue
+            event = json.loads(line)
+            if event.get("error"):
+                raise RuntimeError(str(event["error"]))
+            digest = event.get("digest")
+            if digest and event.get("total"):
+                layers[digest] = (int(event.get("completed") or 0), int(event["total"]))
+            completed = sum(done for done, _ in layers.values())
+            total = sum(size for _, size in layers.values())
+            elapsed = max(time.monotonic() - started, 0.001)
+            on_progress(
+                {
+                    "status": str(event.get("status") or ""),
+                    "completed": completed,
+                    "total": total,
+                    "rate": completed / elapsed if completed else 0,
+                }
+            )
+            if event.get("status") == "success":
+                return
+    raise RuntimeError("the download ended before Ollama reported success")
+
+
+# ------------------------------------------------------------------- preferences & theme ----
+
+
+def _desktop_dir() -> Path:
+    path = config.config_dir() / "desktop"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def load_prefs() -> dict:
+    try:
+        data = json.loads((_desktop_dir() / "window.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_prefs(prefs: dict) -> None:
+    try:
+        path = _desktop_dir() / "window.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        _log.debug("could not save window preferences", exc_info=True)
+
+
+def os_prefers_dark() -> bool:
+    """The operating system's light/dark setting. Dark when it can't be read: it is the brand's."""
+    try:
+        if sys.platform == "win32":
+            import winreg
+
+            key = winreg.OpenKey(  # type: ignore[attr-defined]
+                winreg.HKEY_CURRENT_USER,  # type: ignore[attr-defined]
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            )
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")  # type: ignore[attr-defined]
+            return int(value) == 0
+        if sys.platform == "darwin":
+            out = subprocess.run(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            return "dark" in out.stdout.lower()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return True
+
+
+def resolve_theme(prefs: dict) -> str:
+    """The theme the window opens in: the one last seen in the app, else the OS's."""
+    seen = prefs.get("theme")
+    if seen in ("dark", "light"):
+        return seen
+    return "dark" if os_prefers_dark() else "light"
+
+
+def apply_windows_chrome(hwnd: int, dark: bool) -> None:
+    """Match the Windows title bar to the page: dark mode, and on Windows 11 the exact colour.
+
+    Both attributes are best-effort — Windows 10 knows only the first, older builds neither —
+    and a failure leaves the stock title bar, which is still correct, just not seamless.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        import ctypes
+
+        dwm = ctypes.windll.dwmapi
+        use_dark = ctypes.c_int(1 if dark else 0)
+        dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(use_dark), ctypes.sizeof(use_dark))
+        hex_colour = BACKGROUND["dark" if dark else "light"].lstrip("#")
+        r, g, b = (int(hex_colour[i : i + 2], 16) for i in (0, 2, 4))
+        caption = ctypes.c_int(r | (g << 8) | (b << 16))  # COLORREF is 0x00BBGGRR
+        dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption), ctypes.sizeof(caption))
+        text = ctypes.c_int(0x00F6F2EE if dark else 0x00181108)
+        dwm.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text), ctypes.sizeof(text))
+    except (AttributeError, OSError, ValueError):
+        _log.debug("could not theme the title bar", exc_info=True)
+
+
+# ---------------------------------------------------------------------- single instance -----
+
+
+class SingleInstance:
+    """One window per user. A second launch asks the first to come forward, then exits.
+
+    The running instance listens on an ephemeral loopback port and writes that port, with a
+    random key, to a file only this user can read. A fixed port would collide with whatever
+    else picked the same number; the key means nothing else on the machine can poke the window.
+    """
+
+    def __init__(self, on_show: Callable[[], None]) -> None:
+        self._on_show = on_show
+        self._path = _desktop_dir() / "instance.json"
+        self._server: socket.socket | None = None
+        self._key = secrets.token_hex(16)
+
+    def signal_existing_quietly(self) -> bool:
+        """True if another instance is running, without asking it to show its window."""
+        return self._send("ping")
+
+    def signal_existing(self) -> bool:
+        """True if another instance answered and was asked to show itself."""
+        return self._send("show")
+
+    def _send(self, verb: str) -> bool:
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            port, key = int(data["port"]), str(data["key"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0) as conn:
+                conn.sendall(f"{key} {verb}\n".encode())
+                conn.settimeout(2.0)
+                return conn.recv(16).strip() == b"ok"
+        except OSError:
+            return False  # stale file from a crash: this launch takes over
+
+    def claim(self) -> None:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.bind(("127.0.0.1", 0))
+        server.listen(4)
+        self._server = server
+        port = server.getsockname()[1]
+        try:
+            self._path.write_text(json.dumps({"port": port, "key": self._key}), encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(self._path, 0o600)
+        except OSError:
+            _log.warning("could not record the running instance", exc_info=True)
+        threading.Thread(target=self._serve, name="cagentic-instance", daemon=True).start()
+
+    def _serve(self) -> None:
+        server = self._server
+        while server is not None:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.settimeout(2.0)
+                    line = conn.recv(128).decode("utf-8", "replace").strip()
+                    if line == f"{self._key} ping":
+                        conn.sendall(b"ok\n")
+                    elif line == f"{self._key} show":
+                        conn.sendall(b"ok\n")
+                        self._on_show()
+                except OSError:
+                    pass
+
+    def release(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.close()
+            except OSError:
+                pass
+            self._server = None
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if data.get("key") == self._key:
+                self._path.unlink()
+        except (OSError, ValueError):
+            pass
+
+
+# ------------------------------------------------------------------------------ logging -----
+
+
+def setup_logging() -> Path:
+    """Send everything to a log file; a windowed build has no console to print to.
+
+    stdout and stderr are pointed at it too when they are missing (pythonw, a frozen windowed
+    exe) — the runtime's terminal messages would otherwise raise on the first write.
+    """
+    log_dir = config.config_dir() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    path = log_dir / "desktop.log"
+    try:
+        if path.exists() and path.stat().st_size > 2 * 1024 * 1024:
+            os.replace(path, path.with_suffix(".log.1"))
+    except OSError:
+        pass
+    stream = open(path, "a", encoding="utf-8", errors="replace", buffering=1)  # noqa: SIM115
+    if sys.stdout is None or not getattr(sys.stdout, "isatty", lambda: False)():
+        sys.stdout = stream
+    if sys.stderr is None or not getattr(sys.stderr, "isatty", lambda: False)():
+        sys.stderr = stream
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root = logging.getLogger()
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    _log.info("Cagentic desktop %s starting (python %s)", __version__, sys.version.split()[0])
+    return path
+
+
+def _asset_path(name: str) -> Path:
+    """A file under desktop_assets, on disk — the splash is loaded by file URL."""
+    from importlib.resources import files
+
+    return Path(str(files("cagentic") / "desktop_assets" / name))
+
+
+def window_icon_name() -> str:
+    """The icon file the window should be given on this platform."""
+    return "cagentic.ico" if sys.platform == "win32" else "cagentic.png"
+
+
+def open_folder(path: Path) -> None:
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except OSError:
+        _log.warning("could not open %s", path, exc_info=True)
+
+
+# ---------------------------------------------------------------------------- the app -------
+
+
+class DesktopApi:
+    """What the window's pages may ask of the shell (exposed as `window.pywebview.api`).
+
+    Deliberately small, and every attribute private: pywebview publishes each public attribute
+    of this object to JavaScript, recursively, so a public reference to the app would hand the
+    page all of it.
+    """
+
+    def __init__(self, app: DesktopApp) -> None:
+        self._app = app
+
+    def retry(self) -> None:
+        self._app.retry()
+
+    def get_ollama(self) -> None:
+        webbrowser.open(OLLAMA_DOWNLOAD_URL)
+
+    def pull_model(self, model: str) -> None:
+        self._app.start_pull(str(model))
+
+    def cancel_pull(self) -> None:
+        self._app.cancel_pull()
+
+    def open_logs(self) -> None:
+        open_folder(self._app.log_path.parent)
+
+    def theme_changed(self, theme: str) -> None:
+        """The app reports its resolved theme so the title bar (and next launch) can follow."""
+        if theme in ("dark", "light"):
+            self._app.set_theme(theme)
+
+
+class DesktopApp:
+    def __init__(self, log_path: Path) -> None:
+        self.log_path = log_path
+        self.prefs = load_prefs()
+        self.theme = resolve_theme(self.prefs)
+        self.window: Any = None
+        self.gateway: Any = None
+        self._stop = threading.Event()
+        self._retry = threading.Event()
+        self._loaded = threading.Event()
+        self._pull_cancel = threading.Event()
+        self._pulling = False
+        self._runtime: threading.Thread | None = None
+        self._runtime_code: int | None = None
+        self._ollama_host = "http://localhost:11434"
+        self._geometry: dict[str, int] = {}
+        self.tray: desktop_background.Tray | None = None
+        self.background = False  # launched at sign-in: no window until something needs one
+        self._quitting = False
+
+    # -- splash ------------------------------------------------------------
+
+    def splash(self, view: str, **fields: Any) -> None:
+        if self.window is None or self.gateway is not None:
+            return
+        self._loaded.wait(10)
+        payload = json.dumps({"view": view, **fields})
+        try:
+            self.window.evaluate_js(f"window.cagenticSplash && cagenticSplash.show({payload})")
+        except Exception:
+            _log.debug("splash update failed", exc_info=True)
+
+    def status(self, text: str) -> None:
+        self.splash("starting", status=text)
+
+    # -- events from the page ----------------------------------------------
+
+    def retry(self) -> None:
+        self._retry.set()
+
+    def set_theme(self, theme: str) -> None:
+        if theme == self.theme and self.prefs.get("theme") == theme:
+            return
+        self.theme = theme
+        self.prefs["theme"] = theme
+        save_prefs(self.prefs)
+        self._apply_chrome()
+
+    def start_pull(self, model: str) -> None:
+        if self._pulling:
+            return
+        allowed = {m.id: m for m in STARTER_MODELS}
+        if model not in allowed:
+            return
+        self._pulling = True
+        self._pull_cancel.clear()
+        threading.Thread(target=self._pull, args=(allowed[model],), daemon=True).start()
+
+    def cancel_pull(self) -> None:
+        self._pull_cancel.set()
+
+    def _pull(self, model: StarterModel) -> None:
+        last = [0.0]
+
+        def progress(p: dict) -> None:
+            now = time.monotonic()
+            if now - last[0] >= 0.15:  # the page needs ~7 updates a second, not hundreds
+                last[0] = now
+                self.splash("pulling", name=model.name, **p)
+
+        self.splash("pulling", name=model.name, completed=0, total=0, status="Connecting…")
+        try:
+            pull_model(self._ollama_host, model.id, progress, self._pull_cancel)
+        except PullCancelled:
+            _log.info("pull of %s cancelled", model.id)
+        except Exception as exc:
+            _log.warning("pull of %s failed", model.id, exc_info=True)
+            self.splash("error", title="The download didn't finish", detail=str(exc))
+            self._pulling = False
+            return
+        self._pulling = False
+        self._retry.set()  # back through preparation, which now finds the model
+
+    # -- window chrome -----------------------------------------------------
+
+    def _hwnd(self) -> int:
+        native = getattr(self.window, "native", None)
+        handle = getattr(native, "Handle", None)
+        try:
+            return int(handle.ToInt64()) if handle is not None else 0
+        except Exception:
+            return 0
+
+    def _apply_chrome(self) -> None:
+        if self.window is not None:
+            apply_windows_chrome(self._hwnd(), self.theme == "dark")
+
+    def on_shown(self) -> None:
+        self._apply_chrome()
+
+    def on_loaded(self) -> None:
+        self._loaded.set()
+
+    def on_resized(self, width: int, height: int) -> None:
+        self._geometry.update(width=int(width), height=int(height))
+
+    def on_moved(self, x: int, y: int) -> None:
+        self._geometry.update(x=int(x), y=int(y))
+
+    def on_closing(self) -> bool:
+        """Closing the window hides it while the tray can bring it back; Quit is in the tray.
+
+        Returning False cancels the close. The hide itself runs on another thread because
+        this handler runs inside WinForms' own closing event.
+        """
+        if self._quitting or self.tray is None or not self.tray.running:
+            return True
+        self._remember_geometry()
+        threading.Thread(target=self._hide, name="cagentic-hide", daemon=True).start()
+        if not self.prefs.get("tray_hint_shown"):
+            # Once, the first time: a window that vanishes without a word reads as a crash.
+            self.prefs["tray_hint_shown"] = True
+            save_prefs(self.prefs)
+            self.tray.notify(
+                "Cagentic is still running, so routines and the browser extension keep "
+                "working. Open or quit it from the tray icon."
+            )
+        return False
+
+    def _hide(self) -> None:
+        try:
+            self.window.hide()
+        except Exception:
+            _log.debug("could not hide the window", exc_info=True)
+
+    def quit(self) -> None:
+        """Quit for real: from the tray menu, which is the only Quit while the tray runs."""
+        self._quitting = True
+        if self.tray is not None:
+            self.tray.stop()
+        try:
+            self.window.destroy()
+        except Exception:
+            _log.debug("window already gone", exc_info=True)
+            self.on_closed()
+
+    def _remember_geometry(self) -> None:
+        if self._geometry:
+            self.prefs.update(self._geometry)
+        save_prefs(self.prefs)
+
+    def on_closed(self) -> None:
+        self._remember_geometry()
+        if self.tray is not None:
+            self.tray.stop()
+        self._pull_cancel.set()
+        self._stop.set()
+        self._retry.set()
+
+    def bring_forward(self) -> None:
+        window = self.window
+        if window is None:
+            return
+        try:
+            window.show()
+            window.restore()
+            # Toggling on-top is the portable way to take focus from the window that has it.
+            window.on_top = True
+            window.on_top = False
+        except Exception:
+            _log.debug("could not bring the window forward", exc_info=True)
+
+    # -- boot --------------------------------------------------------------
+
+    def boot(self) -> None:
+        """Runs on pywebview's worker once the window exists: prepare, then start the runtime."""
+        try:
+            while not self._stop.is_set():
+                model = self._prepare()
+                if model is None and self.background:
+                    # A setup screen is up (Ollama missing, no model); in a sign-in launch
+                    # nobody would see it, so this is the moment the window has to appear.
+                    self.background = False
+                    self.bring_forward()
+                if model is not None:
+                    self._run(model)
+                    if self.gateway is not None or self._stop.is_set():
+                        return
+                self._retry.wait()
+                self._retry.clear()
+        except Exception as exc:  # never leave a frozen splash behind
+            _log.exception("desktop boot failed")
+            self.splash("error", detail=str(exc))
+
+    def _prepare(self) -> str | None:
+        """The model to start with, or None after putting a setup screen up."""
+        from .ollama_client import OllamaClient, OllamaError
+        from .providers import parse_model
+
+        cfg = config.load()
+        configured = os.environ.get("CAGENTIC_MODEL") or cfg.get("model")
+        configured = configured.strip() if isinstance(configured, str) else ""
+        if configured and parse_model(configured)[0] != "ollama":
+            return configured  # a cloud model: nothing local to check
+
+        host = os.environ.get("OLLAMA_HOST") or cfg.get("host") or self._ollama_host
+        client = OllamaClient(str(host))
+        self._ollama_host = client.host
+        self.status("Looking for Ollama…")
+        try:
+            names = client.list_models()
+        except OllamaError:
+            names = None
+            command = ollama_launch_command() if _is_local_host(client.host) else None
+            if command and start_ollama(command):
+                self.status("Starting Ollama…")
+                deadline = time.monotonic() + 25
+                while names is None and time.monotonic() < deadline and not self._stop.is_set():
+                    time.sleep(1.0)
+                    try:
+                        names = client.list_models()
+                    except OllamaError:
+                        names = None
+            if names is None:
+                self._show_ollama_missing(client.host, installed=command is not None)
+                self._watch_for_ollama(client)
+                return None
+
+        if configured:
+            return configured
+        chosen = pick_installed_model(names or [])
+        if chosen is None:
+            models = starter_models(total_memory_gb())
+            self.splash("models", models=[m.__dict__ for m in models])
+            return None
+        cfg["model"] = chosen
+        try:
+            config.save(cfg)
+        except (OSError, TypeError, ValueError):
+            _log.warning("could not save the chosen model", exc_info=True)
+        _log.info("no model configured; using installed %s", chosen)
+        return chosen
+
+    def _show_ollama_missing(self, host: str, *, installed: bool) -> None:
+        if not _is_local_host(host):
+            self.splash(
+                "ollama",
+                title="Can't reach Ollama",
+                detail=f"Cagentic is set to use Ollama at {host}, which isn't answering.",
+            )
+        elif installed:
+            self.splash(
+                "ollama",
+                title="Ollama didn't start",
+                detail="Ollama is installed but isn't responding. Open it from the Start menu, "
+                "or reinstall it, and Cagentic will continue on its own.",
+            )
+        else:
+            self.splash("ollama")
+
+    def _watch_for_ollama(self, client: Any) -> None:
+        """Poll while the setup screen is up, so installing Ollama is all it takes to move on."""
+
+        def watch() -> None:
+            from .ollama_client import OllamaError
+
+            while not self._stop.is_set() and not self._retry.is_set():
+                time.sleep(3.0)
+                try:
+                    client.list_models()
+                except OllamaError:
+                    continue
+                self.status("Found Ollama")
+                self._retry.set()
+                return
+
+        threading.Thread(target=watch, name="cagentic-ollama-watch", daemon=True).start()
+
+    def _run(self, model: str) -> None:
+        from . import cli
+
+        self.status("Opening Cagentic…")
+        self._runtime = threading.current_thread()
+        options = cli.RuntimeOptions(
+            mode="serve",
+            model=model,
+            # The home folder, as a launched app should: the working directory of a Start-menu
+            # shortcut is the install folder, which would make the app's own files the workspace.
+            cwd=Path.home(),
+            on_gateway=self._on_gateway,
+            stop_event=self._stop,
+        )
+        try:
+            self._runtime_code = cli._run_runtime(options)
+        except SystemExit as exc:
+            self._runtime_code = exc.code if isinstance(exc.code, int) else 1
+        except Exception as exc:
+            _log.exception("runtime crashed")
+            self._runtime_code = 1
+            if self.gateway is None:
+                self.splash("error", detail=str(exc))
+            return
+        if self.gateway is None and not self._stop.is_set():
+            self.splash(
+                "error",
+                detail="The assistant stopped before it was ready. The log has the details.",
+            )
+
+    def _on_gateway(self, gateway: Any) -> None:
+        # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
+        # ::1 first, and the gateway binds IPv4 — a second of nothing on every launch.
+        url = f"http://127.0.0.1:{gateway.port}/?shell=desktop"
+        try:
+            self.window.evaluate_js("window.cagenticSplash && cagenticSplash.leave()")
+            time.sleep(0.28)  # the splash's fade-out
+        except Exception:
+            pass
+        self.gateway = gateway
+        _log.info("gateway ready on port %s", gateway.port)
+        self.window.load_url(url)
+
+
+def _show_fatal(message: str) -> None:
+    """A last-resort message when there is no window to show it in."""
+    _log.error(message)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(None, message, "Cagentic", 0x10)  # type: ignore[attr-defined]
+            return
+        except Exception:
+            pass
+    print(message, file=sys.__stderr__ or sys.stderr)
+
+
+def self_test() -> int:
+    """Check a build without opening a window: assets are present and a gateway serves them.
+
+    What the Windows build job runs against the frozen exe — the failures a packager introduces
+    (a data file left out, a module not collected) all show up here, and none need a display.
+    """
+    import tempfile
+    import urllib.request
+
+    failures = []
+    for name in ("splash.html", "cagentic.png", "cagentic.ico"):
+        if not _asset_path(name).is_file():
+            failures.append(f"missing desktop asset {name}")
+    try:
+        import webview  # noqa: F401
+    except Exception as exc:
+        failures.append(f"pywebview unavailable: {exc}")
+    if sys.platform == "win32" and not desktop_background.tray_supported():
+        # Without it, closing the window quits instead of going to the tray.
+        failures.append("pystray (the tray icon) is not in the build")
+
+    if sys.platform == "win32":
+        # Load the window icon the way pywebview's WinForms window does. A PNG-compressed .ico
+        # passed every other check and then crashed the first real launch on Windows here.
+        try:
+            import clr  # pythonnet, which pywebview's Windows backend runs on
+
+            clr.AddReference("System.Drawing")
+            from System.Drawing import Icon
+
+            Icon(str(_asset_path(window_icon_name()))).Dispose()
+        except Exception as exc:
+            failures.append(f"window icon unusable by System.Drawing: {exc}")
+
+    tmp = Path(tempfile.mkdtemp(prefix="cagentic-selftest-"))
+    os.environ["XDG_CONFIG_HOME"] = str(tmp / "config")
+    (tmp / "work").mkdir()
+    os.environ["CAGENTIC_WORKSPACE_ROOTS"] = str(tmp / "work")
+    from .agent import Agent
+    from .gateway import Gateway
+    from .ollama_client import OllamaClient
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    agent = Agent(OllamaClient("http://127.0.0.1:9"), "self-test", tmp / "work")
+    gateway = Gateway(agent, {"gateway": {"auto_port": True}}, port=port)
+    if not gateway.start():
+        failures.append(f"gateway did not start: {gateway.error}")
+    else:
+        try:
+            for path in ("/", "/app.css", "/app.js", "/favicon.svg"):
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{gateway.port}{path}", timeout=10
+                ) as r:
+                    if r.status != 200 or not r.read():
+                        failures.append(f"{path} answered {r.status}")
+        except OSError as exc:
+            failures.append(f"gateway request failed: {exc}")
+        finally:
+            gateway.stop()
+    for line in failures:
+        _log.error("self-test: %s", line)
+    _log.info("self-test %s", "failed" if failures else "passed")
+    summary = "self-test " + ("failed:\n  " + "\n  ".join(failures) if failures else "passed")
+    # The real stdout too, where there is one: setup_logging() redirected sys.stdout to the log.
+    for stream in {sys.stdout, sys.__stdout__}:
+        if stream is not None:
+            print(summary, file=stream, flush=True)
+    return 1 if failures else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    log_path = setup_logging()
+    if "--self-test" in args:
+        return self_test()
+    debug = "--debug" in args
+    background = desktop_background.BACKGROUND_FLAG in args
+
+    try:
+        import webview
+    except ImportError:
+        _show_fatal(
+            "The desktop app needs pywebview, which isn't installed.\n\n"
+            'Install it with:  pip install "cagentic[desktop]"'
+        )
+        return 1
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            # Without its own AppUserModelID the window groups under python.exe on the taskbar
+            # when run from source, with Python's icon and name.
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    app = DesktopApp(log_path)
+    app.background = background
+    instance = SingleInstance(on_show=app.bring_forward)
+    if background and instance.signal_existing_quietly():
+        return 0  # a sign-in launch while Cagentic is already running: nothing to do
+    if instance.signal_existing():
+        _log.info("another window is already open; brought it forward")
+        return 0
+    instance.claim()
+
+    prefs = app.prefs
+    width = max(int(prefs.get("width") or 1280), 760)
+    height = max(int(prefs.get("height") or 840), 520)
+    # A saved position is only reused when it still names somewhere on a screen; a monitor
+    # that was unplugged would otherwise open the window out of reach.
+    x, y = prefs.get("x"), prefs.get("y")
+    if not (isinstance(x, int) and isinstance(y, int) and -50 < x < 10000 and -50 < y < 10000):
+        x = y = None
+
+    query = f"?theme={app.theme}&v={__version__}"
+    splash_url = _asset_path("splash.html").as_uri() + query
+    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
+    webview.settings["ALLOW_DOWNLOADS"] = True
+    window = webview.create_window(
+        "Cagentic",
+        url=splash_url,
+        js_api=DesktopApi(app),
+        width=width,
+        height=height,
+        x=x,
+        y=y,
+        min_size=(760, 520),
+        background_color=BACKGROUND[app.theme],
+        text_select=True,
+        # A sign-in launch starts the gateway with no window; the tray or a second launch
+        # shows it. Without a tray to reopen it from, hidden would mean unreachable.
+        hidden=background and desktop_background.tray_supported(),
+    )
+    if window is None:
+        _show_fatal("Cagentic couldn't create its window.")
+        return 1
+    app.window = window
+    window.events.shown += app.on_shown
+    window.events.loaded += app.on_loaded
+    window.events.resized += app.on_resized
+    window.events.moved += app.on_moved
+    window.events.closed += app.on_closed
+    window.events.closing += app.on_closing
+
+    if desktop_background.tray_supported():
+        tray = desktop_background.Tray(
+            _asset_path("cagentic.png"), on_open=app.bring_forward, on_quit=app.quit
+        )
+        if tray.start():
+            app.tray = tray
+
+    storage = _desktop_dir() / "webview"
+    # Named outright on Windows so a machine without WebView2 fails loudly below rather than
+    # quietly rendering the app in a legacy engine it was never built for.
+    gui: Any = "edgechromium" if sys.platform == "win32" else None
+    try:
+        webview.start(
+            app.boot,
+            gui=gui,
+            debug=debug,
+            # Not private: the page keeps the theme, sidebar and voice choices in localStorage,
+            # and a private profile would forget them at every launch.
+            private_mode=False,
+            storage_path=str(storage),
+            # WinForms loads this through System.Drawing.Icon, which takes only an .ico — the
+            # PNG crashed the window on its first Windows launch. GTK and Qt want the PNG.
+            icon=str(_asset_path(window_icon_name())),
+        )
+    except Exception as exc:
+        _log.exception("the window could not open")
+        if sys.platform == "win32":
+            _show_fatal(
+                "Cagentic couldn't open its window. It needs the Microsoft Edge WebView2 "
+                "Runtime, which comes with Windows 11 and most Windows 10 updates.\n\n"
+                f"Install it from {WEBVIEW2_DOWNLOAD_URL} and try again.\n\n({exc})"
+            )
+        else:
+            _show_fatal(f"Cagentic couldn't open its window: {exc}")
+        return 1
+    finally:
+        app.on_closed()
+        instance.release()
+
+    # Let the runtime finish its own shutdown (unload the model, stop MCP servers and the
+    # browser bridge) before the interpreter starts tearing modules down underneath it.
+    if app._runtime is not None and app._runtime is not threading.current_thread():
+        app._runtime.join(timeout=10)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

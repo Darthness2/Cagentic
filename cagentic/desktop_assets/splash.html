@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark light" />
+<title>Cagentic</title>
+<!-- The desktop app's first screen: shown the instant the window opens, while the runtime boots
+     behind it, and the place first-run setup happens (finding Ollama, fetching a starter model).
+     Loaded from disk rather than the gateway because the gateway is the thing still starting.
+     Same tokens, type and mark as the app it hands over to, so the switch is a fade, not a jump. -->
+<style>
+@font-face { font-family: 'Geist'; src: url('../gateway_assets/fonts/Geist-Regular.woff2') format('woff2'); font-weight: 400; }
+@font-face { font-family: 'Geist'; src: url('../gateway_assets/fonts/Geist-Medium.woff2') format('woff2'); font-weight: 500; }
+@font-face { font-family: 'Geist'; src: url('../gateway_assets/fonts/Geist-SemiBold.woff2') format('woff2'); font-weight: 600; }
+
+:root {
+  --bg: #000000;
+  --card: rgba(255,255,255,.045);
+  --card-h: rgba(255,255,255,.08);
+  --text: #ededed;
+  --text-2: #a1a1a1;
+  --text-dim: #8f8f8f;
+  --accent: #ededed;
+  --accent-ink: #000000;
+  --accent-glow: rgba(255,255,255,.16);
+  --border: #2e2e2e;
+  --hot: #d98a87;
+  --track: rgba(255,255,255,.08);
+  --ui: "Geist", "Segoe UI", -apple-system, sans-serif;
+  --reading: "Geist", "Segoe UI", -apple-system, sans-serif;
+  --ease-out: cubic-bezier(.16,1,.3,1);
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  --bg: #ffffff;
+  --card: #ffffff;
+  --card-h: #ffffff;
+  --text: #171717;
+  --text-2: #4d4d4d;
+  --text-dim: #666666;
+  --accent: #171717;
+  --accent-ink: #ffffff;
+  --accent-glow: rgba(0,0,0,.12);
+  --border: #e5e5e5;
+  --hot: #b03a35;
+  --track: rgba(0,0,0,.07);
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--ui);
+  -webkit-font-smoothing: antialiased;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  user-select: none;
+  cursor: default;
+  transition: opacity .28s ease;
+}
+body.leaving { opacity: 0; }
+/* No wash behind the mark. It was a tint of the accent, and with a neutral accent it is a grey
+   smudge on white — the flat page is the brand now. */
+
+main {
+  position: relative;
+  width: min(480px, calc(100vw - 48px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.mark { width: 64px; height: 64px; color: var(--accent); }
+.mark path { fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; }
+/* The ring has four-fold symmetry, so a quarter turn that eases in and out and then rests reads
+   as one deliberate tick rather than a loading spinner. */
+.busy .mark svg { animation: tick 1.6s var(--ease-out) infinite; }
+@keyframes tick { 0% { transform: rotate(0); } 55%, 100% { transform: rotate(90deg); } }
+@media (prefers-reduced-motion: reduce) { .busy .mark svg { animation: none; } }
+
+.wordmark {
+  margin-top: 18px;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -.01em;
+}
+
+.view { display: none; flex-direction: column; align-items: center; width: 100%; }
+.view.on { display: flex; animation: rise .42s var(--ease-out) both; }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+.status {
+  margin-top: 10px;
+  min-height: 20px;
+  font-family: var(--reading);
+  font-size: 14px;
+  color: var(--text-dim);
+}
+
+h1 { text-wrap: balance; margin: 28px 0 8px; font-size: 19px; font-weight: 600; letter-spacing: -.005em; }
+p.detail {
+  margin: 0;
+  font-family: var(--reading);
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+  max-width: 400px;
+  text-wrap: balance;
+}
+p.detail.error { color: var(--text-2); word-break: break-word; }
+
+.actions { display: flex; gap: 10px; margin-top: 24px; justify-content: center; flex-wrap: wrap; }
+button {
+  font: 500 14px/1 var(--ui);
+  height: 38px;
+  padding: 0 18px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease, transform .1s ease;
+}
+button:hover { background: var(--card-h); border-color: var(--text-dim); }
+button:active { transform: translateY(1px); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+button.primary:hover { filter: brightness(1.06); background: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+.hint { margin-top: 16px; font-family: var(--reading); font-size: 12.5px; color: var(--text-dim); }
+
+/* Starter models: two choices, presented as cards rather than a dropdown, because the trade
+   (size against capability) is the whole decision and should be visible at a glance. */
+.models { display: grid; gap: 10px; width: 100%; margin-top: 22px; }
+.model {
+  display: grid;
+  grid-template-columns: 18px 1fr auto;
+  gap: 12px;
+  align-items: center;
+  height: auto;
+  padding: 14px 16px;
+  text-align: left;
+  border-radius: 12px;
+}
+.model .radio {
+  width: 16px; height: 16px; border-radius: 50%;
+  border: 1.5px solid var(--text-dim);
+  display: grid; place-items: center;
+}
+.model[aria-checked="true"] { border-color: var(--accent); background: var(--card-h); }
+.model[aria-checked="true"] .radio { border-color: var(--accent); }
+.model[aria-checked="true"] .radio::after {
+  content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+}
+.model .name { font-size: 15px; font-weight: 600; }
+.model .blurb { margin-top: 3px; font: 400 13px/1.4 var(--reading); color: var(--text-dim); }
+.model .size { font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+
+.progress { width: 100%; margin-top: 26px; }
+.bar { height: 6px; border-radius: 99px; background: var(--track); overflow: hidden; }
+.bar > span {
+  display: block; height: 100%; width: 0;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width .3s ease;
+}
+.bar.indeterminate > span { width: 30%; animation: slide 1.3s ease-in-out infinite; }
+@keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+.progress .meta {
+  display: flex; justify-content: space-between;
+  margin-top: 10px;
+  font: 400 13px var(--reading);
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+footer {
+  position: fixed; bottom: 18px; left: 0; right: 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-dim);
+  opacity: .7;
+}
+</style>
+</head>
+<body class="busy">
+<main>
+  <div class="mark" aria-hidden="true">
+    <svg viewBox="0 0 24 24"><path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86"/></svg>
+  </div>
+  <div class="wordmark">Cagentic</div>
+
+  <section class="view on" data-view="starting" aria-live="polite">
+    <div class="status" id="status">Starting&#8230;</div>
+  </section>
+
+  <section class="view" data-view="ollama">
+    <h1 id="ollamaTitle">Cagentic needs Ollama</h1>
+    <p class="detail" id="ollamaDetail">Ollama runs AI models privately on this computer. Install it and Cagentic will pick it up on its own &#8212; no restart needed.</p>
+    <div class="actions">
+      <button class="primary" type="button" data-action="get_ollama">Download Ollama</button>
+      <button type="button" data-action="retry">Try again</button>
+    </div>
+    <div class="hint">Waiting for Ollama&#8230;</div>
+  </section>
+
+  <section class="view" data-view="models">
+    <h1>Choose a starter model</h1>
+    <p class="detail">It downloads once and runs entirely on this computer. You can add or switch models any time.</p>
+    <div class="models" role="radiogroup" aria-label="Starter models" id="modelList"></div>
+    <div class="actions">
+      <button class="primary" type="button" id="pullBtn" data-action="pull">Download</button>
+    </div>
+  </section>
+
+  <section class="view" data-view="pulling">
+    <h1 id="pullTitle">Downloading</h1>
+    <p class="detail">You can keep using your computer. This only happens once.</p>
+    <div class="progress">
+      <div class="bar" id="pullBar"><span></span></div>
+      <div class="meta"><span id="pullDone">Preparing&#8230;</span><span id="pullRate"></span></div>
+    </div>
+    <div class="actions">
+      <button type="button" data-action="cancel_pull">Cancel</button>
+    </div>
+  </section>
+
+  <section class="view" data-view="error">
+    <h1 id="errorTitle">Cagentic couldn't start</h1>
+    <p class="detail error" id="errorDetail"></p>
+    <div class="actions">
+      <button class="primary" type="button" data-action="retry">Try again</button>
+      <button type="button" data-action="open_logs">Open log folder</button>
+    </div>
+  </section>
+</main>
+<footer id="version"></footer>
+
+<script>
+(function () {
+  'use strict';
+  var params = new URLSearchParams(location.search);
+  document.documentElement.setAttribute('data-theme', params.get('theme') === 'light' ? 'light' : 'dark');
+  if (params.get('v')) document.getElementById('version').textContent = 'v' + params.get('v');
+
+  var $ = function (id) { return document.getElementById(id); };
+  var selectedModel = null;
+
+  // pywebview injects its bridge asynchronously; a click that lands before it does is queued
+  // rather than dropped, because the first thing a person does on a stalled screen is click.
+  function call(name, arg) {
+    var go = function () {
+      var api = window.pywebview && window.pywebview.api;
+      if (api && typeof api[name] === 'function') return arg === undefined ? api[name]() : api[name](arg);
+    };
+    if (window.pywebview && window.pywebview.api) return go();
+    window.addEventListener('pywebviewready', go, { once: true });
+  }
+
+  function view(name) {
+    document.querySelectorAll('.view').forEach(function (el) {
+      el.classList.toggle('on', el.dataset.view === name);
+    });
+    document.body.classList.toggle('busy', name === 'starting' || name === 'pulling');
+  }
+
+  function fmtBytes(n) {
+    if (!n) return '0 MB';
+    if (n >= 1e9) return (n / 1e9).toFixed(1) + ' GB';
+    return Math.max(1, Math.round(n / 1e6)) + ' MB';
+  }
+
+  function renderModels(models) {
+    var list = $('modelList');
+    list.textContent = '';
+    models.forEach(function (m, i) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'model';
+      b.setAttribute('role', 'radio');
+      b.dataset.model = m.id;
+      b.innerHTML = '<span class="radio"></span><span><div class="name"></div><div class="blurb"></div></span><span class="size"></span>';
+      b.querySelector('.name').textContent = m.name;
+      b.querySelector('.blurb').textContent = m.blurb;
+      b.querySelector('.size').textContent = m.size;
+      b.addEventListener('click', function () { select(m.id); });
+      list.appendChild(b);
+      if (i === 0) select(m.id);
+    });
+  }
+  function select(id) {
+    selectedModel = id;
+    document.querySelectorAll('.model').forEach(function (el) {
+      el.setAttribute('aria-checked', String(el.dataset.model === id));
+    });
+  }
+
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-action]');
+    if (!btn || btn.disabled) return;
+    var action = btn.dataset.action;
+    if (action === 'pull') { if (selectedModel) call('pull_model', selectedModel); return; }
+    if (action === 'retry') view('starting');
+    call(action);
+  });
+
+  // The one entry point Python drives. Every state carries everything it needs, so a missed
+  // or repeated update can never leave the screen half-drawn.
+  window.cagenticSplash = {
+    show: function (s) {
+      if (s.view === 'starting') { $('status').textContent = s.status || 'Starting…'; }
+      if (s.view === 'ollama') {
+        if (s.title) $('ollamaTitle').textContent = s.title;
+        if (s.detail) $('ollamaDetail').textContent = s.detail;
+      }
+      if (s.view === 'models') renderModels(s.models || []);
+      if (s.view === 'pulling') {
+        $('pullTitle').textContent = 'Downloading ' + (s.name || 'model');
+        var bar = $('pullBar');
+        var known = s.total > 0;
+        bar.classList.toggle('indeterminate', !known);
+        bar.firstElementChild.style.width = known ? Math.min(100, s.completed / s.total * 100).toFixed(1) + '%' : '';
+        $('pullDone').textContent = known ? fmtBytes(s.completed) + ' of ' + fmtBytes(s.total) : (s.status || 'Preparing…');
+        $('pullRate').textContent = s.rate ? fmtBytes(s.rate) + '/s' : '';
+      }
+      if (s.view === 'error') {
+        if (s.title) $('errorTitle').textContent = s.title;
+        $('errorDetail').textContent = s.detail || '';
+      }
+      view(s.view);
+    },
+    leave: function () { document.body.classList.add('leaving'); }
+  };
+})();
+</script>
+</body>
+</html>

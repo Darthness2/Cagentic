@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="cagentic-token" content="{{CAGENTIC_TOKEN}}" />
 <meta name="color-scheme" content="dark light" />
-<meta name="theme-color" content="#0a0c10" />
+<meta name="theme-color" content="#000000" />
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <title>Cagentic</title>
 <link rel="stylesheet" href="/app.css" />
@@ -40,6 +40,13 @@
   <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="12" cy="19" r="1.2"/></symbol>
   <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14m0 0-6-6m6 6 6-6"/></symbol>
   <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19zM12 10v4M12 17.5v.01"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></symbol>
+  <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12 4 7.5"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
   <symbol id="i-mark" viewBox="0 0 24 24"><path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86"/></symbol>
 </defs></svg>
 
@@ -85,6 +92,10 @@
           <button class="header-menu-item" id="themeBtn" type="button" role="menuitem">
             <svg class="ico" aria-hidden="true"><use href="#i-theme"/></svg>
             <span><strong>Appearance</strong><small id="themeState">System</small></span>
+          </button>
+          <button class="header-menu-item" id="modelsMenuBtn" type="button" role="menuitem">
+            <svg class="ico" aria-hidden="true"><use href="#i-cube"/></svg>
+            <span><strong>Models</strong><small>Browse and download local models</small></span>
           </button>
           <button class="header-menu-item" id="configBtn" type="button" role="menuitem">
             <svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg>
@@ -185,7 +196,7 @@
   <button id="sidebarNewChatBtn" class="sidebar-new-chat" type="button">
     <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
     <span>New chat</span>
-    <kbd>&#8984; K</kbd>
+    <kbd id="newChatKbd">Ctrl K</kbd>
   </button>
   <div class="sessions-search">
     <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
@@ -195,6 +206,11 @@
   </div>
   <div id="sessionList" class="session-list"></div>
   <div class="sidebar-foot">
+    <button id="sidebarModelsBtn" class="sidebar-utility" type="button">
+      <svg class="ico" aria-hidden="true"><use href="#i-cube"/></svg>
+      <span>Models</span>
+      <span id="sidebarPullBadge" class="sidebar-pull-badge hidden" aria-hidden="true"></span>
+    </button>
     <button id="sidebarSettingsBtn" class="sidebar-utility" type="button">
       <svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg>
       <span>Settings</span>
@@ -284,6 +300,45 @@
     </div>
   </div>
 </div>
+<!-- Model browser. Hugging Face (live search, GGUF only), the Ollama library
+     and what is installed, with downloads that keep running after it closes.
+     Placed after the other dialogs except the confirm, which must stack above it. -->
+<div id="modelsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modelsTitle">
+  <div class="modal-card mb-card">
+    <div class="mb-head">
+      <div class="mb-heading">
+        <span class="mb-kicker">Models</span>
+        <h2 id="modelsTitle">Discover and download</h2>
+      </div>
+      <div class="mb-tabs" role="tablist" aria-label="Model sources">
+        <button class="mb-tab" id="mbTabHf" type="button" role="tab" data-tab="hf" aria-selected="true" aria-controls="mbPanel">Hugging Face</button>
+        <button class="mb-tab" id="mbTabLib" type="button" role="tab" data-tab="library" aria-selected="false" aria-controls="mbPanel">Ollama library</button>
+        <button class="mb-tab" id="mbTabInstalled" type="button" role="tab" data-tab="installed" aria-selected="false" aria-controls="mbPanel">Installed <span id="mbInstalledCount" class="mb-count"></span></button>
+      </div>
+      <button id="modelsClose" class="icon-btn" type="button" aria-label="Close model browser"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="mb-toolbar">
+      <div class="mb-search">
+        <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
+        <label class="sr-only" for="mbSearch">Search models</label>
+        <input id="mbSearch" type="search" placeholder="Search Hugging Face for GGUF models" autocomplete="off" spellcheck="false" />
+      </div>
+      <label class="sr-only" for="mbSort">Sort by</label>
+      <select id="mbSort" class="mb-sort">
+        <option value="trending">Trending</option>
+        <option value="downloads">Most downloaded</option>
+        <option value="likes">Most liked</option>
+        <option value="updated">Recently updated</option>
+      </select>
+    </div>
+    <div id="mbPanel" class="mb-body" role="tabpanel" aria-labelledby="mbTabHf">
+      <div id="mbList" class="mb-list" role="listbox" aria-label="Models"></div>
+      <div id="mbDetail" class="mb-detail" aria-live="polite"></div>
+    </div>
+    <div id="mbDownloads" class="mb-downloads hidden" role="region" aria-label="Downloads"></div>
+  </div>
+</div>
+
 <!-- Confirm modal -->
 <div id="confirmModal" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmMsg">
   <div class="modal-card sm">

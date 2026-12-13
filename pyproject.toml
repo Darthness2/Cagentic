@@ -43,6 +43,10 @@ performance = ["tiktoken>=0.7"]
 # Syntax highlighting for fenced code blocks in the terminal. Optional on
 # purpose: without it those blocks render exactly as they always did.
 code = ["pygments>=2.17"]
+# The desktop app (cagentic-desktop): the gateway UI in a native window. Optional because the
+# core install stays at four dependencies; the Windows build bundles it for people without Python.
+# pystray is the tray icon that keeps the app running with its window closed.
+desktop = ["pywebview>=5.3", "pystray>=0.19"]
 
 [project.urls]
 Homepage = "https://github.com/Darthness2/Cagentic"
@@ -52,6 +56,10 @@ Issues = "https://github.com/Darthness2/Cagentic/issues"
 
 [project.scripts]
 cagentic = "cagentic.cli:main"
+
+# A GUI script, so Windows starts it without a console window behind it.
+[project.gui-scripts]
+cagentic-desktop = "cagentic.desktop:main"
 
 # One source of truth for the version: cagentic/__init__.py. It was written
 # out three times (here, there, and mcp_client's CLIENT_INFO), which is two
@@ -69,6 +77,10 @@ cagentic = [
     "gateway_assets/*.js",
     "gateway_assets/*.svg",
     "gateway_assets/fonts/*.woff2",
+    "gateway_assets/fonts/OFL.txt",
+    "desktop_assets/*.html",
+    "desktop_assets/*.png",
+    "desktop_assets/*.ico",
 ]
 
 [tool.ruff]

@@ -390,6 +390,9 @@ def tool_is_enabled(name: str, state: AppState) -> bool:
     groups = state.tool_groups
     groups = resolve_groups(groups) if groups else set(DEFAULT_GROUPS)
     canonical = TOOL_ALIASES.get(name, name)
+    allowlist = getattr(state, "tool_allowlist", None)
+    if allowlist is not None and canonical not in allowlist:
+        return False
     return any(canonical in TOOL_GROUPS.get(group, ()) for group in groups)
 
 

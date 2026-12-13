@@ -202,7 +202,10 @@ def build_prompt(routine: dict) -> str:
             ),
             personal_os.system_context(),
             inbox.system_context(),
-            "Return a short proactive briefing with concrete next actions. Do not claim you changed anything unless you actually did.",
+            "You may take small, additive actions with your tools where they clearly help "
+            "(save or append a note, add a reminder, block calendar time, capture an inbox item). "
+            "Then return a short proactive briefing with concrete next actions. "
+            "Do not claim you changed anything unless you actually did.",
         )
     )
 

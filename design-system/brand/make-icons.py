@@ -6,10 +6,17 @@ here, and every surface — the iOS app icon, the browser-extension icons, the w
 derived from it. Hand-editing any of the outputs would put them out of step with each other,
 which is exactly what happened to the icon this one replaces.
 
+It is drawn in black and white only. The brand has no hue of its own: the mark is white on black
+or black on white, and colour is left to mean something (ready, warning, error) in the product.
+
 Needs Pillow, which is a tool dependency rather than a project one:
 
     python3 -m pip install pillow
     python3 design-system/brand/make-icons.py
+
+The typefaces are not generated here. Geist and Geist Mono (SIL Open Font License) are copied
+as static woff2 weights from the `geist` npm package into `cagentic/gateway_assets/fonts` and
+`extension/fonts`, with the licence beside them.
 """
 
 from __future__ import annotations
@@ -17,7 +24,6 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw
 
 # --- geometry ---------------------------------------------------------------
@@ -32,13 +38,14 @@ RADIUS = 0.3486
 STROKE = 0.09375
 
 # --- palette ----------------------------------------------------------------
-# The app's own light and dark surfaces. The tinted variant is drawn in white, because iOS
-# builds its tint from the artwork's luminance.
-LIGHT = ("#F7F9FB", "#0969DA")
-DARK = ("#0A0C10", "#7CC4FF")
-# The extension's icon sits on a card rather than bleeding to the edge, because a
-# browser toolbar does not mask it the way iOS masks an app icon.
-EXTENSION_BORDER = "#27313C"
+# (background, mark). Pure black and white, not the near-blacks: the tile has to hold its
+# edge against both a dark taskbar and a white page. The tinted iOS variant is drawn in
+# white, because iOS builds its tint from the artwork's luminance.
+LIGHT = ("#FFFFFF", "#000000")
+DARK = ("#000000", "#FFFFFF")
+# The icon sits on a card rather than bleeding to the edge, because neither a browser
+# toolbar nor a taskbar masks it — and a black card needs a hairline to exist on black.
+EXTENSION_BORDER = "#2E2E2E"
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -115,43 +122,40 @@ def write(image: Image.Image, path: Path) -> None:
     print(f"  {path.relative_to(ROOT)}  {path.stat().st_size // 1024 or 1}KB")
 
 
-# The three families the app is set in, and every weight it names. Converted from the same TTFs
-# iOS ships so the web page and the extension are set in the identical letterforms — matching
-# colours and spacing count for nothing when the type is somebody else's.
-WEB_FONT_TARGETS = (
-    ROOT / "cagentic/gateway_assets/fonts",
-    ROOT / "extension/fonts",
-)
+# Every size Windows asks an .ico for: the taskbar, title bar, Start menu, Explorer views and the
+# installer each pick a different one, and a size that is missing gets scaled from its neighbour —
+# which is how a two-pixel ring turns into a grey smudge in the title bar.
+ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 
 
-def make_web_fonts() -> None:
-    """woff2 copies of the bundled iOS faces, for the two browser surfaces.
+def make_desktop_icons() -> None:
+    """The desktop app's icons: the Windows .ico and the PNG the window and installer use.
 
-    Static weights rather than one variable file per family, deliberately: a browser only fetches
-    a `@font-face` source when a glyph actually needs it, so ten small files cost less than three
-    big ones that are downloaded whether or not the page uses semibold.
+    The card style, as on the extension, rather than the iOS full-bleed square: nothing on a
+    Windows taskbar or a Linux dock masks the corners, so a square would read as a tile.
     """
-    source = ROOT / "iOS/Cagentic/Resources/Fonts"
-    faces = sorted(source.glob("*.ttf"))
-    if not faces:
-        print("  (no iOS fonts found — run this from a checkout with them)")
-        return
-    for directory in WEB_FONT_TARGETS:
-        directory.mkdir(parents=True, exist_ok=True)
-    total = 0
-    for face in faces:
-        font = TTFont(face)
-        font.flavor = "woff2"
-        for directory in WEB_FONT_TARGETS:
-            out = directory / (face.stem + ".woff2")
-            font.save(out)
-            total += out.stat().st_size
-    print(f"  {len(faces)} faces x {len(WEB_FONT_TARGETS)} targets  {total // 1024}KB total")
+    out = ROOT / "cagentic/desktop_assets"
+    frames = [render(size, DARK[0], DARK[1], card=True) for size in ICO_SIZES]
+    out.mkdir(parents=True, exist_ok=True)
+    # Each size rendered on its own and handed over as-is: Pillow would otherwise downscale the
+    # 256 for every entry, and the small ones are exactly where that blurs.
+    #
+    # Classic BMP entries, not Pillow's default PNG-compressed ones. .NET Framework's
+    # System.Drawing.Icon — what pywebview's WinForms window loads its icon through — rejects a
+    # PNG entry with "Argument 'picture' must be a picture that can be used as a Icon", which
+    # crashed the first real launch on Windows. Every Windows icon consumer reads BMP entries.
+    frames[-1].save(
+        out / "cagentic.ico",
+        format="ICO",
+        sizes=[(s, s) for s in ICO_SIZES],
+        append_images=frames[:-1],
+        bitmap_format="bmp",
+    )
+    print(f"  {(out / 'cagentic.ico').relative_to(ROOT)}")
+    write(render(512, DARK[0], DARK[1], card=True), out / "cagentic.png")
 
 
-def main() -> None:
-    print("iOS app icon")
-    icons = ROOT / "iOS/Cagentic/Resources/Assets.xcassets/AppIcon.appiconset"
+def write_ios_icons(icons: Path) -> None:
     # Only the default appearance is opaque. iOS draws its own backdrop behind the dark and
     # tinted variants and expects to receive just the artwork, which is also why the tinted one
     # is a *light* mark: the system tints by luminance, so an opaque light background would take
@@ -159,6 +163,18 @@ def main() -> None:
     write(render(1024, LIGHT[0], LIGHT[1]).convert("RGB"), icons / "AppIcon-Standard.png")
     write(render(1024, None, DARK[1]), icons / "AppIcon-Dark.png")
     write(render(1024, None, "#FFFFFF"), icons / "AppIcon-Tinted.png")
+
+
+def main() -> None:
+    print("desktop app")
+    make_desktop_icons()
+
+    # The iOS app is shelved off main (it lives on in git history); only redraw its icon when a
+    # checkout that still has it runs this, rather than recreating a stray iOS/ tree.
+    icons = ROOT / "iOS/Cagentic/Resources/Assets.xcassets/AppIcon.appiconset"
+    if icons.parent.exists():
+        print("iOS app icon")
+        write_ios_icons(icons)
 
     print("browser extension")
     for size in (16, 32, 48, 128):
@@ -214,9 +230,6 @@ def main() -> None:
             favicon(args[0], args[1], follow_os=args[2]), encoding="utf-8"
         )
         print(f"  cagentic/gateway_assets/{name}")
-
-    print("web fonts")
-    make_web_fonts()
 
     print("\npath data for the in-app symbol and the SwiftUI shape:")
     print(f"  {svg_path(24)}")

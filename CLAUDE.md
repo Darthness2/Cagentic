@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Cagentic is a local-first personal assistant: a terminal REPL, a web gateway, a
-Chrome extension and a native iOS client, all driving one tool-calling loop
-against Ollama, OpenAI, or Anthropic. It has since absorbed a full coding agent
+Cagentic is a local-first personal assistant: a terminal REPL, a web gateway and
+a Chrome extension (a native iOS client is shelved off `main`), all driving
+one tool-calling loop against Ollama, OpenAI, or Anthropic. It has since absorbed a full coding agent
 (Collama) and a "personal OS" layer — goals, calendar, deadlines, inbox,
 routines.
 
@@ -27,8 +27,7 @@ cagentic/            the Python package — everything below is under here
   services/          compact.py (context management), transcript.py
   gateway_assets/    the web UI: index.html, app.css, app.js (package-data)
 extension/           unpacked Chrome extension talking to browser.py
-iOS/                 native SwiftUI client (XcodeGen: project.yml → .xcodeproj)
-design-system/       brand + gateway design tokens, shared with iOS/design-system
+design-system/       brand + gateway design tokens
 site/                cagentic.app: static page that finds a local gateway (/api/presence)
 tests/               pytest suite, ~55 files
 run.py               source-tree launcher: bootstraps .venv, then the REPL
@@ -108,9 +107,17 @@ front end is a renderer of that stream:
   maps the same events to SSE. Its UI is no longer embedded strings: it lives in
   `cagentic/gateway_assets/` (`index.html`, `app.css`, `app.js`, shipped via
   `[tool.setuptools.package-data]`) and is read through `_asset_text()`.
-- `extension/` and `iOS/` are clients of the gateway's HTTP+SSE surface, not
-  separate loops. A change to the SSE payload shape can break them silently —
-  they aren't covered by pytest.
+- `desktop.py` — the gateway's UI in a native pywebview window (the optional
+  `desktop` extra). It runs `_run_runtime` in serve mode on a worker thread and
+  is handed the gateway through `RuntimeOptions.on_gateway` / `stop_event`
+  (which also switches auto-reload off). Its first screen and first-run setup
+  are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`.
+  `desktop_background.py` keeps it resident: closing hides to a pystray tray
+  icon, and start-at-sign-in (Run key / XDG autostart) launches `--background`.
+- `extension/` is a client of the gateway's HTTP+SSE surface, not a separate
+  loop. A change to the SSE payload shape can break it silently — it isn't
+  covered by pytest. (So was the iOS app, shelved off `main` at the commit
+  after 2378967; restore it with `git checkout 2378967 -- iOS`.)
 
 Adding an event kind means touching `EventKind`, `agent.render_event`, and the
 gateway's SSE mapping together.
@@ -270,9 +277,22 @@ which means a change here shows up in chat, with nothing to keep in sync.
 `capabilities.py` went with it (it existed to build the architecture map for
 the dashboard's Skills page). Around it: `proactive.py` (background monitoring +
 notification inbox), `routines.py` (user-defined scheduled routines evaluated
-locally — `Gateway._run_proactive_routine` still runs them), `integrations.py`
+locally — `Gateway._run_proactive_routine` runs them through
+`routine_agent.py`, an unattended engine turn with a fixed allow-list of local
+reads and additive writes enforced by `AppState.tool_allowlist`), `integrations.py`
 (read-only iCalendar / CalDAV — open standards, no vendor SDKs), and
 `inbox.py` (local capture + standards-based email ingestion).
+
+### The model browser
+
+`model_hub.py` backs the gateway's Models dialog (LM Studio-style): live
+Hugging Face search filtered to GGUF, a curated Ollama library list (ollama.com
+has no search API, so it is data in that file), and downloads that are plain
+`ollama pull` calls — `hf.co/<user>/<repo>:<quant>` for Hub files. No new
+dependency and no second runtime: a downloaded model is an ordinary Ollama tag.
+`PullManager` runs pulls on daemon threads and the page polls
+`/api/models/pulls`, so a download outlives the dialog; `Gateway.is_busy` reports
+a running pull so the auto-reloader won't re-exec mid-download.
 
 ### Sub-agents and teams
 
@@ -292,7 +312,8 @@ unprompted, anything that acts goes through the permission gate. The gateway
 additionally requires a per-process token plus Host/Origin checks on `/api/*`,
 and LAN exposure is opt-in (`gateway.lan` + `gateway.token`).
 `discovery.py` is a hand-rolled mDNS *responder* only (IPv4, `_cagentic._tcp.local.`)
-so the iOS client can find the gateway; it never browses.
+so a LAN client can find the gateway (it was built for the shelved iOS app, and runs only
+in LAN mode); it never browses.
 
 ## Change recipes
 

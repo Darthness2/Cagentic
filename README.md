@@ -18,7 +18,6 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   you). The protocol revision is negotiated, falling back for older servers.
 - **Controls your browser** — a companion Chrome extension lets Cagentic read pages, open tabs, click links, and fill forms in your actual browser.
 - **Web UI** — `/gateway` starts a local web app: the full assistant in a browser tab, with tool approvals shown right on the page.
-- **Native iPhone and iPad app** — `iOS/` contains a SwiftUI Ollama client with guided LAN setup, multiple servers, streaming chat, and photo/file attachments.
 - **Rich answers in the tab** — the assistant can draw bar/line/pie charts, tables, stat blocks and progress bars in a responsive output workspace instead of dumping an ASCII table into the chat.
 - **Personal OS data** — goals, calendar events, deadlines, a unified inbox and scheduled AI routines are stored locally and available to the assistant as tools (the `life` group). Ask for them in chat; there is no separate dashboard to keep in sync.
 - **Conversations persist** — sessions auto-save to `~/.config/cagentic/sessions/`. `/resume` to come back to one.
@@ -101,6 +100,38 @@ Optional extras: `cagentic[code]` adds syntax highlighting for code blocks,
 `cagentic[performance]` sharpens token counting with tiktoken. Neither
 changes what Cagentic can do — the core stays at four runtime dependencies.
 
+## Desktop app
+
+Cagentic also runs as a desktop app: the same interface as the web UI, in its
+own window, with no terminal and no browser tab.
+
+- **Windows, no Python needed:** download `Cagentic-Setup-<version>.exe` from
+  the [releases](https://github.com/Darthness2/Cagentic/releases) (or the
+  `cagentic-windows` artifact of the latest *Desktop* workflow run) and run it.
+  It installs for your user only, so it never asks for an administrator.
+- **From source, any platform:** `python run.py --desktop`, or
+  `pip install "cagentic[desktop]"` and then `cagentic-desktop`.
+
+On first launch it finds Ollama for you: it starts Ollama if it is installed but
+not running, links to the download if it isn't, and offers to fetch a starter
+model if you have none, with a progress bar. After that it opens straight into
+your chats. Launching it again brings the open window forward.
+
+Closing the window doesn't quit Cagentic: it keeps running in the system tray,
+so routines fire and the Chrome extension stays connected. Open it again from
+the tray icon (or by launching it again), and quit it from the tray menu. The
+same menu has **Start when I sign in**, which launches Cagentic hidden in the
+tray at sign-in; the Windows installer offers it as a checkbox too. On macOS,
+or a Linux desktop without a tray, closing the window quits. If the app won't
+start, its log is `~/.config/cagentic/logs/desktop.log`.
+
+To build the Windows app yourself:
+
+```bash
+python -m pip install -e ".[desktop]" pyinstaller
+python packaging/windows/build.py   # dist/Cagentic/, a portable zip, and the installer if Inno Setup is installed
+```
+
 ## Quickstart
 
 ```bash
@@ -119,19 +150,10 @@ Type `/` in the REPL to see slash-command completions (`/notes`, `/remind`, `/mc
 Type `@` anywhere in a prompt to complete files from the active workspace.
 Use `Esc+Enter` for a newline and Enter to send.
 
-## Native iPhone and iPad app
+## iPhone and iPad app (shelved)
 
-The app in [`iOS/`](iOS/) connects directly to Ollama on a trusted LAN or through
-an authenticated HTTPS proxy. It supports named server profiles, per-server
-model choices and Keychain credentials, local chat history, streaming responses,
-thinking output, and bounded photo, PDF, text, and source-code attachments. See
-the [iOS build and connection guide](iOS/README.md) for XcodeGen commands and the
-required `OLLAMA_HOST` setup.
-
-The native app currently targets Ollama's `/api/chat` transport. It does not
-connect to Cagentic's gateway event stream, so Python-agent tools, memory, and MCP
-services remain features of the terminal and web gateway rather than the first
-iOS release.
+The native SwiftUI client has been taken off `main` while the desktop experience comes
+first. It is intact in git history: `git checkout 2378967 -- iOS` brings it back.
 
 ## How it remembers you
 
@@ -481,9 +503,9 @@ Calendar connections can refresh automatically in the background. Connector cred
 
 The unified inbox combines manual capture with standards-based IMAP ingestion. Email sync imports unread message headers—sender, subject, date, message ID, and size metadata—without downloading message bodies or attachments. Read, done, archived, priority, and snooze state remain local and survive provider refreshes.
 
-Proactive routines put useful thinking on a local schedule: daily planning, inbox triage, weekly review, or a custom prompt. A routine uses the configured model when it is available and falls back to a deterministic local briefing when it is not, then stores the result in the notification center.
+Proactive routines put useful work on a local schedule: daily planning, inbox triage, weekly review, or a custom prompt. A routine runs through the same agent loop as chat, unattended, so it can act as well as summarize — but with a fixed toolset chosen for nobody watching: it reads your local goals, calendar, inbox, reminders, notes and chats, and may only make *additive* local changes (save or append a note, add a reminder, block calendar time, capture an inbox item). No deletes or overwrites, no shell, files, browser, MCP, web, or routine edits, and your yolo and approval settings are not inherited — synced email is other people's text, and a fetch is an exfiltration channel once it is in the context. Every change a routine makes is listed in its notification. To give routines more, list extra tool names under `proactive.routine_tools` in `config.json`; those run without asking. A routine scheduled while you are mid-chat waits for the turn to finish, and if the model is unavailable it falls back to a deterministic local briefing. Results go to the notification center.
 
-The proactive monitor also watches for overdue deadlines, events starting soon, schedule conflicts, and goals at risk. Alerts are durable and deduplicated, and can optionally be delivered as native desktop notifications. Both monitoring and desktop delivery can be disabled in Settings.
+The proactive monitor also watches for overdue deadlines, events starting soon, schedule conflicts, and goals at risk. Alerts are durable and deduplicated, and can optionally be delivered as native desktop notifications (macOS, Linux via `notify-send`, and Windows toasts through the built-in Windows PowerShell, shown under its name). Both monitoring and desktop delivery can be disabled in Settings.
 
 The frontend is shipped as package assets rather than embedded in Python. API chat requests may include a saved session `id`; those sessions run through isolated actors with separate engines, message buffers, workspace boundaries, repository defaults, and locks.
 
@@ -532,7 +554,7 @@ Sessions, projects, tasks, and reminders are indexed transactionally in `~/.conf
 
 ## Look & feel
 
-Cagentic uses a restrained graphite-and-blue terminal system shared with the
+Cagentic uses a restrained black-and-white terminal system shared with the
 web gateway, with a compact startup summary that preserves scrollback. Help,
 sessions, diagnostics, tool activity, and Markdown responses reflow for narrow
 terminals; `NO_COLOR=1`

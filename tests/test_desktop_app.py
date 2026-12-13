@@ -1,0 +1,450 @@
+"""The desktop app: the gateway UI in a native window, and the first-run setup in front of it.
+
+None of this opens a window. pywebview is an optional extra and CI has no display, so the window
+is a fake that records what the shell asked of it; what is under test is the shell's decisions —
+which model it starts with, which setup screen it shows, where it points the window — and the
+serve-mode hook it relies on in cli.py.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+
+import pytest
+
+from cagentic import cli, config, desktop
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("CAGENTIC_MODEL", raising=False)
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    return tmp_path
+
+
+class FakeWindow:
+    def __init__(self) -> None:
+        self.scripts: list[str] = []
+        self.loaded_url: str | None = None
+
+    def evaluate_js(self, script: str) -> None:
+        self.scripts.append(script)
+
+    def load_url(self, url: str) -> None:
+        self.loaded_url = url
+
+    def splash_views(self) -> list[str]:
+        views = []
+        for script in self.scripts:
+            if "cagenticSplash.show(" in script:
+                payload = script.split("cagenticSplash.show(", 1)[1].rsplit(")", 1)[0]
+                views.append(json.loads(payload)["view"])
+        return views
+
+
+def make_app(tmp_path) -> tuple[desktop.DesktopApp, FakeWindow]:
+    app = desktop.DesktopApp(tmp_path / "desktop.log")
+    window = FakeWindow()
+    app.window = window
+    app.on_loaded()
+    return app, window
+
+
+# ---------------------------------------------------------------- choosing a model ----------
+
+
+def test_an_installed_chat_model_is_preferred_over_an_embedding_model():
+    names = ["nomic-embed-text:latest", "phi3:mini", "llama3.2:latest", "qwen3:8b"]
+    assert desktop.pick_installed_model(names) == "qwen3:8b"
+    assert desktop.pick_installed_model(["nomic-embed-text:latest"]) is None
+    assert desktop.pick_installed_model(["phi3:mini"]) == "phi3:mini"
+    assert desktop.pick_installed_model(["hf.co/someone/Qwen3-GGUF:Q4_K_M"]) is not None
+
+
+def test_a_small_machine_is_offered_the_small_model_first():
+    assert desktop.starter_models(8)[0].id == "llama3.2"
+    assert desktop.starter_models(None)[0].id == "llama3.2"
+    assert desktop.starter_models(32)[0].id == "qwen3:8b"
+
+
+def test_first_run_with_models_installed_saves_one_and_starts(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "cagentic.ollama_client.OllamaClient.list_models", lambda self: ["llama3.2:latest"]
+    )
+    app, window = make_app(tmp_path)
+    assert app._prepare() == "llama3.2:latest"
+    assert config.load()["model"] == "llama3.2:latest", "the CLI should find the same model"
+
+
+def test_first_run_without_models_offers_the_starters(tmp_path, monkeypatch):
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", lambda self: [])
+    app, window = make_app(tmp_path)
+    assert app._prepare() is None
+    assert window.splash_views()[-1] == "models"
+
+
+def test_a_cloud_model_needs_no_ollama(tmp_path, monkeypatch):
+    def unreachable(self):
+        raise AssertionError("a cloud model must not wait on Ollama")
+
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", unreachable)
+    cfg = config.load()
+    cfg["model"] = "anthropic:claude-sonnet-5-5"
+    config.save(cfg)
+    app, _ = make_app(tmp_path)
+    assert app._prepare() == "anthropic:claude-sonnet-5-5"
+
+
+def test_missing_ollama_shows_the_install_screen(tmp_path, monkeypatch):
+    from cagentic.ollama_client import OllamaError
+
+    def down(self):
+        raise OllamaError("connection refused")
+
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", down)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    monkeypatch.setattr(desktop.DesktopApp, "_watch_for_ollama", lambda self, client: None)
+    app, window = make_app(tmp_path)
+    assert app._prepare() is None
+    assert window.splash_views()[-1] == "ollama"
+
+
+def test_an_installed_but_idle_ollama_is_started(tmp_path, monkeypatch):
+    from cagentic.ollama_client import OllamaError
+
+    calls = {"n": 0, "started": None}
+
+    def comes_up(self):
+        calls["n"] += 1
+        if calls["started"] is None:
+            raise OllamaError("connection refused")
+        return ["llama3.2:latest"]
+
+    def start(command):
+        calls["started"] = command
+        return True
+
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", comes_up)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
+    monkeypatch.setattr(desktop, "start_ollama", start)
+    monkeypatch.setattr(desktop.time, "sleep", lambda s: None)
+    app, _ = make_app(tmp_path)
+    assert app._prepare() == "llama3.2:latest"
+    assert calls["started"] == ["ollama", "serve"]
+
+
+# ---------------------------------------------------------------- the handoff --------------
+
+
+def test_the_window_moves_to_the_gateway_once_it_is_up(tmp_path, monkeypatch):
+    class FakeGateway:
+        port = 18765
+
+    seen = {}
+
+    def fake_runtime(options):
+        seen["options"] = options
+        options.on_gateway(FakeGateway())
+        return 0
+
+    monkeypatch.setattr(cli, "_run_runtime", fake_runtime)
+    monkeypatch.setattr(desktop.time, "sleep", lambda s: None)
+    app, window = make_app(tmp_path)
+    app._run("llama3.2")
+    assert seen["options"].mode == "serve"
+    assert seen["options"].stop_event is app._stop
+    assert seen["options"].cwd == Path.home(), "never the install folder a shortcut starts in"
+    # IPv4 literal: "localhost" can try ::1 first on Windows and the gateway binds IPv4.
+    assert window.loaded_url == "http://127.0.0.1:18765/?shell=desktop"
+
+
+def test_a_runtime_that_dies_early_shows_an_error_not_a_frozen_splash(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_run_runtime", lambda options: 1)
+    app, window = make_app(tmp_path)
+    app._run("llama3.2")
+    assert window.loaded_url is None
+    assert window.splash_views()[-1] == "error"
+
+
+def test_only_a_starter_model_can_be_pulled_from_the_page(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(desktop, "pull_model", lambda *a, **k: started.append(a[1]))
+    app, _ = make_app(tmp_path)
+    app.start_pull("some/arbitrary-model")
+    assert not app._pulling and not started
+
+
+def test_pull_progress_adds_up_every_layer(monkeypatch):
+    lines = [
+        {"status": "pulling manifest"},
+        {"status": "pulling a", "digest": "a", "total": 100, "completed": 50},
+        {"status": "pulling b", "digest": "b", "total": 300, "completed": 0},
+        {"status": "pulling b", "digest": "b", "total": 300, "completed": 300},
+        {"status": "success"},
+    ]
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_lines(self):
+            return (json.dumps(line).encode() for line in lines)
+
+    monkeypatch.setattr("requests.post", lambda *a, **k: FakeResponse())
+    updates: list[dict] = []
+    desktop.pull_model("http://127.0.0.1:11434", "llama3.2", updates.append, threading.Event())
+    assert (updates[-2]["completed"], updates[-2]["total"]) == (350, 400)
+
+
+def test_the_page_api_exposes_nothing_but_its_methods(tmp_path):
+    """pywebview publishes every public attribute to JavaScript, recursively."""
+    api = desktop.DesktopApi(desktop.DesktopApp(tmp_path / "log"))
+    public = {name for name in vars(api) if not name.startswith("_")}
+    assert public == set()
+
+
+# ---------------------------------------------------------------- single instance ----------
+
+
+def test_a_second_launch_brings_the_first_window_forward():
+    shown = threading.Event()
+    first = desktop.SingleInstance(on_show=shown.set)
+    assert not first.signal_existing()
+    first.claim()
+    try:
+        second = desktop.SingleInstance(on_show=lambda: None)
+        assert second.signal_existing()
+        assert shown.wait(2)
+    finally:
+        first.release()
+    assert not desktop.SingleInstance(on_show=lambda: None).signal_existing()
+
+
+def test_window_preferences_round_trip():
+    desktop.save_prefs({"width": 1400, "height": 900, "theme": "light"})
+    prefs = desktop.load_prefs()
+    assert prefs["width"] == 1400
+    assert desktop.resolve_theme(prefs) == "light"
+
+
+# ---------------------------------------------------------------- the cli hook -------------
+
+
+def test_serve_mode_hands_an_embedding_host_the_gateway(tmp_path, monkeypatch):
+    """No terminal parking, no auto-reload, and it ends when the host's stop event is set."""
+    import socket
+
+    cfg_dir = tmp_path / "config" / "cagentic"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.json").write_text(
+        json.dumps({"browser": {"enabled": False}, "gateway": {"auto_reload": True}})
+    )
+    (tmp_path / "work").mkdir()
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "work"))
+    monkeypatch.setattr(cli, "_list_models_with_retry", lambda client: ["llama3.2"])
+    monkeypatch.setattr(
+        "cagentic.autoreload.GatewayReloader",
+        lambda *a, **k: pytest.fail("an embedded gateway must never auto-reload"),
+    )
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    stop = threading.Event()
+    got = {}
+
+    def on_gateway(gateway):
+        got["port"] = gateway.port
+        stop.set()
+
+    options = cli.RuntimeOptions(
+        mode="serve",
+        model="llama3.2",
+        cwd=tmp_path / "work",
+        port=port,
+        on_gateway=on_gateway,
+        stop_event=stop,
+    )
+    result: dict = {}
+    worker = threading.Thread(target=lambda: result.update(code=cli._run_runtime(options)))
+    worker.start()  # off the main thread, as the desktop app runs it
+    worker.join(30)
+    assert not worker.is_alive()
+    assert result["code"] == 0
+    assert got["port"] >= port
+
+
+# ---------------------------------------------------------------- packaging ----------------
+
+
+def test_the_desktop_extra_keeps_the_core_at_four():
+    try:
+        import tomllib
+    except ImportError:  # pragma: no cover - only on <3.11
+        tomllib = pytest.importorskip("tomli")
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert any(
+        d.startswith("pywebview") for d in project["project"]["optional-dependencies"]["desktop"]
+    )
+    assert project["project"]["gui-scripts"]["cagentic-desktop"] == "cagentic.desktop:main"
+    data = project["tool"]["setuptools"]["package-data"]["cagentic"]
+    for pattern in ("desktop_assets/*.html", "desktop_assets/*.png", "desktop_assets/*.ico"):
+        assert pattern in data
+
+
+def test_the_desktop_assets_ship():
+    for name in ("splash.html", "cagentic.png", "cagentic.ico"):
+        assert desktop._asset_path(name).is_file(), name
+
+
+def test_the_self_test_passes_from_source(monkeypatch, capsys):
+    # self_test() points these at a temp dir of its own; registering them here restores them.
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", "")
+    pytest.importorskip("webview", reason="the desktop extra isn't installed")
+    assert desktop.self_test() == 0
+
+
+def test_windows_gets_an_ico_and_every_entry_is_a_bitmap(monkeypatch):
+    """The first Windows launch crashed: pywebview handed a PNG to System.Drawing.Icon.
+
+    .NET Framework's Icon also refuses PNG-compressed entries inside an .ico, so the file has to
+    be classic bitmaps throughout, not just carry the right extension.
+    """
+    import struct
+
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    assert desktop.window_icon_name() == "cagentic.ico"
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+    assert desktop.window_icon_name() == "cagentic.png"
+
+    data = desktop._asset_path("cagentic.ico").read_bytes()
+    reserved, kind, count = struct.unpack("<HHH", data[:6])
+    assert (reserved, kind) == (0, 1) and count >= 8
+    for i in range(count):
+        size, offset = struct.unpack("<II", data[6 + 16 * i + 8 : 6 + 16 * i + 16])
+        assert data[offset : offset + 4] != b"\x89PNG", f"entry {i} is PNG-compressed"
+
+
+# ---------------------------------------------------------------- running in the background -
+
+
+class TrayStub:
+    def __init__(self) -> None:
+        self.running = True
+        self.notes: list[str] = []
+        self.stopped = False
+
+    def notify(self, message: str) -> None:
+        self.notes.append(message)
+
+    def stop(self) -> None:
+        self.stopped = True
+        self.running = False
+
+
+class HideableWindow(FakeWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden = threading.Event()
+        self.destroyed = False
+        self.shown = 0
+
+    def hide(self) -> None:
+        self.hidden.set()
+
+    def show(self) -> None:
+        self.shown += 1
+
+    def restore(self) -> None:
+        pass
+
+    def destroy(self) -> None:
+        self.destroyed = True
+
+
+def test_closing_the_window_hides_it_to_the_tray(tmp_path):
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = HideableWindow()
+    app.tray = TrayStub()
+    assert app.on_closing() is False, "the close must be cancelled"
+    assert app.window.hidden.wait(2)
+    assert not app._stop.is_set(), "the gateway keeps running"
+    assert len(app.tray.notes) == 1
+    app.on_closing()
+    assert len(app.tray.notes) == 1, "the hint is shown once, not at every close"
+
+
+def test_without_a_tray_closing_quits(tmp_path):
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = HideableWindow()
+    assert app.on_closing() is True
+
+
+def test_quit_from_the_tray_really_closes(tmp_path):
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = HideableWindow()
+    app.tray = TrayStub()
+    app.quit()
+    assert app.tray.stopped and app.window.destroyed
+    assert app.on_closing() is True, "the close that destroy() triggers must go through"
+
+
+def test_a_sign_in_launch_shows_the_window_when_setup_needs_the_person(tmp_path, monkeypatch):
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", lambda self: [])
+    app = desktop.DesktopApp(tmp_path / "log")
+    window = HideableWindow()
+    app.window = window
+    app.on_loaded()
+    app.background = True
+    monkeypatch.setattr(
+        app, "_retry", type("E", (), {"wait": lambda s: app._stop.set(), "clear": lambda s: None})()
+    )
+    app.boot()
+    assert window.shown == 1 and app.background is False
+
+
+def test_a_sign_in_launch_does_not_pop_an_open_window():
+    shown = threading.Event()
+    first = desktop.SingleInstance(on_show=shown.set)
+    first.claim()
+    try:
+        assert desktop.SingleInstance(on_show=lambda: None).signal_existing_quietly()
+        assert not shown.wait(0.3)
+    finally:
+        first.release()
+
+
+def test_start_at_sign_in_round_trips_on_linux(monkeypatch):
+    from cagentic import desktop_background as bg
+
+    monkeypatch.setattr(bg.sys, "platform", "linux")
+    assert bg.autostart_supported()
+    assert bg.set_autostart(True) and bg.autostart_enabled()
+    text = bg._xdg_autostart_file().read_text(encoding="utf-8")
+    assert "--background" in text and "cagentic.desktop" in text
+    assert bg.set_autostart(False) and not bg.autostart_enabled()
+
+
+def test_the_sign_in_command_starts_hidden_and_windowless(monkeypatch, tmp_path):
+    from cagentic import desktop_background as bg
+
+    monkeypatch.setattr(bg.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(bg.sys, "executable", r"C:\Program Files\Cagentic\Cagentic.exe")
+    command = bg.launch_command()
+    assert command[-1] == "--background"
+    # The installer writes exactly this form, so the tray toggle and the installer agree.
+    assert (
+        bg._windows_command_line(command)
+        == r'"C:\Program Files\Cagentic\Cagentic.exe" --background'
+    )

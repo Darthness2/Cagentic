@@ -257,6 +257,67 @@ class OllamaClient:
         # whole listing.
         return [m["name"] for m in models if isinstance(m, dict) and m.get("name")]
 
+    def list_models_detailed(self) -> list[dict]:
+        """`/api/tags` as Ollama returns it: name, size, modified_at and `details`.
+
+        The model browser needs sizes and quantization, which `list_models()`
+        throws away. Raises OllamaError when the server can't be reached, so the
+        caller can tell "nothing installed" from "Ollama isn't running".
+        """
+        try:
+            r = requests.get(f"{self.host}/api/tags", timeout=10)
+            r.raise_for_status()
+            models = r.json().get("models", [])
+        except (requests.RequestException, ValueError) as e:
+            raise OllamaError(_explain_connection_error(self.host, e)) from e
+        return [m for m in models if isinstance(m, dict) and m.get("name")]
+
+    def pull_stream(self, model: str) -> Iterator[dict]:
+        """Stream `/api/pull` progress events for *model*.
+
+        Each event is Ollama's own JSON line (`status`, and `digest`/`total`/
+        `completed` while a layer downloads). Closing the generator closes the
+        connection, which is how Ollama is told to stop; the layers it already
+        has stay in its blob store, so pulling again resumes rather than restarts.
+        The read timeout is a gap between lines, not a cap on the download.
+        """
+        try:
+            r = requests.post(
+                f"{self.host}/api/pull",
+                json={"model": model, "stream": True},
+                stream=True,
+                timeout=(self.connect_timeout, max(self.read_timeout, 600.0)),
+            )
+        except requests.RequestException as e:
+            raise OllamaError(_explain_connection_error(self.host, e)) from e
+        try:
+            if r.status_code != 200:
+                raise OllamaError(_explain_http_error(r.status_code, r.text[:500]))
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    yield event
+        except requests.RequestException as e:
+            raise OllamaError(_explain_connection_error(self.host, e)) from e
+        finally:
+            r.close()
+
+    def delete_model(self, model: str) -> None:
+        """Remove *model* from Ollama's store. Raises OllamaError on failure."""
+        try:
+            r = requests.delete(f"{self.host}/api/delete", json={"model": model}, timeout=30)
+        except requests.RequestException as e:
+            raise OllamaError(_explain_connection_error(self.host, e)) from e
+        if r.status_code == 404:
+            raise OllamaError(f"'{model}' is not installed.")
+        if r.status_code != 200:
+            raise OllamaError(_explain_http_error(r.status_code, r.text[:500]))
+
     def loaded_models(self) -> list[dict]:
         """List currently-resident models (calls Ollama's /api/ps).
 
