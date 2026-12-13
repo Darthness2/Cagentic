@@ -130,11 +130,14 @@ def _install_deps() -> bool:
 
 
 def _run_desktop(args: list[str]) -> int:
-    """Open the desktop window, installing pywebview (the `desktop` extra) the first time."""
+    """Open the desktop window, installing the `desktop` extra the first time it is missing."""
     try:
+        # Every package the extra names, not just the first: an install from before the tray
+        # icon existed has pywebview but not pystray, and closing the window would quit.
+        import pystray  # noqa: F401
         import webview  # noqa: F401
     except ImportError:
-        print("Installing the desktop extra (pywebview)…")
+        print("Installing the desktop extra (pywebview, pystray)…")
         try:
             subprocess.check_call(
                 [sys.executable, "-m", "pip", "install", "-e", f"{REPO_ROOT}[desktop]", "--quiet"]
