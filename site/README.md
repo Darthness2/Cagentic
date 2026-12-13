@@ -1,8 +1,11 @@
 # cagentic.app
 
 The public page for Cagentic: plain HTML, CSS and JS with no build step, in
-keeping with the rest of the repo. Fonts are copies of the gateway's
-(`cagentic/gateway_assets/fonts/`), so the page and the app read as one product.
+keeping with the rest of the repo. It follows the black and white design system
+(`design-system/cagentic-gateway/MASTER.md`), with Geist copied from the
+gateway's own fonts so the page and the app read as one product. The layout
+borrows from anygear.app: one live panel up top, principles, a roadmap, and a
+download panel.
 
 ## What it does
 
@@ -18,7 +21,13 @@ keeping with the rest of the repo. Fonts are copies of the gateway's
   `tool_labels.py`), labelled as recorded. With a readable Ollama the visitor can
   also chat with their own model, labelled as plain chat without tools.
 
-Nothing is sent to any server but the visitor's own machine. No analytics.
+- **Offers the desktop app** from the latest GitHub Release
+  (`api.github.com/repos/Darthness2/Cagentic/releases/latest`), picking the file
+  for the visitor's system by name pattern, with help for the SmartScreen warning
+  an unsigned installer gets. Before the first release it says so and points at
+  `python run.py --desktop`.
+
+The only outside request is that one to GitHub. No analytics, no cookies.
 
 ## Browsers
 

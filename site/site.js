@@ -136,23 +136,39 @@
     }
   }
 
-  function fillChips(list, models, active) {
-    list.replaceChildren();
+  // Where a model comes from, in the words a visitor would use.
+  function source(name) {
+    if (/^(hf\.co|huggingface\.co)\//.test(name)) return "Hugging Face";
+    if (/^openai:/.test(name)) return "OpenAI";
+    if (/^anthropic:/.test(name)) return "Anthropic";
+    return "Ollama";
+  }
+
+  function fillModels(tbody, models, active) {
+    tbody.replaceChildren();
     const bare = (active || "").replace(/^ollama:/, "");
     const shown = models.slice(0, 8);
-    for (const name of shown) {
-      const li = document.createElement("li");
-      li.textContent = name;
-      if (name === bare) li.classList.add("active");
-      list.append(li);
-    }
+    shown.forEach((name, i) => {
+      const row = tbody.insertRow();
+      row.style.setProperty("--row", String(i));
+      row.insertCell().textContent = name;
+      row.insertCell().textContent = source(name);
+      const state = row.insertCell();
+      if (name === bare) {
+        const dot = document.createElement("span");
+        dot.className = "dot dot-ok";
+        dot.setAttribute("aria-hidden", "true");
+        state.append(dot, "In use");
+      }
+    });
     if (models.length > shown.length) {
-      const li = document.createElement("li");
-      li.className = "more";
-      li.textContent = `+${models.length - shown.length} more`;
-      list.append(li);
+      const row = tbody.insertRow();
+      const cell = row.insertCell();
+      cell.colSpan = 3;
+      cell.className = "more";
+      cell.textContent = `and ${models.length - shown.length} more`;
     }
-    list.hidden = models.length === 0;
+    tbody.closest("table").hidden = models.length === 0;
   }
 
   let openTimer = null;
@@ -175,8 +191,9 @@
       $('[data-fill="version"]', pane).textContent = data.version ? String(data.version) : "";
       $('[data-fill="model-line"]', pane).textContent = data.model ? `Using ${String(data.model).replace(/^ollama:/, "")}.` : "";
       const models = (data.models && data.models.length) ? data.models : (ollama?.models || []);
-      fillChips($('[data-fill="models"]', pane), models, data.model);
+      fillModels($('[data-fill="models"]', pane), models, data.model);
       $("#open-cagentic").href = url;
+      $("#probe-addr").textContent = `127.0.0.1:${port}`;
       $("#auto-open").checked = store.get(KEY_AUTO) === "1";
 
       const stay = new URLSearchParams(location.search).has("stay");
@@ -195,8 +212,9 @@
         const pane = $('[data-pane="ollama"]');
         const n = ollama.models.length;
         $('[data-fill="count"]', pane).textContent = n === 1 ? "1 model" : `${n} models`;
-        fillChips($('[data-fill="models"]', pane), ollama.models);
+        fillModels($('[data-fill="models"]', pane), ollama.models);
         $("#talk-own").hidden = n === 0;
+        $("#probe-addr").textContent = "127.0.0.1:11434";
         show("ollama");
       } else {
         show("ollama-locked");
@@ -243,6 +261,70 @@
     const perm = await loopbackPermission();
     if (perm === "granted" || (perm === "unknown" && store.get(KEY_CHECKED) === "1")) check({ auto: true });
   })();
+
+  /* -- downloads, from GitHub Releases ----------------------------------- */
+
+  // The release workflow (.github/workflows/desktop.yml) attaches
+  // Cagentic-Setup-<v>.exe and Cagentic-<v>-portable.zip to a v* release.
+  // Patterns rather than exact names, so a Mac or Linux build slots in later.
+  const PLATFORMS = [
+    { os: "win", label: "Windows installer", test: /setup.*\.exe$|\.msi$/i },
+    { os: "win", label: "Windows, portable", test: /portable.*\.zip$/i },
+    { os: "mac", label: "macOS", test: /\.dmg$/i },
+    { os: "linux", label: "Linux", test: /\.AppImage$|\.deb$/i },
+  ];
+
+  function size(bytes) {
+    return bytes > 1e6 ? `${(bytes / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+  }
+
+  async function loadRelease() {
+    let rel;
+    try {
+      const res = await fetch("https://api.github.com/repos/Darthness2/Cagentic/releases/latest", {
+        headers: { Accept: "application/vnd.github+json" },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) return; // 404 until the first full release: keep the "coming soon" state.
+      rel = await res.json();
+    } catch {
+      return;
+    }
+    const files = [];
+    for (const asset of rel.assets || []) {
+      const kind = PLATFORMS.find((p) => p.test.test(asset.name));
+      if (kind) files.push({ ...kind, name: asset.name, url: asset.browser_download_url, bytes: asset.size });
+    }
+    if (!files.length) return;
+
+    const box = $("#download");
+    const version = String(rel.tag_name || "").replace(/^v/, "");
+    const mine = files.find((f) => f.os === guess) || files[0];
+    $("#dl-sub").textContent = `Cagentic ${version}`;
+    $("#dl-version").textContent = rel.published_at ? new Date(rel.published_at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
+    $("#dl-lede").textContent = mine.os === guess
+      ? `The latest release for your computer is ready.`
+      : `There's no build for your system yet. Here's what this release has; or run it from source with python run.py --desktop.`;
+    const primary = $("#dl-primary");
+    primary.href = mine.url;
+    primary.textContent = `Download for ${mine.label.replace(/ installer$/, "")}`;
+    const list = $("#dl-files");
+    list.replaceChildren();
+    for (const f of files) {
+      const li = document.createElement("li");
+      const name = document.createElement("code");
+      name.textContent = f.name;
+      const meta = el("span", "meta", `${f.label}, ${size(f.bytes)}`);
+      const link = el("a", null, "Download");
+      link.href = f.url;
+      li.append(name, meta, link);
+      list.append(li);
+    }
+    $("#dl-unsigned").hidden = !files.some((f) => f.os === "win");
+    box.dataset.state = "ready";
+    $('[data-dl="none"]', box).hidden = true;
+    $('[data-dl="ready"]', box).hidden = false;
+  }
 
   /* -- the demo ----------------------------------------------------------- */
 
@@ -646,4 +728,5 @@
     add(el("div", "msg msg-user", text));
     add(el("p", "msg-note", "This demo plays recorded runs, so it can't answer that one. Pick a request on the left, or install Cagentic to ask it anything."));
   });
+  loadRelease();
 })();
