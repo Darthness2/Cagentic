@@ -73,12 +73,30 @@
       </button>
       <span class="wordmark"><span class="brand-mark mini" aria-hidden="true"><svg class="ico"><use href="#i-mark"/></svg></span>Cagentic</span>
       <div class="model-control">
-        <button class="model-switch" id="modelSwitch" type="button" title="Switch model" aria-haspopup="menu" aria-controls="modelMenu" aria-expanded="false">
+        <button class="model-switch" id="modelSwitch" type="button" title="Switch model" aria-haspopup="dialog" aria-controls="modelMenu" aria-expanded="false">
           <span class="ms-dot" id="msDot" aria-hidden="true"></span>
           <span class="ms-name" id="msName">&#8230;</span>
           <svg class="ico ms-caret" aria-hidden="true"><use href="#i-chevron-down"/></svg>
         </button>
-        <div class="model-menu hidden" id="modelMenu" role="menu" aria-label="Available models"></div>
+        <div class="model-menu hidden" id="modelMenu" role="dialog" aria-label="Choose a model">
+          <label class="mm-search">
+            <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
+            <input id="mmSearch" type="text" placeholder="Search models" aria-label="Search models" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="mmList" aria-autocomplete="list">
+          </label>
+          <div class="mm-list" id="mmList" role="listbox" aria-label="Models"></div>
+          <div class="mm-effort">
+            <span class="mm-effort-label" id="mmEffortLabel">Effort</span>
+            <div class="seg" id="mmEffort" role="radiogroup" aria-labelledby="mmEffortLabel">
+              <button type="button" role="radio" data-value="low" data-effort="low">Low</button>
+              <button type="button" role="radio" data-value="medium" data-effort="medium">Medium</button>
+              <button type="button" role="radio" data-value="high" data-effort="high">High</button>
+            </div>
+          </div>
+          <div class="mm-foot">
+            <button type="button" class="mm-link" id="mmBrowse"><svg class="ico sm" aria-hidden="true"><use href="#i-cube"/></svg>Browse and download</button>
+            <button type="button" class="mm-link" id="mmProviders"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg>Add a provider</button>
+          </div>
+        </div>
       </div>
     </div>
     <div class="conversation-heading">

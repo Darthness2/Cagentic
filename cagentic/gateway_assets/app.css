@@ -2755,9 +2755,6 @@ div.mb-row { cursor: default; }
 .mb-toast.show { opacity: 1; transform: translate(-50%, 0); }
 .mb-toast.err { background: var(--hot); color: var(--on-hot); }
 
-.mm-sep { height: 1px; background: var(--border); margin: var(--s-1) var(--s-1); }
-.mm-browse { color: var(--accent) !important; }
-.mm-browse .mm-tick { color: var(--accent); }
 .sidebar-pull-badge {
   margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--r-pill);
   background: var(--accent); color: var(--on-accent); font: 600 var(--fs-xs)/18px var(--ui); text-align: center;
@@ -3142,3 +3139,63 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* On the home screen the composer sits mid-window with the greeting above it, so the list opens downward. */
 #app.empty-chat .slash-menu { bottom: auto; top: calc(100% + var(--s-2)); }
 .search-kbd kbd { gap: 4px; }
+
+
+/* ---- Model picker ---------------------------------------------------------------------------
+   One menu answers "which model, and how hard should it think": search on top, models grouped by
+   where they run with their size as a mono fact on the right, effort and the two ways to get more
+   models pinned underneath so they stay put while the list scrolls. */
+.model-menu {
+  width: 420px; max-width: calc(100vw - var(--s-6)); min-width: 0; max-height: min(560px, calc(100vh - 80px));
+  padding: 0; overflow: hidden; display: flex; flex-direction: column;
+  background: var(--code-bg);
+}
+.model-menu.hidden { display: none; }
+.mm-search {
+  display: flex; align-items: center; gap: var(--s-2); flex: none;
+  padding: var(--s-2) var(--s-3); border-bottom: 1px solid var(--border); color: var(--text-dim);
+}
+.mm-search input {
+  flex: 1; min-width: 0; background: transparent; border: 0; outline: 0;
+  color: var(--text); font: inherit; font-size: var(--fs-sm); padding: var(--s-1) 0;
+}
+.mm-search input::placeholder { color: var(--text-dim); }
+.mm-search:focus-within { color: var(--text); }
+.mm-list { flex: 1; min-height: 0; overflow-y: auto; padding: var(--s-1); }
+.mm-group {
+  padding: var(--s-2) var(--s-3) var(--s-1); font-size: var(--fs-xs); color: var(--text-dim);
+}
+.mm-group:not(:first-child) { margin-top: var(--s-1); border-top: 1px solid var(--border); padding-top: var(--s-3); }
+.model-menu .mm-item {
+  width: 100%; min-height: 36px; padding: var(--s-2) var(--s-3); gap: var(--s-2);
+  background: transparent; border: 0; text-align: left; font-family: var(--ui);
+  font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap;
+}
+.model-menu .mm-item:hover { background: transparent; }
+.model-menu .mm-item.cursor { background: var(--surface-2); color: var(--text); }
+.model-menu .mm-item .mm-tick { color: var(--text); width: 14px; flex: none; display: inline-flex; }
+.mm-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mm-name, .mm-sub { overflow: hidden; text-overflow: ellipsis; }
+.mm-sub { color: var(--text-dim); font-size: var(--fs-xs); font-weight: 400; }
+.mm-meta { flex: none; font-family: var(--code); font-size: var(--fs-xs); color: var(--text-dim); }
+.mm-note, .mm-empty { padding: var(--s-3); font-size: var(--fs-xs); color: var(--text-dim); white-space: normal; }
+.mm-empty { padding: var(--s-5) var(--s-3); text-align: center; font-size: var(--fs-sm); }
+.mm-effort {
+  flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--s-3);
+  padding: var(--s-2) var(--s-3); border-top: 1px solid var(--border);
+}
+.mm-effort-label { font-size: var(--fs-sm); color: var(--text-2); }
+.mm-foot {
+  flex: none; display: flex; gap: var(--s-1); padding: var(--s-1);
+  border-top: 1px solid var(--border);
+}
+.mm-link {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: var(--s-2);
+  min-height: 32px; padding: var(--s-1) var(--s-2); background: transparent; border: 0;
+  border-radius: var(--r-control); color: var(--text-2); font: inherit; font-size: var(--fs-xs); cursor: pointer;
+}
+.mm-link:hover { background: var(--surface-2); color: var(--text); }
+.mm-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (max-width: 760px) {
+  .model-menu { position: fixed; left: var(--s-3); right: var(--s-3); top: 52px; width: auto; max-width: none; }
+}

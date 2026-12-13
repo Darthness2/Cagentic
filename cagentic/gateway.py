@@ -102,6 +102,34 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
 # Settings > Personalization > Response style. Like the effort dial, it steers a
 # model with no native knob by adding a short section to the system prompt;
 # "default" adds nothing, so an untouched install sends the prompt it always did.
+_MODEL_GROUP_LABELS = (
+    ("local", "On this computer"),
+    ("openai", "OpenAI"),
+    ("anthropic", "Anthropic"),
+)
+_HF_PREFIXES = ("hf.co/", "huggingface.co/")
+
+
+def model_display_name(spec: str) -> tuple[str, str]:
+    """What the picker shows for a model spec: ``(name, owner)``.
+
+    A provider prefix is dropped because the group heading already says it. A Hugging Face tag
+    (`hf.co/<owner>/<repo>-GGUF:<quant>`) is named by its repository, with the owner returned
+    separately: the full tag is too long for a menu row and its quantization is shown as a
+    fact beside the name. Anything that doesn't have that shape is shown as it is spelled.
+    """
+    name = re.sub(r"^(anthropic|openai|ollama):", "", spec or "")
+    for prefix in _HF_PREFIXES:
+        if name.startswith(prefix):
+            parts = name[len(prefix) :].split("/")
+            if len(parts) != 2 or not all(parts):
+                return name, ""
+            repo = parts[1].split(":", 1)[0]
+            repo = re.sub(r"[-_.]gguf$", "", repo, flags=re.IGNORECASE) or repo
+            return repo, parts[0]
+    return name, ""
+
+
 RESPONSE_STYLES = ("default", "concise", "detailed")
 _RESPONSE_STYLE_PROMPTS = {
     "concise": (
@@ -1722,6 +1750,69 @@ class Gateway:
         models.sort(key=lambda x: x["modified"], reverse=True)
         return {"available": True, "models": models, "active": self._model_spec}
 
+    def model_catalog(self) -> dict:
+        """Every model that can be switched to, grouped by where it runs, for the picker.
+
+        Unlike `installed_models` this never fails as a whole: Ollama being down only empties
+        the facts about local models (and says so in `local_available`), because the cloud
+        models and the one in use still have to be choosable.
+        """
+        from .ollama_client import OllamaError
+
+        listed = _all_models(self.config, cached_only=True)
+        facts: dict[str, dict] = {}
+        local_available = True
+        try:
+            for m in _build_client(self.config, "ollama").list_models_detailed():
+                raw_details = m.get("details")
+                details: dict = raw_details if isinstance(raw_details, dict) else {}
+                facts[str(m.get("name"))] = {
+                    "size": int(m.get("size") or 0),
+                    "params": details.get("parameter_size") or "",
+                    "quant": details.get("quantization_level") or "",
+                }
+        except (OllamaError, RuntimeError, OSError):
+            local_available = False
+
+        specs: dict[str, list[str]] = {
+            "local": list(dict.fromkeys([*(listed.get("ollama") or []), *facts])),
+            "openai": list(listed.get("openai") or []),
+            "anthropic": list(listed.get("anthropic") or []),
+        }
+        current = self._model_spec
+        if current and not any(current in group for group in specs.values()):
+            # The model in use always has a row, or the menu would show nothing ticked.
+            prefix = current.split(":", 1)[0]
+            specs[prefix if prefix in ("openai", "anthropic") else "local"].insert(0, current)
+
+        groups = []
+        for group_id, label in _MODEL_GROUP_LABELS:
+            rows = []
+            for spec in specs[group_id]:
+                name, owner = model_display_name(spec)
+                bare = re.sub(r"^ollama:", "", spec)
+                rows.append(
+                    {
+                        "spec": spec,
+                        "name": name,
+                        "owner": owner,
+                        "source": "huggingface"
+                        if bare.startswith(_HF_PREFIXES)
+                        else group_id
+                        if group_id != "local"
+                        else "ollama",
+                        **facts.get(bare, {"size": 0, "params": "", "quant": ""}),
+                    }
+                )
+            if rows:
+                groups.append({"id": group_id, "label": label, "models": rows})
+        return {
+            "active": current,
+            "effort": self.agent.state.effort or "",
+            "local_available": local_available,
+            "groups": groups,
+        }
+
     def hub_search(self, query: str, sort: str) -> dict:
         try:
             return {"results": model_hub.search_hf(query, sort)}
@@ -3335,6 +3426,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(self._gw().browse_workspace((qs.get("path") or [""])[0]))
             except WorkspaceError as exc:
                 self._json({"error": str(exc)}, status=exc.status)
+        elif path == "/api/models/catalog":
+            self._json(self._gw().model_catalog())
         elif path == "/api/models/installed":
             self._json(self._gw().installed_models())
         elif path == "/api/models/pulls":

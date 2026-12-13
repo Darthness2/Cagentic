@@ -1,0 +1,174 @@
+"""The model picker: one grouped, searchable menu instead of a flat list of raw tags.
+
+The header menu used to print every provider's models in one column exactly as the provider spells
+them, so `hf.co/bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M` sat beside `openai:gpt-4o` with nothing
+to say which runs on this computer or how big it is. The catalog behind the new menu has a few
+rules worth pinning: the model in use is always listed, Ollama being down is a state and not an
+error, and a Hugging Face tag is shown by its repository name with the owner beside it.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from cagentic import gateway as gateway_module
+from cagentic.agent import Agent
+from cagentic.gateway import Gateway
+from cagentic.ollama_client import OllamaClient, OllamaError
+
+_ROOT = Path(__file__).resolve().parents[1]
+_ASSETS = _ROOT / "cagentic" / "gateway_assets"
+_HTML = (_ASSETS / "index.html").read_text(encoding="utf-8")
+_CSS = (_ASSETS / "app.css").read_text(encoding="utf-8")
+_JS = (_ASSETS / "app.js").read_text(encoding="utf-8")
+
+_LOCAL = [
+    {
+        "name": "qwen3:8b",
+        "size": 5_200_000_000,
+        "modified_at": "2026-12-01T00:00:00Z",
+        "details": {"parameter_size": "8.2B", "quantization_level": "Q4_K_M"},
+    },
+    {
+        "name": "hf.co/bartowski/Qwen2.5-7B-Instruct-GGUF:Q5_K_M",
+        "size": 5_400_000_000,
+        "modified_at": "2026-12-10T00:00:00Z",
+        "details": {"parameter_size": "7.6B", "quantization_level": "Q5_K_M"},
+    },
+]
+
+
+def _gateway(tmp_path, monkeypatch, *, model="qwen3:8b", cloud=None, local=_LOCAL) -> Gateway:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "root"))
+    listed = {"ollama": [m["name"] for m in (local or [])], **(cloud or {})}
+    monkeypatch.setattr(gateway_module, "_all_models", lambda cfg, **kwargs: listed)
+    if local is None:
+
+        def down(self):
+            raise OllamaError("Ollama isn't running")
+
+        monkeypatch.setattr(OllamaClient, "list_models_detailed", down)
+    else:
+        monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda self: list(local))
+    (tmp_path / "root").mkdir(exist_ok=True)
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), model, tmp_path / "root")
+    return Gateway(agent, {"gateway": {"port": 19515}}, port=19515)
+
+
+def _group(catalog: dict, group_id: str) -> dict:
+    return next(g for g in catalog["groups"] if g["id"] == group_id)
+
+
+# -- the catalog ------------------------------------------------------------------------------
+
+
+def test_models_are_grouped_by_where_they_run(tmp_path, monkeypatch) -> None:
+    gw = _gateway(
+        tmp_path,
+        monkeypatch,
+        cloud={"openai": ["openai:gpt-4o"], "anthropic": ["anthropic:claude-sonnet-4-5"]},
+    )
+    catalog = gw.model_catalog()
+    assert [(g["id"], g["label"]) for g in catalog["groups"]] == [
+        ("local", "On this computer"),
+        ("openai", "OpenAI"),
+        ("anthropic", "Anthropic"),
+    ]
+    assert [m["spec"] for m in _group(catalog, "openai")["models"]] == ["openai:gpt-4o"]
+    assert _group(catalog, "openai")["models"][0]["name"] == "gpt-4o"
+
+
+def test_a_local_model_says_how_big_it_is(tmp_path, monkeypatch) -> None:
+    catalog = _gateway(tmp_path, monkeypatch).model_catalog()
+    row = next(m for m in _group(catalog, "local")["models"] if m["spec"] == "qwen3:8b")
+    assert row["name"] == "qwen3:8b"
+    assert (row["params"], row["quant"], row["size"]) == ("8.2B", "Q4_K_M", 5_200_000_000)
+    assert row["source"] == "ollama"
+
+
+def test_a_hugging_face_tag_is_named_by_its_repository(tmp_path, monkeypatch) -> None:
+    catalog = _gateway(tmp_path, monkeypatch).model_catalog()
+    row = next(m for m in _group(catalog, "local")["models"] if m["source"] == "huggingface")
+    # The spec that is switched to stays the full tag; only what is shown is shortened.
+    assert row["spec"] == "hf.co/bartowski/Qwen2.5-7B-Instruct-GGUF:Q5_K_M"
+    assert row["name"] == "Qwen2.5-7B-Instruct"
+    assert row["owner"] == "bartowski"
+
+
+def test_the_model_in_use_is_listed_even_when_no_provider_reports_it(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch, model="openai:gpt-4.1", local=[])
+    catalog = gw.model_catalog()
+    assert catalog["active"] == "openai:gpt-4.1"
+    assert [m["spec"] for m in _group(catalog, "openai")["models"]] == ["openai:gpt-4.1"]
+
+
+def test_ollama_being_down_is_a_state_not_an_error(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch, cloud={"openai": ["openai:gpt-4o"]}, local=None)
+    catalog = gw.model_catalog()
+    # api() in the page treats an `error` key as a failed request, which would blank the menu.
+    assert "error" not in catalog
+    assert catalog["local_available"] is False
+    assert [m["spec"] for m in _group(catalog, "openai")["models"]] == ["openai:gpt-4o"]
+
+
+def test_an_empty_provider_has_no_heading(tmp_path, monkeypatch) -> None:
+    catalog = _gateway(tmp_path, monkeypatch).model_catalog()
+    assert [g["id"] for g in catalog["groups"]] == ["local"]
+
+
+def test_the_catalog_carries_the_effort_level(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch)
+    assert gw.set_effort("high").get("ok")
+    assert gw.model_catalog()["effort"] == "high"
+
+
+@pytest.mark.parametrize(
+    ("spec", "name", "owner"),
+    [
+        ("llama3.2:3b", "llama3.2:3b", ""),
+        ("ollama:llama3.2:3b", "llama3.2:3b", ""),
+        ("anthropic:claude-sonnet-4-5", "claude-sonnet-4-5", ""),
+        ("hf.co/unsloth/gemma-3-4b-it-GGUF:Q4_K_M", "gemma-3-4b-it", "unsloth"),
+        ("huggingface.co/a/b", "b", "a"),
+        ("hf.co/odd", "hf.co/odd", ""),
+    ],
+)
+def test_display_names(spec: str, name: str, owner: str) -> None:
+    assert gateway_module.model_display_name(spec) == (name, owner)
+
+
+# -- the menu ---------------------------------------------------------------------------------
+
+
+def test_the_menu_can_be_searched() -> None:
+    assert 'id="mmSearch"' in _HTML and 'id="mmList"' in _HTML
+    assert "function modelMenuFilter(" in _JS
+    assert "No models match" in _JS
+
+
+def test_the_menu_reads_the_catalog_and_falls_back_to_plain_names() -> None:
+    assert "/api/models/catalog" in _JS
+    # Opening must not wait on the request: the last known list is drawn first.
+    opening = _JS[_JS.index("function toggleModelMenu()") : _JS.index("function closeModelMenu()")]
+    assert opening.index("renderModelMenu()") < opening.index("loadModelCatalog()")
+    assert "function fallbackCatalog()" in _JS
+
+
+def test_effort_sits_in_the_menu() -> None:
+    assert 'id="mmEffort"' in _HTML
+    for level in ("low", "medium", "high"):
+        assert f'data-effort="{level}"' in _HTML
+    assert "api('/api/effort',{effort:" in _JS
+
+
+def test_the_menu_leads_on_to_downloads_and_provider_setup() -> None:
+    assert 'id="mmBrowse"' in _HTML and 'id="mmProviders"' in _HTML
+    assert "openSettings('models')" in _JS
+
+
+def test_the_menu_is_styled_from_tokens() -> None:
+    for rule in (".mm-search", ".mm-group", ".mm-meta", ".mm-foot", ".mm-effort"):
+        assert rule in _CSS

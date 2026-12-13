@@ -2761,7 +2761,7 @@ function setBootReady(ready){
   syncComposerState();
 }
 function modelLabel(m){ return (m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
-function setModelBadge(m){ const n=$('#msName'); if(n) n.textContent=modelLabel(m); }
+function setModelBadge(m){ const n=$('#msName'); if(!n) return; n.textContent=modelShortName(m); const sw=$('#modelSwitch'); if(sw) sw.title=m?'Model: '+m:'Switch model'; }
 async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
@@ -2826,55 +2826,141 @@ async function refreshChats(){
 }
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
-function renderModelMenu(){
-  const menu=$('#modelMenu'); const models=state.settings.models||[];
-  if(!models.length){ menu.innerHTML='<div class="mm-item">'+esc(state.settings.model||'No models available')+'</div>'; appendBrowseEntry(menu); return; }
-  menu.innerHTML=models.map(m=>'<button class="mm-item'+(m===state.settings.model?' active':'')+'" type="button" role="menuitemradio" aria-checked="'+(m===state.settings.model?'true':'false')+'" data-m="'+esc(m)+'">'+
-    '<span class="mm-tick" aria-hidden="true">'+(m===state.settings.model?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+esc(m)+'</button>').join('');
-  menu.querySelectorAll('.mm-item').forEach(it=>{ if(it.dataset.m) it.onclick=()=>switchModel(it.dataset.m); });
-  appendBrowseEntry(menu);
+// The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
+// and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
+const mm={catalog:null,seq:0,at:0,rows:[]};
+const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
+function fallbackCatalog(){
+  const by={local:[],openai:[],anthropic:[]};
+  (state.settings.models||[]).forEach(m=>{
+    const p=/^(openai|anthropic):/.exec(m);
+    by[p?p[1]:'local'].push({spec:m,name:modelLabel(m),owner:'',source:'',size:0,params:'',quant:''});
+  });
+  return {active:state.settings.model,effort:state.settings.effort||'',local_available:true,
+    groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
 }
-function appendBrowseEntry(menu){
-  menu.insertAdjacentHTML('beforeend','<div class="mm-sep" role="separator"></div><button class="mm-item mm-browse" type="button" role="menuitem"><span class="mm-tick" aria-hidden="true"><svg class="ico sm"><use href="#i-cube"/></svg></span>Browse and download models\u2026</button>');
-  menu.querySelector('.mm-browse').onclick=()=>openModels();
+async function loadModelCatalog(){
+  const seq=++mm.seq;
+  try{
+    const c=await api('/api/models/catalog');
+    if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
+    mm.catalog=c; setModelBadge(state.settings.model);
+    if(!$('#modelMenu').classList.contains('hidden')) renderModelMenu();
+  }catch(e){}
+}
+function modelMenuFilter(catalog,query){
+  const terms=(query||'').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if(!terms.length) return catalog.groups;
+  return catalog.groups.map(g=>({...g,models:g.models.filter(m=>{
+    const hay=[m.spec,m.name,m.owner,g.label,m.params,m.quant,m.source==='huggingface'?'hugging face':''].join(' ').toLowerCase();
+    return terms.every(t=>hay.includes(t));
+  })})).filter(g=>g.models.length);
+}
+function mmSize(n){ return n>=1e9?(n/1e9).toFixed(1)+' GB':n>=1e6?Math.round(n/1e6)+' MB':''; }
+function modelShortName(spec){
+  const groups=(mm.catalog&&mm.catalog.groups)||[];
+  for(const g of groups){ const hit=g.models.find(m=>m.spec===spec); if(hit) return hit.name; }
+  return modelLabel(spec);
+}
+function renderModelMenu(){
+  const list=$('#mmList'); if(!list) return;
+  const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value;
+  const groups=modelMenuFilter(catalog,query);
+  let html='', n=0;
+  if(catalog.local_available===false&&!query.trim()) html+='<div class="mm-note">Ollama isn’t running, so the models on this computer can’t be listed.</div>';
+  groups.forEach(g=>{
+    html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';
+    g.models.forEach(m=>{
+      const on=m.spec===active;
+      const sub=[m.owner,m.source==='huggingface'?'Hugging Face':''].filter(Boolean).join(' · ');
+      const meta=[m.params,m.quant,mmSize(m.size)].filter(Boolean).join(' · ');
+      html+='<button class="mm-item'+(on?' active':'')+'" type="button" role="option" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(m.spec)+'">'+
+        '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
+        '<span class="mm-text"><span class="mm-name">'+esc(m.name)+'</span>'+(sub?'<span class="mm-sub">'+esc(sub)+'</span>':'')+'</span>'+
+        (meta?'<span class="mm-meta">'+esc(meta)+'</span>':'')+'</button>';
+      n++;
+    });
+  });
+  if(!n) html+='<div class="mm-empty">'+(query.trim()?'No models match “'+esc(query.trim())+'”.':'No models yet. Download one, or add a provider.')+'</div>';
+  list.innerHTML=html;
+  mm.rows=[...list.querySelectorAll('.mm-item')];
+  mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
+  const current=mm.rows.findIndex(it=>it.dataset.m===active);
+  modelMenuMark(query.trim()||current<0?0:current,true);
+  stSetRadio($('#mmEffort'),catalog.effort||state.settings.effort||'');
+}
+function modelMenuMark(i,scroll){
+  if(!mm.rows.length){ mm.at=-1; $('#mmSearch').removeAttribute('aria-activedescendant'); return; }
+  mm.at=(i+mm.rows.length)%mm.rows.length;
+  mm.rows.forEach((it,k)=>it.classList.toggle('cursor',k===mm.at));
+  $('#mmSearch').setAttribute('aria-activedescendant',mm.rows[mm.at].id);
+  if(scroll) mm.rows[mm.at].scrollIntoView({block:'nearest'});
 }
 async function switchModel(m){
   if(!state.bootReady) return;
   closeModelMenu();
+  if(m===state.settings.model) return;
   try{
     const r=await api('/api/model',{model:m});
-    state.settings.model=r.model; setModelBadge(r.model); renderModelMenu();
-    addNote('Model switched to '+r.model); setConnectionState('online');
+    state.settings.model=r.model; if(mm.catalog) mm.catalog.active=r.model;
+    setModelBadge(r.model); renderModelMenu();
+    addNote('Model switched to '+modelShortName(r.model)); setConnectionState('online');
   }catch(e){ addNote(e.message||'The model could not be switched.',true); }
+}
+async function setMenuEffort(level){
+  const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
+  stSetRadio(group,level);
+  try{
+    const r=await api('/api/effort',{effort:level});
+    state.settings.effort=r.effort; if(mm.catalog) mm.catalog.effort=r.effort;
+  }catch(e){ stSetRadio(group,before); addNote(e.message||'Effort could not be changed.',true); }
+}
+function toggleModelMenu(){
+  const menu=$('#modelMenu'), opening=menu.classList.contains('hidden');
+  if(!opening){ closeModelMenu(); return; }
+  closeHeaderMenu();
+  $('#mmSearch').value='';
+  menu.classList.remove('hidden');
+  $('#modelSwitch').setAttribute('aria-expanded','true');
+  renderModelMenu();
+  loadModelCatalog();
+  requestAnimationFrame(()=>$('#mmSearch').focus());
 }
 function closeModelMenu(){
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
 }
-function toggleModelMenu(){
-  const menu=$('#modelMenu'), opening=menu.classList.contains('hidden');
-  menu.classList.toggle('hidden',!opening);
-  $('#modelSwitch').setAttribute('aria-expanded',opening?'true':'false');
-  if(opening) requestAnimationFrame(()=>menu.querySelector('.mm-item.active, .mm-item')?.focus());
-}
 $('#modelSwitch').onclick=e=>{ e.stopPropagation(); toggleModelMenu(); };
 $('#modelSwitch').addEventListener('keydown',e=>{
   if(e.target!==e.currentTarget) return;
-  if(e.key==='Enter'||e.key===' '||e.key==='ArrowDown'){
+  if(e.key==='ArrowDown'){
     e.preventDefault(); if($('#modelMenu').classList.contains('hidden')) toggleModelMenu();
   }
 });
 document.addEventListener('click',closeModelMenu);
 $('#modelMenu').onclick=e=>e.stopPropagation();
-$('#modelMenu').addEventListener('keydown',e=>{
-  const items=[...e.currentTarget.querySelectorAll('.mm-item[data-m], .mm-browse')]; if(!items.length) return;
-  const at=Math.max(0,items.indexOf(document.activeElement));
-  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
-    e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
-  } else if(e.key==='Home'){ e.preventDefault(); items[0].focus(); }
-  else if(e.key==='End'){ e.preventDefault(); items[items.length-1].focus(); }
-  else if(e.key==='Escape'){ e.preventDefault(); closeModelMenu(); $('#modelSwitch').focus(); }
+$('#mmSearch').addEventListener('input',renderModelMenu);
+$('#mmSearch').addEventListener('keydown',e=>{
+  if(e.isComposing) return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); modelMenuMark(mm.at+(e.key==='ArrowDown'?1:-1),true); }
+  else if(e.key==='Home'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(0,true); }
+  else if(e.key==='End'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(mm.rows.length-1,true); }
+  else if(e.key==='Enter'){ e.preventDefault(); const it=mm.rows[mm.at]; if(it) switchModel(it.dataset.m); }
 });
+$('#modelMenu').addEventListener('keydown',e=>{
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); $('#modelSwitch').focus(); }
+});
+$('#mmEffort').addEventListener('click',e=>{
+  const b=e.target.closest('[data-effort]'); if(b&&b.getAttribute('aria-checked')!=='true') setMenuEffort(b.dataset.effort);
+});
+$('#mmEffort').addEventListener('keydown',e=>{
+  if(e.key!=='ArrowRight'&&e.key!=='ArrowLeft') return;
+  const all=[...e.currentTarget.querySelectorAll('[data-effort]')], at=Math.max(0,all.indexOf(document.activeElement));
+  const next=all[(at+(e.key==='ArrowRight'?1:-1)+all.length)%all.length];
+  e.preventDefault(); next.focus(); setMenuEffort(next.dataset.effort);
+});
+$('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
+$('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models'); };
 
 // ---- COMPACT HEADER ACTIONS -------------------------------------------------
 function closeHeaderMenu(restoreFocus=false){
