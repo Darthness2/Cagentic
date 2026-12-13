@@ -117,7 +117,10 @@ front end is a renderer of that stream:
   with the pure-Python `ed25519.py` against `update_key.pub`); its card is
   `desktop_assets/update.js`, injected by the shell so it doesn't touch the
   gateway UI. `signed_message()` is a contract with every installed copy: never
-  change it, and never commit the private key.
+  change it, and never commit the private key. The Windows build also ships the
+  terminal CLI as `cagentic.com` beside `Cagentic.exe` (same script, same
+  `_internal`, `{app}` on the user's PATH), so one update moves both; an open CLI
+  session holds the `CagenticCliRunning` mutex and the updater waits for it.
 - `extension/` is a client of the gateway's HTTP+SSE surface, not a separate
   loop. A change to the SSE payload shape can break it silently — it isn't
   covered by pytest. (So was the iOS app, shelved off `main` at the commit

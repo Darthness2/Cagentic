@@ -5,7 +5,8 @@
     python packaging/windows/build.py
 
 Writes to dist/:
-    dist/Cagentic/                       the app folder (Cagentic.exe and its runtime)
+    dist/Cagentic/                       the app folder: Cagentic.exe (the window), cagentic.com
+                                         (the terminal CLI) and the runtime they share
     dist/Cagentic-<version>-portable.zip that folder, zipped, for running without installing
     dist/Cagentic-Setup-<version>.exe    the installer, when Inno Setup (iscc) is available
 
@@ -97,6 +98,16 @@ def main() -> int:
     app_dir = DIST / "Cagentic"
     if not (app_dir / "Cagentic.exe").is_file() and sys.platform == "win32":
         print("PyInstaller finished but Cagentic.exe is missing", file=sys.stderr)
+        return 1
+
+    # The terminal CLI. PyInstaller can't write it as cagentic.com itself (it would share
+    # Cagentic.exe's build files on a case-insensitive disk), so it is built as cagentic-cli.exe
+    # and renamed here: `cagentic` in a terminal then finds it before the windowed Cagentic.exe.
+    built_cli = app_dir / "cagentic-cli.exe"
+    if built_cli.is_file():
+        os.replace(built_cli, app_dir / "cagentic.com")
+    elif sys.platform == "win32":
+        print("PyInstaller finished but cagentic-cli.exe is missing", file=sys.stderr)
         return 1
 
     archive = shutil.make_archive(
