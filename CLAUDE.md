@@ -274,7 +274,9 @@ which means a change here shows up in chat, with nothing to keep in sync.
 `capabilities.py` went with it (it existed to build the architecture map for
 the dashboard's Skills page). Around it: `proactive.py` (background monitoring +
 notification inbox), `routines.py` (user-defined scheduled routines evaluated
-locally — `Gateway._run_proactive_routine` still runs them), `integrations.py`
+locally — `Gateway._run_proactive_routine` runs them through
+`routine_agent.py`, an unattended engine turn with a fixed allow-list of local
+reads and additive writes enforced by `AppState.tool_allowlist`), `integrations.py`
 (read-only iCalendar / CalDAV — open standards, no vendor SDKs), and
 `inbox.py` (local capture + standards-based email ingestion).
 
