@@ -11,7 +11,6 @@ from cagentic import ui
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = ROOT / "cagentic" / "gateway_assets"
 EXTENSION = ROOT / "extension"
-IOS = ROOT / "iOS" / "Cagentic"
 
 
 def test_gateway_uses_the_cli_inspired_terminal_palette() -> None:
@@ -38,10 +37,9 @@ def test_gateway_and_extension_share_semantic_state_colors() -> None:
         assert dark in extension and light in extension
 
 
-def test_gateway_extension_and_ios_share_the_product_palette() -> None:
+def test_gateway_and_extension_share_the_product_palette() -> None:
     gateway = (GATEWAY / "app.css").read_text(encoding="utf-8").lower()
     extension = (EXTENSION / "theme.css").read_text(encoding="utf-8").lower()
-    ios = (IOS / "DesignSystem" / "CagenticTheme.swift").read_text(encoding="utf-8").lower()
 
     for dark, light in (
         ("#0a0c10", "#f7f9fb"),
@@ -53,7 +51,6 @@ def test_gateway_extension_and_ios_share_the_product_palette() -> None:
     ):
         assert dark in gateway and light in gateway
         assert dark in extension and light in extension
-        assert dark.removeprefix("#") in ios and light.removeprefix("#") in ios
 
     background = (EXTENSION / "background.js").read_text(encoding="utf-8").lower()
     assert 'const cag_accent = "#7cc4ff"' in background
@@ -89,7 +86,6 @@ def test_legacy_warm_accents_are_gone_from_product_surfaces() -> None:
         EXTENSION / "popup.html",
         EXTENSION / "sidepanel.html",
         EXTENSION / "theme.css",
-        IOS / "DesignSystem" / "CagenticTheme.swift",
         ROOT / "design-system" / "brand" / "make-icons.py",
     )
     legacy = (

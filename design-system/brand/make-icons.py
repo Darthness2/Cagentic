@@ -134,7 +134,9 @@ def make_web_fonts() -> None:
     source = ROOT / "iOS/Cagentic/Resources/Fonts"
     faces = sorted(source.glob("*.ttf"))
     if not faces:
-        print("  (no iOS fonts found — run this from a checkout with them)")
+        # The source TTFs went with the shelved iOS app; the woff2 copies already in the two
+        # targets are the shipped fonts now, so there is nothing to regenerate from.
+        print("  (no iOS fonts found — the committed woff2 files stay as they are)")
         return
     for directory in WEB_FONT_TARGETS:
         directory.mkdir(parents=True, exist_ok=True)
@@ -182,12 +184,7 @@ def make_desktop_icons() -> None:
     write(render(512, DARK[0], DARK[1], card=True), out / "cagentic.png")
 
 
-def main() -> None:
-    print("desktop app")
-    make_desktop_icons()
-
-    print("iOS app icon")
-    icons = ROOT / "iOS/Cagentic/Resources/Assets.xcassets/AppIcon.appiconset"
+def write_ios_icons(icons: Path) -> None:
     # Only the default appearance is opaque. iOS draws its own backdrop behind the dark and
     # tinted variants and expects to receive just the artwork, which is also why the tinted one
     # is a *light* mark: the system tints by luminance, so an opaque light background would take
@@ -195,6 +192,18 @@ def main() -> None:
     write(render(1024, LIGHT[0], LIGHT[1]).convert("RGB"), icons / "AppIcon-Standard.png")
     write(render(1024, None, DARK[1]), icons / "AppIcon-Dark.png")
     write(render(1024, None, "#FFFFFF"), icons / "AppIcon-Tinted.png")
+
+
+def main() -> None:
+    print("desktop app")
+    make_desktop_icons()
+
+    # The iOS app is shelved off main (it lives on in git history); only redraw its icon when a
+    # checkout that still has it runs this, rather than recreating a stray iOS/ tree.
+    icons = ROOT / "iOS/Cagentic/Resources/Assets.xcassets/AppIcon.appiconset"
+    if icons.parent.exists():
+        print("iOS app icon")
+        write_ios_icons(icons)
 
     print("browser extension")
     for size in (16, 32, 48, 128):

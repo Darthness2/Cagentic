@@ -1,6 +1,6 @@
 """The brand mark, and the one definition every copy of it comes from.
 
-The mark appears on six surfaces: the iOS app icon and its in-app shape, the gateway's inline
+The mark appears on the gateway's inline
 symbol and favicon, and the browser extension's toolbar icons and shells. They are generated from
 `design-system/brand/make-icons.py` rather than drawn one at a time — the icon this one replaced
 had drifted into two Swift generators and three hand-pasted copies of its path.
@@ -31,7 +31,8 @@ def canonical_path() -> str:
 
     Read from a committed artifact rather than by running the generator, which needs Pillow —
     a tool dependency, not a project one. What matters here is that every surface carries the
-    same path; `BrandMarkTests` on the iOS side is what ties the geometry back to the generator.
+    same path. (The iOS app's `BrandMarkTests` tied the geometry back to the generator; that app
+    is shelved off main.)
     """
     svg = (GATEWAY_ASSETS / "favicon-dark.svg").read_text(encoding="utf-8")
     match = re.search(r'\sd="(M[^"]+)"', svg)

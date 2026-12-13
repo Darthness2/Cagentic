@@ -166,26 +166,17 @@ class BackgroundExecutor:
     # -- runners ---------------------------------------------------------
 
     def _finish(self, job_id: str, status: str, result: str) -> None:
-        task_id = None
         with self._lock:
             job = self._jobs.get(job_id)
             if not job:
                 return
-            job.status = status
-            job.result = result
-            job.finished_at = time.time()
             task_id = job.task_id
-            self._notifications.append(
-                {
-                    "id": job_id,
-                    "kind": job.kind,
-                    "label": job.label,
-                    "status": status,
-                    "result": result[:2000],
-                }
-            )
         # Update the concrete task by id — not by matching description, which
-        # collided when two jobs shared the same command.
+        # collided when two jobs shared the same command. This happens *before*
+        # the job is marked finished: wait() returns the moment job.status
+        # leaves "running", and a caller that then read the task saw it still
+        # "active" (caught on Windows CI, where the task write is slow enough
+        # to lose that race).
         if self.tasks is not None and task_id is not None:
             try:
                 self.tasks.update(
@@ -195,6 +186,19 @@ class BackgroundExecutor:
                 )
             except Exception:
                 logger.warning("background: failed updating task %s", task_id, exc_info=True)
+        with self._lock:
+            job.status = status
+            job.result = result
+            job.finished_at = time.time()
+            self._notifications.append(
+                {
+                    "id": job_id,
+                    "kind": job.kind,
+                    "label": job.label,
+                    "status": status,
+                    "result": result[:2000],
+                }
+            )
 
     def _run_bash(
         self,
