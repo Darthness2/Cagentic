@@ -84,13 +84,14 @@ CYAN = "\033[36m"
 GRAY = "\033[90m"
 
 # Semantic 256-color mapping of the live gateway theme. Terminals control their
-# own background and font, so the CLI carries the website identity through one
-# cool-blue accent, neutral hierarchy, and the same state hues. Historical
+# own background and font, so the CLI carries the black-and-white identity through
+# weight rather than hue: the accent is the terminal's own foreground, set bold, which
+# stays legible on a light terminal where a fixed white would vanish. Historical
 # names remain public aliases because other modules and third-party tools import
 # them directly.
-ACCENT = "\033[38;5;117m"  # closest xterm blue to gateway #7cc4ff
-ACCENT_BRIGHT = "\033[38;5;153m"  # brighter value of the same cool-blue hue
-STRUCTURE = "\033[38;5;67m"  # cool slate for rails and separators
+ACCENT = "\033[1;39m"  # bold default foreground: the brand has no hue of its own
+ACCENT_BRIGHT = "\033[1;97m"  # bold bright white, for the few marks that must lead
+STRUCTURE = "\033[38;5;240m"  # neutral grey for rails and separators
 PRIMARY_TEXT = "\033[38;5;255m"
 SECONDARY_TEXT = "\033[38;5;248m"
 TERTIARY_TEXT = "\033[38;5;245m"

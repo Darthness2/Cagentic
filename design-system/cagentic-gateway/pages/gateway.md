@@ -23,7 +23,7 @@ dashboard or landing page.
 ## Visual language
 
 - Preserve the CLI-inspired neutral identity and dual light/dark themes: near-black
-  or white foundations, layered bubbles and shadows, and one cool-blue accent.
+  or white foundations, layered bubbles and shadows, and no accent hue.
 - Prefer spacing, flat surfaces, and subtle state layers over bordered cards,
   glows, gradients, or decorative dashboard elements.
 - Use the existing inline SVG sprite and four radius tokens. Accent color is

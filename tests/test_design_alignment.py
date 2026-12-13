@@ -21,26 +21,25 @@ EXTENSION = ROOT / "extension"
 WEB_CSS = (WEB / "app.css").read_text(encoding="utf-8")
 EXTENSION_CSS = (EXTENSION / "theme.css").read_text(encoding="utf-8")
 
-# The three faces, split by what the text is rather than where it sits.
-UI_FACE = "Space Grotesk"
-READING_FACE = "Plus Jakarta Sans"
-CODE_FACE = "JetBrains Mono"
+# One family in two cuts since the black and white rebrand: Geist for everything that is read
+# (chrome and conversation alike), Geist Mono for code. The `--reading` token survives so the
+# conversation can be retuned on its own, but it names the same face as the chrome.
+UI_FACE = "Geist"
+READING_FACE = "Geist"
+CODE_FACE = "Geist Mono"
 
 FONT_FILES = (
-    "SpaceGrotesk-Regular",
-    "SpaceGrotesk-Medium",
-    "SpaceGrotesk-SemiBold",
-    "SpaceGrotesk-Bold",
-    "PlusJakartaSans-Regular",
-    "PlusJakartaSans-Medium",
-    "PlusJakartaSans-SemiBold",
-    "PlusJakartaSans-Bold",
-    "PlusJakartaSans-Italic",
-    "JetBrainsMono-Regular",
+    "Geist-Regular",
+    "Geist-Medium",
+    "Geist-SemiBold",
+    "Geist-Bold",
+    "Geist-Italic",
+    "GeistMono-Regular",
+    "GeistMono-Medium",
 )
 
 
-def test_every_surface_names_the_same_three_faces() -> None:
+def test_every_surface_names_the_same_faces() -> None:
     for name, source in (
         ("web", WEB_CSS),
         ("extension", EXTENSION_CSS),
@@ -58,20 +57,21 @@ def test_both_browser_surfaces_ship_the_faces_they_name() -> None:
         assert set(FONT_FILES) <= present, f"{directory} is missing {set(FONT_FILES) - present}"
 
 
-def test_the_web_splits_type_by_role_the_way_the_app_does() -> None:
-    # Chrome, conversation and payloads each get their own face; using one for everything is what
-    # the app deliberately stopped doing.
+def test_the_web_splits_type_by_role() -> None:
+    # Chrome, conversation and payloads each keep their own token even though the first two now
+    # name the same family — the split is what lets the conversation be retuned without the chrome.
     assert "--reading:" in WEB_CSS
     body = re.search(r"^\.msg-body \{[^}]*\}", WEB_CSS, re.M).group(0)
     assert "font-family: var(--reading)" in body
-    assert '--code: "JetBrains Mono"' in WEB_CSS
+    assert '--code: "Geist Mono"' in WEB_CSS
 
 
-def test_the_reading_size_matches_the_app() -> None:
-    # The app sets a reply at `.body`, 17pt. A different size on each surface is the kind of
-    # mismatch nobody can name but everybody feels.
-    assert "--fs-base: 17px;" in WEB_CSS
-    assert "--fs-code: 16px;" in WEB_CSS  # the app's `.callout`, which is what it sets code in
+def test_the_reading_size_is_set_for_geist() -> None:
+    # 16px body and 14px code. The 17/16 pair was the iOS app's text styles, matched while that app
+    # was the reference; Geist runs wider than Plus Jakarta Sans and Geist Mono wider than
+    # JetBrains Mono, so the same numbers read a size too large.
+    assert "--fs-base: 16px;" in WEB_CSS
+    assert "--fs-code: 14px;" in WEB_CSS
 
 
 def test_the_shared_geometry_has_not_drifted() -> None:

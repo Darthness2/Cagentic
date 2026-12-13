@@ -6,10 +6,17 @@ here, and every surface — the iOS app icon, the browser-extension icons, the w
 derived from it. Hand-editing any of the outputs would put them out of step with each other,
 which is exactly what happened to the icon this one replaces.
 
+It is drawn in black and white only. The brand has no hue of its own: the mark is white on black
+or black on white, and colour is left to mean something (ready, warning, error) in the product.
+
 Needs Pillow, which is a tool dependency rather than a project one:
 
     python3 -m pip install pillow
     python3 design-system/brand/make-icons.py
+
+The typefaces are not generated here. Geist and Geist Mono (SIL Open Font License) are copied
+as static woff2 weights from the `geist` npm package into `cagentic/gateway_assets/fonts` and
+`extension/fonts`, with the licence beside them.
 """
 
 from __future__ import annotations
@@ -17,7 +24,6 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw
 
 # --- geometry ---------------------------------------------------------------
@@ -32,13 +38,14 @@ RADIUS = 0.3486
 STROKE = 0.09375
 
 # --- palette ----------------------------------------------------------------
-# The app's own light and dark surfaces. The tinted variant is drawn in white, because iOS
-# builds its tint from the artwork's luminance.
-LIGHT = ("#F7F9FB", "#0969DA")
-DARK = ("#0A0C10", "#7CC4FF")
-# The extension's icon sits on a card rather than bleeding to the edge, because a
-# browser toolbar does not mask it the way iOS masks an app icon.
-EXTENSION_BORDER = "#27313C"
+# (background, mark). Pure black and white, not the near-blacks: the tile has to hold its
+# edge against both a dark taskbar and a white page. The tinted iOS variant is drawn in
+# white, because iOS builds its tint from the artwork's luminance.
+LIGHT = ("#FFFFFF", "#000000")
+DARK = ("#000000", "#FFFFFF")
+# The icon sits on a card rather than bleeding to the edge, because neither a browser
+# toolbar nor a taskbar masks it — and a black card needs a hairline to exist on black.
+EXTENSION_BORDER = "#2E2E2E"
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -113,42 +120,6 @@ def write(image: Image.Image, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path)
     print(f"  {path.relative_to(ROOT)}  {path.stat().st_size // 1024 or 1}KB")
-
-
-# The three families the app is set in, and every weight it names. Converted from the same TTFs
-# iOS ships so the web page and the extension are set in the identical letterforms — matching
-# colours and spacing count for nothing when the type is somebody else's.
-WEB_FONT_TARGETS = (
-    ROOT / "cagentic/gateway_assets/fonts",
-    ROOT / "extension/fonts",
-)
-
-
-def make_web_fonts() -> None:
-    """woff2 copies of the bundled iOS faces, for the two browser surfaces.
-
-    Static weights rather than one variable file per family, deliberately: a browser only fetches
-    a `@font-face` source when a glyph actually needs it, so ten small files cost less than three
-    big ones that are downloaded whether or not the page uses semibold.
-    """
-    source = ROOT / "iOS/Cagentic/Resources/Fonts"
-    faces = sorted(source.glob("*.ttf"))
-    if not faces:
-        # The source TTFs went with the shelved iOS app; the woff2 copies already in the two
-        # targets are the shipped fonts now, so there is nothing to regenerate from.
-        print("  (no iOS fonts found — the committed woff2 files stay as they are)")
-        return
-    for directory in WEB_FONT_TARGETS:
-        directory.mkdir(parents=True, exist_ok=True)
-    total = 0
-    for face in faces:
-        font = TTFont(face)
-        font.flavor = "woff2"
-        for directory in WEB_FONT_TARGETS:
-            out = directory / (face.stem + ".woff2")
-            font.save(out)
-            total += out.stat().st_size
-    print(f"  {len(faces)} faces x {len(WEB_FONT_TARGETS)} targets  {total // 1024}KB total")
 
 
 # Every size Windows asks an .ico for: the taskbar, title bar, Start menu, Explorer views and the
@@ -259,9 +230,6 @@ def main() -> None:
             favicon(args[0], args[1], follow_os=args[2]), encoding="utf-8"
         )
         print(f"  cagentic/gateway_assets/{name}")
-
-    print("web fonts")
-    make_web_fonts()
 
     print("\npath data for the in-app symbol and the SwiftUI shape:")
     print(f"  {svg_path(24)}")

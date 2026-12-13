@@ -22,8 +22,9 @@ GATEWAY_ASSETS = ROOT / "cagentic" / "gateway_assets"
 EXTENSION = ROOT / "extension"
 GENERATOR = ROOT / "design-system" / "brand" / "make-icons.py"
 
-LIGHT_BACKGROUND, LIGHT_MARK = "#F7F9FB", "#0969DA"
-DARK_BACKGROUND, DARK_MARK = "#0A0C10", "#7CC4FF"
+# Black and white only: the brand has no hue of its own.
+LIGHT_BACKGROUND, LIGHT_MARK = "#FFFFFF", "#000000"
+DARK_BACKGROUND, DARK_MARK = "#000000", "#FFFFFF"
 
 
 def canonical_path() -> str:
