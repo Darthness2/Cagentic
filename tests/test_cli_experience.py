@@ -1319,6 +1319,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/cost": "/cost",
         "/compact": "/compact",
         "/effort": "/effort",
+        "/memory": "/memory",
         "/notes": "/notes",
         "/note": "/note",
         "/remind": "/remind",

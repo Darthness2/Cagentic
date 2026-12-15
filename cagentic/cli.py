@@ -1199,6 +1199,69 @@ def repl(
                     if len(items) > 40:
                         ui.meta(f"{len(items) - 40} more notes")
                 continue
+            if cmd == "memory":
+                from . import learn as _learn
+                from . import memory as _memory
+
+                mem_action, _, mem_rest = full_arg.partition(" ")
+                mem_action = mem_action.lower()
+                mem_rest = mem_rest.strip()
+                if mem_action in {"forget", "delete", "rm"}:
+                    if not mem_rest:
+                        ui.warn("usage: /memory forget <id>  (ids are shown by /memory)")
+                        continue
+                    gone = _memory.forget(mem_rest)
+                    if gone is None:
+                        ui.warn(f"no memory '{mem_rest}'")
+                    else:
+                        ui.info(f"forgot: {gone.text}")
+                        agent.engine.refresh_system_prompt()
+                    continue
+                if mem_action == "clear":
+                    total = len(_memory.list_memories(everything=True))
+                    if mem_rest != "--yes":
+                        # Every memory, every folder, with no undo: say how many first.
+                        ui.warn(f"this forgets all {total} memories. Type /memory clear --yes")
+                        continue
+                    ui.info(f"forgot {_memory.forget_all()} memories")
+                    agent.engine.refresh_system_prompt()
+                    continue
+                if mem_action == "learn":
+                    if mem_rest.lower() not in {"on", "off"}:
+                        state_word = "on" if _learn.enabled(cfg) else "off"
+                        ui.info(f"learning from chats is {state_word}  (/memory learn on|off)")
+                        continue
+                    config.set_value(cfg, "memory.learn", mem_rest.lower() == "on")
+                    config.save(cfg)
+                    ui.info(f"learning from chats {mem_rest.lower()}")
+                    continue
+                if mem_action not in {"", "all"}:
+                    ui.warn(
+                        "usage: /memory [all]  |  /memory forget <id>  |  /memory learn on|off  |  /memory clear"
+                    )
+                    continue
+                remembered = _memory.list_memories(
+                    agent.state.workspace, everything=mem_action == "all"
+                )
+                if not remembered:
+                    ui.info(
+                        'nothing remembered yet. Tell me about yourself, or say "remember ...".'
+                    )
+                    continue
+                print()
+                ui.heading("What I remember")
+                for mem_kind, mem_label in _memory.KINDS.items():
+                    mem_group = [m for m in remembered if m.kind == mem_kind]
+                    if not mem_group:
+                        continue
+                    ui.meta(mem_label)
+                    for mem in mem_group:
+                        where = "  (this folder)" if mem.scope else ""
+                        noticed = "  · noticed" if mem.source == "noticed" else ""
+                        ui.list_item(f"{mem.id}  {mem.text}{where}{noticed}")
+                if not _learn.enabled(cfg):
+                    ui.meta("learning from chats is off  (/memory learn on)")
+                continue
             if cmd == "note":
                 if not full_arg:
                     ui.warn("usage: /note <name>")
@@ -1553,8 +1616,14 @@ def repl(
                         ui.meta(f"project: {project_dir(agent.state.workspace) / 'skills'}")
                         ui.meta(f"yours:   {config_dir() / 'skills'}")
                         continue
+                    from .skills import learned_skills
+
+                    learned = {s.name for s in learned_skills()}
                     ui.heading("Skills")
                     for skill_name, origin, summary in skill_rows:
+                        if origin == "user" and skill_name in learned:
+                            # Written by Cagentic itself, from a task it worked out.
+                            origin = "learned"
                         ui.field(f"{skill_name} ({origin})", summary or "—")
                     continue
                 # Loading one is the model's job — the tool appends it to the

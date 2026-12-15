@@ -384,6 +384,26 @@
             <div class="st-block-foot"><span id="sysPromptCount" class="st-count"></span></div>
           </div>
           <p class="st-note">A project can add its own instructions on top of these from its menu in the sidebar.</p>
+
+          <div class="st-section-head"><h4>Memory</h4></div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="setMemory">Remember things about you</label><small>Cagentic saves facts and preferences you share, and brings them into later chats.</small></div>
+              <label class="toggle"><input id="setMemory" type="checkbox" data-setting="memory_enabled" /><span></span></label>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>Every few messages, Cagentic looks back for anything worth keeping, and writes down how it did a job worth repeating as a skill.</small></div>
+              <label class="toggle"><input id="setMemoryLearn" type="checkbox" data-setting="memory_learn" /><span></span></label>
+            </div>
+          </div>
+          <div class="st-section-head">
+            <h4 id="stMemTitle">What Cagentic remembers</h4>
+            <button id="stMemForgetAll" class="st-btn quiet danger" type="button" hidden>Forget all</button>
+          </div>
+          <div class="st-group st-mem" id="stMemList" aria-labelledby="stMemTitle"></div>
+          <div class="st-section-head"><h4 id="stSkillTitle">Skills Cagentic wrote</h4></div>
+          <div class="st-group st-mem" id="stSkillList" aria-labelledby="stSkillTitle"></div>
+          <p class="st-note">Memories and skills stay on this computer. Say "forget that" in any chat to remove something, or edit it here.</p>
         </section>
 
         <section class="st-pane" id="stPane-models" role="tabpanel" aria-labelledby="stTab-models" data-pane="models" hidden>
