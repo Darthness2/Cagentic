@@ -260,6 +260,21 @@ Project files take precedence over the user's global ones: a repo saying "use
 tabs here" outranks a personal default, and a fresh clone should behave right
 with no setup.
 
+### Memory and self-written skills
+
+`memory.py` is Cagentic's own long-term memory of the user: one fact per
+record in SQLite (namespace `memories`), deduplicated on write (a refinement or
+near-identical rewording updates the old record), secrets refused, injected by
+`fetch_system_prompt_parts` as "notes, not instructions" when the `memory`
+group is on. `skills.py` writes skills as `skills/<name>/SKILL.md` with
+`author: cagentic` front matter and archives every overwrite to
+`skills/.history/`. `permissions.SELF_MANAGED` lets `memory` and `skill_save`
+(own skills in the user folder only) run without a prompt, but never in dry
+run, under ask-all, or for a headless resolver. `learn.py` is the background
+pass the engine starts after turns and on `reset()`/`load_messages()`; it sees
+user and assistant text only, never tool output, so content the agent *read*
+can't become a memory. Sub-agents and routines set `engine.learning = False`.
+
 ### The personal-OS layer
 
 `personal_os.py` (goals, calendar events, deadlines) backs the agent's `life`

@@ -276,3 +276,25 @@ def test_delete_all_needs_an_explicit_confirmation() -> None:
     assert 'get("confirm") is not True' in route
     assert "api('/api/chats/delete-all',{confirm:true})" in _JS
     assert "showConfirm(" in _JS[_JS.index("$('#stDeleteAll').onclick") :]
+
+
+def test_memory_switches_apply_alone_and_memory_is_a_tool_group(gw) -> None:
+    assert gw.get_settings()["memory_enabled"] is True
+    assert gw.get_settings()["memory_learn"] is True
+
+    off = gw.update_settings({"memory_enabled": False})
+    assert off["memory_enabled"] is False
+    assert "memory" not in gw.agent.state.tool_groups
+    assert "WHAT YOU REMEMBER" not in gw.engine.messages[0]["content"]
+
+    learn = gw.update_settings({"memory_learn": False})
+    assert learn["memory_learn"] is False
+    assert learn["memory_enabled"] is False  # untouched by the other switch
+    assert gw.config["memory"]["learn"] is False
+
+    assert gw.update_settings({"memory_learn": "yes"}).get("error")
+    assert 'data-setting="memory_enabled"' in _HTML
+    assert 'data-setting="memory_learn"' in _HTML
+    # stFill only sets the switches it names; a missing one shows "off" while it is on.
+    assert "check('setMemory',s.memory_enabled!==false)" in _JS
+    assert "check('setMemoryLearn',s.memory_learn!==false)" in _JS

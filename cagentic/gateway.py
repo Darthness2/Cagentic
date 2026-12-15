@@ -49,6 +49,7 @@ from . import (
     sessions,
 )
 from . import config as _config
+from . import learn as _learn
 from .providers import (
     build_client as _build_client,
 )
@@ -1637,6 +1638,13 @@ class Gateway:
             "response_style": self._response_style,
             "effort": getattr(self.agent.state, "effort", "medium"),
             "tool_groups": self._tool_group_settings(),
+            "memory_enabled": "memory"
+            in set(
+                self.agent.state.tool_groups
+                if self.agent.state.tool_groups is not None
+                else DEFAULT_GROUPS
+            ),
+            "memory_learn": _learn.enabled(self.config),
             "providers": self._provider_settings(all_provider_models),
             "lan": command_utils.boolean_value(gw_cfg.get("lan", False), False),
             "lan_active": self.lan,
@@ -1660,6 +1668,7 @@ class Gateway:
         "planning": ("Planning", "Draft a plan before acting"),
         "subagent": ("Sub-agents", "Hand part of a job to a helper"),
         "teams": ("Teams", "Long-lived teammates with their own inbox"),
+        "memory": ("Memory", "Remember things about you between chats"),
         "notes": ("Notes", "Save and search notes and past chats"),
         "reminders": ("Reminders", "Set and manage reminders"),
         "life": ("Goals and calendar", "Goals, deadlines and calendar events"),
@@ -2102,6 +2111,18 @@ class Gateway:
             result = self.set_effort(str(data.get("effort") or ""))
             if result.get("error"):
                 errors.append(str(result["error"]))
+        if "memory_enabled" in data:
+            enabled = incoming_bool("memory_enabled")
+            if enabled is not None:
+                # Memory is a tool group: off means no tool, no prompt section
+                # and no learning pass, in one switch.
+                error = self._update_tool_groups({"memory": enabled})
+                if error:
+                    errors.append(error)
+        if "memory_learn" in data:
+            enabled = incoming_bool("memory_learn")
+            if enabled is not None:
+                _config.set_value(cfg, "memory.learn", enabled)
         if "tool_groups" in data:
             error = self._update_tool_groups(data["tool_groups"])
             if error:
@@ -2154,6 +2175,75 @@ class Gateway:
         if errors:
             result["error"] = "; ".join(errors)
         return result
+
+    # ------------------------------------------------------------- memory ----
+
+    def memory_overview(self) -> dict:
+        """Everything Settings > Personalization shows about memory and learned skills."""
+        from . import memory as _memory
+        from . import skills as _skills
+
+        items = _memory.list_memories(everything=True)
+        return {
+            "memories": [
+                {
+                    "id": m.id,
+                    "text": m.text,
+                    "kind": m.kind,
+                    "kind_label": _memory.KINDS.get(m.kind, m.kind),
+                    "folder": m.scope,
+                    "source": m.source,
+                    "updated_at": m.updated_at,
+                }
+                for m in items
+            ],
+            "skills": [
+                {
+                    "name": sk.name,
+                    "description": sk.description,
+                    "updated": sk.updated,
+                    "path": str(sk.path),
+                }
+                for sk in _skills.learned_skills()
+            ],
+        }
+
+    def memory_forget(self, data: dict) -> dict:
+        from . import memory as _memory
+
+        if data.get("all") is True:
+            count = _memory.forget_all()
+            self._refresh_shared_prompts()
+            return {"ok": True, "forgotten": count, **self.memory_overview()}
+        gone = _memory.forget(str(data.get("id") or ""))
+        if gone is None:
+            return {"error": "That memory no longer exists."}
+        self._refresh_shared_prompts()
+        return {"ok": True, "forgotten": 1, **self.memory_overview()}
+
+    def memory_update(self, data: dict) -> dict:
+        from . import memory as _memory
+
+        try:
+            _memory.update(str(data.get("id") or ""), str(data.get("text") or ""))
+        except _memory.MemoryRefused as exc:
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
+
+    def skill_delete(self, data: dict) -> dict:
+        from . import skills as _skills
+
+        name = str(data.get("name") or "")
+        # Settings only lists skills Cagentic wrote; refuse anything else here too.
+        if name not in {sk.name for sk in _skills.learned_skills()}:
+            return {"error": "Only skills Cagentic wrote can be removed here."}
+        try:
+            _skills.delete_skill(name)
+        except _skills.SkillRefused as exc:
+            return {"error": str(exc)}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
 
     def _update_tool_groups(self, changes: object) -> str | None:
         """Turn tool groups on or off from the settings page: ``{name: bool}``."""
@@ -3468,6 +3558,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().bootstrap())
         elif path == "/api/settings":
             self._json(self._gw().get_settings())
+        elif path == "/api/memory":
+            self._json(self._gw().memory_overview())
         elif path == "/api/chats/export":
             self._json(self._gw().export_chats())
         elif path == "/api/projects":
@@ -3729,6 +3821,15 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/settings":
             result = gw.update_settings(self._body())
+            self._json(result, status=400 if result.get("error") else 200)
+            return
+        if path in ("/api/memory/forget", "/api/memory/update", "/api/skills/delete"):
+            handler = {
+                "/api/memory/forget": gw.memory_forget,
+                "/api/memory/update": gw.memory_update,
+                "/api/skills/delete": gw.skill_delete,
+            }[path]
+            result = handler(self._body())
             self._json(result, status=400 if result.get("error") else 200)
             return
         if path == "/api/models/pull":
