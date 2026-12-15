@@ -197,7 +197,7 @@ def test_enter_during_a_reply_queues_the_message() -> None:
 
 
 def test_app_status_is_a_toast_not_a_line_in_the_conversation() -> None:
-    assert "function toast(text,isErr)" in _JS
+    assert "function toast(text,isErr" in _JS
     assert "toast('Now using '" in _function("switchModel")
     assert "addNote('Model switched" not in _JS
     assert ".mb-toast.app-toast" in _CSS
@@ -256,3 +256,63 @@ def test_new_motion_is_css_so_reduced_motion_covers_it() -> None:
     assert ':root[data-motion="reduce"] *' in _CSS
     # Nothing animates from script.
     assert ".animate(" not in _JS and "requestAnimationFrame(step" not in _JS
+
+
+# -- memory and skills (added with PR 25) -------------------------------------
+
+
+def test_a_forgotten_memory_can_be_put_back(gw) -> None:
+    from cagentic import memory
+
+    saved, _ = memory.remember("Prefers tabs over spaces", "preference")
+    item = next(m for m in gw.memory_overview()["memories"] if m["id"] == saved.id)
+    assert gw.memory_forget({"id": saved.id})["ok"]
+    assert not gw.memory_overview()["memories"]
+    # Undo sends back exactly what the row showed.
+    restored = gw.memory_restore({k: item[k] for k in ("text", "kind", "folder", "source")})
+    assert restored["ok"]
+    [back] = restored["memories"]
+    assert (back["text"], back["kind"], back["source"]) == (
+        "Prefers tabs over spaces",
+        item["kind"],
+        item["source"],
+    )
+
+
+def test_restoring_still_refuses_a_secret(gw) -> None:
+    result = gw.memory_restore({"text": "My password is hunter2hunter2", "kind": "about"})
+    assert "error" in result
+    assert not gw.memory_overview()["memories"]
+
+
+def test_settings_can_show_a_learned_skills_steps(gw) -> None:
+    from cagentic import skills
+
+    skills.save_skill(
+        "tidy-downloads",
+        "Sort the Downloads folder by file type",
+        "1. List the folder.\n2. Make one subfolder per type.\n3. Move each file into its folder.",
+    )
+    [skill] = gw.memory_overview()["skills"]
+    assert skill["steps"].startswith("1. List the folder.")
+    assert "---" not in skill["steps"]
+
+
+def test_forgetting_is_one_click_with_undo_and_removing_a_skill_asks() -> None:
+    assert "/api/memory/restore" in _JS
+    assert "label:'Undo'" in _JS
+    assert "title:'Remove the skill" in _JS
+    # The old Forget all passed no title, so the dialog read "Are you sure?".
+    assert "title:'Forget all '" in _JS
+
+
+def test_a_saved_memory_shows_in_the_reply_with_a_way_to_the_list() -> None:
+    chip = _function("memoryChipOf")
+    assert "Memory updated" in chip and "Skill saved" in chip
+    assert "memoryChipOf" in _function("finishToolRow")
+    assert "openSettings('personalization',{focus:'#stMemTitle'})" in _function("finishToolRow")
+
+
+def test_memory_motion_follows_the_in_app_reduce_motion_setting() -> None:
+    assert "dataset.motion!=='reduce'" in _function("motionOK")
+    assert "motionOK()" in _function("stMemLeave")

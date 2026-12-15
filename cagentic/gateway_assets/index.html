@@ -418,7 +418,11 @@
             <h4 id="stMemTitle">What Cagentic remembers</h4>
             <button id="stMemForgetAll" class="st-btn quiet danger" type="button" hidden>Forget all</button>
           </div>
-          <div class="st-group st-mem" id="stMemList" aria-labelledby="stMemTitle"></div>
+          <div class="st-mem-filter" hidden>
+            <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
+            <input id="stMemFilter" class="st-input" type="search" placeholder="Find a memory" aria-label="Find a memory" autocomplete="off" />
+          </div>
+          <div class="st-group st-mem" id="stMemList" aria-labelledby="stMemTitle" aria-live="polite"></div>
           <div class="st-section-head"><h4 id="stSkillTitle">Skills Cagentic wrote</h4></div>
           <div class="st-group st-mem" id="stSkillList" aria-labelledby="stSkillTitle"></div>
           <p class="st-note">Memories and skills stay on this computer. Say "forget that" in any chat to remove something, or edit it here.</p>

@@ -70,6 +70,10 @@ were not. Fixed:
   size is a solid button.
 - Buttons respond to a press, menus ease in, and reply actions appear when the
   reply is finished. All of it follows the reduce-motion setting.
+- **Memory and skills screens.** Saving a memory shows **Memory updated** in the
+  reply, with **Manage** to jump to the list. Forgetting one memory is a single
+  click with **Undo**; removing a learned skill asks first; the memory list gets
+  a filter once it is long; and a learned skill's steps can be read in place.
 
 ## 0.3.0 — 2026-12-13
 

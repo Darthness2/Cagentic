@@ -2915,11 +2915,48 @@ div.mb-row { cursor: default; }
 .st-mem-text > span { color: var(--text); font-size: var(--fs-sm); line-height: 1.45; overflow-wrap: anywhere; }
 .st-mem-text > small { color: var(--text-dim); font-size: var(--fs-xs); }
 .st-mem-text > input { width: 100%; }
-.st-mem-acts { display: flex; gap: 2px; flex-shrink: 0; opacity: .55; transition: opacity .15s ease; }
+.st-mem-acts { display: flex; gap: 2px; flex-shrink: 0; opacity: .55; transition: opacity var(--t-fast) var(--ease); }
 .st-mem-row:hover .st-mem-acts, .st-mem-row:focus-within .st-mem-acts { opacity: 1; }
 .st-mem-empty { padding: var(--s-4); color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; }
-.st-mem-row.leaving { opacity: 0; transform: translateX(6px); transition: opacity .18s ease, transform .18s ease; }
-@media (prefers-reduced-motion: reduce) { .st-mem-row.leaving, .st-mem-acts { transition: none; } }
+.st-mem-row.leaving { opacity: 0; transform: translateX(6px); transition: opacity var(--t-slow) var(--ease), transform var(--t-slow) var(--ease); }
+.st-mem-filter { position: relative; display: flex; align-items: center; }
+.st-mem-filter > .ico { position: absolute; left: var(--s-3); color: var(--text-dim); pointer-events: none; }
+.st-mem-filter > input { width: 100%; padding-left: calc(var(--s-3) + 22px); }
+.st-mem-filter > input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+/* Learning needs memory; when memory is off its row reads as off too. */
+.st-row:has(input:disabled) .st-label { opacity: .5; }
+.st-row:has(input:disabled) .toggle { opacity: .5; cursor: not-allowed; }
+.st-skill-toggle {
+  align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; margin-top: var(--s-1);
+  padding: 2px 0; background: none; border: 0; color: var(--text-2); font: 500 var(--fs-xs) var(--ui); cursor: pointer;
+}
+.st-skill-toggle:hover { color: var(--text); }
+.st-skill-toggle .ico { transition: transform var(--t-fast) var(--ease); }
+.st-skill-toggle[aria-expanded="true"] .ico { transform: rotate(90deg); }
+.st-skill-steps {
+  margin-top: var(--s-2); padding: var(--s-3); border: 1px solid var(--border); border-radius: var(--r-control);
+  flex: none; max-width: none; font-size: var(--fs-sm); max-height: 320px; overflow: auto; animation: menuIn var(--t-slow) var(--ease-out);
+}
+/* "Memory updated" in a reply: the tool row turns into a quiet chip with a
+   way to the list, so a saved fact about you is never silent. */
+.tool-row.memory-row .tname { font-weight: 500; }
+.tool-row.memory-row .tres { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.memory-manage {
+  flex-shrink: 0; margin-left: auto; padding: 2px var(--s-2); background: none; border: 1px solid var(--border);
+  border-radius: var(--r-control); color: var(--text-2); font: 500 var(--fs-xs) var(--ui); cursor: pointer;
+  transition: color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.memory-manage:hover { color: var(--text); border-color: var(--border-h); }
+/* Toast with one action (Undo): text and button on one line; the toast takes
+   clicks only then, and its timer bar runs for the longer wait. */
+.mb-toast.app-toast.has-action { display: flex; align-items: center; gap: var(--s-3); pointer-events: auto; text-align: left; }
+.mb-toast.app-toast.has-action.show::after { animation-duration: 6.4s; }
+.toast-act {
+  flex-shrink: 0; padding: 2px var(--s-2); background: none; border: 1px solid var(--border-h);
+  border-radius: var(--r-control); color: var(--text); font: 600 var(--fs-xs) var(--ui); cursor: pointer;
+}
+.toast-act:hover { background: var(--surface); }
+@media (prefers-reduced-motion: reduce) { .st-mem-row.leaving, .st-mem-acts, .st-skill-toggle .ico { transition: none; } .st-skill-steps { animation: none; } }
 .st-block { display: flex; flex-direction: column; gap: var(--s-2); }
 .st-block-label { font-size: var(--fs-sm); font-weight: 500; color: var(--text); padding: 0 var(--s-1); }
 .st-block-hint { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; padding: 0 var(--s-1); }

@@ -1910,7 +1910,35 @@ function addToolRow(t, done, hostRow){
   if(done) finishToolRow(row,t);
   thread.appendChild(row); syncToolActivity(activity); scrollDown(); return row;
 }
+// What a successful memory or skill_save call says, as words for a person:
+// "OK: remembered [m_3f2a]: Prefers tabs" -> {title:'Memory updated', text:'Prefers tabs'}.
+// Lists and searches return no "OK:" line and stay ordinary tool rows.
+function memoryChipOf(name,line){
+  line=String(line||'');
+  if(name==='skill_save'&&/^OK:/i.test(line)) return {title:'Skill saved',text:line.replace(/^OK:\s*/i,'')};
+  if(name!=='memory') return null;
+  const m=/^OK:\s*(already remembered|remembered|updated memory|forgot)\s*\[[^\]]*\][^:]*:?\s*(.*)$/i.exec(line);
+  if(!m) return null;
+  const verb=m[1].toLowerCase();
+  return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2]};
+}
 function finishToolRow(row,t){
+  const chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
+  if(chip){
+    // Saving something about you is worth seeing, the way other assistants say
+    // "Memory updated", with a way straight to the list to check or undo it.
+    row.classList.remove('pending','bad'); row.classList.add('ok','memory-row');
+    const n=row.querySelector('.tname'); if(n) n.textContent=chip.title;
+    const sum=row.querySelector('.tsum'); if(sum) sum.remove();
+    let res=row.querySelector('.tres'); if(!res){ res=document.createElement('span'); res.className='tres'; row.appendChild(res); }
+    res.textContent=chip.text.slice(0,120);
+    if(!row.querySelector('.memory-manage')){
+      const b=document.createElement('button'); b.type='button'; b.className='memory-manage';
+      b.textContent='Manage'; b.onclick=()=>openSettings('personalization',{focus:'#stMemTitle'});
+      row.appendChild(b);
+    }
+    return;
+  }
   row.classList.remove('pending','ok','bad');
   if(t.ok===true) row.classList.add('ok');
   else if(t.ok===false) row.classList.add('bad');
@@ -1924,14 +1952,22 @@ function finishToolRow(row,t){
 // "Now using llama3.2", "Moved to Thesis". They used to be written into the
 // transcript, where they read as part of the conversation and were gone after
 // a reload. Same look and timer bar as the Models dialog's toast.
-function toast(text,isErr){
+// An optional action ({label, run}) adds one button, for Undo: it keeps the
+// toast up twice as long, because reading and reaching for it takes longer.
+function toast(text,isErr,action){
   let t=$('#appToast');
   if(!t){ t=document.createElement('div'); t.id='appToast'; t.className='mb-toast app-toast'; document.body.appendChild(t); }
   t.setAttribute('role',isErr?'alert':'status');
   t.textContent=text||''; t.classList.toggle('err',!!isErr);
+  t.classList.toggle('has-action',!!action);
+  if(action){
+    const b=document.createElement('button'); b.type='button'; b.className='toast-act'; b.textContent=action.label;
+    b.onclick=()=>{ clearTimeout(t._h); t.classList.remove('show'); action.run(); };
+    t.appendChild(b);
+  }
   // Restart the timer bar when one toast replaces another.
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),3200);
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
 }
 function addNote(text, isErr){
   const n=document.createElement('div'); n.className='note-row'+(isErr?' err':'');
@@ -3926,7 +3962,7 @@ function stRenderKeys(){
     '<span class="st-combo">'+combo.map(k=>k.length>6?'<span class="st-combo-text">'+esc(k)+'</span>':'<kbd>'+esc(k)+'</kbd>').join('')+'</span></div>').join('');
   document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
 }
-function openSettings(pane){
+function openSettings(pane,opts={}){
   if(!state.bootReady) return;
   let returnFocus=document.activeElement;
   if($('#headerMenu').contains(returnFocus)) returnFocus=$('#headerMenuBtn');
@@ -3937,6 +3973,10 @@ function openSettings(pane){
   stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
   stSelectPane(typeof pane==='string'?pane:remembered);
   openDialog('#settingsModal','.st-tab.active',returnFocus);
+  // A link to one part of a pane ("Manage" on a memory chip) lands on it
+  // rather than at the top of a long page.
+  const target=opts&&opts.focus&&$(opts.focus);
+  if(target) requestAnimationFrame(()=>target.scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'}));
   // Providers and model counts change outside this page (a download finishing,
   // Ollama starting), so ask again rather than showing what boot saw.
   api('/api/settings').then(s=>{ state.settings=s; stFill(); }).catch(()=>{});
@@ -4121,25 +4161,49 @@ function stRenderMemory(){
   const s=state.settings||{}, on=s.memory_enabled!==false;
   $('#setMemoryLearn').disabled=!on;
   if(!_memData){ list.innerHTML='<div class="st-mem-empty">Loading…</div>'; skills.innerHTML=''; return; }
-  const mems=_memData.memories||[], learned=_memData.skills||[];
-  if(list.querySelector('input')) return;  // don't wipe a memory being edited
-  $('#stMemForgetAll').hidden=!mems.length;
-  $('#stMemTitle').textContent='What Cagentic remembers'+(mems.length?' ('+mems.length+')':'');
-  list.innerHTML=mems.length?mems.map(m=>
+  const all=_memData.memories||[], learned=_memData.skills||[];
+  if(list.querySelector('.st-mem-row input')) return;  // don't wipe a memory being edited
+  $('#stMemForgetAll').hidden=!all.length;
+  $('#stMemTitle').textContent='What Cagentic remembers'+(all.length?' ('+all.length+')':'');
+  // A filter once the list is longer than a glance; the box is kept across
+  // redraws so forgetting one match doesn't throw away what you typed.
+  const filt=$('#stMemFilter'), q=(filt&&filt.value||'').trim().toLowerCase();
+  if(filt) filt.closest('.st-mem-filter').hidden=all.length<=6&&!q;
+  const mems=q?all.filter(m=>(m.text+' '+stMemMeta(m)).toLowerCase().includes(q)):all;
+  if(q&&!mems.length){ list.innerHTML='<div class="st-mem-empty">No memories match “'+esc(q)+'”.</div>'; }
+  else list.innerHTML=mems.length?mems.map(m=>
     '<div class="st-mem-row" data-id="'+esc(m.id)+'"><div class="st-mem-text"><span>'+esc(m.text)+'</span><small>'+esc(stMemMeta(m))+'</small></div>'+
     '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="edit" aria-label="Edit this memory" title="Edit"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg></button>'+
     '<button class="icon-btn" type="button" data-act="forget" aria-label="Forget this memory" title="Forget"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
   ).join(''):'<div class="st-mem-empty">'+(on
     ?'Nothing yet. Tell Cagentic about yourself, or start a message with “remember”.'
     :'Memory is off. Turn it on above and Cagentic will remember what you tell it between chats.')+'</div>';
-  skills.innerHTML=learned.length?learned.map(k=>
-    '<div class="st-mem-row" data-skill="'+esc(k.name)+'"><div class="st-mem-text"><span><code>'+esc(k.name)+'</code></span><small>'+esc(k.description||'')+(k.updated?' · '+esc(k.updated):'')+'</small></div>'+
-    '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="remove" aria-label="Remove skill '+esc(k.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
+  const openSkill=skills.querySelector('.st-skill-steps:not([hidden])');
+  const openName=openSkill&&openSkill.closest('.st-mem-row').dataset.skill;
+  skills.innerHTML=learned.length?learned.map((k,i)=>
+    '<div class="st-mem-row st-skill-row" data-skill="'+esc(k.name)+'"><div class="st-mem-text"><span><code>'+esc(k.name)+'</code></span><small>'+esc(k.description||'')+(k.updated?' · '+esc(k.updated):'')+'</small>'+
+    (k.steps?'<button class="st-skill-toggle" type="button" data-act="steps" aria-expanded="false" aria-controls="stSkillSteps'+i+'"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg><span>Show steps</span></button>'+
+      '<div class="st-skill-steps msg-body" id="stSkillSteps'+i+'" hidden></div>':'')+
+    '</div><div class="st-mem-acts"><button class="icon-btn" type="button" data-act="remove" aria-label="Remove skill '+esc(k.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
   ).join(''):'<div class="st-mem-empty">None yet. When Cagentic works out a job you\'re likely to ask for again, it writes the steps down here so next time goes faster.</div>';
+  if(openName){ const r=skills.querySelector('.st-mem-row[data-skill="'+CSS.escape(openName)+'"]'); if(r) stSkillSteps(r,true); }
+}
+// The steps a skill holds, rendered like a reply, opened in place.
+function stSkillSteps(row,open){
+  const btn=row.querySelector('[data-act="steps"]'), box=row.querySelector('.st-skill-steps'); if(!btn||!box) return;
+  const k=((_memData&&_memData.skills)||[]).find(x=>x.name===row.dataset.skill); if(!k) return;
+  if(open&&!box.innerHTML) box.innerHTML=md(k.steps||'');
+  box.hidden=!open; btn.setAttribute('aria-expanded',open?'true':'false');
+  btn.querySelector('span').textContent=open?'Hide steps':'Show steps';
+}
+// Motion is off if the system asks for less of it *or* the in-app setting
+// does; checking only the media query ignored Settings > Appearance.
+function motionOK(){
+  return !matchMedia('(prefers-reduced-motion: reduce)').matches&&document.documentElement.dataset.motion!=='reduce';
 }
 // Fade a row out before the list redraws, so a deletion reads as one.
 function stMemLeave(row,then){
-  if(!row||matchMedia('(prefers-reduced-motion: reduce)').matches){ then(); return; }
+  if(!row||!motionOK()){ then(); return; }
   row.classList.add('leaving'); setTimeout(then,180);
 }
 function stMemEdit(row){
@@ -4153,11 +4217,13 @@ function stMemEdit(row){
     if(done) return; done=true;
     const text=input.value.trim();
     if(save&&text&&text!==m.text){
-      stStatus('Saving…');
-      try{ _memData=await api('/api/memory/update',{id:m.id,text}); stStatus('Saved'); }
-      catch(e){ stStatus(e.message||'That memory could not be saved.',true); }
+      try{ _memData=await api('/api/memory/update',{id:m.id,text}); toast('Memory updated'); }
+      catch(e){ toast(e.message||'That memory could not be saved.',true); }
     }
     input.remove(); stRenderMemory();
+    // Back to the row's own Edit button, not to the top of the dialog.
+    const again=$('#stMemList .st-mem-row[data-id="'+CSS.escape(m.id)+'"] [data-act="edit"]');
+    if(again) again.focus();
   };
   input.addEventListener('keydown',e=>{
     if(e.key==='Enter'){ e.preventDefault(); finish(true); }
@@ -4168,27 +4234,51 @@ function stMemEdit(row){
 $('#stMemList').addEventListener('click',e=>{
   const btn=e.target.closest('button[data-act]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
   if(btn.dataset.act==='edit'){ stMemEdit(row); return; }
+  // No confirmation, as in other assistants: one click forgets, and the
+  // toast's Undo puts it back. Focus moves to the next row so the keyboard
+  // doesn't fall to the top of the dialog.
+  const m=(_memData.memories||[]).find(x=>x.id===row.dataset.id);
+  const next=row.nextElementSibling||row.previousElementSibling;
+  const nextId=next&&next.dataset.id;
   stMemLeave(row,async()=>{
-    try{ _memData=await api('/api/memory/forget',{id:row.dataset.id}); stStatus('Forgotten'); }
-    catch(e){ stStatus(e.message||'That memory could not be forgotten.',true); }
+    try{
+      _memData=await api('/api/memory/forget',{id:row.dataset.id});
+      toast('Memory forgotten',false,m&&{label:'Undo',run:async()=>{
+        try{ _memData=await api('/api/memory/restore',{text:m.text,kind:m.kind,folder:m.folder,source:m.source}); toast('Memory restored'); }
+        catch(e){ toast(e.message||'That memory could not be restored.',true); }
+        stRenderMemory();
+      }});
+    }catch(e){ toast(e.message||'That memory could not be forgotten.',true); }
     stRenderMemory();
+    const f=nextId&&$('#stMemList .st-mem-row[data-id="'+CSS.escape(nextId)+'"] [data-act="forget"]');
+    (f||$('#stMemTitle').closest('.st-section-head').querySelector('button:not([hidden])')||$('#setMemory')).focus();
   });
 });
 $('#stSkillList').addEventListener('click',e=>{
-  const btn=e.target.closest('button[data-act="remove"]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
-  stMemLeave(row,async()=>{
-    try{ _memData=await api('/api/skills/delete',{name:row.dataset.skill}); stStatus('Skill removed'); }
-    catch(e){ stStatus(e.message||'That skill could not be removed.',true); }
-    stRenderMemory();
-  });
+  const btn=e.target.closest('button[data-act]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
+  if(btn.dataset.act==='steps'){ stSkillSteps(row,btn.getAttribute('aria-expanded')!=='true'); return; }
+  const name=row.dataset.skill;
+  showConfirm('Cagentic will stop using it. A copy is kept in the skills history folder, so it can be put back by hand.',()=>{
+    stMemLeave(row,async()=>{
+      try{ _memData=await api('/api/skills/delete',{name}); toast('Skill removed'); }
+      catch(e){ toast(e.message||'That skill could not be removed.',true); }
+      stRenderMemory();
+    });
+  },{title:'Remove the skill “'+name+'”?',ok:'Remove skill'});
+});
+$('#stMemFilter').addEventListener('input',stRenderMemory);
+$('#stMemFilter').addEventListener('keydown',e=>{
+  // Esc clears the filter first; a second Esc closes Settings as usual.
+  if(e.key==='Escape'&&e.target.value){ e.preventDefault(); e.stopPropagation(); e.target.value=''; stRenderMemory(); }
 });
 $('#stMemForgetAll').onclick=()=>{
   const n=((_memData&&_memData.memories)||[]).length;
-  showConfirm('Forget all '+n+' memor'+(n===1?'y':'ies')+'? Cagentic will start over knowing nothing about you. This can\'t be undone.',async()=>{
-    try{ _memData=await api('/api/memory/forget',{all:true}); stStatus('Memory cleared'); }
-    catch(e){ stStatus(e.message||'Memory could not be cleared.',true); }
+  showConfirm('Cagentic will start over knowing nothing about you. Skills it wrote are kept. This can\'t be undone.',async()=>{
+    try{ _memData=await api('/api/memory/forget',{all:true}); toast('All memories forgotten'); }
+    catch(e){ toast(e.message||'Memory could not be cleared.',true); }
     stRenderMemory();
-  });
+    $('#setMemory').focus();
+  },{title:'Forget all '+n+' memor'+(n===1?'y':'ies')+'?',ok:'Forget all'});
 };
 
 // ---- COMMAND PALETTE ----------------------------------------------------------
@@ -4210,7 +4300,7 @@ function paletteActions(){
     {icon:'i-keyboard',label:'Keyboard shortcuts',run:()=>openSettings('shortcuts')},
     {icon:'i-theme',label:'Appearance settings',run:()=>openSettings('appearance')},
     {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
-    {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization')},
+    {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
   ];
   (state.settings.models||[]).forEach(m=>{
     if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelLabel(m),group:'Models',run:()=>switchModel(m)});

@@ -383,6 +383,24 @@ Rules:
 """
 
 
+# Long enough for any real procedure; a runaway file is cut rather than shipped
+# whole to the Settings page on every open.
+_SKILL_STEPS_CHARS = 6000
+
+
+def _skill_steps(path: object) -> str:
+    """The instructions of a skill file, without its front matter."""
+    from . import skills as _skills
+
+    try:
+        text = Path(str(path)).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    _fields, body = _skills.parse_front_matter(text)
+    body = body.strip()
+    return body if len(body) <= _SKILL_STEPS_CHARS else body[:_SKILL_STEPS_CHARS].rstrip() + "\n\n…"
+
+
 class Gateway:
     def __init__(self, agent, config: dict, port: int = 8700) -> None:
         self.agent = agent
@@ -2203,6 +2221,10 @@ class Gateway:
                     "description": sk.description,
                     "updated": sk.updated,
                     "path": str(sk.path),
+                    # The steps themselves, so Settings can show what Cagentic
+                    # wrote instead of only a name: a skill you can't read is a
+                    # skill you can't judge.
+                    "steps": _skill_steps(sk.path),
                 }
                 for sk in _skills.learned_skills()
             ],
@@ -2220,6 +2242,27 @@ class Gateway:
             return {"error": "That memory no longer exists."}
         self._refresh_shared_prompts()
         return {"ok": True, "forgotten": 1, **self.memory_overview()}
+
+    def memory_restore(self, data: dict) -> dict:
+        """Put back a memory just forgotten from Settings (the toast's Undo).
+
+        Forgetting has no confirmation, the way it doesn't in other assistants,
+        so it needs a way back. The memory returns with a new id; its text,
+        kind, folder and source are what Settings was showing a moment ago.
+        """
+        from . import memory as _memory
+
+        try:
+            _memory.remember(
+                str(data.get("text") or ""),
+                str(data.get("kind") or "about"),
+                workspace=str(data.get("folder") or "") or None,
+                source=str(data.get("source") or "told"),
+            )
+        except _memory.MemoryRefused as exc:
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
 
     def memory_update(self, data: dict) -> dict:
         from . import memory as _memory
@@ -3823,9 +3866,15 @@ class _Handler(BaseHTTPRequestHandler):
             result = gw.update_settings(self._body())
             self._json(result, status=400 if result.get("error") else 200)
             return
-        if path in ("/api/memory/forget", "/api/memory/update", "/api/skills/delete"):
+        if path in (
+            "/api/memory/forget",
+            "/api/memory/restore",
+            "/api/memory/update",
+            "/api/skills/delete",
+        ):
             handler = {
                 "/api/memory/forget": gw.memory_forget,
+                "/api/memory/restore": gw.memory_restore,
                 "/api/memory/update": gw.memory_update,
                 "/api/skills/delete": gw.skill_delete,
             }[path]
