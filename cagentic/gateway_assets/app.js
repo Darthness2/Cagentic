@@ -161,7 +161,7 @@ function _codeBlockHTML(lang, code){
   return '<div class="codeblock" data-raw="'+esc(clean)+'">'+
     '<div class="cb-head"><span class="cb-lang">'+label+'</span>'+
     '<button class="cb-copy" title="Copy code">'
-      +'<svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>'+
+      +'<svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>'+
     '<pre><code>'+highlight(escText(clean),lang)+'</code></pre></div>';
 }
 function _tableHTML(rows, aligns){
@@ -400,7 +400,17 @@ function closeDialog(target){
   modal.classList.add('hidden');
   const opener=_dialogReturnFocus.get(modal); _dialogReturnFocus.delete(modal);
   syncSidebarUI();
-  if(!_visibleDialog()&&opener&&opener.isConnected) requestAnimationFrame(()=>opener.focus());
+  if(_visibleDialog()) return;
+  // The opener is often gone by now (a sidebar row that was re-rendered, a menu
+  // item that closed), which used to leave focus on <body>. The composer is the
+  // place a keyboard user most likely wants next.
+  requestAnimationFrame(()=>{
+    if(_visibleDialog()) return;
+    const el=document.activeElement;
+    if(el&&el!==document.body&&el.isConnected&&!el.closest('.modal.hidden')) return;
+    if(opener&&opener.isConnected&&opener.getClientRects().length) opener.focus();
+    else if(input&&!input.disabled) input.focus();
+  });
 }
 document.addEventListener('keydown',e=>{
   if(e.key!=='Tab') return;
@@ -1774,9 +1784,13 @@ function editMsg(idx,row,origText){
   const originalAttachments=[...(row._attachments||_splitUserPayload(originalRaw).attachments)];
   const ta=document.createElement('textarea'); ta.className='edit-area'; ta.value=origText;
   bubble.innerHTML=''; bubble.appendChild(ta);
-  ta.style.height=Math.min(ta.scrollHeight,130)+'px';
-  ta.focus();
-  actions.innerHTML='<button class="msg-act-btn edit-save" title="Save &amp; send"><svg class="ico sm" aria-hidden="true"><use href="#i-check"/></svg><span>Save</span></button>'+'<button class="msg-act-btn edit-cancel" title="Cancel"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg><span>Cancel</span></button>';
+  ta.style.height=Math.min(ta.scrollHeight,200)+'px';
+  ta.addEventListener('input',()=>{ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight,200)+'px'; });
+  ta.focus(); ta.setSelectionRange(ta.value.length,ta.value.length);
+  // The label says what the button does (it sends), and the pair is the app's
+  // usual solid + ghost, not a green and a red outline.
+  actions.innerHTML='<button class="msg-act-btn edit-cancel" type="button" title="Cancel (Esc)"><span>Cancel</span></button>'+
+    '<button class="msg-act-btn edit-save" type="button" title="Send (Enter)"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
   const save=()=>{
     const newText=ta.value.trim(); if(!newText){cancel();return;}
     row.classList.remove('editing');
@@ -1793,6 +1807,7 @@ function editMsg(idx,row,origText){
     row._rawMessage=originalRaw; row._attachments=originalAttachments;
     actions.innerHTML=MSG_ACTIONS_HTML;
     wireMsgActions(row,idx,originalRaw,origText);
+    actions.querySelector('[data-act="edit"]').focus();
   };
   actions.querySelector('.edit-save').onclick=save;
   actions.querySelector('.edit-cancel').onclick=cancel;
@@ -1801,8 +1816,9 @@ function editMsg(idx,row,origText){
     if(e.key==='Escape'){e.preventDefault();cancel();}
   });
 }
-function addAssistant(html, tools){
+function addAssistant(html, tools, raw){
     const r=document.createElement('div'); r.className='msg-row assistant';
+    if(raw) r._rawParts=[raw];
     if(!html) r.classList.add('tool-only');
     r.innerHTML=avatarHTML()+'<div class="assistant-content">'+
       '<details class="tool-activity hidden"><summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary">Used tools</span></summary><div class="tool-list"></div></details>'+
@@ -1818,12 +1834,18 @@ function wireReplyActions(row){
   _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>{
     // Copy the reply as text the user can paste elsewhere — code blocks keep
     // their fences, everything else loses its markup.
+    // The reply's own markdown is the faithful copy: lists keep their numbers
+    // and line breaks, which reading the rendered blocks back ran together.
+    const raw=(row._rawParts||[]).map(t=>stripThink(stripHud(t)).trim()).filter(Boolean).join('\n\n');
+    if(raw) return raw;
     const bodies=[...row.querySelectorAll('.msg-body')]; if(!bodies.length) return '';
     const parts=[];
     bodies.forEach(body=>body.childNodes.forEach(n=>{
         if(n.nodeType===1&&n.classList&&n.classList.contains('codeblock')){
           const lang=(n.querySelector('.cb-lang')||{}).textContent||'';
           parts.push('```'+lang+'\n'+(n.dataset.raw||'')+'\n```');
+        } else if(n.nodeType===1&&(n.tagName==='OL'||n.tagName==='UL')){
+          parts.push([...n.children].map((li,i)=>(n.tagName==='OL'?(i+1)+'. ':'- ')+(li.textContent||'').trim()).join('\n'));
         } else parts.push((n.textContent||'').trim());
       }));
     return parts.filter(Boolean).join('\n\n');
@@ -1898,6 +1920,19 @@ function finishToolRow(row,t){
     res.textContent=(t.ok?'\u2713 ':'\u2717 ')+(t.first_line||'').slice(0,90);
   } else if(res) res.remove();
 }
+// One app-wide toast for things that are about the app, not about the reply:
+// "Now using llama3.2", "Moved to Thesis". They used to be written into the
+// transcript, where they read as part of the conversation and were gone after
+// a reload. Same look and timer bar as the Models dialog's toast.
+function toast(text,isErr){
+  let t=$('#appToast');
+  if(!t){ t=document.createElement('div'); t.id='appToast'; t.className='mb-toast app-toast'; document.body.appendChild(t); }
+  t.setAttribute('role',isErr?'alert':'status');
+  t.textContent=text||''; t.classList.toggle('err',!!isErr);
+  // Restart the timer bar when one toast replaces another.
+  t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),3200);
+}
 function addNote(text, isErr){
   const n=document.createElement('div'); n.className='note-row'+(isErr?' err':'');
   n.setAttribute('role',isErr?'alert':'status');
@@ -1906,7 +1941,11 @@ function addNote(text, isErr){
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
   box.setAttribute('role','group'); box.setAttribute('aria-label','Approval needed');
-  box.innerHTML='<div class="pq">Approval needed for <code>'+esc(d.tool)+'</code>'+(d.summary?' &mdash; '+esc(d.summary):'')+' </div>';
+  // Plain words first ("Run a command"), the tool's id second for people who
+  // know it. The id alone meant nothing to anyone who had not read the source.
+  const what=d.label||('Use '+String(d.tool||'a tool').replace(/_/g,' '));
+  box.innerHTML='<div class="pq"><span class="pq-kicker">Approval needed</span><strong class="pq-what">'+esc(what)+'</strong>'+
+    (d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
   // Show the patch before the buttons — approving a file change you can't see
   // is exactly what this preview exists to prevent.
   if(d.diff){
@@ -1937,22 +1976,38 @@ function showPermission(d){
   }
   const btns=document.createElement('div'); btns.className='perm-btns';
   const answer=(a,past,rule)=>{
-    box.innerHTML='<div class="pq"><code>'+esc(d.tool)+'</code></div><div class="perm-decided">'+esc(past)+'</div>';
+    const denied=a==='no';
+    box.classList.add('decided');
+    box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'</div>'+
+      '<div class="perm-decided'+(denied?' denied':'')+'"><svg class="ico sm" aria-hidden="true"><use href="#'+(denied?'i-close':'i-check')+'"/></svg>'+esc(past)+'</div>';
+    // The buttons that had focus are gone; go back to the composer, not <body>.
+    if(!_visibleDialog()) input.focus();
     fetch('/api/permission',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})});
   };
-  const choices=[['yes','Approve','approved',null]];
+  const choices=[['yes','Approve','Approved',null]];
   // Offer the narrow standing grant ahead of the blanket one — "always allow
   // git status" is a far smaller decision than "always allow every command".
-  if(d.rule) choices.push(['rule','Always allow '+d.rule,'rule added',d.rule]);
-  choices.push(['always','Always allow '+d.tool,'always allowed',null]);
-  choices.push(['no','Deny','denied',null]);
+  if(d.rule) choices.push(['rule','Always allow '+d.rule,'Always allowed: '+d.rule,d.rule]);
+  choices.push(['always','Always allow this tool','Always allowed',null]);
+  choices.push(['no','Deny','Denied',null]);
   choices.forEach(([a,l,p,rule])=>{
-    const b=document.createElement('button');
+    const b=document.createElement('button'); b.type='button';
     b.className=a==='rule'?'rule':a; b.textContent=l;
+    if(a==='yes') b.innerHTML=esc(l)+'<kbd>Enter</kbd>';
+    if(a==='no') b.innerHTML=esc(l)+'<kbd>Esc</kbd>';
     b.onclick=()=>answer(a,p,rule); btns.appendChild(b);
   });
+  // Esc denies while focus is inside the prompt. Scoped to the box, and stopped
+  // here, so it is not also read as "stop the reply".
+  box.addEventListener('keydown',e=>{
+    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); answer('no','Denied',null); }
+  });
   box.appendChild(btns); getThread().appendChild(box); scrollDown(true);
+  // The turn is parked on this answer, so the answer gets the keyboard: Enter
+  // approves at once. It used to need the mouse or a long Shift+Tab. Not while a
+  // dialog is open, and not if the user is mid-sentence in the composer.
+  if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) btns.querySelector('.yes').focus({preventScroll:true});
 }
 
 // The model asking *us* something. Distinct from an approval: it wants information, not
@@ -1990,7 +2045,7 @@ function showQuestion(d){
   field.placeholder=options.length?'Or answer in your own words…':'Your answer…';
   field.setAttribute('aria-label','Your answer');
   const go=document.createElement('button');
-  go.className='yes'; go.textContent='Answer';
+  go.type='button'; go.className='yes'; go.textContent='Answer';
   const submit=()=>{ const v=field.value.trim(); if(v) send(v); };
   go.onclick=submit;
   field.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); submit(); } });
@@ -2037,6 +2092,9 @@ function resetLive(){
 function ensureLiveAssistant(){
   if(live.row&&live.row.isConnected) return live.row;
   live.row=addAssistant('');
+  // Copy and Regenerate appear when the reply is finished: while it streamed
+  // they looked ready, but Regenerate did nothing and Copy took half a reply.
+  live.row.classList.add('live');
   return live.row;
 }
 function ensureLiveBody(){
@@ -2048,7 +2106,12 @@ function ensureLiveBody(){
   }
   live.body=body; live.raw=''; return body;
 }
+// Keep each finished stretch of the live reply as markdown, for Copy.
+function stashLiveRaw(){
+  if(live.row&&live.raw) (live.row._rawParts=live.row._rawParts||[]).push(live.raw);
+}
 function settleLiveSegment(){
+  stashLiveRaw();
   if(live.body){ flushLiveBody(); live.body.classList.remove('cursor'); live.body.dataset.settled='true'; }
   live.body=null; live.raw='';
 }
@@ -2120,15 +2183,17 @@ function settleLiveBody(discard=false){
     _liveRenderFrame=0;
     live.body.closest('.msg-row.assistant')?.remove();
   } else {
-    flushLiveBody();
+    flushLiveBody(); stashLiveRaw();
     live.body.classList.remove('cursor');
   }
   live.body=null; live.raw='';
 }
 let _thinkTimer=null;
-const _VERBS=['Thinking','Reading context','Working','Reviewing'];
-let _curVerb='thinking';
-function randomVerb(){ return _VERBS[Math.floor(Math.random()*_VERBS.length)]; }
+// One verb. It used to be picked at random from four, so a "hello" could be
+// answered with "Reviewing…" — a claim about work that was not happening.
+const _VERBS=['Thinking'];
+let _curVerb='Thinking';
+function randomVerb(){ return _VERBS[0]; }
 function showThinking(){
   _curVerb=randomVerb();
   const t=document.createElement('div'); t.className='thinking-row';
@@ -2193,7 +2258,7 @@ function handle(ev){
     live.body=null;
     renderWidget(d);
   } else if(k==='done'){
-    flushLiveBody();
+    flushLiveBody(); stashLiveRaw(); live.raw='';
     if(live.body) live.body.classList.remove('cursor'); live.body=null;
     if(_thinkTimer){clearInterval(_thinkTimer);_thinkTimer=null;}
     /* turn_usage is this turn alone; usage is the session running total, which
@@ -2250,9 +2315,13 @@ function copyText(text){
   });
 }
 function flashBtn(btn, done, revert){
-  const original=btn.textContent;
-  btn.textContent=done; btn.classList.add('did-copy');
-  setTimeout(()=>{ btn.textContent=revert||original; btn.classList.remove('did-copy'); },1400);
+  // Only the label changes. Setting the button's textContent wiped its icon,
+  // so after one copy the button was a bare word for the rest of the session.
+  const label=btn.querySelector('span')||btn, icon=btn.querySelector('use');
+  const original=label.textContent, ok=done==='Copied';
+  label.textContent=done; btn.classList.add('did-copy');
+  if(icon&&ok) icon.setAttribute('href','#i-check');
+  setTimeout(()=>{ label.textContent=revert||original; btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy'); },1400);
 }
 log.addEventListener('click',e=>{
   const btn=e.target.closest('.cb-copy'); if(!btn) return;
@@ -2313,8 +2382,15 @@ function setVoiceInputState(active){
 }
 function announceVoiceError(message){
   const status=$('#responseStatus'); if(status) status.textContent=message;
-  $('#micBtn').title=message;
+  // Say it where it can be seen: this used to change only a tooltip.
+  toast(message,true);
   setTimeout(()=>{ if(status&&status.textContent===message) status.textContent=''; },3000);
+}
+if(!SR){
+  // No speech engine in this window (some desktop web views have none). Say so
+  // on the button instead of offering a control that can only fail.
+  const mic=$('#micBtn'); mic.classList.add('unavailable'); mic.setAttribute('aria-disabled','true');
+  mic.title='Voice input isn\u2019t available in this window';
 }
 if(SR){
   recog=new SR(); recog.lang='en-US'; recog.interimResults=true; recog.continuous=false;
@@ -2330,7 +2406,7 @@ if(SR){
   };
 }
 function toggleMic(){
-  if(!SR){ addNote('Voice input not supported in this browser (try Chrome).',true); return; }
+  if(!SR){ toast('Voice input isn\u2019t available in this window.',true); return; }
   if(recognizing){ recog.stop(); } else {
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
     try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input could not start. You can keep typing your draft.'); }
@@ -2339,9 +2415,14 @@ function toggleMic(){
 
 // ---- CONFIRM DIALOG ---------------------------------------------------------
 let _confirmCb=null;
-function showConfirm(msg,cb){
+// A confirmation names what it is about and puts the action on its button:
+// "Delete chat?" / "Delete chat", not "Confirm" / "Delete".
+function showConfirm(msg,cb,opts={}){
   _confirmCb=cb;
   $('#confirmMsg').textContent=msg;
+  $('#confirmTitle').textContent=opts.title||'Are you sure?';
+  const ok=$('#confirmOk'); ok.textContent=opts.ok||'Delete';
+  ok.className=opts.danger===false?'btn-primary':'btn-danger';
   openDialog('#confirmModal','#confirmCancel');
 }
 $('#confirmOk').onclick=()=>{ closeDialog('#confirmModal'); if(_confirmCb) _confirmCb(); _confirmCb=null; };
@@ -2359,13 +2440,27 @@ function positionCtxMenu(menu,event){
   menu.style.left=Math.max(8,Math.min(x,window.innerWidth-170))+'px';
   menu.style.top=Math.max(8,Math.min(y,window.innerHeight-140))+'px';
 }
+// The menu's opener is the "..." button, so focus returns to it; a right-click
+// passes the same button for the row that was clicked.
+function _ctxOpen(opener){
+  if(_ctxOpener&&_ctxOpener!==opener) _ctxOpener.setAttribute('aria-expanded','false');
+  _ctxOpener=opener||null;
+  if(_ctxOpener&&_ctxOpener.hasAttribute('aria-expanded')) _ctxOpener.setAttribute('aria-expanded','true');
+}
+function chatMenuItemsHTML(chatId){
+  const chat=state.chats.find(c=>c.id===chatId);
+  const filed=!!(chat&&chat.project_id&&state.projects.some(p=>p.id===chat.project_id));
+  return '<button class="ctx-item" type="button" role="menuitem" data-action="rename"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg> Rename</button>'+
+    '<button class="ctx-item" type="button" role="menuitem" data-action="project"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg> '+(filed?'Move to another project':'Add to project')+'</button>'+
+    // A filed chat could be moved but never taken back out, though the gateway
+    // has always had the route for it.
+    (filed?'<button class="ctx-item" type="button" role="menuitem" data-action="unfile"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg> Remove from project</button>':'');
+}
 function showCtx(e,chatId){
   _ctxChatId=chatId; _ctxMode='chat';
-  if(_ctxOpener&&_ctxOpener!==e.currentTarget) _ctxOpener.setAttribute('aria-expanded','false');
-  _ctxOpener=e.currentTarget; _ctxOpener?.setAttribute('aria-expanded','true');
+  _ctxOpen(e.currentTarget);
   const m=$('#ctxMenu');
-  m.innerHTML='<button class="ctx-item" type="button" role="menuitem" data-action="rename"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg> Rename</button>'+
-    '<button class="ctx-item" type="button" role="menuitem" data-action="project"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg> Add to project</button>'+
+  m.innerHTML=chatMenuItemsHTML(chatId)+
     '<div class="ctx-sep"></div>'+
     '<button class="ctx-item ctx-danger" type="button" role="menuitem" data-action="delete"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg> Delete</button>';
   m.classList.remove('hidden');
@@ -2380,11 +2475,12 @@ function closeNewProjectModal(){ closeDialog('#newProjectModal'); }
 
 function showProjectCtx(e,projectId){
   _projCtxId=projectId; _ctxMode='project';
-  if(_ctxOpener&&_ctxOpener!==e.currentTarget) _ctxOpener.setAttribute('aria-expanded','false');
-  _ctxOpener=e.currentTarget; _ctxOpener?.setAttribute('aria-expanded','true');
+  _ctxOpen(e.currentTarget);
   const m=$('#ctxMenu');
-  m.innerHTML='<button class="ctx-item" type="button" role="menuitem" data-action="proj-config"><svg class="ico sm" aria-hidden="true"><use href="#i-settings"/></svg> Project settings</button>'+
+  m.innerHTML='<button class="ctx-item" type="button" role="menuitem" data-action="proj-new-chat"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg> New chat in project</button>'+
+    '<button class="ctx-item" type="button" role="menuitem" data-action="proj-config"><svg class="ico sm" aria-hidden="true"><use href="#i-settings"/></svg> Project settings</button>'+
     '<button class="ctx-item" type="button" role="menuitem" data-action="proj-rename"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg> Rename</button>'+
+    '<div class="ctx-sep"></div>'+
     '<button class="ctx-item ctx-danger" type="button" role="menuitem" data-action="proj-delete"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg> Delete</button>';
   m.classList.remove('hidden');
   positionCtxMenu(m,e);
@@ -2405,15 +2501,19 @@ document.addEventListener('click',e=>{
     const action=item&&item.dataset.action; if(!action) return;
     const chatId=_ctxChatId, projId=_projCtxId;
     hideCtx(true);
-    if(action==='delete'){ showConfirm('Delete this chat?',()=>deleteChat(chatId)); }
+    if(action==='delete'){ confirmDeleteChat(chatId); }
     else if(action==='rename'){ showRename(chatId); }
     else if(action==='project'){ showProjectPicker(chatId); }
+    else if(action==='unfile'){ removeFromProject(chatId); }
+    else if(action==='proj-new-chat'){ newChatInProject(projId); }
     else if(action==='proj-rename'){ showRenameProject(projId); }
     else if(action==='proj-delete'){
-      showConfirm('Delete this project?',async()=>{
+      const p=state.projects.find(p=>p.id===projId);
+      showConfirm('Its chats are kept and move back to Chats. The project\u2019s instructions are deleted.',async()=>{
         const r=await api('/api/projects/delete',{id:projId});
         state.projects=r.projects; state.activeProjectId=null; renderSessions();
-      });
+        toast('Project deleted');
+      },{title:'Delete \u201c'+(p?p.name:'this project')+'\u201d?',ok:'Delete project'});
     }
     else if(action==='proj-config'){ showProjectConfig(projId); }
   } else { hideCtx(); }
@@ -2429,6 +2529,39 @@ $('#ctxMenu').addEventListener('keydown',e=>{
 });
 $('#ctxMenu').addEventListener('focusout',e=>{
   if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget)) hideCtx();
+});
+
+function confirmDeleteChat(chatId){
+  const c=state.chats.find(c=>c.id===chatId), name=c?plainTitle(c.title):'';
+  showConfirm('It will be removed from this computer. This can\u2019t be undone.',()=>deleteChat(chatId),
+    {title:name?'Delete \u201c'+name+'\u201d?':'Delete chat?',ok:'Delete chat'});
+}
+async function removeFromProject(chatId){
+  const c=state.chats.find(c=>c.id===chatId); if(!c||!c.project_id) return;
+  try{
+    const r=await api('/api/projects/remove_chat',{project_id:c.project_id,chat_id:chatId});
+    state.projects=r.projects; state.chats=r.chats; renderSessions(); toast('Moved back to Chats');
+  }catch(e){ toast(e.message||'The chat could not be moved.',true); }
+}
+// A project had no way to start a chat inside it: you made a chat, then filed it.
+async function newChatInProject(projectId){
+  await newChat();
+  const p=state.projects.find(p=>p.id===projectId); if(!p||!state.currentId) return;
+  try{
+    const r=await api('/api/projects/add_chat',{project_id:projectId,chat_id:state.currentId});
+    state.projects=r.projects; state.chats=r.chats;
+    state._openProjectsRoot=true; state._openProjects.add(projectId);
+    renderSessions(); toast('New chat in '+p.name);
+  }catch(e){ toast(e.message||'The chat could not be added to the project.',true); }
+}
+// Right-click is what a desktop app's sidebar rows are expected to answer to.
+$('#sessionList').addEventListener('contextmenu',e=>{
+  const chat=e.target.closest('.chat-item-j'), head=e.target.closest('.sess-group-head');
+  const btn=chat?chat.querySelector('.ci-menu-btn'):(head?head.querySelector('.sg-menu'):null);
+  if(!btn) return;
+  e.preventDefault(); e.stopPropagation();
+  const at={currentTarget:btn,clientX:e.clientX,clientY:e.clientY};
+  if(chat) showCtx(at,chat.dataset.id); else showProjectCtx(at,head.dataset.project);
 });
 
 // ---- RENAME MODAL -----------------------------------------------------------
@@ -2469,6 +2602,8 @@ $('#newProjectModal').addEventListener('click',e=>{ if(e.target.id==='newProject
 let _projPickChatId=null;
 async function showProjectPicker(chatId){
   _projPickChatId=chatId;
+  const chat=state.chats.find(c=>c.id===chatId);
+  $('#projectModalTitle').textContent=chat&&chat.project_id?'Move to project':'Add to project';
   const body=$('#projectModalBody'); body.innerHTML='';
   if(!state.projects.length){
      body.innerHTML='<div class="empty-hint md">No projects yet. Create one below.</div>';
@@ -2477,11 +2612,20 @@ async function showProjectPicker(chatId){
       const d=document.createElement('button');
       d.type='button';
       d.className='proj-item-j';
-      d.innerHTML='<span class="proj-dot" style="background:'+esc(p.color)+'"></span><span class="proj-name">'+esc(p.name)+'</span>';
+      const here=!!chat&&chat.project_id===p.id;
+      d.innerHTML='<span class="proj-dot" style="background:'+esc(p.color)+'"></span><span class="proj-name">'+esc(p.name)+'</span>'+
+        (here?'<svg class="ico sm proj-here" aria-hidden="true"><use href="#i-check"/></svg><span class="sr-only">Current project</span>':'');
+      if(here) d.setAttribute('aria-current','true');
       d.onclick=async()=>{
-        const r=await api('/api/projects/add_chat',{project_id:p.id,chat_id:_projPickChatId});
-        state.projects=r.projects; state.chats=r.chats; renderSessions();
-        closeProjectPicker();
+        if(here){ closeProjectPicker(); return; }
+        try{
+          const r=await api('/api/projects/add_chat',{project_id:p.id,chat_id:_projPickChatId});
+          state.projects=r.projects; state.chats=r.chats;
+          // Open the project it went into: the chat used to drop out of sight
+          // into a collapsed group, which looked like it had been deleted.
+          state._openProjectsRoot=true; state._openProjects.add(p.id);
+          renderSessions(); closeProjectPicker(); toast('Moved to '+p.name);
+        }catch(e){ toast(e.message||'The chat could not be moved.',true); }
       };
       body.appendChild(d);
     });
@@ -2526,7 +2670,9 @@ function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+
 function currentTitle(){ const c=state.chats.find(c=>c.id===state.currentId); return c?c.title:'New Chat'; }
 function setConversationTitle(value){
   let title=plainTitle(value)||'New chat';
-  if(title.toLowerCase()==='new chat') title='New chat';
+  // "untitled" is the stored placeholder until a title is written; the list
+  // already maps it, the header showed it raw while the first reply streamed.
+  if(/^(new chat|untitled)$/i.test(title)) title='New chat';
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
 }
@@ -2548,8 +2694,9 @@ function renderSearchResults(list){
     const el=document.createElement('button'); el.type='button';
     el.className='search-result'+(r.id===state.currentId?' active':'');
     if(r.id===state.currentId) el.setAttribute('aria-current','true');
-    el.innerHTML='<div class="sr-title">'+_highlightSnippet(r.title,q)+'</div>'+
-      (r.snippet?'<div class="sr-snip">'+_highlightSnippet(r.snippet,q)+'</div>':'');
+    el.innerHTML='<div class="sr-title">'+_highlightSnippet(plainTitle(r.title),q)+'</div>'+
+      // Snippets are raw message text; show words, not ``` and ** marks.
+      (r.snippet?'<div class="sr-snip">'+_highlightSnippet(plainTitle(r.snippet),q)+'</div>':'');
     el.onclick=()=>{ clearChatSearch(); loadChat(r.id); };
     list.appendChild(el);
   });
@@ -2575,7 +2722,9 @@ function renderSessions(){
   // Build a map of project_id -> chat list
   const projChats={};
   state.projects.forEach(p=>{ projChats[p.id]=state.chats.filter(c=>c.project_id===p.id); });
-  const unaffiliated=state.chats.filter(c=>!c.project_id);
+  // A chat whose project was deleted still carries that id; it belongs under
+  // Chats again rather than nowhere.
+  const unaffiliated=state.chats.filter(c=>!c.project_id||!projChats[c.project_id]);
   // --- Projects expandable group ---
   const projGrp=document.createElement('div'); projGrp.className='sess-group';
   const projHead=document.createElement('div'); projHead.className='sess-group-head'+(state._openProjectsRoot?' open':'');
@@ -2596,6 +2745,7 @@ function renderSessions(){
       const isOpen=state._openProjects.has(p.id);
       const pGrp=document.createElement('div'); pGrp.className='sess-group';
       const pHead=document.createElement('div'); pHead.className='sess-group-head'+(isOpen?' open':'');
+      pHead.dataset.project=p.id;
       pHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-dot" style="background:'+esc(p.color)+'"></span><span class="sg-name">'+esc(p.name)+'</span><span class="sg-count">'+chats.length+'</span></button><button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+esc(p.name)+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
       wireDisclosure(pHead.querySelector('.sg-disclosure'),isOpen,p.name,'project-'+p.id,()=>{
         if(state._openProjects.has(p.id)) state._openProjects.delete(p.id); else state._openProjects.add(p.id);
@@ -2607,7 +2757,10 @@ function renderSessions(){
       pBody.className='sess-group-chats'+(isOpen?' open':'');
       pHead.querySelector('.sg-disclosure').setAttribute('aria-controls',pBody.id);
       chats.forEach(c=>{ pBody.appendChild(makeChatItem(c)); });
-      if(!chats.length) pBody.innerHTML='<div class="empty-hint">No chats</div>';
+      if(!chats.length){
+        pBody.innerHTML='<div class="empty-hint">No chats yet <button type="button" class="empty-action">New chat</button></div>';
+        pBody.querySelector('.empty-action').onclick=()=>newChatInProject(p.id);
+      }
       pGrp.appendChild(pBody);
       projBody.appendChild(pGrp);
     });
@@ -2659,12 +2812,45 @@ function chatDateBucket(ts){
 }
 function makeChatItem(c){
   const item=document.createElement('div'); item.className='chat-item-j'+(c.id===state.currentId?' active':'');
+  item.dataset.id=c.id;
   item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(plainTitle(c.title))+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(plainTitle(c.title))+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
   item.querySelector('.ci-title').onclick=()=>loadChat(c.id);
   item.querySelector('.ci-menu-btn').onclick=e=>{ e.stopPropagation(); showCtx(e,c.id); };
   return item;
 }
+// ---- DRAFTS -----------------------------------------------------------------
+// What is typed but not sent belongs to the chat it was typed in, and survives a
+// reload. It used to be one textarea shared by every chat and kept nowhere: a
+// reload lost it, and switching chats carried it into the wrong conversation.
+// A chat with no messages yet has no stable id (the gateway does not keep empty
+// chats), so its draft is filed under "new".
+const DRAFTS_KEY='cagentic_drafts';
+let _draftKey=null, _draftTimer=null;
+function _drafts(){ try{ return JSON.parse(localStorage.getItem(DRAFTS_KEY)||'{}')||{}; }catch(e){ return {}; } }
+function saveDraft(){
+  clearTimeout(_draftTimer); _draftTimer=null;
+  if(!_draftKey) return;
+  const all=_drafts(), text=input.value;
+  // A slash command is an action, not a thought to come back to.
+  if(text.trim()&&!text.startsWith('/')) all[_draftKey]=text; else delete all[_draftKey];
+  // Bounded: drafts for chats long gone must not pile up for ever.
+  const keys=Object.keys(all); if(keys.length>40) keys.slice(0,keys.length-40).forEach(k=>delete all[k]);
+  try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
+}
+function scheduleDraftSave(){ clearTimeout(_draftTimer); _draftTimer=setTimeout(saveDraft,300); }
+function clearDrafts(){ try{ localStorage.removeItem(DRAFTS_KEY); }catch(e){} }
+function switchDraft(cur){
+  const key=(cur.messages&&cur.messages.length)?cur.id:'new';
+  if(key===_draftKey) return;
+  if(_draftKey) saveDraft();
+  _draftKey=key;
+  input.value=_drafts()[key]||'';
+  autoGrow(); syncComposerState();
+}
+window.addEventListener('pagehide',saveDraft);
+
 function setCurrent(cur){
+  switchDraft(cur);
   state.currentId=cur.id;
   _userMsgIdx=0;
   setConversationTitle(cur.title);
@@ -2690,7 +2876,7 @@ function setCurrent(cur){
       // Use that same shape as the live SSE renderer; falling back to names
       // keeps older saved chats compatible.
       const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]);
-      if(hasContent){ row=addAssistant(html,pendingTools.concat(tools)); pendingTools=[]; renderPanels(m.content); idx++; }
+      if(hasContent){ row=addAssistant(html,pendingTools.concat(tools),m.content); pendingTools=[]; renderPanels(m.content); idx++; }
       else pendingTools.push(...tools);
     }
     if(row) row.style.setProperty('--i',Math.min(idx-1,5));
@@ -2755,7 +2941,7 @@ function requireCurrent(result){
 }
 function setBootReady(ready){
   state.bootReady=!!ready;
-  for(const id of ['modelSwitch','newMissionBtn','sidebarNewChatBtn','configBtn','sidebarSettingsBtn']){
+  for(const id of ['modelSwitch','newMissionBtn','sidebarNewChatBtn','sidebarSettingsBtn']){
     const control=$('#'+id); if(control) control.disabled=!state.bootReady||(state.creatingChat&&/new/i.test(id));
   }
   syncComposerState();
@@ -2775,6 +2961,9 @@ async function boot(){
     renderModelMenu();
     setBootReady(true);
     setCurrent(b.current); renderSessions(); setConnectionState('online');
+    // Ready to type on launch, like every chat app; the skip link stays first in
+    // the tab order for anyone who starts with Tab.
+    if(!_visibleDialog()) input.focus();
   }catch(e){
     setBootReady(false);
     setConnectionState('offline'); showBootState('error');
@@ -2892,7 +3081,9 @@ function renderModelMenu(){
 function modelMenuMark(i,scroll){
   if(!mm.rows.length){ mm.at=-1; $('#mmSearch').removeAttribute('aria-activedescendant'); return; }
   mm.at=(i+mm.rows.length)%mm.rows.length;
-  mm.rows.forEach((it,k)=>it.classList.toggle('cursor',k===mm.at));
+  // Not `cursor`: that class is the streaming caret (.cursor > :last-child::after)
+  // and drew a stray block on the highlighted row.
+  mm.rows.forEach((it,k)=>it.classList.toggle('is-marked',k===mm.at));
   $('#mmSearch').setAttribute('aria-activedescendant',mm.rows[mm.at].id);
   if(scroll) mm.rows[mm.at].scrollIntoView({block:'nearest'});
 }
@@ -2904,8 +3095,8 @@ async function switchModel(m){
     const r=await api('/api/model',{model:m});
     state.settings.model=r.model; if(mm.catalog) mm.catalog.active=r.model;
     setModelBadge(r.model); renderModelMenu();
-    addNote('Model switched to '+modelShortName(r.model)); setConnectionState('online');
-  }catch(e){ addNote(e.message||'The model could not be switched.',true); }
+    toast('Now using '+modelShortName(r.model)); setConnectionState('online'); input.focus();
+  }catch(e){ toast(e.message||'The model could not be switched.',true); }
 }
 async function setMenuEffort(level){
   const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
@@ -2913,7 +3104,7 @@ async function setMenuEffort(level){
   try{
     const r=await api('/api/effort',{effort:level});
     state.settings.effort=r.effort; if(mm.catalog) mm.catalog.effort=r.effort;
-  }catch(e){ stSetRadio(group,before); addNote(e.message||'Effort could not be changed.',true); }
+  }catch(e){ stSetRadio(group,before); toast(e.message||'Effort could not be changed.',true); }
 }
 function toggleModelMenu(){
   const menu=$('#modelMenu'), opening=menu.classList.contains('hidden');
@@ -2973,14 +3164,15 @@ function toggleHeaderMenu(){
   const menu=$('#headerMenu'), trigger=$('#headerMenuBtn');
   const opening=menu.classList.contains('hidden');
   closeModelMenu();
+  if(opening) syncHeaderMenu();
   menu.classList.toggle('hidden',!opening);
   trigger.setAttribute('aria-expanded',opening?'true':'false');
-  if(opening) requestAnimationFrame(()=>menu.querySelector('.header-menu-item')?.focus());
+  if(opening) requestAnimationFrame(()=>menu.querySelector('.header-menu-item:not([disabled]):not([hidden])')?.focus());
 }
 $('#headerMenuBtn').addEventListener('click',e=>{ e.stopPropagation(); toggleHeaderMenu(); });
 $('#headerMenu').addEventListener('click',e=>e.stopPropagation());
 $('#headerMenu').addEventListener('keydown',e=>{
-  const items=[...e.currentTarget.querySelectorAll('.header-menu-item:not([disabled])')]; if(!items.length) return;
+  const items=[...e.currentTarget.querySelectorAll('.header-menu-item:not([disabled]):not([hidden])')]; if(!items.length) return;
   const at=Math.max(0,items.indexOf(document.activeElement));
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
     e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
@@ -3042,6 +3234,8 @@ function closeSessions(collapseDesktop=false,restoreFocus=true){
     if(collapseDesktop){ _sidebarCollapsed=true; _saveSidebarState(); }
   } else $('#sessionsPanel').classList.remove('open');
   syncSidebarUI();
+  // Collapsing hides the button that had focus; hand it to the one that reopens.
+  if(collapseDesktop&&restoreFocus&&SIDEBAR_MEDIA.matches&&$('#sessionsPanel').contains(document.activeElement)) $('#logsBtn').focus();
   if(wasMobileOpen){
     _sidebarReturnFocus=null;
     if(restoreFocus&&returnFocus&&returnFocus.isConnected) requestAnimationFrame(()=>returnFocus.focus());
@@ -3085,8 +3279,12 @@ function syncComposerState(){
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
+  if(!on) log.querySelectorAll('.msg-row.live').forEach(r=>r.classList.remove('live'));
+  // The in-thread indicator already says "Thinking…" with a timer; saying it a
+  // second time under the composer was noise. The label stays for screen readers.
   const bl=$('#busyLabel');
-  if(bl){ bl.textContent=_curVerb+'\u2026'; bl.classList.toggle('hidden',!on); }
+  if(bl){ bl.textContent=on?_curVerb+'\u2026':''; }
+  syncHint();
   sendBtn.classList.toggle('hidden',on);
   $('#stopBtn').classList.toggle('hidden',!on); syncComposerState(); _syncWorkspacePane();
 }
@@ -3095,8 +3293,16 @@ function finishTurn(announce=true, refresh=true){
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
-  if(!(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))) input.focus();
+  if(!(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))&&!_visibleDialog()) input.focus();
   _abortCtrl=null;
+  // `announce` is true only for a reply that completed normally.
+  const next=unqueue(!announce);
+  if(next&&announce){
+    // The first message of a chat gives it its id; file later drafts under it.
+    setTimeout(()=>send(next.message,next.presentation),0);
+    return;
+  }
+  if(_draftKey==='new'&&state.currentId&&getThread().querySelector('.msg-row.user')) _draftKey=state.currentId;
   if(refresh) refreshChats();
 }
 let _abortCtrl=null;
@@ -3104,7 +3310,10 @@ async function abortGeneration({announce=true,refresh=true}={}){
   if(!state.busy) return;
   try{ await fetch('/api/abort',{method:'POST'}); }catch(e){}
   if(_abortCtrl) try{ _abortCtrl.abort(); }catch(e){}
-  clearThinking(); if(announce) addNote('Generation stopped.',false); finishTurn(false,refresh);
+  // The half-written reply stays on screen, so it has to stop looking live:
+  // without this its block cursor kept blinking until the page was reloaded.
+  clearThinking(); settleLiveBody(false);
+  if(announce) addNote('Stopped.',false); finishTurn(false,refresh);
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
@@ -3356,10 +3565,6 @@ function applyTheme(t){
   const tiles=document.querySelector('.theme-tiles'); if(tiles&&typeof stSetRadio==='function') stSetRadio(tiles,t);
   try{ localStorage.setItem('cagentic_theme',t); }catch(e){}
 }
-function cycleTheme(){
-  const cur=document.documentElement.getAttribute('data-theme')||'auto';
-  applyTheme(THEMES[(THEMES.indexOf(cur)+1)%THEMES.length]);
-}
 (function initTheme(){
   let saved='auto';
   try{ saved=localStorage.getItem('cagentic_theme')||'auto'; }catch(e){}
@@ -3373,28 +3578,115 @@ if(THEME_MEDIA.addEventListener){
 
 // ---- COMPOSER + WIRING ------------------------------------------------------
 function autoGrow(){ input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,130)+'px'; }
+// ---- QUEUED MESSAGE ---------------------------------------------------------
+// Enter while a reply is streaming used to do nothing at all, with the Send
+// button hidden behind Stop. Now the message waits and is sent when the reply
+// finishes. One at a time: a second Enter replaces the first rather than
+// building a backlog nobody can see. Stopping the reply, or a failed turn,
+// hands the text back to the composer instead of sending it into a conversation
+// that did not go the way the message assumed.
+let _queued=null;
+function renderQueued(){
+  const el=$('#queuedNote'); if(!el) return;
+  el.classList.toggle('hidden',!_queued);
+  if(_queued) $('#queuedText').textContent=_queued.presentation.displayText||_queued.message;
+  syncHint();
+}
+function queueMessage(){
+  const typed=input.value.trim();
+  if(!typed||typed.startsWith('/')) return false;
+  _queued={message:typed,presentation:{displayText:typed,attachments:[]}};
+  input.value=''; autoGrow(); syncComposerState(); saveDraft(); renderQueued();
+  const status=$('#responseStatus'); if(status) status.textContent='Message queued. It will be sent when this reply finishes.';
+  return true;
+}
+function unqueue(restore){
+  const q=_queued; _queued=null; renderQueued();
+  if(q&&restore){ if(!input.value) input.value=q.message; autoGrow(); syncComposerState(); saveDraft(); }
+  return q;
+}
+// The one line under the composer: which key sends, or what Enter does right now.
+function syncHint(){
+  const el=$('#hintText'); if(!el) return;
+  const mod=prefs.sendKey==='mod', key=mod?MOD_KEY+'+Enter':'Enter', other=mod?'Enter':'Shift+Enter';
+  let text='';
+  if(state.busy) text=_queued?'':(key+' to send next \u00b7 Esc to stop');
+  else if(document.activeElement===input&&!input.value) text=key+' to send \u00b7 '+other+' for a new line';
+  el.textContent=text; el.classList.toggle('show',!!text);
+}
 function submit(){
-  if(!state.bootReady||state.busy) return;
+  if(!state.bootReady) return;
+  if(state.busy){
+    if(!queueMessage()){
+      // Nothing to queue (empty, or a command that can't wait): draw the eye to
+      // the control that is live instead of failing silently.
+      const stop=$('#stopBtn'); stop.classList.remove('nudge'); void stop.offsetWidth; stop.classList.add('nudge');
+    }
+    return;
+  }
   const typed=input.value.trim();
   const outgoing=consumeAttachments(typed);
   if(!outgoing.message||state.busy)return;
-  input.value=''; autoGrow(); syncComposerState();
+  input.value=''; autoGrow(); syncComposerState(); saveDraft();
   send(outgoing.message,{displayText:typed,attachments:outgoing.attachments});
 }
-input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); });
+input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); });
+input.addEventListener('focus',()=>syncHint());
+input.addEventListener('blur',()=>syncHint());
 input.addEventListener('keydown', e=>{
   if(e.key!=='Enter'||e.isComposing) return;
   // Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
   const sends=prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey;
   if(sends){ e.preventDefault(); submit(); }
 });
+// Up in an empty composer edits your last message, as in the other chat apps.
+input.addEventListener('keydown',e=>{
+  if(e.key!=='ArrowUp'||input.value||state.busy||e.isComposing) return;
+  const rows=getThread().querySelectorAll('.msg-row.user'), last=rows[rows.length-1];
+  const edit=last&&last.querySelector('[data-act="edit"]');
+  if(edit){ e.preventDefault(); edit.click(); }
+});
+function copyLastReply(){
+  const rows=getThread().querySelectorAll('.msg-row.assistant:not(.live)'), last=rows[rows.length-1];
+  const btn=last&&last.querySelector('.msg-actions.reply [data-act="copy"]');
+  if(btn){ btn.click(); toast('Reply copied'); } else toast('There is no reply to copy yet.',true);
+}
+$('#queuedCancel').onclick=()=>{ unqueue(true); input.focus(); };
 sendBtn.onclick=submit;
 $('#stopBtn').onclick=abortGeneration;
 $('#micBtn').onclick=toggleMic;
 $('#logsBtn').onclick=toggleSessions;
 $('#newMissionBtn').onclick=newChat;
-$('#configBtn').onclick=()=>{ closeHeaderMenu(); openSettings(); };
-$('#themeBtn').onclick=()=>{ cycleTheme(); closeHeaderMenu(true); };
+// The header menu acts on the open chat: rename, file, copy, delete. It used to
+// hold app-wide things (theme, models, settings) that already live in the
+// sidebar and the palette, and nothing for the conversation it sat on.
+function syncHeaderMenu(){
+  const chat=state.chats.find(c=>c.id===state.currentId);
+  const saved=!!chat, has=!!getThread().querySelector('.msg-row');
+  const filed=!!(chat&&chat.project_id&&state.projects.some(p=>p.id===chat.project_id));
+  $('#hmRename').disabled=!saved; $('#hmProject').disabled=!saved; $('#hmDelete').disabled=!saved;
+  $('#hmCopy').disabled=!has;
+  $('#hmProjectLabel').textContent=filed?'Move to another project':'Add to project';
+  $('#hmUnfile').hidden=!filed;
+}
+function conversationText(){
+  return [...getThread().querySelectorAll('.msg-row')].map(row=>{
+    if(row.classList.contains('user')) return 'You:\n'+(row._displayMessage||row.querySelector('.bubble').textContent||'').trim();
+    const raw=(row._rawParts||[]).map(t=>stripThink(stripHud(t)).trim()).filter(Boolean).join('\n\n');
+    const text=raw||[...row.querySelectorAll('.msg-body')].map(b=>(b.textContent||'').trim()).filter(Boolean).join('\n\n');
+    return text?'Cagentic:\n'+text:'';
+  }).filter(Boolean).join('\n\n');
+}
+$('#hmRename').onclick=()=>{ closeHeaderMenu(); showRename(state.currentId); };
+$('#hmProject').onclick=()=>{ closeHeaderMenu(); showProjectPicker(state.currentId); };
+$('#hmUnfile').onclick=()=>{ closeHeaderMenu(true); removeFromProject(state.currentId); };
+$('#hmCopy').onclick=()=>{
+  closeHeaderMenu(true);
+  copyText(conversationText()).then(()=>toast('Conversation copied')).catch(()=>toast('The conversation could not be copied.',true));
+};
+$('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentId); };
+// The title is the chat's name; clicking it renames, as a file name would.
+$('#conversationTitle').onclick=()=>{ if(state.chats.some(c=>c.id===state.currentId)) showRename(state.currentId); };
 $('#jumpBtn').onclick=()=>{ scrollDown(true); $('#jumpBtn').classList.add('hidden'); };
 $('#voiceOutBtn').onclick=()=>{ toggleVoiceOut(); closeHeaderMenu(true); };
 
@@ -3421,12 +3713,19 @@ document.addEventListener('keydown',e=>{
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='m'){ e.preventDefault(); toggleMic(); return; }
-  if((e.ctrlKey||e.metaKey)&&(e.key==='s'||e.key===',')){ e.preventDefault(); openSettings(); return; }
+  // Ctrl+S used to open Settings too; it means "save" everywhere else, and
+  // Ctrl+, is the settings key people already know.
+  if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='f'){ e.preventDefault(); openSessions(); $('#chatSearch').focus(); return; }
+  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='b'){ e.preventDefault(); toggleSessions(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='c'){ e.preventDefault(); copyLastReply(); return; }
+  // "/" from anywhere that isn't a text field puts the cursor in the composer.
+  if(e.key==='/'&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!_visibleDialog()&&!/^(INPUT|TEXTAREA|SELECT)$/.test((e.target&&e.target.tagName)||'')&&!(e.target&&e.target.isContentEditable)){
+    e.preventDefault(); input.focus(); return;
+  }
   if(e.key==='Escape'){
-    // Stop takes priority: mid-generation, Escape should mean "stop", which is
-    // what it means in both competitors.
-    if(state.busy){ abortGeneration(); return; }
+    // Whatever is open on top closes first. Stop used to win outright, so Esc in
+    // Settings during a reply threw the reply away and left the dialog open.
     if(!$('#confirmModal').classList.contains('hidden')){ closeDialog('#confirmModal'); _confirmCb=null; }
     else if(!$('#newProjectModal').classList.contains('hidden')) closeNewProjectModal();
     else if(!$('#renameModal').classList.contains('hidden')) closeRename();
@@ -3437,8 +3736,11 @@ document.addEventListener('keydown',e=>{
     else if(!$('#modelsModal').classList.contains('hidden')) closeModels();
     else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
     else if(!$('#headerMenu').classList.contains('hidden')) closeHeaderMenu(true);
+    else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
-    else closeModelMenu();
+    // With nothing open, Escape mid-reply means "stop", as it does in the
+    // other chat apps.
+    else if(state.busy) abortGeneration();
   }
 });
 
@@ -3468,6 +3770,16 @@ function stSelectPane(name,{focus=false}={}){
   $('#stPaneTitle').textContent=ST_PANES[name];
   $('#stBody').scrollTop=0;
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
+}
+function stFieldError(field,message){
+  const row=field.closest('.st-row'); if(!row) return;
+  let note=row.querySelector('.st-field-error');
+  if(!message){ field.removeAttribute('aria-invalid'); field.removeAttribute('aria-describedby'); if(note) note.remove(); return; }
+  if(!note){
+    note=document.createElement('small'); note.className='st-field-error'; note.id=field.id+'Error'; note.setAttribute('role','alert');
+    (row.querySelector('.st-label')||row).appendChild(note);
+  }
+  note.textContent=message; field.setAttribute('aria-invalid','true'); field.setAttribute('aria-describedby',note.id);
 }
 // One request per change. On failure the control goes back to what the gateway
 // last confirmed, so the page never shows a value that was not saved.
@@ -3528,6 +3840,7 @@ function stFill(){
   document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{ c.checked=!!prefs[c.dataset.pref]; });
   check('prefVoiceOut',state.voiceOut);
   $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
+  $('#stWorkspaceCopy').hidden=!s.workspace;
   $('#stVersion').textContent=s.version||'--';
   // Network access is read once, when the app starts listening.
   const pending=!!s.lan!==!!s.lan_active;
@@ -3600,9 +3913,12 @@ function stRenderKeys(){
     ['Search and commands',[MOD_KEY,'K']],
     ['New chat',[MOD_KEY,'Shift','O']],
     ['Search chats in the sidebar',[MOD_KEY,'F']],
+    ['Show or hide the sidebar',[MOD_KEY,'B']],
+    ['Jump to the message box',['/']],
+    ['Edit your last message',['\u2191']],
+    ['Copy the last reply',[MOD_KEY,'Shift','C']],
     ['Open settings',[MOD_KEY,',']],
     ['Voice input',[MOD_KEY,'M']],
-    ['Edit your last message',['hover it, then Edit']],
     ['Close a dialog or menu',['Esc']],
   ];
   $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+
@@ -3683,7 +3999,10 @@ $('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target
 $('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));
 $('#setGwPort').addEventListener('change',e=>{
   const port=parseInt(e.target.value,10);
-  if(!(port>=1&&port<=65535)){ stStatus('The port must be a number from 1 to 65535.',true); stFill(); return; }
+  // Say it under the field and leave what was typed, so it can be corrected.
+  // It used to appear in the dialog's header while the field silently reverted.
+  if(!(port>=1&&port<=65535)){ stFieldError(e.target,'Enter a port number from 1 to 65535.'); return; }
+  stFieldError(e.target,'');
   saveSetting({gateway_port:port});
 });
 // Custom instructions save themselves after a pause in typing, and on leaving the field.
@@ -3732,6 +4051,10 @@ $('#setAutostart').onchange=e=>{
   api_.set_autostart(e.target.checked).then(r=>{ e.target.checked=!!(r&&r.enabled); stStatus('Saved'); })
     .catch(()=>stStatus('That could not be changed.',true));
 };
+$('#stWorkspaceCopy').onclick=e=>{
+  const btn=e.currentTarget;
+  copyText($('#stWorkspace').textContent||'').then(()=>flashBtn(btn,'Copied','Copy path')).catch(()=>flashBtn(btn,'Failed','Copy path'));
+};
 $('#stOpenData').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_data_folder) a.open_data_folder(); };
 $('#stOpenLogs').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_logs) a.open_logs(); };
 // Pairing: a one-time code, shown with the time it has left.
@@ -3768,14 +4091,14 @@ $('#stExport').onclick=async()=>{
 };
 $('#stDeleteAll').onclick=()=>{
   const n=state.chats.length;
-  showConfirm('Delete all '+n+' chat'+(n===1?'':'s')+'? Projects are kept, but every conversation is removed from this computer. This can\'t be undone.',async()=>{
+  showConfirm('Projects are kept, but every conversation is removed from this computer. This can\u2019t be undone.',async()=>{
     try{
       const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;
-      clearViewport(); setCurrent(current); renderSessions();
+      clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
       stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
     }catch(e){ stStatus(e.message||'The chats could not be deleted.',true); }
-  });
+  },{title:'Delete all '+n+' chat'+(n===1?'':'s')+'?',ok:'Delete all chats'});
 };
 
 // ---- COMMAND PALETTE ----------------------------------------------------------
@@ -3791,7 +4114,7 @@ function paletteActions(){
     {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
     {icon:'i-cube',label:'Browse and download models',run:()=>openModels()},
     {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
-    {icon:'i-sidebar',label:'Toggle sidebar',run:()=>toggleSessions()},
+    {icon:'i-sidebar',label:'Show or hide the sidebar',hint:MOD_KEY+' B',run:()=>toggleSessions()},
     {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
     {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',run:()=>toggleVoiceOut()},
     {icon:'i-keyboard',label:'Keyboard shortcuts',run:()=>openSettings('shortcuts')},
@@ -3994,7 +4317,7 @@ function mbSelectTab(tab,{focus=true}={}){
     if(on) $('#mbPanel').setAttribute('aria-labelledby',b.id);
   });
   const search=$('#mbSearch');
-  search.value=mb.query[tab]||'';
+  search.value=mb.query[tab]||''; $('#mbSearchClear').classList.toggle('hidden',!search.value);
   search.placeholder={hf:'Search Hugging Face for GGUF models',library:'Search the Ollama library, or type any model name',installed:'Filter installed models'}[tab];
   $('#mbSort').hidden=tab!=='hf';
   $('#modelsModal .mb-card').dataset.tab=tab;
@@ -4045,7 +4368,7 @@ function mbRenderRecommended(){
     '<div class="mb-pick-head"><span class="mb-pick-role">'+esc(role[p.role]||'')+'</span>'+mbFit(p.fit)+'</div>'+
     '<div class="mb-pick-name"><code>'+esc(p.model)+'</code><span class="mb-pick-size">'+(p.size?'about '+esc(mbBytes(p.size)):'')+'</span></div>'+
     '<p class="mb-pick-why">'+esc(p.why)+' '+esc(p.desc)+'</p>'+
-    '<div class="mb-pick-foot"><span class="mb-caps">'+mbCaps(p.caps)+'</span>'+mbActionButton(p.model,p.model)+'</div></div>').join('');
+    '<div class="mb-pick-foot"><span class="mb-caps">'+mbCaps(p.caps)+'</span>'+mbActionButton(p.model,p.model,{primary:i===0,fit:p.fit})+'</div></div>').join('');
   box.innerHTML='<div class="mb-rec-page">'+
     '<div class="mb-hw"><div class="mb-hw-text"><h3>Recommended for this computer</h3><p>'+esc(lead)+'</p></div>'+
     (facts?'<div class="mb-hw-facts">'+facts+'</div>':'')+'</div>'+
@@ -4147,7 +4470,10 @@ function mbBack(){
   mb.narrowDetail=false; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   requestAnimationFrame(()=>$('#mbList .mb-row.active, #mbList .mb-row')?.focus());
 }
-function mbActionButton(model,label){
+// `primary` is for the one row a list recommends; every other Download is an
+// outline, so a list of sizes is not a wall of solid buttons. `fit` travels
+// with the button so a model marked "Too big" asks before it downloads.
+function mbActionButton(model,label,opts={}){
   const pull=mbPull(model);
   if(pull&&pull.state==='running'){
     const pct=pull.total?Math.floor(pull.completed/pull.total*100):0;
@@ -4158,10 +4484,15 @@ function mbActionButton(model,label){
     return active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>'
       :'<button class="mb-btn" type="button" data-use="'+esc(model)+'">Use</button>';
   }
-  return '<button class="mb-btn primary" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
+  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+'><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
 function mbBindActions(root){
-  root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>mbStartPull(b.dataset.pull,b.dataset.label));
+  root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>{
+    if(b.dataset.fit!=='no'){ mbStartPull(b.dataset.pull,b.dataset.label); return; }
+    showConfirm('It needs more memory than this computer has, so it may not load, or will run very slowly.',
+      ()=>mbStartPull(b.dataset.pull,b.dataset.label),
+      {title:'Download '+(b.dataset.label||b.dataset.pull)+' anyway?',ok:'Download anyway',danger:false});
+  });
   root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use));
   root.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>mbDelete(b.dataset.delete));
 }
@@ -4176,7 +4507,7 @@ function mbRenderQuants(repo){
     return '<div class="mb-quant'+(rec?' recommended':'')+'">'+
       '<span class="mb-quant-name"><code>'+esc(q.label)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+(q.split?'<span class="mb-cap" title="Split across '+q.files.length+' files">Split</span>':'')+'</span>'+
       '<span class="mb-quant-size">'+mbFit(q.fit,true)+esc(mbBytes(q.size))+'</span>'+
-      '<span class="mb-quant-action">'+mbActionButton(q.model,name+' '+q.label)+'</span></div>';
+      '<span class="mb-quant-action">'+mbActionButton(q.model,name+' '+q.label,{primary:rec,fit:q.fit})+'</span></div>';
   }).join('')+(info.vision?'<p class="mb-footnote"><svg class="ico sm" aria-hidden="true"><use href="#i-eye"/></svg>Includes a vision projector, so this model can read images.</p>':'');
   mbBindActions(box);
 }
@@ -4202,7 +4533,7 @@ function mbRenderLibraryList(){
   const list=$('#mbList'), q=(mb.query.library||'').trim();
   let html='';
   if(q&&/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(q)){
-    html+='<div class="mb-direct"><span class="mb-direct-text"><span>Download by name</span><code>'+esc(q)+'</code></span>'+mbActionButton(q,q)+'</div>';
+    html+='<div class="mb-direct"><span class="mb-direct-text"><span>Download by name</span><code>'+esc(q)+'</code></span>'+mbActionButton(q,q,{primary:true})+'</div>';
   }
   if(!mb.results.length){
     list.innerHTML=html+mbEmpty('i-search','Not in the curated list','Ollama has hundreds more models. If you know the name, download it above.');
@@ -4232,7 +4563,7 @@ function mbRenderFamily(){
     '<a class="btn-ghost mb-ext" href="'+esc(m.url)+'" target="_blank" rel="noopener noreferrer">Details<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>'+
     '<p class="mb-desc">'+esc(m.desc)+'</p>'+(m.caps.length?'<div class="mb-caps lg">'+mbCaps(m.caps)+'</div>':'')+
     '<div class="mb-section-label">Sizes</div><div class="mb-quants">'+
-    tags.map(t=>{ const size=t.slice(m.name.length+1), rec=!!m.best&&size===m.best; return '<div class="mb-quant'+(rec?' recommended':'')+'"><span class="mb-quant-name"><code>'+esc(t)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+'</span><span class="mb-quant-size">'+mbFit((m.fits||{})[size],true)+'</span><span class="mb-quant-action">'+mbActionButton(t,t)+'</span></div>'; }).join('')+'</div>'+
+    tags.map(t=>{ const size=t.slice(m.name.length+1), rec=!!m.best&&size===m.best; return '<div class="mb-quant'+(rec?' recommended':'')+'"><span class="mb-quant-name"><code>'+esc(t)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+'</span><span class="mb-quant-size">'+mbFit((m.fits||{})[size],true)+'</span><span class="mb-quant-action">'+mbActionButton(t,t,{primary:rec,fit:(m.fits||{})[size]})+'</span></div>'; }).join('')+'</div>'+
     '<p class="mb-footnote">The number is the parameter count. Roughly, a 4-bit model needs about 0.6 GB of memory per billion parameters.</p>';
   $('#mbDetail').querySelector('.mb-back').onclick=mbBack;
   mbBindActions($('#mbDetail'));
@@ -4303,14 +4634,14 @@ async function mbUse(model){
 function mbDelete(model){
   const label=model.replace(/^(hf\.co|huggingface\.co)\//,'');
   $('#confirmOk').textContent='Delete';
-  showConfirm('Delete '+label+'? It will be removed from Ollama and free its disk space. You can download it again later.',async()=>{
+  showConfirm('It will be removed from Ollama and free its disk space. You can download it again later.',async()=>{
     try{
       const r=await api('/api/models/delete',{model});
       mb.installed=r.models||[]; if(r.settings){ state.settings=r.settings; renderModelMenu(); }
       $('#mbInstalledCount').textContent=mb.installed.length?String(mb.installed.length):'';
       mbRerender(); mbToast('Deleted '+label);
     }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
-  });
+  },{title:'Delete '+label+'?',ok:'Delete model'});
 }
 async function mbRefreshSettings(){
   try{ state.settings=await api('/api/settings'); renderModelMenu(); }catch(e){}
@@ -4320,8 +4651,15 @@ function mbToast(text,isErr){
   if(!t){ t=document.createElement('div'); t.id='mbToast'; t.className='mb-toast'; t.setAttribute('role','status'); t.setAttribute('aria-live','polite'); $('#modelsModal .mb-card').appendChild(t); }
   t.textContent=text; t.classList.toggle('err',!!isErr); t.classList.add('show');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),3200);
-  if($('#modelsModal').classList.contains('hidden')) addNote(text,isErr);
+  if($('#modelsModal').classList.contains('hidden')) toast(text,isErr);
 }
+
+// The field's own clear button, in place of the browser's (which was the one
+// native-looking control in the dialog). It fires the same input event typing does.
+$('#mbSearch').addEventListener('input',e=>$('#mbSearchClear').classList.toggle('hidden',!e.target.value));
+$('#mbSearchClear').onclick=()=>{
+  const field=$('#mbSearch'); field.value=''; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus();
+};
 
 // -- downloads --
 async function mbPoll(){
@@ -4392,7 +4730,7 @@ function mbRenderDownloads(){
 // -- wiring --
 $('#modelsClose').onclick=closeModels;
 $('#modelsModal').addEventListener('click',e=>{ if(e.target.id==='modelsModal') closeModels(); });
-$('#modelsMenuBtn').onclick=()=>openModels();
+
 $('#sidebarModelsBtn').onclick=()=>openModels();
 document.querySelectorAll('.mb-tab').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.tab));
 $('.mb-tabs').addEventListener('keydown',e=>{

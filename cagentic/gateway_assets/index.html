@@ -59,6 +59,48 @@
   <symbol id="i-mark" viewBox="0 0 24 24"><path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86"/></symbol>
 </defs></svg>
 
+<!-- The sidebar. It comes before the app in the document because it comes
+     first on screen: it used to sit after <main>, so Tab reached the composer
+     before the chat list. It is position:fixed, so the order is not layout. -->
+<aside id="sessionsPanel" class="sessions-panel" aria-label="Chats">
+  <div class="sessions-head">
+    <div class="brand-lockup">
+      <span class="brand-mark" aria-hidden="true"><svg class="ico"><use href="#i-mark"/></svg></span>
+      <span><strong>Cagentic</strong><small>Local AI workspace</small></span>
+    </div>
+    <button id="closeSessionsBtn" class="icon-btn" type="button" title="Hide the sidebar (Ctrl+B)" aria-label="Hide the sidebar"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
+  </div>
+  <button id="sidebarNewChatBtn" class="sidebar-new-chat" type="button">
+    <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
+    <span>New chat</span>
+    <kbd id="newChatKbd">Ctrl &#8679; O</kbd>
+  </button>
+  <div class="sessions-search">
+    <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
+    <label class="sr-only" for="chatSearch">Search chats</label>
+    <input id="chatSearch" type="search" placeholder="Search chats" autocomplete="off" spellcheck="false" />
+    <button id="sidebarPaletteBtn" class="search-kbd" type="button" title="Search everything and run commands" aria-label="Search everything and run commands" aria-haspopup="dialog"><kbd><span class="mod-key">Ctrl</span> K</kbd></button>
+    <button id="chatSearchClear" class="icon-btn sm hidden" type="button" title="Clear search" aria-label="Clear chat search"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+  <div id="sessionList" class="session-list"></div>
+  <div class="sidebar-foot">
+    <button id="sidebarModelsBtn" class="sidebar-utility" type="button">
+      <svg class="ico" aria-hidden="true"><use href="#i-cube"/></svg>
+      <span>Models</span>
+      <span id="sidebarPullBadge" class="sidebar-pull-badge hidden" aria-hidden="true"></span>
+    </button>
+    <button id="sidebarSettingsBtn" class="sidebar-utility" type="button">
+      <svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg>
+      <span>Settings</span>
+    </button>
+    <div class="gateway-status" title="This gateway runs locally" role="status" aria-live="polite">
+      <span id="gatewayStatusDot" class="gateway-status-dot loading" aria-hidden="true"></span>
+      <span id="gatewayStatusText">Connecting&#8230;</span>
+      <span class="gateway-version">v<span id="versionSpan">--</span></span>
+    </div>
+  </div>
+</aside>
+
 <div id="app">
   <div class="scanlines"></div>
   <div class="vignette"></div>
@@ -68,7 +110,7 @@
        [bracket] framing were all HUD decoration rather than information. -->
   <header class="hud-header" aria-label="Conversation controls">
     <div class="hdr-left">
-      <button class="icon-btn hdr-icon" id="logsBtn" type="button" title="Toggle chats (Ctrl+F)" aria-label="Toggle chats" aria-controls="sessionsPanel" aria-expanded="false">
+      <button class="icon-btn hdr-icon" id="logsBtn" type="button" title="Show or hide the sidebar (Ctrl+B)" aria-label="Show or hide the sidebar" aria-controls="sessionsPanel" aria-expanded="false">
         <svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg>
       </button>
       <span class="wordmark"><span class="brand-mark mini" aria-hidden="true"><svg class="ico"><use href="#i-mark"/></svg></span>Cagentic</span>
@@ -100,32 +142,41 @@
       </div>
     </div>
     <div class="conversation-heading">
-      <h1 id="conversationTitle">New chat</h1>
+      <h1 id="conversationTitle" title="Rename this chat">New chat</h1>
     </div>
     <div class="hdr-right">
       <button class="icon-btn hdr-icon" id="newMissionBtn" type="button" title="New chat (Ctrl+Shift+O)" aria-label="New chat">
         <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
       </button>
       <div class="header-actions">
-        <button class="icon-btn hdr-icon" id="headerMenuBtn" type="button" title="Conversation options" aria-label="Conversation options" aria-haspopup="menu" aria-controls="headerMenu" aria-expanded="false">
+        <button class="icon-btn hdr-icon" id="headerMenuBtn" type="button" title="Chat options" aria-label="Chat options" aria-haspopup="menu" aria-controls="headerMenu" aria-expanded="false">
           <svg class="ico" aria-hidden="true"><use href="#i-more"/></svg>
         </button>
-        <div class="header-menu hidden" id="headerMenu" role="menu" aria-label="Conversation options">
+        <div class="header-menu hidden" id="headerMenu" role="menu" aria-label="Chat options">
+          <button class="header-menu-item" id="hmRename" type="button" role="menuitem">
+            <svg class="ico" aria-hidden="true"><use href="#i-edit"/></svg>
+            <span><strong>Rename</strong></span>
+          </button>
+          <button class="header-menu-item" id="hmProject" type="button" role="menuitem">
+            <svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg>
+            <span><strong id="hmProjectLabel">Add to project</strong></span>
+          </button>
+          <button class="header-menu-item" id="hmUnfile" type="button" role="menuitem" hidden>
+            <svg class="ico" aria-hidden="true"><use href="#i-close"/></svg>
+            <span><strong>Remove from project</strong></span>
+          </button>
+          <button class="header-menu-item" id="hmCopy" type="button" role="menuitem">
+            <svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg>
+            <span><strong>Copy conversation</strong></span>
+          </button>
           <button class="header-menu-item" id="voiceOutBtn" type="button" role="menuitem" aria-pressed="false">
             <svg class="ico" aria-hidden="true"><use href="#i-volume"/></svg>
             <span><strong>Read replies aloud</strong><small id="voiceOutState">Off</small></span>
           </button>
-          <button class="header-menu-item" id="themeBtn" type="button" role="menuitem">
-            <svg class="ico" aria-hidden="true"><use href="#i-theme"/></svg>
-            <span><strong>Appearance</strong><small id="themeState">System</small></span>
-          </button>
-          <button class="header-menu-item" id="modelsMenuBtn" type="button" role="menuitem">
-            <svg class="ico" aria-hidden="true"><use href="#i-cube"/></svg>
-            <span><strong>Models</strong><small>Browse and download local models</small></span>
-          </button>
-          <button class="header-menu-item" id="configBtn" type="button" role="menuitem">
-            <svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg>
-            <span><strong>Settings</strong><small>Model, gateway, and preferences</small></span>
+          <div class="header-menu-sep" role="separator"></div>
+          <button class="header-menu-item danger" id="hmDelete" type="button" role="menuitem">
+            <svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>
+            <span><strong>Delete chat</strong></span>
           </button>
         </div>
       </div>
@@ -173,8 +224,14 @@
       <div id="starterPromptList" class="quick-cards"></div>
     </div>
     <div class="cmd-footer">
-      <span id="hintText" class="keyboard-hint">Enter to send &bull; Shift+Enter for a new line</span>
-      <span id="busyLabel" class="busy-label hidden" role="status" aria-live="polite">Thinking&#8230;</span>
+      <span id="queuedNote" class="queued-note hidden">
+        <svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg>
+        <span class="queued-label">Sends next:</span>
+        <span id="queuedText" class="queued-text"></span>
+        <button id="queuedCancel" class="icon-btn sm" type="button" title="Don't send this; put it back in the message box" aria-label="Cancel the queued message"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </span>
+      <span id="hintText" class="keyboard-hint" aria-hidden="true"></span>
+      <span id="busyLabel" class="busy-label sr-only" role="status" aria-live="polite"></span>
       <span id="tokenStats" class="token-stats hidden"></span>
     </div>
   </section>
@@ -210,46 +267,6 @@
   </button>
   <div class="restore-dropdown" id="restoreDropdown" role="menu" aria-label="Closed outputs"></div>
 </div>
-
-<!-- Sessions drawer -->
-<aside id="sessionsPanel" class="sessions-panel" aria-label="Chats">
-  <div class="sessions-head">
-    <div class="brand-lockup">
-      <span class="brand-mark" aria-hidden="true"><svg class="ico"><use href="#i-mark"/></svg></span>
-      <span><strong>Cagentic</strong><small>Local AI workspace</small></span>
-    </div>
-    <button id="closeSessionsBtn" class="icon-btn" type="button" title="Collapse sidebar" aria-label="Collapse chats"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
-  </div>
-  <button id="sidebarNewChatBtn" class="sidebar-new-chat" type="button">
-    <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
-    <span>New chat</span>
-    <kbd id="newChatKbd">Ctrl &#8679; O</kbd>
-  </button>
-  <div class="sessions-search">
-    <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
-    <label class="sr-only" for="chatSearch">Search chats</label>
-    <input id="chatSearch" type="search" placeholder="Search chats" autocomplete="off" spellcheck="false" />
-    <button id="sidebarPaletteBtn" class="search-kbd" type="button" title="Search and commands" aria-label="Open search and commands" aria-haspopup="dialog"><kbd><span class="mod-key">Ctrl</span> K</kbd></button>
-    <button id="chatSearchClear" class="icon-btn sm hidden" type="button" title="Clear search" aria-label="Clear chat search"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
-  </div>
-  <div id="sessionList" class="session-list"></div>
-  <div class="sidebar-foot">
-    <button id="sidebarModelsBtn" class="sidebar-utility" type="button">
-      <svg class="ico" aria-hidden="true"><use href="#i-cube"/></svg>
-      <span>Models</span>
-      <span id="sidebarPullBadge" class="sidebar-pull-badge hidden" aria-hidden="true"></span>
-    </button>
-    <button id="sidebarSettingsBtn" class="sidebar-utility" type="button">
-      <svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg>
-      <span>Settings</span>
-    </button>
-    <div class="gateway-status" title="This gateway runs locally" role="status" aria-live="polite">
-      <span id="gatewayStatusDot" class="gateway-status-dot loading" aria-hidden="true"></span>
-      <span id="gatewayStatusText">Connecting&#8230;</span>
-      <span class="gateway-version">v<span id="versionSpan">--</span></span>
-    </div>
-  </div>
-</aside>
 
 <div id="backdrop" class="backdrop hidden"></div>
 
@@ -310,7 +327,8 @@
           <div class="st-group">
             <div class="st-row">
               <div class="st-label"><span>Workspace</span><small>The folder Cagentic reads and edits files in.</small></div>
-              <code class="st-value" id="stWorkspace"></code>
+              <span class="st-value-row"><code class="st-value" id="stWorkspace"></code>
+                <button id="stWorkspaceCopy" class="st-btn" type="button" hidden><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy path</span></button></span>
             </div>
           </div>
         </section>
@@ -627,6 +645,7 @@
         <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
         <label class="sr-only" for="mbSearch">Search models</label>
         <input id="mbSearch" type="search" placeholder="Search Hugging Face for GGUF models" autocomplete="off" spellcheck="false" />
+        <button id="mbSearchClear" class="icon-btn sm hidden" type="button" title="Clear search" aria-label="Clear model search"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
       <label class="sr-only" for="mbSort">Sort by</label>
       <select id="mbSort" class="mb-sort">
@@ -737,11 +756,11 @@
     </div>
     <div class="modal-body">
       <div class="field">
-        <label class="field-label" for="projConfigPrompt">System prompt</label>
-        <textarea id="projConfigPrompt" rows="5" class="modal-textarea" placeholder="Custom instructions for this project's chats&#10;(appended after the base system prompt)"></textarea>
+        <label class="field-label" for="projConfigPrompt">Custom instructions</label>
+        <textarea id="projConfigPrompt" rows="5" class="modal-textarea" placeholder="How Cagentic should work in this project's chats&#10;(added to your own custom instructions)"></textarea>
       </div>
       <div class="field">
-        <label class="field-label" for="projConfigContext">Context and notes</label>
+        <label class="field-label" for="projConfigContext">Background</label>
         <textarea id="projConfigContext" rows="5" class="modal-textarea" placeholder="Reference material always included in this project's chats&#10;(e.g. coding standards, project background, key contacts)"></textarea>
       </div>
     </div>
