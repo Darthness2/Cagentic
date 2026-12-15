@@ -160,6 +160,23 @@ def command_summaries(workspace: Path) -> dict[str, str]:
     return summaries
 
 
+# A skill's description says what it does *and when to use it*; that is the
+# only thing the model reads before deciding to load one, so it gets more room
+# than a slash command's 80-character label.
+SKILL_SUMMARY_CHARS = 240
+
+
+def skill_summary(body: str) -> str:
+    """The `description:` from a skill's front matter, else command_summary()."""
+    if body.startswith("---"):
+        end = body.find("\n---", 3)
+        for line in body[3 : end if end != -1 else 0].splitlines():
+            key, _, value = line.partition(":")
+            if key.strip().lower() == "description" and value.strip():
+                return value.strip().strip("\"'")[:SKILL_SUMMARY_CHARS]
+    return command_summary(body)
+
+
 def find_skill(workspace: Path, name: str) -> Path | None:
     """Locate a skill, preferring the project's copy over the user's.
 
@@ -172,8 +189,15 @@ def find_skill(workspace: Path, name: str) -> Path | None:
     if not _NAME_RX.match(name):
         return None
     for base in (project_dir(workspace) / "skills", config_dir() / "skills"):
-        for ext in (".md", ".txt", ""):
-            candidate = base / f"{name}{ext}"
+        # `<name>/SKILL.md` is the layout Claude's and other agents' skills use,
+        # and the one Cagentic writes its own skills in; the flat files are the
+        # original layout and keep working.
+        for candidate in (
+            base / name / "SKILL.md",
+            base / f"{name}.md",
+            base / f"{name}.txt",
+            base / name,
+        ):
             try:
                 if candidate.is_file():
                     return candidate
@@ -206,17 +230,27 @@ def describe_skills(workspace: Path) -> list[tuple[str, str, str]]:
             entries = sorted(base.iterdir())
         except OSError:
             continue
-        for path in entries:
-            if not path.is_file():
+        for entry in entries:
+            # `.history/` holds the previous versions of skills Cagentic rewrote.
+            if entry.name.startswith("."):
                 continue
-            name = path.stem.lower()
+            if entry.is_dir():
+                path = entry / "SKILL.md"
+                if not path.is_file():
+                    continue
+                name = entry.name.lower()
+            elif entry.is_file():
+                path = entry
+                name = entry.stem.lower()
+            else:
+                continue
             if name in seen:
                 # First writer wins: the project's copy shadows the user's.
                 continue
             summary = ""
             try:
                 if path.stat().st_size <= MAX_BODY_BYTES:
-                    summary = command_summary(path.read_text(encoding="utf-8", errors="replace"))
+                    summary = skill_summary(path.read_text(encoding="utf-8", errors="replace"))
             except OSError:
                 summary = ""
             seen[name] = (origin, summary)

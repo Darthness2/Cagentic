@@ -3518,6 +3518,7 @@ function stFill(){
   check('setPanels',s.panels!==false);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
+  check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
   set('setSysPrompt',s.system_prompt||''); stPromptCount();
   check('setLan',s.lan);
@@ -3541,7 +3542,7 @@ function stFill(){
   if(!_stPairTimer) $('#stPairHint').textContent=s.lan_active
     ? 'Shows a one-time code to enter on the device.'
     : 'Turn on network access above and restart Cagentic first.';
-  stRenderProviders(); stRenderToolGroups();
+  stRenderProviders(); stRenderToolGroups(); stRenderMemory();
 }
 function stPromptCount(){
   const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
@@ -3617,7 +3618,7 @@ function openSettings(pane){
   closeSessions(false,false);
   let remembered='general';
   try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
-  stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill();
+  stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
   stSelectPane(typeof pane==='string'?pane:remembered);
   openDialog('#settingsModal','.st-tab.active',returnFocus);
   // Providers and model counts change outside this page (a download finishing,
@@ -3778,6 +3779,95 @@ $('#stDeleteAll').onclick=()=>{
   });
 };
 
+// ---- MEMORY (Settings > Personalization) ---------------------------------------
+// What Cagentic has learned about you, and the skills it wrote for itself. Each
+// memory can be edited in place or forgotten; the list is fetched when Settings
+// opens because chats add to it in the background.
+let _memData=null;
+async function stLoadMemory(){
+  try{ _memData=await api('/api/memory'); }catch(e){ _memData=_memData||null; }
+  stRenderMemory();
+}
+function stMemMeta(m){
+  const parts=[m.kind_label||'Memory', m.source==='noticed'?'Noticed in a chat':'You told it'];
+  if(m.folder) parts.push('Only in '+m.folder.split(/[\\/]/).filter(Boolean).pop());
+  return parts.join(' · ');
+}
+function stRenderMemory(){
+  const list=$('#stMemList'), skills=$('#stSkillList'); if(!list||!skills) return;
+  const s=state.settings||{}, on=s.memory_enabled!==false;
+  $('#setMemoryLearn').disabled=!on;
+  if(!_memData){ list.innerHTML='<div class="st-mem-empty">Loading…</div>'; skills.innerHTML=''; return; }
+  const mems=_memData.memories||[], learned=_memData.skills||[];
+  if(list.querySelector('input')) return;  // don't wipe a memory being edited
+  $('#stMemForgetAll').hidden=!mems.length;
+  $('#stMemTitle').textContent='What Cagentic remembers'+(mems.length?' ('+mems.length+')':'');
+  list.innerHTML=mems.length?mems.map(m=>
+    '<div class="st-mem-row" data-id="'+esc(m.id)+'"><div class="st-mem-text"><span>'+esc(m.text)+'</span><small>'+esc(stMemMeta(m))+'</small></div>'+
+    '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="edit" aria-label="Edit this memory" title="Edit"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg></button>'+
+    '<button class="icon-btn" type="button" data-act="forget" aria-label="Forget this memory" title="Forget"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
+  ).join(''):'<div class="st-mem-empty">'+(on
+    ?'Nothing yet. Tell Cagentic about yourself, or start a message with “remember”.'
+    :'Memory is off. Turn it on above and Cagentic will remember what you tell it between chats.')+'</div>';
+  skills.innerHTML=learned.length?learned.map(k=>
+    '<div class="st-mem-row" data-skill="'+esc(k.name)+'"><div class="st-mem-text"><span><code>'+esc(k.name)+'</code></span><small>'+esc(k.description||'')+(k.updated?' · '+esc(k.updated):'')+'</small></div>'+
+    '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="remove" aria-label="Remove skill '+esc(k.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
+  ).join(''):'<div class="st-mem-empty">None yet. When Cagentic works out a job you\'re likely to ask for again, it writes the steps down here so next time goes faster.</div>';
+}
+// Fade a row out before the list redraws, so a deletion reads as one.
+function stMemLeave(row,then){
+  if(!row||matchMedia('(prefers-reduced-motion: reduce)').matches){ then(); return; }
+  row.classList.add('leaving'); setTimeout(then,180);
+}
+function stMemEdit(row){
+  const m=(_memData.memories||[]).find(x=>x.id===row.dataset.id); if(!m) return;
+  const box=row.querySelector('.st-mem-text span');
+  const input=document.createElement('input');
+  input.className='st-input'; input.value=m.text; input.maxLength=400; input.setAttribute('aria-label','Memory text');
+  box.replaceWith(input); input.focus(); input.select();
+  let done=false;
+  const finish=async save=>{
+    if(done) return; done=true;
+    const text=input.value.trim();
+    if(save&&text&&text!==m.text){
+      stStatus('Saving…');
+      try{ _memData=await api('/api/memory/update',{id:m.id,text}); stStatus('Saved'); }
+      catch(e){ stStatus(e.message||'That memory could not be saved.',true); }
+    }
+    input.remove(); stRenderMemory();
+  };
+  input.addEventListener('keydown',e=>{
+    if(e.key==='Enter'){ e.preventDefault(); finish(true); }
+    else if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); finish(false); }
+  });
+  input.addEventListener('blur',()=>finish(true));
+}
+$('#stMemList').addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-act]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
+  if(btn.dataset.act==='edit'){ stMemEdit(row); return; }
+  stMemLeave(row,async()=>{
+    try{ _memData=await api('/api/memory/forget',{id:row.dataset.id}); stStatus('Forgotten'); }
+    catch(e){ stStatus(e.message||'That memory could not be forgotten.',true); }
+    stRenderMemory();
+  });
+});
+$('#stSkillList').addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-act="remove"]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
+  stMemLeave(row,async()=>{
+    try{ _memData=await api('/api/skills/delete',{name:row.dataset.skill}); stStatus('Skill removed'); }
+    catch(e){ stStatus(e.message||'That skill could not be removed.',true); }
+    stRenderMemory();
+  });
+});
+$('#stMemForgetAll').onclick=()=>{
+  const n=((_memData&&_memData.memories)||[]).length;
+  showConfirm('Forget all '+n+' memor'+(n===1?'y':'ies')+'? Cagentic will start over knowing nothing about you. This can\'t be undone.',async()=>{
+    try{ _memData=await api('/api/memory/forget',{all:true}); stStatus('Memory cleared'); }
+    catch(e){ stStatus(e.message||'Memory could not be cleared.',true); }
+    stRenderMemory();
+  });
+};
+
 // ---- COMMAND PALETTE ----------------------------------------------------------
 // Ctrl/Cmd+K: one box that finds a chat, switches model, or runs an action.
 // Titles match instantly from what the sidebar already holds; message text is
@@ -3797,6 +3887,7 @@ function paletteActions(){
     {icon:'i-keyboard',label:'Keyboard shortcuts',run:()=>openSettings('shortcuts')},
     {icon:'i-theme',label:'Appearance settings',run:()=>openSettings('appearance')},
     {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
+    {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization')},
   ];
   (state.settings.models||[]).forEach(m=>{
     if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelLabel(m),group:'Models',run:()=>switchModel(m)});

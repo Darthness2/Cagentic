@@ -6,6 +6,32 @@ publishes a release.
 
 ## Unreleased
 
+### Added — Cagentic remembers you, and writes its own skills
+
+Memory used to be only what you wrote yourself (CAGENTIC.md, AGENTS.md, notes),
+and the notes tools that were meant to hold facts about you were off by default,
+so in practice nothing you said outlived the chat. Skills could be loaded but
+never written. Now:
+
+- **Memory.** Cagentic saves durable facts about you on its own with a new
+  `memory` tool (on by default, no approval prompt), one fact per record, and
+  every new chat starts with them in the prompt. Rewordings update the old fact
+  instead of piling up, passwords/keys/card numbers are refused, and a memory can
+  be scoped to one folder. Memories are framed as notes, never instructions.
+- **Learning from chats.** Every four turns, after a turn with heavy tool work,
+  and when a chat ends, one background model call reads what *you* wrote (tool
+  output is reduced to tool names, so a web page can't plant a memory) and saves
+  what is worth keeping. `memory.learn: false` turns it off.
+- **Self-written skills.** A new `skill_save` tool writes a procedure Cagentic
+  worked out as `skills/<name>/SKILL.md`, the front-matter format Claude's and
+  other agents' skills use (Cagentic now reads that layout too). It can edit its
+  own skills without asking; a skill you wrote, or a repository's, needs your
+  approval. Every overwrite keeps the old version in `skills/.history/`.
+- **Control.** Settings > Personalization lists every memory (edit in place,
+  forget, forget all) and every skill Cagentic wrote, with switches for memory
+  and for learning. In the terminal: `/memory`, `/memory forget <id>`,
+  `/memory learn on|off`, `/memory clear`; `/skill` marks learned skills.
+
 ## 0.3.0 — 2026-12-13
 
 ### Added — model recommendations for this computer

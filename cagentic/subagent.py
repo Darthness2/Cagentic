@@ -162,6 +162,8 @@ def fork_subagent(
         permission_resolver=auto_deny_resolver,
         stream=False,
     )
+    # A helper's transcript is mostly what it read, not what the user said.
+    sub.learning = False
 
     if role and sub.messages and sub.messages[0].get("role") == "system":
         sub.messages[0]["content"] = sub.messages[0]["content"] + "\n\n=== ROLE ===\n" + role

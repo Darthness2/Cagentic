@@ -128,6 +128,8 @@ _LABELS: dict[str, tuple[str, str]] = {
     "agent_call_async": ("Started a helper", "Started {n} helpers"),
     "ask_user_question": ("Asked you a question", "Asked you {n} questions"),
     "skill": ("Used a skill", "Used {n} skills"),
+    "skill_save": ("Saved a skill", "Saved {n} skills"),
+    "memory": ("Updated memory", "Updated memory {n} times"),
     "tool_search": ("Looked for a tool", "Looked for tools {n} times"),
     "show_widget": ("Showed a chart", "Showed {n} charts"),
     "sleep": ("Waited", "Waited {n} times"),

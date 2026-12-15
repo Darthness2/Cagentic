@@ -115,6 +115,36 @@ READ_ONLY: set[str] = {
 CONCURRENT_SAFE: set[str] = set(READ_ONLY)
 
 
+# Writes to Cagentic's *own* long-term memory and its own skills, which run
+# without an approval prompt. A memory that asks "may I remember that?" every
+# time is not a memory that works on its own, and these writes touch nothing
+# outside Cagentic's store: each shows in chat, and each can be undone (Settings,
+# /memory, skills/.history). They are still not READ_ONLY — dry run blocks
+# them, "ask for everything" asks, and a deny rule wins. `skill_save` qualifies
+# only for the user's own folder and only for a skill Cagentic wrote (see
+# skills.may_write_unasked); a skill a person wrote, or one a repository ships,
+# is approved like any other change.
+SELF_MANAGED: set[str] = {"memory", "skill_save"}
+
+
+def _self_managed_ok(name: str, args: dict, state: AppState) -> bool:
+    if name == "memory":
+        return True
+    if name == "skill_save":
+        try:
+            from .skills import may_write_unasked
+
+            return may_write_unasked(
+                str(args.get("name") or ""),
+                str(args.get("scope") or "user"),
+                getattr(state, "workspace", None),
+            )
+        except Exception:
+            _log.debug("could not check skill ownership; asking instead", exc_info=True)
+            return False
+    return False
+
+
 # Resolver: (tool_name, args, state) -> 'yes' | 'always' | 'no' | 'never'
 Resolver = Callable[[str, dict, AppState], str]
 
@@ -130,6 +160,8 @@ PLAN_MODE_EXTRAS = {
     "enter_plan_mode",
     "ask_user_question",
     "todo_write",
+    # Remembering what the user just said changes nothing they are planning.
+    "memory",
     "tool_search",
     "task_get",
     "task_list",
@@ -446,6 +478,16 @@ def can_use_tool(
     # switch it back off, the same way plan mode does.
     if name in READ_ONLY and not getattr(state, "ask_all", False):
         return True, "read-only tool"
+
+    if (
+        name in SELF_MANAGED
+        and not getattr(state, "ask_all", False)
+        # Headless agents (sub-agents) answer every question "no"; they don't
+        # get to write the user's memory or skills behind that either.
+        and resolver is not auto_deny_resolver
+        and _self_managed_ok(name, args, state)
+    ):
+        return True, "Cagentic's own memory and skills"
 
     allowed = _matching_rule(rules["allow"], name, args)
     if allowed is not None:
