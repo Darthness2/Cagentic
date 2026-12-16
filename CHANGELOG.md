@@ -4,7 +4,9 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.5.0 — 2026-12-16
+
+0.4 was skipped: this release goes straight from 0.3.0 to 0.5.0.
 
 ### Added — Cagentic remembers you, and writes its own skills
 
