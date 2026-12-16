@@ -4160,6 +4160,29 @@ $('#stExport').onclick=async()=>{
   }catch(e){ stStatus(e.message||'The export could not be made.',true); }
   btn.disabled=false;
 };
+$('#stExportAll').onclick=async()=>{
+  const btn=$('#stExportAll'); btn.disabled=true;
+  try{
+    const data=await api('/api/export/everything');
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+    a.download='cagentic-everything-'+new Date().toISOString().slice(0,10)+'.json';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+    stStatus('Exported everything');
+  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  btn.disabled=false;
+};
+$('#stEraseAll').onclick=()=>{
+  showConfirm('Every chat, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
+    try{
+      const r=await api('/api/data/erase',{confirm:true}), current=requireCurrent(r);
+      state.chats=r.chats||[]; state.projects=r.projects||[];
+      _memData=null; _devices=[];
+      clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
+      stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
+    }catch(e){ stStatus(e.message||'The data could not be erased.',true); }
+  },{title:'Erase all Cagentic data?',ok:'Erase everything'});
+};
 $('#stDeleteAll').onclick=()=>{
   const n=state.chats.length;
   showConfirm('Projects are kept, but every conversation is removed from this computer. This can\u2019t be undone.',async()=>{

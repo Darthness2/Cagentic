@@ -56,6 +56,12 @@ def _load() -> dict[str, str]:
     return _hashes[key]
 
 
+def forget_cache() -> None:
+    """Drop the in-memory hashes after the store was erased underneath them."""
+    with _lock:
+        _hashes.clear()
+
+
 def pair(name: object = "") -> tuple[str, dict]:
     """Register a new device. Returns (token, public record)."""
     token = secrets.token_urlsafe(32)

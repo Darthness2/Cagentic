@@ -605,6 +605,7 @@ class Gateway:
         self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
         self.proactive_monitor.start()
+        self._start_backups()
         self._start_advertising()
         return True
 
@@ -636,6 +637,9 @@ class Gateway:
 
     def stop(self) -> None:
         self.proactive_monitor.stop()
+        backup_stop = getattr(self, "_backup_stop", None)
+        if backup_stop is not None:
+            backup_stop.set()
         if self.advertiser is not None:
             try:
                 self.advertiser.stop()
@@ -1928,6 +1932,27 @@ class Gateway:
 
     # -- pairing ------------------------------------------------------------
 
+    BACKUP_CHECK_SECONDS = 6 * 3600
+
+    def _start_backups(self) -> None:
+        """Daily database copies while the app runs (storage.maybe_backup).
+
+        Its own thread rather than the proactive monitor's, because the monitor
+        can be switched off and backups shouldn't go with it. Checks every few
+        hours; the copy itself happens at most once a day.
+        """
+        from . import storage as _storage
+
+        stop = threading.Event()
+        self._backup_stop = stop
+
+        def run() -> None:
+            while not stop.is_set():
+                _storage.maybe_backup()
+                stop.wait(self.BACKUP_CHECK_SECONDS)
+
+        threading.Thread(target=run, name="cagentic-backup", daemon=True).start()
+
     PAIR_WINDOW_SECONDS = 120
     PAIR_MAX_ATTEMPTS = 5
     PAIR_MAX_TOTAL_ATTEMPTS = 20
@@ -2441,6 +2466,125 @@ class Gateway:
             "exported_at": int(time.time()),
             "chats": chats,
         }
+
+    # Namespaces that are credentials, not the person's data: an export is a file
+    # people email to themselves and drop into cloud folders.
+    _EXPORT_SKIP = frozenset({paired_devices.NAMESPACE})
+
+    def export_everything(self) -> dict:
+        """The whole local store as one document (Settings > Data > Export everything).
+
+        "Export chats" covered conversations only; memories, goals, calendar,
+        inbox, tasks and notes had no way out but copying the database (audit
+        gap 7). Every secret-named field is dropped, so the file carries no
+        passwords or keys, and settings come with their secrets masked.
+        """
+        from . import notes as _notes
+        from . import storage as _storage
+
+        self._save_current()
+
+        def scrub(value):
+            if isinstance(value, dict):
+                return {k: scrub(v) for k, v in value.items() if not _config.is_secret_key(str(k))}
+            if isinstance(value, list):
+                return [scrub(v) for v in value]
+            return value
+
+        notes_out: dict[str, str] = {}
+        try:
+            for path in sorted(_notes.notes_dir(create=False).glob("*.md")):
+                try:
+                    notes_out[path.stem] = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+        except OSError:
+            pass
+        return {
+            "app": "Cagentic",
+            "kind": "everything",
+            "version": __import__("cagentic").__version__,
+            "exported_at": int(time.time()),
+            "store": scrub(_storage.export_all(exclude=self._EXPORT_SKIP)),
+            "notes": notes_out,
+            "settings": _config.redact_secrets(self.config),
+        }
+
+    # Folders and files under the config folder that hold the person's data.
+    # Settings (config.json), the browser bridge key and the desktop app's own
+    # state are kept, so the app still opens set up; the page says so.
+    _ERASE_DIRS = (
+        "sessions",
+        "projects",
+        "tasks",
+        "teams",
+        "notes",
+        "skills",
+        "transcripts",
+        "backups",
+    )
+    _ERASE_FILES = ("reminders.json", "history")
+
+    def erase_all_data(self) -> dict:
+        """Delete every chat, memory, note, skill, task, goal, event, inbox item,
+        routine, paired device and backup on this computer (audit gap 8).
+
+        "Delete all chats" removed chats only, and the uninstaller leaves the
+        folder behind, so there was no one place to start over from.
+        """
+        import shutil
+
+        from . import storage as _storage
+
+        locked = self._interrupt_turn()
+        if not locked:
+            return {"error": "Cagentic is still working on the previous message."}
+        try:
+            with self._actors_lock:
+                if any(actor["lock"].locked() for actor in self._actors.values()):
+                    return {"error": "a chat is busy in another request"}
+                self._actors.clear()
+            self._detach_current_session()
+            root = _config.config_dir()
+            failed: list[str] = []
+            # Files first: the JSON mirrors would otherwise be migrated straight
+            # back into the database the next time something lists them.
+            for name in self._ERASE_DIRS:
+                target = root / name
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+                    if target.exists():
+                        failed.append(name)
+            for name in self._ERASE_FILES:
+                target = root / name
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    failed.append(name)
+            # The log is held open by its handler (and Windows won't unlink an
+            # open file), so empty it in place instead.
+            for log in (root / "logs").glob("*.log*") if (root / "logs").is_dir() else ():
+                try:
+                    with open(log, "w", encoding="utf-8"):
+                        pass
+                except OSError:
+                    failed.append(f"logs/{log.name}")
+            removed = _storage.erase_all()
+            paired_devices.forget_cache()
+            self._new_chat_unlocked()
+            if failed:
+                _log.warning("erase left behind: %s", ", ".join(failed))
+            return {
+                "removed": removed,
+                "left_behind": failed,
+                "chats": self.list_chats(),
+                "current": self.current_chat(),
+                "projects": self.list_projects(),
+            }
+        finally:
+            self._turn_lock.release()
 
     def set_model(self, model: str) -> dict:
         """Switch the active model instantly (used by the header dropdown).
@@ -3657,6 +3801,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().list_devices())
         elif path == "/api/memory":
             self._json(self._gw().memory_overview())
+        elif path == "/api/export/everything":
+            self._json(self._gw().export_everything())
         elif path == "/api/chats/export":
             self._json(self._gw().export_chats())
         elif path == "/api/projects":
@@ -3914,6 +4060,15 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"error": "confirmation required"}, status=400)
                 return
             result = gw.delete_all_chats()
+            self._json(result, status=409 if result.get("error") else 200)
+            return
+        if path == "/api/data/erase":
+            # Same guard as delete-all: a stray or replayed POST must not empty
+            # everything.
+            if self._body().get("confirm") is not True:
+                self._json({"error": "confirmation required"}, status=400)
+                return
+            result = gw.erase_all_data()
             self._json(result, status=409 if result.get("error") else 200)
             return
         if path == "/api/chats/rename":

@@ -1,0 +1,161 @@
+"""Your data has a second copy, a way out, and a way to be erased.
+
+The Dec 2026 checklist audit found one SQLite file holding everything with no
+backup (gap 7), an export that covered chats only, and no way to erase it all
+short of finding the folder by hand (gap 8).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+
+from cagentic import config, memory, notes, paired_devices, personal_os, sessions, storage
+from cagentic import gateway as gateway_module
+from cagentic.agent import Agent
+from cagentic.gateway import Gateway
+
+
+class _NullClient:
+    def chat(self, _model, _messages, **_kwargs):
+        return {"content": ""}
+
+    def chat_stream(self, _model, _messages, **_kwargs):
+        yield ""
+
+    def list_models(self):
+        return []
+
+
+def _gateway(tmp_path, monkeypatch) -> Gateway:
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    agent = Agent(_NullClient(), "test-model", tmp_path, stream=True)
+    return Gateway(agent, {}, port=18986)
+
+
+# -- backups -------------------------------------------------------------------
+
+
+def test_a_backup_is_a_working_copy_of_the_database(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    storage.put("os_goals", "g1", {"id": "g1", "title": "run a 10k"})
+
+    copy = storage.backup_now()
+    assert copy is not None and copy.exists()
+
+    import sqlite3
+
+    db = sqlite3.connect(copy)
+    try:
+        row = db.execute("SELECT payload FROM objects WHERE key='g1'").fetchone()
+    finally:
+        db.close()
+    assert "run a 10k" in row[0]
+
+
+def test_backups_happen_at_most_daily_and_keep_a_week(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    storage.put("os_goals", "g1", {"id": "g1"})
+    start = time.time()
+
+    assert storage.maybe_backup(start) is not None
+    assert storage.maybe_backup(start + 60) is None  # too soon
+
+    for day in range(1, storage.BACKUP_KEEP + 4):
+        made = storage.backup_now(start + day * 86400)
+        assert made is not None
+        os.utime(made, (start + day * 86400, start + day * 86400))
+    assert len(storage.list_backups()) == storage.BACKUP_KEEP
+
+
+def test_a_failed_backup_never_raises(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    storage.put("os_goals", "g1", {"id": "g1"})
+    monkeypatch.setattr(storage, "backup_now", lambda _now=None: 1 / 0)
+    assert storage.maybe_backup() is None
+
+
+# -- export everything ---------------------------------------------------------
+
+
+def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypatch):
+    gw = _gateway(tmp_path, monkeypatch)
+    memory.remember("Mete prefers tea")
+    notes.write("groceries", "oat milk")
+    personal_os.create_goal("ship 0.6")
+    storage.put(
+        "os_calendar_connections",
+        "c1",
+        {"id": "c1", "name": "Work", "password": "hunter2", "username": "me"},
+    )
+    paired_devices.pair("phone")
+    gw.config.setdefault("providers", {}).setdefault("openai", {})["api_key"] = "sk-live-9"
+
+    out = gw.export_everything()
+    text = json.dumps(out)
+
+    assert "Mete prefers tea" in text
+    assert out["notes"]["groceries"].strip() == "oat milk"
+    assert "ship 0.6" in text
+    assert "hunter2" not in text and "sk-live-9" not in text
+    assert paired_devices.NAMESPACE not in out["store"]
+
+
+# -- erase all data ------------------------------------------------------------
+
+
+def test_erase_removes_every_kind_of_data_but_keeps_settings(tmp_path, monkeypatch):
+    gw = _gateway(tmp_path, monkeypatch)
+    root = config.config_dir()
+    cfg = config.load()
+    cfg["model"] = "qwen3:8b"
+    config.save(cfg)
+
+    session = sessions.make("test")
+    session["messages"] = [{"role": "user", "content": "secret plans"}]
+    sessions.save(session)
+    memory.remember("Mete lives in a lighthouse")
+    notes.write("diary", "dear diary")
+    personal_os.create_goal("learn the cello")
+    token, _device = paired_devices.pair("phone")
+    storage.backup_now()
+
+    result = gw.erase_all_data()
+    assert "error" not in result and result["left_behind"] == []
+
+    assert memory.list_memories(everything=True) == []
+    assert not (root / "notes").exists() or not any((root / "notes").iterdir())
+    assert personal_os.list_goals() == []
+    assert not paired_devices.token_is_paired(token)
+    assert storage.list_backups() == []
+    every_chat = [sessions.load(e["id"]) for e in sessions.list_all()]
+    assert all("secret plans" not in json.dumps(c) for c in every_chat if c)
+    # Settings survive: the app still opens set up.
+    assert config.load()["model"] == "qwen3:8b"
+    # And the app is left with a fresh chat to type into.
+    assert result["current"]["id"]
+
+
+def test_erase_needs_explicit_confirmation_over_http(tmp_path, monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    gw = _gateway(tmp_path, monkeypatch)
+    gw.port = gw.requested_port = 18985
+    assert gw.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{gw.port}/api/data/erase",
+            data=b"{}",
+            headers={"X-Cagentic-Token": gw.token, "Content-Type": "application/json"},
+        )
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            status = 200
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+        assert status == 400
+    finally:
+        gw.stop()

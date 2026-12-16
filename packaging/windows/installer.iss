@@ -170,4 +170,17 @@ begin
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Cagentic');
     RemoveAppFromPath;
   end;
+  // Chats, memories and settings live in %USERPROFILE%\.config\cagentic, outside {app},
+  // so uninstalling used to leave all of it behind without saying so (Dec 2026 checklist
+  // audit, gap 8). Ask, defaulting to keep: a reinstall should find everything where it was.
+  // Never in a silent uninstall, which nobody is watching.
+  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
+  begin
+    if MsgBox('Also delete your Cagentic data on this computer?' + #13#10#13#10 +
+              'Chats, memories, notes, settings and API keys in ' +
+              ExpandConstant('{%USERPROFILE}') + '\.config\cagentic will be removed. ' +
+              'Choose No to keep them for a later reinstall.',
+              mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      DelTree(ExpandConstant('{%USERPROFILE}') + '\.config\cagentic', True, True, True);
+  end;
 end;
