@@ -60,15 +60,16 @@ def pair(name: object = "") -> tuple[str, dict]:
     """Register a new device. Returns (token, public record)."""
     token = secrets.token_urlsafe(32)
     device_id = secrets.token_hex(8)
+    digest = _digest(token)
     record = {
         "id": device_id,
         "name": _clean_name(name),
         "paired_at": time.time(),
-        "token_sha256": _digest(token),
+        "token_sha256": digest,
     }
     with _lock:
         storage.put(NAMESPACE, device_id, record)
-        _load()[device_id] = record["token_sha256"]
+        _load()[device_id] = digest
     return token, public(record)
 
 
