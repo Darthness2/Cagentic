@@ -1,0 +1,147 @@
+"""The web UI, driven in a real browser against a fake model.
+
+Every other test exercises the gateway's Python; none loaded the page. A
+renamed element id, a script error or an SSE shape change could ship with a
+green suite (Dec 2026 checklist audit, gap 11). This walks the paths a person
+takes first: the page loads with no script errors, a message streams back, a
+tool asks for approval and runs once approved, and a reply's remote image
+waits for a click.
+
+Skipped unless Playwright is installed (CI's e2e job installs it). Set
+CAGENTIC_E2E_CHROMIUM to use a browser binary that's already on the machine.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic.agent import Agent  # noqa: E402
+from cagentic.gateway import Gateway  # noqa: E402
+
+PORT = 18984
+
+
+class ScriptedClient:
+    """Answers like a model would, from a fixed script keyed by what was asked."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def list_models(self):
+        return [{"name": "test-model"}]
+
+    def _reply(self, messages):
+        last_user = next(
+            (m.get("content") for m in reversed(messages) if m.get("role") == "user"), ""
+        )
+        tool_done = messages and messages[-1].get("role") == "tool"
+        if "write the file" in str(last_user) and not tool_done:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "write_file",
+                            "arguments": {"path": "hello.txt", "content": "hi from the browser\n"},
+                        }
+                    }
+                ],
+            }
+        if "picture" in str(last_user):
+            return {
+                "role": "assistant",
+                "content": "Here: ![a cat](https://images.example/cat.png)",
+            }
+        if tool_done:
+            return {"role": "assistant", "content": "Wrote hello.txt."}
+        return {"role": "assistant", "content": "Hello from the fake model."}
+
+    def chat(self, model=None, messages=(), **_k):
+        self.calls += 1
+        return {"message": self._reply(messages), "content": self._reply(messages)["content"]}
+
+    def chat_stream(self, model=None, messages=(), **_k):
+        yield self._reply(messages)["content"]
+
+    def chat_stream_assembled(self, model=None, messages=(), **_k):
+        self.calls += 1
+        msg = self._reply(messages)
+        if msg["content"]:
+            yield ("delta", msg["content"])
+        yield (
+            "done",
+            {"message": msg, "eval_count": 5, "prompt_eval_count": 5, "total_duration_ns": 1},
+        )
+
+
+@pytest.fixture()
+def app(tmp_path, monkeypatch):
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))
+    agent = Agent(ScriptedClient(), "test-model", workspace, stream=True)
+    gw = Gateway(agent, {"gateway": {"port": PORT}}, port=PORT)
+    assert gw.start()
+    try:
+        yield gw, workspace
+    finally:
+        gw.stop()
+
+
+@pytest.fixture()
+def page(app):
+    exe = os.environ.get("CAGENTIC_E2E_CHROMIUM") or None
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=exe)
+        pg = browser.new_page()
+        errors: list[str] = []
+        pg.on("pageerror", lambda exc: errors.append(str(exc)))
+        pg.goto(f"http://127.0.0.1:{app[0].port}/")
+        pg.wait_for_selector("#input")
+        yield pg, errors
+        browser.close()
+
+
+def send(pg, text: str) -> None:
+    pg.fill("#input", text)
+    pg.press("#input", "Enter")
+
+
+def test_the_page_loads_and_a_reply_streams_back(page):
+    pg, errors = page
+    send(pg, "hi there")
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=15000)
+    assert errors == []
+
+
+def test_a_tool_asks_and_runs_once_approved(page, app):
+    pg, errors = page
+    _gw, workspace = app
+    send(pg, "please write the file")
+    box = pg.wait_for_selector(".perm-box", timeout=15000)
+    box.query_selector("button:has-text('Approve')").click()
+    pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
+    assert (Path(workspace) / "hello.txt").read_text() == "hi from the browser\n"
+    assert errors == []
+
+
+def test_a_remote_image_waits_for_a_click(page):
+    pg, errors = page
+    requested: list[str] = []
+    pg.on("request", lambda r: requested.append(r.url))
+    send(pg, "show me a picture")
+    gate = pg.wait_for_selector(".img-gate", timeout=15000)
+    assert "images.example" in gate.inner_text()
+    assert not any("images.example" in u for u in requested)
+    gate.click()
+    pg.wait_for_selector("img.md-img, .msg-body:has-text('a cat')", timeout=5000)
+    assert errors == []
