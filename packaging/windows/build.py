@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the Windows desktop app: Cagentic.exe, a portable zip, and the installer.
 
-    python -m pip install -e ".[desktop]" pyinstaller
+    python -m pip install -c packaging/windows/requirements-build.txt -e ".[desktop]" pyinstaller
     python packaging/windows/build.py
 
 Writes to dist/:

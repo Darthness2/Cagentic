@@ -140,7 +140,7 @@ doesn't carry that signature. Releasing is in
 To build the Windows app yourself:
 
 ```bash
-python -m pip install -e ".[desktop]" pyinstaller
+python -m pip install -c packaging/windows/requirements-build.txt -e ".[desktop]" pyinstaller
 python packaging/windows/build.py   # dist/Cagentic/, a portable zip, and the installer if Inno Setup is installed
 ```
 
