@@ -2,7 +2,7 @@
 ;
 ; Per-user, no administrator prompt: it installs to %LOCALAPPDATA%\Programs like Ollama, VS Code
 ; and most modern desktop apps, so installing and updating never needs an admin. Uninstalling
-; removes the app and leaves the user's data (~\.config\cagentic: chats, notes, settings), the
+; removes the app and asks whether to delete the user's data too (~\.config\cagentic: chats, notes, settings; default keep), the
 ; same as uninstalling a browser keeps its profile.
 
 #ifndef AppVersion
