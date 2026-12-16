@@ -224,12 +224,23 @@ def test_effort_is_a_setting(gw) -> None:
     assert gw.agent.state.effort == "high"
 
 
-def test_network_access_is_saved_for_the_next_start(gw) -> None:
+def test_network_access_cannot_be_turned_on_from_the_page(gw) -> None:
+    """It's plain HTTP, so the key would cross the Wi-Fi readable (audit gap 3)."""
     result = gw.update_settings({"lan": True})
 
-    # Saved, but the listener bound at startup has not moved: the page says "restart".
-    assert result["lan"] is True and result["lan_active"] is False
+    assert "error" in result
+    assert gw.get_settings()["lan"] is False
     assert gw.bind == "127.0.0.1"
+
+
+def test_network_access_can_still_be_turned_off(gw) -> None:
+    from cagentic import config as _config
+
+    _config.set_value(gw.config, "gateway.lan", True)
+    result = gw.update_settings({"lan": False})
+
+    assert "error" not in result
+    assert result["lan"] is False
 
 
 def _save_chat(title: str) -> str:

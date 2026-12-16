@@ -161,13 +161,9 @@ def _setup_wizard(cfg: dict, *, dry_run: bool = False) -> bool:
     roots = ui.input_prompt("Allowed workspace roots (separate with OS path separator)").strip()
     if roots:
         config.set_value(cfg, "gateway.workspace_roots", roots.split(os.pathsep))
-    lan = ui.input_prompt("Enable LAN gateway access?", "y/N").strip().lower()
-    if lan in ("y", "yes"):
-        config.set_value(cfg, "gateway.lan", True)
-        if not config.get_value(cfg, "gateway.token"):
-            import secrets
-
-            config.set_value(cfg, "gateway.token", secrets.token_urlsafe(32))
+    # No LAN question any more: network access is plain HTTP until it is
+    # encrypted (checklist audit, gap 3). `--setup --lan` is still there for
+    # someone who wants it anyway, and says what it costs.
     if dry_run:
         ui.info(f"dry run: would save setup to {config.config_path()} · no settings changed")
     else:
@@ -1474,35 +1470,27 @@ def repl(
                     ui.info("pairing cancelled.")
                     continue
 
-                # Pairing needs a gateway a phone can actually reach, so this
-                # walks the two settings that used to be a hand-edit of
-                # config.json — with consent, because LAN binding widens who can
-                # talk to the assistant.
-                needs_restart = False
+                # Pairing needs a gateway a phone can reach, and network access is
+                # plain HTTP for now (checklist audit, gap 3), so this no longer
+                # offers to switch it on. Someone who set gateway.lan by hand made
+                # that choice knowingly; for them it works as before.
                 if not command_utils.boolean_value(config.get_value(cfg, "gateway.lan"), False):
-                    ui.info(
-                        "Right now the desktop app only listens on this computer, so a phone "
-                        "can't reach it."
-                    )
-                    answer = ui.input_prompt(
-                        "Let devices on your Wi-Fi connect to this computer?", "y/N"
-                    )
-                    if answer.strip().lower() not in ("y", "yes"):
-                        ui.info("left the desktop app on this computer only.")
-                        continue
-                    config.set_value(cfg, "gateway.lan", True)
-                    needs_restart = True
+                    from .gateway import LAN_PAUSED
+
+                    ui.info(LAN_PAUSED)
+                    continue
+                needs_restart = False
                 if not pinned.strip():
                     # Without a pinned token the app mints a new one on every
-                    # restart, and every paired device breaks each time.
+                    # restart, and the terminal can't ask it for a code.
                     pinned = secrets.token_urlsafe(32)
                     config.set_value(cfg, "gateway.token", pinned)
                     needs_restart = True
-                try:
-                    config.save(cfg)
-                except (OSError, TypeError, ValueError) as exc:
-                    ui.error(f"could not save the gateway settings: {exc}")
-                    continue
+                    try:
+                        config.save(cfg)
+                    except (OSError, TypeError, ValueError) as exc:
+                        ui.error(f"could not save the gateway settings: {exc}")
+                        continue
 
                 remote, failure = Gateway.open_pairing_on_running_gateway(configured_port, pinned)
                 if remote is not None:
@@ -3092,7 +3080,9 @@ def _prepare_setup(
         changes.append("gateway.workspace_roots")
     if lan is not None:
         config.set_value(working, "gateway.lan", lan)
-        changes.append("gateway.lan")
+        changes.append(
+            "gateway.lan" + (" (unencrypted: anyone on the network can read it)" if lan else "")
+        )
         if lan and not config.get_value(working, "gateway.token"):
             import secrets
 

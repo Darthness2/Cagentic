@@ -3906,18 +3906,21 @@ function stFill(){
   $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
   $('#stWorkspaceCopy').hidden=!s.workspace;
   $('#stVersion').textContent=s.version||'--';
-  // Network access is read once, when the app starts listening.
+  // Network access is read once, when the app starts listening. The app no
+  // longer offers to turn it on (it isn't encrypted), so the group shows only
+  // while it is on or still listening, which is someone's hand-set config.
+  $('#stLanGroup').hidden=!(s.lan||s.lan_active);
   const pending=!!s.lan!==!!s.lan_active;
   $('#stLanHint').textContent=pending
-    ? 'Quit and reopen Cagentic to '+(s.lan?'start':'stop')+' listening on your network.'
-    : 'Lets a phone on the same Wi-Fi reach Cagentic. Every device still has to pair with a code.';
-  $('#stLanHint').classList.toggle('pending',pending);
+    ? 'Quit and reopen Cagentic to stop listening on your network.'
+    : 'Not encrypted: anyone on the same Wi-Fi could read the key. Turn this off unless you need it.';
   $('#stLanAddressRow').hidden=!s.lan_active;
   $('#stLanAddress').textContent=s.lan_url||'';
   $('#stPairBtn').disabled=!s.lan_active;
   if(!_stPairTimer) $('#stPairHint').textContent=s.lan_active
     ? 'Shows a one-time code to enter on the device.'
     : 'Turn on network access above and restart Cagentic first.';
+  stLoadDevices();
   stRenderProviders(); stRenderToolGroups(); stRenderMemory();
 }
 function stPromptCount(){
@@ -4167,6 +4170,42 @@ $('#stDeleteAll').onclick=()=>{
       stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
     }catch(e){ stStatus(e.message||'The chats could not be deleted.',true); }
   },{title:'Delete all '+n+' chat'+(n===1?'':'s')+'?',ok:'Delete all chats'});
+};
+
+// ---- PAIRED DEVICES (Settings > Devices) ----------------------------------------
+// Each paired device holds a key of its own, so one can be signed out without
+// touching the others (paired_devices.py).
+let _devices=null;
+async function stLoadDevices(){
+  try{ _devices=(await api('/api/devices')).devices||[]; }catch(e){ _devices=_devices||[]; }
+  stRenderDevices();
+}
+function stRenderDevices(){
+  const list=$('#stDevices'); if(!list) return;
+  const all=_devices||[];
+  $('#stDevicesRemoveAll').hidden=all.length<2;
+  list.innerHTML=all.length?all.map(d=>
+    '<div class="st-mem-row" data-id="'+esc(d.id)+'"><div class="st-mem-text"><span>'+esc(d.name)+'</span>'+
+    '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
+    '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="remove" aria-label="Remove '+esc(d.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
+  ).join(''):'<div class="st-mem-empty">No devices are paired with this computer.</div>';
+}
+$('#stDevices').addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-act="remove"]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
+  const d=(_devices||[]).find(x=>x.id===row.dataset.id); if(!d) return;
+  showConfirm('It is signed out at once and has to pair again with a new code to come back.',async()=>{
+    try{ _devices=(await api('/api/devices/remove',{id:d.id})).devices||[]; toast('Device removed'); }
+    catch(e){ toast(e.message||'That device could not be removed.',true); }
+    stRenderDevices();
+  },{title:'Remove “'+d.name+'”?',ok:'Remove device'});
+});
+$('#stDevicesRemoveAll').onclick=()=>{
+  const n=(_devices||[]).length;
+  showConfirm('Every paired device is signed out at once and has to pair again to come back.',async()=>{
+    try{ _devices=(await api('/api/devices/remove',{all:true})).devices||[]; toast('All devices removed'); }
+    catch(e){ toast(e.message||'Devices could not be removed.',true); }
+    stRenderDevices();
+  },{title:'Remove all '+n+' devices?',ok:'Remove all'});
 };
 
 // ---- MEMORY (Settings > Personalization) ---------------------------------------
