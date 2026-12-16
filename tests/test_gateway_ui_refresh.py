@@ -26,7 +26,9 @@ def test_rich_outputs_use_a_responsive_accessible_workspace() -> None:
 
 def test_compact_header_menu_exposes_state_and_keyboard_navigation() -> None:
     assert 'id="headerMenu" role="menu"' in _HTML
-    assert 'id="themeState"' in _HTML
+    # The theme row left this menu in the Dec 2026 review (it cycled the theme blindly and
+    # belonged to Settings); the menu's one stateful row is now read-aloud.
+    assert 'id="themeState"' not in _HTML
     assert 'id="voiceOutState"' in _HTML
     assert "e.key==='ArrowDown'||e.key==='ArrowUp'" in _JS
     assert "closeHeaderMenu(true)" in _JS
@@ -83,7 +85,10 @@ def test_streams_require_a_terminal_event_and_keep_handler_failures_visible() ->
 
 def test_boot_gates_conversation_actions_and_restores_unsent_drafts() -> None:
     assert "bootReady: false" in _JS
-    assert "if(!state.bootReady||state.busy) return" in _JS
+    # send() is the gate: nothing leaves before boot or during a turn. submit() no longer
+    # returns while busy, because Enter during a reply now queues the message instead.
+    assert "if(state.busy||!state.bootReady) return;" in _JS
+    assert "if(!state.bootReady) return;" in _JS
     assert "restoreComposerDraft(text,presentation)" in _JS
     assert "Your draft was restored" in _JS
 

@@ -80,26 +80,28 @@ _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
 # chat save/delete/resend already have dedicated controls, and terminal-only
 # Terminal-only commands such as /login have no honest web equivalent.
 GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
-    ("help", "", "show web slash commands"),
-    ("new", "[title]", "start a new chat"),
-    ("clear", "", "clear the current chat"),
-    ("retry", "", "regenerate the most recent reply"),
-    ("model", "[name]", "show or switch model"),
-    ("models", "", "list available models"),
-    ("effort", "[low|medium|high]", "set reasoning effort"),
-    ("stream", "[on|off]", "toggle provider token streaming"),
-    ("tools", "", "list active tools"),
-    ("groups", "[enable|disable <name>]", "show or change tool groups"),
-    ("plan", "[on|off]", "toggle read-only plan mode"),
-    ("yolo", "[on|off]", "toggle automatic tool approval"),
-    ("notes", "", "list saved notes"),
-    ("mcp", "[server]", "list MCP servers or one server's tools"),
-    ("name", "[name]", "show or set your name"),
-    ("host", "[url]", "show or change the Ollama host"),
-    ("token", "[off]", "pair a phone with this computer"),
-    ("config", "", "show redacted configuration"),
-    ("set", "<key> <value>", "set a validated config value"),
-    ("diag", "", "show runtime diagnostics"),
+    # The hints are read by people in the app's "/" menu, so they say what a
+    # command does for the user, in sentence case, not what it toggles inside.
+    ("help", "", "Show every command"),
+    ("new", "[title]", "Start a new chat"),
+    ("clear", "", "Clear this chat"),
+    ("retry", "", "Regenerate the last reply"),
+    ("model", "[name]", "Show or switch the model"),
+    ("models", "", "List the models you can use"),
+    ("effort", "[low|medium|high]", "Set how hard the model thinks"),
+    ("stream", "[on|off]", "Show replies as they are written"),
+    ("tools", "", "List the tools that are on"),
+    ("groups", "[enable|disable <name>]", "Turn groups of tools on or off"),
+    ("plan", "[on|off]", "Plan first, without changing anything"),
+    ("yolo", "[on|off]", "Run tools without asking each time"),
+    ("notes", "", "List saved notes"),
+    ("mcp", "[server]", "List connected MCP servers and their tools"),
+    ("name", "[name]", "Show or set your name"),
+    ("host", "[url]", "Show or change the Ollama address"),
+    ("token", "[off]", "Pair a phone with this computer"),
+    ("config", "", "Show the configuration, with secrets hidden"),
+    ("set", "<key> <value>", "Change one configuration value"),
+    ("diag", "", "Show diagnostics for troubleshooting"),
 )
 # Settings > Personalization > Response style. Like the effort dial, it steers a
 # model with no native knob by adding a short section to the system prompt;
@@ -151,7 +153,7 @@ _GATEWAY_ARGUMENTS = {name: args for name, args, _hint in GATEWAY_COMMANDS}
 def _gateway_help_text() -> str:
     usages = [f"/{name}{f' {args}' if args else ''}" for name, args, _ in GATEWAY_COMMANDS]
     width = max(len(usage) for usage in usages) + 2
-    lines = ["Web slash commands:"]
+    lines = ["Commands:"]
     for usage, (_name, _args, hint) in zip(usages, GATEWAY_COMMANDS):
         lines.append(f"  {usage:<{width}}{hint}")
     return "\n".join(lines)
@@ -379,6 +381,24 @@ Rules:
 - Data panels appear in the output workspace; interactive panels appear inline
   in the chat so the user can act on them in context.
 """
+
+
+# Long enough for any real procedure; a runaway file is cut rather than shipped
+# whole to the Settings page on every open.
+_SKILL_STEPS_CHARS = 6000
+
+
+def _skill_steps(path: object) -> str:
+    """The instructions of a skill file, without its front matter."""
+    from . import skills as _skills
+
+    try:
+        text = Path(str(path)).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    _fields, body = _skills.parse_front_matter(text)
+    body = body.strip()
+    return body if len(body) <= _SKILL_STEPS_CHARS else body[:_SKILL_STEPS_CHARS].rstrip() + "\n\n…"
 
 
 class Gateway:
@@ -681,6 +701,11 @@ class Gateway:
                     " · network allowed" if net else " · no network"
                 )
             payload["network"] = bool(args.get("network"))
+        # A plain-words name for the prompt's heading ("Run a command"); `tool`
+        # stays as it was, because the extension reads it.
+        from .tool_labels import permission_label
+
+        payload["label"] = permission_label(name)
         emit("permission", payload)
         try:
             with self._perm_cv:
@@ -1506,6 +1531,10 @@ class Gateway:
             sessions.save(data)
         # If this is the current chat, apply project config
         if self.session.get("id") == chat_id:
+            # The open chat lives in memory, and every list/switch flushes that
+            # copy back to disk (`_save_current`) — so without this the write
+            # above was overwritten at once and filing the open chat did nothing.
+            self.session["project_id"] = project_id
             if proj:
                 self.engine.project_system_prompt = proj.get("system_prompt", "")
                 self.engine.project_context = proj.get("context", "")
@@ -1524,6 +1553,10 @@ class Gateway:
             sessions.save(data)
         # If this is the current chat, clear project config
         if self.session.get("id") == chat_id:
+            # Same in-memory copy as in add_chat_to_project: clear it too, or
+            # the next flush files the chat straight back.
+            if self.session.get("project_id") == project_id:
+                self.session["project_id"] = ""
             self.engine.project_system_prompt = ""
             self.engine.project_context = ""
             self.engine.refresh_system_prompt()
@@ -2188,6 +2221,10 @@ class Gateway:
                     "description": sk.description,
                     "updated": sk.updated,
                     "path": str(sk.path),
+                    # The steps themselves, so Settings can show what Cagentic
+                    # wrote instead of only a name: a skill you can't read is a
+                    # skill you can't judge.
+                    "steps": _skill_steps(sk.path),
                 }
                 for sk in _skills.learned_skills()
             ],
@@ -2205,6 +2242,27 @@ class Gateway:
             return {"error": "That memory no longer exists."}
         self._refresh_shared_prompts()
         return {"ok": True, "forgotten": 1, **self.memory_overview()}
+
+    def memory_restore(self, data: dict) -> dict:
+        """Put back a memory just forgotten from Settings (the toast's Undo).
+
+        Forgetting has no confirmation, the way it doesn't in other assistants,
+        so it needs a way back. The memory returns with a new id; its text,
+        kind, folder and source are what Settings was showing a moment ago.
+        """
+        from . import memory as _memory
+
+        try:
+            _memory.remember(
+                str(data.get("text") or ""),
+                str(data.get("kind") or "about"),
+                workspace=str(data.get("folder") or "") or None,
+                source=str(data.get("source") or "told"),
+            )
+        except _memory.MemoryRefused as exc:
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
 
     def memory_update(self, data: dict) -> dict:
         from . import memory as _memory
@@ -2752,6 +2810,7 @@ class Gateway:
         should_autotitle = self._needs_autotitle(self.session, self.engine.messages)
         completed = False
         title_job = None
+        partial: list[str] = []
         try:
             # Refresh the user's live goals/calendar context before every turn.
             self._rebuild_suffix()
@@ -2768,6 +2827,11 @@ class Gateway:
                 ):
                     if ev.kind == "done":
                         completed = True
+                    elif ev.kind == "delta":
+                        partial.append(str(ev.data.get("text") or ""))
+                    elif ev.kind in ("assistant", "tool_call"):
+                        # The engine has recorded this text itself.
+                        partial.clear()
                     emit(ev.kind, ev.data)
         except _ClientGone:
             raise
@@ -2781,6 +2845,8 @@ class Gateway:
         finally:
             self._active_emit = None
             self._thread_context.emit = None
+            if not completed:
+                self._keep_stopped_reply("".join(partial))
             try:
                 self._save_current()
             except Exception:
@@ -2802,6 +2868,22 @@ class Gateway:
                 client=client,
                 model=model,
             )
+
+    def _keep_stopped_reply(self, text: str) -> None:
+        """Record what the model had written when the user pressed Stop.
+
+        The engine appends a reply only once its stream completes, so a stopped
+        turn left the user's message with nothing after it: the half-written
+        answer vanished on reload, and the next message sat directly after the
+        first, where context collapse merged the two into one bubble. Only a
+        turn whose last message is still the user's is touched — a turn stopped
+        between a tool call and its result must keep the engine's own pairing.
+        """
+        text = text.strip()
+        messages = self.engine.messages
+        if not text or not messages or messages[-1].get("role") != "user":
+            return
+        messages.append({"role": "assistant", "content": text})
 
     def _session_actor(self, session_id: str) -> dict | None:
         """Build an isolated engine/runtime for a saved-session API actor."""
@@ -3385,7 +3467,9 @@ class _Handler(BaseHTTPRequestHandler):
         "default-src 'self'; "
         "script-src 'self'; "
         "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: https:; "
+        # blob: is the composer's own preview of an image the user just attached
+        # (URL.createObjectURL). Without it every thumbnail was a broken image.
+        "img-src 'self' data: blob: https:; "
         "connect-src 'self'; "
         "object-src 'none'; "
         "frame-ancestors 'none'"
@@ -3782,9 +3866,15 @@ class _Handler(BaseHTTPRequestHandler):
             result = gw.update_settings(self._body())
             self._json(result, status=400 if result.get("error") else 200)
             return
-        if path in ("/api/memory/forget", "/api/memory/update", "/api/skills/delete"):
+        if path in (
+            "/api/memory/forget",
+            "/api/memory/restore",
+            "/api/memory/update",
+            "/api/skills/delete",
+        ):
             handler = {
                 "/api/memory/forget": gw.memory_forget,
+                "/api/memory/restore": gw.memory_restore,
                 "/api/memory/update": gw.memory_update,
                 "/api/skills/delete": gw.skill_delete,
             }[path]

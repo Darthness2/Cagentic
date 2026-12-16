@@ -32,6 +32,49 @@ never written. Now:
   and for learning. In the terminal: `/memory`, `/memory forget <id>`,
   `/memory learn on|off`, `/memory clear`; `/skill` marks learned skills.
 
+### Fixed — a review of the whole app, and what it found
+
+A design review of the running app turned up things that looked finished and
+were not. Fixed:
+
+- **Adding the open chat to a project did nothing.** It was saved, then
+  overwritten by the in-memory copy. A filed chat also now shows where it went
+  (its project opens) and can be taken back out with **Remove from project**.
+- **Stopping a reply** no longer leaves a blinking cursor, and the half-written
+  reply is kept instead of vanishing on reload.
+- **Esc** closes the dialog or menu on top first, and stops the reply only when
+  nothing is open.
+- Image attachments show their thumbnail; copying code keeps the button's icon;
+  copying a reply keeps its list numbers and line breaks; the model menu no
+  longer draws a stray block on the highlighted row.
+- The sidebar comes before the conversation in keyboard order, and focus no
+  longer falls to nowhere after a rename, a dialog or a model switch.
+
+### Changed — everyday use
+
+- **Drafts are per chat** and survive a restart.
+- **Enter during a reply queues your message**; it is sent when the reply
+  finishes, and handed back if you stop it.
+- The top-right menu is about the open chat: rename, add to a project, copy the
+  conversation, delete. Click the title to rename. Right-click works on chats
+  and projects in the sidebar.
+- New shortcuts: Ctrl+B for the sidebar, `/` to jump to the message box, Up to
+  edit your last message, Ctrl+Shift+C to copy the last reply. Ctrl+S no longer
+  opens Settings (Ctrl+, does).
+- "Model switched" and similar notices are a toast, not a line in the
+  conversation. Confirmations name what they delete.
+- Approval prompts say what is being asked in plain words ("Run a command"),
+  take Enter and Esc, and show Approved or Denied afterwards.
+- A project can start its own chat, and deleting one says its chats are kept.
+- A model marked **Too big** asks before it downloads; only the recommended
+  size is a solid button.
+- Buttons respond to a press, menus ease in, and reply actions appear when the
+  reply is finished. All of it follows the reduce-motion setting.
+- **Memory and skills screens.** Saving a memory shows **Memory updated** in the
+  reply, with **Manage** to jump to the list. Forgetting one memory is a single
+  click with **Undo**; removing a learned skill asks first; the memory list gets
+  a filter once it is long; and a learned skill's steps can be read in place.
+
 ## 0.3.0 — 2026-12-13
 
 ### Added — model recommendations for this computer

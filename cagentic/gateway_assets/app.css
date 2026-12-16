@@ -2915,11 +2915,48 @@ div.mb-row { cursor: default; }
 .st-mem-text > span { color: var(--text); font-size: var(--fs-sm); line-height: 1.45; overflow-wrap: anywhere; }
 .st-mem-text > small { color: var(--text-dim); font-size: var(--fs-xs); }
 .st-mem-text > input { width: 100%; }
-.st-mem-acts { display: flex; gap: 2px; flex-shrink: 0; opacity: .55; transition: opacity .15s ease; }
+.st-mem-acts { display: flex; gap: 2px; flex-shrink: 0; opacity: .55; transition: opacity var(--t-fast) var(--ease); }
 .st-mem-row:hover .st-mem-acts, .st-mem-row:focus-within .st-mem-acts { opacity: 1; }
 .st-mem-empty { padding: var(--s-4); color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; }
-.st-mem-row.leaving { opacity: 0; transform: translateX(6px); transition: opacity .18s ease, transform .18s ease; }
-@media (prefers-reduced-motion: reduce) { .st-mem-row.leaving, .st-mem-acts { transition: none; } }
+.st-mem-row.leaving { opacity: 0; transform: translateX(6px); transition: opacity var(--t-slow) var(--ease), transform var(--t-slow) var(--ease); }
+.st-mem-filter { position: relative; display: flex; align-items: center; }
+.st-mem-filter > .ico { position: absolute; left: var(--s-3); color: var(--text-dim); pointer-events: none; }
+.st-mem-filter > input { width: 100%; padding-left: calc(var(--s-3) + 22px); }
+.st-mem-filter > input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+/* Learning needs memory; when memory is off its row reads as off too. */
+.st-row:has(input:disabled) .st-label { opacity: .5; }
+.st-row:has(input:disabled) .toggle { opacity: .5; cursor: not-allowed; }
+.st-skill-toggle {
+  align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; margin-top: var(--s-1);
+  padding: 2px 0; background: none; border: 0; color: var(--text-2); font: 500 var(--fs-xs) var(--ui); cursor: pointer;
+}
+.st-skill-toggle:hover { color: var(--text); }
+.st-skill-toggle .ico { transition: transform var(--t-fast) var(--ease); }
+.st-skill-toggle[aria-expanded="true"] .ico { transform: rotate(90deg); }
+.st-skill-steps {
+  margin-top: var(--s-2); padding: var(--s-3); border: 1px solid var(--border); border-radius: var(--r-control);
+  flex: none; max-width: none; font-size: var(--fs-sm); max-height: 320px; overflow: auto; animation: menuIn var(--t-slow) var(--ease-out);
+}
+/* "Memory updated" in a reply: the tool row turns into a quiet chip with a
+   way to the list, so a saved fact about you is never silent. */
+.tool-row.memory-row .tname { font-weight: 500; }
+.tool-row.memory-row .tres { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.memory-manage {
+  flex-shrink: 0; margin-left: auto; padding: 2px var(--s-2); background: none; border: 1px solid var(--border);
+  border-radius: var(--r-control); color: var(--text-2); font: 500 var(--fs-xs) var(--ui); cursor: pointer;
+  transition: color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.memory-manage:hover { color: var(--text); border-color: var(--border-h); }
+/* Toast with one action (Undo): text and button on one line; the toast takes
+   clicks only then, and its timer bar runs for the longer wait. */
+.mb-toast.app-toast.has-action { display: flex; align-items: center; gap: var(--s-3); pointer-events: auto; text-align: left; }
+.mb-toast.app-toast.has-action.show::after { animation-duration: 6.4s; }
+.toast-act {
+  flex-shrink: 0; padding: 2px var(--s-2); background: none; border: 1px solid var(--border-h);
+  border-radius: var(--r-control); color: var(--text); font: 600 var(--fs-xs) var(--ui); cursor: pointer;
+}
+.toast-act:hover { background: var(--surface); }
+@media (prefers-reduced-motion: reduce) { .st-mem-row.leaving, .st-mem-acts, .st-skill-toggle .ico { transition: none; } .st-skill-steps { animation: none; } }
 .st-block { display: flex; flex-direction: column; gap: var(--s-2); }
 .st-block-label { font-size: var(--fs-sm); font-weight: 500; color: var(--text); padding: 0 var(--s-1); }
 .st-block-hint { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; padding: 0 var(--s-1); }
@@ -3184,7 +3221,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
   font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap;
 }
 .model-menu .mm-item:hover { background: transparent; }
-.model-menu .mm-item.cursor { background: var(--surface-2); color: var(--text); }
+.model-menu .mm-item.is-marked { background: var(--surface-2); color: var(--text); }
 .model-menu .mm-item .mm-tick { color: var(--text); width: 14px; flex: none; display: inline-flex; }
 .mm-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .mm-name, .mm-sub { overflow: hidden; text-overflow: ellipsis; }
@@ -3269,3 +3306,190 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 @media (max-width: 760px) {
   .mb-picks { grid-template-columns: 1fr; }
 }
+
+/* ===========================================================================
+   Dec 2026 polish pass. One block, at the end, so each rule below wins over the
+   older layers above it without touching them. Everything here is a fix for
+   something a review found on the rendered app; the note on each says what.
+   All motion is a CSS transition or animation, so the two reduce-motion rules
+   (the media query and :root[data-motion="reduce"]) switch it off with the rest.
+   =========================================================================== */
+
+/* -- Pressing a control should feel like pressing something. Almost nothing had
+   an :active state, so a click was confirmed only by whatever happened next.
+   Small controls dip in scale; wide rows darken instead, so no text shifts. */
+.icon-btn, .icon-action, .exec-btn, .msg-act-btn, .st-btn, .mb-btn, .btn-primary, .btn-ghost, .btn-danger,
+.cb-copy, .seg [role="radio"], .perm-btns button, .ask-row button, .jump-btn, .theme-tile {
+  transition-property: background, color, border-color, opacity, transform;
+  transition-duration: var(--t-fast); transition-timing-function: var(--ease);
+}
+.icon-btn:active, .icon-action:active, .exec-btn:active, .msg-act-btn:active, .st-btn:active, .mb-btn:active,
+.btn-primary:active, .btn-ghost:active, .btn-danger:active, .cb-copy:active, .perm-btns button:active,
+.ask-row button:active, .jump-btn:active { transform: scale(.96); }
+.icon-btn:disabled:active, .exec-btn:disabled:active, .st-btn:disabled:active, .mb-btn:disabled:active { transform: none; }
+.chat-item-j:active, .ctx-item:active, .header-menu-item:active, .mm-item:active, .slash-item:active,
+.sidebar-utility:active, .sidebar-new-chat:active, .st-tab:active, .proj-item-j:active, .search-result:active,
+.pal-item:active { background: var(--surface-2); }
+
+/* -- Menus arrive. Dialogs already eased in (modalIn) while every menu simply
+   appeared; one short rise for all of them. The slash menu opens upward from
+   the composer, so it comes from below. */
+@keyframes menuIn { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes menuInUp { from { opacity: 0; transform: translateY(4px); } }
+.ctx-menu:not(.hidden), .header-menu:not(.hidden), .model-menu:not(.hidden) { animation: menuIn var(--t-slow) var(--ease-out); }
+.slash-menu:not(.hidden) { animation: menuInUp var(--t-slow) var(--ease-out); }
+#app.empty-chat .slash-menu:not(.hidden) { animation-name: menuIn; }
+.restore-pill.open .restore-dropdown { animation: menuInUp var(--t-slow) var(--ease-out); }
+/* Sidebar groups and Settings panes snapped open; a short fade reads as one
+   thing being revealed rather than the page being redrawn. */
+@keyframes revealIn { from { opacity: 0; } }
+.st-pane:not([hidden]) { animation: revealIn var(--t-slow) var(--ease-out); }
+/* Send and Stop swap in the same spot. */
+.exec-btn:not(.hidden) { animation: revealIn var(--t-fast) var(--ease-out); }
+@keyframes nudge { 30% { transform: translateX(-3px); } 60% { transform: translateX(3px); } }
+.stop-btn.nudge { animation: nudge var(--t-slow) var(--ease); }
+
+/* -- The app-wide toast. Same component as the Models dialog's, pinned to the
+   window instead of a card. Above dialogs, because "Copied" can come from one. */
+/* Under the header, not at the bottom: down there it sat on the composer's edge. */
+.mb-toast.app-toast { position: fixed; top: calc(60px + var(--s-2)); bottom: auto; z-index: 1200; max-width: min(420px, calc(100vw - var(--s-6))); transform: translate(-50%, -8px); }
+.mb-toast.app-toast.show { transform: translate(-50%, 0); }
+
+/* -- Reply actions wait until the reply is finished. */
+.msg-row.assistant.live .msg-actions.reply { display: none; }
+.msg-row.assistant:not(.live) .msg-actions.reply { animation: revealIn var(--t-slow) var(--ease-out); }
+
+/* -- Notes that do belong to the turn ("Stopped.", an error) line up with the
+   reply text they follow instead of starting in the avatar gutter. */
+.j-thread > .note-row { padding-left: 42px; }
+
+/* -- Editing your message. It was a narrow monospace box with a green and a red
+   outline button: a different app, and colour used as decoration. Now it is the
+   message's own type at the message's own width, with the usual solid + ghost. */
+.msg-row.user.editing { align-items: stretch; }
+.msg-row.user.editing .bubble { width: 100%; max-width: 100%; padding: 0; background: transparent; border: 0; }
+.edit-area {
+  display: block; width: 100%; min-height: 44px; padding: var(--s-2) var(--s-3); resize: none;
+  background: var(--bg); border: 1px solid var(--border-h); border-radius: var(--r-control);
+  font: var(--fs-base)/var(--lh-body) var(--reading); color: var(--text);
+}
+.edit-area:focus { border-color: var(--accent); }
+.msg-row.user.editing .msg-actions { justify-content: flex-end; gap: var(--s-2); }
+.msg-act-btn.edit-save, .msg-act-btn.edit-cancel {
+  min-height: 32px; padding: 0 var(--s-3); border: 1px solid var(--border-h) !important;
+  border-radius: var(--r-control); font: 500 var(--fs-sm) var(--ui); color: var(--text) !important; gap: var(--s-1);
+}
+.msg-act-btn.edit-cancel { background: transparent; }
+.msg-act-btn.edit-cancel:hover { background: var(--surface) !important; }
+.msg-act-btn.edit-save { background: var(--accent); color: var(--on-accent) !important; border-color: var(--accent) !important; }
+.msg-act-btn.edit-save:hover { background: var(--text-2) !important; }
+
+/* -- Approval and question prompts. One solid button for the expected answer,
+   outlines for the rest, Deny last; 36px tall with the control radius. The
+   amber frame stays: here colour is the state ("this needs you"). */
+.perm-box .pq { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-2); }
+.pq-kicker { flex-basis: 100%; color: var(--warn); font-size: var(--fs-xs); font-weight: 500; }
+.pq-what { font-size: var(--fs-base); font-weight: 550; }
+.pq-sum { color: var(--text-2); font: var(--fs-sm) var(--code); overflow-wrap: anywhere; }
+.perm-box .pq-tool { margin-left: auto; color: var(--text-dim); background: transparent; font-size: var(--fs-xs); padding: 0; }
+.perm-btns { gap: var(--s-2); align-items: center; }
+.perm-btns button, .ask-row button {
+  display: inline-flex; align-items: center; gap: var(--s-2); min-height: 36px; padding: 0 var(--s-3);
+  border: 1px solid var(--border-h); border-radius: var(--r-control); cursor: pointer;
+  background: transparent; color: var(--text); font: 500 var(--fs-sm) var(--ui);
+}
+.perm-btns button:hover, .ask-row button:hover { background: var(--surface); }
+.perm-btns .yes, .ask-row button { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.perm-btns .yes:hover, .ask-row button:hover { background: var(--text-2); border-color: var(--text-2); }
+.ask-box .perm-btns .yes { background: transparent; color: var(--text); border-color: var(--border-h); }
+.ask-box .perm-btns .yes:hover { background: var(--surface); }
+.perm-btns .rule, .perm-btns .always { background: transparent; color: var(--text); border-color: var(--border-h); }
+.perm-btns .rule:hover, .perm-btns .always:hover { background: var(--surface); }
+.perm-btns .no { margin-left: auto; color: var(--text-2); border-color: var(--border); }
+.perm-btns kbd { border-color: currentColor; opacity: .7; font-size: var(--fs-xs); }
+.perm-btns button:focus-visible, .ask-row button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.perm-box.decided { border-color: var(--border); border-left-color: var(--border-h); background: transparent; }
+.perm-box.decided .pq { margin-bottom: var(--s-1); }
+.perm-decided { display: flex; align-items: center; gap: var(--s-1); color: var(--ok); font-size: var(--fs-sm); }
+.perm-decided.denied { color: var(--hot); }
+.ask-box .perm-decided { color: var(--text-2); }
+
+/* -- Slash menu rows are <button>s, and a button does not inherit the page font:
+   the descriptions were rendering in Arial. */
+.slash-item, .slash-item .slash-hint { font-family: var(--ui); }
+
+/* -- Header. The chat's title is a button to rename it; the menu's last row is
+   destructive and says so. */
+#conversationTitle { cursor: pointer; border-radius: var(--r-control); padding: var(--s-1) var(--s-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: background var(--t-fast) var(--ease); }
+#conversationTitle:hover { background: var(--surface); }
+.header-menu-sep { height: 1px; margin: var(--s-1) 0; background: var(--border); }
+.header-menu-item.danger strong, .header-menu-item.danger > .ico { color: var(--hot); }
+.header-menu-item[hidden] { display: none; }
+/* At tablet width the model name ran straight into the title. */
+@media (min-width: 601px) and (max-width: 900px) {
+  /* Three equal-ish columns centre the title on a wide window; here the left
+     group is wider than its third and overflowed onto the title. Let the sides
+     take what they need and the title have the rest. */
+  .hud-header { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .conversation-heading { padding-inline: var(--s-2); text-align: left; }
+}
+/* #mainContent takes focus from script (after opening a chat) so the next Tab
+   starts in the conversation. It is not a control, so it draws no ring. */
+.main-area:focus { outline: none; }
+
+/* -- Composer footer: the key hint (it had been display:none with nothing to
+   ever show it), and the message waiting to be sent after this reply. */
+.keyboard-hint.show { display: block; color: var(--text-dim); font-size: var(--fs-xs); }
+#app.empty-chat .keyboard-hint.show { display: block; }
+.queued-note {
+  grid-column: 1 / 3; grid-row: 1; justify-self: start; display: inline-flex; align-items: center; gap: var(--s-2);
+  max-width: 100%; min-width: 0; padding: 2px 2px 2px var(--s-2); border: 1px solid var(--border); border-radius: var(--r-control);
+  color: var(--text-2); font-size: var(--fs-xs); animation: menuInUp var(--t-slow) var(--ease-out);
+}
+.queued-note.hidden { display: none; }
+.queued-note .queued-label { flex: none; }
+.queued-note .queued-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.queued-note .icon-btn.sm { width: 24px; height: 24px; flex: none; }
+.queued-note .icon-btn.sm .ico { width: 12px; height: 12px; }
+.cmd-area:has(.queued-note:not(.hidden)) .cmd-footer { display: grid; }
+/* The queued line and the context meter share the left of the footer; while a
+   message is waiting, it is the more useful of the two. */
+.cmd-footer:has(.queued-note:not(.hidden)) .token-stats { display: none; }
+.icon-action.unavailable { opacity: .4; cursor: not-allowed; }
+
+/* -- Sidebar: an empty project offers the next step, and the project picker's
+   rows look like the rest of the menus (the focused row was a solid grey slab
+   with dim text on it). */
+.empty-hint .empty-action {
+  margin-left: var(--s-1); padding: 0; border: 0; background: none; cursor: pointer;
+  color: var(--text); font: inherit; text-decoration: underline; text-underline-offset: 2px;
+}
+.empty-hint .empty-action:hover { color: var(--text-2); }
+.proj-item-j { background: transparent; color: var(--text); border-radius: var(--r-control); padding: 0 var(--s-2); gap: var(--s-2); font-size: var(--fs-sm); }
+.proj-item-j:hover, .proj-item-j:focus-visible { background: var(--surface); color: var(--text); }
+.proj-item-j:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.proj-item-j .proj-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proj-item-j .proj-here { color: var(--text-2); }
+
+/* -- Settings: an error sits under the field it is about; the workspace path
+   can be copied; and on a narrow window the tab strip shows it scrolls. */
+.st-field-error { display: block; margin-top: var(--s-1); color: var(--hot); font-size: var(--fs-xs); }
+.st-input[aria-invalid="true"] { border-color: var(--hot); }
+.st-value-row { display: inline-flex; align-items: center; gap: var(--s-2); min-width: 0; max-width: 60%; }
+.st-value-row .st-value { max-width: none; min-width: 0; }
+.st-value-row .st-btn { flex: none; display: inline-flex; align-items: center; gap: var(--s-1); }
+.st-value-row .st-btn[hidden] { display: none; }
+@media (max-width: 760px) {
+  .st-tabs { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent); padding-right: var(--s-5); }
+}
+
+/* -- Models dialog. Capability chips are facts, not states, so they are neutral;
+   green, amber and red stay for "Runs well / Runs slowly / Too big", which are.
+   The sort menu and the search field's clear button were the browser's own. */
+.mb-cap-vision, .mb-cap-tools, .mb-cap-thinking { color: var(--text-2); border-color: var(--border); }
+.mb-sort {
+  -webkit-appearance: none; appearance: none; padding-right: var(--s-6); cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-2) 50%), linear-gradient(135deg, var(--text-2) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 50%, calc(100% - 10px) 50%; background-size: 5px 5px, 5px 5px; background-repeat: no-repeat;
+}
+.mb-search input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; display: none; }
