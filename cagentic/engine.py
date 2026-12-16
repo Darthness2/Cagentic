@@ -20,7 +20,14 @@ from .config import set_model_capability
 from .learn import Learner
 from .learn import enabled as learn_enabled
 from .ollama_client import OllamaClient, OllamaError, ToolsUnsupportedError
-from .permissions import CONCURRENT_SAFE, Resolver, auto_deny_resolver, can_use_tool
+from .permissions import (
+    CONCURRENT_SAFE,
+    FETCH_TOOLS,
+    Resolver,
+    auto_deny_resolver,
+    can_use_tool,
+    fetch_is_novel,
+)
 from .services.compact import (
     BOUNDARY_MARKER,
     SUMMARY_MARKER,
@@ -825,7 +832,7 @@ def normalize_messages_for_api(messages: list[dict]) -> list[dict]:
     return out
 
 
-def _call_is_concurrent_safe(call) -> bool:
+def _call_is_concurrent_safe(call, messages: list | None = None) -> bool:
     """Whether this specific call can share the pool with its neighbours.
 
     Usually a property of the tool name alone. `agent_call` is the exception:
@@ -834,6 +841,11 @@ def _call_is_concurrent_safe(call) -> bool:
     unrestricted one inherits the parent's write access and must stay serial.
     """
     name, args = call[0], call[1]
+    if name in FETCH_TOOLS and isinstance(args, dict) and fetch_is_novel(args, messages):
+        # This one is going to ask, and approval prompts are answered one at a
+        # time: the terminal has one stdin, and a prompt raised from a pool
+        # thread would race its neighbours for it.
+        return False
     if name in CONCURRENT_SAFE:
         return True
     if name == "agent_call" and isinstance(args, dict):
@@ -884,10 +896,11 @@ class StreamingToolExecutor:
         i = 0
         n = len(calls)
         while i < n:
-            if _call_is_concurrent_safe(calls[i]):
+            history = getattr(self.engine, "messages", None)
+            if _call_is_concurrent_safe(calls[i], history):
                 # Gather the maximal adjacent run of concurrent-safe calls.
                 j = i
-                while j < n and _call_is_concurrent_safe(calls[j]):
+                while j < n and _call_is_concurrent_safe(calls[j], history):
                     j += 1
                 group = calls[i:j]
                 if len(group) > 1:
@@ -957,7 +970,13 @@ class StreamingToolExecutor:
             )
             return
 
-        allowed, reason = can_use_tool(name, args, self.state, self.resolver)
+        allowed, reason = can_use_tool(
+            name,
+            args,
+            self.state,
+            self.resolver,
+            messages=getattr(self.engine, "messages", None),
+        )
         if not allowed:
             err = f"ERROR: permission denied ({reason})"
             yield Message("tool_denied", {"id": tid, "name": name, "reason": reason}, task_id=tid)

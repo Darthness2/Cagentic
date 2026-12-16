@@ -81,6 +81,33 @@ function fmtCost(v){
 // anything else (javascript:, data:text/html, etc.) is dropped to '#'.
 function safeUrl(u){ u=(u||'').trim(); return /^https?:\/\//i.test(u)?u:'#'; }
 function safeImgUrl(u){ u=(u||'').trim(); return (/^https?:\/\//i.test(u)||/^data:image\//i.test(u))?u:''; }
+// A remote image in a reply loads only when the person asks for it. Loading it
+// is a request to whatever host the model named, and a model that has read an
+// attacker's page can be told to put what it saw into that address — the
+// fetch would leak it with nobody asked (Dec 2026 checklist audit, gap 1).
+// data: images never leave the computer, so they still show at once.
+// `alt` arrives already escaped.
+function gatedImgHTML(url, alt, cls){
+  const safe=safeImgUrl(url);
+  if(!safe) return alt;
+  if(/^data:image\//i.test(safe)) return '<img class="'+cls+'" src="'+esc(safe)+'" alt="'+alt+'" loading="lazy">';
+  let host='';
+  try{ host=new URL(safe).hostname; }catch(_){ return alt; }
+  return '<button type="button" class="img-gate" data-src="'+esc(safe)+'" data-cls="'+esc(cls)+'" data-alt="'+alt+'">'+
+    '<svg class="ico sm" aria-hidden="true"><use href="#i-image"/></svg>'+
+    '<span>Show image from <strong>'+esc(host)+'</strong></span></button>';
+}
+document.addEventListener('click',e=>{
+  const gate=e.target.closest&&e.target.closest('.img-gate');
+  if(!gate) return;
+  const img=document.createElement('img');
+  img.className=gate.dataset.cls||'md-img';
+  img.alt=gate.dataset.alt||'';
+  // An inline onerror= would be dead under the page's CSP (script-src 'self').
+  img.addEventListener('error',()=>{ img.replaceWith(document.createTextNode(img.alt||'Image could not load')); });
+  img.src=gate.dataset.src;
+  gate.replaceWith(img);
+});
 // ---- SYNTAX HIGHLIGHTING ----------------------------------------------------
 // Self-contained on purpose: the gateway ships its own assets with no build
 // step and a strict same-origin posture, so pulling in highlight.js from a CDN
@@ -190,8 +217,7 @@ function _inline(s){
   // Images before links — otherwise the link rule eats the ](…) and leaves a
   // stray "!". safeImgUrl drops anything that isn't http(s) or a data:image.
   s=s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g,(m,alt,u)=>{
-    const safe=safeImgUrl(u.replace(/&amp;/g,'&'));
-    return safe?'<img class="md-img" src="'+esc(safe)+'" alt="'+alt+'" loading="lazy">':alt;
+    return gatedImgHTML(u.replace(/&amp;/g,'&'),alt,'md-img');
   });
   s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
     (m,t,u)=>'<a href="'+esc(safeUrl(u.replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">'+t+'</a>');
@@ -602,7 +628,7 @@ function buildPanelInner(p){
         '</tr></thead><tbody>'+(p.rows||[]).map(r=>'<tr>'+r.map(c=>'<td>'+esc(String(c))+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
       break;
     case 'image':
-      inner='<div class="vp-image"><img src="'+esc(safeImgUrl(p.url||''))+'" alt="'+esc(p.alt||p.caption||p.title||'Generated output')+'" onerror="this.style.display=\'none\'"/>'+
+      inner='<div class="vp-image">'+gatedImgHTML(p.url||'',esc(p.alt||p.caption||p.title||'Generated output'),'vp-img')+
         (p.caption?'<div class="cap">'+esc(p.caption)+'</div>':'')+'</div>';
       break;
     case 'web':
@@ -2001,6 +2027,7 @@ function showPermission(d){
   const facts=[];
   if(d.sandbox) facts.push({text:d.sandbox, warn:/unconfined/.test(d.sandbox)});
   if(d.network) facts.push({text:'requests network access', warn:true});
+  if(d.note) facts.push({text:d.note, warn:true});
   if(facts.length){
     const row=document.createElement('div'); row.className='perm-facts';
     facts.forEach(f=>{

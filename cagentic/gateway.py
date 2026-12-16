@@ -701,6 +701,12 @@ class Gateway:
                     " · network allowed" if net else " · no network"
                 )
             payload["network"] = bool(args.get("network"))
+        from .permissions import FETCH_TOOLS, NOVEL_FETCH_NOTE
+
+        if name in FETCH_TOOLS:
+            # It only reaches the prompt when the address is new (see
+            # permissions.fetch_is_novel), so say why it is being asked.
+            payload["note"] = NOVEL_FETCH_NOTE
         # A plain-words name for the prompt's heading ("Run a command"); `tool`
         # stays as it was, because the extension reads it.
         from .tool_labels import permission_label
