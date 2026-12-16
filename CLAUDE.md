@@ -146,7 +146,10 @@ Every tool call passes `permissions.can_use_tool()`: per-tool cache → plan mod
 variable until the browser answers, `auto_deny_resolver` is the headless default
 (and what sub-agents get). `READ_ONLY` doubles as `CONCURRENT_SAFE`: the executor
 parallelizes only *adjacent* runs of concurrent-safe calls so the model's
-intended ordering survives.
+intended ordering survives. One exception to "read-only never asks":
+`web_fetch` to an address that no user or tool message showed, once anything
+has been read, asks (`permissions.fetch_is_novel`), because a composed URL can
+carry what the model read out of the machine. Such a call also runs serially.
 
 Because the terminal resolver identifies "the engine that owns the tty", a tool
 that needs stdin (`ask_user_question`) must check for it — the gateway's engine
@@ -233,14 +236,17 @@ namespace (`os_goals`, `os_events`, …).
 Mind the import graph, which has bitten this repo:
 
 ```
-config.py            (bottom — imports nothing from the package)
+secret_store.py      (leaf — DPAPI sealing; imports nothing from the package)
+config.py            (bottom — imports only secret_store)
   └── storage.py     (imports config_dir)
         └── everything else
 fmt.py               (leaf — imports nothing; safe from any layer)
 ```
 
 `config.py` must never import `storage`, or `import cagentic` dies with a
-circular import. Shared display helpers (`fmt_duration`, `fmt_ago`,
+circular import. Its one package import is `secret_store`, which seals
+secret-named config values with DPAPI on Windows at save and opens them at
+load, so the rest of the program only ever sees plain values. Shared display helpers (`fmt_duration`, `fmt_ago`,
 `status_mark`) live in `fmt.py` for exactly that reason.
 
 ### Per-project config
@@ -322,8 +328,11 @@ group.
 switch directories, so this is a real boundary). `browser.py` runs an HTTP server
 bound to `127.0.0.1` that the unpacked `extension/` long-polls; reads are
 unprompted, anything that acts goes through the permission gate. The gateway
-additionally requires a per-process token plus Host/Origin checks on `/api/*`,
-and LAN exposure is opt-in (`gateway.lan` + `gateway.token`).
+additionally requires a per-process token plus Host/Origin checks on `/api/*`.
+Paired devices each hold their own token (`paired_devices.py`, stored as a
+SHA-256 only) so one can be removed alone. LAN exposure is plain HTTP, so the
+app no longer offers to turn it on (`gateway.LAN_PAUSED`); a hand-set
+`gateway.lan` still works until TLS arrives with the phone app.
 `discovery.py` is a hand-rolled mDNS *responder* only (IPv4, `_cagentic._tcp.local.`)
 so a LAN client can find the gateway (it was built for the shelved iOS app, and runs only
 in LAN mode); it never browses.
@@ -387,6 +396,9 @@ before when only one of them did.
   tolerate an un-unlinkable SQLite file on Windows.
 - No network in tests: providers, the gateway and MCP are exercised against
   fakes. A test that needs Ollama running is a broken test.
+- `tests/e2e/` drives the web UI in a real browser (Playwright) against a
+  scripted fake model. It skips when Playwright isn't installed; CI's `e2e` job
+  installs it. Set `CAGENTIC_E2E_CHROMIUM` to reuse a local Chromium binary.
 - `tests/test_polish.py` and the gateway command-matrix tests exist to catch
   half-finished features (a command in one catalog but not the other). If one of
   them fails, the fix is almost never to edit the test.

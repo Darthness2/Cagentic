@@ -43,7 +43,9 @@ a rollback is a new, higher version carrying the old code, never a re-tag.
    ones on the bad build, updates to it.
 3. **Someone who can't wait** can reinstall the previous version by hand: every release keeps
    its `Cagentic-Setup-<version>.exe`, and running an older installer over a newer install is
-   allowed. Their data folder is untouched either way. The app will offer the fixed version
+   allowed. Their data folder is untouched either way, with one catch: versions before the
+   DPAPI change (0.5.0 and older) can't open API keys a newer version sealed on Windows, so
+   after going back that far they re-enter their keys in Settings. The app will offer the fixed version
    from step 2 once it exists.
 
 Never delete the bad release's assets: an app mid-download would fail its size and SHA-256

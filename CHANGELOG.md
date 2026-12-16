@@ -4,6 +4,34 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+### Security and data — fixes from the 50-point checklist audit
+
+- **A composed web address asks first.** Once the assistant has read a page or
+  file, fetching an address that nobody showed it (you, a search result, a
+  link) asks for approval, because the address itself can carry what it read
+  out of the machine. Remote images in replies load only when you click them,
+  for the same reason.
+- **Each paired device has its own key**, stored only as a hash, with a list
+  and *Remove* in Settings > Devices. One guesser can no longer burn a pairing
+  window for everyone.
+- **Wi-Fi pairing is paused.** Those connections aren't encrypted, so the app,
+  `/token` and the setup wizard no longer offer to turn network access on; it
+  returns, encrypted, with the phone app. A hand-set `gateway.lan` still works
+  and Settings says it isn't encrypted.
+- **API keys and connector passwords are sealed with DPAPI on Windows**, so a
+  copied config folder carries no usable keys. Older plain values still load.
+- **Daily backups** of the database (last 7), **Export everything** and
+  **Erase all data** in Settings > Data; uninstalling on Windows asks whether
+  to delete the data folder.
+- **Dependencies are scanned**: Dependabot, a `pip-audit` CI job that gates
+  publishing, a pinned build set for the Windows installer, and workflow
+  actions pinned to commits.
+- **The web UI is tested in a real browser** in CI.
+- README gains a Privacy section listing what leaves the computer and when;
+  the release guide gains rollback steps.
+
 ## 0.5.0 — 2026-12-16
 
 0.4 was skipped: this release goes straight from 0.3.0 to 0.5.0.
