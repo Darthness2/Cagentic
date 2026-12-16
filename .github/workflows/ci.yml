@@ -1,8 +1,16 @@
 name: CI
 
+# Push runs only for main and release tags; a PR branch is tested once, by its
+# pull_request run. Both used to fire for every push to a PR branch, so each
+# commit queued two of every job — and macOS runners are scarce enough that the
+# doubled demand left jobs cancelled as "not acquired by a runner" (PR 26,
+# Dec 2026), red checks with nothing wrong in the code.
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   # Lint and types are platform- and version-independent, so they run once
@@ -31,6 +39,8 @@ jobs:
   test:
     name: ${{ matrix.os }} · py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
+    # The suite takes a few minutes; a job past this is hung, not slow.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
