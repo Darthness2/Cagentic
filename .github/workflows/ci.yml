@@ -19,8 +19,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -28,6 +28,26 @@ jobs:
       - run: python -m ruff format --check cagentic tests
       - run: python -m ruff check cagentic tests
       - run: python -m mypy cagentic
+
+  # Known-vulnerability check (Dec 2026 checklist audit, gap 5): the installed
+  # runtime + dev environment, and the pinned set the Windows installer is built
+  # from. Dependabot proposes the bumps; this is what turns a published advisory
+  # into a red check before the next release rather than after.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e '.[dev]' pip-audit
+      - name: Audit the installed environment
+        run: python -m pip_audit --skip-editable --progress-spinner off
+      - name: Audit the Windows build pins
+        run: >
+          python -m pip_audit --progress-spinner off --no-deps --disable-pip
+          -r packaging/windows/requirements-build.txt
 
   # The suite runs across the versions and platforms the package actually
   # claims. It used to be ubuntu + 3.12 alone, while pyproject advertised 3.9+
@@ -53,13 +73,31 @@ jobs:
           - os: ubuntu-latest
             python: "3.10"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
           cache: pip
       - run: python -m pip install -e '.[dev]'
       - run: python -m pytest -q
+
+  # The web UI in a real browser against a fake model (tests/e2e): page load, a
+  # streamed reply, an approval, a gated image. Everything else tests the Python
+  # only, so a broken element id or script error used to pass CI (Dec 2026
+  # checklist audit, gap 11). Linux only: the page is the same everywhere, and
+  # the desktop window's own self-test runs in desktop.yml.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e '.[dev]' playwright==1.66.0
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m pytest -q tests/e2e
 
   # Publishing is gated on a v* tag and on the whole matrix being green, so a
   # tag can never ship something the tests have not seen. Uses PyPI's trusted
@@ -72,14 +110,14 @@ jobs:
   # is configured.
   publish:
     if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_PYPI == 'true'
-    needs: [lint, test]
+    needs: [lint, test, audit, e2e]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: python -m pip install build
@@ -95,4 +133,4 @@ jobs:
             echo "tag $tag != cagentic.__version__ $pkg" >&2
             exit 1
           fi
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

@@ -145,6 +145,71 @@ def _self_managed_ok(name: str, args: dict, state: AppState) -> bool:
     return False
 
 
+# Fetching a web address is "read-only" for the user's files, but a URL is also
+# a way *out*: a page or file the model has read can tell it to put what it
+# just saw into a query string and fetch it, and nobody is asked (the Dec 2026
+# checklist audit, gap 1). So web_fetch stays silent only for an address that is
+# already in the conversation — typed or pasted by the user, or shown by a tool
+# (a search result, a link on a fetched page) — or while nothing has been read
+# yet. An address the model composed after reading something is new text that
+# can carry data, and that one asks. The secret it would leak can't already be
+# part of an address the conversation showed it before it was read.
+FETCH_TOOLS: frozenset[str] = frozenset({"web_fetch"})
+NOVEL_FETCH_NOTE = (
+    "The model wrote this address itself after reading something. "
+    "Check it doesn't carry anything private."
+)
+
+
+def _message_text(message: object) -> str:
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+            elif isinstance(part, str):
+                parts.append(part)
+        return "\n".join(parts)
+    return ""
+
+
+def _normalize_url(url: str) -> str:
+    return url.strip().rstrip("/")
+
+
+def fetch_is_novel(args: dict, messages: list | None) -> bool:
+    """True when a web_fetch should ask because its address is new text.
+
+    `messages` is the engine's conversation. Only user and tool messages count
+    as sources: an assistant message is the model's own writing, and that is
+    exactly where a composed exfiltration URL would first appear.
+    """
+    if not messages:
+        return False
+    url = _normalize_url(str(args.get("url") or ""))
+    if not url:
+        return False
+    read_something = False
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "tool":
+            read_something = True
+        if role not in ("user", "tool"):
+            continue
+        if url in _message_text(message):
+            return False
+    # Nothing has been read yet, so nothing in the context came from anyone but
+    # the user and the system prompt: there is nothing for a URL to smuggle.
+    return read_something
+
+
 # Resolver: (tool_name, args, state) -> 'yes' | 'always' | 'no' | 'never'
 Resolver = Callable[[str, dict, AppState], str]
 
@@ -433,8 +498,14 @@ def can_use_tool(
     args: dict,
     state: AppState,
     resolver: Resolver = auto_deny_resolver,
+    messages: list | None = None,
 ) -> tuple[bool, str]:
-    """Returns (allowed, reason)."""
+    """Returns (allowed, reason).
+
+    `messages` is the conversation so far, when the caller has one; it only
+    decides whether a web_fetch is to an address the conversation already
+    showed (see fetch_is_novel).
+    """
     # Before any permission question: is this tool even available to this agent?
     # A group the caller does not have is not a thing to approve or deny, it is
     # a thing that does not exist for them.
@@ -476,7 +547,8 @@ def can_use_tool(
     # everything" is the deliberate opt-out, for watching exactly what a model
     # touches. It sits above the allow rules so a standing approval cannot quietly
     # switch it back off, the same way plan mode does.
-    if name in READ_ONLY and not getattr(state, "ask_all", False):
+    novel_fetch = name in FETCH_TOOLS and fetch_is_novel(args, messages)
+    if name in READ_ONLY and not getattr(state, "ask_all", False) and not novel_fetch:
         return True, "read-only tool"
 
     if (
@@ -571,6 +643,16 @@ def suggest_rule(name: str, args: dict) -> str:
     if name == "mcp_call":
         server = str(args.get("server") or "").strip()
         return f"mcp_call({server}/*)" if server else ""
+    if name in FETCH_TOOLS:
+        from urllib.parse import urlparse
+
+        try:
+            parsed = urlparse(str(args.get("url") or ""))
+        except ValueError:
+            return ""
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            return f"{name}({parsed.scheme}://{parsed.hostname}/*)"
+        return ""
     if name in EDIT_TOOLS or name == "read_file":
         path = args.get("path")
         if isinstance(path, str) and path:
@@ -631,6 +713,9 @@ def terminal_resolver(name: str, args: dict, state: AppState) -> str:
     elif name == "exit_plan_mode":
         action = "Approve this plan and start making changes"
         detail = ""
+    elif name in FETCH_TOOLS:
+        action = "Fetch a web address that isn't in this chat"
+        detail = args.get("url", "")
 
     print()
     ui.heading("Approval required")
@@ -656,6 +741,8 @@ def terminal_resolver(name: str, args: dict, state: AppState) -> str:
     if detail:
         ui.field("target", detail)
     ui.field("workspace", ui._short_path(str(state.workspace)))
+    if name in FETCH_TOOLS:
+        ui.meta(NOVEL_FETCH_NOTE)
     print()
     ui.meta(f"Enter or n deny · y allow once · a always allow {name}")
     rule = suggest_rule(name, args)

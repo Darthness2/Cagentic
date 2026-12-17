@@ -871,6 +871,17 @@ body {
 .vp-table { width: 100%; border-collapse: collapse; font-size: var(--fs-xs); }
 .vp-table th { color: var(--accent); text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border); }
 .vp-table td { color: var(--text); padding: 4px 6px; border-bottom: 1px solid var(--surface); }
+/* A remote image waits for a click (app.js gatedImgHTML): loading it is a request
+   to a host the model chose. Quiet, like a link, so a reply with three images
+   doesn't turn into three buttons shouting. */
+.img-gate {
+  display: inline-flex; align-items: center; gap: 8px; margin: 8px 0;
+  padding: 7px 12px; border: 1px dashed var(--border); border-radius: var(--r-card);
+  background: transparent; color: var(--text-2); font: inherit; font-size: var(--fs-sm); cursor: pointer;
+}
+.img-gate:hover { color: var(--text); border-color: var(--text-2); }
+.img-gate:focus-visible { outline: 2px solid var(--focus, var(--text)); outline-offset: 2px; }
+.img-gate strong { font-weight: 600; color: var(--text); }
 .vp-image img { width: 100%; border: 1px solid var(--border); display: block; }
 .vp-image .cap { font-size: var(--fs-xs); color: var(--text-2); margin-top: 6px; }
 .vp-web-item { padding: 7px 0; border-bottom: 1px solid var(--surface); }

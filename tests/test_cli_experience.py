@@ -1571,10 +1571,19 @@ def test_terminal_token_never_starts_a_gateway_of_its_own(tmp_path, monkeypatch,
     assert "desktop app isn't running" in out
 
 
-def test_terminal_token_pins_a_token_and_asks_for_a_restart(tmp_path, monkeypatch, capsys):
+def test_terminal_token_no_longer_turns_network_access_on(tmp_path, monkeypatch, capsys):
+    """Plain HTTP over Wi-Fi exposes the key (audit gap 3), so /token says so."""
     cfg: dict = {}
     calls = _run_token(tmp_path, monkeypatch, cfg, (None, "stale-token"))
-    assert cfg["gateway"]["lan"] is True
+    assert not (cfg.get("gateway") or {}).get("lan")
+    assert calls == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert "paused" in out
+
+
+def test_terminal_token_pins_a_token_and_asks_for_a_restart(tmp_path, monkeypatch, capsys):
+    cfg: dict = {"gateway": {"lan": True}}
+    calls = _run_token(tmp_path, monkeypatch, cfg, (None, "stale-token"))
     assert cfg["gateway"]["token"]
     assert calls and calls[0][1] == cfg["gateway"]["token"]
     out = " ".join(capsys.readouterr().out.split())

@@ -2,7 +2,7 @@
 
 Your local personal AI assistant — a terminal companion like Claude or ChatGPT, but powered by [Ollama](https://ollama.com) running on your own machine. Everything stays local.
 
-Cagentic **remembers things about you** across sessions, keeps a persistent reminder list, searches the web, edits files, runs shell commands, and bridges out to external services like Notion, Google Drive, and Slack through MCP (Model Context Protocol) servers. It's the friend who keeps your calendar straight and remembers the small things — and it never sends your data to someone else's cloud.
+Cagentic **remembers things about you** across sessions, keeps a persistent reminder list, searches the web, edits files, runs shell commands, and bridges out to external services like Notion, Google Drive, and Slack through MCP (Model Context Protocol) servers. It's the friend who keeps your calendar straight and remembers the small things. Your chats, memories and files stay on your computer; what does go out, and when, is listed under [Privacy](#privacy).
 
 ## What it can do
 
@@ -140,7 +140,7 @@ doesn't carry that signature. Releasing is in
 To build the Windows app yourself:
 
 ```bash
-python -m pip install -e ".[desktop]" pyinstaller
+python -m pip install -c packaging/windows/requirements-build.txt -e ".[desktop]" pyinstaller
 python packaging/windows/build.py   # dist/Cagentic/, a portable zip, and the installer if Inno Setup is installed
 ```
 
@@ -553,6 +553,33 @@ cagentic --logout openai
 Keys are stored in `~/.config/cagentic/config.json` (chmod 600). In an active
 session, `/login openai`, `/login anthropic`, and `/logout <service>` provide
 the same controls. You can also use `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
+
+## Privacy
+
+Cagentic has no account, no server of its own and no telemetry. Everything it
+keeps — chats, memories, skills, notes, goals, calendar, inbox, tasks and
+settings — is in `~/.config/cagentic/` on your computer, with a rolling copy of
+the last 7 days in `backups/`. On Windows, API keys and connector passwords are
+sealed to your Windows account (DPAPI); on macOS and Linux they are in files
+only your user can read.
+
+Something leaves your computer only in these cases:
+
+| When | What is sent | To |
+|---|---|---|
+| You pick an OpenAI or Anthropic model (or another OpenAI-compatible address) | The conversation, including files and pages the assistant read for it | That provider |
+| The assistant searches the web | The search words | DuckDuckGo (Bing as a fallback) |
+| The assistant opens a page, or you load an image in a reply | An ordinary request for that address | That site |
+| You browse or download models | Your search words; the download itself | Hugging Face, Ollama |
+| The desktop app checks for updates (on start and every 6 hours) | A request for the release list, no identifiers | GitHub |
+| You connect a calendar, email account, GitHub or an MCP server | What that connection needs | The service you connected |
+
+With a local Ollama model and none of the above, nothing leaves the machine.
+
+**Your data, your call.** Settings → Data → *Export everything* saves all of it
+as one JSON file (passwords and keys left out). *Erase all data* removes it from
+this computer and keeps only your settings. Uninstalling on Windows asks whether
+to delete the data folder too.
 
 ## Support & Licensing
 

@@ -81,6 +81,33 @@ function fmtCost(v){
 // anything else (javascript:, data:text/html, etc.) is dropped to '#'.
 function safeUrl(u){ u=(u||'').trim(); return /^https?:\/\//i.test(u)?u:'#'; }
 function safeImgUrl(u){ u=(u||'').trim(); return (/^https?:\/\//i.test(u)||/^data:image\//i.test(u))?u:''; }
+// A remote image in a reply loads only when the person asks for it. Loading it
+// is a request to whatever host the model named, and a model that has read an
+// attacker's page can be told to put what it saw into that address — the
+// fetch would leak it with nobody asked (Dec 2026 checklist audit, gap 1).
+// data: images never leave the computer, so they still show at once.
+// `alt` arrives already escaped.
+function gatedImgHTML(url, alt, cls){
+  const safe=safeImgUrl(url);
+  if(!safe) return alt;
+  if(/^data:image\//i.test(safe)) return '<img class="'+cls+'" src="'+esc(safe)+'" alt="'+alt+'" loading="lazy">';
+  let host='';
+  try{ host=new URL(safe).hostname; }catch(_){ return alt; }
+  return '<button type="button" class="img-gate" data-src="'+esc(safe)+'" data-cls="'+esc(cls)+'" data-alt="'+alt+'">'+
+    '<svg class="ico sm" aria-hidden="true"><use href="#i-image"/></svg>'+
+    '<span>Show image from <strong>'+esc(host)+'</strong></span></button>';
+}
+document.addEventListener('click',e=>{
+  const gate=e.target.closest&&e.target.closest('.img-gate');
+  if(!gate) return;
+  const img=document.createElement('img');
+  img.className=gate.dataset.cls||'md-img';
+  img.alt=gate.dataset.alt||'';
+  // An inline onerror= would be dead under the page's CSP (script-src 'self').
+  img.addEventListener('error',()=>{ img.replaceWith(document.createTextNode(img.alt||'Image could not load')); });
+  img.src=gate.dataset.src;
+  gate.replaceWith(img);
+});
 // ---- SYNTAX HIGHLIGHTING ----------------------------------------------------
 // Self-contained on purpose: the gateway ships its own assets with no build
 // step and a strict same-origin posture, so pulling in highlight.js from a CDN
@@ -190,8 +217,7 @@ function _inline(s){
   // Images before links — otherwise the link rule eats the ](…) and leaves a
   // stray "!". safeImgUrl drops anything that isn't http(s) or a data:image.
   s=s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g,(m,alt,u)=>{
-    const safe=safeImgUrl(u.replace(/&amp;/g,'&'));
-    return safe?'<img class="md-img" src="'+esc(safe)+'" alt="'+alt+'" loading="lazy">':alt;
+    return gatedImgHTML(u.replace(/&amp;/g,'&'),alt,'md-img');
   });
   s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
     (m,t,u)=>'<a href="'+esc(safeUrl(u.replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">'+t+'</a>');
@@ -602,7 +628,7 @@ function buildPanelInner(p){
         '</tr></thead><tbody>'+(p.rows||[]).map(r=>'<tr>'+r.map(c=>'<td>'+esc(String(c))+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
       break;
     case 'image':
-      inner='<div class="vp-image"><img src="'+esc(safeImgUrl(p.url||''))+'" alt="'+esc(p.alt||p.caption||p.title||'Generated output')+'" onerror="this.style.display=\'none\'"/>'+
+      inner='<div class="vp-image">'+gatedImgHTML(p.url||'',esc(p.alt||p.caption||p.title||'Generated output'),'vp-img')+
         (p.caption?'<div class="cap">'+esc(p.caption)+'</div>':'')+'</div>';
       break;
     case 'web':
@@ -2001,6 +2027,7 @@ function showPermission(d){
   const facts=[];
   if(d.sandbox) facts.push({text:d.sandbox, warn:/unconfined/.test(d.sandbox)});
   if(d.network) facts.push({text:'requests network access', warn:true});
+  if(d.note) facts.push({text:d.note, warn:true});
   if(facts.length){
     const row=document.createElement('div'); row.className='perm-facts';
     facts.forEach(f=>{
@@ -3879,18 +3906,21 @@ function stFill(){
   $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
   $('#stWorkspaceCopy').hidden=!s.workspace;
   $('#stVersion').textContent=s.version||'--';
-  // Network access is read once, when the app starts listening.
+  // Network access is read once, when the app starts listening. The app no
+  // longer offers to turn it on (it isn't encrypted), so the group shows only
+  // while it is on or still listening, which is someone's hand-set config.
+  $('#stLanGroup').hidden=!(s.lan||s.lan_active);
   const pending=!!s.lan!==!!s.lan_active;
   $('#stLanHint').textContent=pending
-    ? 'Quit and reopen Cagentic to '+(s.lan?'start':'stop')+' listening on your network.'
-    : 'Lets a phone on the same Wi-Fi reach Cagentic. Every device still has to pair with a code.';
-  $('#stLanHint').classList.toggle('pending',pending);
+    ? 'Quit and reopen Cagentic to stop listening on your network.'
+    : 'Not encrypted: anyone on the same Wi-Fi could read the key. Turn this off unless you need it.';
   $('#stLanAddressRow').hidden=!s.lan_active;
   $('#stLanAddress').textContent=s.lan_url||'';
   $('#stPairBtn').disabled=!s.lan_active;
   if(!_stPairTimer) $('#stPairHint').textContent=s.lan_active
     ? 'Shows a one-time code to enter on the device.'
     : 'Turn on network access above and restart Cagentic first.';
+  stLoadDevices();
   stRenderProviders(); stRenderToolGroups(); stRenderMemory();
 }
 function stPromptCount(){
@@ -4130,6 +4160,29 @@ $('#stExport').onclick=async()=>{
   }catch(e){ stStatus(e.message||'The export could not be made.',true); }
   btn.disabled=false;
 };
+$('#stExportAll').onclick=async()=>{
+  const btn=$('#stExportAll'); btn.disabled=true;
+  try{
+    const data=await api('/api/export/everything');
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+    a.download='cagentic-everything-'+new Date().toISOString().slice(0,10)+'.json';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+    stStatus('Exported everything');
+  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  btn.disabled=false;
+};
+$('#stEraseAll').onclick=()=>{
+  showConfirm('Every chat, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
+    try{
+      const r=await api('/api/data/erase',{confirm:true}), current=requireCurrent(r);
+      state.chats=r.chats||[]; state.projects=r.projects||[];
+      _memData=null; _devices=[];
+      clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
+      stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
+    }catch(e){ stStatus(e.message||'The data could not be erased.',true); }
+  },{title:'Erase all Cagentic data?',ok:'Erase everything'});
+};
 $('#stDeleteAll').onclick=()=>{
   const n=state.chats.length;
   showConfirm('Projects are kept, but every conversation is removed from this computer. This can\u2019t be undone.',async()=>{
@@ -4140,6 +4193,42 @@ $('#stDeleteAll').onclick=()=>{
       stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
     }catch(e){ stStatus(e.message||'The chats could not be deleted.',true); }
   },{title:'Delete all '+n+' chat'+(n===1?'':'s')+'?',ok:'Delete all chats'});
+};
+
+// ---- PAIRED DEVICES (Settings > Devices) ----------------------------------------
+// Each paired device holds a key of its own, so one can be signed out without
+// touching the others (paired_devices.py).
+let _devices=null;
+async function stLoadDevices(){
+  try{ _devices=(await api('/api/devices')).devices||[]; }catch(e){ _devices=_devices||[]; }
+  stRenderDevices();
+}
+function stRenderDevices(){
+  const list=$('#stDevices'); if(!list) return;
+  const all=_devices||[];
+  $('#stDevicesRemoveAll').hidden=all.length<2;
+  list.innerHTML=all.length?all.map(d=>
+    '<div class="st-mem-row" data-id="'+esc(d.id)+'"><div class="st-mem-text"><span>'+esc(d.name)+'</span>'+
+    '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
+    '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="remove" aria-label="Remove '+esc(d.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
+  ).join(''):'<div class="st-mem-empty">No devices are paired with this computer.</div>';
+}
+$('#stDevices').addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-act="remove"]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
+  const d=(_devices||[]).find(x=>x.id===row.dataset.id); if(!d) return;
+  showConfirm('It is signed out at once and has to pair again with a new code to come back.',async()=>{
+    try{ _devices=(await api('/api/devices/remove',{id:d.id})).devices||[]; toast('Device removed'); }
+    catch(e){ toast(e.message||'That device could not be removed.',true); }
+    stRenderDevices();
+  },{title:'Remove “'+d.name+'”?',ok:'Remove device'});
+});
+$('#stDevicesRemoveAll').onclick=()=>{
+  const n=(_devices||[]).length;
+  showConfirm('Every paired device is signed out at once and has to pair again to come back.',async()=>{
+    try{ _devices=(await api('/api/devices/remove',{all:true})).devices||[]; toast('All devices removed'); }
+    catch(e){ toast(e.message||'Devices could not be removed.',true); }
+    stRenderDevices();
+  },{title:'Remove all '+n+' devices?',ok:'Remove all'});
 };
 
 // ---- MEMORY (Settings > Personalization) ---------------------------------------

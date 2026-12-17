@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
-from . import personal_os, storage
+from . import personal_os, secret_store, storage
 
 KINDS = {"ical", "caldav"}
 DIRECTIONS = {"pull", "push", "both"}
@@ -130,7 +130,8 @@ def create_connection(
         "kind": clean_kind,
         "url": _validate_url(url),
         "username": str(username or "")[:240],
-        "password": str(password or "")[:2000],
+        # Sealed to the Windows account where it can be (secret_store.py).
+        "password": secret_store.protect(str(password or "")[:2000]),
         "direction": clean_direction,
         "auto_sync": bool(auto_sync),
         "sync_interval": interval,
@@ -165,7 +166,8 @@ def update_connection(connection_id: str, **changes: Any) -> dict | None:
         current["url"] = _validate_url(str(changes["url"]))
     for key, limit in (("username", 240), ("password", 2000)):
         if key in changes and changes[key] is not None:
-            current[key] = str(changes[key])[:limit]
+            value = str(changes[key])[:limit]
+            current[key] = secret_store.protect(value) if key == "password" else value
     if "direction" in changes:
         direction = str(changes["direction"] or "pull").lower()
         if direction not in DIRECTIONS:
@@ -354,7 +356,10 @@ def _calendar_payloads_from_caldav(content: bytes | str) -> list[str]:
 def _pull(connection: dict, session) -> tuple[list[dict], int]:
     auth = None
     if connection.get("username") or connection.get("password"):
-        auth = (str(connection.get("username") or ""), str(connection.get("password") or ""))
+        auth = (
+            str(connection.get("username") or ""),
+            str(secret_store.unprotect(connection.get("password")) or ""),
+        )
     verify = bool(connection.get("verify_ssl", True))
     if connection.get("kind") == "ical":
         response = session.get(
@@ -391,7 +396,10 @@ def _pull(connection: dict, session) -> tuple[list[dict], int]:
 def _push_caldav(connection: dict, session) -> int:
     auth = None
     if connection.get("username") or connection.get("password"):
-        auth = (str(connection.get("username") or ""), str(connection.get("password") or ""))
+        auth = (
+            str(connection.get("username") or ""),
+            str(secret_store.unprotect(connection.get("password")) or ""),
+        )
     verify = bool(connection.get("verify_ssl", True))
     pushed = 0
     for event in personal_os.list_events(include_cancelled=False):

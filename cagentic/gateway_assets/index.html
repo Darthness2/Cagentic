@@ -45,6 +45,7 @@
   <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12 4 7.5"/></symbol>
   <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1.5"/><circle cx="9" cy="10" r="1.5"/><path d="m4 17 5-4 4 3 3-2 4 3"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
   <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
@@ -568,9 +569,12 @@
         </section>
 
         <section class="st-pane" id="stPane-devices" role="tabpanel" aria-labelledby="stTab-devices" data-pane="devices" hidden>
-          <div class="st-group">
+          <!-- Network access is plain HTTP, so the app no longer offers to turn it on
+               (checklist audit, gap 3). These rows show only for someone who set
+               gateway.lan by hand, so they can see it is on and turn it off. -->
+          <div class="st-group" id="stLanGroup" hidden>
             <div class="st-row">
-              <div class="st-label"><label for="setLan">Allow devices on my network</label><small id="stLanHint">Lets a phone on the same Wi-Fi reach Cagentic. Every device still has to pair with a code.</small></div>
+              <div class="st-label"><label for="setLan">Allow devices on my network</label><small id="stLanHint" class="pending">Not encrypted: anyone on the same Wi-Fi could read the key.</small></div>
               <label class="toggle"><input id="setLan" type="checkbox" data-setting="lan" /><span></span></label>
             </div>
             <div class="st-row" id="stLanAddressRow" hidden>
@@ -587,12 +591,19 @@
             </div>
           </div>
           <div class="st-group">
+            <div class="st-row st-row-head">
+              <div class="st-label"><span>Paired devices</span><small>Each device has its own key. Removing one signs it out at once.</small></div>
+              <button id="stDevicesRemoveAll" class="st-btn quiet danger" type="button" hidden>Remove all</button>
+            </div>
+          </div>
+          <div class="st-group st-mem" id="stDevices" aria-label="Paired devices" aria-live="polite"></div>
+          <div class="st-group">
             <div class="st-row">
               <div class="st-label"><label for="setGwPort">Port</label><small>Applies the next time Cagentic starts.</small></div>
               <input id="setGwPort" class="st-input mono narrow" type="number" min="1" max="65535" placeholder="8700" data-setting="gateway_port" />
             </div>
           </div>
-          <p class="st-note">The desktop app is what devices and the Chrome extension connect to. Keep it running in the tray to stay reachable.</p>
+          <p class="st-note">The desktop app is what the Chrome extension connects to. Pairing a phone over Wi-Fi returns, encrypted, with the phone app.</p>
         </section>
 
         <section class="st-pane" id="stPane-shortcuts" role="tabpanel" aria-labelledby="stTab-shortcuts" data-pane="shortcuts" hidden>
@@ -604,6 +615,10 @@
             <div class="st-row">
               <div class="st-label"><span>Export chats</span><small>Save every conversation as one JSON file.</small></div>
               <button id="stExport" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Export</button>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><span>Export everything</span><small>Chats, memories, notes, goals, calendar, inbox and tasks in one JSON file. Passwords and keys are left out.</small></div>
+              <button id="stExportAll" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Export</button>
             </div>
             <div class="st-row desktop-only">
               <div class="st-label"><span>Data folder</span><small>Where chats, notes and settings are kept on this computer.</small></div>
@@ -619,8 +634,12 @@
               <div class="st-label"><span>Delete all chats</span><small>Removes every conversation from this computer. This can't be undone.</small></div>
               <button id="stDeleteAll" class="st-btn danger" type="button">Delete all</button>
             </div>
+            <div class="st-row">
+              <div class="st-label"><span>Erase all data</span><small>Chats, memories, skills, notes, tasks, goals, calendar, inbox, paired devices and backups. Your settings and keys stay. This can't be undone.</small></div>
+              <button id="stEraseAll" class="st-btn danger" type="button">Erase all</button>
+            </div>
           </div>
-          <p class="st-note">Everything stays on this computer. Nothing is uploaded unless you use a cloud model.</p>
+          <p class="st-note">Everything stays on this computer, with a copy of the last 7 days kept in the data folder's backups. Messages leave it only when you pick a cloud model, and searches or pages the assistant opens go to those sites.</p>
         </section>
 
         <section class="st-pane" id="stPane-about" role="tabpanel" aria-labelledby="stTab-about" data-pane="about" hidden>

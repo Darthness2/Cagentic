@@ -41,6 +41,7 @@ from . import (
     hardware,
     inbox,
     model_hub,
+    paired_devices,
     permissions,
     personal_os,
     proactive,
@@ -72,6 +73,13 @@ if TYPE_CHECKING:
     from .discovery import ServiceAdvertiser
 
 _log = logging.getLogger(__name__)
+
+# Why network access can't be switched on from the app for now. Shared by the
+# settings page, the web /token and the terminal's /token so they say one thing.
+LAN_PAUSED = (
+    "Pairing over Wi-Fi is paused: those connections aren't encrypted yet, so anyone on "
+    "the same network could read the key. It comes back, encrypted, with the phone app."
+)
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
@@ -440,6 +448,12 @@ class Gateway:
         self._pair_code: str | None = None
         self._pair_expires_at = 0.0
         self._pair_attempts = 0
+        # Wrong guesses per client address. Five from one address used to close
+        # the window for everyone, so anyone else on the Wi-Fi could burn a
+        # pairing the person had just opened (checklist audit, gap 10). Now an
+        # address is cut off after five and the window survives, up to a total
+        # that still keeps the six-digit space out of reach.
+        self._pair_attempts_by_client: dict[str, int] = {}
         self.advertiser: ServiceAdvertiser | None = None
 
         # Opt-in LAN exposure (config gateway.lan=true): binds all interfaces
@@ -591,6 +605,7 @@ class Gateway:
         self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
         self.proactive_monitor.start()
+        self._start_backups()
         self._start_advertising()
         return True
 
@@ -622,6 +637,9 @@ class Gateway:
 
     def stop(self) -> None:
         self.proactive_monitor.stop()
+        backup_stop = getattr(self, "_backup_stop", None)
+        if backup_stop is not None:
+            backup_stop.set()
         if self.advertiser is not None:
             try:
                 self.advertiser.stop()
@@ -701,6 +719,12 @@ class Gateway:
                     " · network allowed" if net else " · no network"
                 )
             payload["network"] = bool(args.get("network"))
+        from .permissions import FETCH_TOOLS, NOVEL_FETCH_NOTE
+
+        if name in FETCH_TOOLS:
+            # It only reaches the prompt when the address is new (see
+            # permissions.fetch_is_novel), so say why it is being asked.
+            payload["note"] = NOVEL_FETCH_NOTE
         # A plain-words name for the prompt's heading ("Run a command"); `tool`
         # stays as it was, because the extension reads it.
         from .tool_labels import permission_label
@@ -1908,8 +1932,30 @@ class Gateway:
 
     # -- pairing ------------------------------------------------------------
 
+    BACKUP_CHECK_SECONDS = 6 * 3600
+
+    def _start_backups(self) -> None:
+        """Daily database copies while the app runs (storage.maybe_backup).
+
+        Its own thread rather than the proactive monitor's, because the monitor
+        can be switched off and backups shouldn't go with it. Checks every few
+        hours; the copy itself happens at most once a day.
+        """
+        from . import storage as _storage
+
+        stop = threading.Event()
+        self._backup_stop = stop
+
+        def run() -> None:
+            while not stop.is_set():
+                _storage.maybe_backup()
+                stop.wait(self.BACKUP_CHECK_SECONDS)
+
+        threading.Thread(target=run, name="cagentic-backup", daemon=True).start()
+
     PAIR_WINDOW_SECONDS = 120
     PAIR_MAX_ATTEMPTS = 5
+    PAIR_MAX_TOTAL_ATTEMPTS = 20
 
     def begin_pairing(self) -> dict:
         """Open a short window in which a device can trade a code for the token.
@@ -1922,6 +1968,7 @@ class Gateway:
             self._pair_code = code
             self._pair_expires_at = time.monotonic() + self.PAIR_WINDOW_SECONDS
             self._pair_attempts = 0
+            self._pair_attempts_by_client = {}
         return {
             "code": code,
             "expires_in": self.PAIR_WINDOW_SECONDS,
@@ -1935,6 +1982,7 @@ class Gateway:
             self._pair_code = None
             self._pair_expires_at = 0.0
             self._pair_attempts = 0
+            self._pair_attempts_by_client = {}
 
     def pairing_status(self) -> dict:
         """Whether a window is open, and how much of it is left."""
@@ -1946,39 +1994,63 @@ class Gateway:
                 "open": True,
                 "code": self._pair_code,
                 "expires_in": int(remaining),
-                "attempts_left": self.PAIR_MAX_ATTEMPTS - self._pair_attempts,
+                "attempts_left": max(0, self.PAIR_MAX_TOTAL_ATTEMPTS - self._pair_attempts),
             }
 
-    def redeem_pairing_code(self, supplied: str) -> tuple[dict, int]:
-        """Trade a correct code for the gateway token.
+    def redeem_pairing_code(
+        self, supplied: str, client: str = "", device_name: str = ""
+    ) -> tuple[dict, int]:
+        """Trade a correct code for a token of the device's own.
 
         The comparison is constant-time and the window is destroyed on the first
         success, so a code is worth exactly one device. Wrong guesses are
-        counted, not merely rejected: five closes the window rather than letting
-        a caller walk the six-digit space.
+        counted, not merely rejected: five from one address cuts that address
+        off, and PAIR_MAX_TOTAL_ATTEMPTS from everyone closes the window, so
+        nobody gets to walk the six-digit space.
+
+        The token handed over is the device's own (paired_devices), not the
+        gateway's, so one device can be removed without touching the others.
         """
         supplied = "".join(ch for ch in str(supplied) if ch.isdigit())
+        client = str(client or "")
         with self._pair_lock:
             expired = self._pair_code is None or time.monotonic() > self._pair_expires_at
             if expired:
                 self._pair_code = None
                 return {"error": "no pairing is in progress; run /token on the computer"}, 409
+            if self._pair_attempts_by_client.get(client, 0) >= self.PAIR_MAX_ATTEMPTS:
+                return {"error": "too many attempts; run /token on the computer again"}, 429
             self._pair_attempts += 1
-            if self._pair_attempts > self.PAIR_MAX_ATTEMPTS:
+            tries = self._pair_attempts_by_client.get(client, 0) + 1
+            self._pair_attempts_by_client[client] = tries
+            if self._pair_attempts > self.PAIR_MAX_TOTAL_ATTEMPTS:
                 self._pair_code = None
                 return {"error": "too many attempts; run /token on the computer again"}, 429
             if not secrets.compare_digest(supplied, str(self._pair_code)):
-                remaining = self.PAIR_MAX_ATTEMPTS - self._pair_attempts
+                remaining = self.PAIR_MAX_ATTEMPTS - tries
                 _log.warning("rejected an incorrect pairing code")
                 return {"error": f"that code is not right ({remaining} tries left)"}, 403
             self._pair_code = None
             self._pair_expires_at = 0.0
+        token, device = paired_devices.pair(device_name)
         _log.info("paired a new device")
         return {
-            "token": self.token,
+            "token": token,
+            "device_id": device["id"],
             "name": self.advertised_name(),
             "version": __import__("cagentic").__version__,
         }, 200
+
+    def list_devices(self) -> dict:
+        return {"devices": paired_devices.list_devices()}
+
+    def remove_device(self, body: dict) -> dict:
+        """Unpair one device, or every device with {"all": true}."""
+        if body.get("all") is True:
+            removed = paired_devices.remove_all()
+        else:
+            removed = 1 if paired_devices.remove(str(body.get("id") or "")) else 0
+        return {"removed": removed, "devices": paired_devices.list_devices()}
 
     @staticmethod
     def open_pairing_on_running_gateway(
@@ -2147,7 +2219,13 @@ class Gateway:
                 errors.append(error)
         if "lan" in data:
             enabled = incoming_bool("lan")
-            if enabled is not None:
+            if enabled:
+                # Connections over the network are plain HTTP, so the token can be
+                # read by anyone on the same Wi-Fi (checklist audit, gap 3). The
+                # page no longer offers to turn it on; it comes back with
+                # encryption, alongside the phone app. Turning it off still works.
+                errors.append(LAN_PAUSED)
+            elif enabled is not None:
                 # Read once, when the gateway binds: the page says it applies after a restart.
                 _config.set_value(cfg, "gateway.lan", enabled)
         providers_changed = False
@@ -2388,6 +2466,125 @@ class Gateway:
             "exported_at": int(time.time()),
             "chats": chats,
         }
+
+    # Namespaces that are credentials, not the person's data: an export is a file
+    # people email to themselves and drop into cloud folders.
+    _EXPORT_SKIP = frozenset({paired_devices.NAMESPACE})
+
+    def export_everything(self) -> dict:
+        """The whole local store as one document (Settings > Data > Export everything).
+
+        "Export chats" covered conversations only; memories, goals, calendar,
+        inbox, tasks and notes had no way out but copying the database (audit
+        gap 7). Every secret-named field is dropped, so the file carries no
+        passwords or keys, and settings come with their secrets masked.
+        """
+        from . import notes as _notes
+        from . import storage as _storage
+
+        self._save_current()
+
+        def scrub(value):
+            if isinstance(value, dict):
+                return {k: scrub(v) for k, v in value.items() if not _config.is_secret_key(str(k))}
+            if isinstance(value, list):
+                return [scrub(v) for v in value]
+            return value
+
+        notes_out: dict[str, str] = {}
+        try:
+            for path in sorted(_notes.notes_dir(create=False).glob("*.md")):
+                try:
+                    notes_out[path.stem] = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+        except OSError:
+            pass
+        return {
+            "app": "Cagentic",
+            "kind": "everything",
+            "version": __import__("cagentic").__version__,
+            "exported_at": int(time.time()),
+            "store": scrub(_storage.export_all(exclude=self._EXPORT_SKIP)),
+            "notes": notes_out,
+            "settings": _config.redact_secrets(self.config),
+        }
+
+    # Folders and files under the config folder that hold the person's data.
+    # Settings (config.json), the browser bridge key and the desktop app's own
+    # state are kept, so the app still opens set up; the page says so.
+    _ERASE_DIRS = (
+        "sessions",
+        "projects",
+        "tasks",
+        "teams",
+        "notes",
+        "skills",
+        "transcripts",
+        "backups",
+    )
+    _ERASE_FILES = ("reminders.json", "history")
+
+    def erase_all_data(self) -> dict:
+        """Delete every chat, memory, note, skill, task, goal, event, inbox item,
+        routine, paired device and backup on this computer (audit gap 8).
+
+        "Delete all chats" removed chats only, and the uninstaller leaves the
+        folder behind, so there was no one place to start over from.
+        """
+        import shutil
+
+        from . import storage as _storage
+
+        locked = self._interrupt_turn()
+        if not locked:
+            return {"error": "Cagentic is still working on the previous message."}
+        try:
+            with self._actors_lock:
+                if any(actor["lock"].locked() for actor in self._actors.values()):
+                    return {"error": "a chat is busy in another request"}
+                self._actors.clear()
+            self._detach_current_session()
+            root = _config.config_dir()
+            failed: list[str] = []
+            # Files first: the JSON mirrors would otherwise be migrated straight
+            # back into the database the next time something lists them.
+            for name in self._ERASE_DIRS:
+                target = root / name
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+                    if target.exists():
+                        failed.append(name)
+            for name in self._ERASE_FILES:
+                target = root / name
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    failed.append(name)
+            # The log is held open by its handler (and Windows won't unlink an
+            # open file), so empty it in place instead.
+            for log in (root / "logs").glob("*.log*") if (root / "logs").is_dir() else ():
+                try:
+                    with open(log, "w", encoding="utf-8"):
+                        pass
+                except OSError:
+                    failed.append(f"logs/{log.name}")
+            removed = _storage.erase_all()
+            paired_devices.forget_cache()
+            self._new_chat_unlocked()
+            if failed:
+                _log.warning("erase left behind: %s", ", ".join(failed))
+            return {
+                "removed": removed,
+                "left_behind": failed,
+                "chats": self.list_chats(),
+                "current": self.current_chat(),
+                "projects": self.list_projects(),
+            }
+        finally:
+            self._turn_lock.release()
 
     def set_model(self, model: str) -> dict:
         """Switch the active model instantly (used by the header dropdown).
@@ -3338,14 +3535,7 @@ class Gateway:
                 self.cancel_pairing()
                 return {"ok": True, "text": "pairing cancelled."}
             if not self.lan:
-                return {
-                    "ok": False,
-                    "text": (
-                        "Cagentic only listens on this computer right now, so a phone cannot "
-                        "reach it. Set gateway.lan to true (or run /token in the terminal, "
-                        "which offers to do it for you), then quit and reopen the app."
-                    ),
-                }
+                return {"ok": False, "text": LAN_PAUSED}
             pairing = self.begin_pairing()
             minutes = max(1, pairing["expires_in"] // 60)
             return {
@@ -3528,10 +3718,16 @@ class _Handler(BaseHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query)
             vals = qs.get("token")
             supplied = vals[0] if vals else None
-        if not supplied or not secrets.compare_digest(str(supplied), str(expected)):
+        if not supplied:
             _log.warning("rejected /api request with missing/invalid token")
             return False
-        return True
+        if secrets.compare_digest(str(supplied), str(expected)):
+            return True
+        # A paired device presents its own token (paired_devices).
+        if paired_devices.token_is_paired(str(supplied)):
+            return True
+        _log.warning("rejected /api request with missing/invalid token")
+        return False
 
     def _deny(self) -> None:
         self._send(b"forbidden", "text/plain", status=403)
@@ -3601,8 +3797,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().bootstrap())
         elif path == "/api/settings":
             self._json(self._gw().get_settings())
+        elif path == "/api/devices":
+            self._json(self._gw().list_devices())
         elif path == "/api/memory":
             self._json(self._gw().memory_overview())
+        elif path == "/api/export/everything":
+            self._json(self._gw().export_everything())
         elif path == "/api/chats/export":
             self._json(self._gw().export_chats())
         elif path == "/api/projects":
@@ -3663,7 +3863,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._deny()
                 return
             body = self._body()
-            result, status = self._gw().redeem_pairing_code(str(body.get("code", "")))
+            result, status = self._gw().redeem_pairing_code(
+                str(body.get("code", "")),
+                client=str(self.client_address[0]) if self.client_address else "",
+                device_name=str(body.get("name") or body.get("device") or ""),
+            )
             self._json(result, status=status)
             return
         # Every other POST route lives under /api/* — require auth (token + Host
@@ -3679,6 +3883,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/pair/cancel":
             gw.cancel_pairing()
             self._json({"ok": True})
+            return
+        if path == "/api/devices/remove":
+            self._json(gw.remove_device(self._body()))
             return
         if path == "/api/abort":
             gw.abort_generation()
@@ -3853,6 +4060,15 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"error": "confirmation required"}, status=400)
                 return
             result = gw.delete_all_chats()
+            self._json(result, status=409 if result.get("error") else 200)
+            return
+        if path == "/api/data/erase":
+            # Same guard as delete-all: a stray or replayed POST must not empty
+            # everything.
+            if self._body().get("confirm") is not True:
+                self._json({"error": "confirmation required"}, status=400)
+                return
+            result = gw.erase_all_data()
             self._json(result, status=409 if result.get("error") else 200)
             return
         if path == "/api/chats/rename":
