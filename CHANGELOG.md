@@ -21,6 +21,11 @@ publishes a release.
 - **Install terminal command** in the menu bar adds `cagentic` to your terminal
   (after macOS asks for your password). It points into the app, so it updates
   with it.
+- **The Mac app updates itself** like the Windows one: the same signed
+  release manifest, with a separately signed entry per kind of Mac, so Windows
+  apps already installed read it exactly as before. The new app is checked,
+  swapped in once Cagentic quits, and reopened; open `cagentic` terminal
+  sessions hold the update until they close.
 
 ### Security and data — fixes from the 50-point checklist audit
 

@@ -13,9 +13,16 @@ size. The app holds only the public half. A manifest that doesn't verify is igno
 whose hash doesn't match what was signed is deleted, never run. The URL must also be one of this
 project's own release downloads, so even a validly signed manifest can't send the app elsewhere.
 
-Only the frozen Windows build installs updates: a source checkout updates with `git pull`, and
-the check there just says a release exists. The frozen build carries the terminal CLI as well
-(cagentic.com, on PATH), so the same update moves both to the same version.
+Only the frozen builds install updates: a source checkout updates with `git pull`, and the
+check there just says a release exists. The frozen build carries the terminal CLI as well
+(cagentic.com on Windows, cagentic-cli inside the Mac app), so the same update moves both.
+
+The Mac app (0.6) reads the same manifest. Its entries sit beside the Windows one, one per kind
+of Mac, each with its own signature over the same signed_message(); the Windows block and its
+top-level signature are untouched, so every Windows app already installed reads the manifest
+exactly as before and ignores keys it doesn't know. A Mac update is a zip of the new
+Cagentic.app: verified like the installer, unpacked next to the old bundle, then swapped in by a
+small shell helper once the app has quit, and reopened.
 """
 
 from __future__ import annotations
@@ -25,7 +32,10 @@ import hashlib
 import json
 import logging
 import os
+import platform as _platform
+import plistlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -102,17 +112,38 @@ def public_key() -> bytes | None:
     return key if len(key) == 32 else None
 
 
-def parse_manifest(data: dict, key: bytes | None) -> Update:
+class NotForThisPlatform(UpdateError):
+    """The release has no build for this kind of computer (yet): not an error to show."""
+
+
+def platform_key(system: str | None = None, machine: str | None = None) -> str:
+    """Which manifest entry this app installs from. Anything but a Mac reads the Windows one,
+    as it always has (a Linux source checkout only uses it to say a release exists)."""
+    system = system or sys.platform
+    if system != "darwin":
+        return "windows"
+    machine = (machine or _platform.machine()).lower()
+    # The same names as the Mac downloads (packaging/macos/build.py arch_label). An Intel build
+    # running under Rosetta reports x86_64 and so keeps updating to the Intel build.
+    return "macos-apple-silicon" if machine in ("arm64", "aarch64") else "macos-intel"
+
+
+def parse_manifest(data: dict, key: bytes | None, platform: str = "windows") -> Update:
     """A verified Update from a manifest, or UpdateError saying why it can't be trusted."""
     if key is None:
         raise UpdateError("this build has no update key, so it can't verify updates")
+    if platform != "windows" and isinstance(data, dict) and platform not in data:
+        raise NotForThisPlatform(f"this release has no {platform} build")
     try:
         version = str(data["version"])
-        platform = data["windows"]
-        url = str(platform["url"])
-        sha256 = str(platform["sha256"]).lower()
-        size = int(platform["size"])
-        signature = base64.b64decode(str(data["signature"]), validate=True)
+        entry = data[platform]
+        url = str(entry["url"])
+        sha256 = str(entry["sha256"]).lower()
+        size = int(entry["size"])
+        # Windows' signature is top-level (the first manifest format, which installed apps
+        # read); every later platform carries its own inside its entry.
+        raw_signature = data["signature"] if platform == "windows" else entry["signature"]
+        signature = base64.b64decode(str(raw_signature), validate=True)
     except (KeyError, TypeError, ValueError) as exc:
         raise UpdateError("the update information is malformed") from exc
     if not url.startswith(RELEASE_DOWNLOAD_PREFIX):
@@ -129,8 +160,14 @@ def parse_manifest(data: dict, key: bytes | None) -> Update:
 
 
 def can_install() -> bool:
-    """Only an installed Windows build replaces itself; a checkout updates with git."""
-    return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
+    """Only an installed build replaces itself; a checkout updates with git."""
+    if not getattr(sys, "frozen", False):
+        return False
+    if sys.platform == "win32":
+        return True
+    if sys.platform == "darwin":
+        return mac_bundle_replaceable()
+    return False
 
 
 def check(manifest_url: str = MANIFEST_URL, key: bytes | None = None) -> Update | None:
@@ -151,7 +188,10 @@ def check(manifest_url: str = MANIFEST_URL, key: bytes | None = None) -> Update 
         raise UpdateError("the update information is malformed") from exc
     if not isinstance(data, dict):
         raise UpdateError("the update information is malformed")
-    update = parse_manifest(data, key if key is not None else public_key())
+    try:
+        update = parse_manifest(data, key if key is not None else public_key(), platform_key())
+    except NotForThisPlatform:
+        return None  # e.g. the Mac build failed for this release; Windows still shipped
     return update if is_newer(update.version) else None
 
 
@@ -193,7 +233,9 @@ def download(
 
     folder = Path(tempfile.gettempdir()) / "cagentic-update"
     folder.mkdir(parents=True, exist_ok=True)
-    target = folder / f"Cagentic-Setup-{update.version}.exe"
+    # The release's own file name (the installer, or the Mac zip), reduced to safe characters.
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", update.url.rsplit("/", 1)[-1]) or "update"
+    target = folder / name
     partial = target.with_suffix(".part")
     digest = hashlib.sha256()
     done = 0
@@ -245,6 +287,129 @@ def launch_installer(installer: Path) -> None:
     subprocess.Popen(args, close_fds=True, creationflags=flags)  # noqa: S603 - verified above
 
 
+def launch_install(downloaded: Path, update: Update) -> None:
+    """Hand the verified download to whatever replaces the app on this platform."""
+    if sys.platform == "darwin":
+        launch_mac_swap(prepare_mac_bundle(downloaded, update))
+    else:
+        launch_installer(downloaded)
+
+
+# ------------------------------------------------------------------------ the Mac bundle ----
+#
+# The update replaces Cagentic.app in place. A drag-to-Applications install has no installer to
+# do it, and the running app can't overwrite itself safely, so: unpack the new bundle beside the
+# old one (same folder, so the swap is a rename, never a half-copied app), then a shell helper
+# waits for this process to exit, renames the old bundle aside, renames the new one into its
+# place, and reopens it. If the second rename fails the old bundle is put back. The download
+# arrives through requests, not a browser, so it carries no quarantine flag and macOS doesn't
+# ask again on reopen.
+
+
+def mac_bundle(executable: str | None = None) -> Path | None:
+    exe = Path(executable or sys.executable).resolve()
+    for parent in exe.parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+def mac_bundle_replaceable(executable: str | None = None) -> bool:
+    """Whether this app can swap its own bundle: installed (not run from the disk image or
+    Downloads, which macOS runs from a random read-only copy) and its folder writable by this
+    user. A standard account under /Applications isn't, and gets "Get the update" instead."""
+    bundle = mac_bundle(executable)
+    where = bundle.as_posix() if bundle is not None else ""
+    if bundle is None or "/AppTranslocation/" in where or where.startswith("/Volumes/"):
+        return False
+    return os.access(bundle.parent, os.W_OK) and os.access(bundle, os.W_OK)
+
+
+def bundle_version(app: Path) -> str | None:
+    try:
+        with open(app / "Contents" / "Info.plist", "rb") as fh:
+            return str(plistlib.load(fh).get("CFBundleShortVersionString") or "") or None
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return None
+
+
+def prepare_mac_bundle(archive: Path, update: Update, executable: str | None = None) -> Path:
+    """Unpack the verified zip beside the running app and check it is the version signed for.
+    Returns the new Cagentic.app, ready to swap in."""
+    bundle = mac_bundle(executable)
+    if bundle is None:
+        raise UpdateError("this isn't an installed Mac app, so it can't update itself")
+    staging = bundle.parent / f".Cagentic-update-{update.version}"
+    subprocess.run(["rm", "-rf", str(staging)], check=False)
+    try:
+        subprocess.run(
+            ["ditto", "-x", "-k", str(archive), str(staging)],
+            check=True,
+            capture_output=True,
+            timeout=300,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        subprocess.run(["rm", "-rf", str(staging)], check=False)
+        raise UpdateError("the update couldn't be unpacked") from exc
+    new_app = staging / "Cagentic.app"
+    if (
+        bundle_version(new_app) != update.version
+        or not (new_app / "Contents" / "MacOS" / "Cagentic").is_file()
+    ):
+        subprocess.run(["rm", "-rf", str(staging)], check=False)
+        raise UpdateError("the update isn't the version that was signed, so it was discarded")
+    archive.unlink(missing_ok=True)
+    return new_app
+
+
+MAC_SWAP_SCRIPT = r"""
+pid="$1"; old="$2"; new="$3"
+aside="$old.previous"
+# Wait for the app to quit (at most a minute); if it doesn't, leave everything as it was.
+i=0
+while kill -0 "$pid" 2>/dev/null; do
+  i=$((i + 1)); [ "$i" -gt 300 ] && { rm -rf "$(dirname "$new")"; exit 1; }
+  sleep 0.2
+done
+rm -rf "$aside"
+mv "$old" "$aside" || { rm -rf "$(dirname "$new")"; open "$old"; exit 1; }
+if mv "$new" "$old"; then
+  rm -rf "$aside"
+else
+  mv "$aside" "$old"
+fi
+rm -rf "$(dirname "$new")"
+open "$old"
+"""
+
+
+def mac_swap_command(new_app: Path, pid: int | None = None) -> list[str]:
+    old = new_app.parent.parent / "Cagentic.app"
+    return [
+        "/bin/sh",
+        "-c",
+        MAC_SWAP_SCRIPT,
+        "cagentic-update",
+        str(pid or os.getpid()),
+        str(old),
+        str(new_app),
+    ]
+
+
+def launch_mac_swap(new_app: Path) -> None:
+    """Start the helper in its own session, so it outlives the app it is waiting for."""
+    command = mac_swap_command(new_app)
+    _log.info("swapping in the update: %s", shlex.join(command[3:]))
+    subprocess.Popen(  # noqa: S603 - fixed script, paths as arguments
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
+
+
 # ------------------------------------------------------------------------ terminal sessions ----
 #
 # The installed app ships the terminal CLI in the same folder (cagentic.com beside Cagentic.exe,
@@ -278,8 +443,40 @@ def _mutex_exists(name: str) -> bool:
     return False
 
 
+def _cli_lock_path() -> Path:
+    from .config import config_dir
+
+    return config_dir() / "cli-sessions.lock"
+
+
+def _mac_cli_sessions_running() -> bool:
+    """macOS has no named mutex: each CLI session holds a shared lock on one file, and an
+    exclusive try fails while any of them does. The OS drops a lock when its process exits."""
+    try:
+        import fcntl
+
+        path = _cli_lock_path()
+        if not path.exists():
+            return False
+        with open(path, "a+b") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    except (OSError, ImportError):
+        _log.debug("couldn't check for terminal sessions", exc_info=True)
+    return False
+
+
 def cli_sessions_running() -> bool:
-    """True while a `cagentic` terminal session from the installed app is open."""
+    """True while a `cagentic` terminal session from the installed app is open.
+
+    On macOS too: replacing the bundle under a running session would leave it importing a mix
+    of old and new code the next time it loads a module lazily.
+    """
+    if sys.platform == "darwin":
+        return _mac_cli_sessions_running()
     return _mutex_exists(CLI_MUTEX)
 
 
@@ -292,6 +489,18 @@ def enter_cli_session(
     can't block updates forever.
     """
     global _cli_mutex
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+
+            path = _cli_lock_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(path, "a+b")  # held open, and locked, for the life of the session
+            fcntl.flock(fh, fcntl.LOCK_SH)
+            _cli_mutex = fh
+        except (OSError, ImportError):
+            _log.debug("couldn't take the CLI session lock", exc_info=True)
+        return
     if sys.platform != "win32":
         return
     import time
@@ -448,7 +657,7 @@ class UpdateManager:
                         if self._stop.wait(WAIT_FOR_CLI_SECONDS):
                             return
                 self._set(step="restarting", version=update.version)
-                launch_installer(installer)
+                launch_install(installer, update)
             except UpdateError as exc:
                 self._set(step="error", message=str(exc))
                 return
@@ -459,9 +668,7 @@ class UpdateManager:
             finally:
                 with self._lock:
                     self._busy = False
-            _log.info(
-                "installer for %s launched; quitting so it can replace the app", update.version
-            )
+            _log.info("update %s handed off; quitting so it can replace the app", update.version)
             self._on_restart()
 
         threading.Thread(target=run, name="cagentic-update-install", daemon=True).start()
@@ -476,6 +683,19 @@ def manifest_for(installer: Path, version: str, url: str, secret: bytes, notes: 
         "version": version,
         "notes": notes,
         "windows": {"url": url, "sha256": sha256, "size": len(data)},
+        "signature": base64.b64encode(signature).decode(),
+    }
+
+
+def platform_entry(artifact: Path, version: str, url: str, secret: bytes) -> dict:
+    """One non-Windows manifest entry, carrying its own signature. Used by sign_update.py."""
+    data = artifact.read_bytes()
+    sha256 = hashlib.sha256(data).hexdigest()
+    signature = ed25519.sign(secret, signed_message(version, url, sha256, len(data)))
+    return {
+        "url": url,
+        "sha256": sha256,
+        "size": len(data),
         "signature": base64.b64encode(signature).decode(),
     }
 

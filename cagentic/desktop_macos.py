@@ -21,8 +21,8 @@ What a Mac person expects from a resident app, and where each lives:
   to set up: a link in /usr/local/bin into the app, made once on request after macOS's own
   administrator prompt. Being a link, every app update moves the command with it.
 
-The trade: the delegate change is a PyObjC category on pywebview's own AppDelegate class, which
-reaches into pywebview's internals. `install_app_hooks` checks for what it relies on and reports
+The trade: the delegate change adds methods to pywebview's own AppDelegate class (what a PyObjC
+category does), which reaches into pywebview's internals. `install_app_hooks` checks for what it relies on and reports
 False rather than half-installing, the self-test runs it in CI on a Mac, and the cost of it
 failing is only that Cmd+Q hides instead of quitting — the menu bar's Quit still works.
 """
@@ -96,9 +96,10 @@ def cli_installed(link: Path = CLI_LINK, executable: str | None = None) -> bool:
 
 def link_script(target: Path, link: Path = CLI_LINK) -> str:
     """The shell command that makes the link. /usr/local/bin doesn't exist on a new Mac."""
+    # as_posix: it is a Mac shell command even when the tests build it on Windows.
     return (
-        f"mkdir -p {shlex.quote(str(link.parent))} && "
-        f"ln -sfn {shlex.quote(str(target))} {shlex.quote(str(link))}"
+        f"mkdir -p {shlex.quote(link.parent.as_posix())} && "
+        f"ln -sfn {shlex.quote(target.as_posix())} {shlex.quote(link.as_posix())}"
     )
 
 
@@ -189,23 +190,28 @@ def install_app_hooks(on_quit: Callable[[], None], on_reopen: Callable[[], None]
             _log.warning("pywebview's app delegate changed; Cmd+Q will hide the window")
             return False
 
-        class CagenticAppDelegate(objc.Category(delegate)):  # type: ignore[misc]
-            @objc.typedSelector(b"Q@:@")
-            def applicationShouldTerminate_(self, app: Any) -> int:
-                # Quit the way the menu bar's Quit does — close the window so pywebview's loop
-                # ends and the runtime shuts down in order — and cancel this terminate, which
-                # would otherwise exit() underneath it.
-                _call("quit")
-                return 0  # NSTerminateCancel
+        @objc.typedSelector(b"Q@:@")
+        def applicationShouldTerminate_(self: Any, app: Any) -> int:
+            # Quit the way the menu bar's Quit does — close the window so pywebview's loop ends
+            # and the runtime shuts down in order — and cancel this terminate, which would
+            # otherwise exit() underneath it.
+            _call("quit")
+            return 0  # NSTerminateCancel
 
-            @objc.typedSelector(b"Z@:@Z")
-            def applicationShouldHandleReopen_hasVisibleWindows_(
-                self, app: Any, has_visible: bool
-            ) -> bool:
-                _call("reopen")
-                return True
+        @objc.typedSelector(b"Z@:@Z")
+        def applicationShouldHandleReopen_hasVisibleWindows_(
+            self: Any, app: Any, has_visible: bool
+        ) -> bool:
+            _call("reopen")
+            return True
 
-        _category = CagenticAppDelegate
+        # What a PyObjC category does underneath, without its rule that the category class be
+        # named like the class it extends: replace and add methods on pywebview's delegate.
+        objc.classAddMethods(
+            delegate,
+            [applicationShouldTerminate_, applicationShouldHandleReopen_hasVisibleWindows_],
+        )
+        _category = delegate
         return True
     except Exception:
         _log.warning("could not install the macOS app hooks", exc_info=True)
