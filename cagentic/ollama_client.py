@@ -87,6 +87,22 @@ def _explain_http_error(status: int, body: str) -> str:
             "→ this is an Ollama parser hiccup, usually transient. Try /retry. "
             "If it repeats, try a different model or a smaller prompt (/new)."
         )
+    # A GGUF that Ollama's bundled llama.cpp can't read: a newer architecture, or
+    # extra tensors (multi-token prediction heads) it doesn't expect. Seen on a Mac
+    # in Dec 2026 with a qwen35 Hugging Face upload: "error loading model:
+    # done_getting_tensors: wrong number of tensors". Checked before the memory
+    # case below because the load log can mention Metal without being an OOM.
+    if status == 500 and (
+        "error loading model" in b
+        or "wrong number of tensors" in b
+        or "unknown model architecture" in b
+    ):
+        return (
+            f"Ollama couldn't load this model ({body[:200]}).\n"
+            "→ the model file was made for a newer llama.cpp than your Ollama has. "
+            "Update Ollama, or pick another download of this model "
+            "(the Ollama library build usually works)."
+        )
     if status == 500 and ("out of memory" in b or "oom" in b or "metal" in b):
         return (
             f"ollama out of memory (HTTP 500): {body[:200]}\n"

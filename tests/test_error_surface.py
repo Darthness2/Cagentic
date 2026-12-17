@@ -218,3 +218,27 @@ class TestStatusBarResize(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOllamaLoadFailure(unittest.TestCase):
+    """Dec 2026, a Mac: a Hugging Face qwen35 GGUF that Ollama's llama.cpp can't
+    read. The chat showed only "could not be completed"; the reason has to name
+    the cause and the way out, not read as an out-of-memory."""
+
+    def test_a_model_that_wont_load_says_so(self) -> None:
+        from cagentic.ollama_client import _explain_http_error
+
+        body = (
+            '{"error":"llama-server process has terminated: exit status 1: error loading '
+            'model: done_getting_tensors: wrong number of tensors; expected 858, got 851"}'
+        )
+        text = _explain_http_error(500, body)
+        self.assertIn("couldn't load this model", text)
+        self.assertIn("Update Ollama", text)
+        self.assertNotIn("out of memory", text)
+
+    def test_the_chat_keeps_the_reason_after_restoring(self) -> None:
+        js = (
+            Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets" / "app.js"
+        ).read_text(encoding="utf-8")
+        self.assertIn("withReason('The response could not be completed.',outcome.errorText)", js)

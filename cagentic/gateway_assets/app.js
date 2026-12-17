@@ -1759,6 +1759,13 @@ function truncateAfter(row, includeSelf){
   _userMsgIdx=thread.querySelectorAll('.msg-row.user').length;
 }
 
+// reconcileCurrent() re-renders the chat from the saved session, which wipes the
+// error note the stream already showed. Carry the reason into the note it adds, or
+// a model that fails to load (Mac, Dec 2026) reads only as "could not be completed".
+function withReason(summary,reason){
+  const why=String(reason||'').trim();
+  return why?summary+' '+why:summary+' The conversation was restored to the gateway state.';
+}
 async function reconcileCurrent(message){
   try{
     const b=await api('/api/bootstrap'), current=requireCurrent(b);
@@ -1791,7 +1798,7 @@ async function streamEdit(idx,text){
     const outcome=await readSSE(response,handle);
     clearThinking();
     if(state.busy) finishTurn(!outcome.hadError,!outcome.hadError);
-    if(outcome.hadError) await reconcileCurrent('The edited turn could not be completed. Review the restored conversation and try again.');
+    if(outcome.hadError) await reconcileCurrent(withReason('The edited turn could not be completed.',outcome.errorText));
   }catch(e){
     if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false,false); return; }
     setConnectionState('offline'); clearThinking();
@@ -3445,7 +3452,7 @@ async function send(text,presentation={}){
       const rejected=/still working|session is busy|busy or unavailable/i.test(outcome.errorText||'');
       if(rejected){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
       if(state.busy) finishTurn(false,false);
-      await reconcileCurrent(rejected?'Your message was not sent because the previous response was still finishing. Your draft was restored.':'The response could not be completed. The conversation was restored to the gateway state.');
+      await reconcileCurrent(rejected?'Your message was not sent because the previous response was still finishing. Your draft was restored.':withReason('The response could not be completed.',outcome.errorText));
       return;
     }
     if(state.busy) finishTurn(true);
@@ -4778,7 +4785,9 @@ function mbRenderQuants(repo){
     return '<div class="mb-quant'+(rec?' recommended':'')+'">'+
       '<span class="mb-quant-name"><code>'+esc(q.label)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+(q.split?'<span class="mb-cap" title="Split across '+q.files.length+' files">Split</span>':'')+'</span>'+
       '<span class="mb-quant-size">'+mbFit(q.fit,true)+esc(mbBytes(q.size))+'</span>'+
-      '<span class="mb-quant-action">'+mbActionButton(q.model,name+' '+q.label,{primary:rec,fit:q.fit})+'</span></div>';
+      // Ollama refuses split GGUFs from Hugging Face, so a Download button there
+      // only leads to a failed row in Downloads.
+      '<span class="mb-quant-action">'+(q.split&&!mbInstalledSet().has(mbKey(q.model))?'<span class="mb-state-pill" title="Ollama can’t download a model that is split across several files.">Can’t download</span>':mbActionButton(q.model,name+' '+q.label,{primary:rec,fit:q.fit}))+'</span></div>';
   }).join('')+(info.vision?'<p class="mb-footnote"><svg class="ico sm" aria-hidden="true"><use href="#i-eye"/></svg>Includes a vision projector, so this model can read images.</p>':'');
   mbBindActions(box);
 }

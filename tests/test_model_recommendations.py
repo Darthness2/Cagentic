@@ -186,6 +186,24 @@ def test_the_quant_recommended_is_the_best_one_that_fits() -> None:
     assert "fit" not in quants[0] and info["recommended"] == "hf.co/a/b:Q4_K_M"
 
 
+def test_a_split_quant_is_never_the_recommendation() -> None:
+    # Dec 2026, a 32 GB Mac: the pick for a 35B repo was a two-file quant. Ollama refuses split
+    # GGUFs from Hugging Face, so the recommended Download failed the moment it was clicked.
+    MAC_32 = Hardware(ram=32 * GB, gpu="Apple M3 Pro", vram=0, unified=True)
+    quants = [
+        {"quant": "Q3_K_M", "size": 16 * GB, "model": "hf.co/a/b:Q3_K_M", "split": False},
+        {"quant": "Q4_K_M", "size": 21 * GB, "model": "hf.co/a/b:Q4_K_M", "split": True},
+    ]
+    info = {"repo": "a/b", "quants": quants, "recommended": "hf.co/a/b:Q4_K_M"}
+    assert model_hub.fit_quants(info, MAC_32)["recommended"] == "hf.co/a/b:Q3_K_M"
+    only_split = {"repo": "a/b", "quants": quants[1:], "recommended": "hf.co/a/b:Q4_K_M"}
+    assert model_hub.fit_quants(only_split, MAC_32)["recommended"] == ""
+
+
+def test_a_split_quant_offers_no_download_button() -> None:
+    assert "Can’t download" in _JS and "q.split&&" in _JS
+
+
 # -- one row per model --------------------------------------------------------------------------
 
 

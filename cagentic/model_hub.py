@@ -259,8 +259,12 @@ def fit_quants(info: dict, hw: hardware.Hardware) -> dict:
     """
     quants = [{**q, "fit": hardware.fit(hw, int(q.get("size") or 0))} for q in info["quants"]]
     recommended = info.get("recommended") or ""
+    # Ollama refuses split (sharded) GGUFs from Hugging Face, so one is never the
+    # suggestion: on a 32 GB Mac (Dec 2026) the pick was a 35 GB two-file quant
+    # that failed the moment it was clicked.
+    pullable = [q for q in quants if not q.get("split")]
     for wanted in ("good", "slow"):
-        fitting = [q for q in quants if q["fit"] == wanted]
+        fitting = [q for q in pullable if q["fit"] == wanted]
         if fitting:
             best = min(fitting, key=lambda q: (_quant_rank(q["quant"]), -int(q["size"] or 0)))
             recommended = best["model"]
@@ -268,8 +272,10 @@ def fit_quants(info: dict, hw: hardware.Hardware) -> dict:
     else:
         # Nothing is known to fit. If that is because nothing fits, the smallest file is the
         # only honest suggestion; if the machine is unknown, the usual default stands.
-        if quants and all(q["fit"] == "no" for q in quants):
-            recommended = min(quants, key=lambda q: int(q["size"] or 0))["model"]
+        if pullable and all(q["fit"] == "no" for q in pullable):
+            recommended = min(pullable, key=lambda q: int(q["size"] or 0))["model"]
+        elif not pullable:
+            recommended = ""
     return {**info, "quants": quants, "recommended": recommended}
 
 
@@ -313,6 +319,19 @@ def _bits(quant: str) -> float:
     return float(m.group(1)) if m else 99
 
 
+# Files a repo ships beside the model that are not a model to chat with: draft heads
+# for speculative decoding (unsloth's MTP/ folder, `mtp-…`, `dflash-…`, `draft-…`).
+# unsloth/Qwen4-35B-A3B-GGUF (Dec 2026) had a 240 MB `MTP/dflash-…-Q4_K_M.gguf`
+# that became the "Q4_K_M" row and the recommendation, beside 35 GB split models.
+_HELPER_DIRS = {"mtp", "draft", "drafts"}
+_HELPER_PREFIXES = ("mtp-", "dflash-", "draft-")
+
+
+def _is_helper_file(path: str) -> bool:
+    parts = path.lower().split("/")
+    return any(d in _HELPER_DIRS for d in parts[:-1]) or parts[-1].startswith(_HELPER_PREFIXES)
+
+
 def hf_files(repo: str) -> dict:
     """The downloadable quantizations of one GGUF repo, with an Ollama tag each."""
     if not valid_repo(repo):
@@ -335,6 +354,8 @@ def hf_files(repo: str) -> dict:
             if "mmproj" in path.lower().rsplit("/", 1)[-1]:
                 projector = True
                 continue
+            if _is_helper_file(path):
+                continue
             raw_lfs = entry.get("lfs")
             lfs: dict = raw_lfs if isinstance(raw_lfs, dict) else {}
             size = int(entry.get("size") or lfs.get("size") or 0)
@@ -356,7 +377,11 @@ def hf_files(repo: str) -> dict:
             quants[0]["model"] = f"hf.co/{repo}"
         quants = [q for q in quants if q["model"]]
         quants.sort(key=lambda q: (_bits(q["quant"]), q["size"]))
-        recommended = min(quants, key=lambda q: (_quant_rank(q["quant"]), q["size"]), default=None)
+        recommended = min(
+            (q for q in quants if not q["split"]),
+            key=lambda q: (_quant_rank(q["quant"]), q["size"]),
+            default=None,
+        )
         return {
             "repo": repo,
             "url": f"https://huggingface.co/{repo}",
