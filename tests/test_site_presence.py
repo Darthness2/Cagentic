@@ -137,5 +137,9 @@ def test_site_origins_rejects_loose_entries(raw):
 
 
 def test_site_origins_normalises_case_and_trailing_slash():
-    assert _site_origins(["https://Cagentic.Vercel.App/"]) == frozenset({"https://cagentic.vercel.app"})
-    assert _site_origins("https://cagentic.vercel.app:8443") == frozenset({"https://cagentic.vercel.app:8443"})
+    assert _site_origins(["https://Cagentic.Vercel.App/"]) == frozenset(
+        {"https://cagentic.vercel.app"}
+    )
+    assert _site_origins("https://cagentic.vercel.app:8443") == frozenset(
+        {"https://cagentic.vercel.app:8443"}
+    )
