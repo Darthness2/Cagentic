@@ -1,4 +1,4 @@
-"""The cagentic.app page may ask a visitor's gateway one question: are you here?
+"""The cagentic.vercel.app page may ask a visitor's gateway one question: are you here?
 
 These defend the boundary of that exception — the presence answer is readable
 by allowed sites, and nothing else on the gateway becomes reachable from them.
@@ -56,9 +56,9 @@ def _get(gw: Gateway, path: str, headers: dict[str, str] | None = None):
 
 def test_allowed_site_can_read_presence_without_a_token(gateway):
     gw = gateway()
-    status, headers, body = _get(gw, "/api/presence", {"Origin": "https://cagentic.app"})
+    status, headers, body = _get(gw, "/api/presence", {"Origin": "https://cagentic.vercel.app"})
     assert status == 200
-    assert headers.get("Access-Control-Allow-Origin") == "https://cagentic.app"
+    assert headers.get("Access-Control-Allow-Origin") == "https://cagentic.vercel.app"
     assert "Origin" in headers.get("Vary", "")
     data = json.loads(body)
     assert data["app"] == "cagentic"
@@ -68,7 +68,7 @@ def test_allowed_site_can_read_presence_without_a_token(gateway):
 
 def test_presence_never_carries_the_token_or_private_state(gateway):
     gw = gateway()
-    _, _, body = _get(gw, "/api/presence", {"Origin": "https://cagentic.app"})
+    _, _, body = _get(gw, "/api/presence", {"Origin": "https://cagentic.vercel.app"})
     data = json.loads(body)
     assert set(data) == {"app", "version", "model", "models", "ui"}
     assert gw.token not in body.decode()
@@ -88,25 +88,25 @@ def test_allowed_site_still_cannot_reach_token_gated_routes(gateway):
     status, headers, _ = _get(
         gw,
         "/api/bootstrap",
-        {"Origin": "https://cagentic.app", "X-Cagentic-Token": gw.token},
+        {"Origin": "https://cagentic.vercel.app", "X-Cagentic-Token": gw.token},
     )
     assert status == 403
     assert "Access-Control-Allow-Origin" not in headers
-    status, _, _ = _get(gw, "/", {"Origin": "https://cagentic.app"})
+    status, _, _ = _get(gw, "/", {"Origin": "https://cagentic.vercel.app"})
     assert status == 403
 
 
 def test_presence_keeps_the_anti_rebinding_host_check(gateway):
     gw = gateway()
     status, _, _ = _get(
-        gw, "/api/presence", {"Origin": "https://cagentic.app", "Host": "attacker.example"}
+        gw, "/api/presence", {"Origin": "https://cagentic.vercel.app", "Host": "attacker.example"}
     )
     assert status == 403
 
 
 def test_empty_allowlist_turns_site_access_off(gateway):
     gw = gateway({"site_origins": []})
-    status, _, _ = _get(gw, "/api/presence", {"Origin": "https://cagentic.app"})
+    status, _, _ = _get(gw, "/api/presence", {"Origin": "https://cagentic.vercel.app"})
     assert status == 403
     # A same-machine page (no Origin, or a localhost one) can still ask.
     assert _get(gw, "/api/presence")[0] == 200
@@ -118,16 +118,16 @@ def test_custom_origin_can_be_allowed(gateway):
     status, headers, _ = _get(gw, "/api/presence", {"Origin": "https://preview.example.dev"})
     assert status == 200
     assert headers.get("Access-Control-Allow-Origin") == "https://preview.example.dev"
-    assert _get(gw, "/api/presence", {"Origin": "https://cagentic.app"})[0] == 403
+    assert _get(gw, "/api/presence", {"Origin": "https://cagentic.vercel.app"})[0] == 403
 
 
 @pytest.mark.parametrize(
     "raw",
     [
-        "http://cagentic.app",  # plain http: impersonable on the visitor's network
-        "https://*.cagentic.app",  # wildcards would mean more than they say
-        "https://cagentic.app/path",
-        "cagentic.app",
+        "http://cagentic.vercel.app",  # plain http: impersonable on the visitor's network
+        "https://*.cagentic.vercel.app",  # wildcards would mean more than they say
+        "https://cagentic.vercel.app/path",
+        "cagentic.vercel.app",
         42,
         None,
     ],
@@ -137,5 +137,5 @@ def test_site_origins_rejects_loose_entries(raw):
 
 
 def test_site_origins_normalises_case_and_trailing_slash():
-    assert _site_origins(["https://Cagentic.App/"]) == frozenset({"https://cagentic.app"})
-    assert _site_origins("https://cagentic.app:8443") == frozenset({"https://cagentic.app:8443"})
+    assert _site_origins(["https://Cagentic.Vercel.App/"]) == frozenset({"https://cagentic.vercel.app"})
+    assert _site_origins("https://cagentic.vercel.app:8443") == frozenset({"https://cagentic.vercel.app:8443"})

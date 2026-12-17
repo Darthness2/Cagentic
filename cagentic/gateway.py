@@ -99,7 +99,7 @@ _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
 
 # The public site that may ask a visitor's local gateway whether it is running.
 # See Gateway.site_origins for what that does and does not grant.
-DEFAULT_SITE_ORIGINS = ("https://cagentic.app",)
+DEFAULT_SITE_ORIGINS = ("https://cagentic.vercel.app",)
 _PRESENCE_MAX_MODELS = 50
 
 
@@ -516,7 +516,7 @@ class Gateway:
         self.bind = "0.0.0.0" if self.lan else "127.0.0.1"
 
         # Websites allowed to ask "is Cagentic running here?" (GET /api/presence)
-        # from a visitor's browser — the cagentic.app page uses it to hand a
+        # from a visitor's browser — the cagentic.vercel.app page uses it to hand a
         # visitor who already has Cagentic straight to this local UI. They get
         # that one read-only answer and nothing else: every other route keeps
         # the localhost-only Origin check and the secret token, so an allowed
@@ -3907,7 +3907,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(_JS.encode("utf-8"), "application/javascript; charset=utf-8")
             return
         # The only /api/* route without the token: it answers "is Cagentic
-        # running here?" for the cagentic.app page and nothing more.
+        # running here?" for the cagentic.vercel.app page and nothing more.
         if path == "/api/presence":
             self._send_presence()
             return

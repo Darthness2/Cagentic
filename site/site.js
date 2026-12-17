@@ -1,4 +1,4 @@
-/* cagentic.app
+/* cagentic.vercel.app
  *
  * Two jobs, both entirely in the visitor's browser:
  *
@@ -240,7 +240,7 @@
   });
 
   // Commands that let this exact site list Ollama's models.
-  const origin = location.origin.startsWith("http") ? location.origin : "https://cagentic.app";
+  const origin = location.origin.startsWith("http") ? location.origin : "https://cagentic.vercel.app";
   const ORIGIN_CMDS = {
     mac: `launchctl setenv OLLAMA_ORIGINS "${origin}"`,
     win: `setx OLLAMA_ORIGINS "${origin}"`,
