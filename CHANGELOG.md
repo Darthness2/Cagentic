@@ -4,7 +4,12 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.6.0 — 2026-12-17
+
+### The website
+
+- **cagentic.vercel.app** now hosts the site, which finds a Cagentic app running on
+  your computer and links to the downloads for Windows and Mac.
 
 ### Fixes from the first Mac test
 
