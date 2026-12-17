@@ -2768,17 +2768,6 @@ def shell_sandbox_settings(ctx: ToolContext, args: dict) -> tuple[bool, bool]:
     return enabled, network
 
 
-def _sandboxed_invocation(cmd: str, ctx: ToolContext, args: dict):
-    """(run_cmd, use_shell, note) for `cmd`, confined per config."""
-    from . import sandbox as _sandbox
-
-    run_cmd, use_shell = _shell_run_invocation(cmd)
-    enabled, network = shell_sandbox_settings(ctx, args)
-    return _sandbox.wrap(
-        run_cmd, use_shell, workspace=ctx.root, network=network, enabled=enabled
-    ) + (network,)
-
-
 def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: int) -> str | None:
     """Run `cmd` in the workspace's persistent shell, or None to fall back.
 
@@ -2856,19 +2845,22 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         if via_session is not None:
             return via_session
 
-    run_cmd, use_shell, note, network = _sandboxed_invocation(cmd, ctx, args)
+    run_cmd, use_shell = _shell_run_invocation(cmd)
+    enabled, network = shell_sandbox_settings(ctx, args)
     try:
         with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            proc = subprocess.run(
+            # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
+            # bubblewrap) or a launch inside the Windows AppContainer. Output is
+            # decoded with errors="replace" either way, so bytes the locale codec
+            # can't decode don't blow up the tool call.
+            proc, note = _sandbox.run(
                 run_cmd,
-                shell=use_shell,
-                cwd=str(ctx.root),
-                capture_output=True,
-                text=True,
-                # A command that emits bytes the locale codec can't decode
-                # must not blow up the tool call with a UnicodeDecodeError.
-                errors="replace",
+                use_shell,
+                cwd=Path(ctx.root),
                 timeout=timeout,
+                network=network,
+                enabled=enabled,
+                config=getattr(getattr(ctx, "engine", None), "config", None),
             )
     except subprocess.TimeoutExpired:
         return f"ERROR: timed out after {timeout}s"
@@ -2877,6 +2869,13 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         # run. Say so rather than reporting it as the command's own failure.
         return (
             f"ERROR: could not start the sandbox ({exc}). Set shell.sandbox=off to run unconfined."
+        )
+    except OSError as exc:
+        # The Windows AppContainer couldn't start. Never fall back to running
+        # unconfined behind the user's back: they turned the sandbox on.
+        return (
+            f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
+            '"Confine commands" in Settings > Tools to run commands unconfined.'
         )
     status = "PASS" if proc.returncode == 0 else "FAIL"
     parts = [f"{status} (exit code {proc.returncode})"]
@@ -2913,7 +2912,14 @@ def t_bash_async(args: dict, ctx: ToolContext) -> str:
     if not ctx.confirm("background shell command", cmd):
         return "ERROR: user denied command"
     enabled, network = shell_sandbox_settings(ctx, args)
-    job_id = bg.submit_bash(cmd, ctx.root, timeout=timeout, sandbox=enabled, network=network)
+    job_id = bg.submit_bash(
+        cmd,
+        ctx.root,
+        timeout=timeout,
+        sandbox=enabled,
+        network=network,
+        config=getattr(getattr(ctx, "engine", None), "config", None),
+    )
     return f"OK: queued {job_id}  (poll with task_status / task_wait)"
 
 

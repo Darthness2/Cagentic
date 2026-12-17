@@ -627,17 +627,43 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
     timeout = int(args.get("timeout", 60))
     if not ctx.confirm("PowerShell command", cmd):
         return "ERROR: user denied command"
+    from pathlib import Path
+
+    from . import sandbox as _sandbox
+    from .tools import shell_sandbox_settings
+
+    cfg = getattr(getattr(ctx, "engine", None), "config", None)
+    enabled, network = shell_sandbox_settings(ctx, args)
     try:
-        proc = subprocess.run(
-            [pwsh, "-NoProfile", "-NonInteractive", "-Command", cmd],
-            cwd=str(ctx.root),
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
+        # Confined like run_bash when the Windows sandbox is on; otherwise a
+        # PowerShell call would be the way around it. Elsewhere PowerShell has
+        # never been wrapped (a pwsh under Seatbelt/bubblewrap is untested), so
+        # those platforms keep running it as before.
+        if enabled and _sandbox.backend(cfg) == "appcontainer":
+            proc, _note = _sandbox.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-Command", cmd],
+                False,
+                cwd=Path(ctx.root),
+                timeout=timeout,
+                network=network,
+                config=cfg,
+            )
+        else:
+            proc = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-Command", cmd],
+                cwd=str(ctx.root),
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
     except subprocess.TimeoutExpired:
         return f"ERROR: timed out after {timeout}s"
+    except OSError as exc:
+        return (
+            f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
+            '"Confine commands" in Settings > Tools to run commands unconfined.'
+        )
     status = "PASS" if proc.returncode == 0 else "FAIL"
     parts = [f"{status} (exit code {proc.returncode})"]
     if proc.stdout:
