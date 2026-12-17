@@ -6,6 +6,18 @@ publishes a release.
 
 ## Unreleased
 
+### Fixes from the first Mac test
+
+- **A failed reply says why.** When a model errored, the chat showed only "The
+  response could not be completed"; the reason is now kept in that note. A model
+  file Ollama can't load says so and suggests updating Ollama or picking another
+  download, instead of reading as an unknown failure.
+- **The model browser no longer recommends a download that can't work.** Quants
+  split across several files (which Ollama can't pull from Hugging Face) are never
+  the recommendation and show *Can't download* instead of a Download button.
+  Speculative-decoding heads (unsloth's `MTP/`, `mtp-…`, `dflash-…` files) are no
+  longer listed as models.
+
 ### A Mac app
 
 - **Cagentic.app**, for Apple silicon and Intel Macs, built and self-tested in CI

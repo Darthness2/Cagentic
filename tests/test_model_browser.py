@@ -76,6 +76,29 @@ def test_files_are_grouped_by_quant_with_an_ollama_tag_each(monkeypatch):
     assert all("mmproj" not in f for q in info["quants"] for f in q["files"])
 
 
+def test_draft_heads_are_not_quants_and_split_ones_are_not_recommended(monkeypatch):
+    # unsloth/Qwen4-35B-A3B-GGUF, Dec 2026: every real quant is two files, and the only single
+    # files are speculative-decoding heads under MTP/. The 240 MB dflash head became the
+    # "Q4_K_M" row and the recommendation; pulling it failed.
+    tree = _tree(
+        ("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_700),
+        ("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", 11_500),
+        ("UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf", 16_200),
+        ("UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf", 11_500),
+        ("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 240),
+        ("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_010),
+        ("mmproj-BF16.gguf", 903),
+    )
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+
+    info = model_hub.hf_files("unsloth/Qwen4-35B-A3B-GGUF")
+
+    assert [q["quant"] for q in info["quants"]] == ["UD-Q2_K_XL", "UD-Q4_K_M"]
+    assert all(q["split"] for q in info["quants"])
+    assert all("MTP/" not in f for q in info["quants"] for f in q["files"])
+    assert info["recommended"] == ""
+
+
 def test_an_untagged_single_file_pulls_the_bare_repo(monkeypatch):
     monkeypatch.setattr(
         model_hub, "_hf_get", lambda path, params=None: _tree(("ggml-model.gguf", 5))
