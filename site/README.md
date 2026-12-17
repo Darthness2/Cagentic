@@ -51,9 +51,10 @@ allowlist entry.
 
 ## Hosting
 
-Static files only, served by Vercel at `https://cagentic.vercel.app` (a
-Vercel project whose root directory is `site/`, no build step; `vercel.json`
-here sets the headers). A custom domain can come later: add it in Vercel and
+Static files only, served by Vercel at `https://cagentic.vercel.app` (project
+`cagentic`, root directory `./`, preset Other, no build step). The repo-root
+`vercel.json` points Vercel at `site/` and sets the headers; it lives at the root
+because Vercel's importer wouldn't offer `site` as a root directory. A custom domain can come later: add it in Vercel and
 to `DEFAULT_SITE_ORIGINS` in `cagentic/gateway.py`. If the site lives on
 another origin (a preview URL), add it to `gateway.site_origins` in
 `~/.config/cagentic/config.json`. Exact `https://` origins only.
