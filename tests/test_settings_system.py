@@ -309,3 +309,14 @@ def test_memory_switches_apply_alone_and_memory_is_a_tool_group(gw) -> None:
     # stFill only sets the switches it names; a missing one shows "off" while it is on.
     assert "check('setMemory',s.memory_enabled!==false)" in _JS
     assert "check('setMemoryLearn',s.memory_learn!==false)" in _JS
+
+
+def test_the_windows_sandbox_is_an_opt_in_setting(gw) -> None:
+    """Off by default: user-installed tools can't run inside it (audit gap 2)."""
+    assert gw.get_settings()["windows_sandbox"] is False
+
+    result = gw.update_settings({"windows_sandbox": True})
+    assert "error" not in result and result["windows_sandbox"] is True
+    assert gw.config["shell"]["windows_sandbox"] == "appcontainer"
+
+    assert gw.update_settings({"windows_sandbox": False})["windows_sandbox"] is False

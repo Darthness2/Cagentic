@@ -10,7 +10,12 @@ _MACOS_WRITABLE) and can't reach the network unless the call asked for it.
 Backends, in order of preference:
     macOS   sandbox-exec (Seatbelt) — always present on stock macOS
     Linux   bubblewrap (bwrap) — present on most desktops, not guaranteed
+    Windows AppContainer (appcontainer.py) — opt-in, shell.windows_sandbox=
+            appcontainer, because tools installed for one user can't run in it
     other   none — the command runs unconfined and the caller says so
+
+Seatbelt and bubblewrap wrap the argv; AppContainer has no launcher binary, so
+callers run commands through `run()`, which picks the right mechanism.
 
 Degrading to "none" is deliberate and must stay *visible*: a sandbox that
 silently isn't there is worse than no sandbox, because the user acts on the
@@ -21,6 +26,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -52,8 +58,30 @@ _NETWORK_DENIAL_MARKERS = (
 )
 
 
-def backend() -> str:
-    """Which sandbox this machine can actually use: 'seatbelt'|'bwrap'|'none'."""
+def windows_sandbox_enabled(config: object = None) -> bool:
+    """Whether the opt-in Windows AppContainer is switched on in this config."""
+    if not isinstance(config, dict):
+        return False
+    shell = config.get("shell")
+    if not isinstance(shell, dict):
+        return False
+    return str(shell.get("windows_sandbox", "off")).lower() == "appcontainer"
+
+
+def _kind(config: object) -> str:
+    """The backend for this config: the opt-in AppContainer, else the platform's own."""
+    if os.name == "nt" and windows_sandbox_enabled(config):
+        from . import appcontainer
+
+        if appcontainer.available():
+            return "appcontainer"
+    return backend()
+
+
+def backend(config: object = None) -> str:
+    """Which sandbox this machine can use: 'seatbelt'|'bwrap'|'appcontainer'|'none'."""
+    if config is not None:
+        return _kind(config)
     if sys.platform == "darwin":
         return "seatbelt" if shutil.which("sandbox-exec") else "none"
     if sys.platform.startswith("linux"):
@@ -61,9 +89,11 @@ def backend() -> str:
     return "none"
 
 
-def describe() -> str:
+def describe(config: object = None) -> str:
     """One line for /doctor and /diag."""
-    kind = backend()
+    kind = _kind(config)
+    if kind == "appcontainer":
+        return "AppContainer (Windows)"
     if kind == "seatbelt":
         return "sandbox-exec (macOS Seatbelt)"
     if kind == "bwrap":
@@ -71,7 +101,7 @@ def describe() -> str:
     if sys.platform.startswith("linux"):
         return "none — install bubblewrap (apt install bubblewrap) to confine shell commands"
     if os.name == "nt":
-        return "none — no sandbox backend on Windows"
+        return 'none — turn on "Confine commands" in Settings > Tools (shell.windows_sandbox=appcontainer)'
     return "none"
 
 
@@ -123,6 +153,7 @@ def wrap(
     workspace: Path,
     network: bool,
     enabled: bool = True,
+    config: object = None,
 ) -> "tuple[str | list[str], bool, str]":
     """Wrap a subprocess invocation in the platform sandbox.
 
@@ -136,9 +167,17 @@ def wrap(
     if not enabled:
         return run_cmd, use_shell, "sandbox off"
 
-    kind = backend()
+    kind = _kind(config)
     if kind == "none":
-        return run_cmd, use_shell, f"NOT sandboxed ({describe()})"
+        return run_cmd, use_shell, f"NOT sandboxed ({describe(config)})"
+    net_note = "network allowed" if network else "no network"
+    if kind == "appcontainer":
+        # Nothing to wrap: run() launches it inside the container itself.
+        return (
+            run_cmd,
+            use_shell,
+            f"sandboxed (AppContainer, writes limited to the workspace + temp, {net_note})",
+        )
 
     # Normalise to argv. shell=True means run_cmd is the raw command string.
     if use_shell and isinstance(run_cmd, str):
@@ -147,8 +186,6 @@ def wrap(
         inner = ["/bin/sh", "-c", run_cmd]
     else:
         inner = list(run_cmd)
-
-    net_note = "network allowed" if network else "no network"
 
     if kind == "seatbelt":
         profile = seatbelt_profile(workspace, network=network)
@@ -197,3 +234,41 @@ def looks_like_network_denial(stderr: str, stdout: str = "") -> bool:
     """
     haystack = f"{stderr}\n{stdout}".lower()
     return any(marker in haystack for marker in _NETWORK_DENIAL_MARKERS)
+
+
+def run(
+    run_cmd: "str | list[str]",
+    use_shell: bool,
+    *,
+    cwd: Path,
+    timeout: float,
+    network: bool,
+    enabled: bool = True,
+    config: object = None,
+    encoding: "str | None" = None,
+) -> "tuple[subprocess.CompletedProcess, str]":
+    """Run a command confined per config: (completed process, confinement note).
+
+    Raises subprocess.TimeoutExpired like subprocess.run. On Windows with the
+    AppContainer on, a failure to start the container raises OSError rather
+    than running the command unconfined.
+    """
+    args, shell, note = wrap(
+        run_cmd, use_shell, workspace=cwd, network=network, enabled=enabled, config=config
+    )
+    if enabled and _kind(config) == "appcontainer":
+        from . import appcontainer
+
+        argv = args if isinstance(args, list) else ["cmd", "/c", str(args)]
+        return appcontainer.run(argv, cwd=cwd, timeout=timeout, network=network), note
+    proc = subprocess.run(
+        args,
+        shell=shell,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding=encoding,
+        errors="replace",
+        timeout=timeout,
+    )
+    return proc, note

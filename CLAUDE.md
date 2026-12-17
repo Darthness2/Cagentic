@@ -167,7 +167,11 @@ runs on an HTTP worker thread and would steal or block the REPL's input.
 
 `sandbox.py` is the second line: an approved `run_bash` is confined by the
 platform's own sandbox (macOS `sandbox-exec`, Linux `bwrap`) to writes inside
-the workspace and no network unless asked. Where no backend exists it degrades
+the workspace and no network unless asked. On Windows it is opt-in
+(`shell.windows_sandbox=appcontainer`, Settings > Tools): `appcontainer.py`
+launches the command in an AppContainer through ctypes, so callers go through
+`sandbox.run()` rather than wrapping argv themselves; it is opt-in because tools
+installed per-user can't run inside it. Where no backend exists it degrades
 to unconfined — and that degradation must stay **visible to the user**, because
 a sandbox that silently isn't there is worse than none.
 

@@ -1711,7 +1711,7 @@ def repl(
                 else:
                     _row(
                         "shell",
-                        f"{_sandbox.describe()} · network "
+                        f"{_sandbox.describe(cfg)} · network "
                         f"{config.get_value(cfg, 'shell.network', 'deny')}",
                     )
                 _row("input", prompt.backend)

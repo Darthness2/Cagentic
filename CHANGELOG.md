@@ -34,6 +34,11 @@ publishes a release.
   link) asks for approval, because the address itself can carry what it read
   out of the machine. Remote images in replies load only when you click them,
   for the same reason.
+- **Windows can confine shell commands too.** Turn on *Confine commands* in
+  Settings > Tools and commands run in an AppContainer: they can change files
+  only in the workspace and have no network unless they ask. Off by default,
+  because tools installed just for your user (Python or Node in your user
+  folder) can't run inside it.
 - **Each paired device has its own key**, stored only as a hash, with a list
   and *Remove* in Settings > Devices. One guesser can no longer burn a pairing
   window for everyone.

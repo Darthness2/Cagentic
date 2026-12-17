@@ -74,6 +74,19 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
+
+def _sandbox_windows_enabled(config: object) -> bool:
+    from . import sandbox as _sandbox
+
+    return _sandbox.windows_sandbox_enabled(config)
+
+
+def _sandbox_backend(config: object) -> str:
+    from . import sandbox as _sandbox
+
+    return _sandbox.backend(config)
+
+
 # Why network access can't be switched on from the app for now. Shared by the
 # settings page, the web /token and the terminal's /token so they say one thing.
 LAN_PAUSED = (
@@ -704,7 +717,9 @@ class Gateway:
                 self._perm_rules[prompt_id] = (rule,)
         # Say which confinement a shell command will actually run under —
         # "approve this command" means something different with the sandbox off.
-        if name in ("run_bash", "bash_async"):
+        if name in ("run_bash", "bash_async") or (
+            name == "powershell" and _sandbox_backend(self.config) == "appcontainer"
+        ):
             from . import sandbox as _sandbox
 
             shell_cfg = self.config.get("shell") if isinstance(self.config, dict) else None
@@ -715,7 +730,7 @@ class Gateway:
                 net = bool(args.get("network")) or (
                     str(shell_cfg.get("network", "deny")).lower() == "allow"
                 )
-                payload["sandbox"] = _sandbox.describe() + (
+                payload["sandbox"] = _sandbox.describe(self.config) + (
                     " · network allowed" if net else " · no network"
                 )
             payload["network"] = bool(args.get("network"))
@@ -1670,6 +1685,10 @@ class Gateway:
             "gateway_port": gateway_port,
             "gateway_auto_start": command_utils.boolean_value(gw_cfg.get("auto_start", True), True),
             "panels": self.panels_enabled,
+            # The Windows AppContainer is opt-in (appcontainer.py says why); the
+            # row only shows where it exists.
+            "windows_sandbox": _sandbox_windows_enabled(self.config),
+            "windows_sandbox_available": os.name == "nt",
             "proactive_enabled": command_utils.boolean_value(
                 proactive_cfg.get("enabled", True), True
             ),
@@ -2164,6 +2183,13 @@ class Gateway:
             enabled = incoming_bool("gateway_auto_start")
             if enabled is not None:
                 _config.set_value(cfg, "gateway.auto_start", enabled)
+        if "windows_sandbox" in data:
+            enabled = incoming_bool("windows_sandbox")
+            if enabled is not None:
+                # Read on every command, so it applies to the next one; no restart.
+                _config.set_value(
+                    cfg, "shell.windows_sandbox", "appcontainer" if enabled else "off"
+                )
         if "panels" in data:
             enabled = incoming_bool("panels")
             if enabled is not None:

@@ -3910,6 +3910,7 @@ function stFill(){
   // longer offers to turn it on (it isn't encrypted), so the group shows only
   // while it is on or still listening, which is someone's hand-set config.
   $('#stLanGroup').hidden=!(s.lan||s.lan_active);
+  $('#stWinSandboxRow').hidden=!s.windows_sandbox_available;
   const pending=!!s.lan!==!!s.lan_active;
   $('#stLanHint').textContent=pending
     ? 'Quit and reopen Cagentic to stop listening on your network.'
