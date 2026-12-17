@@ -1,4 +1,4 @@
-# The exact versions the Windows installer is built from, used as a pip constraints
+# The exact versions the Windows installer and the Mac app are built from, used as a pip constraints
 # file by .github/workflows/desktop.yml and packaging/windows/build.py's docs.
 #
 # The build used to install whatever pywebview/pystray/PyInstaller was newest on
@@ -35,6 +35,15 @@ pystray==0.19.5
 pillow==13.0.0
 six==1.17.0
 python-xlib==0.33
+
+# desktop extra on macOS (pywebview's Cocoa backend and pystray's; the Mac build
+# in packaging/macos/ uses this same file)
+pyobjc-core==13.1
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-Quartz==13.1
+pyobjc-framework-WebKit==13.1
+pyobjc-framework-Security==13.1
+pyobjc-framework-UniformTypeIdentifiers==13.1
 
 # build tools
 pyinstaller==6.22.3

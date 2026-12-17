@@ -1,0 +1,228 @@
+"""The parts of the desktop app that only make sense on a Mac, kept apart so nothing else imports
+PyObjC.
+
+pywebview drives the window through Cocoa and owns the main thread's run loop, and on a Mac the
+menu-bar icon must live on that same loop — which is why closing the window used to quit there:
+a second loop for the icon (pystray's normal mode) would fight pywebview for the main thread.
+pystray has a mode for sharing an existing loop instead (`run_detached`), so the icon here is
+created on the main thread before pywebview starts, and both run inside the one NSApplication.
+
+What a Mac person expects from a resident app, and where each lives:
+
+- the red close button hides the window and the app keeps running in the menu bar, while Cmd+Q
+  and the menu bar's Quit really quit. pywebview routes Cmd+Q through the same "should this
+  window close?" question as the close button, so the app delegate is given its own
+  applicationShouldTerminate_ that quits properly instead of being cancelled by the hide;
+- clicking the Dock icon, or opening the app again from Finder, brings the window back
+  (applicationShouldHandleReopen_hasVisibleWindows_);
+- while the window is hidden the app leaves the Dock, the way a Windows tray app leaves the
+  taskbar, and comes back when the window opens (the activation policy);
+- the `cagentic` terminal command, which a drag-to-Applications install has no installer step
+  to set up: a link in /usr/local/bin into the app, made once on request after macOS's own
+  administrator prompt. Being a link, every app update moves the command with it.
+
+The trade: the delegate change is a PyObjC category on pywebview's own AppDelegate class, which
+reaches into pywebview's internals. `install_app_hooks` checks for what it relies on and reports
+False rather than half-installing, the self-test runs it in CI on a Mac, and the cost of it
+failing is only that Cmd+Q hides instead of quitting — the menu bar's Quit still works.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+_log = logging.getLogger("cagentic.desktop")
+
+CLI_LINK = Path("/usr/local/bin/cagentic")
+CLI_NAME = "cagentic-cli"  # beside the app's own executable in Contents/MacOS (cagentic.spec)
+
+_hooks: dict[str, Callable[[], None]] = {}
+_category: Any = None
+
+
+# ---------------------------------------------------------------------------- the bundle ----
+
+
+def bundle_path(executable: str | None = None) -> Path | None:
+    """The Cagentic.app this process runs from, or None from a source checkout."""
+    exe = Path(executable or sys.executable).resolve()
+    for parent in exe.parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+def is_translocated(executable: str | None = None) -> bool:
+    """Whether macOS is running the app from a randomized read-only copy.
+
+    An app opened straight from Downloads (or from the disk image) runs from a path like
+    /private/var/folders/.../AppTranslocation/<id>/d/Cagentic.app that changes every launch, so
+    anything that stores the app's path — start at login, the terminal command — would point
+    at nothing tomorrow. Moving the app to Applications ends it.
+    """
+    return "/AppTranslocation/" in str(Path(executable or sys.executable))
+
+
+def cli_executable(executable: str | None = None) -> Path | None:
+    """The bundled terminal CLI, when this is the installed app."""
+    bundle = bundle_path(executable)
+    if bundle is None:
+        return None
+    path = bundle / "Contents" / "MacOS" / CLI_NAME
+    return path if path.is_file() else None
+
+
+# ------------------------------------------------------------------ the terminal command ----
+
+
+def cli_link_target(link: Path = CLI_LINK) -> Path | None:
+    """Where the `cagentic` command currently points, or None when there isn't one."""
+    try:
+        return Path(os.readlink(link)) if link.is_symlink() else None
+    except OSError:
+        return None
+
+
+def cli_installed(link: Path = CLI_LINK, executable: str | None = None) -> bool:
+    target = cli_executable(executable)
+    return target is not None and cli_link_target(link) == target
+
+
+def link_script(target: Path, link: Path = CLI_LINK) -> str:
+    """The shell command that makes the link. /usr/local/bin doesn't exist on a new Mac."""
+    return (
+        f"mkdir -p {shlex.quote(str(link.parent))} && "
+        f"ln -sfn {shlex.quote(str(target))} {shlex.quote(str(link))}"
+    )
+
+
+def applescript_for(script: str) -> str:
+    """`do shell script` with macOS's own administrator prompt; the password never reaches us."""
+    escaped = script.replace("\\", "\\\\").replace('"', '\\"')
+    prompt = "Cagentic wants to add the cagentic command to your terminal."
+    return f'do shell script "{escaped}" with prompt "{prompt}" with administrator privileges'
+
+
+def install_cli(link: Path = CLI_LINK, executable: str | None = None) -> tuple[bool, str]:
+    """Make the `cagentic` terminal command. Returns (ok, a sentence to show the person)."""
+    target = cli_executable(executable)
+    if target is None:
+        return False, "The terminal command comes with the installed app, not a source checkout."
+    if is_translocated(executable):
+        return False, "Move Cagentic to your Applications folder first, then try again."
+    if cli_link_target(link) == target:
+        return True, "The cagentic command is already set up."
+    script = link_script(target, link)
+    try:
+        # Without a password first: a Mac whose /usr/local/bin the person owns (Homebrew on
+        # Intel set that up) needs no prompt at all.
+        if subprocess.run(["/bin/sh", "-c", script], capture_output=True, timeout=10).returncode:
+            done = subprocess.run(
+                ["osascript", "-e", applescript_for(script)],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if done.returncode:
+                if "-128" in done.stderr:  # the person pressed Cancel
+                    return False, "Cancelled. The terminal command wasn't added."
+                _log.warning("terminal command install failed: %s", done.stderr.strip())
+                return False, f"Couldn't add the terminal command. In Terminal, run: sudo {script}"
+    except (OSError, subprocess.SubprocessError):
+        _log.warning("terminal command install failed", exc_info=True)
+        return False, f"Couldn't add the terminal command. In Terminal, run: sudo {script}"
+    return True, "Done. Open a new terminal window and type cagentic."
+
+
+# ---------------------------------------------------------------------------- Cocoa ---------
+
+
+def on_main_thread(func: Callable[..., Any], *args: Any) -> None:
+    """Run a Cocoa call on the main thread, where AppKit insists it runs."""
+    try:
+        from PyObjCTools import AppHelper
+
+        AppHelper.callAfter(func, *args)
+    except Exception:
+        _log.debug("could not reach the main thread", exc_info=True)
+
+
+def set_dock_visible(visible: bool) -> None:
+    """Show or hide the Dock icon: regular app while the window is up, accessory while hidden."""
+
+    def apply() -> None:
+        import AppKit
+
+        app = AppKit.NSApplication.sharedApplication()
+        policy = (
+            AppKit.NSApplicationActivationPolicyRegular
+            if visible
+            else AppKit.NSApplicationActivationPolicyAccessory
+        )
+        app.setActivationPolicy_(policy)
+        if visible:
+            app.activateIgnoringOtherApps_(True)
+
+    on_main_thread(apply)
+
+
+def install_app_hooks(on_quit: Callable[[], None], on_reopen: Callable[[], None]) -> bool:
+    """Give pywebview's app delegate a real Cmd+Q and Dock-click reopen. Main thread, before
+    webview.start(). False when pywebview's internals aren't what this expects."""
+    global _category
+    _hooks["quit"] = on_quit
+    _hooks["reopen"] = on_reopen
+    if _category is not None:
+        return True
+    try:
+        import objc
+        from webview.platforms import cocoa
+
+        delegate = cocoa.BrowserView.AppDelegate
+        if not hasattr(delegate, "applicationShouldTerminate_"):
+            _log.warning("pywebview's app delegate changed; Cmd+Q will hide the window")
+            return False
+
+        class CagenticAppDelegate(objc.Category(delegate)):  # type: ignore[misc]
+            @objc.typedSelector(b"Q@:@")
+            def applicationShouldTerminate_(self, app: Any) -> int:
+                # Quit the way the menu bar's Quit does — close the window so pywebview's loop
+                # ends and the runtime shuts down in order — and cancel this terminate, which
+                # would otherwise exit() underneath it.
+                _call("quit")
+                return 0  # NSTerminateCancel
+
+            @objc.typedSelector(b"Z@:@Z")
+            def applicationShouldHandleReopen_hasVisibleWindows_(
+                self, app: Any, has_visible: bool
+            ) -> bool:
+                _call("reopen")
+                return True
+
+        _category = CagenticAppDelegate
+        return True
+    except Exception:
+        _log.warning("could not install the macOS app hooks", exc_info=True)
+        return False
+
+
+def _call(name: str) -> None:
+    import threading
+
+    hook = _hooks.get(name)
+    if hook is not None:
+        # Off the main thread: both hooks end in pywebview calls that queue work back onto it.
+        threading.Thread(target=hook, name=f"cagentic-{name}", daemon=True).start()
+
+
+def shared_application() -> Any:
+    """pywebview's NSApplication, for pystray to share. Importing cocoa creates it."""
+    from webview.platforms import cocoa
+
+    return cocoa.BrowserView.app

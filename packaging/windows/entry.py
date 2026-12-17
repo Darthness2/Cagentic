@@ -6,15 +6,23 @@ app and the terminal CLI are always the same version and one update replaces bot
 this is follows from the file's own name: cagentic.com is the console build (build.py names
 it), and because Windows tries .COM before .EXE, typing `cagentic` in a terminal starts it
 rather than the window — the same trick Visual Studio uses for devenv.com and devenv.exe.
+
+The Mac app (packaging/macos/) is built from this script too. There the CLI is
+Contents/MacOS/cagentic-cli, reached through a /usr/local/bin/cagentic link, so the link is
+resolved before the name is looked at: by its own name the link would start the window.
 """
 
+import os
 import sys
 from pathlib import Path
 
 
 def is_cli(executable: str) -> bool:
-    path = Path(executable)
-    return path.suffix.lower() == ".com" or path.stem.lower() == "cagentic-cli"
+    for candidate in (executable, os.path.realpath(executable)):
+        path = Path(candidate)
+        if path.suffix.lower() == ".com" or path.stem.lower() == "cagentic-cli":
+            return True
+    return False
 
 
 if __name__ == "__main__":

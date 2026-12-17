@@ -113,9 +113,16 @@ front end is a renderer of that stream:
   (the optional `desktop` extra). It runs `_run_runtime` in `desktop` mode on a
   worker thread and is handed the gateway through `RuntimeOptions.on_gateway` /
   `stop_event`; `desktop` mode is refused without that host. Its first screen and first-run setup
-  are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`.
+  are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`, the
+  Mac build `packaging/macos/` (an ad-hoc-signed `Cagentic.app` with
+  `cagentic-cli` beside it in `Contents/MacOS`, in a `.dmg`; same `entry.py`).
   `desktop_background.py` keeps it resident: closing hides to a pystray tray
-  icon, and start-at-sign-in (Run key / XDG autostart) launches `--background`.
+  icon, and start-at-sign-in (Run key / LaunchAgent / XDG autostart) launches
+  `--background`. On macOS the icon is in the menu bar and must share pywebview's
+  Cocoa loop (pystray `run_detached`; never `icon.stop()` there, it stops that
+  loop). Everything else Mac-only — Cmd+Q vs the close button, Dock reopen, the
+  Dock icon while hidden, the `/usr/local/bin/cagentic` link — is in
+  `desktop_macos.py`, the only module allowed to import PyObjC.
   `updater.py` is the auto-update (signed `latest.json` on each release, verified
   with the pure-Python `ed25519.py` against `update_key.pub`); its card is
   `desktop_assets/update.js`, injected by the shell so it doesn't touch the

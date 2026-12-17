@@ -6,6 +6,22 @@ publishes a release.
 
 ## Unreleased
 
+### A Mac app
+
+- **Cagentic.app**, for Apple silicon and Intel Macs, built and self-tested in CI
+  next to the Windows app. Install it from a disk image by dragging it to
+  Applications. It isn't signed by Apple yet, so the first open goes through
+  System Settings > Privacy & Security > *Open Anyway*.
+- **It lives in the menu bar.** Closing the window keeps Cagentic running (the
+  browser extension and routines keep working) and takes it out of the Dock;
+  the menu-bar icon or the Dock brings it back. Cmd+Q and the menu's *Quit*
+  really quit.
+- **Open at Login** from the menu bar or Settings, listed in System Settings >
+  General > Login Items where you can switch it off.
+- **Install terminal command** in the menu bar adds `cagentic` to your terminal
+  (after macOS asks for your password). It points into the app, so it updates
+  with it.
+
 ### Security and data — fixes from the 50-point checklist audit
 
 - **A composed web address asks first.** Once the assistant has read a page or
