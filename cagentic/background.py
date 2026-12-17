@@ -74,6 +74,7 @@ class BackgroundExecutor:
         timeout: int = 600,
         sandbox: bool = True,
         network: bool = False,
+        config: object = None,
     ) -> str:
         if not self._slots.acquire(blocking=False):
             raise RuntimeError(
@@ -96,7 +97,7 @@ class BackgroundExecutor:
                 self._jobs[job_id] = job
             t = threading.Thread(
                 target=self._run_bash,
-                args=(job_id, command, cwd, timeout, sandbox, network),
+                args=(job_id, command, cwd, timeout, sandbox, network, config),
                 daemon=True,
             )
             t.start()
@@ -208,6 +209,7 @@ class BackgroundExecutor:
         timeout: int,
         sandbox: bool = True,
         network: bool = False,
+        config: object = None,
     ) -> None:
         # On Windows, shell=True uses cmd.exe which rejects Unix shell syntax
         # the model emits; route through bash/sh when available. Lazy import to
@@ -219,17 +221,15 @@ class BackgroundExecutor:
         # A backgrounded command is the same command — confining the foreground
         # one and not this would leave the sandbox trivially bypassable by
         # asking for bash_async instead.
-        run_cmd, use_shell, note = _sandbox.wrap(
-            run_cmd, use_shell, workspace=cwd, network=network, enabled=sandbox
-        )
         try:
-            proc = subprocess.run(
+            proc, note = _sandbox.run(
                 run_cmd,
-                shell=use_shell,
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
+                use_shell,
+                cwd=cwd,
                 timeout=timeout,
+                network=network,
+                enabled=sandbox,
+                config=config,
             )
             ok = proc.returncode == 0
             parts = [f"exit code: {proc.returncode}"]

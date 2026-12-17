@@ -100,10 +100,10 @@ def run(cfg: dict) -> dict:
     if sandbox_setting == "off":
         add("shell_sandbox", False, "disabled by config (shell.sandbox=off)")
     else:
-        kind = _sandbox.backend()
+        kind = _sandbox.backend(cfg)
         add(
             "shell_sandbox",
             kind != "none",
-            f"{_sandbox.describe()}; network {network_setting}",
+            f"{_sandbox.describe(cfg)}; network {network_setting}",
         )
     return {"ok": all(item["ok"] for item in checks), "checks": checks}

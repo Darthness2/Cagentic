@@ -280,3 +280,156 @@ class TestRealNetworkDenial(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# -- the Windows AppContainer (checklist audit, gap 2) ---------------------------
+
+APPCONTAINER_ON = {"shell": {"windows_sandbox": "appcontainer"}}
+
+
+class TestWindowsBackendSelection(unittest.TestCase):
+    def test_it_is_opt_in(self) -> None:
+        self.assertFalse(sandbox.windows_sandbox_enabled({}))
+        self.assertFalse(sandbox.windows_sandbox_enabled(None))
+        self.assertTrue(sandbox.windows_sandbox_enabled(APPCONTAINER_ON))
+
+    def test_it_only_exists_on_windows(self) -> None:
+        if sys.platform != "win32":
+            self.assertNotEqual(sandbox.backend(APPCONTAINER_ON), "appcontainer")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_windows_without_the_setting_says_how_to_turn_it_on(self) -> None:
+        self.assertEqual(sandbox.backend({}), "none")
+        self.assertIn("Confine commands", sandbox.describe({}))
+        _cmd, _shell, note = sandbox.wrap(
+            ["cmd", "/c", "echo"], False, workspace=Path("."), network=False
+        )
+        self.assertTrue(note.startswith("NOT sandboxed"))
+
+
+class TestAppContainerHelpers(unittest.TestCase):
+    def test_the_grant_is_inheritable_modify_for_the_container_sid_only(self) -> None:
+        from cagentic import appcontainer
+
+        cmd = appcontainer.grant_command(Path("C:/work"), "S-1-15-2-1")
+        self.assertEqual(cmd[0], "icacls")
+        self.assertIn("*S-1-15-2-1:(OI)(CI)M", cmd)
+
+    def test_temp_points_somewhere_the_container_may_write(self) -> None:
+        from cagentic import appcontainer
+
+        env = appcontainer.child_environment(
+            {"TEMP": "C:/Users/me/AppData/Local/Temp", "X": "1"}, Path("C:/s")
+        )
+        self.assertEqual(env["TEMP"], str(Path("C:/s")))
+        self.assertEqual(env["TMP"], str(Path("C:/s")))
+        self.assertEqual(env["X"], "1")
+
+    def test_the_environment_block_is_sorted_and_double_terminated(self) -> None:
+        from cagentic import appcontainer
+
+        block = appcontainer.environment_block({"b": "2", "A": "1"})
+        self.assertEqual(block, "A=1\0b=2\0\0")
+
+    def test_run_goes_through_the_container_when_it_is_on(self) -> None:
+        """No silent fallback: with the backend on, subprocess.run is never used."""
+        from unittest import mock
+
+        from cagentic import appcontainer
+
+        done = subprocess.CompletedProcess(["x"], 0, "ok", "")
+        with (
+            mock.patch.object(sandbox, "backend", return_value="appcontainer"),
+            mock.patch.object(appcontainer, "run", return_value=done) as ran,
+            mock.patch.object(subprocess, "run", side_effect=AssertionError("unconfined")),
+        ):
+            proc, note = sandbox.run(
+                ["cmd", "/c", "echo"],
+                False,
+                cwd=Path("."),
+                timeout=5,
+                network=False,
+                config=APPCONTAINER_ON,
+            )
+        self.assertIs(proc, done)
+        self.assertIn("AppContainer", note)
+        self.assertEqual(ran.call_args.kwargs["network"], False)
+
+    def test_a_container_that_cannot_start_is_an_error_not_an_unconfined_run(self) -> None:
+        from unittest import mock
+
+        from cagentic import appcontainer
+
+        ws = Path(tempfile.mkdtemp())
+        ctx = ToolContext(root=ws, state=None, engine=_Engine(APPCONTAINER_ON))  # type: ignore[call-arg]
+        with (
+            mock.patch.object(sandbox, "backend", return_value="appcontainer"),
+            mock.patch.object(appcontainer, "run", side_effect=OSError("profile")),
+            mock.patch.object(subprocess, "run", side_effect=AssertionError("unconfined")),
+        ):
+            out = t_run_bash({"command": "echo hi", "session": False}, ctx)
+        self.assertTrue(out.startswith("ERROR: could not start the Windows sandbox"))
+
+
+@unittest.skipUnless(sys.platform == "win32", "needs Windows")
+class TestAppContainerIsReal(unittest.TestCase):
+    """The confinement itself, on a real Windows machine (CI's Windows jobs)."""
+
+    def setUp(self) -> None:
+        import os
+
+        self.root = Path(tempfile.mkdtemp())
+        self.ws = self.root / "work"
+        (self.ws / "existing").mkdir(parents=True)
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+        self._old = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = str(self.root / "config")
+
+    def tearDown(self) -> None:
+        import os
+
+        if self._old is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self._old
+
+    def _run(self, command: str, network: bool = False):
+        proc, _note = sandbox.run(
+            ["cmd", "/c", command],
+            False,
+            cwd=self.ws,
+            timeout=60,
+            network=network,
+            config=APPCONTAINER_ON,
+        )
+        return proc
+
+    def test_it_can_write_in_the_workspace_and_its_existing_folders(self) -> None:
+        proc = self._run("echo hi> made.txt && echo deep> existing\\deep.txt && echo ok")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("ok", proc.stdout)
+        self.assertTrue((self.ws / "made.txt").exists())
+        self.assertTrue((self.ws / "existing" / "deep.txt").exists())
+
+    def test_it_cannot_write_outside_the_workspace(self) -> None:
+        target = self.outside / "escape.txt"
+        proc = self._run(f'echo no> "{target}"')
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(target.exists())
+
+    def test_it_has_no_network_unless_asked(self) -> None:
+        ps = "powershell -NoProfile -Command \"try { (New-Object Net.Sockets.TcpClient).Connect('1.1.1.1',443); 'connected' } catch { 'blocked' }\""
+        proc = self._run(ps)
+        self.assertIn("blocked", proc.stdout)
+
+    def test_a_timeout_kills_it(self) -> None:
+        with self.assertRaises(subprocess.TimeoutExpired):
+            sandbox.run(
+                ["cmd", "/c", "ping -n 30 127.0.0.1 >NUL"],
+                False,
+                cwd=self.ws,
+                timeout=2,
+                network=False,
+                config=APPCONTAINER_ON,
+            )

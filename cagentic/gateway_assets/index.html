@@ -519,6 +519,10 @@
               <div class="st-label"><label for="setYolo">Auto-approve tool actions</label><small id="setYoloHint">Skips the confirmation before tools make changes. Leave this off unless you trust the active workspace and prompt.</small></div>
               <label class="toggle"><input id="setYolo" type="checkbox" aria-describedby="setYoloHint" data-setting="yolo" /><span></span></label>
             </div>
+            <div class="st-row" id="stWinSandboxRow" hidden>
+              <div class="st-label"><label for="setWinSandbox">Confine commands</label><small id="setWinSandboxHint">Runs shell commands in a Windows AppContainer: they can only change files in the workspace and can't use the internet unless they ask. Tools installed just for you, like Python or Node in your user folder, can't run inside it.</small></div>
+              <label class="toggle"><input id="setWinSandbox" type="checkbox" aria-describedby="setWinSandboxHint" data-setting="windows_sandbox" /><span></span></label>
+            </div>
             <div class="st-row">
               <div class="st-label"><label for="setPanels">Charts and tables in replies</label><small>Lets the model draw visual panels. Off also frees up context.</small></div>
               <label class="toggle"><input id="setPanels" type="checkbox" data-setting="panels" /><span></span></label>
