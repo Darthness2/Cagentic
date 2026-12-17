@@ -424,12 +424,18 @@ class TestAppContainerIsReal(unittest.TestCase):
         self.assertIn("blocked", proc.stdout)
 
     def test_a_timeout_kills_it(self) -> None:
+        # Not `ping 127.0.0.1` to wait: an AppContainer has no loopback either,
+        # so ping fails at once and nothing times out. Start-Sleep needs nothing.
+        import time
+
+        started = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired):
             sandbox.run(
-                ["cmd", "/c", "ping -n 30 127.0.0.1 >NUL"],
+                ["powershell", "-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
                 False,
                 cwd=self.ws,
                 timeout=2,
                 network=False,
                 config=APPCONTAINER_ON,
             )
+        self.assertLess(time.monotonic() - started, 20)
