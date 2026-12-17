@@ -424,18 +424,29 @@ class TestAppContainerIsReal(unittest.TestCase):
         self.assertIn("blocked", proc.stdout)
 
     def test_a_timeout_kills_it(self) -> None:
-        # Not `ping 127.0.0.1` to wait: an AppContainer has no loopback either,
-        # so ping fails at once and nothing times out. Start-Sleep needs nothing.
+        # The waiter has to be something that can't fail to start inside an
+        # AppContainer, or the test sees a quick exit instead of a timeout. `ping
+        # 127.0.0.1` failed (no loopback), and `powershell Start-Sleep` exited early
+        # on a windows-latest py3.12 runner (PR 31, Dec 2026). cmd.exe is what every
+        # other test here runs, and a `for /l` loop with no end is a cmd built-in:
+        # no other program, file or network is involved.
         import time
 
         started = time.monotonic()
-        with self.assertRaises(subprocess.TimeoutExpired):
-            sandbox.run(
-                ["powershell", "-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
+        try:
+            proc, _note = sandbox.run(
+                ["cmd", "/c", "for /l %i in (0,0,1) do @rem"],
                 False,
                 cwd=self.ws,
                 timeout=2,
                 network=False,
                 config=APPCONTAINER_ON,
+            )
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            self.fail(
+                f"exited instead of timing out: rc={proc.returncode} "
+                f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
             )
         self.assertLess(time.monotonic() - started, 20)
