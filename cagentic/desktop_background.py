@@ -6,21 +6,26 @@ in the tray menu. This is what makes the app a resident application rather than 
 around a web server, and it is Cagentic's only always-on mode: there is no standalone gateway
 or login service.
 
-The tray is pystray (part of the `desktop` extra, never the core install). Where it can't run —
-macOS, where it would fight pywebview for the main thread, or a Linux desktop without a tray —
-the app falls back to quitting on close, which is the honest behaviour when there is nowhere to
-reopen it from.
+The tray is pystray (part of the `desktop` extra, never the core install). On a Mac it is the
+menu-bar icon, and it can't run its own loop there: pywebview's Cocoa loop owns the main thread.
+So on macOS the icon is made on the main thread before pywebview starts and shares that loop
+(pystray's detached mode; `desktop_macos.py` has the rest of the Mac behaviour). Where no tray
+can run at all — a Linux desktop without one — the app falls back to quitting on close, which is
+the honest behaviour when there is nowhere to reopen it from.
 
-Starting at sign-in is a per-user registry Run entry on Windows and an XDG autostart file on
-Linux: both are what the OS's own startup settings list and let the person switch off, unlike a
-scheduled task or a service hidden from them. It launches with `--background`, which starts the
-gateway without showing the window.
+Starting at sign-in is a per-user registry Run entry on Windows, a LaunchAgent on macOS and an
+XDG autostart file on Linux: all three are what the OS's own startup settings list and let the
+person switch off (macOS shows the LaunchAgent under Login Items), unlike a scheduled task or a
+service hidden from them. The LaunchAgent rather than Apple's SMAppService because SMAppService
+wants a Developer ID-signed app and the Mac build ships unsigned for now. It launches with
+`--background`, which starts the gateway without showing the window.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import plistlib
 import shlex
 import sys
 import threading
@@ -32,6 +37,7 @@ _log = logging.getLogger("cagentic.desktop")
 AUTOSTART_NAME = "Cagentic"
 BACKGROUND_FLAG = "--background"
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+LAUNCH_AGENT_LABEL = "app.cagentic.desktop"
 
 
 # ------------------------------------------------------------------------------ autostart ---
@@ -59,7 +65,34 @@ def _xdg_autostart_file() -> Path:
     return Path(base) / "autostart" / "cagentic.desktop"
 
 
+def _launch_agent_file() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
+
+
+def launch_agent(args: list[str]) -> bytes:
+    """The LaunchAgent that starts Cagentic at login. Runs once (no KeepAlive): quitting from the
+    menu bar means quit, not "launchd, bring it back"."""
+    return plistlib.dumps(
+        {
+            "Label": LAUNCH_AGENT_LABEL,
+            "ProgramArguments": args,
+            "RunAtLoad": True,
+            "ProcessType": "Interactive",
+            # Ollama, started by the app, lives on after the app quits; without this launchd
+            # would clean it up along with the job.
+            "AbandonProcessGroup": True,
+        }
+    )
+
+
+def _translocated() -> bool:
+    # A Mac app run straight from Downloads lives at a random path that changes per launch.
+    return "/AppTranslocation/" in sys.executable
+
+
 def autostart_supported() -> bool:
+    if sys.platform == "darwin":
+        return not _translocated()
     return sys.platform == "win32" or sys.platform.startswith("linux")
 
 
@@ -75,6 +108,8 @@ def autostart_enabled() -> bool:
             return False
     if sys.platform.startswith("linux"):
         return _xdg_autostart_file().is_file()
+    if sys.platform == "darwin":
+        return _launch_agent_file().is_file()
     return False
 
 
@@ -120,6 +155,16 @@ def set_autostart(enabled: bool) -> bool:
             else:
                 path.unlink(missing_ok=True)
             return True
+        if sys.platform == "darwin":
+            path = _launch_agent_file()
+            if enabled:
+                if _translocated():
+                    return False  # the path would be gone by the next login
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(launch_agent(launch_command()))
+            else:
+                path.unlink(missing_ok=True)
+            return True
     except OSError:
         _log.warning("could not change start-at-sign-in", exc_info=True)
     return False
@@ -130,9 +175,6 @@ def set_autostart(enabled: bool) -> bool:
 
 def tray_supported() -> bool:
     """Whether a tray icon can run alongside the window on this platform."""
-    if sys.platform == "darwin":
-        # pystray's macOS backend needs the main thread, which pywebview's Cocoa loop owns.
-        return False
     try:
         import pystray  # noqa: F401
     except Exception:  # ImportError, or an X11/appindicator failure on import
@@ -149,12 +191,15 @@ class Tray:
         on_open: Callable[[], None],
         on_quit: Callable[[], None],
         on_check_updates: Callable[[], None] | None = None,
+        on_install_cli: Callable[[], None] | None = None,
     ) -> None:
         self._icon_path = icon_path
         self._on_open = on_open
         self._on_quit = on_quit
         self._on_check_updates = on_check_updates
+        self._on_install_cli = on_install_cli
         self._icon: Any = None
+        self._detached = sys.platform == "darwin"
 
     def start(self) -> bool:
         try:
@@ -166,7 +211,8 @@ class Tray:
                 # default=True: what a double-click on the icon does, and the bold entry.
                 pystray.MenuItem("Open Cagentic", self._open, default=True),
                 pystray.MenuItem(
-                    "Start when I sign in",
+                    # Each OS's own words for it.
+                    "Open at Login" if sys.platform == "darwin" else "Start when I sign in",
                     self._toggle_autostart,
                     checked=lambda item: autostart_enabled(),
                     visible=autostart_supported(),
@@ -176,9 +222,37 @@ class Tray:
                     self._check_updates,
                     visible=self._on_check_updates is not None,
                 ),
+                pystray.MenuItem(
+                    "Install terminal command",
+                    self._install_cli,
+                    visible=self._on_install_cli is not None,
+                ),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quit Cagentic", self._quit),
             )
+            if self._detached:
+                # macOS: on the main thread, before webview.start(), sharing pywebview's
+                # NSApplication — see the module docstring.
+                from . import desktop_macos
+
+                self._icon = pystray.Icon(
+                    "cagentic",
+                    image,
+                    "Cagentic",
+                    menu,
+                    darwin_nsapplication=desktop_macos.shared_application(),
+                )
+                # A setup that does nothing: the default one shows the icon from another
+                # thread, and AppKit wants the status item touched on the main thread only.
+                self._icon.run_detached(setup=lambda icon: None)
+                self._icon.visible = True
+                try:
+                    # A template image: macOS draws it black or white to suit the menu bar,
+                    # as it does every other menu-bar icon. menubar.png is the glyph alone.
+                    self._icon._icon_image.setTemplate_(True)
+                except Exception:
+                    _log.debug("menu-bar icon left as a plain image", exc_info=True)
+                return True
             self._icon = pystray.Icon("cagentic", image, "Cagentic", menu)
             threading.Thread(target=self._icon.run, name="cagentic-tray", daemon=True).start()
             return True
@@ -200,21 +274,43 @@ class Tray:
 
     def stop(self) -> None:
         icon, self._icon = self._icon, None
-        if icon is not None:
-            try:
+        if icon is None:
+            return
+        try:
+            if self._detached:
+                # Never icon.stop() here: in detached mode it stops the shared NSApplication,
+                # which is pywebview's loop. Taking the icon out of the menu bar is enough.
+                from . import desktop_macos
+
+                desktop_macos.on_main_thread(setattr, icon, "visible", False)
+            else:
                 icon.stop()
-            except Exception:
-                _log.debug("tray stop failed", exc_info=True)
+        except Exception:
+            _log.debug("tray stop failed", exc_info=True)
+
+    def _dispatch(self, func: Callable[[], None]) -> None:
+        """Menu callbacks run on the main thread on macOS; keep that thread free for Cocoa."""
+        if self._detached:
+            threading.Thread(target=func, name="cagentic-tray-action", daemon=True).start()
+        else:
+            func()
 
     def _open(self, icon: Any = None, item: Any = None) -> None:
-        self._on_open()
+        self._dispatch(self._on_open)
 
     def _toggle_autostart(self, icon: Any = None, item: Any = None) -> None:
         set_autostart(not autostart_enabled())
+        if self._detached and self._icon is not None:
+            # The checkmark is drawn when the macOS menu is built, so rebuild it.
+            self._icon.update_menu()
 
     def _check_updates(self, icon: Any = None, item: Any = None) -> None:
         if self._on_check_updates is not None:
-            self._on_check_updates()
+            self._dispatch(self._on_check_updates)
+
+    def _install_cli(self, icon: Any = None, item: Any = None) -> None:
+        if self._on_install_cli is not None:
+            self._dispatch(self._on_install_cli)
 
     def _quit(self, icon: Any = None, item: Any = None) -> None:
-        self._on_quit()
+        self._dispatch(self._on_quit)

@@ -9,6 +9,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib.util
+import json
+import os
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -19,6 +23,7 @@ from cagentic import __version__, desktop, ed25519, updater
 ROOT = Path(__file__).resolve().parents[1]
 SECRET = bytes(range(32))
 KEY = ed25519.public_key(SECRET)
+REAL_PLATFORM_KEY = updater.platform_key
 
 
 @pytest.fixture(autouse=True)
@@ -26,6 +31,9 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.delenv(updater.FAKE_ENV, raising=False)
     monkeypatch.setattr(updater, "can_install", lambda: True)
+    # Every test reads the Windows entry unless it says otherwise, whichever OS runs the suite
+    # (CI runs it on macOS too, where the real platform_key() would pick a Mac entry).
+    monkeypatch.setattr(updater, "platform_key", lambda *a, **k: "windows")
     return tmp_path
 
 
@@ -499,3 +507,195 @@ def test_every_release_has_notes():
 def test_no_private_key_is_committed():
     for path in ROOT.rglob("*.key"):
         assert ".venv" in path.parts, f"a key file is in the repository: {path}"
+
+
+# ---------------------------------------------------------------- the Mac app (0.6) ---------
+
+
+def mac_entry(arch="apple-silicon", version="9.0.0", payload=b"mac zip bytes", secret=SECRET):
+    url = f"{updater.RELEASE_DOWNLOAD_PREFIX}v{version}/Cagentic-{version}-mac-{arch}.zip"
+    sha = hashlib.sha256(payload).hexdigest()
+    sig = ed25519.sign(secret, updater.signed_message(version, url, sha, len(payload)))
+    return {
+        "url": url,
+        "sha256": sha,
+        "size": len(payload),
+        "signature": base64.b64encode(sig).decode(),
+    }
+
+
+def test_each_kind_of_mac_reads_its_own_entry():
+    assert REAL_PLATFORM_KEY("darwin", "arm64") == "macos-apple-silicon"
+    assert REAL_PLATFORM_KEY("darwin", "x86_64") == "macos-intel"
+    assert REAL_PLATFORM_KEY("win32", "AMD64") == "windows"
+    assert REAL_PLATFORM_KEY("linux", "x86_64") == "windows"
+
+
+def test_mac_entries_leave_the_windows_manifest_as_installed_apps_read_it():
+    manifest = signed()
+    manifest["macos-apple-silicon"] = mac_entry()
+    # What every Windows app already installed does: the default, top-level signature.
+    assert updater.parse_manifest(manifest, KEY).url.endswith(".exe")
+    mac = updater.parse_manifest(manifest, KEY, "macos-apple-silicon")
+    assert mac.url.endswith("-mac-apple-silicon.zip") and mac.version == "9.0.0"
+
+
+def test_a_mac_entry_cannot_borrow_the_windows_signature():
+    manifest = signed()
+    entry = mac_entry()
+    entry["signature"] = manifest["signature"]
+    manifest["macos-apple-silicon"] = entry
+    with pytest.raises(updater.UpdateError, match="signature"):
+        updater.parse_manifest(manifest, KEY, "macos-apple-silicon")
+
+
+def test_a_tampered_mac_entry_is_rejected():
+    manifest = signed()
+    manifest["macos-intel"] = mac_entry("intel")
+    manifest["macos-intel"]["size"] += 1
+    with pytest.raises(updater.UpdateError, match="signature"):
+        updater.parse_manifest(manifest, KEY, "macos-intel")
+
+
+def test_a_release_without_a_mac_build_is_no_update_on_a_mac(monkeypatch):
+    import requests
+
+    monkeypatch.setattr(updater, "platform_key", lambda *a, **k: "macos-intel")
+    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(data=signed("9.0.0")))
+    assert updater.check(key=KEY) is None
+
+
+def test_the_download_keeps_the_releases_file_name(monkeypatch, tmp_path):
+    import requests
+
+    payload = b"mac zip bytes"
+    manifest = signed()
+    manifest["macos-apple-silicon"] = mac_entry(payload=payload)
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=payload))
+    update = updater.parse_manifest(manifest, KEY, "macos-apple-silicon")
+    assert (
+        updater.download(update, lambda d, t: None).name == "Cagentic-9.0.0-mac-apple-silicon.zip"
+    )
+
+
+def test_the_release_script_adds_a_signed_entry_per_mac(monkeypatch, tmp_path):
+    sign_update = load_sign_update()
+    installer = tmp_path / f"Cagentic-Setup-{__version__}.exe"
+    installer.write_bytes(b"an installer")
+    arm = tmp_path / f"Cagentic-{__version__}-mac-apple-silicon.zip"
+    arm.write_bytes(b"arm zip")
+    intel = tmp_path / f"Cagentic-{__version__}-mac-intel.zip"
+    intel.write_bytes(b"intel zip")
+    monkeypatch.setattr(updater, "public_key", lambda: KEY)
+    monkeypatch.setenv("CAGENTIC_UPDATE_KEY", base64.b64encode(SECRET).decode())
+    monkeypatch.setenv("GITHUB_REF_NAME", f"v{__version__}")
+    assert sign_update.main([str(installer), str(arm), str(intel)]) == 0
+    manifest = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
+    assert updater.parse_manifest(manifest, KEY).url.endswith(installer.name)
+    for key, archive in (("macos-apple-silicon", arm), ("macos-intel", intel)):
+        update = updater.parse_manifest(manifest, KEY, key)
+        assert update.url.endswith(archive.name)
+        assert update.size == archive.stat().st_size
+
+
+def test_the_release_script_wants_the_windows_installer_first(monkeypatch, tmp_path):
+    sign_update = load_sign_update()
+    arm = tmp_path / f"Cagentic-{__version__}-mac-apple-silicon.zip"
+    arm.write_bytes(b"arm zip")
+    assert sign_update.main([str(arm)]) == 2
+    installer = tmp_path / "Cagentic-Setup.exe"
+    installer.write_bytes(b"x")
+    assert sign_update.main([str(installer), str(tmp_path / "something.zip")]) == 2
+
+
+def test_a_mac_app_run_from_the_disk_image_or_downloads_never_swaps_itself(tmp_path):
+    app = tmp_path / "Applications" / "Cagentic.app" / "Contents" / "MacOS"
+    app.mkdir(parents=True)
+    exe = str(app / "Cagentic")
+    assert updater.mac_bundle_replaceable(exe)
+    assert not updater.mac_bundle_replaceable(
+        "/Volumes/Cagentic/Cagentic.app/Contents/MacOS/Cagentic"
+    )
+    assert not updater.mac_bundle_replaceable(
+        "/private/var/folders/x/AppTranslocation/1/d/Cagentic.app/Contents/MacOS/Cagentic"
+    )
+    assert not updater.mac_bundle_replaceable(str(tmp_path / "python3"))
+
+
+def _fake_ditto(version: str):
+    def run(cmd, **kw):
+        if cmd[0] == "ditto":
+            app = Path(cmd[-1]) / "Cagentic.app" / "Contents"
+            (app / "MacOS").mkdir(parents=True)
+            (app / "MacOS" / "Cagentic").write_text("")
+            import plistlib
+
+            (app / "Info.plist").write_bytes(
+                plistlib.dumps({"CFBundleShortVersionString": version})
+            )
+        elif cmd[:2] == ["rm", "-rf"]:
+            import shutil
+
+            shutil.rmtree(cmd[2], ignore_errors=True)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    return run
+
+
+def test_the_unpacked_mac_app_must_be_the_signed_version(monkeypatch, tmp_path):
+    macos = tmp_path / "Applications" / "Cagentic.app" / "Contents" / "MacOS"
+    macos.mkdir(parents=True)
+    exe = str(macos / "Cagentic")
+    archive = tmp_path / "update.zip"
+    archive.write_bytes(b"zip")
+    manifest = signed()
+    manifest["macos-apple-silicon"] = mac_entry()
+    update = updater.parse_manifest(manifest, KEY, "macos-apple-silicon")
+
+    monkeypatch.setattr(updater.subprocess, "run", _fake_ditto("8.0.0"))
+    with pytest.raises(updater.UpdateError, match="isn't the version"):
+        updater.prepare_mac_bundle(archive, update, exe)
+    assert not (tmp_path / "Applications" / ".Cagentic-update-9.0.0").exists()
+
+    monkeypatch.setattr(updater.subprocess, "run", _fake_ditto("9.0.0"))
+    new_app = updater.prepare_mac_bundle(archive, update, exe)
+    assert new_app == tmp_path / "Applications" / ".Cagentic-update-9.0.0" / "Cagentic.app"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the swap helper is a POSIX shell script")
+def test_the_swap_helper_replaces_the_bundle_and_reopens_it(tmp_path):
+    apps = tmp_path / "Applications"
+    old = apps / "Cagentic.app"
+    (old / "Contents").mkdir(parents=True)
+    (old / "Contents" / "version").write_text("old")
+    new = apps / ".Cagentic-update-9.0.0" / "Cagentic.app"
+    (new / "Contents").mkdir(parents=True)
+    (new / "Contents" / "version").write_text("new")
+    # `open` stands in for macOS's: record what would be reopened.
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "open").write_text(f'#!/bin/sh\necho "$1" > "{tmp_path}/opened"\n')
+    (stub / "open").chmod(0o755)
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()  # a pid that has already exited: the app has quit
+    env = {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}"}
+    subprocess.run(updater.mac_swap_command(new, pid=gone.pid), env=env, check=True, timeout=30)
+    assert (old / "Contents" / "version").read_text() == "new"
+    assert not (apps / ".Cagentic-update-9.0.0").exists()
+    assert not (apps / "Cagentic.app.previous").exists()
+    assert (tmp_path / "opened").read_text().strip() == str(old)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="flock is POSIX")
+def test_an_open_terminal_holds_back_a_mac_update(monkeypatch):
+    monkeypatch.setattr(updater.sys, "platform", "darwin")
+    monkeypatch.setattr(updater, "_cli_mutex", None)
+    assert not updater.cli_sessions_running()
+    updater.enter_cli_session()
+    try:
+        assert updater.cli_sessions_running()
+    finally:
+        updater._cli_mutex.close()
+        monkeypatch.setattr(updater, "_cli_mutex", None)
+    assert not updater.cli_sessions_running()

@@ -1,0 +1,271 @@
+"""The Mac app (0.6): bundle, menu-bar icon, Open at Login, and the `cagentic` terminal command.
+
+CI runs this on Linux and Windows too, so nothing here touches Cocoa: the Mac decisions are pure
+functions or take their OS calls as fakes. What only a real Mac can show — the window, the menu
+bar, Gatekeeper — is the Desktop workflow's macOS self-test and a person trying the .dmg.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import plistlib
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from cagentic import desktop, desktop_macos
+from cagentic import desktop_background as bg
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    return tmp_path
+
+
+def _load(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def fake_bundle(tmp_path: Path) -> Path:
+    macos = tmp_path / "Applications" / "Cagentic.app" / "Contents" / "MacOS"
+    macos.mkdir(parents=True)
+    (macos / "Cagentic").write_text("")
+    (macos / "cagentic-cli").write_text("")
+    return macos
+
+
+# ----------------------------------------------------------------------- Open at Login ----
+
+
+def test_open_at_login_round_trips_as_a_launch_agent(monkeypatch, tmp_path):
+    monkeypatch.setattr(bg.sys, "platform", "darwin")
+    monkeypatch.setattr(bg.sys, "frozen", True, raising=False)
+    exe = str(fake_bundle(tmp_path) / "Cagentic")
+    monkeypatch.setattr(bg.sys, "executable", exe)
+    monkeypatch.setattr(bg.Path, "home", classmethod(lambda cls: tmp_path / "home"))
+
+    assert bg.autostart_supported() and not bg.autostart_enabled()
+    assert bg.set_autostart(True) and bg.autostart_enabled()
+    agent = plistlib.loads(bg._launch_agent_file().read_bytes())
+    assert agent["Label"] == bg.LAUNCH_AGENT_LABEL
+    assert agent["ProgramArguments"] == [exe, "--background"]
+    assert agent["RunAtLoad"] is True
+    # Quit means quit: launchd must not bring the app back.
+    assert "KeepAlive" not in agent
+    assert agent["AbandonProcessGroup"] is True, "Ollama, started by the app, outlives it"
+    assert bg.set_autostart(False) and not bg.autostart_enabled()
+
+
+def test_open_at_login_refuses_a_translocated_app(monkeypatch, tmp_path):
+    monkeypatch.setattr(bg.sys, "platform", "darwin")
+    monkeypatch.setattr(bg.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(
+        bg.sys,
+        "executable",
+        "/private/var/folders/x/AppTranslocation/1234/d/Cagentic.app/Contents/MacOS/Cagentic",
+    )
+    monkeypatch.setattr(bg.Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    assert not bg.autostart_supported()
+    assert not bg.set_autostart(True)
+    assert not bg._launch_agent_file().exists()
+
+
+# ------------------------------------------------------------------------ the menu bar ----
+
+
+class RecordingIcon:
+    def __init__(self) -> None:
+        self.stopped = False
+        self.visible = True
+        self.menus = 0
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def update_menu(self) -> None:
+        self.menus += 1
+
+
+def test_the_menu_bar_icon_never_stops_the_shared_cocoa_loop(monkeypatch):
+    calls = []
+    monkeypatch.setattr(desktop_macos, "on_main_thread", lambda f, *a: calls.append((f, a)))
+    tray = bg.Tray(Path("x.png"), on_open=lambda: None, on_quit=lambda: None)
+    tray._detached = True
+    icon = RecordingIcon()
+    tray._icon = icon
+    tray.stop()
+    assert not icon.stopped, "in detached mode stop() would stop pywebview's NSApplication"
+    assert calls == [(setattr, (icon, "visible", False))]
+
+
+def test_menu_bar_actions_leave_the_main_thread(monkeypatch):
+    import threading
+
+    ran = threading.Event()
+    seen = []
+
+    def on_open() -> None:
+        seen.append(threading.current_thread() is threading.main_thread())
+        ran.set()
+
+    tray = bg.Tray(Path("x.png"), on_open=on_open, on_quit=lambda: None)
+    tray._detached = True
+    tray._open()
+    assert ran.wait(2)
+    assert seen == [False]
+
+
+def test_closing_on_a_mac_hides_the_window_and_the_dock_icon(monkeypatch, tmp_path):
+    from test_desktop_app import HideableWindow, TrayStub
+
+    docked = []
+    monkeypatch.setattr(desktop.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_macos, "set_dock_visible", docked.append)
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = HideableWindow()
+    app.tray = TrayStub()
+    assert app.on_closing() is False
+    assert app.window.hidden.wait(2)
+    assert docked == [False]
+    assert "menu bar" in app.tray.notes[0]
+    app.bring_forward()
+    assert docked == [False, True]
+
+
+# ----------------------------------------------------------------- the terminal command ----
+
+
+def test_the_cli_is_found_inside_the_bundle(tmp_path):
+    macos = fake_bundle(tmp_path)
+    exe = str(macos / "Cagentic")
+    assert desktop_macos.bundle_path(exe) == macos.parent.parent.resolve()
+    assert desktop_macos.cli_executable(exe) == (macos / "cagentic-cli").resolve()
+    assert desktop_macos.cli_executable(str(tmp_path / "python3")) is None
+
+
+def test_the_link_script_quotes_paths_with_spaces():
+    script = desktop_macos.link_script(
+        Path("/Applications/My Apps/Cagentic.app/Contents/MacOS/cagentic-cli"),
+        Path("/usr/local/bin/cagentic"),
+    )
+    assert script.startswith("mkdir -p /usr/local/bin && ln -sfn ")
+    assert "'/Applications/My Apps/Cagentic.app/Contents/MacOS/cagentic-cli'" in script
+
+
+def test_the_admin_prompt_escapes_the_script_for_applescript():
+    text = desktop_macos.applescript_for('echo "hi" \\ there')
+    assert 'do shell script "echo \\"hi\\" \\\\ there"' in text
+    assert text.endswith("with administrator privileges")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_install_cli_links_without_a_prompt_when_it_can(monkeypatch, tmp_path):
+    macos = fake_bundle(tmp_path)
+    exe = str(macos / "Cagentic")
+    link = tmp_path / "bin" / "cagentic"
+    ran = []
+    real_run = subprocess.run
+
+    def run(cmd, **kw):
+        ran.append(cmd[0])
+        return real_run(cmd, **kw)
+
+    monkeypatch.setattr(desktop_macos.subprocess, "run", run)
+    ok, message = desktop_macos.install_cli(link=link, executable=exe)
+    assert ok, message
+    assert ran == ["/bin/sh"], "no osascript prompt when the folder is writable"
+    assert desktop_macos.cli_installed(link=link, executable=exe)
+    ok, message = desktop_macos.install_cli(link=link, executable=exe)
+    assert ok and "already" in message
+
+
+def test_install_cli_reports_a_cancelled_password_prompt(monkeypatch, tmp_path):
+    exe = str(fake_bundle(tmp_path) / "Cagentic")
+
+    def run(cmd, **kw):
+        if cmd[0] == "osascript":
+            return subprocess.CompletedProcess(cmd, 1, "", "User canceled. (-128)")
+        return subprocess.CompletedProcess(cmd, 1, b"", b"Permission denied")
+
+    monkeypatch.setattr(desktop_macos.subprocess, "run", run)
+    ok, message = desktop_macos.install_cli(link=tmp_path / "nope" / "cagentic", executable=exe)
+    assert not ok and message.startswith("Cancelled")
+
+
+def test_install_cli_wants_the_app_in_applications_first(tmp_path):
+    exe = "/private/var/folders/x/AppTranslocation/1/d/Cagentic.app/Contents/MacOS/Cagentic"
+    ok, message = desktop_macos.install_cli(link=tmp_path / "cagentic", executable=exe)
+    assert not ok  # no bundle on disk at that path, or translocated: either way, not linked
+    assert not (tmp_path / "cagentic").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_the_cli_link_starts_the_cli_not_the_window(tmp_path):
+    entry = _load(ROOT / "packaging" / "windows" / "entry.py", "cagentic_entry")
+    cli = fake_bundle(tmp_path) / "cagentic-cli"
+    link = tmp_path / "cagentic"
+    link.symlink_to(cli)
+    assert entry.is_cli(str(link)), "by its own name the link would open the desktop app"
+    assert not entry.is_cli(str(cli.parent / "Cagentic"))
+    assert entry.is_cli(r"C:\Program Files\Cagentic\cagentic.com")
+
+
+# ------------------------------------------------------------------------ the bundle -------
+
+
+def test_the_bundle_keeps_its_dock_icon_and_asks_before_listening():
+    build = _load(ROOT / "packaging" / "macos" / "build.py", "cagentic_mac_build")
+    plist = build.info_plist("0.6.0")
+    # PyInstaller marks a bundle with any console executable as background-only: no Dock, no
+    # menus. cagentic-cli is a console executable.
+    assert plist["LSBackgroundOnly"] is False
+    assert plist["CFBundleShortVersionString"] == "0.6.0"
+    assert plist["NSMicrophoneUsageDescription"]
+    assert plist["NSSpeechRecognitionUsageDescription"]
+    assert build.artifact_name("0.6.0", "dmg", "arm64") == "Cagentic-0.6.0-mac-apple-silicon.dmg"
+    assert build.artifact_name("0.6.0", "zip", "x86_64") == "Cagentic-0.6.0-mac-intel.zip"
+
+
+def test_the_window_is_the_bundles_main_executable():
+    spec = (ROOT / "packaging" / "macos" / "cagentic.spec").read_text(encoding="utf-8")
+    collect = spec[spec.index("COLLECT(") :]
+    # BUNDLE names the first executable in the collection CFBundleExecutable.
+    assert collect.index("exe,") < collect.index("cli_exe")
+    assert 'name="cagentic-cli"' in spec, "entry.py and desktop_macos look for this name"
+    assert desktop_macos.CLI_NAME == "cagentic-cli"
+
+
+def test_ci_builds_and_self_tests_both_kinds_of_mac():
+    workflow = (ROOT / ".github" / "workflows" / "desktop.yml").read_text(encoding="utf-8")
+    assert "packaging/macos/build.py" in workflow
+    assert "macos-15-intel" in workflow and "runner: macos-15\n" in workflow
+    assert "Contents/MacOS/Cagentic --self-test" in workflow
+
+
+def test_the_menu_bar_glyph_ships():
+    assert desktop._asset_path("menubar.png").is_file()
+
+
+def test_nothing_outside_the_mac_module_imports_pyobjc():
+    for path in (ROOT / "cagentic").rglob("*.py"):
+        if path.name == "desktop_macos.py":
+            continue
+        text = path.read_text(encoding="utf-8")
+        for name in ("import AppKit", "import objc", "from PyObjCTools", "import Foundation"):
+            assert name not in text, f"{path.name} imports PyObjC; keep it in desktop_macos.py"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa only on a Mac")
+def test_the_app_hooks_install_on_a_real_mac():
+    pytest.importorskip("webview")
+    assert desktop_macos.install_app_hooks(on_quit=lambda: None, on_reopen=lambda: None)

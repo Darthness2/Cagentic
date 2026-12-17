@@ -44,7 +44,7 @@ jobs:
       - run: python -m pip install -e '.[dev]' pip-audit
       - name: Audit the installed environment
         run: python -m pip_audit --skip-editable --progress-spinner off
-      - name: Audit the Windows build pins
+      - name: Audit the desktop build pins (Windows and Mac)
         run: >
           python -m pip_audit --progress-spinner off --no-deps --disable-pip
           -r packaging/windows/requirements-build.txt

@@ -113,14 +113,24 @@ front end is a renderer of that stream:
   (the optional `desktop` extra). It runs `_run_runtime` in `desktop` mode on a
   worker thread and is handed the gateway through `RuntimeOptions.on_gateway` /
   `stop_event`; `desktop` mode is refused without that host. Its first screen and first-run setup
-  are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`.
+  are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`, the
+  Mac build `packaging/macos/` (an ad-hoc-signed `Cagentic.app` with
+  `cagentic-cli` beside it in `Contents/MacOS`, in a `.dmg`; same `entry.py`).
   `desktop_background.py` keeps it resident: closing hides to a pystray tray
-  icon, and start-at-sign-in (Run key / XDG autostart) launches `--background`.
+  icon, and start-at-sign-in (Run key / LaunchAgent / XDG autostart) launches
+  `--background`. On macOS the icon is in the menu bar and must share pywebview's
+  Cocoa loop (pystray `run_detached`; never `icon.stop()` there, it stops that
+  loop). Everything else Mac-only — Cmd+Q vs the close button, Dock reopen, the
+  Dock icon while hidden, the `/usr/local/bin/cagentic` link — is in
+  `desktop_macos.py`, the only module allowed to import PyObjC.
   `updater.py` is the auto-update (signed `latest.json` on each release, verified
   with the pure-Python `ed25519.py` against `update_key.pub`); its card is
   `desktop_assets/update.js`, injected by the shell so it doesn't touch the
   gateway UI. `signed_message()` is a contract with every installed copy: never
-  change it, and never commit the private key. The Windows build also ships the
+  change it, and never commit the private key. Mac entries (`macos-apple-silicon`,
+  `macos-intel`) each carry their own signature beside the untouched Windows block;
+  a Mac update is a zip of the new `Cagentic.app`, swapped in by a shell helper
+  after the app quits. The Windows build also ships the
   terminal CLI as `cagentic.com` beside `Cagentic.exe` (same script, same
   `_internal`, `{app}` on the user's PATH), so one update moves both; an open CLI
   session holds the `CagenticCliRunning` mutex and the updater waits for it.

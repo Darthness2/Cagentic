@@ -8,7 +8,7 @@ Tauri were both ruled out for exactly that. There is no standalone gateway any m
 or in the tray, the same gateway serves the Chrome extension's side panel and, with LAN mode on,
 phones paired through `/token`. The desktop app and the terminal are the two ways to run
 Cagentic. pywebview is an optional extra (`pip install cagentic[desktop]`), so the core install
-keeps its four dependencies; the Windows build bundles it.
+keeps its four dependencies; the Windows and Mac builds bundle it.
 
 What the shell adds on top of the gateway:
 
@@ -22,7 +22,7 @@ What the shell adds on top of the gateway:
   window's size and place remembered between launches, and a log file in place of the console a
   windowed build doesn't have.
 
-Closing the window hides it to the tray where there is one (`desktop_background.py`), so the
+Closing the window hides it to the tray (the menu bar on a Mac; `desktop_background.py`), so the
 gateway, routines and the extension keep running; quitting stops the gateway with it.
 """
 
@@ -703,6 +703,15 @@ class DesktopApp:
         self.bring_forward()
         threading.Thread(target=self.updates.check_now, daemon=True).start()
 
+    def install_terminal_command(self) -> None:
+        """The menu bar's "Install terminal command" (macOS): link `cagentic` into the app."""
+        from . import desktop_macos
+
+        ok, message = desktop_macos.install_cli()
+        _log.info("terminal command: %s", message)
+        if self.tray is not None:
+            self.tray.notify(message)
+
     def _restart_for_update(self) -> None:
         """The installer is running: quit for real so it can replace the files, then it reopens us."""
         self.quit()
@@ -727,9 +736,10 @@ class DesktopApp:
             # Once, the first time: a window that vanishes without a word reads as a crash.
             self.prefs["tray_hint_shown"] = True
             save_prefs(self.prefs)
+            where = "menu bar" if sys.platform == "darwin" else "tray"
             self.tray.notify(
                 "Cagentic is still running, so routines and the browser extension keep "
-                "working. Open or quit it from the tray icon."
+                f"working. Open or quit it from the {where} icon."
             )
         return False
 
@@ -739,6 +749,11 @@ class DesktopApp:
             self.window.hide()
         except Exception:
             _log.debug("could not hide the window", exc_info=True)
+        if sys.platform == "darwin":
+            # Out of the Dock while hidden, as a tray app leaves the Windows taskbar.
+            from . import desktop_macos
+
+            desktop_macos.set_dock_visible(False)
 
     def quit(self) -> None:
         """Quit for real: from the tray menu, which is the only Quit while the tray runs."""
@@ -770,6 +785,10 @@ class DesktopApp:
         if window is None:
             return
         self._window_hidden = False
+        if sys.platform == "darwin":
+            from . import desktop_macos
+
+            desktop_macos.set_dock_visible(True)
         try:
             window.show()
             window.restore()
@@ -954,16 +973,38 @@ def self_test() -> int:
     import urllib.request
 
     failures = []
-    for name in ("splash.html", "cagentic.png", "cagentic.ico"):
+    for name in ("splash.html", "cagentic.png", "cagentic.ico", "menubar.png"):
         if not _asset_path(name).is_file():
             failures.append(f"missing desktop asset {name}")
     try:
         import webview  # noqa: F401
     except Exception as exc:
         failures.append(f"pywebview unavailable: {exc}")
-    if sys.platform == "win32" and not desktop_background.tray_supported():
-        # Without it, closing the window quits instead of going to the tray.
+    if sys.platform in ("win32", "darwin") and not desktop_background.tray_supported():
+        # Without it, closing the window quits instead of going to the tray / menu bar.
         failures.append("pystray (the tray icon) is not in the build")
+
+    if sys.platform == "darwin":
+        # The Cocoa side a packager can lose: pywebview's backend, pystray's macOS backend
+        # (picked by name at import), and the app-delegate hooks that make Cmd+Q quit.
+        try:
+            from webview.platforms import cocoa  # noqa: F401
+
+            from . import desktop_macos
+
+            if not desktop_macos.install_app_hooks(on_quit=lambda: None, on_reopen=lambda: None):
+                failures.append("the macOS app hooks (Cmd+Q, Dock reopen) did not install")
+        except Exception as exc:
+            failures.append(f"pywebview's Cocoa backend unavailable: {exc}")
+        try:
+            import pystray._darwin  # noqa: F401
+        except Exception as exc:
+            failures.append(f"pystray's macOS backend unavailable: {exc}")
+        if getattr(sys, "frozen", False):
+            from . import desktop_macos
+
+            if desktop_macos.cli_executable() is None:
+                failures.append("cagentic-cli is missing from Contents/MacOS")
 
     if sys.platform == "win32":
         # Load the window icon the way pywebview's WinForms window does. A PNG-compressed .ico
@@ -1094,15 +1135,27 @@ def main(argv: list[str] | None = None) -> int:
     window.events.closed += app.on_closed
     window.events.closing += app.on_closing
 
+    mac_app = sys.platform == "darwin"
     if desktop_background.tray_supported():
         tray = desktop_background.Tray(
-            _asset_path("cagentic.png"),
+            _asset_path("menubar.png" if mac_app else "cagentic.png"),
             on_open=app.bring_forward,
             on_quit=app.quit,
             on_check_updates=app.check_updates_from_tray,
+            # Windows' installer puts the CLI on PATH; a Mac drag-install has no such step.
+            on_install_cli=app.install_terminal_command
+            if mac_app and getattr(sys, "frozen", False)
+            else None,
         )
         if tray.start():
             app.tray = tray
+    if mac_app:
+        from . import desktop_macos
+
+        # Cmd+Q quits (rather than hiding like the close button) and a Dock click reopens.
+        desktop_macos.install_app_hooks(on_quit=app.quit, on_reopen=app.bring_forward)
+        if app._window_hidden:
+            desktop_macos.set_dock_visible(False)
 
     storage = _desktop_dir() / "webview"
     # Named outright on Windows so a machine without WebView2 fails loudly below rather than

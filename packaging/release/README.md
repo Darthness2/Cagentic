@@ -22,8 +22,10 @@ update. It never goes in the repository or a chat.
    card's "What's new" and on the release page. The release fails without it.
 3. Move the CHANGELOG's *Unreleased* section under the version.
 4. Merge to `main`, then tag it: `git tag v<version> && git push origin v<version>`.
-5. The *Desktop* workflow builds the installer, self-tests the exe, signs `latest.json` and
-   attaches both to the release. Publish it as a full release, not a pre-release:
+5. The *Desktop* workflow builds the Windows installer and the two Mac apps (Apple silicon,
+   Intel), self-tests each, then its `release` job signs one `latest.json` naming all of them
+   and attaches everything to the release, the manifest last. A Mac build that failed is left
+   out (Mac apps see no update for that release); a failed Windows build stops the release. Publish it as a full release, not a pre-release:
    `releases/latest` skips pre-releases, so installed apps would never see it.
 
 ## When a release is bad: rolling back

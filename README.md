@@ -111,6 +111,14 @@ the Chrome extension's side panel, a browser tab at `http://localhost:8700`, and
   the [releases](https://github.com/Darthness2/Cagentic/releases) (or the
   `cagentic-windows` artifact of the latest *Desktop* workflow run) and run it.
   It installs for your user only, so it never asks for an administrator.
+- **Mac, no Python needed:** download `Cagentic-<version>-mac-apple-silicon.dmg`
+  (M1 or later) or `…-mac-intel.dmg` from the releases, open it and drag
+  Cagentic to Applications. The app isn't signed by Apple yet, so the first
+  time you open it macOS says it can't check it for malware. Click **Done**,
+  open **System Settings → Privacy & Security**, scroll down to the line about
+  Cagentic and click **Open Anyway**, then confirm. That's needed once, not at
+  every update. To use `cagentic` in a terminal, pick **Install terminal
+  command** from the menu-bar icon.
 - **From source, any platform:** `python run.py --desktop`, or
   `pip install "cagentic[desktop]"` and then `cagentic-desktop`.
 
@@ -123,15 +131,19 @@ Closing the window doesn't quit Cagentic: it keeps running in the system tray,
 so routines fire and the Chrome extension stays connected. Open it again from
 the tray icon (or by launching it again), and quit it from the tray menu. The
 same menu has **Start when I sign in**, which launches Cagentic hidden in the
-tray at sign-in; the Windows installer offers it as a checkbox too. On macOS,
-or a Linux desktop without a tray, closing the window quits. If the app won't
-start, its log is `~/.config/cagentic/logs/desktop.log`.
+tray at sign-in; the Windows installer offers it as a checkbox too. On a Mac
+the icon is in the menu bar: closing the window also takes Cagentic out of the
+Dock until you open it again, **Cmd+Q** quits, and the menu item is called
+**Open at Login** (it shows up in System Settings → General → Login Items). On a
+Linux desktop without a tray, closing the window quits. If the app won't start,
+its log is `~/.config/cagentic/logs/desktop.log`.
 
-The installed Windows app updates itself. It checks GitHub for a new release
+The installed app updates itself, on Windows and on a Mac. It checks GitHub for a new release
 when it opens and every six hours; when there is one, a card in the corner says
 **Cagentic 0.2.0 is available** with an **Update and restart** button, which
-downloads the installer, checks it, installs it with only a progress bar and
-reopens Cagentic. **Later** hides the card until the next version; Settings →
+downloads the installer (on a Mac, the new app), checks it, installs it and
+reopens Cagentic. A Mac app can only replace itself from the Applications folder
+of an account that can write there; otherwise the card links to the download. **Later** hides the card until the next version; Settings →
 Updates and the tray menu both have **Check for updates**. The installer isn't code-signed, so each release
 is signed with the project's own key instead, and the app runs nothing that
 doesn't carry that signature. Releasing is in
@@ -142,6 +154,13 @@ To build the Windows app yourself:
 ```bash
 python -m pip install -c packaging/windows/requirements-build.txt -e ".[desktop]" pyinstaller
 python packaging/windows/build.py   # dist/Cagentic/, a portable zip, and the installer if Inno Setup is installed
+```
+
+And the Mac app, on a Mac:
+
+```bash
+python -m pip install -c packaging/windows/requirements-build.txt -e ".[desktop]" pyinstaller
+python packaging/macos/build.py     # dist/Cagentic.app, the .dmg, and the zip in-app updates use
 ```
 
 ## Quickstart
