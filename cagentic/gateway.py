@@ -97,6 +97,40 @@ LAN_PAUSED = (
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
 
+# The public site that may ask a visitor's local gateway whether it is running.
+# See Gateway.site_origins for what that does and does not grant.
+DEFAULT_SITE_ORIGINS = ("https://cagentic.vercel.app",)
+_PRESENCE_MAX_MODELS = 50
+
+
+def _site_origins(raw: object) -> frozenset[str]:
+    """Normalise config gateway.site_origins to a set of exact https origins.
+
+    Exact scheme://host[:port] strings only: a wildcard or a path would make
+    the allowlist mean something other than what it says, and plain http is
+    refused because anyone on the visitor's network could impersonate it.
+    """
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return frozenset()
+    out: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        try:
+            parsed = urlparse(item.strip())
+        except ValueError:
+            continue
+        if parsed.scheme != "https" or not parsed.hostname or "*" in item:
+            continue
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            continue
+        port = f":{parsed.port}" if parsed.port else ""
+        out.add(f"https://{parsed.hostname.lower()}{port}")
+    return frozenset(out)
+
+
 # The web command catalog is intentionally smaller than the terminal catalog:
 # chat save/delete/resend already have dedicated controls, and terminal-only
 # Terminal-only commands such as /login have no honest web equivalent.
@@ -480,6 +514,14 @@ class Gateway:
         # existed only for the container image, which is gone; leaving it would
         # be a way to listen on every interface without the LAN opt-in.
         self.bind = "0.0.0.0" if self.lan else "127.0.0.1"
+
+        # Websites allowed to ask "is Cagentic running here?" (GET /api/presence)
+        # from a visitor's browser — the cagentic.vercel.app page uses it to hand a
+        # visitor who already has Cagentic straight to this local UI. They get
+        # that one read-only answer and nothing else: every other route keeps
+        # the localhost-only Origin check and the secret token, so an allowed
+        # site can never drive the assistant. An empty list turns it off.
+        self.site_origins = _site_origins(gw_cfg.get("site_origins", DEFAULT_SITE_ORIGINS))
 
         # Restore the persisted effort dial (set live via /api/effort).
         effort = str(config.get("effort") or "").strip().lower()
@@ -2657,6 +2699,27 @@ class Gateway:
         self.engine.refresh_system_prompt()
         return None
 
+    def presence(self) -> dict:
+        """The one answer an allowed website may read: that Cagentic is here.
+
+        Deliberately thin. No token, no chats, no workspace, no settings —
+        only enough for the page to say "Cagentic is running with these
+        models" and link to this UI, which then authenticates on its own.
+        Model names come from the cache so a slow or absent Ollama never makes
+        the page wait; a miss kicks off a background refresh instead.
+        """
+        cached = _all_models(self.config, cached_only=True)
+        local = [str(m) for m in (cached.get("ollama") or [])][:_PRESENCE_MAX_MODELS]
+        if not local:
+            _warm_model_cache(self.config)
+        return {
+            "app": "cagentic",
+            "version": __import__("cagentic").__version__,
+            "model": self._model_spec,
+            "models": local,
+            "ui": "/",
+        }
+
     def bootstrap(self) -> dict:
         settings = self.get_settings()
         return {
@@ -3758,11 +3821,19 @@ class _Handler(BaseHTTPRequestHandler):
     def _deny(self) -> None:
         self._send(b"forbidden", "text/plain", status=403)
 
-    def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+    def _send(
+        self,
+        body: bytes,
+        content_type: str,
+        status: int = 200,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self._security_headers()
             self.end_headers()
             self.wfile.write(body)
@@ -3770,8 +3841,29 @@ class _Handler(BaseHTTPRequestHandler):
             # Client closed mid-response. Includes Windows' ConnectionAbortedError.
             pass
 
-    def _json(self, obj, status: int = 200) -> None:
-        self._send(json.dumps(obj).encode("utf-8"), "application/json", status)
+    def _json(self, obj, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
+        self._send(json.dumps(obj).encode("utf-8"), "application/json", status, extra_headers)
+
+    def _send_presence(self) -> None:
+        """Answer GET /api/presence — readable by local pages and allowed sites.
+
+        Still refuses a non-loopback Host (DNS rebinding) and any Origin that
+        is neither local nor allowed. CORS is granted per origin, echoed back
+        exactly, so the answer is never readable by a site that isn't listed.
+        """
+        gw = self._gw()
+        if not gw.lan and not self._host_is_local():
+            self._deny()
+            return
+        origin = (self.headers.get("Origin") or "").strip()
+        headers = {"Cache-Control": "no-store", "Vary": "Origin"}
+        if origin:
+            allowed = self._origin_ok() or origin.lower().rstrip("/") in gw.site_origins
+            if not allowed:
+                self._deny()
+                return
+            headers["Access-Control-Allow-Origin"] = origin
+        self._json(gw.presence(), extra_headers=headers)
 
     # Cap on a normal JSON request body. Uploads carry base64 (≈4/3 overhead)
     # plus the JSON envelope, so they get their own, larger ceiling — but both
@@ -3813,6 +3905,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(_FONTS[path], "font/woff2")
             else:
                 self._send(_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+            return
+        # The only /api/* route without the token: it answers "is Cagentic
+        # running here?" for the cagentic.vercel.app page and nothing more.
+        if path == "/api/presence":
+            self._send_presence()
             return
         # Everything under /api/* requires auth.
         if path.startswith("/api/"):

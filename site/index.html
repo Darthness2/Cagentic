@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cagentic: an AI assistant that runs on your computer</title>
+  <meta name="description" content="Cagentic is a local-first assistant. It remembers what matters, works in your files, drives your browser and plans your week, on models you run yourself.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta property="og:title" content="Cagentic">
+  <meta property="og:description" content="An AI assistant that runs on your computer.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/Geist-Regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/Geist-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="mark" viewBox="0 0 24 24">
+      <path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+    </symbol>
+  </svg>
+
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top">
+    <div class="wrap top-row">
+      <a class="brand" href="#" aria-label="Cagentic home">
+        <svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg>
+        <span>Cagentic</span>
+      </a>
+      <nav class="top-nav" aria-label="Main">
+        <a href="#demo">Try it</a>
+        <a href="#features">What it does</a>
+        <a href="#install">Install</a>
+        <a class="nav-cta" href="https://github.com/Darthness2/Cagentic">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <p class="pill"><span class="dot dot-ok" aria-hidden="true"></span>Open-source preview</p>
+      <h1 id="hero-title">An assistant that lives on your computer.</h1>
+      <p class="lede">Cagentic remembers what matters to you, works in your files, drives your browser and plans your week. It runs on models you already have, so your conversations never leave your machine.</p>
+      <p class="hero-note">Works with Ollama and Hugging Face models, or OpenAI and Anthropic if you want them. <a href="#probe">Is it already on this computer?</a></p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#demo">Try the demo</a>
+        <a class="btn" href="#install">Install Cagentic</a>
+      </div>
+    </section>
+
+    <!-- The probe: finds Cagentic or Ollama on the visitor's own machine. -->
+    <section class="scan wrap" aria-labelledby="probe-title">
+      <div class="panel probe" id="probe" data-state="idle">
+        <span class="corner corner-tl" aria-hidden="true"></span>
+        <span class="corner corner-br" aria-hidden="true"></span>
+        <div class="panel-head">
+          <span class="dot probe-dot" aria-hidden="true"></span>
+          <h2 id="probe-title">This computer</h2>
+          <span class="probe-sub" id="probe-sub">Not checked yet</span>
+          <code class="panel-cmd" id="probe-addr">127.0.0.1:8700</code>
+        </div>
+
+        <div class="probe-body" aria-live="polite">
+          <div class="pane" data-pane="idle">
+            <div class="pane-row">
+              <p>Already have Cagentic or Ollama? This page can find them on your computer and connect you. Your browser may ask first.</p>
+              <button class="btn btn-primary" id="probe-run" type="button">Check this computer</button>
+            </div>
+          </div>
+
+          <div class="pane" data-pane="checking" hidden>
+            <div class="pane-row"><p>Looking for Cagentic and Ollama…</p></div>
+          </div>
+
+          <div class="pane" data-pane="cagentic" hidden>
+            <div class="pane-row">
+              <p><strong>Cagentic <span data-fill="version"></span> is running.</strong> <span data-fill="model-line"></span></p>
+              <a class="btn btn-primary" id="open-cagentic" href="http://127.0.0.1:8700/">Open Cagentic</a>
+            </div>
+            <table class="models"><thead><tr><th scope="col">Model</th><th scope="col">From</th><th scope="col"><span class="sr-only">Status</span></th></tr></thead><tbody data-fill="models"></tbody></table>
+            <label class="check pane-pad">
+              <input type="checkbox" id="auto-open">
+              <span>Open Cagentic automatically when I visit this page</span>
+            </label>
+          </div>
+
+          <div class="pane" data-pane="ollama" hidden>
+            <div class="pane-row">
+              <p><strong>Ollama is running with <span data-fill="count"></span>.</strong> Cagentic isn't, so for now these are plain models. Cagentic is what gives them memory, tools and your files.</p>
+              <a class="btn" href="#demo" id="talk-own">Chat with one below</a>
+            </div>
+            <table class="models"><thead><tr><th scope="col">Model</th><th scope="col">From</th><th scope="col"><span class="sr-only">Status</span></th></tr></thead><tbody data-fill="models"></tbody></table>
+          </div>
+
+          <div class="pane" data-pane="ollama-locked" hidden>
+            <div class="pane-row">
+              <p><strong>Ollama is running.</strong> It doesn't let websites see your models yet, which is its safe default.</p>
+              <button class="btn" type="button" data-recheck>Check again</button>
+            </div>
+            <details class="howto pane-pad">
+              <summary>Let this page list your models</summary>
+              <div class="tabs" role="tablist" aria-label="Your system">
+                <button role="tab" type="button" aria-selected="true" data-os="mac">macOS</button>
+                <button role="tab" type="button" aria-selected="false" data-os="win">Windows</button>
+                <button role="tab" type="button" aria-selected="false" data-os="linux">Linux</button>
+              </div>
+              <div class="cmd" data-os-panel="mac"><code data-origin-cmd="mac"></code><button class="copy" type="button">Copy</button></div>
+              <div class="cmd" data-os-panel="win" hidden><code data-origin-cmd="win"></code><button class="copy" type="button">Copy</button></div>
+              <div class="cmd" data-os-panel="linux" hidden><code data-origin-cmd="linux"></code><button class="copy" type="button">Copy</button></div>
+              <p class="fine">Then quit and reopen Ollama, and check again. This adds only this site to the ones Ollama already trusts.</p>
+            </details>
+          </div>
+
+          <div class="pane" data-pane="none" hidden>
+            <div class="pane-row">
+              <p><strong>Nothing found.</strong> Cagentic and Ollama don't seem to be running here. Try the demo below, or <a href="#install">install it</a>.</p>
+              <button class="btn" type="button" data-recheck>Check again</button>
+            </div>
+          </div>
+
+          <div class="pane" data-pane="denied" hidden>
+            <div class="pane-row">
+              <p><strong>Your browser blocked the check.</strong> Allow it from the site settings next to the address bar, then check again.</p>
+              <button class="btn" type="button" data-recheck>Check again</button>
+            </div>
+          </div>
+
+          <div class="pane" data-pane="opening" hidden>
+            <div class="pane-row">
+              <p><strong>Opening Cagentic…</strong></p>
+              <button class="btn" type="button" id="stay">Stay on this page</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="caption">The check runs in your browser and nothing is sent to us. Running Cagentic already? <a href="http://localhost:8700/">Open localhost:8700</a>.</p>
+    </section>
+
+    <section class="demo-section" id="demo" aria-labelledby="demo-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="demo-title">See what it does</h2>
+          <p>Pick a request. This is a recorded run, played back in your browser, of the kind of work Cagentic does on your own machine.</p>
+        </div>
+
+        <div class="app" id="app">
+          <div class="app-bar">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="app-title">Cagentic</span>
+            <span class="app-mode" id="app-mode">Demo, no model running</span>
+          </div>
+          <div class="app-body">
+            <div class="app-side">
+              <p class="side-label" id="side-label">Try asking</p>
+              <ul class="prompts" id="prompts" aria-labelledby="side-label"></ul>
+              <div class="own-model" id="own-model" hidden>
+                <label for="own-select">Or talk to your own model</label>
+                <select id="own-select"></select>
+              </div>
+            </div>
+            <div class="app-main">
+              <div class="chat" id="chat" aria-live="polite">
+                <div class="chat-empty" id="chat-empty">
+                  <svg aria-hidden="true"><use href="#mark"/></svg>
+                  <p>Choose a request on the left to watch Cagentic work.</p>
+                </div>
+              </div>
+              <form class="composer" id="composer">
+                <label class="sr-only" for="composer-input">Message</label>
+                <input id="composer-input" autocomplete="off" placeholder="Pick a request, or type one">
+                <button class="btn btn-primary" type="submit" id="composer-send">Send</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="features wrap" id="features" aria-labelledby="features-title">
+      <div class="section-head">
+        <h2 id="features-title">What it does</h2>
+        <p>One assistant across a terminal, a browser tab and a Chrome extension, all driving the same agent on your machine.</p>
+      </div>
+      <div class="feature-list">
+        <article>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0-4 10.5V17h8v-3.5A6 6 0 0 0 12 3zM9 21h6"/></svg>
+          <h3>Remembers you</h3>
+          <p>Tell it once about your allergies, your schedule or a birthday, and it brings that up when it matters. Notes and reminders persist between conversations.</p>
+        </article>
+        <article>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8zM14 3v5h5M9 13h6M9 17h4"/></svg>
+          <h3>Works in your files</h3>
+          <p>Reads PDFs and Word documents, edits code, runs tests and commits your work. A full coding agent sits underneath.</p>
+        </article>
+        <article>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 9h18M7 7h.01M10 7h.01"/></svg>
+          <h3>Drives your browser</h3>
+          <p>With the companion extension it reads pages, opens tabs, clicks and fills forms in the browser you already use.</p>
+        </article>
+        <article>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4M8 14h3"/></svg>
+          <h3>Plans your week</h3>
+          <p>Goals, calendar events, deadlines and routines live locally, and it can read your calendar over iCal or CalDAV.</p>
+        </article>
+        <article>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+          <h3>Your models</h3>
+          <p>Runs on Ollama. Browse and download Ollama and Hugging Face models right inside the app. Connect OpenAI or Anthropic only if you want to.</p>
+        </article>
+        <article>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6zM9 12l2 2 4-4"/></svg>
+          <h3>Asks before it acts</h3>
+          <p>Commands and edits wait for your approval, and approved commands run in your system's sandbox, confined to the folder you chose.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="connect wrap" aria-labelledby="connect-title">
+      <div class="section-head">
+        <h2 id="connect-title">How this page finds Cagentic</h2>
+        <p>Your browser asks your computer directly whether Cagentic or Ollama is running. The answer stays in your browser. Cagentic tells this site only its version and model names; your chats, files and settings stay behind its own lock.</p>
+      </div>
+      <table class="compat">
+        <caption class="sr-only">Browser support for the computer check</caption>
+        <thead>
+          <tr><th scope="col">Browser</th><th scope="col">Finding Cagentic</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Chrome and Edge</th><td><span class="ok">Works.</span> Asks once to let this site reach apps on your device.</td></tr>
+          <tr><th scope="row">Firefox</th><td><span class="ok">Should work.</span> Recent versions ask the same question in their own words.</td></tr>
+          <tr><th scope="row">Safari</th><td><span class="maybe">May not work.</span> Safari can block the check without saying so. The localhost link always works.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="road wrap" aria-labelledby="road-title">
+      <h2 id="road-title">Where it's up to</h2>
+      <ol class="road-list">
+        <li><span class="road-n">00</span><span>An agent with tools, memory and reminders</span><span class="road-s done">Done</span></li>
+        <li><span class="road-n">01</span><span>A web app and a Chrome extension</span><span class="road-s done">Done</span></li>
+        <li><span class="road-n">02</span><span>A full coding agent, with approvals and a sandbox</span><span class="road-s done">Done</span></li>
+        <li><span class="road-n">03</span><span>Goals, calendar and routines</span><span class="road-s done">Done</span></li>
+        <li><span class="road-n">04</span><span>This page finds Cagentic on your computer</span><span class="road-s done">Done</span></li>
+        <li><span class="road-n">05</span><span>Browse and download Ollama and Hugging Face models inside the app</span><span class="road-s done">Done</span></li>
+        <li><span class="road-n">06</span><span>A desktop app, starting with Windows</span><span class="road-s doing">In progress</span></li>
+        <li><span class="road-n">07</span><span>Automatic updates</span><span class="road-s">Planned</span></li>
+        
+        <li><span class="road-n">08</span><span>Signed installers and the first full release</span><span class="road-s">Planned</span></li>
+      </ol>
+    </section>
+
+    <section class="install wrap" id="install" aria-labelledby="install-title">
+      <div class="section-head">
+        <h2 id="install-title">Install</h2>
+        <p>Get the desktop app, or install from the command line. Either way you'll want Ollama and a model first.</p>
+      </div>
+
+      <!-- Filled from GitHub Releases by site.js; this is the no-release state. -->
+      <div class="panel download" id="download" data-state="none">
+        <span class="corner corner-tl" aria-hidden="true"></span>
+        <span class="corner corner-br" aria-hidden="true"></span>
+        <div class="panel-head">
+          <span class="dot dl-dot" aria-hidden="true"></span>
+          <h2>Desktop app</h2>
+          <span class="probe-sub" id="dl-sub">First release coming soon</span>
+          <code class="panel-cmd" id="dl-version"></code>
+        </div>
+        <div class="pane" data-dl="none">
+          <div class="pane-row">
+            <p>The Windows app is built and on its way to a first release. Until then, run it from source with <code class="inline">python run.py --desktop</code>, or use the command line below.</p>
+            <a class="btn" href="https://github.com/Darthness2/Cagentic/releases">Watch for releases</a>
+          </div>
+        </div>
+        <div class="pane" data-dl="ready" hidden>
+          <div class="pane-row">
+            <p id="dl-lede"></p>
+            <a class="btn btn-primary" id="dl-primary" href="#">Download</a>
+          </div>
+          <ul class="dl-files" id="dl-files"></ul>
+          <details class="howto pane-pad" id="dl-unsigned">
+            <summary>Windows says it protected your PC</summary>
+            <p class="fine">The installer isn't code signed yet, so Windows SmartScreen warns about it the first time. Click <strong>More info</strong>, then <strong>Run anyway</strong>. The source and the build that made the installer are public on GitHub.</p>
+          </details>
+        </div>
+      </div>
+
+      <h3 class="steps-title">Or from the command line</h3>
+      <ol class="steps">
+        <li>
+          <h3>Install Ollama and a model</h3>
+          <p>Get Ollama from <a href="https://ollama.com/download">ollama.com</a>, then pull a model that handles tool calls well.</p>
+          <div class="cmd"><code>ollama pull qwen3:14b</code><button class="copy" type="button">Copy</button></div>
+        </li>
+        <li>
+          <h3>Install Cagentic</h3>
+          <p>On macOS or Linux, one line. On Windows, clone the repository and run <code class="inline">python run.py</code>.</p>
+          <div class="cmd"><code>curl -fsSL https://raw.githubusercontent.com/Darthness2/Cagentic/main/install.sh | bash</code><button class="copy" type="button">Copy</button></div>
+        </li>
+        <li>
+          <h3>Start it</h3>
+          <p>Run it in your terminal, or open the web app in your browser. Come back here and this page will connect you straight to it.</p>
+          <div class="cmd"><code>cagentic --serve</code><button class="copy" type="button">Copy</button></div>
+        </li>
+      </ol>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <div class="wrap foot-row">
+      <div class="foot-about">
+        <span class="brand brand-small"><svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg><span>Cagentic</span></span>
+        <p>Cagentic is free software under the MIT licence. This page has no analytics and sets no cookies. Its only outside request asks GitHub for the latest release.</p>
+      </div>
+      <nav class="foot-links" aria-label="Footer">
+        <a href="https://github.com/Darthness2/Cagentic/issues">Report a bug</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/Darthness2/Cagentic">Source on GitHub</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

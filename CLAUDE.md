@@ -29,6 +29,7 @@ cagentic/            the Python package — everything below is under here
   gateway_assets/    the web UI: index.html, app.css, app.js (package-data)
 extension/           unpacked Chrome extension talking to browser.py
 design-system/       brand + gateway design tokens
+site/                cagentic.vercel.app: static page that finds a local gateway (/api/presence)
 tests/               pytest suite, ~55 files
 run.py               source-tree launcher: bootstraps .venv, then the REPL (--desktop: the app)
 ```
