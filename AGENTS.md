@@ -12,15 +12,20 @@ this before opening a PR. Don't duplicate architecture notes here.
 cagentic/            the Python package and CLI
   engine.py            the agent loop — UI-free, yields events
   agent.py ui.py cli.py   terminal rendering, REPL, slash commands
-  gateway.py           local web gateway (HTTP + SSE)
+  desktop.py           the desktop app (pywebview window, tray, updates)
+  gateway.py           the gateway (HTTP + SSE), run inside the desktop app
   gateway_assets/      its frontend — shipped as package-data, not embedded strings
   services/            compact.py (context management), transcript.py
   storage.py config.py persistence and configuration
 extension/           unpacked Chrome extension (browser bridge)
 design-system/       brand + gateway tokens
 tests/               pytest suite
-run.py               source-tree launcher; daemon.py is the gateway-only variant
+run.py               source-tree launcher (`--desktop` opens the desktop app)
 ```
+
+The gateway runs only inside the desktop app (window or tray): there is no
+`--serve`, login service, `daemon.py` or container, and the terminal never
+hosts one. Its `/token` talks to the running app.
 
 `extension/` is a client of the gateway's HTTP+SSE surface and is
 **not covered by pytest** — a payload change can break it silently. Exercise

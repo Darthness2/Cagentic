@@ -47,6 +47,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     (
         "what I remember",
         [
+            ("/memory", "[all|forget <id>|learn on|off|clear]", "what I've learned about you"),
             ("/notes", "", "list saved notes (my knowledge base)"),
             ("/note", "<name>", "show a single note"),
             ("/remind", "[all|add|done|delete|clear]", "manage persistent reminders"),
@@ -80,8 +81,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         [
             ("/mcp", "[server]", "MCP servers, or one server's tools"),
             ("/browser", "", "Chrome extension status + setup"),
-            ("/gateway", "[on|off]", "start or stop the web UI"),
-            ("/token", "[off]", "pair a phone with this computer"),
+            ("/token", "[off]", "pair a phone with the desktop app"),
             ("/login", "<service>", "save a key using a hidden prompt"),
             ("/logout", "<service>", "remove a saved key"),
             ("/whoami", "", "show the authenticated GitHub user"),
@@ -380,7 +380,7 @@ def _build_pt_session(
             if _safe_for_history(string):
                 super().store_string(string)
 
-    # Restrained black-and-white completion menu matching the web gateway.
+    # Restrained black-and-white completion menu matching the desktop app.
     style = Style.from_dict(
         {
             "completion-menu": "bg:#0a0a0a #a1a1a1",

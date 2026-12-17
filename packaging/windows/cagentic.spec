@@ -18,6 +18,9 @@ datas = [
     (str(ROOT / "cagentic" / "gateway_assets"), "cagentic/gateway_assets"),
     (str(ROOT / "cagentic" / "desktop_assets"), "cagentic/desktop_assets"),
 ]
+# The update key's public half, once one exists (packaging/release/make_update_key.py).
+if (ROOT / "cagentic" / "update_key.pub").is_file():
+    datas.append((str(ROOT / "cagentic" / "update_key.pub"), "cagentic"))
 
 a = Analysis(  # noqa: F821
     [str(ROOT / "packaging" / "windows" / "entry.py")],
@@ -45,4 +48,19 @@ exe = EXE(  # noqa: F821
     # UPX-packed binaries are a reliable antivirus false positive and save little here.
     upx=False,
 )
-coll = COLLECT(exe, a.binaries, a.datas, name="Cagentic", upx=False)  # noqa: F821
+# The terminal CLI: the same script and archive as a console executable, in the same folder, so
+# it shares the runtime above and every update moves the desktop app and the CLI together.
+# Named cagentic-cli here because Cagentic.exe and cagentic.exe are one file on Windows;
+# build.py renames it cagentic.com afterwards (see entry.py for why .com).
+cli_exe = EXE(  # noqa: F821
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="cagentic-cli",
+    icon=str(ICON),
+    version=str(VERSION_FILE) if VERSION_FILE.is_file() else None,
+    console=True,
+    upx=False,
+)
+coll = COLLECT(exe, cli_exe, a.binaries, a.datas, name="Cagentic", upx=False)  # noqa: F821

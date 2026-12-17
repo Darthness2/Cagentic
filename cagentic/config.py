@@ -1,7 +1,8 @@
 """Persistent JSON config for Cagentic.
 
 Stored at $XDG_CONFIG_HOME/cagentic/config.json (default ~/.config/cagentic/config.json).
-File is chmod 600 since it can hold API tokens (GitHub PAT, MCP secrets, etc.).
+File is chmod 600 since it can hold API tokens (GitHub PAT, MCP secrets, etc.), and on
+Windows those values are also sealed with DPAPI on disk (see secret_store.py).
 """
 
 from __future__ import annotations
@@ -15,6 +16,10 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Any
+
+# The one package import config may have: secret_store is a leaf (it imports
+# nothing from cagentic), so this can't close a cycle back to storage.
+from . import secret_store
 
 logger = logging.getLogger(__name__)
 
@@ -103,15 +108,7 @@ _DEFAULTS: dict[str, Any] = {
         "port": 8700,
         "auto_port": True,  # try the next 20 ports when the preferred one is occupied
         "workspace_roots": None,
-        # Restart `cagentic --serve` when the installed package's source
-        # changes. Only affects the standalone daemon (the background service);
-        # the REPL's own /gateway shares that process and is never re-execed.
-        "auto_reload": True,
-        # Interface to listen on. None means "loopback, unless gateway.lan".
-        # Set to "0.0.0.0" only where something else bounds reachability — the
-        # container image does this and publishes the port to 127.0.0.1.
-        "bind": None,
-    },  # /gateway web UI
+    },  # the gateway, which runs inside the desktop app
     "proactive": {
         "enabled": True,
         "interval": 60,
@@ -144,7 +141,27 @@ def load() -> dict:
         return copy.deepcopy(_DEFAULTS)
     if not isinstance(data, dict):
         return copy.deepcopy(_DEFAULTS)
-    return _merge(_DEFAULTS, data)
+    return _merge(_DEFAULTS, _map_secrets(data, secret_store.unprotect))
+
+
+def _map_secrets(value: Any, fn: Any) -> Any:
+    """A copy of `value` with every secret-named string passed through `fn`.
+
+    Secrets are sealed on disk and plain in memory (secret_store.py), so the
+    rest of the program never sees a sealed value; only load and save do.
+    """
+    if isinstance(value, dict):
+        return {
+            key: (
+                fn(item)
+                if is_secret_key(str(key)) and isinstance(item, str)
+                else _map_secrets(item, fn)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_map_secrets(item, fn) for item in value]
+    return value
 
 
 def save(cfg: dict) -> None:
@@ -156,7 +173,7 @@ def save(cfg: dict) -> None:
     d = config_dir()
     d.mkdir(parents=True, exist_ok=True)
     p = config_path()
-    data = json.dumps(cfg, indent=2)
+    data = json.dumps(_map_secrets(cfg, secret_store.protect), indent=2)
     with _SAVE_LOCK:
         fd, tmp_name = tempfile.mkstemp(dir=str(d), prefix=".config.", suffix=".tmp")
         try:

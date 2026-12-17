@@ -4,8 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Cagentic is a local-first personal assistant: a terminal REPL, a web gateway and
-a Chrome extension (a native iOS client is shelved off `main`), all driving
+Cagentic is a local-first personal assistant: a terminal REPL and a desktop app,
+where the desktop app is also the gateway (for a Chrome extension and paired
+phones; a native iOS client is shelved off `main`), all driving
 one tool-calling loop against Ollama, OpenAI, or Anthropic. It has since absorbed a full coding agent
 (Collama) and a "personal OS" layer — goals, calendar, deadlines, inbox,
 routines.
@@ -30,9 +31,7 @@ extension/           unpacked Chrome extension talking to browser.py
 design-system/       brand + gateway design tokens
 site/                cagentic.app: static page that finds a local gateway (/api/presence)
 tests/               pytest suite, ~55 files
-run.py               source-tree launcher: bootstraps .venv, then the REPL
-daemon.py            gateway-only launcher: same bootstrap, never enters the REPL
-Dockerfile           the same gateway daemon as a container (docker-compose.yml)
+run.py               source-tree launcher: bootstraps .venv, then the REPL (--desktop: the app)
 ```
 
 ## Commands
@@ -41,7 +40,7 @@ Dockerfile           the same gateway daemon as a container (docker-compose.yml)
 python run.py                 # run from source — bootstraps .venv, pip install -e ., starts the REPL
 python run.py --install       # force reinstall deps into .venv
 python run.py -p "hello"      # extra args forward to the CLI
-python daemon.py              # gateway on :8700, no REPL, no attached console
+python run.py --desktop       # the desktop app, which is also the gateway on :8700
 ```
 
 `run.py` re-execs itself inside `.venv` if it isn't already there, so never
@@ -52,7 +51,6 @@ The installed entry point (`pip install -e .`) is `cagentic` → `cagentic.cli:m
 ```bash
 cagentic -m qwen2.5:7b -C ~/work --yolo
 cagentic -p "hello" --json         # noninteractive one-shot
-cagentic --serve --port 8700       # headless gateway, no REPL
 cagentic --doctor --json           # scriptable install/connectivity diagnostics
 cagentic --setup                   # explicit interactive first-run wizard
 cagentic --sessions                # list sessions without starting a provider
@@ -103,17 +101,40 @@ front end is a renderer of that stream:
 
 - `agent.py` — `Agent` wraps `QueryEngine` and renders events to the terminal
   (`render_event`); the REPL in `cli.py` calls `Agent.turn()`.
-- `gateway.py` — owns a **second** `QueryEngine` over the *same* `AppState`, and
+- `gateway.py` — the gateway, which runs **only inside the desktop app** (window
+  or tray); there is no standalone mode (`--serve`, the login service,
+  `daemon.py` and the container were removed in Dec 2026), and the terminal
+  never hosts one: its `/token` asks the running app over
+  `open_pairing_on_running_gateway`. It owns a **second** `QueryEngine` over the
+  *same* `AppState`, and
   maps the same events to SSE. Its UI is no longer embedded strings: it lives in
   `cagentic/gateway_assets/` (`index.html`, `app.css`, `app.js`, shipped via
   `[tool.setuptools.package-data]`) and is read through `_asset_text()`.
-- `desktop.py` — the gateway's UI in a native pywebview window (the optional
-  `desktop` extra). It runs `_run_runtime` in serve mode on a worker thread and
-  is handed the gateway through `RuntimeOptions.on_gateway` / `stop_event`
-  (which also switches auto-reload off). Its first screen and first-run setup
-  are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`.
+- `desktop.py` — the desktop app: the gateway's UI in a native pywebview window
+  (the optional `desktop` extra). It runs `_run_runtime` in `desktop` mode on a
+  worker thread and is handed the gateway through `RuntimeOptions.on_gateway` /
+  `stop_event`; `desktop` mode is refused without that host. Its first screen and first-run setup
+  are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`, the
+  Mac build `packaging/macos/` (an ad-hoc-signed `Cagentic.app` with
+  `cagentic-cli` beside it in `Contents/MacOS`, in a `.dmg`; same `entry.py`).
   `desktop_background.py` keeps it resident: closing hides to a pystray tray
-  icon, and start-at-sign-in (Run key / XDG autostart) launches `--background`.
+  icon, and start-at-sign-in (Run key / LaunchAgent / XDG autostart) launches
+  `--background`. On macOS the icon is in the menu bar and must share pywebview's
+  Cocoa loop (pystray `run_detached`; never `icon.stop()` there, it stops that
+  loop). Everything else Mac-only — Cmd+Q vs the close button, Dock reopen, the
+  Dock icon while hidden, the `/usr/local/bin/cagentic` link — is in
+  `desktop_macos.py`, the only module allowed to import PyObjC.
+  `updater.py` is the auto-update (signed `latest.json` on each release, verified
+  with the pure-Python `ed25519.py` against `update_key.pub`); its card is
+  `desktop_assets/update.js`, injected by the shell so it doesn't touch the
+  gateway UI. `signed_message()` is a contract with every installed copy: never
+  change it, and never commit the private key. Mac entries (`macos-apple-silicon`,
+  `macos-intel`) each carry their own signature beside the untouched Windows block;
+  a Mac update is a zip of the new `Cagentic.app`, swapped in by a shell helper
+  after the app quits. The Windows build also ships the
+  terminal CLI as `cagentic.com` beside `Cagentic.exe` (same script, same
+  `_internal`, `{app}` on the user's PATH), so one update moves both; an open CLI
+  session holds the `CagenticCliRunning` mutex and the updater waits for it.
 - `extension/` is a client of the gateway's HTTP+SSE surface, not a separate
   loop. A change to the SSE payload shape can break it silently — it isn't
   covered by pytest. (So was the iOS app, shelved off `main` at the commit
@@ -136,7 +157,10 @@ Every tool call passes `permissions.can_use_tool()`: per-tool cache → plan mod
 variable until the browser answers, `auto_deny_resolver` is the headless default
 (and what sub-agents get). `READ_ONLY` doubles as `CONCURRENT_SAFE`: the executor
 parallelizes only *adjacent* runs of concurrent-safe calls so the model's
-intended ordering survives.
+intended ordering survives. One exception to "read-only never asks":
+`web_fetch` to an address that no user or tool message showed, once anything
+has been read, asks (`permissions.fetch_is_novel`), because a composed URL can
+carry what the model read out of the machine. Such a call also runs serially.
 
 Because the terminal resolver identifies "the engine that owns the tty", a tool
 that needs stdin (`ask_user_question`) must check for it — the gateway's engine
@@ -144,7 +168,11 @@ runs on an HTTP worker thread and would steal or block the REPL's input.
 
 `sandbox.py` is the second line: an approved `run_bash` is confined by the
 platform's own sandbox (macOS `sandbox-exec`, Linux `bwrap`) to writes inside
-the workspace and no network unless asked. Where no backend exists it degrades
+the workspace and no network unless asked. On Windows it is opt-in
+(`shell.windows_sandbox=appcontainer`, Settings > Tools): `appcontainer.py`
+launches the command in an AppContainer through ctypes, so callers go through
+`sandbox.run()` rather than wrapping argv themselves; it is opt-in because tools
+installed per-user can't run inside it. Where no backend exists it degrades
 to unconfined — and that degradation must stay **visible to the user**, because
 a sandbox that silently isn't there is worse than none.
 
@@ -200,30 +228,12 @@ native reasoning knob. Thresholds (`COMPACT_TOKENS`, `COMPACT_KEEP_RECENT`,
 `LOOP_THRESHOLD`) are constants at the top of `engine.py`, commented with why
 they were retuned; read those before changing them.
 
-### The background service and auto-reload
+### Staying resident
 
-`service.py` installs `cagentic --serve` as a launchd agent / systemd user unit.
-Because that daemon outlives every edit, `autoreload.py` polls the *installed
-package directory* (`Path(cagentic.__file__).parent` — so it self-corrects to
-whatever tree the process actually imported) and `os.execv`s the process when
-it changes. exec rather than exit-and-be-restarted: launchd's
-`ThrottleInterval` would cost a 30s outage and systemd's `Restart=on-failure`
-wouldn't restart a clean exit at all.
-
-It refuses to restart mid-turn (`Gateway.is_busy`), before the tree settles, or
-into code that fails `compile()` — that last one matters because a supervisor
-will happily restart a crash-looping process forever. Wired only into the
-`serve_mode` branch of `_run_runtime`; the REPL's `/gateway` shares its process
-and must never be re-execed.
-
-The same daemon also ships as a container (`Dockerfile`, `docker-compose.yml`)
-— an alternative to the login service, not a replacement; `--install-service`
-is untouched. Two constraints shaped it and shouldn't be undone:
-`CAGENTIC_GATEWAY_BIND=0.0.0.0` (not `gateway.lan`) because `lan` *also* drops
-the anti-DNS-rebinding Host check and a container published to `127.0.0.1`
-still wants it; and no bubblewrap in the image, because `bwrap` without user
-namespaces is a sandbox that is present but broken — worse than the honest
-`backend() == "none"` the container falls back to.
+There is no headless daemon, login service or container. The always-on gateway
+is the desktop app in the tray (`desktop_background.py`): closing the window
+hides it, and start-at-sign-in launches it with `--background`. Don't add a
+second way to run the gateway; the terminal pairs through the running app.
 
 ### Persistence, and the import graph
 
@@ -241,14 +251,17 @@ namespace (`os_goals`, `os_events`, …).
 Mind the import graph, which has bitten this repo:
 
 ```
-config.py            (bottom — imports nothing from the package)
+secret_store.py      (leaf — DPAPI sealing; imports nothing from the package)
+config.py            (bottom — imports only secret_store)
   └── storage.py     (imports config_dir)
         └── everything else
 fmt.py               (leaf — imports nothing; safe from any layer)
 ```
 
 `config.py` must never import `storage`, or `import cagentic` dies with a
-circular import. Shared display helpers (`fmt_duration`, `fmt_ago`,
+circular import. Its one package import is `secret_store`, which seals
+secret-named config values with DPAPI on Windows at save and opens them at
+load, so the rest of the program only ever sees plain values. Shared display helpers (`fmt_duration`, `fmt_ago`,
 `status_mark`) live in `fmt.py` for exactly that reason.
 
 ### Per-project config
@@ -267,6 +280,21 @@ configuration can be committed and shared:
 Project files take precedence over the user's global ones: a repo saying "use
 tabs here" outranks a personal default, and a fresh clone should behave right
 with no setup.
+
+### Memory and self-written skills
+
+`memory.py` is Cagentic's own long-term memory of the user: one fact per
+record in SQLite (namespace `memories`), deduplicated on write (a refinement or
+near-identical rewording updates the old record), secrets refused, injected by
+`fetch_system_prompt_parts` as "notes, not instructions" when the `memory`
+group is on. `skills.py` writes skills as `skills/<name>/SKILL.md` with
+`author: cagentic` front matter and archives every overwrite to
+`skills/.history/`. `permissions.SELF_MANAGED` lets `memory` and `skill_save`
+(own skills in the user folder only) run without a prompt, but never in dry
+run, under ask-all, or for a headless resolver. `learn.py` is the background
+pass the engine starts after turns and on `reset()`/`load_messages()`; it sees
+user and assistant text only, never tool output, so content the agent *read*
+can't become a memory. Sub-agents and routines set `engine.learning = False`.
 
 ### The personal-OS layer
 
@@ -290,9 +318,15 @@ Hugging Face search filtered to GGUF, a curated Ollama library list (ollama.com
 has no search API, so it is data in that file), and downloads that are plain
 `ollama pull` calls — `hf.co/<user>/<repo>:<quant>` for Hub files. No new
 dependency and no second runtime: a downloaded model is an ordinary Ollama tag.
+Its first tab, "For this PC", is `hardware.py` (memory and graphics card read with the stdlib;
+unknown stays unknown, never guessed) feeding `model_hub.recommend()`, and the same
+`hardware.fit()` labels every download as runs well / runs slowly / too big. Hugging Face
+results pass through `group_repos()`, which folds re-uploads of one model (same
+`base_model:quantized:` tag, or names that differ only by packaging) into one row with the rest
+under `variants`.
 `PullManager` runs pulls on daemon threads and the page polls
 `/api/models/pulls`, so a download outlives the dialog; `Gateway.is_busy` reports
-a running pull so the auto-reloader won't re-exec mid-download.
+a running pull so nothing restarts the app mid-download.
 
 ### Sub-agents and teams
 
@@ -309,8 +343,11 @@ group.
 switch directories, so this is a real boundary). `browser.py` runs an HTTP server
 bound to `127.0.0.1` that the unpacked `extension/` long-polls; reads are
 unprompted, anything that acts goes through the permission gate. The gateway
-additionally requires a per-process token plus Host/Origin checks on `/api/*`,
-and LAN exposure is opt-in (`gateway.lan` + `gateway.token`).
+additionally requires a per-process token plus Host/Origin checks on `/api/*`.
+Paired devices each hold their own token (`paired_devices.py`, stored as a
+SHA-256 only) so one can be removed alone. LAN exposure is plain HTTP, so the
+app no longer offers to turn it on (`gateway.LAN_PAUSED`); a hand-set
+`gateway.lan` still works until TLS arrives with the phone app.
 `discovery.py` is a hand-rolled mDNS *responder* only (IPv4, `_cagentic._tcp.local.`)
 so a LAN client can find the gateway (it was built for the shelved iOS app, and runs only
 in LAN mode); it never browses.
@@ -333,6 +370,13 @@ before when only one of them did.
 - **New web slash command** — `gateway.GATEWAY_COMMANDS`, `Gateway._handle_cmd()`,
   and the command-matrix tests. Don't add a web command when an existing chat
   control is the clearer interaction.
+- **New setting** — a field in `Gateway.get_settings()`, a branch in
+  `update_settings()` that accepts it *alone* (each control posts only its own
+  field; there is no Save button), a row in the right `st-pane` of `index.html`
+  with `data-setting="<field>"`, and a case in `tests/test_settings_system.py`.
+  Looks-only choices (text size, width, send key) are per-device instead:
+  `PREF_DEFAULTS` in `app.js`, a `data-*` attribute set by `applyPrefs()`, and a
+  `:root[data-…]` rule in `app.css`. A secret is stored and never sent back.
 - **New provider capability** — every client in `providers.py` exposes the same
   four methods; adding a fifth means adding it to all three.
 - **New persisted subsystem** — SQLite-only via `storage.py` with its own
@@ -349,7 +393,7 @@ before when only one of them did.
   `_restore_eol` rather than `Path.read_text` / `write_text`.
 - Comments explain *why*, usually citing the bug that motivated the code. Match
   that; don't strip them. The module docstrings in `sandbox.py`, `discovery.py`
-  and `autoreload.py` are the house style: what it does, and what trade it made.
+  and `desktop_background.py` are the house style: what it does, and what trade it made.
 - Terminal output goes through `ui.py` — its palette, markers (`✦ ◦ · ↳ ✓ ✗ ❀`),
   `ui.sync_write` (shared paint lock with the status bar and spinners), and the
   UTF-8/ANSI setup at import. Never `print()` escape codes directly.
@@ -367,6 +411,9 @@ before when only one of them did.
   tolerate an un-unlinkable SQLite file on Windows.
 - No network in tests: providers, the gateway and MCP are exercised against
   fakes. A test that needs Ollama running is a broken test.
+- `tests/e2e/` drives the web UI in a real browser (Playwright) against a
+  scripted fake model. It skips when Playwright isn't installed; CI's `e2e` job
+  installs it. Set `CAGENTIC_E2E_CHROMIUM` to reuse a local Chromium binary.
 - `tests/test_polish.py` and the gateway command-matrix tests exist to catch
   half-finished features (a command in one catalog but not the other). If one of
   them fails, the fix is almost never to edit the test.

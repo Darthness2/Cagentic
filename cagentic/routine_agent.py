@@ -184,6 +184,7 @@ def run_routine(
         permission_resolver=resolver,
         stream=False,
     )
+    engine.learning = False
     if engine.messages and engine.messages[0].get("role") == "system":
         engine.messages[0]["content"] += "\n\n=== SCHEDULED ROUTINE ===\n" + ROUTINE_ROLE
 

@@ -6,6 +6,201 @@ publishes a release.
 
 ## Unreleased
 
+### A Mac app
+
+- **Cagentic.app**, for Apple silicon and Intel Macs, built and self-tested in CI
+  next to the Windows app. Install it from a disk image by dragging it to
+  Applications. It isn't signed by Apple yet, so the first open goes through
+  System Settings > Privacy & Security > *Open Anyway*.
+- **It lives in the menu bar.** Closing the window keeps Cagentic running (the
+  browser extension and routines keep working) and takes it out of the Dock;
+  the menu-bar icon or the Dock brings it back. Cmd+Q and the menu's *Quit*
+  really quit.
+- **Open at Login** from the menu bar or Settings, listed in System Settings >
+  General > Login Items where you can switch it off.
+- **Install terminal command** in the menu bar adds `cagentic` to your terminal
+  (after macOS asks for your password). It points into the app, so it updates
+  with it.
+- **The Mac app updates itself** like the Windows one: the same signed
+  release manifest, with a separately signed entry per kind of Mac, so Windows
+  apps already installed read it exactly as before. The new app is checked,
+  swapped in once Cagentic quits, and reopened; open `cagentic` terminal
+  sessions hold the update until they close.
+
+### Security and data — fixes from the 50-point checklist audit
+
+- **A composed web address asks first.** Once the assistant has read a page or
+  file, fetching an address that nobody showed it (you, a search result, a
+  link) asks for approval, because the address itself can carry what it read
+  out of the machine. Remote images in replies load only when you click them,
+  for the same reason.
+- **Windows can confine shell commands too.** Turn on *Confine commands* in
+  Settings > Tools and commands run in an AppContainer: they can change files
+  only in the workspace and have no network unless they ask. Off by default,
+  because tools installed just for your user (Python or Node in your user
+  folder) can't run inside it.
+- **Each paired device has its own key**, stored only as a hash, with a list
+  and *Remove* in Settings > Devices. One guesser can no longer burn a pairing
+  window for everyone.
+- **Wi-Fi pairing is paused.** Those connections aren't encrypted, so the app,
+  `/token` and the setup wizard no longer offer to turn network access on; it
+  returns, encrypted, with the phone app. A hand-set `gateway.lan` still works
+  and Settings says it isn't encrypted.
+- **API keys and connector passwords are sealed with DPAPI on Windows**, so a
+  copied config folder carries no usable keys. Older plain values still load.
+- **Daily backups** of the database (last 7), **Export everything** and
+  **Erase all data** in Settings > Data; uninstalling on Windows asks whether
+  to delete the data folder.
+- **Dependencies are scanned**: Dependabot, a `pip-audit` CI job that gates
+  publishing, a pinned build set for the Windows installer, and workflow
+  actions pinned to commits.
+- **The web UI is tested in a real browser** in CI.
+- README gains a Privacy section listing what leaves the computer and when;
+  the release guide gains rollback steps.
+
+## 0.5.0 — 2026-12-16
+
+0.4 was skipped: this release goes straight from 0.3.0 to 0.5.0.
+
+### Added — Cagentic remembers you, and writes its own skills
+
+Memory used to be only what you wrote yourself (CAGENTIC.md, AGENTS.md, notes),
+and the notes tools that were meant to hold facts about you were off by default,
+so in practice nothing you said outlived the chat. Skills could be loaded but
+never written. Now:
+
+- **Memory.** Cagentic saves durable facts about you on its own with a new
+  `memory` tool (on by default, no approval prompt), one fact per record, and
+  every new chat starts with them in the prompt. Rewordings update the old fact
+  instead of piling up, passwords/keys/card numbers are refused, and a memory can
+  be scoped to one folder. Memories are framed as notes, never instructions.
+- **Learning from chats.** Every four turns, after a turn with heavy tool work,
+  and when a chat ends, one background model call reads what *you* wrote (tool
+  output is reduced to tool names, so a web page can't plant a memory) and saves
+  what is worth keeping. `memory.learn: false` turns it off.
+- **Self-written skills.** A new `skill_save` tool writes a procedure Cagentic
+  worked out as `skills/<name>/SKILL.md`, the front-matter format Claude's and
+  other agents' skills use (Cagentic now reads that layout too). It can edit its
+  own skills without asking; a skill you wrote, or a repository's, needs your
+  approval. Every overwrite keeps the old version in `skills/.history/`.
+- **Control.** Settings > Personalization lists every memory (edit in place,
+  forget, forget all) and every skill Cagentic wrote, with switches for memory
+  and for learning. In the terminal: `/memory`, `/memory forget <id>`,
+  `/memory learn on|off`, `/memory clear`; `/skill` marks learned skills.
+
+### Fixed — a review of the whole app, and what it found
+
+A design review of the running app turned up things that looked finished and
+were not. Fixed:
+
+- **Adding the open chat to a project did nothing.** It was saved, then
+  overwritten by the in-memory copy. A filed chat also now shows where it went
+  (its project opens) and can be taken back out with **Remove from project**.
+- **Stopping a reply** no longer leaves a blinking cursor, and the half-written
+  reply is kept instead of vanishing on reload.
+- **Esc** closes the dialog or menu on top first, and stops the reply only when
+  nothing is open.
+- Image attachments show their thumbnail; copying code keeps the button's icon;
+  copying a reply keeps its list numbers and line breaks; the model menu no
+  longer draws a stray block on the highlighted row.
+- The sidebar comes before the conversation in keyboard order, and focus no
+  longer falls to nowhere after a rename, a dialog or a model switch.
+
+### Changed — everyday use
+
+- **Drafts are per chat** and survive a restart.
+- **Enter during a reply queues your message**; it is sent when the reply
+  finishes, and handed back if you stop it.
+- The top-right menu is about the open chat: rename, add to a project, copy the
+  conversation, delete. Click the title to rename. Right-click works on chats
+  and projects in the sidebar.
+- New shortcuts: Ctrl+B for the sidebar, `/` to jump to the message box, Up to
+  edit your last message, Ctrl+Shift+C to copy the last reply. Ctrl+S no longer
+  opens Settings (Ctrl+, does).
+- "Model switched" and similar notices are a toast, not a line in the
+  conversation. Confirmations name what they delete.
+- Approval prompts say what is being asked in plain words ("Run a command"),
+  take Enter and Esc, and show Approved or Denied afterwards.
+- A project can start its own chat, and deleting one says its chats are kept.
+- A model marked **Too big** asks before it downloads; only the recommended
+  size is a solid button.
+- Buttons respond to a press, menus ease in, and reply actions appear when the
+  reply is finished. All of it follows the reduce-motion setting.
+- **Memory and skills screens.** Saving a memory shows **Memory updated** in the
+  reply, with **Manage** to jump to the list. Forgetting one memory is a single
+  click with **Undo**; removing a learned skill asks first; the memory list gets
+  a filter once it is long; and a learned skill's steps can be read in place.
+
+## 0.3.0 — 2026-12-13
+
+### Added — model recommendations for this computer
+
+The model browser opens on **For this PC**: Cagentic reads your memory and
+graphics card (standard library only: the Windows registry and
+GlobalMemoryStatusEx, nvidia-smi, /proc and sysfs on Linux, unified memory on
+Apple silicon) and recommends library models that fit. Every Hugging Face file
+and library size is labelled **Runs well**, **Runs slowly** or **Too big**, and
+the suggested quantization drops below Q4_K_M when that wouldn't load.
+
+### Changed — one row per model in Hugging Face search
+
+Re-uploads of the same weights are folded into one row, led by the model's own
+maker; the others are under **Other versions** when you open it.
+
+### Changed — a new model picker
+
+Models are grouped by where they run (this computer, OpenAI, Anthropic), with
+parameters, quantization and size for local ones, search as you type, and the
+effort dial under the list.
+
+### Changed — Settings and chat
+
+Settings is eleven sections that save each change as you make it, with new
+provider setup (Ollama address, OpenAI and Anthropic keys), tool toggles,
+response style, chat export and delete-all; the Updates row is under About.
+Chats are grouped by date, Ctrl/Cmd+K opens a command palette (New chat moves to
+Ctrl/Cmd+Shift+O), and typing "/" lists commands. Local replies show tokens per
+second instead of $0.00.
+
+## 0.2.0 — 2026-12-13
+
+### Added — the terminal ships inside the desktop app
+
+The Windows installer now includes the `cagentic` command (a console twin of
+`Cagentic.exe` sharing its runtime) and puts the app folder on your PATH, so one
+in-app update covers the app and the terminal. An update waits until open
+terminal sessions close before installing.
+
+### Changed — the desktop app is the gateway
+
+There is no standalone gateway any more. The desktop app is it: while it runs,
+window open or in the tray, it serves the Chrome extension's side panel, a
+browser tab on `localhost:8700`, and (with LAN mode on) paired phones found
+over mDNS. Removed: `cagentic --serve`, `cagentic serve`, `--port`,
+`--install-service` / `--uninstall-service` and `cagentic service`, `daemon.py`,
+the Docker image, auto-reload (it only watched the daemon), the REPL's
+`/gateway`, and the `gateway.bind` / `CAGENTIC_GATEWAY_BIND` override (it
+existed for the container and could widen the gateway without LAN mode). The
+terminal's `/token` now asks the running desktop app for a pairing code instead
+of starting a gateway of its own, and says so when the app isn't running. For
+an always-on gateway, keep the app in the tray with "Start when I sign in".
+
+## 0.1.0 — 2026-12-13
+
+### Added — the desktop app updates itself
+
+Modelled on AnyGear's updater. Each tagged release now also publishes a signed
+`latest.json`; the installed Windows app checks it on launch and every six
+hours and, when a newer version exists, shows a card with **Update and
+restart** (no pop-up). The installer is downloaded, its SHA-256 and size are
+checked against an Ed25519 signature made with a key held only as a GitHub
+secret (`cagentic/ed25519.py`, pure Python, so no new dependency), and only then
+run silently; it waits for the app to exit and reopens it. A failed background
+check stays silent; a manual one (tray, or Settings → Updates) explains itself.
+Releases now need `packaging/release/notes/<version>.md`, which becomes the
+release body and the card's "What's new"; `packaging/release/README.md` is the
+release checklist. `CAGENTIC_FAKE_UPDATE=1` shows the card without a release.
+
 ### Changed — one design language with AnyGear
 
 The palette, radii, easing and durations now match AnyGear's tokens value for

@@ -12,7 +12,7 @@ from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from . import storage
+from . import secret_store, storage
 
 ITEM_NS = "os_inbox_items"
 CONNECTION_NS = "os_inbox_connections"
@@ -231,7 +231,8 @@ def create_email_connection(
         "port": max(1, min(65535, int(port or (993 if use_ssl else 143)))),
         "use_ssl": bool(use_ssl),
         "username": str(username)[:500],
-        "password": str(password or "")[:2000],
+        # Sealed to the Windows account where it can be (secret_store.py).
+        "password": secret_store.protect(str(password or "")[:2000]),
         "folder": str(folder or "INBOX")[:300],
         "auto_sync": bool(auto_sync),
         "sync_interval": interval,
@@ -330,7 +331,10 @@ def _sync_email_connection(connection_id: str, *, imap_factory=None) -> dict:
             client = factory(str(connection["host"]), int(connection["port"]))
         if not connection.get("use_ssl", True) and hasattr(client, "starttls"):
             client.starttls()
-        client.login(str(connection["username"]), str(connection.get("password") or ""))
+        client.login(
+            str(connection["username"]),
+            str(secret_store.unprotect(connection.get("password")) or ""),
+        )
         status, _ = client.select(str(connection.get("folder") or "INBOX"), readonly=True)
         if status != "OK":
             raise RuntimeError("could not open the configured mailbox")

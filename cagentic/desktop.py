@@ -1,13 +1,16 @@
-"""Cagentic as a desktop app: the gateway's own UI in a native window.
+"""Cagentic as a desktop app — and the gateway everything else connects to.
 
 The window is the operating system's webview (WebView2 on Windows, WKWebView on macOS, GTK or Qt
-on Linux) through pywebview, pointed at a gateway this process starts for itself. That is the
-whole trade: no second UI codebase to keep in step — Electron and Tauri were both ruled out for
-exactly that — and the window, the browser tab and the Chrome extension stay three views of one
-gateway. pywebview is an optional extra (`pip install cagentic[desktop]`), so the core install
-keeps its four dependencies; the Windows build bundles it.
+on Linux) through pywebview, pointed at the gateway this process starts for itself
+(`gateway.py`). That is the whole trade: no second UI codebase to keep in step — Electron and
+Tauri were both ruled out for exactly that. There is no standalone gateway any more (no
+`--serve`, no login service, no container): this process is it. While the app runs, window open
+or in the tray, the same gateway serves the Chrome extension's side panel and, with LAN mode on,
+phones paired through `/token`. The desktop app and the terminal are the two ways to run
+Cagentic. pywebview is an optional extra (`pip install cagentic[desktop]`), so the core install
+keeps its four dependencies; the Windows and Mac builds bundle it.
 
-What the shell adds on top of the gateway is the part a browser tab can't do:
+What the shell adds on top of the gateway:
 
 - a branded first screen the instant the window opens, while the runtime boots behind it;
 - first-run setup in that screen: start Ollama if it is installed but not running, point at the
@@ -19,8 +22,8 @@ What the shell adds on top of the gateway is the part a browser tab can't do:
   window's size and place remembered between launches, and a log file in place of the console a
   windowed build doesn't have.
 
-Closing the window stops its gateway. Someone who wants the gateway always on — for the extension
-with the window closed — has `cagentic --install-service` for that, unchanged.
+Closing the window hides it to the tray (the menu bar on a Mac; `desktop_background.py`), so the
+gateway, routines and the extension keep running; quitting stops the gateway with it.
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__, config, desktop_background
+from . import __version__, config, desktop_background, updater
 
 _log = logging.getLogger("cagentic.desktop")
 
@@ -333,6 +336,27 @@ def apply_windows_chrome(hwnd: int, dark: bool) -> None:
 # ---------------------------------------------------------------------- single instance -----
 
 
+RUNNING_MUTEX = "CagenticDesktopRunning"
+_running_mutex: object = None
+
+
+def _hold_running_mutex() -> None:
+    """Hold a named mutex for as long as this process lives, so the installer can see us.
+
+    An in-app update launches the installer just before quitting; installer.iss waits for this
+    mutex to disappear before replacing files. Windows releases it when the process exits,
+    however it exits. The name must match installer.iss.
+    """
+    global _running_mutex
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            _running_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, RUNNING_MUTEX)  # type: ignore[attr-defined]
+        except Exception:
+            _log.debug("couldn't create the running mutex", exc_info=True)
+
+
 class SingleInstance:
     """One window per user. A second launch asks the first to come forward, then exits.
 
@@ -501,6 +525,42 @@ class DesktopApi:
     def open_logs(self) -> None:
         open_folder(self._app.log_path.parent)
 
+    def check_for_updates(self) -> None:
+        threading.Thread(target=self._app.updates.check_now, daemon=True).start()
+
+    def install_update(self) -> None:
+        self._app.updates.install()
+
+    def dismiss_update(self) -> None:
+        self._app.updates.dismiss()
+
+    def open_release_notes(self) -> None:
+        page = self._app.updates.state.get("release_page")
+        if isinstance(page, str) and page.startswith(f"https://github.com/{updater.REPO}/"):
+            webbrowser.open(page)
+
+    def autostart(self) -> dict:
+        """Settings > General: whether "Start when I sign in" can be offered, and its state."""
+        from . import desktop_background
+
+        return {
+            "supported": desktop_background.autostart_supported(),
+            "enabled": desktop_background.autostart_enabled(),
+        }
+
+    def set_autostart(self, enabled: bool) -> dict:
+        from . import desktop_background
+
+        if desktop_background.autostart_supported():
+            desktop_background.set_autostart(bool(enabled))
+        return self.autostart()
+
+    def open_data_folder(self) -> None:
+        """Settings > Data: the folder holding the config, chats and notes."""
+        from . import config
+
+        open_folder(config.config_dir())
+
     def theme_changed(self, theme: str) -> None:
         """The app reports its resolved theme so the title bar (and next launch) can follow."""
         if theme in ("dark", "light"):
@@ -526,6 +586,10 @@ class DesktopApp:
         self.tray: desktop_background.Tray | None = None
         self.background = False  # launched at sign-in: no window until something needs one
         self._quitting = False
+        self._window_hidden = False
+        self.updates = updater.UpdateManager(
+            on_change=self._push_update_state, on_restart=self._restart_for_update
+        )
 
     # -- splash ------------------------------------------------------------
 
@@ -609,6 +673,48 @@ class DesktopApp:
 
     def on_loaded(self) -> None:
         self._loaded.set()
+        if self.gateway is not None:
+            # Off the event thread: evaluate_js waits on the page, and the page is still settling.
+            threading.Thread(target=self._inject_update_card, daemon=True).start()
+
+    # -- updates -----------------------------------------------------------
+
+    def _inject_update_card(self) -> None:
+        try:
+            script = _asset_path("update.js").read_text(encoding="utf-8")
+            self.window.evaluate_js(script)
+            self._push_update_state(self.updates.state)
+        except Exception:
+            _log.debug("could not add the update card", exc_info=True)
+
+    def _push_update_state(self, state: dict) -> None:
+        if self.window is None or self.gateway is None:
+            return
+        try:
+            self.window.evaluate_js(
+                f"window.cagenticUpdate && cagenticUpdate.render({json.dumps(state)})"
+            )
+        except Exception:
+            _log.debug("could not update the update card", exc_info=True)
+        if state.get("step") == "available" and self._window_hidden and self.tray is not None:
+            self.tray.notify(f"Cagentic {state.get('version')} is available. Open it to update.")
+
+    def check_updates_from_tray(self) -> None:
+        self.bring_forward()
+        threading.Thread(target=self.updates.check_now, daemon=True).start()
+
+    def install_terminal_command(self) -> None:
+        """The menu bar's "Install terminal command" (macOS): link `cagentic` into the app."""
+        from . import desktop_macos
+
+        ok, message = desktop_macos.install_cli()
+        _log.info("terminal command: %s", message)
+        if self.tray is not None:
+            self.tray.notify(message)
+
+    def _restart_for_update(self) -> None:
+        """The installer is running: quit for real so it can replace the files, then it reopens us."""
+        self.quit()
 
     def on_resized(self, width: int, height: int) -> None:
         self._geometry.update(width=int(width), height=int(height))
@@ -630,21 +736,29 @@ class DesktopApp:
             # Once, the first time: a window that vanishes without a word reads as a crash.
             self.prefs["tray_hint_shown"] = True
             save_prefs(self.prefs)
+            where = "menu bar" if sys.platform == "darwin" else "tray"
             self.tray.notify(
                 "Cagentic is still running, so routines and the browser extension keep "
-                "working. Open or quit it from the tray icon."
+                f"working. Open or quit it from the {where} icon."
             )
         return False
 
     def _hide(self) -> None:
+        self._window_hidden = True
         try:
             self.window.hide()
         except Exception:
             _log.debug("could not hide the window", exc_info=True)
+        if sys.platform == "darwin":
+            # Out of the Dock while hidden, as a tray app leaves the Windows taskbar.
+            from . import desktop_macos
+
+            desktop_macos.set_dock_visible(False)
 
     def quit(self) -> None:
         """Quit for real: from the tray menu, which is the only Quit while the tray runs."""
         self._quitting = True
+        self.updates.stop()
         if self.tray is not None:
             self.tray.stop()
         try:
@@ -670,6 +784,11 @@ class DesktopApp:
         window = self.window
         if window is None:
             return
+        self._window_hidden = False
+        if sys.platform == "darwin":
+            from . import desktop_macos
+
+            desktop_macos.set_dock_visible(True)
         try:
             window.show()
             window.restore()
@@ -791,7 +910,7 @@ class DesktopApp:
         self.status("Opening Cagentic…")
         self._runtime = threading.current_thread()
         options = cli.RuntimeOptions(
-            mode="serve",
+            mode="desktop",
             model=model,
             # The home folder, as a launched app should: the working directory of a Start-menu
             # shortcut is the install folder, which would make the app's own files the workspace.
@@ -827,6 +946,7 @@ class DesktopApp:
         self.gateway = gateway
         _log.info("gateway ready on port %s", gateway.port)
         self.window.load_url(url)
+        self.updates.start()
 
 
 def _show_fatal(message: str) -> None:
@@ -853,16 +973,38 @@ def self_test() -> int:
     import urllib.request
 
     failures = []
-    for name in ("splash.html", "cagentic.png", "cagentic.ico"):
+    for name in ("splash.html", "cagentic.png", "cagentic.ico", "menubar.png"):
         if not _asset_path(name).is_file():
             failures.append(f"missing desktop asset {name}")
     try:
         import webview  # noqa: F401
     except Exception as exc:
         failures.append(f"pywebview unavailable: {exc}")
-    if sys.platform == "win32" and not desktop_background.tray_supported():
-        # Without it, closing the window quits instead of going to the tray.
+    if sys.platform in ("win32", "darwin") and not desktop_background.tray_supported():
+        # Without it, closing the window quits instead of going to the tray / menu bar.
         failures.append("pystray (the tray icon) is not in the build")
+
+    if sys.platform == "darwin":
+        # The Cocoa side a packager can lose: pywebview's backend, pystray's macOS backend
+        # (picked by name at import), and the app-delegate hooks that make Cmd+Q quit.
+        try:
+            from webview.platforms import cocoa  # noqa: F401
+
+            from . import desktop_macos
+
+            if not desktop_macos.install_app_hooks(on_quit=lambda: None, on_reopen=lambda: None):
+                failures.append("the macOS app hooks (Cmd+Q, Dock reopen) did not install")
+        except Exception as exc:
+            failures.append(f"pywebview's Cocoa backend unavailable: {exc}")
+        try:
+            import pystray._darwin  # noqa: F401
+        except Exception as exc:
+            failures.append(f"pystray's macOS backend unavailable: {exc}")
+        if getattr(sys, "frozen", False):
+            from . import desktop_macos
+
+            if desktop_macos.cli_executable() is None:
+                failures.append("cagentic-cli is missing from Contents/MacOS")
 
     if sys.platform == "win32":
         # Load the window icon the way pywebview's WinForms window does. A PNG-compressed .ico
@@ -944,6 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app = DesktopApp(log_path)
     app.background = background
+    app._window_hidden = background and desktop_background.tray_supported()
     instance = SingleInstance(on_show=app.bring_forward)
     if background and instance.signal_existing_quietly():
         return 0  # a sign-in launch while Cagentic is already running: nothing to do
@@ -951,6 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
         _log.info("another window is already open; brought it forward")
         return 0
     instance.claim()
+    _hold_running_mutex()
 
     prefs = app.prefs
     width = max(int(prefs.get("width") or 1280), 760)
@@ -991,12 +1135,27 @@ def main(argv: list[str] | None = None) -> int:
     window.events.closed += app.on_closed
     window.events.closing += app.on_closing
 
+    mac_app = sys.platform == "darwin"
     if desktop_background.tray_supported():
         tray = desktop_background.Tray(
-            _asset_path("cagentic.png"), on_open=app.bring_forward, on_quit=app.quit
+            _asset_path("menubar.png" if mac_app else "cagentic.png"),
+            on_open=app.bring_forward,
+            on_quit=app.quit,
+            on_check_updates=app.check_updates_from_tray,
+            # Windows' installer puts the CLI on PATH; a Mac drag-install has no such step.
+            on_install_cli=app.install_terminal_command
+            if mac_app and getattr(sys, "frozen", False)
+            else None,
         )
         if tray.start():
             app.tray = tray
+    if mac_app:
+        from . import desktop_macos
+
+        # Cmd+Q quits (rather than hiding like the close button) and a Dock click reopens.
+        desktop_macos.install_app_hooks(on_quit=app.quit, on_reopen=app.bring_forward)
+        if app._window_hidden:
+            desktop_macos.set_dock_visible(False)
 
     storage = _desktop_dir() / "webview"
     # Named outright on Windows so a machine without WebView2 fails loudly below rather than

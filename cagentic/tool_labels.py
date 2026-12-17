@@ -128,6 +128,8 @@ _LABELS: dict[str, tuple[str, str]] = {
     "agent_call_async": ("Started a helper", "Started {n} helpers"),
     "ask_user_question": ("Asked you a question", "Asked you {n} questions"),
     "skill": ("Used a skill", "Used {n} skills"),
+    "skill_save": ("Saved a skill", "Saved {n} skills"),
+    "memory": ("Updated memory", "Updated memory {n} times"),
     "tool_search": ("Looked for a tool", "Looked for tools {n} times"),
     "show_widget": ("Showed a chart", "Showed {n} charts"),
     "sleep": ("Waited", "Waited {n} times"),
@@ -210,3 +212,45 @@ def _derive(name: str) -> tuple[str, str]:
 def is_known_tool(name: str) -> bool:
     """Whether the phrasing is curated rather than guessed."""
     return str(name or "") in _LABELS
+
+
+# What an approval prompt is asking to do. The table above is past tense
+# ("Ran command") because it labels finished work; a prompt is asked before the
+# tool runs, so it needs the request form. Only the tools that actually prompt
+# often are spelled out — the rest fall back to a readable form of the name.
+_ASKS: dict[str, str] = {
+    "run_bash": "Run a command",
+    "bash_async": "Run a command in the background",
+    "powershell": "Run a PowerShell command",
+    "write_file": "Write a file",
+    "edit_file": "Edit a file",
+    "multi_edit": "Edit a file",
+    "replace_lines": "Edit a file",
+    "notebook_edit": "Edit a notebook",
+    "web_fetch": "Open a web page",
+    "web_search": "Search the web",
+    "browser_open": "Open the browser",
+    "browser_navigate": "Open a page in the browser",
+    "browser_click": "Click in the browser",
+    "browser_click_at": "Click in the browser",
+    "browser_fill": "Type into a page",
+    "browser_eval": "Run a script in the page",
+    "browser_download": "Download a file",
+    "note_write": "Save a note",
+    "note_delete": "Delete a note",
+    "set_workspace": "Change the working folder",
+    "config_set": "Change a setting",
+    "mcp_call": "Use a connected tool",
+    "agent_call": "Start a helper agent",
+    "agent_call_async": "Start a helper agent",
+}
+
+
+def permission_label(name: str) -> str:
+    """The heading of an approval prompt for one tool: "Run a command"."""
+    key = str(name or "").strip()
+    if key in _ASKS:
+        return _ASKS[key]
+    words = key.replace("__", "_").replace("-", "_").split("_")
+    readable = " ".join(w for w in words if w)
+    return ("Use " + readable) if readable else "Use a tool"

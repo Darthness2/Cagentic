@@ -21,6 +21,37 @@ let state = {
   _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true,
 };
 
+// ---- PREFERENCES (this device) ------------------------------------------------
+// How the app looks and feels on this screen: text size, width, density, the
+// send key. Kept in localStorage rather than the gateway's config because a
+// paired phone and the desktop window share one gateway and should not have to
+// share a text size. Applied as data attributes on <html>, which app.css reads.
+const PREF_DEFAULTS={textSize:'default',width:'default',density:'comfortable',codeWrap:false,
+  showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1'};
+let prefs={...PREF_DEFAULTS};
+try{
+  const saved=JSON.parse(localStorage.getItem('cagentic_prefs')||'{}');
+  for(const k of Object.keys(PREF_DEFAULTS)) if(typeof saved[k]===typeof PREF_DEFAULTS[k]) prefs[k]=saved[k];
+}catch(e){}
+function applyPrefs(){
+  const d=document.documentElement.dataset;
+  d.text=prefs.textSize; d.width=prefs.width; d.density=prefs.density;
+  d.codewrap=prefs.codeWrap?'on':'off'; d.stats=prefs.showStats?'on':'off';
+  d.motion=prefs.reduceMotion?'reduce':'auto'; d.starters=prefs.starters?'on':'off';
+  const hint=document.getElementById('hintText');
+  if(hint){
+    const mod=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'')?'\u2318':'Ctrl';
+    hint.textContent=prefs.sendKey==='mod'?mod+'+Enter to send \u2022 Enter for a new line':'Enter to send \u2022 Shift+Enter for a new line';
+  }
+}
+function setPref(key,value){
+  if(!(key in PREF_DEFAULTS)) return;
+  prefs[key]=value;
+  try{ localStorage.setItem('cagentic_prefs',JSON.stringify(prefs)); }catch(e){}
+  applyPrefs();
+}
+applyPrefs();
+
 // ---- CLOCK / ORB (retired) --------------------------------------------------
 // A wall clock and a 220-particle canvas orb were the two loudest pieces of
 // HUD decoration: neither told the user anything about their conversation, and
@@ -50,6 +81,33 @@ function fmtCost(v){
 // anything else (javascript:, data:text/html, etc.) is dropped to '#'.
 function safeUrl(u){ u=(u||'').trim(); return /^https?:\/\//i.test(u)?u:'#'; }
 function safeImgUrl(u){ u=(u||'').trim(); return (/^https?:\/\//i.test(u)||/^data:image\//i.test(u))?u:''; }
+// A remote image in a reply loads only when the person asks for it. Loading it
+// is a request to whatever host the model named, and a model that has read an
+// attacker's page can be told to put what it saw into that address — the
+// fetch would leak it with nobody asked (Dec 2026 checklist audit, gap 1).
+// data: images never leave the computer, so they still show at once.
+// `alt` arrives already escaped.
+function gatedImgHTML(url, alt, cls){
+  const safe=safeImgUrl(url);
+  if(!safe) return alt;
+  if(/^data:image\//i.test(safe)) return '<img class="'+cls+'" src="'+esc(safe)+'" alt="'+alt+'" loading="lazy">';
+  let host='';
+  try{ host=new URL(safe).hostname; }catch(_){ return alt; }
+  return '<button type="button" class="img-gate" data-src="'+esc(safe)+'" data-cls="'+esc(cls)+'" data-alt="'+alt+'">'+
+    '<svg class="ico sm" aria-hidden="true"><use href="#i-image"/></svg>'+
+    '<span>Show image from <strong>'+esc(host)+'</strong></span></button>';
+}
+document.addEventListener('click',e=>{
+  const gate=e.target.closest&&e.target.closest('.img-gate');
+  if(!gate) return;
+  const img=document.createElement('img');
+  img.className=gate.dataset.cls||'md-img';
+  img.alt=gate.dataset.alt||'';
+  // An inline onerror= would be dead under the page's CSP (script-src 'self').
+  img.addEventListener('error',()=>{ img.replaceWith(document.createTextNode(img.alt||'Image could not load')); });
+  img.src=gate.dataset.src;
+  gate.replaceWith(img);
+});
 // ---- SYNTAX HIGHLIGHTING ----------------------------------------------------
 // Self-contained on purpose: the gateway ships its own assets with no build
 // step and a strict same-origin posture, so pulling in highlight.js from a CDN
@@ -130,7 +188,7 @@ function _codeBlockHTML(lang, code){
   return '<div class="codeblock" data-raw="'+esc(clean)+'">'+
     '<div class="cb-head"><span class="cb-lang">'+label+'</span>'+
     '<button class="cb-copy" title="Copy code">'
-      +'<svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>'+
+      +'<svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>'+
     '<pre><code>'+highlight(escText(clean),lang)+'</code></pre></div>';
 }
 function _tableHTML(rows, aligns){
@@ -159,8 +217,7 @@ function _inline(s){
   // Images before links — otherwise the link rule eats the ](…) and leaves a
   // stray "!". safeImgUrl drops anything that isn't http(s) or a data:image.
   s=s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g,(m,alt,u)=>{
-    const safe=safeImgUrl(u.replace(/&amp;/g,'&'));
-    return safe?'<img class="md-img" src="'+esc(safe)+'" alt="'+alt+'" loading="lazy">':alt;
+    return gatedImgHTML(u.replace(/&amp;/g,'&'),alt,'md-img');
   });
   s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
     (m,t,u)=>'<a href="'+esc(safeUrl(u.replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">'+t+'</a>');
@@ -369,7 +426,17 @@ function closeDialog(target){
   modal.classList.add('hidden');
   const opener=_dialogReturnFocus.get(modal); _dialogReturnFocus.delete(modal);
   syncSidebarUI();
-  if(!_visibleDialog()&&opener&&opener.isConnected) requestAnimationFrame(()=>opener.focus());
+  if(_visibleDialog()) return;
+  // The opener is often gone by now (a sidebar row that was re-rendered, a menu
+  // item that closed), which used to leave focus on <body>. The composer is the
+  // place a keyboard user most likely wants next.
+  requestAnimationFrame(()=>{
+    if(_visibleDialog()) return;
+    const el=document.activeElement;
+    if(el&&el!==document.body&&el.isConnected&&!el.closest('.modal.hidden')) return;
+    if(opener&&opener.isConnected&&opener.getClientRects().length) opener.focus();
+    else if(input&&!input.disabled) input.focus();
+  });
 }
 document.addEventListener('keydown',e=>{
   if(e.key!=='Tab') return;
@@ -561,7 +628,7 @@ function buildPanelInner(p){
         '</tr></thead><tbody>'+(p.rows||[]).map(r=>'<tr>'+r.map(c=>'<td>'+esc(String(c))+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
       break;
     case 'image':
-      inner='<div class="vp-image"><img src="'+esc(safeImgUrl(p.url||''))+'" alt="'+esc(p.alt||p.caption||p.title||'Generated output')+'" onerror="this.style.display=\'none\'"/>'+
+      inner='<div class="vp-image">'+gatedImgHTML(p.url||'',esc(p.alt||p.caption||p.title||'Generated output'),'vp-img')+
         (p.caption?'<div class="cap">'+esc(p.caption)+'</div>':'')+'</div>';
       break;
     case 'web':
@@ -1605,10 +1672,12 @@ const REPLY_ACTIONS_HTML=
   '<button class="msg-act-btn" type="button" data-act="regen" title="Regenerate this reply" aria-label="Regenerate this reply">'+_ICO.redo+'<span>Regenerate</span></button>';
 function _wireCopy(btn, getText){
   btn.onclick=()=>{
-    const label=btn.querySelector('span');
+    const label=btn.querySelector('span'), icon=btn.querySelector('use');
     copyText(getText()).then(()=>{
       const was=label.textContent; label.textContent='Copied'; btn.classList.add('did-copy');
-      setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy');},1400);
+      // The label is hidden on the icon-only toolbar, so the icon answers too.
+      if(icon) icon.setAttribute('href','#i-check');
+      setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy');},1400);
     }).catch(()=>{ label.textContent='Failed'; });
   };
 }
@@ -1741,9 +1810,13 @@ function editMsg(idx,row,origText){
   const originalAttachments=[...(row._attachments||_splitUserPayload(originalRaw).attachments)];
   const ta=document.createElement('textarea'); ta.className='edit-area'; ta.value=origText;
   bubble.innerHTML=''; bubble.appendChild(ta);
-  ta.style.height=Math.min(ta.scrollHeight,130)+'px';
-  ta.focus();
-  actions.innerHTML='<button class="msg-act-btn edit-save" title="Save &amp; send"><svg class="ico sm" aria-hidden="true"><use href="#i-check"/></svg><span>Save</span></button>'+'<button class="msg-act-btn edit-cancel" title="Cancel"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg><span>Cancel</span></button>';
+  ta.style.height=Math.min(ta.scrollHeight,200)+'px';
+  ta.addEventListener('input',()=>{ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight,200)+'px'; });
+  ta.focus(); ta.setSelectionRange(ta.value.length,ta.value.length);
+  // The label says what the button does (it sends), and the pair is the app's
+  // usual solid + ghost, not a green and a red outline.
+  actions.innerHTML='<button class="msg-act-btn edit-cancel" type="button" title="Cancel (Esc)"><span>Cancel</span></button>'+
+    '<button class="msg-act-btn edit-save" type="button" title="Send (Enter)"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
   const save=()=>{
     const newText=ta.value.trim(); if(!newText){cancel();return;}
     row.classList.remove('editing');
@@ -1760,6 +1833,7 @@ function editMsg(idx,row,origText){
     row._rawMessage=originalRaw; row._attachments=originalAttachments;
     actions.innerHTML=MSG_ACTIONS_HTML;
     wireMsgActions(row,idx,originalRaw,origText);
+    actions.querySelector('[data-act="edit"]').focus();
   };
   actions.querySelector('.edit-save').onclick=save;
   actions.querySelector('.edit-cancel').onclick=cancel;
@@ -1768,8 +1842,9 @@ function editMsg(idx,row,origText){
     if(e.key==='Escape'){e.preventDefault();cancel();}
   });
 }
-function addAssistant(html, tools){
+function addAssistant(html, tools, raw){
     const r=document.createElement('div'); r.className='msg-row assistant';
+    if(raw) r._rawParts=[raw];
     if(!html) r.classList.add('tool-only');
     r.innerHTML=avatarHTML()+'<div class="assistant-content">'+
       '<details class="tool-activity hidden"><summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary">Used tools</span></summary><div class="tool-list"></div></details>'+
@@ -1785,12 +1860,18 @@ function wireReplyActions(row){
   _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>{
     // Copy the reply as text the user can paste elsewhere — code blocks keep
     // their fences, everything else loses its markup.
+    // The reply's own markdown is the faithful copy: lists keep their numbers
+    // and line breaks, which reading the rendered blocks back ran together.
+    const raw=(row._rawParts||[]).map(t=>stripThink(stripHud(t)).trim()).filter(Boolean).join('\n\n');
+    if(raw) return raw;
     const bodies=[...row.querySelectorAll('.msg-body')]; if(!bodies.length) return '';
     const parts=[];
     bodies.forEach(body=>body.childNodes.forEach(n=>{
         if(n.nodeType===1&&n.classList&&n.classList.contains('codeblock')){
           const lang=(n.querySelector('.cb-lang')||{}).textContent||'';
           parts.push('```'+lang+'\n'+(n.dataset.raw||'')+'\n```');
+        } else if(n.nodeType===1&&(n.tagName==='OL'||n.tagName==='UL')){
+          parts.push([...n.children].map((li,i)=>(n.tagName==='OL'?(i+1)+'. ':'- ')+(li.textContent||'').trim()).join('\n'));
         } else parts.push((n.textContent||'').trim());
       }));
     return parts.filter(Boolean).join('\n\n');
@@ -1855,7 +1936,35 @@ function addToolRow(t, done, hostRow){
   if(done) finishToolRow(row,t);
   thread.appendChild(row); syncToolActivity(activity); scrollDown(); return row;
 }
+// What a successful memory or skill_save call says, as words for a person:
+// "OK: remembered [m_3f2a]: Prefers tabs" -> {title:'Memory updated', text:'Prefers tabs'}.
+// Lists and searches return no "OK:" line and stay ordinary tool rows.
+function memoryChipOf(name,line){
+  line=String(line||'');
+  if(name==='skill_save'&&/^OK:/i.test(line)) return {title:'Skill saved',text:line.replace(/^OK:\s*/i,'')};
+  if(name!=='memory') return null;
+  const m=/^OK:\s*(already remembered|remembered|updated memory|forgot)\s*\[[^\]]*\][^:]*:?\s*(.*)$/i.exec(line);
+  if(!m) return null;
+  const verb=m[1].toLowerCase();
+  return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2]};
+}
 function finishToolRow(row,t){
+  const chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
+  if(chip){
+    // Saving something about you is worth seeing, the way other assistants say
+    // "Memory updated", with a way straight to the list to check or undo it.
+    row.classList.remove('pending','bad'); row.classList.add('ok','memory-row');
+    const n=row.querySelector('.tname'); if(n) n.textContent=chip.title;
+    const sum=row.querySelector('.tsum'); if(sum) sum.remove();
+    let res=row.querySelector('.tres'); if(!res){ res=document.createElement('span'); res.className='tres'; row.appendChild(res); }
+    res.textContent=chip.text.slice(0,120);
+    if(!row.querySelector('.memory-manage')){
+      const b=document.createElement('button'); b.type='button'; b.className='memory-manage';
+      b.textContent='Manage'; b.onclick=()=>openSettings('personalization',{focus:'#stMemTitle'});
+      row.appendChild(b);
+    }
+    return;
+  }
   row.classList.remove('pending','ok','bad');
   if(t.ok===true) row.classList.add('ok');
   else if(t.ok===false) row.classList.add('bad');
@@ -1865,6 +1974,27 @@ function finishToolRow(row,t){
     res.textContent=(t.ok?'\u2713 ':'\u2717 ')+(t.first_line||'').slice(0,90);
   } else if(res) res.remove();
 }
+// One app-wide toast for things that are about the app, not about the reply:
+// "Now using llama3.2", "Moved to Thesis". They used to be written into the
+// transcript, where they read as part of the conversation and were gone after
+// a reload. Same look and timer bar as the Models dialog's toast.
+// An optional action ({label, run}) adds one button, for Undo: it keeps the
+// toast up twice as long, because reading and reaching for it takes longer.
+function toast(text,isErr,action){
+  let t=$('#appToast');
+  if(!t){ t=document.createElement('div'); t.id='appToast'; t.className='mb-toast app-toast'; document.body.appendChild(t); }
+  t.setAttribute('role',isErr?'alert':'status');
+  t.textContent=text||''; t.classList.toggle('err',!!isErr);
+  t.classList.toggle('has-action',!!action);
+  if(action){
+    const b=document.createElement('button'); b.type='button'; b.className='toast-act'; b.textContent=action.label;
+    b.onclick=()=>{ clearTimeout(t._h); t.classList.remove('show'); action.run(); };
+    t.appendChild(b);
+  }
+  // Restart the timer bar when one toast replaces another.
+  t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
+}
 function addNote(text, isErr){
   const n=document.createElement('div'); n.className='note-row'+(isErr?' err':'');
   n.setAttribute('role',isErr?'alert':'status');
@@ -1873,7 +2003,11 @@ function addNote(text, isErr){
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
   box.setAttribute('role','group'); box.setAttribute('aria-label','Approval needed');
-  box.innerHTML='<div class="pq">Approval needed for <code>'+esc(d.tool)+'</code>'+(d.summary?' &mdash; '+esc(d.summary):'')+' </div>';
+  // Plain words first ("Run a command"), the tool's id second for people who
+  // know it. The id alone meant nothing to anyone who had not read the source.
+  const what=d.label||('Use '+String(d.tool||'a tool').replace(/_/g,' '));
+  box.innerHTML='<div class="pq"><span class="pq-kicker">Approval needed</span><strong class="pq-what">'+esc(what)+'</strong>'+
+    (d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
   // Show the patch before the buttons — approving a file change you can't see
   // is exactly what this preview exists to prevent.
   if(d.diff){
@@ -1893,6 +2027,7 @@ function showPermission(d){
   const facts=[];
   if(d.sandbox) facts.push({text:d.sandbox, warn:/unconfined/.test(d.sandbox)});
   if(d.network) facts.push({text:'requests network access', warn:true});
+  if(d.note) facts.push({text:d.note, warn:true});
   if(facts.length){
     const row=document.createElement('div'); row.className='perm-facts';
     facts.forEach(f=>{
@@ -1904,22 +2039,38 @@ function showPermission(d){
   }
   const btns=document.createElement('div'); btns.className='perm-btns';
   const answer=(a,past,rule)=>{
-    box.innerHTML='<div class="pq"><code>'+esc(d.tool)+'</code></div><div class="perm-decided">'+esc(past)+'</div>';
+    const denied=a==='no';
+    box.classList.add('decided');
+    box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'</div>'+
+      '<div class="perm-decided'+(denied?' denied':'')+'"><svg class="ico sm" aria-hidden="true"><use href="#'+(denied?'i-close':'i-check')+'"/></svg>'+esc(past)+'</div>';
+    // The buttons that had focus are gone; go back to the composer, not <body>.
+    if(!_visibleDialog()) input.focus();
     fetch('/api/permission',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})});
   };
-  const choices=[['yes','Approve','approved',null]];
+  const choices=[['yes','Approve','Approved',null]];
   // Offer the narrow standing grant ahead of the blanket one — "always allow
   // git status" is a far smaller decision than "always allow every command".
-  if(d.rule) choices.push(['rule','Always allow '+d.rule,'rule added',d.rule]);
-  choices.push(['always','Always allow '+d.tool,'always allowed',null]);
-  choices.push(['no','Deny','denied',null]);
+  if(d.rule) choices.push(['rule','Always allow '+d.rule,'Always allowed: '+d.rule,d.rule]);
+  choices.push(['always','Always allow this tool','Always allowed',null]);
+  choices.push(['no','Deny','Denied',null]);
   choices.forEach(([a,l,p,rule])=>{
-    const b=document.createElement('button');
+    const b=document.createElement('button'); b.type='button';
     b.className=a==='rule'?'rule':a; b.textContent=l;
+    if(a==='yes') b.innerHTML=esc(l)+'<kbd>Enter</kbd>';
+    if(a==='no') b.innerHTML=esc(l)+'<kbd>Esc</kbd>';
     b.onclick=()=>answer(a,p,rule); btns.appendChild(b);
   });
+  // Esc denies while focus is inside the prompt. Scoped to the box, and stopped
+  // here, so it is not also read as "stop the reply".
+  box.addEventListener('keydown',e=>{
+    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); answer('no','Denied',null); }
+  });
   box.appendChild(btns); getThread().appendChild(box); scrollDown(true);
+  // The turn is parked on this answer, so the answer gets the keyboard: Enter
+  // approves at once. It used to need the mouse or a long Shift+Tab. Not while a
+  // dialog is open, and not if the user is mid-sentence in the composer.
+  if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) btns.querySelector('.yes').focus({preventScroll:true});
 }
 
 // The model asking *us* something. Distinct from an approval: it wants information, not
@@ -1957,7 +2108,7 @@ function showQuestion(d){
   field.placeholder=options.length?'Or answer in your own words…':'Your answer…';
   field.setAttribute('aria-label','Your answer');
   const go=document.createElement('button');
-  go.className='yes'; go.textContent='Answer';
+  go.type='button'; go.className='yes'; go.textContent='Answer';
   const submit=()=>{ const v=field.value.trim(); if(v) send(v); };
   go.onclick=submit;
   field.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); submit(); } });
@@ -2004,6 +2155,9 @@ function resetLive(){
 function ensureLiveAssistant(){
   if(live.row&&live.row.isConnected) return live.row;
   live.row=addAssistant('');
+  // Copy and Regenerate appear when the reply is finished: while it streamed
+  // they looked ready, but Regenerate did nothing and Copy took half a reply.
+  live.row.classList.add('live');
   return live.row;
 }
 function ensureLiveBody(){
@@ -2015,7 +2169,12 @@ function ensureLiveBody(){
   }
   live.body=body; live.raw=''; return body;
 }
+// Keep each finished stretch of the live reply as markdown, for Copy.
+function stashLiveRaw(){
+  if(live.row&&live.raw) (live.row._rawParts=live.row._rawParts||[]).push(live.raw);
+}
 function settleLiveSegment(){
+  stashLiveRaw();
   if(live.body){ flushLiveBody(); live.body.classList.remove('cursor'); live.body.dataset.settled='true'; }
   live.body=null; live.raw='';
 }
@@ -2087,15 +2246,17 @@ function settleLiveBody(discard=false){
     _liveRenderFrame=0;
     live.body.closest('.msg-row.assistant')?.remove();
   } else {
-    flushLiveBody();
+    flushLiveBody(); stashLiveRaw();
     live.body.classList.remove('cursor');
   }
   live.body=null; live.raw='';
 }
 let _thinkTimer=null;
-const _VERBS=['Thinking','Reading context','Working','Reviewing'];
-let _curVerb='thinking';
-function randomVerb(){ return _VERBS[Math.floor(Math.random()*_VERBS.length)]; }
+// One verb. It used to be picked at random from four, so a "hello" could be
+// answered with "Reviewing…" — a claim about work that was not happening.
+const _VERBS=['Thinking'];
+let _curVerb='Thinking';
+function randomVerb(){ return _VERBS[0]; }
 function showThinking(){
   _curVerb=randomVerb();
   const t=document.createElement('div'); t.className='thinking-row';
@@ -2160,7 +2321,7 @@ function handle(ev){
     live.body=null;
     renderWidget(d);
   } else if(k==='done'){
-    flushLiveBody();
+    flushLiveBody(); stashLiveRaw(); live.raw='';
     if(live.body) live.body.classList.remove('cursor'); live.body=null;
     if(_thinkTimer){clearInterval(_thinkTimer);_thinkTimer=null;}
     /* turn_usage is this turn alone; usage is the session running total, which
@@ -2174,14 +2335,16 @@ function handle(ev){
       if(usage.cache_read) parts.push(fmtTokens(usage.cache_read)+' cached');
       /* spent is null when the model has no known rate \u2014 show nothing rather
          than implying the turn was free. */
-      if(d.cost&&d.cost.spent!=null){
+      if(d.cost&&d.cost.spent!=null&&d.cost.spent>0){
         let money=fmtCost(d.cost.spent);
         if(d.cost.saved>=0.005) money+=' (saved '+fmtCost(d.cost.saved)+')';
         parts.push(money);
       }
       if(live.turnStart){
-        const elapsed=((Date.now()-live.turnStart)/1000).toFixed(1);
-        parts.push(elapsed+'s');
+        const seconds=(Date.now()-live.turnStart)/1000;
+        parts.push(seconds.toFixed(1)+'s');
+        // Speed is the number people compare local models by.
+        if(usage.output>=20&&seconds>=1) parts.push(Math.round(usage.output/seconds)+' tok/s');
       }
       row.innerHTML=parts.map(esc).join('<span class="ds-sep">\u00b7</span>');
       const actions=live.row&&live.row.querySelector('.msg-actions.reply');
@@ -2215,9 +2378,13 @@ function copyText(text){
   });
 }
 function flashBtn(btn, done, revert){
-  const original=btn.textContent;
-  btn.textContent=done; btn.classList.add('did-copy');
-  setTimeout(()=>{ btn.textContent=revert||original; btn.classList.remove('did-copy'); },1400);
+  // Only the label changes. Setting the button's textContent wiped its icon,
+  // so after one copy the button was a bare word for the rest of the session.
+  const label=btn.querySelector('span')||btn, icon=btn.querySelector('use');
+  const original=label.textContent, ok=done==='Copied';
+  label.textContent=done; btn.classList.add('did-copy');
+  if(icon&&ok) icon.setAttribute('href','#i-check');
+  setTimeout(()=>{ label.textContent=revert||original; btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy'); },1400);
 }
 log.addEventListener('click',e=>{
   const btn=e.target.closest('.cb-copy'); if(!btn) return;
@@ -2254,7 +2421,7 @@ function speak(text){
   const next=()=>{
     if(run!==_speechRun||at>=chunks.length){ window.__jSpeak=false; return; }
     const u=new SpeechSynthesisUtterance(chunks[at++]); if(voice) u.voice=voice;
-    u.rate=1.0; u.pitch=0.9; u.onend=next; u.onerror=()=>{window.__jSpeak=false;};
+    u.rate=parseFloat(prefs.voiceRate)||1; u.pitch=0.9; u.onend=next; u.onerror=()=>{window.__jSpeak=false;};
     window.__jSpeak=true; speechSynthesis.speak(u);
   };
   next();
@@ -2278,8 +2445,15 @@ function setVoiceInputState(active){
 }
 function announceVoiceError(message){
   const status=$('#responseStatus'); if(status) status.textContent=message;
-  $('#micBtn').title=message;
+  // Say it where it can be seen: this used to change only a tooltip.
+  toast(message,true);
   setTimeout(()=>{ if(status&&status.textContent===message) status.textContent=''; },3000);
+}
+if(!SR){
+  // No speech engine in this window (some desktop web views have none). Say so
+  // on the button instead of offering a control that can only fail.
+  const mic=$('#micBtn'); mic.classList.add('unavailable'); mic.setAttribute('aria-disabled','true');
+  mic.title='Voice input isn\u2019t available in this window';
 }
 if(SR){
   recog=new SR(); recog.lang='en-US'; recog.interimResults=true; recog.continuous=false;
@@ -2295,7 +2469,7 @@ if(SR){
   };
 }
 function toggleMic(){
-  if(!SR){ addNote('Voice input not supported in this browser (try Chrome).',true); return; }
+  if(!SR){ toast('Voice input isn\u2019t available in this window.',true); return; }
   if(recognizing){ recog.stop(); } else {
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
     try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input could not start. You can keep typing your draft.'); }
@@ -2304,9 +2478,14 @@ function toggleMic(){
 
 // ---- CONFIRM DIALOG ---------------------------------------------------------
 let _confirmCb=null;
-function showConfirm(msg,cb){
+// A confirmation names what it is about and puts the action on its button:
+// "Delete chat?" / "Delete chat", not "Confirm" / "Delete".
+function showConfirm(msg,cb,opts={}){
   _confirmCb=cb;
   $('#confirmMsg').textContent=msg;
+  $('#confirmTitle').textContent=opts.title||'Are you sure?';
+  const ok=$('#confirmOk'); ok.textContent=opts.ok||'Delete';
+  ok.className=opts.danger===false?'btn-primary':'btn-danger';
   openDialog('#confirmModal','#confirmCancel');
 }
 $('#confirmOk').onclick=()=>{ closeDialog('#confirmModal'); if(_confirmCb) _confirmCb(); _confirmCb=null; };
@@ -2324,13 +2503,27 @@ function positionCtxMenu(menu,event){
   menu.style.left=Math.max(8,Math.min(x,window.innerWidth-170))+'px';
   menu.style.top=Math.max(8,Math.min(y,window.innerHeight-140))+'px';
 }
+// The menu's opener is the "..." button, so focus returns to it; a right-click
+// passes the same button for the row that was clicked.
+function _ctxOpen(opener){
+  if(_ctxOpener&&_ctxOpener!==opener) _ctxOpener.setAttribute('aria-expanded','false');
+  _ctxOpener=opener||null;
+  if(_ctxOpener&&_ctxOpener.hasAttribute('aria-expanded')) _ctxOpener.setAttribute('aria-expanded','true');
+}
+function chatMenuItemsHTML(chatId){
+  const chat=state.chats.find(c=>c.id===chatId);
+  const filed=!!(chat&&chat.project_id&&state.projects.some(p=>p.id===chat.project_id));
+  return '<button class="ctx-item" type="button" role="menuitem" data-action="rename"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg> Rename</button>'+
+    '<button class="ctx-item" type="button" role="menuitem" data-action="project"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg> '+(filed?'Move to another project':'Add to project')+'</button>'+
+    // A filed chat could be moved but never taken back out, though the gateway
+    // has always had the route for it.
+    (filed?'<button class="ctx-item" type="button" role="menuitem" data-action="unfile"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg> Remove from project</button>':'');
+}
 function showCtx(e,chatId){
   _ctxChatId=chatId; _ctxMode='chat';
-  if(_ctxOpener&&_ctxOpener!==e.currentTarget) _ctxOpener.setAttribute('aria-expanded','false');
-  _ctxOpener=e.currentTarget; _ctxOpener?.setAttribute('aria-expanded','true');
+  _ctxOpen(e.currentTarget);
   const m=$('#ctxMenu');
-  m.innerHTML='<button class="ctx-item" type="button" role="menuitem" data-action="rename"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg> Rename</button>'+
-    '<button class="ctx-item" type="button" role="menuitem" data-action="project"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg> Add to project</button>'+
+  m.innerHTML=chatMenuItemsHTML(chatId)+
     '<div class="ctx-sep"></div>'+
     '<button class="ctx-item ctx-danger" type="button" role="menuitem" data-action="delete"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg> Delete</button>';
   m.classList.remove('hidden');
@@ -2345,11 +2538,12 @@ function closeNewProjectModal(){ closeDialog('#newProjectModal'); }
 
 function showProjectCtx(e,projectId){
   _projCtxId=projectId; _ctxMode='project';
-  if(_ctxOpener&&_ctxOpener!==e.currentTarget) _ctxOpener.setAttribute('aria-expanded','false');
-  _ctxOpener=e.currentTarget; _ctxOpener?.setAttribute('aria-expanded','true');
+  _ctxOpen(e.currentTarget);
   const m=$('#ctxMenu');
-  m.innerHTML='<button class="ctx-item" type="button" role="menuitem" data-action="proj-config"><svg class="ico sm" aria-hidden="true"><use href="#i-settings"/></svg> Project settings</button>'+
+  m.innerHTML='<button class="ctx-item" type="button" role="menuitem" data-action="proj-new-chat"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg> New chat in project</button>'+
+    '<button class="ctx-item" type="button" role="menuitem" data-action="proj-config"><svg class="ico sm" aria-hidden="true"><use href="#i-settings"/></svg> Project settings</button>'+
     '<button class="ctx-item" type="button" role="menuitem" data-action="proj-rename"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg> Rename</button>'+
+    '<div class="ctx-sep"></div>'+
     '<button class="ctx-item ctx-danger" type="button" role="menuitem" data-action="proj-delete"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg> Delete</button>';
   m.classList.remove('hidden');
   positionCtxMenu(m,e);
@@ -2370,15 +2564,19 @@ document.addEventListener('click',e=>{
     const action=item&&item.dataset.action; if(!action) return;
     const chatId=_ctxChatId, projId=_projCtxId;
     hideCtx(true);
-    if(action==='delete'){ showConfirm('Delete this chat?',()=>deleteChat(chatId)); }
+    if(action==='delete'){ confirmDeleteChat(chatId); }
     else if(action==='rename'){ showRename(chatId); }
     else if(action==='project'){ showProjectPicker(chatId); }
+    else if(action==='unfile'){ removeFromProject(chatId); }
+    else if(action==='proj-new-chat'){ newChatInProject(projId); }
     else if(action==='proj-rename'){ showRenameProject(projId); }
     else if(action==='proj-delete'){
-      showConfirm('Delete this project?',async()=>{
+      const p=state.projects.find(p=>p.id===projId);
+      showConfirm('Its chats are kept and move back to Chats. The project\u2019s instructions are deleted.',async()=>{
         const r=await api('/api/projects/delete',{id:projId});
         state.projects=r.projects; state.activeProjectId=null; renderSessions();
-      });
+        toast('Project deleted');
+      },{title:'Delete \u201c'+(p?p.name:'this project')+'\u201d?',ok:'Delete project'});
     }
     else if(action==='proj-config'){ showProjectConfig(projId); }
   } else { hideCtx(); }
@@ -2394,6 +2592,39 @@ $('#ctxMenu').addEventListener('keydown',e=>{
 });
 $('#ctxMenu').addEventListener('focusout',e=>{
   if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget)) hideCtx();
+});
+
+function confirmDeleteChat(chatId){
+  const c=state.chats.find(c=>c.id===chatId), name=c?plainTitle(c.title):'';
+  showConfirm('It will be removed from this computer. This can\u2019t be undone.',()=>deleteChat(chatId),
+    {title:name?'Delete \u201c'+name+'\u201d?':'Delete chat?',ok:'Delete chat'});
+}
+async function removeFromProject(chatId){
+  const c=state.chats.find(c=>c.id===chatId); if(!c||!c.project_id) return;
+  try{
+    const r=await api('/api/projects/remove_chat',{project_id:c.project_id,chat_id:chatId});
+    state.projects=r.projects; state.chats=r.chats; renderSessions(); toast('Moved back to Chats');
+  }catch(e){ toast(e.message||'The chat could not be moved.',true); }
+}
+// A project had no way to start a chat inside it: you made a chat, then filed it.
+async function newChatInProject(projectId){
+  await newChat();
+  const p=state.projects.find(p=>p.id===projectId); if(!p||!state.currentId) return;
+  try{
+    const r=await api('/api/projects/add_chat',{project_id:projectId,chat_id:state.currentId});
+    state.projects=r.projects; state.chats=r.chats;
+    state._openProjectsRoot=true; state._openProjects.add(projectId);
+    renderSessions(); toast('New chat in '+p.name);
+  }catch(e){ toast(e.message||'The chat could not be added to the project.',true); }
+}
+// Right-click is what a desktop app's sidebar rows are expected to answer to.
+$('#sessionList').addEventListener('contextmenu',e=>{
+  const chat=e.target.closest('.chat-item-j'), head=e.target.closest('.sess-group-head');
+  const btn=chat?chat.querySelector('.ci-menu-btn'):(head?head.querySelector('.sg-menu'):null);
+  if(!btn) return;
+  e.preventDefault(); e.stopPropagation();
+  const at={currentTarget:btn,clientX:e.clientX,clientY:e.clientY};
+  if(chat) showCtx(at,chat.dataset.id); else showProjectCtx(at,head.dataset.project);
 });
 
 // ---- RENAME MODAL -----------------------------------------------------------
@@ -2434,6 +2665,8 @@ $('#newProjectModal').addEventListener('click',e=>{ if(e.target.id==='newProject
 let _projPickChatId=null;
 async function showProjectPicker(chatId){
   _projPickChatId=chatId;
+  const chat=state.chats.find(c=>c.id===chatId);
+  $('#projectModalTitle').textContent=chat&&chat.project_id?'Move to project':'Add to project';
   const body=$('#projectModalBody'); body.innerHTML='';
   if(!state.projects.length){
      body.innerHTML='<div class="empty-hint md">No projects yet. Create one below.</div>';
@@ -2442,11 +2675,20 @@ async function showProjectPicker(chatId){
       const d=document.createElement('button');
       d.type='button';
       d.className='proj-item-j';
-      d.innerHTML='<span class="proj-dot" style="background:'+esc(p.color)+'"></span><span class="proj-name">'+esc(p.name)+'</span>';
+      const here=!!chat&&chat.project_id===p.id;
+      d.innerHTML='<span class="proj-dot" style="background:'+esc(p.color)+'"></span><span class="proj-name">'+esc(p.name)+'</span>'+
+        (here?'<svg class="ico sm proj-here" aria-hidden="true"><use href="#i-check"/></svg><span class="sr-only">Current project</span>':'');
+      if(here) d.setAttribute('aria-current','true');
       d.onclick=async()=>{
-        const r=await api('/api/projects/add_chat',{project_id:p.id,chat_id:_projPickChatId});
-        state.projects=r.projects; state.chats=r.chats; renderSessions();
-        closeProjectPicker();
+        if(here){ closeProjectPicker(); return; }
+        try{
+          const r=await api('/api/projects/add_chat',{project_id:p.id,chat_id:_projPickChatId});
+          state.projects=r.projects; state.chats=r.chats;
+          // Open the project it went into: the chat used to drop out of sight
+          // into a collapsed group, which looked like it had been deleted.
+          state._openProjectsRoot=true; state._openProjects.add(p.id);
+          renderSessions(); closeProjectPicker(); toast('Moved to '+p.name);
+        }catch(e){ toast(e.message||'The chat could not be moved.',true); }
       };
       body.appendChild(d);
     });
@@ -2487,10 +2729,13 @@ $('#projConfigSave').onclick=async()=>{
 };
 
 // ---- SESSIONS ---------------------------------------------------------------
+function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+/g,' ').trim(); }
 function currentTitle(){ const c=state.chats.find(c=>c.id===state.currentId); return c?c.title:'New Chat'; }
 function setConversationTitle(value){
-  let title=(value||'New chat').trim()||'New chat';
-  if(title.toLowerCase()==='new chat') title='New chat';
+  let title=plainTitle(value)||'New chat';
+  // "untitled" is the stored placeholder until a title is written; the list
+  // already maps it, the header showed it raw while the first reply streamed.
+  if(/^(new chat|untitled)$/i.test(title)) title='New chat';
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
 }
@@ -2512,8 +2757,9 @@ function renderSearchResults(list){
     const el=document.createElement('button'); el.type='button';
     el.className='search-result'+(r.id===state.currentId?' active':'');
     if(r.id===state.currentId) el.setAttribute('aria-current','true');
-    el.innerHTML='<div class="sr-title">'+_highlightSnippet(r.title,q)+'</div>'+
-      (r.snippet?'<div class="sr-snip">'+_highlightSnippet(r.snippet,q)+'</div>':'');
+    el.innerHTML='<div class="sr-title">'+_highlightSnippet(plainTitle(r.title),q)+'</div>'+
+      // Snippets are raw message text; show words, not ``` and ** marks.
+      (r.snippet?'<div class="sr-snip">'+_highlightSnippet(plainTitle(r.snippet),q)+'</div>':'');
     el.onclick=()=>{ clearChatSearch(); loadChat(r.id); };
     list.appendChild(el);
   });
@@ -2539,11 +2785,13 @@ function renderSessions(){
   // Build a map of project_id -> chat list
   const projChats={};
   state.projects.forEach(p=>{ projChats[p.id]=state.chats.filter(c=>c.project_id===p.id); });
-  const unaffiliated=state.chats.filter(c=>!c.project_id);
+  // A chat whose project was deleted still carries that id; it belongs under
+  // Chats again rather than nowhere.
+  const unaffiliated=state.chats.filter(c=>!c.project_id||!projChats[c.project_id]);
   // --- Projects expandable group ---
   const projGrp=document.createElement('div'); projGrp.className='sess-group';
   const projHead=document.createElement('div'); projHead.className='sess-group-head'+(state._openProjectsRoot?' open':'');
-  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-dot" style="background:var(--accent)"></span><span class="sg-name">Projects</span><span class="sg-count">'+state.projects.length+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
+  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Projects</span><span class="sg-count">'+state.projects.length+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
   wireDisclosure(projHead.querySelector('.sg-disclosure'),state._openProjectsRoot,'projects','projects-root',()=>{
     state._openProjectsRoot=!state._openProjectsRoot; renderSessions();
   });
@@ -2560,6 +2808,7 @@ function renderSessions(){
       const isOpen=state._openProjects.has(p.id);
       const pGrp=document.createElement('div'); pGrp.className='sess-group';
       const pHead=document.createElement('div'); pHead.className='sess-group-head'+(isOpen?' open':'');
+      pHead.dataset.project=p.id;
       pHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-dot" style="background:'+esc(p.color)+'"></span><span class="sg-name">'+esc(p.name)+'</span><span class="sg-count">'+chats.length+'</span></button><button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+esc(p.name)+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
       wireDisclosure(pHead.querySelector('.sg-disclosure'),isOpen,p.name,'project-'+p.id,()=>{
         if(state._openProjects.has(p.id)) state._openProjects.delete(p.id); else state._openProjects.add(p.id);
@@ -2571,7 +2820,10 @@ function renderSessions(){
       pBody.className='sess-group-chats'+(isOpen?' open':'');
       pHead.querySelector('.sg-disclosure').setAttribute('aria-controls',pBody.id);
       chats.forEach(c=>{ pBody.appendChild(makeChatItem(c)); });
-      if(!chats.length) pBody.innerHTML='<div class="empty-hint">No chats</div>';
+      if(!chats.length){
+        pBody.innerHTML='<div class="empty-hint">No chats yet <button type="button" class="empty-action">New chat</button></div>';
+        pBody.querySelector('.empty-action').onclick=()=>newChatInProject(p.id);
+      }
       pGrp.appendChild(pBody);
       projBody.appendChild(pGrp);
     });
@@ -2581,7 +2833,7 @@ function renderSessions(){
   // --- Chats expandable group ---
   const chatGrp=document.createElement('div'); chatGrp.className='sess-group';
   const chatHead=document.createElement('div'); chatHead.className='sess-group-head'+(state._openUnaffiliated!==false?' open':'');
-  chatHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-dot" style="background:var(--text-dim)"></span><span class="sg-name">Chats</span><span class="sg-count">'+unaffiliated.length+'</span></button>';
+  chatHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Chats</span></button>';
   wireDisclosure(chatHead.querySelector('.sg-disclosure'),state._openUnaffiliated!==false,'chats','chats-root',()=>{
     state._openUnaffiliated=state._openUnaffiliated===false?true:false;
     renderSessions();
@@ -2593,19 +2845,75 @@ function renderSessions(){
   if(!unaffiliated.length){
     chatBody.innerHTML='<div class="empty-hint">No chats yet</div>';
   } else {
-    unaffiliated.forEach(c=>{ chatBody.appendChild(makeChatItem(c)); });
+    // Grouped by when each chat was last used, newest first: a long history is
+    // found by "that was last week" far more often than by its title.
+    let bucket='';
+    [...unaffiliated].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0)).forEach(c=>{
+      const label=chatDateBucket(c.updated_at);
+      if(label!==bucket){
+        bucket=label;
+        const head=document.createElement('div'); head.className='sess-date'; head.textContent=label;
+        chatBody.appendChild(head);
+      }
+      chatBody.appendChild(makeChatItem(c));
+    });
   }
   chatGrp.appendChild(chatBody);
   list.appendChild(chatGrp);
 }
+function chatDateBucket(ts){
+  const then=new Date((+ts||0)*1000), now=new Date();
+  const day=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();
+  const days=Math.round((day(now)-day(then))/86400000);
+  if(!ts||days<=0) return 'Today';
+  if(days===1) return 'Yesterday';
+  if(days<=7) return 'Previous 7 days';
+  if(days<=30) return 'Previous 30 days';
+  return then.getFullYear()===now.getFullYear()
+    ? then.toLocaleString(undefined,{month:'long'})
+    : then.toLocaleString(undefined,{month:'long',year:'numeric'});
+}
 function makeChatItem(c){
   const item=document.createElement('div'); item.className='chat-item-j'+(c.id===state.currentId?' active':'');
-  item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(c.title)+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(c.title)+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
+  item.dataset.id=c.id;
+  item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(plainTitle(c.title))+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(plainTitle(c.title))+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
   item.querySelector('.ci-title').onclick=()=>loadChat(c.id);
   item.querySelector('.ci-menu-btn').onclick=e=>{ e.stopPropagation(); showCtx(e,c.id); };
   return item;
 }
+// ---- DRAFTS -----------------------------------------------------------------
+// What is typed but not sent belongs to the chat it was typed in, and survives a
+// reload. It used to be one textarea shared by every chat and kept nowhere: a
+// reload lost it, and switching chats carried it into the wrong conversation.
+// A chat with no messages yet has no stable id (the gateway does not keep empty
+// chats), so its draft is filed under "new".
+const DRAFTS_KEY='cagentic_drafts';
+let _draftKey=null, _draftTimer=null;
+function _drafts(){ try{ return JSON.parse(localStorage.getItem(DRAFTS_KEY)||'{}')||{}; }catch(e){ return {}; } }
+function saveDraft(){
+  clearTimeout(_draftTimer); _draftTimer=null;
+  if(!_draftKey) return;
+  const all=_drafts(), text=input.value;
+  // A slash command is an action, not a thought to come back to.
+  if(text.trim()&&!text.startsWith('/')) all[_draftKey]=text; else delete all[_draftKey];
+  // Bounded: drafts for chats long gone must not pile up for ever.
+  const keys=Object.keys(all); if(keys.length>40) keys.slice(0,keys.length-40).forEach(k=>delete all[k]);
+  try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
+}
+function scheduleDraftSave(){ clearTimeout(_draftTimer); _draftTimer=setTimeout(saveDraft,300); }
+function clearDrafts(){ try{ localStorage.removeItem(DRAFTS_KEY); }catch(e){} }
+function switchDraft(cur){
+  const key=(cur.messages&&cur.messages.length)?cur.id:'new';
+  if(key===_draftKey) return;
+  if(_draftKey) saveDraft();
+  _draftKey=key;
+  input.value=_drafts()[key]||'';
+  autoGrow(); syncComposerState();
+}
+window.addEventListener('pagehide',saveDraft);
+
 function setCurrent(cur){
+  switchDraft(cur);
   state.currentId=cur.id;
   _userMsgIdx=0;
   setConversationTitle(cur.title);
@@ -2631,7 +2939,7 @@ function setCurrent(cur){
       // Use that same shape as the live SSE renderer; falling back to names
       // keeps older saved chats compatible.
       const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]);
-      if(hasContent){ row=addAssistant(html,pendingTools.concat(tools)); pendingTools=[]; renderPanels(m.content); idx++; }
+      if(hasContent){ row=addAssistant(html,pendingTools.concat(tools),m.content); pendingTools=[]; renderPanels(m.content); idx++; }
       else pendingTools.push(...tools);
     }
     if(row) row.style.setProperty('--i',Math.min(idx-1,5));
@@ -2696,12 +3004,13 @@ function requireCurrent(result){
 }
 function setBootReady(ready){
   state.bootReady=!!ready;
-  for(const id of ['modelSwitch','newMissionBtn','sidebarNewChatBtn','configBtn','sidebarSettingsBtn']){
+  for(const id of ['modelSwitch','newMissionBtn','sidebarNewChatBtn','sidebarSettingsBtn']){
     const control=$('#'+id); if(control) control.disabled=!state.bootReady||(state.creatingChat&&/new/i.test(id));
   }
   syncComposerState();
 }
-function setModelBadge(m){ const n=$('#msName'); if(n) n.textContent=(m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
+function modelLabel(m){ return (m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
+function setModelBadge(m){ const n=$('#msName'); if(!n) return; n.textContent=modelShortName(m); const sw=$('#modelSwitch'); if(sw) sw.title=m?'Model: '+m:'Switch model'; }
 async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
@@ -2709,12 +3018,15 @@ async function boot(){
     const b=await api('/api/bootstrap');
     if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'Bootstrap response is incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
-    state.userName=b.user_name||'';
+    state.userName=b.user_name||''; state.commands=b.commands||[];
     setModelBadge(b.model);
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     renderModelMenu();
     setBootReady(true);
     setCurrent(b.current); renderSessions(); setConnectionState('online');
+    // Ready to type on launch, like every chat app; the skip link stays first in
+    // the tab order for anyone who starts with Tab.
+    if(!_visibleDialog()) input.focus();
   }catch(e){
     setBootReady(false);
     setConnectionState('offline'); showBootState('error');
@@ -2766,55 +3078,143 @@ async function refreshChats(){
 }
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
-function renderModelMenu(){
-  const menu=$('#modelMenu'); const models=state.settings.models||[];
-  if(!models.length){ menu.innerHTML='<div class="mm-item">'+esc(state.settings.model||'No models available')+'</div>'; appendBrowseEntry(menu); return; }
-  menu.innerHTML=models.map(m=>'<button class="mm-item'+(m===state.settings.model?' active':'')+'" type="button" role="menuitemradio" aria-checked="'+(m===state.settings.model?'true':'false')+'" data-m="'+esc(m)+'">'+
-    '<span class="mm-tick" aria-hidden="true">'+(m===state.settings.model?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+esc(m)+'</button>').join('');
-  menu.querySelectorAll('.mm-item').forEach(it=>{ if(it.dataset.m) it.onclick=()=>switchModel(it.dataset.m); });
-  appendBrowseEntry(menu);
+// The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
+// and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
+const mm={catalog:null,seq:0,at:0,rows:[]};
+const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
+function fallbackCatalog(){
+  const by={local:[],openai:[],anthropic:[]};
+  (state.settings.models||[]).forEach(m=>{
+    const p=/^(openai|anthropic):/.exec(m);
+    by[p?p[1]:'local'].push({spec:m,name:modelLabel(m),owner:'',source:'',size:0,params:'',quant:''});
+  });
+  return {active:state.settings.model,effort:state.settings.effort||'',local_available:true,
+    groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
 }
-function appendBrowseEntry(menu){
-  menu.insertAdjacentHTML('beforeend','<div class="mm-sep" role="separator"></div><button class="mm-item mm-browse" type="button" role="menuitem"><span class="mm-tick" aria-hidden="true"><svg class="ico sm"><use href="#i-cube"/></svg></span>Browse and download models\u2026</button>');
-  menu.querySelector('.mm-browse').onclick=()=>openModels();
+async function loadModelCatalog(){
+  const seq=++mm.seq;
+  try{
+    const c=await api('/api/models/catalog');
+    if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
+    mm.catalog=c; setModelBadge(state.settings.model);
+    if(!$('#modelMenu').classList.contains('hidden')) renderModelMenu();
+  }catch(e){}
+}
+function modelMenuFilter(catalog,query){
+  const terms=(query||'').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if(!terms.length) return catalog.groups;
+  return catalog.groups.map(g=>({...g,models:g.models.filter(m=>{
+    const hay=[m.spec,m.name,m.owner,g.label,m.params,m.quant,m.source==='huggingface'?'hugging face':''].join(' ').toLowerCase();
+    return terms.every(t=>hay.includes(t));
+  })})).filter(g=>g.models.length);
+}
+function mmSize(n){ return n>=1e9?(n/1e9).toFixed(1)+' GB':n>=1e6?Math.round(n/1e6)+' MB':''; }
+function modelShortName(spec){
+  const groups=(mm.catalog&&mm.catalog.groups)||[];
+  for(const g of groups){ const hit=g.models.find(m=>m.spec===spec); if(hit) return hit.name; }
+  return modelLabel(spec);
+}
+function renderModelMenu(){
+  const list=$('#mmList'); if(!list) return;
+  const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value;
+  const groups=modelMenuFilter(catalog,query);
+  let html='', n=0;
+  if(catalog.local_available===false&&!query.trim()) html+='<div class="mm-note">Ollama isn’t running, so the models on this computer can’t be listed.</div>';
+  groups.forEach(g=>{
+    html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';
+    g.models.forEach(m=>{
+      const on=m.spec===active;
+      const sub=[m.owner,m.source==='huggingface'?'Hugging Face':''].filter(Boolean).join(' · ');
+      const meta=[m.params,m.quant,mmSize(m.size)].filter(Boolean).join(' · ');
+      html+='<button class="mm-item'+(on?' active':'')+'" type="button" role="option" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(m.spec)+'">'+
+        '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
+        '<span class="mm-text"><span class="mm-name">'+esc(m.name)+'</span>'+(sub?'<span class="mm-sub">'+esc(sub)+'</span>':'')+'</span>'+
+        (meta?'<span class="mm-meta">'+esc(meta)+'</span>':'')+'</button>';
+      n++;
+    });
+  });
+  if(!n) html+='<div class="mm-empty">'+(query.trim()?'No models match “'+esc(query.trim())+'”.':'No models yet. Download one, or add a provider.')+'</div>';
+  list.innerHTML=html;
+  mm.rows=[...list.querySelectorAll('.mm-item')];
+  mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
+  const current=mm.rows.findIndex(it=>it.dataset.m===active);
+  modelMenuMark(query.trim()||current<0?0:current,true);
+  stSetRadio($('#mmEffort'),catalog.effort||state.settings.effort||'');
+}
+function modelMenuMark(i,scroll){
+  if(!mm.rows.length){ mm.at=-1; $('#mmSearch').removeAttribute('aria-activedescendant'); return; }
+  mm.at=(i+mm.rows.length)%mm.rows.length;
+  // Not `cursor`: that class is the streaming caret (.cursor > :last-child::after)
+  // and drew a stray block on the highlighted row.
+  mm.rows.forEach((it,k)=>it.classList.toggle('is-marked',k===mm.at));
+  $('#mmSearch').setAttribute('aria-activedescendant',mm.rows[mm.at].id);
+  if(scroll) mm.rows[mm.at].scrollIntoView({block:'nearest'});
 }
 async function switchModel(m){
   if(!state.bootReady) return;
   closeModelMenu();
+  if(m===state.settings.model) return;
   try{
     const r=await api('/api/model',{model:m});
-    state.settings.model=r.model; setModelBadge(r.model); renderModelMenu();
-    addNote('Model switched to '+r.model); setConnectionState('online');
-  }catch(e){ addNote(e.message||'The model could not be switched.',true); }
+    state.settings.model=r.model; if(mm.catalog) mm.catalog.active=r.model;
+    setModelBadge(r.model); renderModelMenu();
+    toast('Now using '+modelShortName(r.model)); setConnectionState('online'); input.focus();
+  }catch(e){ toast(e.message||'The model could not be switched.',true); }
+}
+async function setMenuEffort(level){
+  const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
+  stSetRadio(group,level);
+  try{
+    const r=await api('/api/effort',{effort:level});
+    state.settings.effort=r.effort; if(mm.catalog) mm.catalog.effort=r.effort;
+  }catch(e){ stSetRadio(group,before); toast(e.message||'Effort could not be changed.',true); }
+}
+function toggleModelMenu(){
+  const menu=$('#modelMenu'), opening=menu.classList.contains('hidden');
+  if(!opening){ closeModelMenu(); return; }
+  closeHeaderMenu();
+  $('#mmSearch').value='';
+  menu.classList.remove('hidden');
+  $('#modelSwitch').setAttribute('aria-expanded','true');
+  renderModelMenu();
+  loadModelCatalog();
+  requestAnimationFrame(()=>$('#mmSearch').focus());
 }
 function closeModelMenu(){
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
 }
-function toggleModelMenu(){
-  const menu=$('#modelMenu'), opening=menu.classList.contains('hidden');
-  menu.classList.toggle('hidden',!opening);
-  $('#modelSwitch').setAttribute('aria-expanded',opening?'true':'false');
-  if(opening) requestAnimationFrame(()=>menu.querySelector('.mm-item.active, .mm-item')?.focus());
-}
 $('#modelSwitch').onclick=e=>{ e.stopPropagation(); toggleModelMenu(); };
 $('#modelSwitch').addEventListener('keydown',e=>{
   if(e.target!==e.currentTarget) return;
-  if(e.key==='Enter'||e.key===' '||e.key==='ArrowDown'){
+  if(e.key==='ArrowDown'){
     e.preventDefault(); if($('#modelMenu').classList.contains('hidden')) toggleModelMenu();
   }
 });
 document.addEventListener('click',closeModelMenu);
 $('#modelMenu').onclick=e=>e.stopPropagation();
-$('#modelMenu').addEventListener('keydown',e=>{
-  const items=[...e.currentTarget.querySelectorAll('.mm-item[data-m], .mm-browse')]; if(!items.length) return;
-  const at=Math.max(0,items.indexOf(document.activeElement));
-  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
-    e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
-  } else if(e.key==='Home'){ e.preventDefault(); items[0].focus(); }
-  else if(e.key==='End'){ e.preventDefault(); items[items.length-1].focus(); }
-  else if(e.key==='Escape'){ e.preventDefault(); closeModelMenu(); $('#modelSwitch').focus(); }
+$('#mmSearch').addEventListener('input',renderModelMenu);
+$('#mmSearch').addEventListener('keydown',e=>{
+  if(e.isComposing) return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); modelMenuMark(mm.at+(e.key==='ArrowDown'?1:-1),true); }
+  else if(e.key==='Home'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(0,true); }
+  else if(e.key==='End'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(mm.rows.length-1,true); }
+  else if(e.key==='Enter'){ e.preventDefault(); const it=mm.rows[mm.at]; if(it) switchModel(it.dataset.m); }
 });
+$('#modelMenu').addEventListener('keydown',e=>{
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); $('#modelSwitch').focus(); }
+});
+$('#mmEffort').addEventListener('click',e=>{
+  const b=e.target.closest('[data-effort]'); if(b&&b.getAttribute('aria-checked')!=='true') setMenuEffort(b.dataset.effort);
+});
+$('#mmEffort').addEventListener('keydown',e=>{
+  if(e.key!=='ArrowRight'&&e.key!=='ArrowLeft') return;
+  const all=[...e.currentTarget.querySelectorAll('[data-effort]')], at=Math.max(0,all.indexOf(document.activeElement));
+  const next=all[(at+(e.key==='ArrowRight'?1:-1)+all.length)%all.length];
+  e.preventDefault(); next.focus(); setMenuEffort(next.dataset.effort);
+});
+$('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
+$('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models'); };
 
 // ---- COMPACT HEADER ACTIONS -------------------------------------------------
 function closeHeaderMenu(restoreFocus=false){
@@ -2827,14 +3227,15 @@ function toggleHeaderMenu(){
   const menu=$('#headerMenu'), trigger=$('#headerMenuBtn');
   const opening=menu.classList.contains('hidden');
   closeModelMenu();
+  if(opening) syncHeaderMenu();
   menu.classList.toggle('hidden',!opening);
   trigger.setAttribute('aria-expanded',opening?'true':'false');
-  if(opening) requestAnimationFrame(()=>menu.querySelector('.header-menu-item')?.focus());
+  if(opening) requestAnimationFrame(()=>menu.querySelector('.header-menu-item:not([disabled]):not([hidden])')?.focus());
 }
 $('#headerMenuBtn').addEventListener('click',e=>{ e.stopPropagation(); toggleHeaderMenu(); });
 $('#headerMenu').addEventListener('click',e=>e.stopPropagation());
 $('#headerMenu').addEventListener('keydown',e=>{
-  const items=[...e.currentTarget.querySelectorAll('.header-menu-item:not([disabled])')]; if(!items.length) return;
+  const items=[...e.currentTarget.querySelectorAll('.header-menu-item:not([disabled]):not([hidden])')]; if(!items.length) return;
   const at=Math.max(0,items.indexOf(document.activeElement));
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
     e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
@@ -2896,6 +3297,8 @@ function closeSessions(collapseDesktop=false,restoreFocus=true){
     if(collapseDesktop){ _sidebarCollapsed=true; _saveSidebarState(); }
   } else $('#sessionsPanel').classList.remove('open');
   syncSidebarUI();
+  // Collapsing hides the button that had focus; hand it to the one that reopens.
+  if(collapseDesktop&&restoreFocus&&SIDEBAR_MEDIA.matches&&$('#sessionsPanel').contains(document.activeElement)) $('#logsBtn').focus();
   if(wasMobileOpen){
     _sidebarReturnFocus=null;
     if(restoreFocus&&returnFocus&&returnFocus.isConnected) requestAnimationFrame(()=>returnFocus.focus());
@@ -2912,55 +3315,6 @@ function syncWorkspaceMode(){ _syncWorkspacePane(); syncSidebarUI(); }
 if(WORKSPACE_OVERLAY_MEDIA.addEventListener) WORKSPACE_OVERLAY_MEDIA.addEventListener('change',syncWorkspaceMode);
 else WORKSPACE_OVERLAY_MEDIA.addListener(syncWorkspaceMode);
 window.addEventListener('resize',()=>requestAnimationFrame(clampHudWindows));
-function openSettings(){
-  if(!state.bootReady) return;
-  let returnFocus=document.activeElement;
-  if($('#headerMenu').contains(returnFocus)) returnFocus=$('#headerMenuBtn');
-  if(!SIDEBAR_MEDIA.matches&&$('#sessionsPanel').contains(returnFocus)) returnFocus=$('#logsBtn');
-  closeSessions(false,false);
-  const s=state.settings, sel=$('#setModel'); sel.innerHTML='';
-  (s.models&&s.models.length?s.models:[s.model]).forEach(m=>{
-    const o=document.createElement('option'); o.value=m; o.textContent=m; if(m===s.model) o.selected=true; sel.appendChild(o);
-  });
-  $('#setName').value=s.user_name||'';
-  $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature).toFixed(2);
-  $('#setStream').checked=!!s.stream; $('#setYolo').checked=!!s.yolo;
-  $('#setGwPort').value=s.gateway_port||8700;
-  $('#setGwAuto').checked=!!(s.gateway_auto_start!==false);
-  $('#setPanels').checked=!!(s.panels!==false);
-  $('#setProactive').checked=!!(s.proactive_enabled!==false);
-  $('#setDesktopNotifications').checked=!!(s.desktop_notifications!==false);
-  $('#setSysPrompt').value=s.system_prompt||'';
-  const status=$('#settingsStatus'); if(status){ status.textContent=''; status.classList.remove('error'); }
-  populateVoiceSelect();
-  openDialog('#settingsModal','#setModel',returnFocus);
-}
-function closeSettings(){ closeDialog('#settingsModal'); }
-async function saveSettings(){
-  const save=$('#saveSettings'), status=$('#settingsStatus');
-  save.disabled=true; save.textContent='Saving\u2026';
-  if(status){ status.textContent='Saving settings\u2026'; status.classList.remove('error'); }
-  state.voiceName=$('#setVoice').value||'';
-  try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(e){}
-  try{
-    state.settings=await api('/api/settings',{
-      model:$('#setModel').value, user_name:$('#setName').value, temperature:parseFloat($('#setTemp').value),
-      stream:$('#setStream').checked, yolo:$('#setYolo').checked,
-      gateway_port:parseInt($('#setGwPort').value)||8700,
-      gateway_auto_start:$('#setGwAuto').checked,
-      panels:$('#setPanels').checked,
-      proactive_enabled:$('#setProactive').checked,
-      desktop_notifications:$('#setDesktopNotifications').checked,
-      system_prompt:$('#setSysPrompt').value });
-    state.userName=state.settings.user_name||$('#setName').value.trim();
-    setModelBadge(state.settings.model); renderModelMenu(); setConnectionState('online'); closeSettings();
-  }catch(e){
-    if(status){ status.textContent=e.message||'Settings could not be saved. Try again.'; status.classList.add('error'); }
-  }finally{
-    save.disabled=false; save.textContent='Save changes';
-  }
-}
-
 // ---- VOICE OUT TOGGLE -------------------------------------------------------
 function toggleVoiceOut(){
   state.voiceOut=!state.voiceOut;
@@ -2969,6 +3323,7 @@ function toggleVoiceOut(){
   vb.setAttribute('aria-pressed', state.voiceOut?'true':'false');
   vb.title='Read replies aloud: '+(state.voiceOut?'on':'off');
   const stateLabel=$('#voiceOutState'); if(stateLabel) stateLabel.textContent=state.voiceOut?'On':'Off';
+  const pref=$('#prefVoiceOut'); if(pref) pref.checked=state.voiceOut;
   if(!state.voiceOut && window.speechSynthesis){ _speechRun++; speechSynthesis.cancel(); window.__jSpeak=false; }
   try{ localStorage.setItem('cagentic_voiceout', state.voiceOut?'1':'0'); }catch(e){}
 }
@@ -2987,8 +3342,12 @@ function syncComposerState(){
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
+  if(!on) log.querySelectorAll('.msg-row.live').forEach(r=>r.classList.remove('live'));
+  // The in-thread indicator already says "Thinking…" with a timer; saying it a
+  // second time under the composer was noise. The label stays for screen readers.
   const bl=$('#busyLabel');
-  if(bl){ bl.textContent=_curVerb+'\u2026'; bl.classList.toggle('hidden',!on); }
+  if(bl){ bl.textContent=on?_curVerb+'\u2026':''; }
+  syncHint();
   sendBtn.classList.toggle('hidden',on);
   $('#stopBtn').classList.toggle('hidden',!on); syncComposerState(); _syncWorkspacePane();
 }
@@ -2997,8 +3356,16 @@ function finishTurn(announce=true, refresh=true){
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
-  if(!(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))) input.focus();
+  if(!(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))&&!_visibleDialog()) input.focus();
   _abortCtrl=null;
+  // `announce` is true only for a reply that completed normally.
+  const next=unqueue(!announce);
+  if(next&&announce){
+    // The first message of a chat gives it its id; file later drafts under it.
+    setTimeout(()=>send(next.message,next.presentation),0);
+    return;
+  }
+  if(_draftKey==='new'&&state.currentId&&getThread().querySelector('.msg-row.user')) _draftKey=state.currentId;
   if(refresh) refreshChats();
 }
 let _abortCtrl=null;
@@ -3006,7 +3373,10 @@ async function abortGeneration({announce=true,refresh=true}={}){
   if(!state.busy) return;
   try{ await fetch('/api/abort',{method:'POST'}); }catch(e){}
   if(_abortCtrl) try{ _abortCtrl.abort(); }catch(e){}
-  clearThinking(); if(announce) addNote('Generation stopped.',false); finishTurn(false,refresh);
+  // The half-written reply stays on screen, so it has to stop looking live:
+  // without this its block cursor kept blinking until the page was reloaded.
+  clearThinking(); settleLiveBody(false);
+  if(announce) addNote('Stopped.',false); finishTurn(false,refresh);
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
@@ -3242,7 +3612,7 @@ function desktopThemeChanged(dark){
 (function(){
   const kbd=document.getElementById('newChatKbd');
   const mac=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-  if(kbd&&mac) kbd.textContent='\u2318 K';
+  if(kbd) kbd.textContent=mac?'\u21e7 \u2318 O':'Ctrl \u21e7 O';
 })();
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme',t);
@@ -3255,11 +3625,8 @@ function applyTheme(t){
   }
   const stateLabel=$('#themeState');
   if(stateLabel) stateLabel.textContent=t==='auto'?'System':t.charAt(0).toUpperCase()+t.slice(1);
+  const tiles=document.querySelector('.theme-tiles'); if(tiles&&typeof stSetRadio==='function') stSetRadio(tiles,t);
   try{ localStorage.setItem('cagentic_theme',t); }catch(e){}
-}
-function cycleTheme(){
-  const cur=document.documentElement.getAttribute('data-theme')||'auto';
-  applyTheme(THEMES[(THEMES.indexOf(cur)+1)%THEMES.length]);
 }
 (function initTheme(){
   let saved='auto';
@@ -3274,29 +3641,121 @@ if(THEME_MEDIA.addEventListener){
 
 // ---- COMPOSER + WIRING ------------------------------------------------------
 function autoGrow(){ input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,130)+'px'; }
+// ---- QUEUED MESSAGE ---------------------------------------------------------
+// Enter while a reply is streaming used to do nothing at all, with the Send
+// button hidden behind Stop. Now the message waits and is sent when the reply
+// finishes. One at a time: a second Enter replaces the first rather than
+// building a backlog nobody can see. Stopping the reply, or a failed turn,
+// hands the text back to the composer instead of sending it into a conversation
+// that did not go the way the message assumed.
+let _queued=null;
+function renderQueued(){
+  const el=$('#queuedNote'); if(!el) return;
+  el.classList.toggle('hidden',!_queued);
+  if(_queued) $('#queuedText').textContent=_queued.presentation.displayText||_queued.message;
+  syncHint();
+}
+function queueMessage(){
+  const typed=input.value.trim();
+  if(!typed||typed.startsWith('/')) return false;
+  _queued={message:typed,presentation:{displayText:typed,attachments:[]}};
+  input.value=''; autoGrow(); syncComposerState(); saveDraft(); renderQueued();
+  const status=$('#responseStatus'); if(status) status.textContent='Message queued. It will be sent when this reply finishes.';
+  return true;
+}
+function unqueue(restore){
+  const q=_queued; _queued=null; renderQueued();
+  if(q&&restore){ if(!input.value) input.value=q.message; autoGrow(); syncComposerState(); saveDraft(); }
+  return q;
+}
+// The one line under the composer: which key sends, or what Enter does right now.
+function syncHint(){
+  const el=$('#hintText'); if(!el) return;
+  const mod=prefs.sendKey==='mod', key=mod?MOD_KEY+'+Enter':'Enter', other=mod?'Enter':'Shift+Enter';
+  let text='';
+  if(state.busy) text=_queued?'':(key+' to send next \u00b7 Esc to stop');
+  else if(document.activeElement===input&&!input.value) text=key+' to send \u00b7 '+other+' for a new line';
+  el.textContent=text; el.classList.toggle('show',!!text);
+}
 function submit(){
-  if(!state.bootReady||state.busy) return;
+  if(!state.bootReady) return;
+  if(state.busy){
+    if(!queueMessage()){
+      // Nothing to queue (empty, or a command that can't wait): draw the eye to
+      // the control that is live instead of failing silently.
+      const stop=$('#stopBtn'); stop.classList.remove('nudge'); void stop.offsetWidth; stop.classList.add('nudge');
+    }
+    return;
+  }
   const typed=input.value.trim();
   const outgoing=consumeAttachments(typed);
   if(!outgoing.message||state.busy)return;
-  input.value=''; autoGrow(); syncComposerState();
+  input.value=''; autoGrow(); syncComposerState(); saveDraft();
   send(outgoing.message,{displayText:typed,attachments:outgoing.attachments});
 }
-input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); });
-input.addEventListener('keydown', e=>{ if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit();} });
+input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); });
+input.addEventListener('focus',()=>syncHint());
+input.addEventListener('blur',()=>syncHint());
+input.addEventListener('keydown', e=>{
+  if(e.key!=='Enter'||e.isComposing) return;
+  // Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
+  const sends=prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey;
+  if(sends){ e.preventDefault(); submit(); }
+});
+// Up in an empty composer edits your last message, as in the other chat apps.
+input.addEventListener('keydown',e=>{
+  if(e.key!=='ArrowUp'||input.value||state.busy||e.isComposing) return;
+  const rows=getThread().querySelectorAll('.msg-row.user'), last=rows[rows.length-1];
+  const edit=last&&last.querySelector('[data-act="edit"]');
+  if(edit){ e.preventDefault(); edit.click(); }
+});
+function copyLastReply(){
+  const rows=getThread().querySelectorAll('.msg-row.assistant:not(.live)'), last=rows[rows.length-1];
+  const btn=last&&last.querySelector('.msg-actions.reply [data-act="copy"]');
+  if(btn){ btn.click(); toast('Reply copied'); } else toast('There is no reply to copy yet.',true);
+}
+$('#queuedCancel').onclick=()=>{ unqueue(true); input.focus(); };
 sendBtn.onclick=submit;
 $('#stopBtn').onclick=abortGeneration;
 $('#micBtn').onclick=toggleMic;
 $('#logsBtn').onclick=toggleSessions;
 $('#newMissionBtn').onclick=newChat;
-$('#configBtn').onclick=()=>{ closeHeaderMenu(); openSettings(); };
-$('#themeBtn').onclick=()=>{ cycleTheme(); closeHeaderMenu(true); };
+// The header menu acts on the open chat: rename, file, copy, delete. It used to
+// hold app-wide things (theme, models, settings) that already live in the
+// sidebar and the palette, and nothing for the conversation it sat on.
+function syncHeaderMenu(){
+  const chat=state.chats.find(c=>c.id===state.currentId);
+  const saved=!!chat, has=!!getThread().querySelector('.msg-row');
+  const filed=!!(chat&&chat.project_id&&state.projects.some(p=>p.id===chat.project_id));
+  $('#hmRename').disabled=!saved; $('#hmProject').disabled=!saved; $('#hmDelete').disabled=!saved;
+  $('#hmCopy').disabled=!has;
+  $('#hmProjectLabel').textContent=filed?'Move to another project':'Add to project';
+  $('#hmUnfile').hidden=!filed;
+}
+function conversationText(){
+  return [...getThread().querySelectorAll('.msg-row')].map(row=>{
+    if(row.classList.contains('user')) return 'You:\n'+(row._displayMessage||row.querySelector('.bubble').textContent||'').trim();
+    const raw=(row._rawParts||[]).map(t=>stripThink(stripHud(t)).trim()).filter(Boolean).join('\n\n');
+    const text=raw||[...row.querySelectorAll('.msg-body')].map(b=>(b.textContent||'').trim()).filter(Boolean).join('\n\n');
+    return text?'Cagentic:\n'+text:'';
+  }).filter(Boolean).join('\n\n');
+}
+$('#hmRename').onclick=()=>{ closeHeaderMenu(); showRename(state.currentId); };
+$('#hmProject').onclick=()=>{ closeHeaderMenu(); showProjectPicker(state.currentId); };
+$('#hmUnfile').onclick=()=>{ closeHeaderMenu(true); removeFromProject(state.currentId); };
+$('#hmCopy').onclick=()=>{
+  closeHeaderMenu(true);
+  copyText(conversationText()).then(()=>toast('Conversation copied')).catch(()=>toast('The conversation could not be copied.',true));
+};
+$('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentId); };
+// The title is the chat's name; clicking it renames, as a file name would.
+$('#conversationTitle').onclick=()=>{ if(state.chats.some(c=>c.id===state.currentId)) showRename(state.currentId); };
 $('#jumpBtn').onclick=()=>{ scrollDown(true); $('#jumpBtn').classList.add('hidden'); };
 $('#voiceOutBtn').onclick=()=>{ toggleVoiceOut(); closeHeaderMenu(true); };
 
 $('#closeSessionsBtn').onclick=()=>closeSessions(true);
 $('#sidebarNewChatBtn').onclick=newChat;
-$('#sidebarSettingsBtn').onclick=openSettings;
+$('#sidebarSettingsBtn').onclick=()=>openSettings();
 $('#newProjectModalClose').onclick=closeNewProjectModal;
 $('#newProjectCancel').onclick=closeNewProjectModal;
 $('#newProjectOk').onclick=async()=>{
@@ -3308,36 +3767,758 @@ $('#newProjectOk').onclick=async()=>{
 $('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#newProjectOk').click(); });
 $('#backdrop').onclick=()=>{closeSessions();};
 $('#closeSettings').onclick=closeSettings;
-$('#cancelSettings').onclick=closeSettings;
-$('#saveSettings').onclick=saveSettings;
-$('#setTemp').addEventListener('input',e=>{$('#tempVal').textContent=(+e.target.value).toFixed(2);});
 $('#settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal')closeSettings();});
 document.addEventListener('keydown',e=>{
   // Dialogs own the keyboard while open; global chat shortcuts must not
   // create a conversation or open another surface behind the modal.
   if(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open')) return;
   if(_visibleDialog()&&e.key!=='Escape') return;
-  if((e.ctrlKey||e.metaKey)&&e.key==='k'){ e.preventDefault(); newChat(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='m'){ e.preventDefault(); toggleMic(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.key==='s'){ e.preventDefault(); openSettings(); return; }
+  // Ctrl+S used to open Settings too; it means "save" everywhere else, and
+  // Ctrl+, is the settings key people already know.
+  if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='f'){ e.preventDefault(); openSessions(); $('#chatSearch').focus(); return; }
+  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='b'){ e.preventDefault(); toggleSessions(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='c'){ e.preventDefault(); copyLastReply(); return; }
+  // "/" from anywhere that isn't a text field puts the cursor in the composer.
+  if(e.key==='/'&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!_visibleDialog()&&!/^(INPUT|TEXTAREA|SELECT)$/.test((e.target&&e.target.tagName)||'')&&!(e.target&&e.target.isContentEditable)){
+    e.preventDefault(); input.focus(); return;
+  }
   if(e.key==='Escape'){
-    // Stop takes priority: mid-generation, Escape should mean "stop", which is
-    // what it means in both competitors.
-    if(state.busy){ abortGeneration(); return; }
+    // Whatever is open on top closes first. Stop used to win outright, so Esc in
+    // Settings during a reply threw the reply away and left the dialog open.
     if(!$('#confirmModal').classList.contains('hidden')){ closeDialog('#confirmModal'); _confirmCb=null; }
     else if(!$('#newProjectModal').classList.contains('hidden')) closeNewProjectModal();
     else if(!$('#renameModal').classList.contains('hidden')) closeRename();
     else if(!$('#projectModal').classList.contains('hidden')) closeProjectPicker();
     else if(!$('#projConfigModal').classList.contains('hidden')) closeProjectConfig();
+    else if(!$('#paletteModal').classList.contains('hidden')) closePalette();
     else if(!$('#settingsModal').classList.contains('hidden')) closeSettings();
     else if(!$('#modelsModal').classList.contains('hidden')) closeModels();
     else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
     else if(!$('#headerMenu').classList.contains('hidden')) closeHeaderMenu(true);
+    else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
-    else closeModelMenu();
+    // With nothing open, Escape mid-reply means "stop", as it does in the
+    // other chat apps.
+    else if(state.busy) abortGeneration();
   }
 });
+
+// ---- SETTINGS -----------------------------------------------------------------
+// Sections on the left, one pane at a time, and no Save button: each control
+// applies as it changes and the header says "Saved". The one-form dialog this
+// replaces sent every field on Save, so a single rejected value (a bad port)
+// held back the nine that were fine.
+const ST_PANES={general:'General',appearance:'Appearance',personalization:'Personalization',models:'Models',
+  tools:'Tools',voice:'Voice',notifications:'Notifications',devices:'Devices',shortcuts:'Shortcuts',data:'Data',about:'About'};
+let _stPane='general', _stStatusTimer=null, _stPairTimer=null;
+function stStatus(text,isErr){
+  const el=$('#settingsStatus'); if(!el) return;
+  clearTimeout(_stStatusTimer);
+  el.textContent=text||''; el.classList.toggle('error',!!isErr);
+  if(text&&!isErr) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
+}
+function stSelectPane(name,{focus=false}={}){
+  if(!ST_PANES[name]) name='general';
+  _stPane=name;
+  document.querySelectorAll('.st-tab').forEach(t=>{
+    const on=t.dataset.pane===name;
+    t.classList.toggle('active',on); t.setAttribute('aria-selected',on?'true':'false'); t.tabIndex=on?0:-1;
+    if(on&&focus) t.focus();
+  });
+  document.querySelectorAll('.st-pane').forEach(p=>{ p.hidden=p.dataset.pane!==name; });
+  $('#stPaneTitle').textContent=ST_PANES[name];
+  $('#stBody').scrollTop=0;
+  try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
+}
+function stFieldError(field,message){
+  const row=field.closest('.st-row'); if(!row) return;
+  let note=row.querySelector('.st-field-error');
+  if(!message){ field.removeAttribute('aria-invalid'); field.removeAttribute('aria-describedby'); if(note) note.remove(); return; }
+  if(!note){
+    note=document.createElement('small'); note.className='st-field-error'; note.id=field.id+'Error'; note.setAttribute('role','alert');
+    (row.querySelector('.st-label')||row).appendChild(note);
+  }
+  note.textContent=message; field.setAttribute('aria-invalid','true'); field.setAttribute('aria-describedby',note.id);
+}
+// One request per change. On failure the control goes back to what the gateway
+// last confirmed, so the page never shows a value that was not saved.
+async function saveSetting(patch){
+  stStatus('Saving…');
+  try{
+    state.settings=await api('/api/settings',patch);
+    stAfterSave(); stStatus('Saved'); setConnectionState('online');
+    return true;
+  }catch(e){
+    stStatus(e.message||'Settings could not be saved. Try again.',true);
+    try{ state.settings=await api('/api/settings'); }catch(_){}
+    stFill();
+    return false;
+  }
+}
+function stAfterSave(){
+  const s=state.settings;
+  state.userName=s.user_name||'';
+  setModelBadge(s.model); renderModelMenu();
+  const title=document.querySelector('.j-empty-title');
+  if(title){ const who=state.userName.trim().split(/\s+/)[0]; title.textContent='What should we work on'+(who?', '+who:'')+'?'; }
+  stFill();
+}
+function stSetRadio(group,value){
+  group.querySelectorAll('[role="radio"]').forEach(b=>{
+    const on=b.dataset.value===String(value);
+    b.setAttribute('aria-checked',on?'true':'false'); b.tabIndex=on?0:-1;
+  });
+  if(!group.querySelector('[role="radio"][tabindex="0"]')){ const first=group.querySelector('[role="radio"]'); if(first) first.tabIndex=0; }
+}
+// Fill every control from what is known. Skips the field being typed in, so a
+// save triggered elsewhere cannot overwrite a half-written name or prompt.
+function stFill(){
+  const s=state.settings||{}, active=document.activeElement;
+  const set=(id,value)=>{ const el=$('#'+id); if(el&&el!==active) el.value=value; };
+  const check=(id,on)=>{ const el=$('#'+id); if(el) el.checked=!!on; };
+  set('setName',s.user_name||'');
+  const sel=$('#setModel');
+  if(sel&&sel!==active){
+    sel.innerHTML='';
+    (s.models&&s.models.length?s.models:[s.model]).forEach(m=>{
+      const o=document.createElement('option'); o.value=m; o.textContent=modelLabel(m); if(m===s.model) o.selected=true; sel.appendChild(o);
+    });
+  }
+  if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
+  check('setStream',s.stream); check('setYolo',s.yolo);
+  check('setPanels',s.panels!==false);
+  check('setProactive',s.proactive_enabled!==false);
+  check('setDesktopNotifications',s.desktop_notifications!==false);
+  check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
+  set('setGwPort',s.gateway_port||8700);
+  set('setSysPrompt',s.system_prompt||''); stPromptCount();
+  check('setLan',s.lan);
+  document.querySelectorAll('#settingsModal [role="radiogroup"][data-setting]').forEach(g=>stSetRadio(g,s[g.dataset.setting]||'default'));
+  document.querySelectorAll('#settingsModal [role="radiogroup"][data-pref]').forEach(g=>{
+    stSetRadio(g,g.dataset.pref==='theme'?(document.documentElement.dataset.theme||'auto'):prefs[g.dataset.pref]);
+  });
+  document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{ c.checked=!!prefs[c.dataset.pref]; });
+  check('prefVoiceOut',state.voiceOut);
+  $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
+  $('#stWorkspaceCopy').hidden=!s.workspace;
+  $('#stVersion').textContent=s.version||'--';
+  // Network access is read once, when the app starts listening. The app no
+  // longer offers to turn it on (it isn't encrypted), so the group shows only
+  // while it is on or still listening, which is someone's hand-set config.
+  $('#stLanGroup').hidden=!(s.lan||s.lan_active);
+  $('#stWinSandboxRow').hidden=!s.windows_sandbox_available;
+  const pending=!!s.lan!==!!s.lan_active;
+  $('#stLanHint').textContent=pending
+    ? 'Quit and reopen Cagentic to stop listening on your network.'
+    : 'Not encrypted: anyone on the same Wi-Fi could read the key. Turn this off unless you need it.';
+  $('#stLanAddressRow').hidden=!s.lan_active;
+  $('#stLanAddress').textContent=s.lan_url||'';
+  $('#stPairBtn').disabled=!s.lan_active;
+  if(!_stPairTimer) $('#stPairHint').textContent=s.lan_active
+    ? 'Shows a one-time code to enter on the device.'
+    : 'Turn on network access above and restart Cagentic first.';
+  stLoadDevices();
+  stRenderProviders(); stRenderToolGroups(); stRenderMemory();
+}
+function stPromptCount(){
+  const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
+  out.textContent=ta.value.length?ta.value.length.toLocaleString()+' / 8,000':'';
+}
+function stRenderProviders(){
+  const info=(state.settings&&state.settings.providers)||{};
+  document.querySelectorAll('.st-provider').forEach(card=>{
+    const name=card.dataset.provider, p=info[name]||{};
+    const stateEl=card.querySelector('.st-provider-state'), dot=card.querySelector('.st-dot');
+    const count=p.models?p.models+' model'+(p.models===1?'':'s'):'';
+    let label, on, saved=false;
+    if(name==='ollama'){
+      on=p.models>0; label=on?count:'No models found';
+      const host=$('#setOllamaHost');
+      if(host!==document.activeElement) host.value=p.host||'';
+      host.disabled=!!p.host_from_env;
+      card.querySelector('[data-act="save-host"]').disabled=!!p.host_from_env;
+      if(p.host_from_env) label+=' · set by OLLAMA_HOST';
+    } else {
+      // A saved key that lists no models is most often a wrong key, so it does not
+      // get the green dot a working one does.
+      saved=!!p.configured; on=saved&&p.models>0;
+      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count)
+        :'Key saved, but no models came back. Check the key.';
+      const key=card.querySelector('input[type="password"]');
+      key.placeholder=p.from_env?'Set by an environment variable':(saved?'Enter a new key to replace it':(name==='openai'?'sk-...':'sk-ant-...'));
+      key.disabled=!!p.from_env;
+      card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
+      const remove=card.querySelector('[data-act="remove-key"]');
+      remove.hidden=!saved||!!p.from_env;
+      if(name==='openai'){ const base=$('#setOpenaiBase'); if(base!==document.activeElement) base.value=p.base_url||''; }
+    }
+    stateEl.textContent=label; dot.classList.toggle('on',!!on);
+  });
+}
+function stRenderToolGroups(){
+  const host=$('#stToolGroups'); if(!host) return;
+  const groups=(state.settings&&state.settings.tool_groups)||[];
+  host.innerHTML=groups.map(g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+
+    '<span class="st-tag">'+g.tools+' tool'+(g.tools===1?'':'s')+'</span></label>'+(g.hint?'<small>'+esc(g.hint)+'</small>':'')+'</div>'+
+    '<label class="toggle"><input id="tg-'+esc(g.name)+'" type="checkbox" data-group="'+esc(g.name)+'"'+(g.enabled?' checked':'')+' /><span></span></label></div>').join('');
+  host.querySelectorAll('input[data-group]').forEach(c=>{
+    c.onchange=()=>saveSetting({tool_groups:{[c.dataset.group]:c.checked}});
+  });
+}
+const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
+const MOD_KEY=IS_MAC?'⌘':'Ctrl';
+document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
+function stRenderKeys(){
+  const send=prefs.sendKey==='mod';
+  const keys=[
+    ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
+    ['New line',send?['Enter']:['Shift','Enter']],
+    ['Stop a response',['Esc']],
+    ['Search and commands',[MOD_KEY,'K']],
+    ['New chat',[MOD_KEY,'Shift','O']],
+    ['Search chats in the sidebar',[MOD_KEY,'F']],
+    ['Show or hide the sidebar',[MOD_KEY,'B']],
+    ['Jump to the message box',['/']],
+    ['Edit your last message',['\u2191']],
+    ['Copy the last reply',[MOD_KEY,'Shift','C']],
+    ['Open settings',[MOD_KEY,',']],
+    ['Voice input',[MOD_KEY,'M']],
+    ['Close a dialog or menu',['Esc']],
+  ];
+  $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+
+    '<span class="st-combo">'+combo.map(k=>k.length>6?'<span class="st-combo-text">'+esc(k)+'</span>':'<kbd>'+esc(k)+'</kbd>').join('')+'</span></div>').join('');
+  document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
+}
+function openSettings(pane,opts={}){
+  if(!state.bootReady) return;
+  let returnFocus=document.activeElement;
+  if($('#headerMenu').contains(returnFocus)) returnFocus=$('#headerMenuBtn');
+  if(!SIDEBAR_MEDIA.matches&&$('#sessionsPanel').contains(returnFocus)) returnFocus=$('#logsBtn');
+  closeSessions(false,false);
+  let remembered='general';
+  try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
+  stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
+  stSelectPane(typeof pane==='string'?pane:remembered);
+  openDialog('#settingsModal','.st-tab.active',returnFocus);
+  // A link to one part of a pane ("Manage" on a memory chip) lands on it
+  // rather than at the top of a long page.
+  const target=opts&&opts.focus&&$(opts.focus);
+  if(target) requestAnimationFrame(()=>target.scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'}));
+  // Providers and model counts change outside this page (a download finishing,
+  // Ollama starting), so ask again rather than showing what boot saw.
+  api('/api/settings').then(s=>{ state.settings=s; stFill(); }).catch(()=>{});
+}
+function closeSettings(){
+  // A prompt still inside its typing pause is saved rather than dropped.
+  if(_stPromptTimer){ clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:$('#setSysPrompt').value}); }
+  closeDialog('#settingsModal');
+}
+function stDesktopFill(){
+  const api_=IS_DESKTOP&&window.pywebview&&window.pywebview.api;
+  const group=$('#stDesktopGeneral');
+  if(!api_||!api_.autostart){ if(group) group.hidden=true; return; }
+  api_.autostart().then(r=>{
+    group.hidden=!(r&&r.supported);
+    $('#setAutostart').checked=!!(r&&r.enabled);
+  }).catch(()=>{ group.hidden=true; });
+}
+
+// -- wiring --
+document.querySelectorAll('.st-tab').forEach(t=>{ t.onclick=()=>stSelectPane(t.dataset.pane); });
+$('.st-tabs').addEventListener('keydown',e=>{
+  const tabs=[...document.querySelectorAll('.st-tab')], at=tabs.findIndex(t=>t.dataset.pane===_stPane);
+  let next=-1;
+  if(e.key==='ArrowDown'||e.key==='ArrowRight') next=(at+1)%tabs.length;
+  else if(e.key==='ArrowUp'||e.key==='ArrowLeft') next=(at-1+tabs.length)%tabs.length;
+  else if(e.key==='Home') next=0; else if(e.key==='End') next=tabs.length-1;
+  if(next<0) return;
+  e.preventDefault(); stSelectPane(tabs[next].dataset.pane,{focus:true});
+});
+// Segmented controls and the theme tiles are radio groups: click or arrow keys.
+function stPickRadio(group,value){
+  stSetRadio(group,value);
+  if(group.dataset.pref==='theme') applyTheme(value);
+  else if(group.dataset.pref){ setPref(group.dataset.pref,value); if(group.dataset.pref==='sendKey') stRenderKeys(); }
+  else if(group.dataset.setting) saveSetting({[group.dataset.setting]:value});
+}
+document.querySelectorAll('#settingsModal [role="radiogroup"]').forEach(group=>{
+  group.addEventListener('click',e=>{
+    const b=e.target.closest('[role="radio"]'); if(b&&group.contains(b)) stPickRadio(group,b.dataset.value);
+  });
+  group.addEventListener('keydown',e=>{
+    const items=[...group.querySelectorAll('[role="radio"]')], at=items.indexOf(document.activeElement);
+    if(at<0) return;
+    let next=-1;
+    if(e.key==='ArrowRight'||e.key==='ArrowDown') next=(at+1)%items.length;
+    else if(e.key==='ArrowLeft'||e.key==='ArrowUp') next=(at-1+items.length)%items.length;
+    if(next<0) return;
+    e.preventDefault(); e.stopPropagation(); stPickRadio(group,items[next].dataset.value); items[next].focus();
+  });
+});
+document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{
+  c.onchange=()=>setPref(c.dataset.pref,c.checked);
+});
+document.querySelectorAll('#settingsModal input[type="checkbox"][data-setting]').forEach(c=>{
+  c.onchange=()=>saveSetting({[c.dataset.setting]:c.checked});
+});
+$('#setName').addEventListener('change',e=>saveSetting({user_name:e.target.value}));
+$('#setModel').addEventListener('change',e=>saveSetting({model:e.target.value}));
+$('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target.value).toFixed(2); });
+$('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));
+$('#setGwPort').addEventListener('change',e=>{
+  const port=parseInt(e.target.value,10);
+  // Say it under the field and leave what was typed, so it can be corrected.
+  // It used to appear in the dialog's header while the field silently reverted.
+  if(!(port>=1&&port<=65535)){ stFieldError(e.target,'Enter a port number from 1 to 65535.'); return; }
+  stFieldError(e.target,'');
+  saveSetting({gateway_port:port});
+});
+// Custom instructions save themselves after a pause in typing, and on leaving the field.
+let _stPromptTimer=null;
+$('#setSysPrompt').addEventListener('input',e=>{
+  stPromptCount(); clearTimeout(_stPromptTimer);
+  _stPromptTimer=setTimeout(()=>{ _stPromptTimer=null; saveSetting({system_prompt:e.target.value}); },900);
+});
+$('#setSysPrompt').addEventListener('blur',e=>{
+  if(!_stPromptTimer) return;
+  clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:e.target.value});
+});
+$('#stProviders').addEventListener('click',async e=>{
+  const btn=e.target.closest('button[data-act]'); if(!btn) return;
+  const card=btn.closest('.st-provider'), provider=card.dataset.provider, act=btn.dataset.act;
+  const key=card.querySelector('input[type="password"]');
+  let patch=null;
+  if(act==='save-host') patch={ollama_host:$('#setOllamaHost').value.trim()};
+  else if(act==='save-base') patch={openai_base_url:$('#setOpenaiBase').value.trim()};
+  else if(act==='save-key'){
+    if(!key.value.trim()){ key.focus(); stStatus('Paste the key first.',true); return; }
+    patch={[provider+'_api_key']:key.value.trim()};
+  } else if(act==='remove-key') patch={[provider+'_api_key']:''};
+  if(!patch) return;
+  btn.disabled=true;
+  const ok=await saveSetting(patch);
+  btn.disabled=false;
+  // Clear the field either way: a key is never left sitting in the page.
+  if(key&&(act==='save-key'||act==='remove-key')) key.value='';
+  if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
+});
+$('#stProviders').addEventListener('keydown',e=>{
+  if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
+  e.preventDefault();
+  const row=e.target.closest('.st-inline'); const btn=row&&row.querySelector('button[data-act]'); if(btn) btn.click();
+});
+$('#stBrowseModels').onclick=()=>{ closeSettings(); openModels(); };
+$('#prefVoiceOut').onchange=()=>toggleVoiceOut();
+$('#setVoice').addEventListener('change',e=>{
+  state.voiceName=e.target.value||'';
+  try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(_){}
+});
+$('#stVoiceTest').onclick=()=>speak('This is how Cagentic sounds when it reads a reply aloud.');
+$('#setAutostart').onchange=e=>{
+  const api_=window.pywebview&&window.pywebview.api; if(!api_||!api_.set_autostart) return;
+  api_.set_autostart(e.target.checked).then(r=>{ e.target.checked=!!(r&&r.enabled); stStatus('Saved'); })
+    .catch(()=>stStatus('That could not be changed.',true));
+};
+$('#stWorkspaceCopy').onclick=e=>{
+  const btn=e.currentTarget;
+  copyText($('#stWorkspace').textContent||'').then(()=>flashBtn(btn,'Copied','Copy path')).catch(()=>flashBtn(btn,'Failed','Copy path'));
+};
+$('#stOpenData').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_data_folder) a.open_data_folder(); };
+$('#stOpenLogs').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_logs) a.open_logs(); };
+// Pairing: a one-time code, shown with the time it has left.
+function stPairStop(){
+  clearInterval(_stPairTimer); _stPairTimer=null;
+  $('#stPair').classList.add('hidden'); $('#stPairBtn').classList.remove('hidden');
+}
+$('#stPairBtn').onclick=async()=>{
+  try{
+    const r=await api('/api/pair/open',{});
+    let left=+r.expires_in||120;
+    $('#stPairCode').textContent=String(r.code||'').replace(/(\d{3})(\d{3})/,'$1 $2');
+    $('#stPair').classList.remove('hidden'); $('#stPairBtn').classList.add('hidden');
+    $('#stPairHint').textContent='On the device, choose "'+(r.name||'this computer')+'" and enter the code.';
+    const tick=()=>{
+      if(left<=0){ stPairStop(); stFill(); return; }
+      $('#stPairLeft').textContent='Expires in '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'); left--;
+    };
+    clearInterval(_stPairTimer); tick(); _stPairTimer=setInterval(tick,1000);
+  }catch(e){ stStatus(e.message||'Pairing could not be started.',true); }
+};
+$('#stPairCancel').onclick=async()=>{ try{ await api('/api/pair/cancel',{}); }catch(e){} stPairStop(); stFill(); };
+$('#stExport').onclick=async()=>{
+  const btn=$('#stExport'); btn.disabled=true;
+  try{
+    const data=await api('/api/chats/export');
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+    a.download='cagentic-chats-'+new Date().toISOString().slice(0,10)+'.json';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+    const n=(data.chats||[]).length; stStatus('Exported '+n+' chat'+(n===1?'':'s'));
+  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  btn.disabled=false;
+};
+$('#stExportAll').onclick=async()=>{
+  const btn=$('#stExportAll'); btn.disabled=true;
+  try{
+    const data=await api('/api/export/everything');
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+    a.download='cagentic-everything-'+new Date().toISOString().slice(0,10)+'.json';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+    stStatus('Exported everything');
+  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  btn.disabled=false;
+};
+$('#stEraseAll').onclick=()=>{
+  showConfirm('Every chat, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
+    try{
+      const r=await api('/api/data/erase',{confirm:true}), current=requireCurrent(r);
+      state.chats=r.chats||[]; state.projects=r.projects||[];
+      _memData=null; _devices=[];
+      clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
+      stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
+    }catch(e){ stStatus(e.message||'The data could not be erased.',true); }
+  },{title:'Erase all Cagentic data?',ok:'Erase everything'});
+};
+$('#stDeleteAll').onclick=()=>{
+  const n=state.chats.length;
+  showConfirm('Projects are kept, but every conversation is removed from this computer. This can\u2019t be undone.',async()=>{
+    try{
+      const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
+      state.chats=r.chats||[]; state.projects=r.projects||state.projects;
+      clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
+      stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
+    }catch(e){ stStatus(e.message||'The chats could not be deleted.',true); }
+  },{title:'Delete all '+n+' chat'+(n===1?'':'s')+'?',ok:'Delete all chats'});
+};
+
+// ---- PAIRED DEVICES (Settings > Devices) ----------------------------------------
+// Each paired device holds a key of its own, so one can be signed out without
+// touching the others (paired_devices.py).
+let _devices=null;
+async function stLoadDevices(){
+  try{ _devices=(await api('/api/devices')).devices||[]; }catch(e){ _devices=_devices||[]; }
+  stRenderDevices();
+}
+function stRenderDevices(){
+  const list=$('#stDevices'); if(!list) return;
+  const all=_devices||[];
+  $('#stDevicesRemoveAll').hidden=all.length<2;
+  list.innerHTML=all.length?all.map(d=>
+    '<div class="st-mem-row" data-id="'+esc(d.id)+'"><div class="st-mem-text"><span>'+esc(d.name)+'</span>'+
+    '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
+    '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="remove" aria-label="Remove '+esc(d.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
+  ).join(''):'<div class="st-mem-empty">No devices are paired with this computer.</div>';
+}
+$('#stDevices').addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-act="remove"]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
+  const d=(_devices||[]).find(x=>x.id===row.dataset.id); if(!d) return;
+  showConfirm('It is signed out at once and has to pair again with a new code to come back.',async()=>{
+    try{ _devices=(await api('/api/devices/remove',{id:d.id})).devices||[]; toast('Device removed'); }
+    catch(e){ toast(e.message||'That device could not be removed.',true); }
+    stRenderDevices();
+  },{title:'Remove “'+d.name+'”?',ok:'Remove device'});
+});
+$('#stDevicesRemoveAll').onclick=()=>{
+  const n=(_devices||[]).length;
+  showConfirm('Every paired device is signed out at once and has to pair again to come back.',async()=>{
+    try{ _devices=(await api('/api/devices/remove',{all:true})).devices||[]; toast('All devices removed'); }
+    catch(e){ toast(e.message||'Devices could not be removed.',true); }
+    stRenderDevices();
+  },{title:'Remove all '+n+' devices?',ok:'Remove all'});
+};
+
+// ---- MEMORY (Settings > Personalization) ---------------------------------------
+// What Cagentic has learned about you, and the skills it wrote for itself. Each
+// memory can be edited in place or forgotten; the list is fetched when Settings
+// opens because chats add to it in the background.
+let _memData=null;
+async function stLoadMemory(){
+  try{ _memData=await api('/api/memory'); }catch(e){ _memData=_memData||null; }
+  stRenderMemory();
+}
+function stMemMeta(m){
+  const parts=[m.kind_label||'Memory', m.source==='noticed'?'Noticed in a chat':'You told it'];
+  if(m.folder) parts.push('Only in '+m.folder.split(/[\\/]/).filter(Boolean).pop());
+  return parts.join(' · ');
+}
+function stRenderMemory(){
+  const list=$('#stMemList'), skills=$('#stSkillList'); if(!list||!skills) return;
+  const s=state.settings||{}, on=s.memory_enabled!==false;
+  $('#setMemoryLearn').disabled=!on;
+  if(!_memData){ list.innerHTML='<div class="st-mem-empty">Loading…</div>'; skills.innerHTML=''; return; }
+  const all=_memData.memories||[], learned=_memData.skills||[];
+  if(list.querySelector('.st-mem-row input')) return;  // don't wipe a memory being edited
+  $('#stMemForgetAll').hidden=!all.length;
+  $('#stMemTitle').textContent='What Cagentic remembers'+(all.length?' ('+all.length+')':'');
+  // A filter once the list is longer than a glance; the box is kept across
+  // redraws so forgetting one match doesn't throw away what you typed.
+  const filt=$('#stMemFilter'), q=(filt&&filt.value||'').trim().toLowerCase();
+  if(filt) filt.closest('.st-mem-filter').hidden=all.length<=6&&!q;
+  const mems=q?all.filter(m=>(m.text+' '+stMemMeta(m)).toLowerCase().includes(q)):all;
+  if(q&&!mems.length){ list.innerHTML='<div class="st-mem-empty">No memories match “'+esc(q)+'”.</div>'; }
+  else list.innerHTML=mems.length?mems.map(m=>
+    '<div class="st-mem-row" data-id="'+esc(m.id)+'"><div class="st-mem-text"><span>'+esc(m.text)+'</span><small>'+esc(stMemMeta(m))+'</small></div>'+
+    '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="edit" aria-label="Edit this memory" title="Edit"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg></button>'+
+    '<button class="icon-btn" type="button" data-act="forget" aria-label="Forget this memory" title="Forget"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
+  ).join(''):'<div class="st-mem-empty">'+(on
+    ?'Nothing yet. Tell Cagentic about yourself, or start a message with “remember”.'
+    :'Memory is off. Turn it on above and Cagentic will remember what you tell it between chats.')+'</div>';
+  const openSkill=skills.querySelector('.st-skill-steps:not([hidden])');
+  const openName=openSkill&&openSkill.closest('.st-mem-row').dataset.skill;
+  skills.innerHTML=learned.length?learned.map((k,i)=>
+    '<div class="st-mem-row st-skill-row" data-skill="'+esc(k.name)+'"><div class="st-mem-text"><span><code>'+esc(k.name)+'</code></span><small>'+esc(k.description||'')+(k.updated?' · '+esc(k.updated):'')+'</small>'+
+    (k.steps?'<button class="st-skill-toggle" type="button" data-act="steps" aria-expanded="false" aria-controls="stSkillSteps'+i+'"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg><span>Show steps</span></button>'+
+      '<div class="st-skill-steps msg-body" id="stSkillSteps'+i+'" hidden></div>':'')+
+    '</div><div class="st-mem-acts"><button class="icon-btn" type="button" data-act="remove" aria-label="Remove skill '+esc(k.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
+  ).join(''):'<div class="st-mem-empty">None yet. When Cagentic works out a job you\'re likely to ask for again, it writes the steps down here so next time goes faster.</div>';
+  if(openName){ const r=skills.querySelector('.st-mem-row[data-skill="'+CSS.escape(openName)+'"]'); if(r) stSkillSteps(r,true); }
+}
+// The steps a skill holds, rendered like a reply, opened in place.
+function stSkillSteps(row,open){
+  const btn=row.querySelector('[data-act="steps"]'), box=row.querySelector('.st-skill-steps'); if(!btn||!box) return;
+  const k=((_memData&&_memData.skills)||[]).find(x=>x.name===row.dataset.skill); if(!k) return;
+  if(open&&!box.innerHTML) box.innerHTML=md(k.steps||'');
+  box.hidden=!open; btn.setAttribute('aria-expanded',open?'true':'false');
+  btn.querySelector('span').textContent=open?'Hide steps':'Show steps';
+}
+// Motion is off if the system asks for less of it *or* the in-app setting
+// does; checking only the media query ignored Settings > Appearance.
+function motionOK(){
+  return !matchMedia('(prefers-reduced-motion: reduce)').matches&&document.documentElement.dataset.motion!=='reduce';
+}
+// Fade a row out before the list redraws, so a deletion reads as one.
+function stMemLeave(row,then){
+  if(!row||!motionOK()){ then(); return; }
+  row.classList.add('leaving'); setTimeout(then,180);
+}
+function stMemEdit(row){
+  const m=(_memData.memories||[]).find(x=>x.id===row.dataset.id); if(!m) return;
+  const box=row.querySelector('.st-mem-text span');
+  const input=document.createElement('input');
+  input.className='st-input'; input.value=m.text; input.maxLength=400; input.setAttribute('aria-label','Memory text');
+  box.replaceWith(input); input.focus(); input.select();
+  let done=false;
+  const finish=async save=>{
+    if(done) return; done=true;
+    const text=input.value.trim();
+    if(save&&text&&text!==m.text){
+      try{ _memData=await api('/api/memory/update',{id:m.id,text}); toast('Memory updated'); }
+      catch(e){ toast(e.message||'That memory could not be saved.',true); }
+    }
+    input.remove(); stRenderMemory();
+    // Back to the row's own Edit button, not to the top of the dialog.
+    const again=$('#stMemList .st-mem-row[data-id="'+CSS.escape(m.id)+'"] [data-act="edit"]');
+    if(again) again.focus();
+  };
+  input.addEventListener('keydown',e=>{
+    if(e.key==='Enter'){ e.preventDefault(); finish(true); }
+    else if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); finish(false); }
+  });
+  input.addEventListener('blur',()=>finish(true));
+}
+$('#stMemList').addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-act]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
+  if(btn.dataset.act==='edit'){ stMemEdit(row); return; }
+  // No confirmation, as in other assistants: one click forgets, and the
+  // toast's Undo puts it back. Focus moves to the next row so the keyboard
+  // doesn't fall to the top of the dialog.
+  const m=(_memData.memories||[]).find(x=>x.id===row.dataset.id);
+  const next=row.nextElementSibling||row.previousElementSibling;
+  const nextId=next&&next.dataset.id;
+  stMemLeave(row,async()=>{
+    try{
+      _memData=await api('/api/memory/forget',{id:row.dataset.id});
+      toast('Memory forgotten',false,m&&{label:'Undo',run:async()=>{
+        try{ _memData=await api('/api/memory/restore',{text:m.text,kind:m.kind,folder:m.folder,source:m.source}); toast('Memory restored'); }
+        catch(e){ toast(e.message||'That memory could not be restored.',true); }
+        stRenderMemory();
+      }});
+    }catch(e){ toast(e.message||'That memory could not be forgotten.',true); }
+    stRenderMemory();
+    const f=nextId&&$('#stMemList .st-mem-row[data-id="'+CSS.escape(nextId)+'"] [data-act="forget"]');
+    (f||$('#stMemTitle').closest('.st-section-head').querySelector('button:not([hidden])')||$('#setMemory')).focus();
+  });
+});
+$('#stSkillList').addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-act]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
+  if(btn.dataset.act==='steps'){ stSkillSteps(row,btn.getAttribute('aria-expanded')!=='true'); return; }
+  const name=row.dataset.skill;
+  showConfirm('Cagentic will stop using it. A copy is kept in the skills history folder, so it can be put back by hand.',()=>{
+    stMemLeave(row,async()=>{
+      try{ _memData=await api('/api/skills/delete',{name}); toast('Skill removed'); }
+      catch(e){ toast(e.message||'That skill could not be removed.',true); }
+      stRenderMemory();
+    });
+  },{title:'Remove the skill “'+name+'”?',ok:'Remove skill'});
+});
+$('#stMemFilter').addEventListener('input',stRenderMemory);
+$('#stMemFilter').addEventListener('keydown',e=>{
+  // Esc clears the filter first; a second Esc closes Settings as usual.
+  if(e.key==='Escape'&&e.target.value){ e.preventDefault(); e.stopPropagation(); e.target.value=''; stRenderMemory(); }
+});
+$('#stMemForgetAll').onclick=()=>{
+  const n=((_memData&&_memData.memories)||[]).length;
+  showConfirm('Cagentic will start over knowing nothing about you. Skills it wrote are kept. This can\'t be undone.',async()=>{
+    try{ _memData=await api('/api/memory/forget',{all:true}); toast('All memories forgotten'); }
+    catch(e){ toast(e.message||'Memory could not be cleared.',true); }
+    stRenderMemory();
+    $('#setMemory').focus();
+  },{title:'Forget all '+n+' memor'+(n===1?'y':'ies')+'?',ok:'Forget all'});
+};
+
+// ---- COMMAND PALETTE ----------------------------------------------------------
+// Ctrl/Cmd+K: one box that finds a chat, switches model, or runs an action.
+// Titles match instantly from what the sidebar already holds; message text is
+// searched on the gateway after a short pause and merged in below.
+const pal={items:[],at:0,timer:null,seq:0};
+function paletteActions(){
+  const chosen=document.documentElement.dataset.theme||'auto';
+  const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
+  const acts=[
+    {icon:'i-plus',label:'New chat',hint:MOD_KEY+' ⇧ O',run:()=>newChat()},
+    {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
+    {icon:'i-cube',label:'Browse and download models',run:()=>openModels()},
+    {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
+    {icon:'i-sidebar',label:'Show or hide the sidebar',hint:MOD_KEY+' B',run:()=>toggleSessions()},
+    {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
+    {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',run:()=>toggleVoiceOut()},
+    {icon:'i-keyboard',label:'Keyboard shortcuts',run:()=>openSettings('shortcuts')},
+    {icon:'i-theme',label:'Appearance settings',run:()=>openSettings('appearance')},
+    {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
+    {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
+  ];
+  (state.settings.models||[]).forEach(m=>{
+    if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelLabel(m),group:'Models',run:()=>switchModel(m)});
+  });
+  return acts.map(a=>({group:'Actions',...a}));
+}
+function paletteCompute(q,found){
+  const needle=q.trim().toLowerCase();
+  const hit=text=>!needle||String(text).toLowerCase().includes(needle);
+  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0))
+    .filter(c=>hit(plainTitle(c.title))).slice(0,needle?8:5)
+    .map(c=>({group:needle?'Chats':'Recent chats',icon:'i-chat',label:plainTitle(c.title),hint:chatDateBucket(c.updated_at),run:()=>loadChat(c.id)}));
+  const known=new Set(state.chats.filter(c=>hit(plainTitle(c.title))).map(c=>c.id));
+  const inText=(found||[]).filter(r=>!known.has(r.id)).slice(0,6)
+    .map(r=>({group:'In messages',icon:'i-search',label:plainTitle(r.title),sub:r.snippet||'',run:()=>loadChat(r.id)}));
+  const actions=paletteActions().filter(a=>hit(a.label));
+  // With nothing typed the actions lead, since that is what Ctrl+K is reached for
+  // first; once there is a query, the chats it names come first.
+  return needle?[...chats,...inText,...actions]:[...actions.filter(a=>a.group==='Actions').slice(0,5),...chats];
+}
+function paletteRender(){
+  const list=$('#paletteList'), q=$('#paletteInput').value;
+  if(!pal.items.length){
+    list.innerHTML='<div class="pal-empty">Nothing matches “'+esc(q.trim())+'”</div>'; return;
+  }
+  pal.at=Math.max(0,Math.min(pal.at,pal.items.length-1));
+  let group='', html='';
+  pal.items.forEach((it,i)=>{
+    if(it.group!==group){ group=it.group; html+='<div class="pal-group">'+esc(group)+'</div>'; }
+    html+='<button class="pal-item'+(i===pal.at?' active':'')+'" type="button" role="option" id="pal-'+i+'" aria-selected="'+(i===pal.at)+'" data-i="'+i+'">'+
+      '<svg class="ico sm" aria-hidden="true"><use href="#'+it.icon+'"/></svg>'+
+      '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,q.trim())+'</span>'+
+      (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,q.trim())+'</span>':'')+'</span>'+
+      (it.hint?'<span class="pal-hint">'+esc(it.hint)+'</span>':'')+'</button>';
+  });
+  list.innerHTML=html;
+  $('#paletteInput').setAttribute('aria-activedescendant','pal-'+pal.at);
+  const active=list.querySelector('.pal-item.active'); if(active) active.scrollIntoView({block:'nearest'});
+}
+function paletteUpdate(){
+  const q=$('#paletteInput').value, seq=++pal.seq;
+  pal.items=paletteCompute(q); pal.at=0; paletteRender();
+  clearTimeout(pal.timer);
+  if(q.trim().length<2) return;
+  pal.timer=setTimeout(async()=>{
+    try{
+      const r=await api('/api/chats/search',{query:q.trim()});
+      if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
+      const keep=pal.at; pal.items=paletteCompute(q,r.results||[]); pal.at=keep; paletteRender();
+    }catch(e){}
+  },220);
+}
+function openPalette(){
+  if(!state.bootReady||!$('#paletteModal').classList.contains('hidden')) return;
+  $('#paletteInput').value='';
+  openDialog('#paletteModal','#paletteInput');
+  paletteUpdate();
+}
+function closePalette(){ clearTimeout(pal.timer); pal.seq++; closeDialog('#paletteModal'); }
+function paletteRun(i){
+  const it=pal.items[i]; if(!it) return;
+  closePalette();
+  // After the dialog has closed and handed focus back, so an action that opens
+  // its own dialog (settings, the model browser) is not fighting that.
+  setTimeout(()=>it.run(),0);
+}
+$('#paletteInput').addEventListener('input',paletteUpdate);
+$('#paletteInput').addEventListener('keydown',e=>{
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault(); if(!pal.items.length) return;
+    pal.at=(pal.at+(e.key==='ArrowDown'?1:-1)+pal.items.length)%pal.items.length; paletteRender();
+  } else if(e.key==='Enter'){ e.preventDefault(); paletteRun(pal.at); }
+  else if(e.key==='Tab'){ e.preventDefault(); }
+});
+$('#paletteList').addEventListener('click',e=>{ const b=e.target.closest('.pal-item'); if(b) paletteRun(+b.dataset.i); });
+$('#paletteList').addEventListener('mousemove',e=>{
+  const b=e.target.closest('.pal-item'); if(!b||+b.dataset.i===pal.at) return;
+  pal.at=+b.dataset.i;
+  $('#paletteList').querySelectorAll('.pal-item').forEach(x=>{ const on=x===b; x.classList.toggle('active',on); x.setAttribute('aria-selected',on); });
+});
+$('#paletteModal').addEventListener('click',e=>{ if(e.target.id==='paletteModal') closePalette(); });
+$('#sidebarPaletteBtn').onclick=()=>openPalette();
+
+// ---- SLASH COMMANDS -----------------------------------------------------------
+// Typing "/" lists what the gateway accepts, so the commands are discoverable
+// instead of something you had to read /help to learn. The list comes from the
+// gateway's own catalogue (GATEWAY_COMMANDS), so it cannot drift from it.
+const slash={items:[],at:0};
+function slashClose(){ slash.items=[]; $('#slashMenu').classList.add('hidden'); input.removeAttribute('aria-activedescendant'); }
+function slashUpdate(){
+  const m=/^\/([a-z]*)$/i.exec(input.value);
+  if(!m||!(state.commands||[]).length){ slashClose(); return; }
+  const typed=m[1].toLowerCase();
+  slash.items=state.commands.filter(c=>c.name.startsWith(typed));
+  if(!slash.items.length){ slashClose(); return; }
+  slash.at=Math.min(slash.at,slash.items.length-1);
+  const menu=$('#slashMenu');
+  menu.innerHTML=slash.items.map((c,i)=>'<button class="slash-item'+(i===slash.at?' active':'')+'" type="button" role="option" id="slash-'+i+'" aria-selected="'+(i===slash.at)+'" data-i="'+i+'">'+
+    '<span class="slash-name">/'+esc(c.name)+(c.args?' <span class="slash-args">'+esc(c.args)+'</span>':'')+'</span>'+
+    '<span class="slash-hint">'+esc(c.hint)+'</span></button>').join('');
+  menu.classList.remove('hidden');
+  input.setAttribute('aria-activedescendant','slash-'+slash.at);
+  const active=menu.querySelector('.slash-item.active'); if(active) active.scrollIntoView({block:'nearest'});
+}
+function slashPick(i){
+  const c=slash.items[i]; if(!c) return;
+  // A command with arguments is completed and left for the rest to be typed;
+  // one without is ready to send.
+  input.value='/'+c.name+(c.args?' ':'');
+  slashClose(); autoGrow(); syncComposerState(); input.focus();
+}
+input.addEventListener('input',()=>{ slash.at=0; slashUpdate(); });
+input.addEventListener('blur',()=>setTimeout(slashClose,120));
+// Capture phase, so the menu takes Enter and the arrows before the composer's
+// own handler treats Enter as "send".
+input.addEventListener('keydown',e=>{
+  if(!slash.items.length) return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault(); e.stopImmediatePropagation();
+    slash.at=(slash.at+(e.key==='ArrowDown'?1:-1)+slash.items.length)%slash.items.length; slashUpdate();
+  } else if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey)){
+    const c=slash.items[slash.at];
+    // Enter on a fully typed, argument-free command just sends it.
+    if(e.key==='Enter'&&c&&!c.args&&input.value==='/'+c.name){ slashClose(); return; }
+    e.preventDefault(); e.stopImmediatePropagation(); slashPick(slash.at);
+  } else if(e.key==='Escape'){ e.preventDefault(); e.stopImmediatePropagation(); slashClose(); }
+},true);
+$('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.slash-item'); if(b){ e.preventDefault(); slashPick(+b.dataset.i); } });
 
 // ---- MODEL BROWSER ----------------------------------------------------------
 // LM Studio-style discovery inside the app: live Hugging Face search (GGUF
@@ -3345,7 +4526,7 @@ document.addEventListener('keydown',e=>{
 // `ollama pull` that the gateway runs on its own thread, so this page only
 // polls progress — closing the dialog, or the tab, doesn't stop a download.
 const mb={
-  tab:'hf', query:{hf:'',library:''}, sort:'trending', results:[], selected:null,
+  tab:'recommended', rec:null, group:null, query:{hf:'',library:''}, sort:'trending', results:[], selected:null,
   files:{}, installed:[], ollamaUp:true, ollamaReason:'', pulls:[], pollTimer:null,
   searchTimer:null, seq:0, shape:null, loading:false, error:'', narrowDetail:false, lastDone:new Set(),
 };
@@ -3394,26 +4575,28 @@ function openModels(tab){
   if(tab) mb.tab=tab;
   openDialog('#modelsModal','#mbSearch');
   mbSelectTab(mb.tab,{focus:false});
+  if(mb.tab==='recommended') requestAnimationFrame(()=>$('#mbTabRec').focus());
   mbRefreshInstalled();
   mbPoll();
 }
 function closeModels(){ closeDialog('#modelsModal'); }
 function mbSelectTab(tab,{focus=true}={}){
-  mb.tab=tab; mb.selected=null; mb.narrowDetail=false; mb.error='';
+  mb.tab=tab; mb.selected=null; mb.group=null; mb.narrowDetail=false; mb.error='';
   $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   document.querySelectorAll('.mb-tab').forEach(b=>{
     const on=b.dataset.tab===tab; b.setAttribute('aria-selected',on?'true':'false'); b.tabIndex=on?0:-1;
     if(on) $('#mbPanel').setAttribute('aria-labelledby',b.id);
   });
   const search=$('#mbSearch');
-  search.value=tab==='installed'?'':(mb.query[tab]||'');
+  search.value=mb.query[tab]||''; $('#mbSearchClear').classList.toggle('hidden',!search.value);
   search.placeholder={hf:'Search Hugging Face for GGUF models',library:'Search the Ollama library, or type any model name',installed:'Filter installed models'}[tab];
   $('#mbSort').hidden=tab!=='hf';
   $('#modelsModal .mb-card').dataset.tab=tab;
-  if(tab==='hf') mbSearchHf();
+  if(tab==='recommended') mbLoadRecommended();
+  else if(tab==='hf') mbSearchHf();
   else if(tab==='library') mbSearchLibrary();
   else mbRenderInstalled();
-  if(focus) search.focus();
+  if(focus&&tab!=='recommended') search.focus();
 }
 function mbSkeleton(n){
   return Array.from({length:n},()=>'<div class="mb-row mb-skel" aria-hidden="true"><span class="mb-avatar"></span><span class="mb-skel-lines"><i></i><i></i></span></div>').join('');
@@ -3421,6 +4604,49 @@ function mbSkeleton(n){
 function mbEmpty(icon,title,body,action){
   return '<div class="mb-empty"><span class="mb-empty-icon" aria-hidden="true"><svg class="ico"><use href="#'+icon+'"/></svg></span>'+
     '<strong>'+esc(title)+'</strong><p>'+body+'</p>'+(action||'')+'</div>';
+}
+
+// -- For this PC --
+// The gateway reads memory and the graphics card once and sizes every suggestion against them.
+// "unknown" draws no badge at all: a label the machine can't back up would be a guess.
+function mbFit(fit,compact){
+  const label={good:'Runs well',slow:'Runs slowly',no:'Too big'}[fit]; if(!label) return '';
+  const title={good:'Fits this computer with room to spare.',slow:'Loads, but part of it runs from system memory, so replies are slow.',no:'Needs more memory than this computer has.'}[fit];
+  return '<span class="mb-fit mb-fit-'+fit+(compact?' compact':'')+'" title="'+esc(title)+'"><i aria-hidden="true"></i>'+label+'</span>';
+}
+async function mbLoadRecommended(){
+  const seq=++mb.seq;
+  $('#mbList').innerHTML='';
+  if(!mb.rec) $('#mbDetail').innerHTML='<div class="mb-rec-page">'+mbSkeleton(4)+'</div>';
+  else mbRenderRecommended();
+  try{
+    const r=await api('/api/models/recommended');
+    if(seq!==mb.seq) return;
+    mb.rec=r;
+  }catch(e){ if(seq!==mb.seq) return; if(!mb.rec) mb.rec={hardware:{known:false,facts:[]},picks:[],failed:true}; }
+  mbRenderRecommended();
+}
+function mbRenderRecommended(){
+  const box=$('#mbDetail'), r=mb.rec; if(!r||mb.tab!=='recommended') return;
+  const hw=r.hardware||{facts:[]};
+  const role={best:'Best fit',alt:'Also a good fit',fast:'Faster',code:'For code',vision:'For images'};
+  let lead;
+  if(!hw.known) lead='This computer’s memory couldn’t be read, so these are models that run almost anywhere.';
+  else if(hw.comfortable>=1e9) lead='Models up to about '+mbBytes(hw.comfortable)+' run well here'+(hw.dedicated?'':', on the processor')+'. Bigger ones may still load, slowly.';
+  else lead='This computer is short on memory for local models. The smallest ones are your best bet.';
+  const facts=(hw.facts||[]).map(f=>'<span>'+esc(f)+'</span>').join('');
+  const cards=(r.picks||[]).map((p,i)=>'<div class="mb-pick'+(i===0?' lead':'')+'">'+
+    '<div class="mb-pick-head"><span class="mb-pick-role">'+esc(role[p.role]||'')+'</span>'+mbFit(p.fit)+'</div>'+
+    '<div class="mb-pick-name"><code>'+esc(p.model)+'</code><span class="mb-pick-size">'+(p.size?'about '+esc(mbBytes(p.size)):'')+'</span></div>'+
+    '<p class="mb-pick-why">'+esc(p.why)+' '+esc(p.desc)+'</p>'+
+    '<div class="mb-pick-foot"><span class="mb-caps">'+mbCaps(p.caps)+'</span>'+mbActionButton(p.model,p.model,{primary:i===0,fit:p.fit})+'</div></div>').join('');
+  box.innerHTML='<div class="mb-rec-page">'+
+    '<div class="mb-hw"><div class="mb-hw-text"><h3>Recommended for this computer</h3><p>'+esc(lead)+'</p></div>'+
+    (facts?'<div class="mb-hw-facts">'+facts+'</div>':'')+'</div>'+
+    (cards?'<div class="mb-picks">'+cards+'</div>':mbEmpty('i-cube','No suggestions right now','Browse the Ollama library or Hugging Face to pick a model yourself.'))+
+    '<p class="mb-footnote">Sizes are estimates for the standard 4-bit build. Want something else? <button type="button" class="mb-linkbtn" data-goto="library">Browse the Ollama library</button> or <button type="button" class="mb-linkbtn" data-goto="hf">search Hugging Face</button>.</p></div>';
+  mbBindActions(box);
+  box.querySelectorAll('[data-goto]').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.goto));
 }
 
 // -- Hugging Face --
@@ -3460,21 +4686,34 @@ function mbRenderHfList(){
   list.innerHTML=mb.results.map((m,i)=>{
     const meta=[mbParams(m.params)&&mbParams(m.params)+' params', m.context_length?Math.round(m.context_length/1024)+'K context':'', mbAgo(m.updated)].filter(Boolean);
     const caps=[]; if(m.vision) caps.push('vision'); if(m.gated) caps.push('gated');
-    return '<button class="mb-row'+(mb.selected===m.id?' active':'')+'" type="button" role="option" aria-selected="'+(mb.selected===m.id)+'" data-i="'+i+'">'+
+    const on=mbGroupHas(m,mb.selected);
+    return '<button class="mb-row'+(on?' active':'')+'" type="button" role="option" aria-selected="'+on+'" data-i="'+i+'">'+
       mbAvatar(m.author)+
       '<span class="mb-row-main"><span class="mb-row-title">'+esc(m.name)+'</span>'+
       '<span class="mb-row-sub">'+esc(m.author)+(meta.length?' · '+esc(meta.join(' · ')):'')+'</span>'+
-      (caps.length?'<span class="mb-caps">'+mbCaps(caps)+'</span>':'')+'</span>'+
+      (caps.length||(m.variants||[]).length?'<span class="mb-caps">'+mbCaps(caps)+((m.variants||[]).length?'<span class="mb-cap mb-cap-size" title="Other people’s uploads of this model, listed when you open it">+'+m.variants.length+(m.variants.length===1?' version':' versions')+'</span>':'')+'</span>':'')+'</span>'+
       '<span class="mb-row-stats"><span title="Downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'+
       '<span title="Likes"><svg class="ico" aria-hidden="true"><use href="#i-heart"/></svg>'+mbCount(m.likes)+'</span></span></button>';
   }).join('');
   list.querySelectorAll('.mb-row').forEach(b=>b.onclick=()=>mbOpenRepo(mb.results[+b.dataset.i]));
 }
-async function mbOpenRepo(m){
+function mbGroupHas(group,id){ return !!id&&!!group&&(group.id===id||(group.variants||[]).some(v=>v.id===id)); }
+// A search row stands for every upload of one model. The others are listed under the files of
+// whichever one is open, so a particular quantizer's build is still two clicks away.
+function mbVariantsHtml(group,currentId){
+  const all=group?[group,...(group.variants||[])].filter(v=>v.id!==currentId):[];
+  if(!all.length) return '';
+  return '<div class="mb-section-label">Other versions of this model</div><div class="mb-variants">'+all.map(v=>
+    '<button class="mb-variant" type="button" data-variant="'+esc(v.id)+'">'+mbAvatar(v.author)+'<span class="mb-variant-main"><span class="mb-variant-author">'+esc(v.author)+'</span><span class="mb-variant-name">'+esc(v.name)+'</span></span>'+
+    '<span class="mb-row-stats"><span title="Downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+'</div>'+
+    '<p class="mb-footnote">Other versions are the same model packaged by someone else. The files and sizes on offer can differ.</p>';
+}
+async function mbOpenRepo(m,group){
   if(!m) return;
-  mb.selected=m.id; mb.narrowDetail=true;
+  group=group||mb.results.find(r=>mbGroupHas(r,m.id))||m;
+  mb.group=group; mb.selected=m.id; mb.narrowDetail=true;
   $('#modelsModal .mb-card').classList.add('mb-show-detail');
-  document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mb.results[+b.dataset.i]?.id===m.id; b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
+  document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mbGroupHas(mb.results[+b.dataset.i],m.id); b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
   const head='<div class="mb-detail-head">'+
     '<button class="icon-btn mb-back" type="button" aria-label="Back to results"><svg class="ico" aria-hidden="true"><use href="#i-back"/></svg></button>'+
     mbAvatar(m.author)+'<div class="mb-detail-title"><h3>'+esc(m.name)+'</h3><span>'+esc(m.author)+'</span></div>'+
@@ -3486,8 +4725,9 @@ async function mbOpenRepo(m){
   ];
   const factHtml='<dl class="mb-facts">'+facts.map(f=>'<div><dt>'+esc(f[0])+'</dt><dd>'+esc(f[1])+'</dd></div>').join('')+'</dl>';
   const gated=m.gated?'<div class="mb-callout warn"><svg class="ico sm" aria-hidden="true"><use href="#i-lock"/></svg><span>This repository is gated. Accept its licence on Hugging Face and add your Ollama public key to your Hugging Face account before downloading.</span></div>':'';
-  $('#mbDetail').innerHTML=head+factHtml+gated+'<div class="mb-section-label">Files</div><div class="mb-quants" id="mbQuants">'+mbSkeleton(4)+'</div>';
+  $('#mbDetail').innerHTML=head+factHtml+gated+'<div class="mb-section-label">Files</div><div class="mb-quants" id="mbQuants">'+mbSkeleton(4)+'</div>'+mbVariantsHtml(group,m.id);
   $('#mbDetail').querySelector('.mb-back').onclick=mbBack;
+  $('#mbDetail').querySelectorAll('[data-variant]').forEach(b=>b.onclick=()=>{ const v=[group,...(group.variants||[])].find(x=>x.id===b.dataset.variant); $('#mbDetail').scrollTop=0; mbOpenRepo(v,group); });
   const repo=m.id;
   try{
     if(!mb.files[repo]) mb.files[repo]=await api('/api/models/hf/files?repo='+encodeURIComponent(repo));
@@ -3501,7 +4741,10 @@ function mbBack(){
   mb.narrowDetail=false; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   requestAnimationFrame(()=>$('#mbList .mb-row.active, #mbList .mb-row')?.focus());
 }
-function mbActionButton(model,label){
+// `primary` is for the one row a list recommends; every other Download is an
+// outline, so a list of sizes is not a wall of solid buttons. `fit` travels
+// with the button so a model marked "Too big" asks before it downloads.
+function mbActionButton(model,label,opts={}){
   const pull=mbPull(model);
   if(pull&&pull.state==='running'){
     const pct=pull.total?Math.floor(pull.completed/pull.total*100):0;
@@ -3512,10 +4755,15 @@ function mbActionButton(model,label){
     return active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>'
       :'<button class="mb-btn" type="button" data-use="'+esc(model)+'">Use</button>';
   }
-  return '<button class="mb-btn primary" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
+  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+'><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
 function mbBindActions(root){
-  root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>mbStartPull(b.dataset.pull,b.dataset.label));
+  root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>{
+    if(b.dataset.fit!=='no'){ mbStartPull(b.dataset.pull,b.dataset.label); return; }
+    showConfirm('It needs more memory than this computer has, so it may not load, or will run very slowly.',
+      ()=>mbStartPull(b.dataset.pull,b.dataset.label),
+      {title:'Download '+(b.dataset.label||b.dataset.pull)+' anyway?',ok:'Download anyway',danger:false});
+  });
   root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use));
   root.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>mbDelete(b.dataset.delete));
 }
@@ -3529,8 +4777,8 @@ function mbRenderQuants(repo){
     const rec=q.model===info.recommended;
     return '<div class="mb-quant'+(rec?' recommended':'')+'">'+
       '<span class="mb-quant-name"><code>'+esc(q.label)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+(q.split?'<span class="mb-cap" title="Split across '+q.files.length+' files">Split</span>':'')+'</span>'+
-      '<span class="mb-quant-size">'+esc(mbBytes(q.size))+'</span>'+
-      '<span class="mb-quant-action">'+mbActionButton(q.model,name+' '+q.label)+'</span></div>';
+      '<span class="mb-quant-size">'+mbFit(q.fit,true)+esc(mbBytes(q.size))+'</span>'+
+      '<span class="mb-quant-action">'+mbActionButton(q.model,name+' '+q.label,{primary:rec,fit:q.fit})+'</span></div>';
   }).join('')+(info.vision?'<p class="mb-footnote"><svg class="ico sm" aria-hidden="true"><use href="#i-eye"/></svg>Includes a vision projector, so this model can read images.</p>':'');
   mbBindActions(box);
 }
@@ -3556,7 +4804,7 @@ function mbRenderLibraryList(){
   const list=$('#mbList'), q=(mb.query.library||'').trim();
   let html='';
   if(q&&/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(q)){
-    html+='<div class="mb-direct"><span class="mb-direct-text"><span>Download by name</span><code>'+esc(q)+'</code></span>'+mbActionButton(q,q)+'</div>';
+    html+='<div class="mb-direct"><span class="mb-direct-text"><span>Download by name</span><code>'+esc(q)+'</code></span>'+mbActionButton(q,q,{primary:true})+'</div>';
   }
   if(!mb.results.length){
     list.innerHTML=html+mbEmpty('i-search','Not in the curated list','Ollama has hundreds more models. If you know the name, download it above.');
@@ -3586,7 +4834,7 @@ function mbRenderFamily(){
     '<a class="btn-ghost mb-ext" href="'+esc(m.url)+'" target="_blank" rel="noopener noreferrer">Details<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>'+
     '<p class="mb-desc">'+esc(m.desc)+'</p>'+(m.caps.length?'<div class="mb-caps lg">'+mbCaps(m.caps)+'</div>':'')+
     '<div class="mb-section-label">Sizes</div><div class="mb-quants">'+
-    tags.map(t=>'<div class="mb-quant"><span class="mb-quant-name"><code>'+esc(t)+'</code></span><span class="mb-quant-size"></span><span class="mb-quant-action">'+mbActionButton(t,t)+'</span></div>').join('')+'</div>'+
+    tags.map(t=>{ const size=t.slice(m.name.length+1), rec=!!m.best&&size===m.best; return '<div class="mb-quant'+(rec?' recommended':'')+'"><span class="mb-quant-name"><code>'+esc(t)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+'</span><span class="mb-quant-size">'+mbFit((m.fits||{})[size],true)+'</span><span class="mb-quant-action">'+mbActionButton(t,t,{primary:rec,fit:(m.fits||{})[size]})+'</span></div>'; }).join('')+'</div>'+
     '<p class="mb-footnote">The number is the parameter count. Roughly, a 4-bit model needs about 0.6 GB of memory per billion parameters.</p>';
   $('#mbDetail').querySelector('.mb-back').onclick=mbBack;
   mbBindActions($('#mbDetail'));
@@ -3632,6 +4880,7 @@ function mbRenderInstalled(){
 function mbRerender(){
   if($('#modelsModal').classList.contains('hidden')) return;
   if(mb.tab==='installed'){ mbRenderInstalled(); return; }
+  if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
   if(mb.tab==='hf'&&mb.selected) mbRenderQuants(mb.selected);
   if(mb.tab==='library'){ mbRenderLibraryList(); if(mb.selected) mbRenderFamily(); }
 }
@@ -3656,14 +4905,14 @@ async function mbUse(model){
 function mbDelete(model){
   const label=model.replace(/^(hf\.co|huggingface\.co)\//,'');
   $('#confirmOk').textContent='Delete';
-  showConfirm('Delete '+label+'? It will be removed from Ollama and free its disk space. You can download it again later.',async()=>{
+  showConfirm('It will be removed from Ollama and free its disk space. You can download it again later.',async()=>{
     try{
       const r=await api('/api/models/delete',{model});
       mb.installed=r.models||[]; if(r.settings){ state.settings=r.settings; renderModelMenu(); }
       $('#mbInstalledCount').textContent=mb.installed.length?String(mb.installed.length):'';
       mbRerender(); mbToast('Deleted '+label);
     }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
-  });
+  },{title:'Delete '+label+'?',ok:'Delete model'});
 }
 async function mbRefreshSettings(){
   try{ state.settings=await api('/api/settings'); renderModelMenu(); }catch(e){}
@@ -3673,8 +4922,15 @@ function mbToast(text,isErr){
   if(!t){ t=document.createElement('div'); t.id='mbToast'; t.className='mb-toast'; t.setAttribute('role','status'); t.setAttribute('aria-live','polite'); $('#modelsModal .mb-card').appendChild(t); }
   t.textContent=text; t.classList.toggle('err',!!isErr); t.classList.add('show');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),3200);
-  if($('#modelsModal').classList.contains('hidden')) addNote(text,isErr);
+  if($('#modelsModal').classList.contains('hidden')) toast(text,isErr);
 }
+
+// The field's own clear button, in place of the browser's (which was the one
+// native-looking control in the dialog). It fires the same input event typing does.
+$('#mbSearch').addEventListener('input',e=>$('#mbSearchClear').classList.toggle('hidden',!e.target.value));
+$('#mbSearchClear').onclick=()=>{
+  const field=$('#mbSearch'); field.value=''; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus();
+};
 
 // -- downloads --
 async function mbPoll(){
@@ -3745,7 +5001,7 @@ function mbRenderDownloads(){
 // -- wiring --
 $('#modelsClose').onclick=closeModels;
 $('#modelsModal').addEventListener('click',e=>{ if(e.target.id==='modelsModal') closeModels(); });
-$('#modelsMenuBtn').onclick=()=>openModels();
+
 $('#sidebarModelsBtn').onclick=()=>openModels();
 document.querySelectorAll('.mb-tab').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.tab));
 $('.mb-tabs').addEventListener('keydown',e=>{

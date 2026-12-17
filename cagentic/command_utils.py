@@ -9,7 +9,6 @@ from typing import Any
 _BOOLEAN_SETTINGS = {
     "browser.enabled",
     "gateway.auto_port",
-    "gateway.auto_reload",
     "gateway.auto_start",
     "gateway.lan",
     "insecure_ssl",
@@ -99,6 +98,8 @@ def validate_config_value(key: str, value: Any) -> str | None:
         return "shell.sandbox must be auto or off"
     if key == "shell.network" and value not in {"deny", "allow"}:
         return "shell.network must be deny or allow"
+    if key == "shell.windows_sandbox" and value not in {"appcontainer", "off"}:
+        return "shell.windows_sandbox must be appcontainer or off"
     if key == "shell.session" and value not in {"auto", "off"}:
         return "shell.session must be auto or off"
     if key == "tool_groups" and not (

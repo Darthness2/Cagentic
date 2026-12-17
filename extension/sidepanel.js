@@ -1,7 +1,7 @@
 // Cagentic side panel.
 //
 // Hosts the gateway's own chat UI in an iframe rather than reimplementing it:
-// the panel, the browser tab at localhost:8700 and the terminal all drive the
+// the panel and the desktop app's window (which runs the gateway) drive the
 // same engine, so a second chat implementation here would be a second thing to
 // keep in step for no benefit.
 //
@@ -36,8 +36,7 @@ async function connect() {
     $("fallback").style.display = "flex";
     $("fbTitle").textContent = "Cagentic isn’t running";
     $("fbBody").innerHTML =
-      'Start it with <code>cagentic --serve</code> (or <code>/gateway on</code> ' +
-      "in the terminal), then try again.";
+      "Open the Cagentic desktop app (it can stay in the tray), then try again.";
     return;
   }
   $("fallback").style.display = "none";

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import click
 import pytest
 
-from cagentic import cli, command_utils, notes, service
+from cagentic import cli, command_utils, notes
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.browser import BrowserBridge
@@ -112,10 +112,6 @@ _COMMAND_PATHS = [
     ("login",),
     ("logout",),
     ("completion",),
-    ("serve",),
-    ("service",),
-    ("service", "install"),
-    ("service", "uninstall"),
     ("config",),
     ("config", "reset"),
 ]
@@ -191,10 +187,12 @@ def test_gateway_model_commands_use_the_same_numbered_selector(tmp_path, monkeyp
 @pytest.mark.parametrize(
     "argv",
     [
-        ["serve", "--port", "70000"],
-        ["serve", "--port", "0"],
+        ["serve"],
+        ["service", "install"],
         ["doctor", "unexpected"],
+        ["--serve"],
         ["--port", "8700"],
+        ["--install-service"],
         ["--threshold", "0.5"],
         ["--format", "json"],
         ["context", "session", "--threshold", "1.1"],
@@ -217,10 +215,11 @@ def test_cli_help_is_grouped_and_includes_examples(capsys):
     assert "chat" in output
     assert "run" in output
     assert "doctor" in output
-    assert "serve" in output
     assert "-p, --prompt" in output
     assert "--doctor" in output
-    assert "--serve" in output
+    # No standalone gateway: the desktop app is the gateway.
+    assert "serve" not in output
+    assert "install-service" not in output
     assert "Examples:" in output
 
 
@@ -303,9 +302,6 @@ def test_unexpected_errors_are_clean_unless_debug_is_enabled(monkeypatch, capsys
         ("setup",),
         ("login",),
         ("logout",),
-        ("serve",),
-        ("service", "install"),
-        ("service", "uninstall"),
         ("config", "reset"),
     ],
 )
@@ -328,9 +324,6 @@ def test_scriptable_commands_offer_json(path):
         ("setup",),
         ("login",),
         ("logout",),
-        ("serve",),
-        ("service", "install"),
-        ("service", "uninstall"),
         ("config", "reset"),
     ],
 )
@@ -359,10 +352,6 @@ def test_mutating_commands_offer_dry_run(path):
         ["search", "--help"],
         ["context", "--help"],
         ["compact", "--help"],
-        ["serve", "--help"],
-        ["service", "--help"],
-        ["service", "install", "--help"],
-        ["service", "uninstall", "--help"],
         ["config", "--help"],
         ["config", "reset", "--help"],
     ],
@@ -404,13 +393,6 @@ def test_sessions_json_is_machine_readable(monkeypatch, capsys):
     monkeypatch.setattr(cli.sessions, "list_all", lambda: rows)
     assert cli.main(["--sessions", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {"ok": True, "sessions": rows}
-
-
-def test_cli_service_modes_normalize_failure_exit_codes(monkeypatch):
-    monkeypatch.setattr(service, "install", lambda: 7)
-    monkeypatch.setattr(service, "uninstall", lambda: 8)
-    assert cli.main(["--install-service"]) == 1
-    assert cli.main(["--uninstall-service"]) == 1
 
 
 def test_reset_config_removes_only_the_config_file(tmp_path, monkeypatch):
@@ -551,36 +533,6 @@ def test_compact_save_failure_reports_possible_partial_state(monkeypatch, capsys
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
     assert "file and index may differ" in payload["error"]
-
-
-@pytest.mark.skipif(
-    sys.platform != "darwin" and not sys.platform.startswith("linux"),
-    reason="service management is macOS/Linux only; elsewhere the dry run refuses",
-)
-def test_service_dry_run_never_invokes_the_service_manager(monkeypatch, capsys):
-    monkeypatch.setattr(
-        service,
-        "install",
-        lambda: pytest.fail("dry-run install must not invoke the service manager"),
-    )
-    assert cli.main(["--install-service", "--dry-run", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["dry_run"] is True
-    assert payload["action"] == "install"
-
-
-@pytest.mark.skipif(
-    sys.platform == "darwin" or sys.platform.startswith("linux"),
-    reason="covers the unsupported-platform branch",
-)
-def test_service_dry_run_refuses_on_unsupported_platforms(capsys):
-    assert cli.main(["--install-service", "--dry-run", "--json"]) == 1
-    assert json.loads(capsys.readouterr().out)["ok"] is False
-
-
-def test_service_definitions_use_the_public_serve_flag():
-    assert "<string>--serve</string>" in service._LAUNCHD_PLIST
-    assert " -m cagentic --serve" in service._SYSTEMD_UNIT
 
 
 def test_dry_run_permission_cannot_be_bypassed_by_yolo_or_cached_approval(tmp_path):
@@ -1367,6 +1319,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/cost": "/cost",
         "/compact": "/compact",
         "/effort": "/effort",
+        "/memory": "/memory",
         "/notes": "/notes",
         "/note": "/note",
         "/remind": "/remind",
@@ -1385,7 +1338,6 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/rules": "/rules",
         "/mcp": "/mcp",
         "/browser": "/browser",
-        "/gateway": "/gateway off",
         "/token": "/token off",
         "/login": "/login",
         "/logout": "/logout",
@@ -1423,7 +1375,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         agent.state.update(mcp=_MCPStub(), browser=_BrowserStub())
         lines = (probe, "/quit")
         monkeypatch.setattr(cli, "Prompt", lambda lines=lines: _ScriptedPrompt(*lines))
-        assert cli.repl(agent, {}, {"server": None}) == 0, name
+        assert cli.repl(agent, {}) == 0, name
 
 
 def test_terminal_command_aliases_have_safe_smoke_paths(tmp_path, monkeypatch):
@@ -1581,39 +1533,58 @@ def test_gateway_frontend_reindexes_users_after_history_truncation():
     assert "_userMsgIdx=thread.querySelectorAll('.msg-row.user').length" in source
 
 
-def test_service_commands_report_missing_service_manager(tmp_path, monkeypatch, capsys):
-    unit = tmp_path / "cagentic.service"
-    monkeypatch.setattr(service.sys, "platform", "linux")
-    monkeypatch.setattr(service, "_systemd_unit_path", lambda: unit)
+# -- /token talks to the desktop app, which is the gateway -------------------
+
+
+def _run_token(tmp_path, monkeypatch, cfg, remote):
+    agent = _agent(tmp_path, monkeypatch)
+    calls: list[tuple] = []
+
+    def fake_open(port, token, path="/api/pair/open"):
+        calls.append((port, token, path))
+        return remote
+
+    monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
+    monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
+    monkeypatch.setattr(Gateway, "open_pairing_on_running_gateway", staticmethod(fake_open))
+    monkeypatch.setattr(cli.ui, "input_prompt", lambda *_a, **_k: "y")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/token", "/quit"))
+    assert cli.repl(agent, cfg) == 0
+    return calls
+
+
+def test_terminal_token_asks_the_running_desktop_app_for_a_code(tmp_path, monkeypatch, capsys):
+    cfg = {"gateway": {"lan": True, "token": "pinned", "port": 8711}}
+    remote = ({"code": "123456", "expires_in": 120, "name": "pc", "address": "http://x"}, None)
+    calls = _run_token(tmp_path, monkeypatch, cfg, remote)
+    assert calls == [(8711, "pinned", "/api/pair/open")]
+    assert "123456" in capsys.readouterr().out
+
+
+def test_terminal_token_never_starts_a_gateway_of_its_own(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
-        service.subprocess,
-        "run",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError("systemctl")),
+        Gateway, "start", lambda self: pytest.fail("the terminal must not host the gateway")
     )
-    assert service.install() == 1
-    output = capsys.readouterr().out
-    assert "partial state" in output
-    # ui wraps to the terminal width and will hard-split a long tmp path, so
-    # compare with whitespace removed rather than asserting on the raw line.
-    assert unit.name in "".join(output.split())
-    assert unit.exists()
+    cfg = {"gateway": {"lan": True, "token": "pinned"}}
+    _run_token(tmp_path, monkeypatch, cfg, (None, "unreachable"))
+    out = " ".join(capsys.readouterr().out.split())
+    assert "desktop app isn't running" in out
 
 
-def test_service_uninstall_keeps_unit_when_disable_fails(tmp_path, monkeypatch, capsys):
-    unit = tmp_path / "cagentic.service"
-    unit.write_text("unit")
-    monkeypatch.setattr(service.sys, "platform", "linux")
-    monkeypatch.setattr(service, "_systemd_unit_path", lambda: unit)
-    monkeypatch.setattr(
-        service.subprocess,
-        "run",
-        lambda *_args, **_kwargs: SimpleNamespace(returncode=1, stderr="not running", stdout=""),
-    )
-    assert service.uninstall() == 1
-    assert unit.exists()
-    output = " ".join(capsys.readouterr().out.split())
-    assert "manager state may be partial" in output
+def test_terminal_token_no_longer_turns_network_access_on(tmp_path, monkeypatch, capsys):
+    """Plain HTTP over Wi-Fi exposes the key (audit gap 3), so /token says so."""
+    cfg: dict = {}
+    calls = _run_token(tmp_path, monkeypatch, cfg, (None, "stale-token"))
+    assert not (cfg.get("gateway") or {}).get("lan")
+    assert calls == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert "paused" in out
 
 
-def test_systemd_executable_paths_are_quoted():
-    assert service._systemd_quote("/tmp/Python Tools/python") == '"/tmp/Python Tools/python"'
+def test_terminal_token_pins_a_token_and_asks_for_a_restart(tmp_path, monkeypatch, capsys):
+    cfg: dict = {"gateway": {"lan": True}}
+    calls = _run_token(tmp_path, monkeypatch, cfg, (None, "stale-token"))
+    assert cfg["gateway"]["token"]
+    assert calls and calls[0][1] == cfg["gateway"]["token"]
+    out = " ".join(capsys.readouterr().out.split())
+    assert "open it again" in out

@@ -24,3 +24,7 @@ keepalive.in
 
 # `> nul` under Git Bash creates a real file instead of discarding output
 nul
+
+# The update signing key lives in ~/.cagentic-release and a GitHub secret, never here.
+*.key
+update-signing*

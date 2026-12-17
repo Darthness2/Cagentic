@@ -1,0 +1,55 @@
+# The exact versions the Windows installer and the Mac app are built from, used as a pip constraints
+# file by .github/workflows/desktop.yml and packaging/windows/build.py's docs.
+#
+# The build used to install whatever pywebview/pystray/PyInstaller was newest on
+# the day a tag was pushed, so two builds of one tag could ship different code and
+# nothing reviewed a new transitive dependency before it reached users (Dec 2026
+# checklist audit, gap 5). Dependabot proposes bumps here weekly; CI's pip-audit
+# job checks every pin against the advisory database.
+#
+# Platform-specific entries (python-xlib, pefile, ...) are harmless as
+# constraints: pip only applies a pin to a package it is installing anyway.
+
+# runtime (pyproject dependencies)
+click==8.5.1
+requests==2.34.2
+prompt_toolkit==3.0.53
+pypdf==7.4.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.22
+urllib3==2.8.1
+wcwidth==0.9.6
+colorama==0.4.6
+
+# desktop extra
+pywebview==6.2.1
+pythonnet==3.2.1
+clr_loader==0.3.1
+cffi==2.1.1
+pycparser==3.12
+proxy_tools==0.1.0
+bottle==0.13.5
+typing_extensions==4.16.0
+pystray==0.19.5
+pillow==13.0.0
+six==1.17.0
+python-xlib==0.33
+
+# desktop extra on macOS (pywebview's Cocoa backend and pystray's; the Mac build
+# in packaging/macos/ uses this same file)
+pyobjc-core==13.1
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-Quartz==13.1
+pyobjc-framework-WebKit==13.1
+pyobjc-framework-Security==13.1
+pyobjc-framework-UniformTypeIdentifiers==13.1
+
+# build tools
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+altgraph==0.17.5
+pefile==2024.8.26
+pywin32-ctypes==0.2.3
+packaging==26.4
+setuptools==84.2.1

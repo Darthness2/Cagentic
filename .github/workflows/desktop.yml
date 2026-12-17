@@ -1,7 +1,8 @@
 name: Desktop
 
-# Builds the Windows desktop app (Cagentic.exe, a portable zip and the installer) with the same
-# script a local build uses, then runs the frozen exe's self-test — the failures packaging
+# Builds the Windows desktop app (Cagentic.exe, a portable zip and the installer) and the Mac app
+# (Cagentic.app in a .dmg, for Apple silicon and Intel) with the same scripts a local build uses,
+# then runs each frozen app's self-test — the failures packaging
 # introduces (a data file left behind, a lazily imported module not collected) only show up in
 # the built app, never in the test suite. On a v* tag the installer is attached to the release.
 
@@ -19,15 +20,13 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
-      - run: python -m pip install -e ".[desktop]" pyinstaller
+      - run: python -m pip install -c packaging/windows/requirements-build.txt -e ".[desktop]" pyinstaller
       - name: Install Inno Setup if the runner lacks it
         shell: pwsh
         run: |
@@ -42,18 +41,116 @@ jobs:
           $log = Join-Path $env:USERPROFILE '.config\cagentic\logs\desktop.log'
           if (Test-Path $log) { Get-Content $log -Tail 40 }
           if ($p.ExitCode -ne 0) { throw "self-test exited $($p.ExitCode)" }
-      - uses: actions/upload-artifact@v7
+      # The terminal CLI ships in the same folder and must report the same version, or one update
+      # wouldn't move both. --doctor --json exercises the CLI's imports without a model.
+      - name: Self-test the bundled CLI
+        shell: pwsh
+        run: |
+          $expected = python -c "import cagentic; print(cagentic.__version__)"
+          $got = (& dist\Cagentic\cagentic.com --version | Out-String).Trim()
+          Write-Output "cagentic.com --version: $got"
+          if ($LASTEXITCODE -ne 0) { throw "cagentic.com --version exited $LASTEXITCODE" }
+          if (-not $got.Contains($expected)) { throw "CLI reports '$got', expected $expected" }
+          & dist\Cagentic\cagentic.com --doctor --json | Out-Null
+          # 1 is "something to fix" (no model on a CI runner); only a crash fails the step.
+          if ($LASTEXITCODE -gt 1) { throw "cagentic.com --doctor exited $LASTEXITCODE" }
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cagentic-windows
           path: |
             dist/Cagentic-Setup-*.exe
             dist/Cagentic-*-portable.zip
           if-no-files-found: error
+
+  # The Mac app, on both kinds of Mac.
+  macos:
+    name: macos (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: apple-silicon
+          - runner: macos-15-intel
+            arch: intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -c packaging/windows/requirements-build.txt -e ".[desktop]" pyinstaller
+      - run: python packaging/macos/build.py
+      - name: Self-test the frozen app
+        run: |
+          status=0
+          dist/Cagentic.app/Contents/MacOS/Cagentic --self-test || status=$?
+          tail -n 40 ~/.config/cagentic/logs/desktop.log 2>/dev/null || true
+          exit $status
+      # The CLI is reached through a /usr/local/bin/cagentic link (desktop_macos.install_cli),
+      # and by that name alone entry.py would start the window — so test it through a link too.
+      - name: Self-test the bundled CLI
+        run: |
+          expected=$(python -c "import cagentic; print(cagentic.__version__)")
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -sfn "$PWD/dist/Cagentic.app/Contents/MacOS/cagentic-cli" "$RUNNER_TEMP/bin/cagentic"
+          got=$("$RUNNER_TEMP/bin/cagentic" --version)
+          echo "cagentic --version: $got"
+          case "$got" in *"$expected"*) ;; *) echo "CLI reports '$got', expected $expected"; exit 1;; esac
+          status=0
+          "$RUNNER_TEMP/bin/cagentic" --doctor --json > /dev/null || status=$?
+          # 1 is "something to fix" (no model on a CI runner); only a crash fails the step.
+          if [ "$status" -gt 1 ]; then echo "cagentic --doctor exited $status"; exit 1; fi
+      - name: Check the bundle's signature and Info.plist
+        run: |
+          codesign --verify --deep --strict dist/Cagentic.app
+          plutil -extract LSBackgroundOnly raw dist/Cagentic.app/Contents/Info.plist | grep -qx false
+          plutil -extract CFBundleExecutable raw dist/Cagentic.app/Contents/Info.plist | grep -qx Cagentic
+          hdiutil verify dist/Cagentic-*-mac-${{ matrix.arch }}.dmg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cagentic-mac-${{ matrix.arch }}
+          path: |
+            dist/Cagentic-*-mac-${{ matrix.arch }}.dmg
+            dist/Cagentic-*-mac-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  # On a v* tag: one signed latest.json naming every build, then everything onto the release.
+  # One job after the builds, because the manifest must be signed over all of them at once and
+  # uploaded last — a Windows app polling mid-release must never see a manifest that names an
+  # installer not yet uploaded. Windows is required (installed Windows apps read its block); a
+  # Mac build that failed is left out, and Mac apps simply see no update for that release.
+  release:
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.windows.result == 'success' }}
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cagentic-*
+          path: dist
+          merge-multiple: true
+      # A tag without the signing secret fails here rather than shipping a release no installed
+      # app could update to.
+      - name: Sign the update manifest
+        env:
+          CAGENTIC_UPDATE_KEY: ${{ secrets.CAGENTIC_UPDATE_KEY }}
+        run: |
+          shopt -s nullglob
+          python packaging/release/sign_update.py dist/Cagentic-Setup-*.exe dist/Cagentic-*-mac-*.zip
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "Cagentic ${GITHUB_REF_NAME#v}" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" dist/Cagentic-Setup-*.exe dist/Cagentic-*-portable.zip --clobber
+          shopt -s nullglob
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "Cagentic ${GITHUB_REF_NAME#v}" --notes-file "packaging/release/notes/${GITHUB_REF_NAME#v}.md"
+          gh release upload "$GITHUB_REF_NAME" dist/Cagentic-Setup-*.exe dist/Cagentic-*-portable.zip dist/Cagentic-*-mac-*.dmg dist/Cagentic-*-mac-*.zip --clobber
+          gh release upload "$GITHUB_REF_NAME" dist/latest.json --clobber

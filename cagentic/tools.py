@@ -2768,17 +2768,6 @@ def shell_sandbox_settings(ctx: ToolContext, args: dict) -> tuple[bool, bool]:
     return enabled, network
 
 
-def _sandboxed_invocation(cmd: str, ctx: ToolContext, args: dict):
-    """(run_cmd, use_shell, note) for `cmd`, confined per config."""
-    from . import sandbox as _sandbox
-
-    run_cmd, use_shell = _shell_run_invocation(cmd)
-    enabled, network = shell_sandbox_settings(ctx, args)
-    return _sandbox.wrap(
-        run_cmd, use_shell, workspace=ctx.root, network=network, enabled=enabled
-    ) + (network,)
-
-
 def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: int) -> str | None:
     """Run `cmd` in the workspace's persistent shell, or None to fall back.
 
@@ -2856,19 +2845,22 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         if via_session is not None:
             return via_session
 
-    run_cmd, use_shell, note, network = _sandboxed_invocation(cmd, ctx, args)
+    run_cmd, use_shell = _shell_run_invocation(cmd)
+    enabled, network = shell_sandbox_settings(ctx, args)
     try:
         with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            proc = subprocess.run(
+            # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
+            # bubblewrap) or a launch inside the Windows AppContainer. Output is
+            # decoded with errors="replace" either way, so bytes the locale codec
+            # can't decode don't blow up the tool call.
+            proc, note = _sandbox.run(
                 run_cmd,
-                shell=use_shell,
-                cwd=str(ctx.root),
-                capture_output=True,
-                text=True,
-                # A command that emits bytes the locale codec can't decode
-                # must not blow up the tool call with a UnicodeDecodeError.
-                errors="replace",
+                use_shell,
+                cwd=Path(ctx.root),
                 timeout=timeout,
+                network=network,
+                enabled=enabled,
+                config=getattr(getattr(ctx, "engine", None), "config", None),
             )
     except subprocess.TimeoutExpired:
         return f"ERROR: timed out after {timeout}s"
@@ -2877,6 +2869,13 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         # run. Say so rather than reporting it as the command's own failure.
         return (
             f"ERROR: could not start the sandbox ({exc}). Set shell.sandbox=off to run unconfined."
+        )
+    except OSError as exc:
+        # The Windows AppContainer couldn't start. Never fall back to running
+        # unconfined behind the user's back: they turned the sandbox on.
+        return (
+            f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
+            '"Confine commands" in Settings > Tools to run commands unconfined.'
         )
     status = "PASS" if proc.returncode == 0 else "FAIL"
     parts = [f"{status} (exit code {proc.returncode})"]
@@ -2913,7 +2912,14 @@ def t_bash_async(args: dict, ctx: ToolContext) -> str:
     if not ctx.confirm("background shell command", cmd):
         return "ERROR: user denied command"
     enabled, network = shell_sandbox_settings(ctx, args)
-    job_id = bg.submit_bash(cmd, ctx.root, timeout=timeout, sandbox=enabled, network=network)
+    job_id = bg.submit_bash(
+        cmd,
+        ctx.root,
+        timeout=timeout,
+        sandbox=enabled,
+        network=network,
+        config=getattr(getattr(ctx, "engine", None), "config", None),
+    )
     return f"OK: queued {job_id}  (poll with task_status / task_wait)"
 
 
@@ -3276,6 +3282,115 @@ def t_skill(args: dict, ctx: ToolContext) -> str:
     return f"ERROR: unknown op '{op}'"
 
 
+def _memory_scope(args: dict, ctx: ToolContext):
+    """The workspace a memory belongs to, or None for "everywhere"."""
+    scope = str(args.get("scope") or "everywhere").strip().lower()
+    return ctx.root if scope in {"this_folder", "folder", "workspace", "project"} else None
+
+
+def t_memory(args: dict, ctx: ToolContext) -> str:
+    """Cagentic's long-term memory of the user (see memory.py).
+
+    Approval-free on purpose (permissions.SELF_MANAGED): asking "may I remember
+    that?" every time defeats a memory that is meant to work on its own, and a
+    write here touches nothing but Cagentic's own store, is shown in chat, and
+    can be undone from Settings or /memory.
+    """
+    from . import memory as _mem
+
+    op = str(args.get("op") or "remember").strip().lower()
+    if op in {"save", "add", "store"}:
+        op = "remember"
+    if op in {"delete", "remove"}:
+        op = "forget"
+    if op in {"edit", "replace", "correct"}:
+        op = "update"
+    try:
+        if op == "remember":
+            m, action = _mem.remember(
+                str(args.get("text") or ""),
+                str(args.get("kind") or "about"),
+                workspace=_memory_scope(args, ctx),
+                source="told",
+            )
+            where = " (this folder only)" if m.scope else ""
+            if action == "unchanged":
+                return f"OK: already remembered [{m.id}] {m.text}"
+            if action == "updated":
+                return f"OK: updated memory [{m.id}]{where}: {m.text}"
+            return f"OK: remembered [{m.id}]{where}: {m.text}"
+        if op == "update":
+            m = _mem.update(
+                str(args.get("id") or ""), str(args.get("text") or ""), args.get("kind")
+            )
+            return f"OK: updated memory [{m.id}]: {m.text}"
+        if op == "forget":
+            target = str(args.get("id") or "").strip()
+            if not target and args.get("text"):
+                # "forget that I live in Berlin" → the closest memory, if it is close.
+                hits = _mem.search(str(args["text"]), ctx.root, limit=1)
+                if hits and _mem.similarity(hits[0].text, str(args["text"])) >= 0.3:
+                    target = hits[0].id
+            if not target:
+                return "ERROR: give the id of the memory to forget (memory op=list shows ids)"
+            gone = _mem.forget(target)
+            if gone is None:
+                return f"ERROR: no memory '{target}'"
+            return f"OK: forgot [{gone.id}] {gone.text}"
+        if op == "search":
+            query = str(args.get("query") or args.get("text") or "")
+            hits = _mem.search(query, ctx.root)
+            if not hits:
+                return f"(no memories match '{query}')"
+            return "\n".join(_mem.format_line(m) for m in hits)
+        if op == "list":
+            items = _mem.list_memories(ctx.root)
+            if not items:
+                return "(no memories yet)"
+            return _truncate("\n".join(_mem.format_line(m) for m in items))
+    except _mem.MemoryRefused as exc:
+        return f"ERROR: {exc}"
+    return f"ERROR: unknown op '{op}' (use remember, update, forget, search or list)"
+
+
+def t_skill_save(args: dict, ctx: ToolContext) -> str:
+    """Write, rewrite or retire a skill (see skills.py)."""
+    from . import skills as _skills
+
+    op = str(args.get("op") or "save").strip().lower()
+    scope = "project" if str(args.get("scope") or "user").strip().lower() == "project" else "user"
+    try:
+        if op in {"delete", "remove", "retire"}:
+            where = _skills.delete_skill(args.get("name"), workspace=ctx.root, scope=scope)
+            return f"OK: retired skill '{args.get('name')}' (a copy is kept in {where})"
+        if op not in {"save", "create", "update"}:
+            return f"ERROR: unknown op '{op}' (use save or delete)"
+        path, action = _skills.save_skill(
+            args.get("name"),
+            args.get("description"),
+            args.get("instructions"),
+            workspace=ctx.root,
+            scope=scope,
+            replace_similar=bool(args.get("replace_similar")),
+        )
+    except _skills.SkillRefused as exc:
+        return f"ERROR: {exc}"
+    name = path.parent.name if path.name == _skills.SKILL_FILE else path.stem
+    if action == "unchanged":
+        return f"OK: skill '{name}' is already up to date"
+    # A skill attached this session is refreshed in place, so the fix applies now.
+    engine = getattr(ctx, "engine", None)
+    attached = getattr(engine, "attached_skills", None)
+    if engine is not None and attached:
+        body = path.read_text(encoding="utf-8", errors="replace")
+        for i, (existing, _body) in enumerate(attached):
+            if existing == name:
+                attached[i] = (name, body)
+                engine.refresh_system_prompt()
+    verb = "saved new" if action == "created" else "updated"
+    return f"OK: {verb} skill '{name}' at {path}. Future sessions will list it."
+
+
 # ============================================================================
 # Widgets — rich cards rendered by the gateway web UI
 # ============================================================================
@@ -3446,6 +3561,8 @@ TOOLS: dict[str, ToolFn] = {
     "config_set": t_config_set,
     "sleep": t_sleep,
     "skill": t_skill,
+    "skill_save": t_skill_save,
+    "memory": t_memory,
     # rich cards
     "show_widget": t_show_widget,
 }
@@ -4749,6 +4866,84 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "skill_save",
+            "description": (
+                "Write down a reusable procedure as a skill, so future sessions can load it. "
+                "Use after finishing a multi-step task that took figuring out and will come up "
+                "again, when the user teaches you how they want something done, or to fix a "
+                "skill you used that turned out wrong. Saving under an existing name updates "
+                "it (the old version is kept). op=delete retires one."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["save", "delete"]},
+                    "name": {
+                        "type": "string",
+                        "description": "lowercase-with-hyphens, e.g. 'release-checklist'",
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "One sentence: what it does AND when to use it.",
+                    },
+                    "instructions": {
+                        "type": "string",
+                        "description": (
+                            "Markdown a future you can follow cold: when to use it, the steps "
+                            "in order with exact commands and paths, how to check it worked, "
+                            "and the pitfalls you hit. General, not tied to this one chat."
+                        ),
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["user", "project"],
+                        "description": "user (default): yours everywhere. project: committed in .cagentic/skills of this repo; asks first.",
+                    },
+                    "replace_similar": {"type": "boolean"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory",
+            "description": (
+                "Your long-term memory of the user, carried into every future chat. "
+                "op=remember saves one durable fact (no need to ask first); update/forget "
+                "fix one by id; search/list look things up."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": ["remember", "update", "forget", "search", "list"],
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "One self-contained fact in third person, e.g. 'Mete prefers short answers'.",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["about", "preference", "people", "work", "other"],
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["everywhere", "this_folder"],
+                        "description": "this_folder only for facts about the current project",
+                    },
+                    "id": {"type": "string", "description": "memory id, for update/forget"},
+                    "query": {"type": "string"},
+                },
+                "required": ["op"],
+            },
+        },
+    },
 ]
 
 
@@ -4859,7 +5054,10 @@ TOOL_GROUPS: dict[str, list[str]] = {
     ],
     "interaction": ["ask_user_question"],
     "planning": ["enter_plan_mode", "exit_plan_mode", "todo_write"],
-    "system": ["config_get", "config_set", "sleep", "skill", "tool_search"],
+    "system": ["config_get", "config_set", "sleep", "skill", "skill_save", "tool_search"],
+    # Long-term memory of the user. On by default: it is one small schema, and
+    # without it nothing the user says outlives the chat it was said in.
+    "memory": ["memory"],
     # Coding-agent tools absorbed from Collama.
     "coding": ["check_syntax", "multi_edit", "notebook_edit"],
     "workspace": ["push_workspace", "pop_workspace"],
@@ -4922,6 +5120,7 @@ DEFAULT_GROUPS: set[str] = {
     "workspace",
     "git",
     "subagent",
+    "memory",
     # Stays enabled, but costs nothing here: `show_widget` is withheld unless
     # something is actually able to draw the result (see AppState.panels_enabled
     # and QueryEngine._tool_schemas), which in practice means the web UI.

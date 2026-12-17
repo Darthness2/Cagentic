@@ -141,3 +141,103 @@ def migrate_json_files(namespace: str, paths: Iterable[Path]) -> int:
             imported += 1
         _MIGRATED.add(marker)
     return imported
+
+
+# ---- backups, export, erase ---------------------------------------------------
+#
+# One SQLite file holds memories, goals, calendar, inbox, tasks and the mirror
+# of every chat, and it had exactly one copy: a corrupt file or a deleted folder
+# lost all of it (Dec 2026 checklist audit, gaps 7 and 8). These keep a short
+# rolling set of daily copies beside it, give the whole store back as one
+# document, and erase it on request.
+
+BACKUP_KEEP = 7
+BACKUP_EVERY_SECONDS = 24 * 3600
+
+
+def backups_dir() -> Path:
+    return config_dir() / "backups"
+
+
+def list_backups() -> list[Path]:
+    d = backups_dir()
+    if not d.is_dir():
+        return []
+    return sorted(d.glob("state-*.sqlite3"))
+
+
+def backup_now(now: float | None = None) -> Path | None:
+    """Copy the database with SQLite's online backup API; keep the newest few.
+
+    The backup API copies a consistent snapshot even while another thread is
+    writing, which a plain file copy of a WAL database does not.
+    """
+    import time as _time
+
+    if not database_path().exists():
+        return None
+    stamp = _time.strftime("%Y%m%d-%H%M%S", _time.localtime(now or _time.time()))
+    d = backups_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    target = d / f"state-{stamp}.sqlite3"
+    with _LOCK:
+        src = sqlite3.connect(database_path(), timeout=10)
+        try:
+            dst = sqlite3.connect(target)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+    if hasattr(os, "chmod"):
+        try:
+            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+    for old in list_backups()[:-BACKUP_KEEP]:
+        try:
+            old.unlink()
+        except OSError:
+            # Windows may still hold it for a moment; the next run retries.
+            pass
+    return target
+
+
+def maybe_backup(now: float | None = None) -> Path | None:
+    """Back up when the newest copy is older than a day. Never raises."""
+    import time as _time
+
+    try:
+        current = now or _time.time()
+        newest = list_backups()[-1:] if list_backups() else []
+        if newest and current - newest[0].stat().st_mtime < BACKUP_EVERY_SECONDS:
+            return None
+        return backup_now(current)
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).warning("database backup failed", exc_info=True)
+        return None
+
+
+def namespaces() -> list[str]:
+    with _LOCK, _connect() as db:
+        rows = db.execute("SELECT DISTINCT namespace FROM objects ORDER BY namespace").fetchall()
+    return [str(name) for (name,) in rows]
+
+
+def export_all(exclude: Iterable[str] = ()) -> dict[str, list[object]]:
+    """Every namespace's values, for "Export everything"."""
+    skip = set(exclude)
+    return {ns: list_values(ns) for ns in namespaces() if ns not in skip}
+
+
+def erase_all() -> int:
+    """Delete every stored object. Returns how many rows went."""
+    with _LOCK, _connect() as db:
+        cur = db.execute("DELETE FROM objects")
+        removed = cur.rowcount
+    with _LOCK:
+        _MIGRATED.clear()
+    return removed

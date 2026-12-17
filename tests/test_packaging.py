@@ -91,4 +91,7 @@ def test_publishing_is_gated_on_a_tag_and_a_green_matrix():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     publish = ci.split("publish:", 1)[1]
     assert "refs/tags/v" in publish, "a push to main must not publish"
-    assert "needs: [lint, test]" in publish, "a tag must not ship untested code"
+    needs = publish.split("needs: [", 1)[1].split("]", 1)[0].replace(" ", "").split(",")
+    # The vulnerability audit and the browser test gate it too (checklist audit, gaps 5, 11).
+    for job in ("lint", "test", "audit", "e2e"):
+        assert job in needs, f"a tag must not ship without {job} passing"

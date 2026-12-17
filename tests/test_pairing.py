@@ -6,7 +6,7 @@ import struct
 
 import pytest
 
-from cagentic import discovery
+from cagentic import discovery, paired_devices
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -37,9 +37,12 @@ def test_a_correct_code_hands_over_the_token_exactly_once(tmp_path, monkeypatch)
     gw = _gateway(tmp_path, monkeypatch)
     pairing = gw.begin_pairing()
 
-    result, status = gw.redeem_pairing_code(pairing["code"])
+    result, status = gw.redeem_pairing_code(pairing["code"], device_name="Mete's phone")
     assert status == 200
-    assert result["token"] == gw.token
+    # The device's own key, never the gateway's: that one can't be taken back
+    # from a single device (checklist audit, gap 4).
+    assert result["token"] and result["token"] != gw.token
+    assert paired_devices.token_is_paired(result["token"])
 
     # The window is consumed: a code is worth one device, not a standing key.
     repeat, repeat_status = gw.redeem_pairing_code(pairing["code"])
@@ -53,6 +56,51 @@ def test_no_code_is_accepted_before_a_window_is_opened(tmp_path, monkeypatch):
     result, status = gw.redeem_pairing_code("000000")
     assert status == 409
     assert "token" not in result
+
+
+def test_a_removed_device_is_refused_and_the_others_are_not(tmp_path, monkeypatch):
+    gw = _gateway(tmp_path, monkeypatch)
+    first, _ = gw.redeem_pairing_code(gw.begin_pairing()["code"], device_name="phone")
+    second, _ = gw.redeem_pairing_code(gw.begin_pairing()["code"], device_name="tablet")
+    names = [d["name"] for d in gw.list_devices()["devices"]]
+    assert sorted(names) == ["phone", "tablet"]
+    # The settings page never sees a key or its hash.
+    assert all(set(d) == {"id", "name", "paired_at"} for d in gw.list_devices()["devices"])
+
+    result = gw.remove_device({"id": first["device_id"]})
+    assert result["removed"] == 1
+    assert not paired_devices.token_is_paired(first["token"])
+    assert paired_devices.token_is_paired(second["token"])
+
+    assert gw.remove_device({"all": True})["removed"] == 1
+    assert not paired_devices.token_is_paired(second["token"])
+
+
+def test_only_a_hash_of_a_device_key_is_stored(tmp_path, monkeypatch):
+    gw = _gateway(tmp_path, monkeypatch)
+    result, _ = gw.redeem_pairing_code(gw.begin_pairing()["code"])
+    raw = (tmp_path / "config" / "cagentic" / "state.sqlite3").read_bytes()
+    assert result["token"].encode() not in raw
+
+
+def test_one_guesser_cannot_burn_the_window_for_everyone(tmp_path, monkeypatch):
+    gw = _gateway(tmp_path, monkeypatch)
+    pairing = gw.begin_pairing()
+    wrong = "000000" if pairing["code"] != "000000" else "111111"
+    for _ in range(gw.PAIR_MAX_ATTEMPTS + 3):
+        gw.redeem_pairing_code(wrong, client="10.0.0.66")
+    result, status = gw.redeem_pairing_code(pairing["code"], client="10.0.0.5")
+    assert status == 200 and result["token"]
+
+
+def test_many_guessers_still_close_the_window(tmp_path, monkeypatch):
+    gw = _gateway(tmp_path, monkeypatch)
+    pairing = gw.begin_pairing()
+    wrong = "000000" if pairing["code"] != "000000" else "111111"
+    for n in range(gw.PAIR_MAX_TOTAL_ATTEMPTS):
+        gw.redeem_pairing_code(wrong, client=f"10.0.0.{n}")
+    result, status = gw.redeem_pairing_code(pairing["code"], client="10.0.0.200")
+    assert status in (409, 429) and "token" not in result
 
 
 def test_a_window_closes_after_five_wrong_guesses(tmp_path, monkeypatch):
@@ -113,7 +161,7 @@ def test_the_web_token_command_refuses_when_the_gateway_is_loopback_only(tmp_pat
 
     result = gw.handle_cmd("token")
     assert result["ok"] is False
-    assert "gateway.lan" in result["text"]
+    assert result["text"] == gateway_module.LAN_PAUSED
     assert gw.pairing_status()["open"] is False
 
 
@@ -285,3 +333,33 @@ def test_the_panel_tool_is_withheld_when_panels_are_off(tmp_path, monkeypatch):
     assert "show_widget" in {
         (s.get("function") or {}).get("name") for s in gw.engine._tool_schemas()
     }
+
+
+def test_a_paired_device_key_opens_the_api_until_it_is_removed(tmp_path, monkeypatch):
+    import json
+    import urllib.error
+    import urllib.request
+
+    gw = _gateway(tmp_path, monkeypatch)
+    gw.port = gw.requested_port = 18987
+    assert gw.start()
+    try:
+        result, _ = gw.redeem_pairing_code(gw.begin_pairing()["code"], device_name="phone")
+
+        def status_with(token):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{gw.port}/api/devices", headers={"X-Cagentic-Token": token}
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    json.loads(resp.read())
+                    return resp.status
+            except urllib.error.HTTPError as exc:
+                return exc.code
+
+        assert status_with(result["token"]) == 200
+        gw.remove_device({"id": result["device_id"]})
+        assert status_with(result["token"]) == 403
+        assert status_with(gw.token) == 200
+    finally:
+        gw.stop()

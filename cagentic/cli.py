@@ -106,7 +106,6 @@ class RuntimeOptions:
     name: str | None = None
     yolo: bool | None = None
     prompt: str | None = None
-    port: int | None = None
     dry_run: bool = False
     result: dict[str, Any] | None = None
     # Automation surface — what lets Cagentic be driven from a script or CI
@@ -121,9 +120,9 @@ class RuntimeOptions:
     stream_json: bool = False
     # The real stdout, held while human-facing output is redirected to stderr.
     stream_sink: Any = None
-    # Embedding host for serve mode (the desktop window). It is handed the
-    # running Gateway instead of the terminal parking on it, and owns the stop
-    # event that ends the run when its window closes.
+    # Desktop mode only: the window that hosts the app. It is handed the
+    # running gateway instead of the terminal parking on it, and owns the stop
+    # event that ends the run when the app quits.
     on_gateway: Any = None
     stop_event: Any = None
 
@@ -162,13 +161,9 @@ def _setup_wizard(cfg: dict, *, dry_run: bool = False) -> bool:
     roots = ui.input_prompt("Allowed workspace roots (separate with OS path separator)").strip()
     if roots:
         config.set_value(cfg, "gateway.workspace_roots", roots.split(os.pathsep))
-    lan = ui.input_prompt("Enable LAN gateway access?", "y/N").strip().lower()
-    if lan in ("y", "yes"):
-        config.set_value(cfg, "gateway.lan", True)
-        if not config.get_value(cfg, "gateway.token"):
-            import secrets
-
-            config.set_value(cfg, "gateway.token", secrets.token_urlsafe(32))
+    # No LAN question any more: network access is plain HTTP until it is
+    # encrypted (checklist audit, gap 3). `--setup --lan` is still there for
+    # someone who wants it anyway, and says what it costs.
     if dry_run:
         ui.info(f"dry run: would save setup to {config.config_path()} · no settings changed")
     else:
@@ -819,35 +814,16 @@ _QUIT_CONFIRM_SECONDS = 2.0
 def repl(
     agent: Agent,
     cfg: dict,
-    gateway_holder: dict | None = None,
     resumed: dict | None = None,
 ) -> int:
-    gateway_holder = gateway_holder if gateway_holder is not None else {"server": None}
-
-    def _live_gateway():
-        gateway = gateway_holder.get("server")
-        return gateway if gateway is not None and gateway.running else None
-
     def _refresh_live_prompts() -> None:
         agent.engine.refresh_system_prompt()
-        gateway = _live_gateway()
-        if gateway is not None and gateway.engine is not agent.engine:
-            gateway.engine.refresh_system_prompt()
 
     def _apply_live_setting(key: str, value) -> bool:
-        gateway = _live_gateway()
-        if gateway is not None:
-            return gateway._apply_shared_runtime_setting(key, value)
         return command_utils.apply_runtime_setting(agent.state, agent.engine, key, value)
 
     def _activate_live_model(model_spec: str) -> None:
-        gateway = _live_gateway()
-        if gateway is None:
-            _activate_model(agent, cfg, model_spec)
-            return
-        error = gateway._activate_model(model_spec)
-        if error:
-            raise RuntimeError(error)
+        _activate_model(agent, cfg, model_spec)
 
     def _persist_config() -> bool:
         if agent.state.dry_run:
@@ -1064,7 +1040,6 @@ def repl(
                     "clear",
                     "compact",
                     "delete",
-                    "gateway",
                     "login",
                     "logout",
                     "new",
@@ -1219,6 +1194,69 @@ def repl(
                         ui.list_item(note.short())
                     if len(items) > 40:
                         ui.meta(f"{len(items) - 40} more notes")
+                continue
+            if cmd == "memory":
+                from . import learn as _learn
+                from . import memory as _memory
+
+                mem_action, _, mem_rest = full_arg.partition(" ")
+                mem_action = mem_action.lower()
+                mem_rest = mem_rest.strip()
+                if mem_action in {"forget", "delete", "rm"}:
+                    if not mem_rest:
+                        ui.warn("usage: /memory forget <id>  (ids are shown by /memory)")
+                        continue
+                    gone = _memory.forget(mem_rest)
+                    if gone is None:
+                        ui.warn(f"no memory '{mem_rest}'")
+                    else:
+                        ui.info(f"forgot: {gone.text}")
+                        agent.engine.refresh_system_prompt()
+                    continue
+                if mem_action == "clear":
+                    total = len(_memory.list_memories(everything=True))
+                    if mem_rest != "--yes":
+                        # Every memory, every folder, with no undo: say how many first.
+                        ui.warn(f"this forgets all {total} memories. Type /memory clear --yes")
+                        continue
+                    ui.info(f"forgot {_memory.forget_all()} memories")
+                    agent.engine.refresh_system_prompt()
+                    continue
+                if mem_action == "learn":
+                    if mem_rest.lower() not in {"on", "off"}:
+                        state_word = "on" if _learn.enabled(cfg) else "off"
+                        ui.info(f"learning from chats is {state_word}  (/memory learn on|off)")
+                        continue
+                    config.set_value(cfg, "memory.learn", mem_rest.lower() == "on")
+                    config.save(cfg)
+                    ui.info(f"learning from chats {mem_rest.lower()}")
+                    continue
+                if mem_action not in {"", "all"}:
+                    ui.warn(
+                        "usage: /memory [all]  |  /memory forget <id>  |  /memory learn on|off  |  /memory clear"
+                    )
+                    continue
+                remembered = _memory.list_memories(
+                    agent.state.workspace, everything=mem_action == "all"
+                )
+                if not remembered:
+                    ui.info(
+                        'nothing remembered yet. Tell me about yourself, or say "remember ...".'
+                    )
+                    continue
+                print()
+                ui.heading("What I remember")
+                for mem_kind, mem_label in _memory.KINDS.items():
+                    mem_group = [m for m in remembered if m.kind == mem_kind]
+                    if not mem_group:
+                        continue
+                    ui.meta(mem_label)
+                    for mem in mem_group:
+                        where = "  (this folder)" if mem.scope else ""
+                        noticed = "  · noticed" if mem.source == "noticed" else ""
+                        ui.list_item(f"{mem.id}  {mem.text}{where}{noticed}")
+                if not _learn.enabled(cfg):
+                    ui.meta("learning from chats is off  (/memory learn on)")
                 continue
             if cmd == "note":
                 if not full_arg:
@@ -1417,142 +1455,64 @@ def repl(
                         marker="4",
                     )
                 continue
-            if cmd == "gateway":
-                from .gateway import Gateway
-
-                gw = gateway_holder.get("server")
-                gateway_action = arg1.lower()
-                if arg2:
-                    ui.warn("usage: /gateway [on|off]")
-                    continue
-                if gateway_action in ("off", "stop"):
-                    if gw is None or not gw.running:
-                        ui.info("the gateway isn't running.")
-                    else:
-                        gw.stop()
-                        gateway_holder["server"] = None
-                        ui.info("gateway stopped.")
-                    continue
-                if gateway_action not in ("", "on", "start"):
-                    ui.warn("usage: /gateway [on|off]")
-                    continue
-                if gw is not None and gw.running:
-                    ui.info(f"gateway is already live at {gw.url()}")
-                    continue
-                port = _configured_port(cfg, "gateway", 8700)
-                gw = Gateway(agent, cfg, port=port)
-                if gw.start():
-                    gateway_holder["server"] = gw
-                    if gw.start_notice:
-                        ui.warn(gw.start_notice)
-                    ui.info(f"gateway is live — open {gw.url()} in your browser.")
-                    ui.info(
-                        "it's the full assistant on the web; tool approvals pop "
-                        "up right in the page. /gateway off to stop it."
-                    )
-                else:
-                    ui.error(f"gateway couldn't start: {gw.error}")
-                continue
-
             if cmd == "token":
                 from .gateway import Gateway
 
-                gw = gateway_holder.get("server")
+                # The gateway is the desktop app: it runs in the tray and is
+                # what a phone pairs with. The terminal never hosts one, so this
+                # only walks the settings and asks the running app for a code.
+                configured_port = _configured_port(cfg, "gateway", 8700)
+                pinned = str(config.get_value(cfg, "gateway.token") or "")
                 if arg1.lower() in ("off", "cancel", "stop"):
-                    if gw is not None and gw.running:
-                        gw.cancel_pairing()
+                    Gateway.open_pairing_on_running_gateway(
+                        configured_port, pinned, path="/api/pair/cancel"
+                    )
                     ui.info("pairing cancelled.")
                     continue
 
-                # Pairing needs a gateway a phone can actually reach, so this
-                # walks the two settings that used to be a hand-edit of
-                # config.json — with consent, because LAN binding widens who can
-                # talk to the assistant.
-                needs_restart = False
+                # Pairing needs a gateway a phone can reach, and network access is
+                # plain HTTP for now (checklist audit, gap 3), so this no longer
+                # offers to switch it on. Someone who set gateway.lan by hand made
+                # that choice knowingly; for them it works as before.
                 if not command_utils.boolean_value(config.get_value(cfg, "gateway.lan"), False):
-                    ui.info(
-                        "Right now the gateway only listens on this computer, so a phone "
-                        "can't reach it."
-                    )
-                    answer = ui.input_prompt(
-                        "Let devices on your Wi-Fi connect to this computer?", "y/N"
-                    )
-                    if answer.strip().lower() not in ("y", "yes"):
-                        ui.info("left the gateway on this computer only.")
-                        continue
-                    config.set_value(cfg, "gateway.lan", True)
-                    needs_restart = True
-                if not str(config.get_value(cfg, "gateway.token") or "").strip():
-                    # Without a pinned token the gateway mints a new one on every
-                    # restart, and every paired device breaks each time.
-                    config.set_value(cfg, "gateway.token", secrets.token_urlsafe(32))
-                    needs_restart = needs_restart or (gw is not None and gw.running)
-                try:
-                    config.save(cfg)
-                except (OSError, TypeError, ValueError) as exc:
-                    ui.error(f"could not save the gateway settings: {exc}")
+                    from .gateway import LAN_PAUSED
+
+                    ui.info(LAN_PAUSED)
                     continue
+                needs_restart = False
+                if not pinned.strip():
+                    # Without a pinned token the app mints a new one on every
+                    # restart, and the terminal can't ask it for a code.
+                    pinned = secrets.token_urlsafe(32)
+                    config.set_value(cfg, "gateway.token", pinned)
+                    needs_restart = True
+                    try:
+                        config.save(cfg)
+                    except (OSError, TypeError, ValueError) as exc:
+                        ui.error(f"could not save the gateway settings: {exc}")
+                        continue
 
-                if gw is not None and gw.running and needs_restart:
-                    gw.stop()
-                    gateway_holder["server"] = None
-                    gw = None
-
-                # The gateway usually runs as a background service in its own
-                # process. Starting a second one here would advertise a different
-                # port with a different token, and the phone could end up paired
-                # to an instance that dies with this terminal — so talk to the one
-                # that is already listening instead.
-                if gw is None:
-                    configured_port = _configured_port(cfg, "gateway", 8700)
-                    pinned = str(config.get_value(cfg, "gateway.token") or "")
-                    remote, failure = Gateway.open_pairing_on_running_gateway(
-                        configured_port, pinned
+                remote, failure = Gateway.open_pairing_on_running_gateway(configured_port, pinned)
+                if remote is not None:
+                    minutes = max(1, int(remote.get("expires_in", 120)) // 60)
+                    ui.info(f"pairing code:  {remote.get('code', '')}")
+                    ui.info(
+                        f"good for {minutes} minute(s) · this computer is "
+                        f'"{remote.get("name", "")}"'
                     )
-                    if remote is not None:
-                        minutes = max(1, int(remote.get("expires_in", 120)) // 60)
-                        ui.info(f"pairing code:  {remote.get('code', '')}")
-                        ui.info(
-                            f"good for {minutes} minute(s) · this computer is "
-                            f'"{remote.get("name", "")}"'
-                        )
-                        ui.info(
-                            "On the phone: add a Cagentic gateway and pick this computer "
-                            "from the list, then enter the code."
-                        )
-                        if remote.get("address"):
-                            ui.info(f"not listed? enter {remote['address']} by hand.")
-                        continue
-                    if failure == "stale-token":
-                        ui.warn(
-                            "a gateway is already running with an older access token, so it "
-                            "cannot be paired with yet."
-                        )
-                        ui.info(
-                            "restart it to pick up the token just saved — if it runs at login, "
-                            "`cagentic --uninstall-service && cagentic --install-service` — "
-                            "then run /token again."
-                        )
-                        continue
-
-                if gw is None or not gw.running:
-                    gw = Gateway(agent, cfg, port=_configured_port(cfg, "gateway", 8700))
-                    if not gw.start():
-                        ui.error(f"gateway couldn't start: {gw.error}")
-                        continue
-                    gateway_holder["server"] = gw
-                    if gw.start_notice:
-                        ui.warn(gw.start_notice)
-
-                pairing = gw.begin_pairing()
-                minutes = max(1, pairing["expires_in"] // 60)
-                ui.info(f"pairing code:  {pairing['code']}")
-                ui.info(f'good for {minutes} minute(s) · this computer is "{pairing["name"]}"')
-                ui.info(
-                    "On the phone: add a Cagentic gateway and pick this computer from the "
-                    "list, then enter the code."
-                )
-                ui.info(f"not listed? enter {pairing['address']} by hand.")
+                    ui.info(
+                        "On the phone: add a Cagentic gateway and pick this computer "
+                        "from the list, then enter the code."
+                    )
+                    if remote.get("address"):
+                        ui.info(f"not listed? enter {remote['address']} by hand.")
+                    continue
+                if failure == "stale-token" or (needs_restart and failure != "unreachable"):
+                    ui.warn("the desktop app is running with older gateway settings.")
+                    ui.info("quit it from the tray, open it again, then run /token again.")
+                    continue
+                ui.warn("the Cagentic desktop app isn't running, and it is the gateway.")
+                ui.info("open it (it can stay in the tray), then run /token again.")
                 continue
 
             if cmd == "plan":
@@ -1644,8 +1604,14 @@ def repl(
                         ui.meta(f"project: {project_dir(agent.state.workspace) / 'skills'}")
                         ui.meta(f"yours:   {config_dir() / 'skills'}")
                         continue
+                    from .skills import learned_skills
+
+                    learned = {s.name for s in learned_skills()}
                     ui.heading("Skills")
                     for skill_name, origin, summary in skill_rows:
+                        if origin == "user" and skill_name in learned:
+                            # Written by Cagentic itself, from a task it worked out.
+                            origin = "learned"
                         ui.field(f"{skill_name} ({origin})", summary or "—")
                     continue
                 # Loading one is the model's job — the tool appends it to the
@@ -1745,12 +1711,10 @@ def repl(
                 else:
                     _row(
                         "shell",
-                        f"{_sandbox.describe()} · network "
+                        f"{_sandbox.describe(cfg)} · network "
                         f"{config.get_value(cfg, 'shell.network', 'deny')}",
                     )
                 _row("input", prompt.backend)
-                gw = gateway_holder.get("server")
-                _row("gateway", gw.url() if gw is not None and gw.running else "off")
                 print()
                 continue
             if cmd == "stream":
@@ -2583,9 +2547,13 @@ def _list_models_with_retry(client, attempts: int = 5, delay: float = 2.0):
 
 
 def _run_runtime(args: RuntimeOptions) -> int:
-    """Run chat, one-shot, or gateway mode after Click has validated syntax."""
+    """Run chat, one-shot, or the desktop app's backend after Click has validated syntax."""
+    # "desktop" is reached only from desktop.py, never from the command line:
+    # the gateway lives in the desktop app (window or tray), not as its own mode.
+    desktop_mode = args.mode == "desktop"
+    if desktop_mode and args.on_gateway is None:
+        raise ValueError("desktop mode needs the window that hosts it (on_gateway)")
     cfg = config.load()
-    serve_mode = args.mode == "serve"
 
     # Runtime overrides are ephemeral. Persistent identity/model changes belong
     # to the explicit `setup` command.
@@ -2676,9 +2644,9 @@ def _run_runtime(args: RuntimeOptions) -> int:
         with ui.Spinner("checking available models"):
             models = _list_models_with_retry(client)
     except OllamaError as e:
-        if serve_mode:
-            # Headless service may start before Ollama does — keep the
-            # gateway up; chats will error until the provider is reachable.
+        if desktop_mode:
+            # The app (or its start-at-sign-in launch) may come up before
+            # Ollama does — open anyway; chats error until it is reachable.
             ui.warn(f"model list unavailable at startup: {e}")
             models = []
         else:
@@ -2815,7 +2783,7 @@ def _run_runtime(args: RuntimeOptions) -> int:
         else:
             ui.warn(f"browser bridge: {bridge.error}")
 
-    # The /gateway web UI, started on demand. Held here so /gateway can toggle it.
+    # The gateway, when this run is the desktop app (it is the gateway).
     gateway_holder: dict = {"server": None}
 
     # Shutdown handlers: unload model + shut down MCP / browser / gateway.
@@ -2869,52 +2837,27 @@ def _run_runtime(args: RuntimeOptions) -> int:
         except (ValueError, OSError):
             logger.warning("could not install handler for %s", sig_name, exc_info=True)
 
-    if serve_mode:
+    if desktop_mode:
         from .gateway import Gateway
 
-        port = args.port or _configured_port(cfg, "gateway", 8700)
-        gw = Gateway(agent, cfg, port=port)
+        gw = Gateway(agent, cfg, port=_configured_port(cfg, "gateway", 8700))
         if not gw.start():
-            ui.error(f"gateway couldn't start: {gw.error}")
+            ui.error(f"the gateway couldn't start: {gw.error}")
             return 1
         gateway_holder["server"] = gw
         if gw.start_notice:
             ui.warn(gw.start_notice)
-        ui.info(f"gateway running at {gw.url()} — press Ctrl-C to stop.")
-
-        # Auto-reload: the daemon installed by --install-service outlives every
-        # edit to the source it imported, so without this you change a file and
-        # the background gateway keeps serving yesterday's code. Only in serve
-        # mode — the REPL's own `/gateway on` shares this process, and
-        # re-execing would kill the user's session.
-        # Never under an embedding host: re-execing would take its window down
-        # with it, and a frozen desktop build has no source tree to watch.
-        embedded = args.on_gateway is not None
-        reloader = None
-        if not embedded and _configured_bool(cfg, "gateway.auto_reload", True):
-            from .autoreload import GatewayReloader
-
-            reloader = GatewayReloader(is_busy=gw.is_busy, shutdown=gw.stop)
-            reloader.start()
-            ui.meta(f"watching {reloader.root} — restarts on code change")
-
-        if embedded:
-            args.on_gateway(gw)
+        args.on_gateway(gw)
 
         try:
-            # Park the main thread with a short-timeout poll rather than
-            # Event().wait() with no timeout: on Windows an unbounded wait
-            # blocks in a non-interruptible C-level call, so SIGINT (Ctrl-C)
-            # never raises KeyboardInterrupt and the gateway can't be stopped
-            # with Ctrl-C. Returning to Python every 0.5s lets the default
-            # SIGINT handler fire.
+            # Poll with a short timeout rather than an unbounded wait: on
+            # Windows an unbounded Event.wait() blocks in a non-interruptible
+            # C call, so Ctrl-C (from a source-tree launch) never lands.
             stop = args.stop_event or threading.Event()
             while not stop.wait(0.5):
                 pass
         except KeyboardInterrupt:
             pass
-        if reloader is not None:
-            reloader.stop()
         _shutdown()
         return 0
 
@@ -2949,7 +2892,7 @@ def _run_runtime(args: RuntimeOptions) -> int:
                 }
             )
         return 1 if agent.last_turn_failed else 0
-    return repl(agent, cfg, gateway_holder, resumed=resumed_session)
+    return repl(agent, cfg, resumed=resumed_session)
 
 
 def _format_option(function: Callable[..., Any]) -> Callable[..., Any]:
@@ -3137,7 +3080,9 @@ def _prepare_setup(
         changes.append("gateway.workspace_roots")
     if lan is not None:
         config.set_value(working, "gateway.lan", lan)
-        changes.append("gateway.lan")
+        changes.append(
+            "gateway.lan" + (" (unencrypted: anyone on the network can read it)" if lan else "")
+        )
         if lan and not config.get_value(working, "gateway.token"):
             import secrets
 
@@ -3243,10 +3188,6 @@ _DEBUG_ACTIVE = False
     help="Read the key for --login from standard input instead of a hidden prompt.",
 )
 @click.option("--completion", type=SHELL, help="Print a shell completion script.")
-@click.option("--serve", is_flag=True, help="Run the local web gateway without the REPL.")
-@click.option("--port", type=click.IntRange(1, 65535), metavar="PORT", help="Gateway port.")
-@click.option("--install-service", is_flag=True, help="Install the gateway login service.")
-@click.option("--uninstall-service", is_flag=True, help="Remove the gateway login service.")
 @click.option("--reset-config", is_flag=True, help="Remove saved settings and exit.")
 @click.option(
     "--threshold",
@@ -3308,10 +3249,6 @@ def cli(
     logout_service: str | None,
     token_stdin: bool,
     completion: str | None,
-    serve: bool,
-    port: int | None,
-    install_service: bool,
-    uninstall_service: bool,
     reset_config: bool,
     threshold: float,
     workspace_roots: tuple[Path, ...],
@@ -3339,9 +3276,6 @@ def cli(
             login_service is not None,
             logout_service is not None,
             completion is not None,
-            serve,
-            install_service,
-            uninstall_service,
             reset_config,
         )
     )
@@ -3381,10 +3315,6 @@ def cli(
         logout_service=logout_service,
         token_stdin=token_stdin,
         completion=completion,
-        serve=serve,
-        port=port,
-        install_service=install_service,
-        uninstall_service=uninstall_service,
         reset_config=reset_config,
         threshold=threshold,
         workspace_roots=workspace_roots,
@@ -3731,169 +3661,6 @@ def completion_command(shell: str) -> int:
     return 0
 
 
-def _serve_preview(options: RuntimeOptions, output_format: str) -> int:
-    cfg = config.load()
-    root = (options.cwd or Path(".")).expanduser().resolve()
-    model = options.model or os.environ.get("CAGENTIC_MODEL") or cfg.get("model")
-    if not model:
-        message = "no model configured; pass --model MODEL or run `cagentic --setup`"
-        if output_format == "json":
-            _json({"ok": False, "error": message})
-        else:
-            ui.error(message)
-        return 1
-    port = options.port or _configured_port(cfg, "gateway", 8700)
-    payload: dict[str, Any] = {
-        "ok": True,
-        "dry_run": True,
-        "action": "serve",
-        "model": model,
-        "workspace": str(root),
-        "bind": f"127.0.0.1:{port}",
-        "persistent_changes": [],
-    }
-    if output_format == "json":
-        _json(payload)
-    else:
-        ui.info(
-            f"dry run: would start the gateway on {payload['bind']} with {model}"
-            f" in {root} · no server started"
-        )
-    return 0
-
-
-@cli.command("serve")
-@_runtime_options
-@click.option(
-    "--port",
-    type=click.IntRange(1, 65535),
-    metavar="PORT",
-    help="Gateway port; defaults to configuration or 8700.",
-)
-@_dry_run_option
-@_format_option
-def serve_command(
-    model: str | None,
-    host: str | None,
-    cwd: Path | None,
-    temperature: float | None,
-    name: str | None,
-    yolo: bool | None,
-    continue_last: bool,
-    resume_id: str | None,
-    allowed_tools: str | None,
-    disallowed_tools: str | None,
-    permission_mode: str | None,
-    append_system_prompt: str | None,
-    port: int | None,
-    dry_run: bool,
-    output_format: str,
-) -> int:
-    """Run the local web gateway until interrupted."""
-    options = RuntimeOptions(
-        mode="serve",
-        model=model,
-        host=host,
-        cwd=cwd,
-        temperature=temperature,
-        name=name,
-        yolo=yolo,
-        port=port,
-        dry_run=dry_run,
-        continue_last=continue_last,
-        resume_id=resume_id,
-        allowed_tools=allowed_tools,
-        disallowed_tools=disallowed_tools,
-        permission_mode=permission_mode,
-        append_system_prompt=append_system_prompt,
-    )
-    if dry_run:
-        return _serve_preview(options, output_format)
-    if output_format == "json":
-        raise click.UsageError("--format json requires --dry-run for the long-running server")
-    return _run_runtime(options)
-
-
-@cli.group("service", no_args_is_help=True)
-def service_group() -> None:
-    """Install or remove the gateway login service."""
-
-
-def _service_preview(action: str, output_format: str) -> int:
-    from . import service
-
-    if sys.platform == "darwin":
-        target = service._launchd_plist_path()
-        manager = "launchd"
-    elif sys.platform.startswith("linux"):
-        target = service._systemd_unit_path()
-        manager = "systemd"
-    else:
-        message = "background service management is supported on macOS and Linux only"
-        if output_format == "json":
-            _json({"ok": False, "error": message})
-        else:
-            ui.error(message)
-        return 1
-    steps = (
-        ["write service definition", "reload service manager", "enable and start service"]
-        if action == "install"
-        else ["stop and disable service", "remove service definition", "reload service manager"]
-    )
-    payload: dict[str, Any] = {
-        "ok": True,
-        "dry_run": True,
-        "action": action,
-        "manager": manager,
-        "target": str(target),
-        "steps": steps,
-    }
-    if output_format == "json":
-        _json(payload)
-    else:
-        ui.info(f"dry run: would {action} the {manager} service at {target} · no changes made")
-        for step in steps:
-            ui.list_item(step)
-    return 0
-
-
-def _run_service(action: str, dry_run: bool, output_format: str) -> int:
-    from . import service
-
-    if dry_run:
-        return _service_preview(action, output_format)
-    operation = service.install if action == "install" else service.uninstall
-    if output_format == "text":
-        return 0 if operation() == 0 else 1
-    code, events, errors = _capture_operation(operation)
-    _json(
-        {
-            "ok": code == 0,
-            "action": action,
-            "exit_code": 0 if code == 0 else 1,
-            "events": events,
-            "errors": errors,
-        }
-    )
-    return 0 if code == 0 else 1
-
-
-@service_group.command("install")
-@_dry_run_option
-@_format_option
-def service_install_command(dry_run: bool, output_format: str) -> int:
-    """Install and start the gateway login service."""
-    return _run_service("install", dry_run, output_format)
-
-
-@service_group.command("uninstall")
-@_dry_run_option
-@_format_option
-def service_uninstall_command(dry_run: bool, output_format: str) -> int:
-    """Stop and remove the gateway login service."""
-    return _run_service("uninstall", dry_run, output_format)
-
-
 @cli.group("config", no_args_is_help=True)
 def config_group() -> None:
     """Manage persistent CLI configuration."""
@@ -3968,10 +3735,6 @@ def _run_classic_cli(
     logout_service: str | None,
     token_stdin: bool,
     completion: str | None,
-    serve: bool,
-    port: int | None,
-    install_service: bool,
-    uninstall_service: bool,
     reset_config: bool,
     threshold: float,
     workspace_roots: tuple[Path, ...],
@@ -3996,9 +3759,6 @@ def _run_classic_cli(
         ("--login", login_service is not None),
         ("--logout", logout_service is not None),
         ("--completion", completion is not None),
-        ("--serve", serve),
-        ("--install-service", install_service),
-        ("--uninstall-service", uninstall_service),
         ("--reset-config", reset_config),
     ]
     selected_modes = [label for label, enabled in modes if enabled]
@@ -4014,7 +3774,7 @@ def _run_classic_cli(
         ("--name", name is not None),
         ("--yolo/--no-yolo", yolo is not None),
     ]
-    if selected_mode not in (None, "-p/--prompt", "--serve", "--setup"):
+    if selected_mode not in (None, "-p/--prompt", "--setup"):
         incompatible = [label for label, supplied in runtime_overrides if supplied]
         if incompatible:
             raise click.UsageError(f"{', '.join(incompatible)} cannot be used with {selected_mode}")
@@ -4036,8 +3796,6 @@ def _run_classic_cli(
         raise click.UsageError(f"--dry-run has no effect with {selected_mode}")
     if token_stdin and login_service is None:
         raise click.UsageError("--token-stdin requires --login SERVICE")
-    if port is not None and not serve:
-        raise click.UsageError("--port requires --serve")
     if (workspace_roots or lan is not None) and not setup:
         raise click.UsageError("--workspace-root and --lan/--no-lan require --setup")
 
@@ -4048,10 +3806,6 @@ def _run_classic_cli(
 
         click.echo(script(completion))
         return 0
-
-    if install_service or uninstall_service:
-        action = "install" if install_service else "uninstall"
-        return _run_service(action, dry_run, selected_format)
 
     if reset_config:
         return _reset_config(dry_run, selected_format)
@@ -4175,7 +3929,7 @@ def _run_classic_cli(
             return 1
 
     options = RuntimeOptions(
-        mode="serve" if serve else "run" if prompt is not None else "chat",
+        mode="run" if prompt is not None else "chat",
         model=model,
         host=host,
         cwd=cwd,
@@ -4183,7 +3937,6 @@ def _run_classic_cli(
         name=name,
         yolo=yolo,
         prompt=prompt,
-        port=port,
         dry_run=dry_run,
         continue_last=continue_last,
         resume_id=resume_id,
@@ -4192,17 +3945,13 @@ def _run_classic_cli(
         permission_mode=permission_mode,
         append_system_prompt=append_system_prompt,
     )
-    if serve and dry_run:
-        return _serve_preview(options, selected_format)
-    if serve and selected_format == "json":
-        raise click.UsageError("--json requires --dry-run with the long-running gateway")
     if selected_format == "stream-json" and prompt is None:
         raise click.UsageError("--format stream-json needs -p/--prompt")
     if prompt is not None and selected_format == "stream-json":
         return _run_stream_json(options)
     if prompt is not None and selected_format == "json":
         return _run_json(options)
-    if prompt is None and not serve and selected_format == "json":
+    if prompt is None and selected_format == "json":
         raise click.UsageError("interactive mode cannot emit JSON; use -p PROMPT")
     return _run_runtime(options)
 

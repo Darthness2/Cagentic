@@ -2,7 +2,7 @@
 
 Your local personal AI assistant — a terminal companion like Claude or ChatGPT, but powered by [Ollama](https://ollama.com) running on your own machine. Everything stays local.
 
-Cagentic **remembers things about you** across sessions, keeps a persistent reminder list, searches the web, edits files, runs shell commands, and bridges out to external services like Notion, Google Drive, and Slack through MCP (Model Context Protocol) servers. It's the friend who keeps your calendar straight and remembers the small things — and it never sends your data to someone else's cloud.
+Cagentic **remembers things about you** across sessions, keeps a persistent reminder list, searches the web, edits files, runs shell commands, and bridges out to external services like Notion, Google Drive, and Slack through MCP (Model Context Protocol) servers. It's the friend who keeps your calendar straight and remembers the small things. Your chats, memories and files stay on your computer; what does go out, and when, is listed under [Privacy](#privacy).
 
 ## What it can do
 
@@ -17,7 +17,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   reaches a hosted one over Streamable HTTP (JSON or SSE, session id carried for
   you). The protocol revision is negotiated, falling back for older servers.
 - **Controls your browser** — a companion Chrome extension lets Cagentic read pages, open tabs, click links, and fill forms in your actual browser.
-- **Web UI** — `/gateway` starts a local web app: the full assistant in a browser tab, with tool approvals shown right on the page.
+- **Desktop app, and the gateway** — the full assistant in its own window, with tool approvals shown right in the conversation. While it runs (window open or in the tray) it is also the gateway the Chrome extension's side panel and paired phones connect to.
 - **Rich answers in the tab** — the assistant can draw bar/line/pie charts, tables, stat blocks and progress bars in a responsive output workspace instead of dumping an ASCII table into the chat.
 - **Personal OS data** — goals, calendar events, deadlines, a unified inbox and scheduled AI routines are stored locally and available to the assistant as tools (the `life` group). Ask for them in chat; there is no separate dashboard to keep in sync.
 - **Conversations persist** — sessions auto-save to `~/.config/cagentic/sessions/`. `/resume` to come back to one.
@@ -43,7 +43,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   entirely) or declare an MCP server (which is a command Cagentic spawns). Both are
   honoured only from the gitignored `settings.local.json`. Denies work from either.
 - **Multi-provider** — use Ollama locally, or connect OpenAI and Anthropic for cloud models when you need more power.
-- **LAN access** — to reach the web UI from another machine, set `"gateway": {"lan": true, "token": "<secret>"}` in `~/.config/cagentic/config.json` (LAN exposure is off by default; the token is required on every request).
+- **LAN access & phone pairing** — `/token` (in the terminal or the app) turns on LAN mode with your consent and shows a pairing code; the desktop app has to be running, since it is the gateway. LAN exposure is off by default and the token is required on every request.
 
 ## Requirements
 
@@ -102,13 +102,23 @@ changes what Cagentic can do — the core stays at four runtime dependencies.
 
 ## Desktop app
 
-Cagentic also runs as a desktop app: the same interface as the web UI, in its
-own window, with no terminal and no browser tab.
+Cagentic runs as a desktop app as well as in the terminal. The desktop app is
+also **the gateway**: while it is running, window open or in the tray, it serves
+the Chrome extension's side panel, a browser tab at `http://localhost:8700`, and
+(with LAN mode on) paired phones. There is no separate gateway to start.
 
 - **Windows, no Python needed:** download `Cagentic-Setup-<version>.exe` from
   the [releases](https://github.com/Darthness2/Cagentic/releases) (or the
   `cagentic-windows` artifact of the latest *Desktop* workflow run) and run it.
   It installs for your user only, so it never asks for an administrator.
+- **Mac, no Python needed:** download `Cagentic-<version>-mac-apple-silicon.dmg`
+  (M1 or later) or `…-mac-intel.dmg` from the releases, open it and drag
+  Cagentic to Applications. The app isn't signed by Apple yet, so the first
+  time you open it macOS says it can't check it for malware. Click **Done**,
+  open **System Settings → Privacy & Security**, scroll down to the line about
+  Cagentic and click **Open Anyway**, then confirm. That's needed once, not at
+  every update. To use `cagentic` in a terminal, pick **Install terminal
+  command** from the menu-bar icon.
 - **From source, any platform:** `python run.py --desktop`, or
   `pip install "cagentic[desktop]"` and then `cagentic-desktop`.
 
@@ -121,15 +131,36 @@ Closing the window doesn't quit Cagentic: it keeps running in the system tray,
 so routines fire and the Chrome extension stays connected. Open it again from
 the tray icon (or by launching it again), and quit it from the tray menu. The
 same menu has **Start when I sign in**, which launches Cagentic hidden in the
-tray at sign-in; the Windows installer offers it as a checkbox too. On macOS,
-or a Linux desktop without a tray, closing the window quits. If the app won't
-start, its log is `~/.config/cagentic/logs/desktop.log`.
+tray at sign-in; the Windows installer offers it as a checkbox too. On a Mac
+the icon is in the menu bar: closing the window also takes Cagentic out of the
+Dock until you open it again, **Cmd+Q** quits, and the menu item is called
+**Open at Login** (it shows up in System Settings → General → Login Items). On a
+Linux desktop without a tray, closing the window quits. If the app won't start,
+its log is `~/.config/cagentic/logs/desktop.log`.
+
+The installed app updates itself, on Windows and on a Mac. It checks GitHub for a new release
+when it opens and every six hours; when there is one, a card in the corner says
+**Cagentic 0.2.0 is available** with an **Update and restart** button, which
+downloads the installer (on a Mac, the new app), checks it, installs it and
+reopens Cagentic. A Mac app can only replace itself from the Applications folder
+of an account that can write there; otherwise the card links to the download. **Later** hides the card until the next version; Settings →
+Updates and the tray menu both have **Check for updates**. The installer isn't code-signed, so each release
+is signed with the project's own key instead, and the app runs nothing that
+doesn't carry that signature. Releasing is in
+[`packaging/release/README.md`](packaging/release/README.md).
 
 To build the Windows app yourself:
 
 ```bash
-python -m pip install -e ".[desktop]" pyinstaller
+python -m pip install -c packaging/windows/requirements-build.txt -e ".[desktop]" pyinstaller
 python packaging/windows/build.py   # dist/Cagentic/, a portable zip, and the installer if Inno Setup is installed
+```
+
+And the Mac app, on a Mac:
+
+```bash
+python -m pip install -c packaging/windows/requirements-build.txt -e ".[desktop]" pyinstaller
+python packaging/macos/build.py     # dist/Cagentic.app, the .dmg, and the zip in-app updates use
 ```
 
 ## Quickstart
@@ -248,7 +279,7 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | `/mcp` | list configured MCP servers |
 | `/mcp <server>` | list tools on that server |
 | `/browser` | Chrome extension status + setup steps |
-| `/gateway` | start the web UI (`/gateway off` to stop) |
+| `/token` | pair a phone with the desktop app (`/token off` to cancel) |
 
 ### Conversation
 | | |
@@ -340,21 +371,27 @@ Run `/browser` in the REPL any time to check the connection or get the exact fol
 
 Browser tools include `browser_status`, `browser_tabs`, `browser_read`, `browser_open`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_links`, `browser_download`, `browser_eval`, and `browser_close`. The bridge port is configurable (`browser.port` in config, default `8765`); set the matching port in the extension's popup if you change it.
 
-## The web UI — `/gateway`
+## The gateway — the desktop app
 
-`/gateway` starts a local web app — the full Cagentic assistant in a browser tab instead of the terminal. Everything works: tools, notes, reminders, MCP, browser control. It streams responses token-by-token, and when a tool needs approval an **Approve / Always / Deny** prompt appears right in the page.
+The gateway is the desktop app. It starts with the app and keeps running while
+the app sits in the tray, so the extension's side panel and paired phones stay
+connected with the window closed. Turn on **Start when I sign in** in the tray
+menu to have it there from login.
 
-```
-› /gateway
-  · gateway is live — open http://localhost:8700 in your browser.
-› /gateway off       # stop it
-```
+It runs its own conversation (separate from the terminal session) but shares
+your notes, reminders, and connected services. The port is `gateway.port` in
+config (default `8700`), loopback only unless LAN mode is on. If that port is
+busy it tries the next 20; set `gateway.auto_port` to `false` to fail instead.
 
-It runs its own conversation (separate from the terminal session) but shares your notes, reminders, and connected services. The port is `gateway.port` in config (default `8700`). Like everything else, it's bound to localhost only.
+Type `/help` in its composer for its focused command list. Chat saving is
+automatic, and the message **resend**, **edit**, and **delete** controls
+replace `/save` and `/undo`; `/retry` regenerates the latest reply.
 
-Type `/help` in the web composer for its focused command list. Chat saving is automatic, and the message **resend**, **edit**, and **delete** controls replace redundant web-only `/save` and `/undo` commands; `/retry` regenerates the latest reply.
-
-If the configured port is already occupied, Cagentic automatically tries the next 20 ports and prints the URL it selected. Set `gateway.auto_port` to `false` if you prefer startup to fail instead.
+**Pairing a phone:** run `/token` in the terminal or in the app. It asks before
+turning on LAN mode, pins a token so pairings survive restarts, and shows a
+six-digit code that works once, for two minutes. The phone finds the computer
+over mDNS. If `/token` just switched LAN mode on, quit the app from the tray and
+open it again first.
 
 ### Automation
 
@@ -404,83 +441,7 @@ their edit counts, and `/rewind <n>` undoes turn n **and everything after it** �
 files *and* conversation, so the model's history matches what's on disk again.
 It refuses if you've edited a file yourself since Cagentic wrote it.
 
-### Running it as a background service
-
-```bash
-cagentic --install-service     # launchd (macOS) or a systemd user unit (Linux)
-cagentic --uninstall-service
-```
-
-The service runs `cagentic --serve` at every login and restarts if it crashes.
-
-**It also updates itself.** A daemon lives for weeks, so without this it would
-keep serving whatever source it imported at boot — you'd edit a file and the
-background gateway would silently stay on yesterday's code. It watches the
-installed package directory (Python plus the web UI's assets) and re-executes
-itself once the tree settles.
-
-It deliberately will *not* restart:
-
-- while a reply is in flight — your conversation isn't dropped mid-answer;
-- until edits stop landing, so a `git pull` or a save-all doesn't restart into
-  a half-written tree;
-- into code that doesn't compile — a syntax error would otherwise become a
-  crash loop, since the supervisor keeps restarting a process that dies on
-  import. It logs the error and keeps serving the last good code.
-
-Set `gateway.auto_reload` to `false` to turn it off. Restart activity is logged
-to `~/.config/cagentic/logs/cagentic.log`. This applies only to the standalone
-`--serve` daemon; `/gateway` from the REPL shares that process and is never
-re-executed out from under your session.
-
-### Running it in Docker
-
-The same daemon, with the boundary drawn by a container instead of a login
-session — for a home server, a machine you'd rather not put a Python toolchain
-on, or anywhere you want the assistant's shell access bounded by something
-stronger than a user account.
-
-```bash
-docker compose up -d          # builds the image, starts the gateway
-open http://localhost:8700
-```
-
-```bash
-CAGENTIC_MODEL=openai:gpt-4o docker compose up -d
-```
-
-A fresh config volume has no model saved and `--serve` won't start without one,
-so the model is named in `docker-compose.yml` (`CAGENTIC_MODEL` overrides it).
-Ollama is expected on the **host**, not in the container: `OLLAMA_HOST` defaults
-to `http://host.docker.internal:11434`, and the compose file maps that name on
-Linux too.
-
-Two volumes matter. `cagentic-config` is `~/.config/cagentic` — config, API
-keys, sessions, notes, tasks, `state.sqlite3`. Drop it and you rotate the
-gateway token, which unpairs every phone. `cagentic-workspace` is what the
-agent can read and edit; point it at a real project when you want one:
-
-```yaml
-volumes:
-  - ./my-project:/workspace
-```
-
-The port is published to `127.0.0.1` only. Inside the container the gateway
-binds `0.0.0.0` — it has to, to be reachable through a published port — via
-`CAGENTIC_GATEWAY_BIND` (or `gateway.bind`) rather than `gateway.lan`, because
-`lan` *also* relaxes the anti-DNS-rebinding `Host` check and a container has no
-reason to give that up. Every `/api/*` request still needs the secret token. To
-reach it from other machines, publish `8700:8700` **and** pin `gateway.token`
-in the config volume, which is what actually gates the API.
-
-One thing is weaker inside the container: `run_bash` sandboxing. `sandbox-exec`
-is macOS-only and `bwrap` needs user namespaces most runtimes withhold, so
-bubblewrap is deliberately not installed — a present-but-broken sandbox would
-fail every approved command for a reason you can't see. `/doctor` reports the
-backend as `none`, honestly, and the container is the boundary instead.
-
-Auto-reload has nothing to watch here (the package is installed into the image,
-not mounted), so rebuild and `docker compose up -d --build` to update.
+### Personal OS in chat
 
 The gateway is a chat surface, not a dashboard — there are no separate
 workspace pages to keep in sync. Ask for your inbox, calendar, deadlines,
@@ -611,6 +572,33 @@ cagentic --logout openai
 Keys are stored in `~/.config/cagentic/config.json` (chmod 600). In an active
 session, `/login openai`, `/login anthropic`, and `/logout <service>` provide
 the same controls. You can also use `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
+
+## Privacy
+
+Cagentic has no account, no server of its own and no telemetry. Everything it
+keeps — chats, memories, skills, notes, goals, calendar, inbox, tasks and
+settings — is in `~/.config/cagentic/` on your computer, with a rolling copy of
+the last 7 days in `backups/`. On Windows, API keys and connector passwords are
+sealed to your Windows account (DPAPI); on macOS and Linux they are in files
+only your user can read.
+
+Something leaves your computer only in these cases:
+
+| When | What is sent | To |
+|---|---|---|
+| You pick an OpenAI or Anthropic model (or another OpenAI-compatible address) | The conversation, including files and pages the assistant read for it | That provider |
+| The assistant searches the web | The search words | DuckDuckGo (Bing as a fallback) |
+| The assistant opens a page, or you load an image in a reply | An ordinary request for that address | That site |
+| You browse or download models | Your search words; the download itself | Hugging Face, Ollama |
+| The desktop app checks for updates (on start and every 6 hours) | A request for the release list, no identifiers | GitHub |
+| You connect a calendar, email account, GitHub or an MCP server | What that connection needs | The service you connected |
+
+With a local Ollama model and none of the above, nothing leaves the machine.
+
+**Your data, your call.** Settings → Data → *Export everything* saves all of it
+as one JSON file (passwords and keys left out). *Erase all data* removes it from
+this computer and keeps only your settings. Uninstalling on Windows asks whether
+to delete the data folder too.
 
 ## Support & Licensing
 

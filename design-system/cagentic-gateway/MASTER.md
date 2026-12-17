@@ -127,6 +127,11 @@ source when a glyph actually needs it, so seven small files cost less than two l
   Respect reduced motion everywhere.
 - A live status dot carries a soft halo of its own color; a stopped one does not.
 - A toast shows how long it stays with a thin bar along its bottom edge.
+- What the app did ("Now using llama3.2", "Moved to Thesis") is a toast. The
+  conversation holds only what belongs to a turn: a stopped reply, an error.
+- Every control answers a press: small ones dip in scale, full-width rows darken.
+  Menus rise in over 200ms; nothing animates from script, so reduced motion
+  switches all of it off.
 
 ## Cross-surface mapping
 

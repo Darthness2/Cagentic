@@ -156,7 +156,7 @@ def test_the_window_moves_to_the_gateway_once_it_is_up(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop.time, "sleep", lambda s: None)
     app, window = make_app(tmp_path)
     app._run("llama3.2")
-    assert seen["options"].mode == "serve"
+    assert seen["options"].mode == "desktop"
     assert seen["options"].stop_event is app._stop
     assert seen["options"].cwd == Path.home(), "never the install folder a shortcut starts in"
     # IPv4 literal: "localhost" can try ::1 first on Windows and the gateway binds IPv4.
@@ -241,38 +241,34 @@ def test_window_preferences_round_trip():
 # ---------------------------------------------------------------- the cli hook -------------
 
 
-def test_serve_mode_hands_an_embedding_host_the_gateway(tmp_path, monkeypatch):
-    """No terminal parking, no auto-reload, and it ends when the host's stop event is set."""
+def test_desktop_mode_hands_the_window_its_gateway(tmp_path, monkeypatch):
+    """No terminal parking, and it ends when the window's stop event is set."""
     import socket
 
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
     cfg_dir = tmp_path / "config" / "cagentic"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "config.json").write_text(
-        json.dumps({"browser": {"enabled": False}, "gateway": {"auto_reload": True}})
+        json.dumps({"browser": {"enabled": False}, "gateway": {"port": port}})
     )
     (tmp_path / "work").mkdir()
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "work"))
     monkeypatch.setattr(cli, "_list_models_with_retry", lambda client: ["llama3.2"])
-    monkeypatch.setattr(
-        "cagentic.autoreload.GatewayReloader",
-        lambda *a, **k: pytest.fail("an embedded gateway must never auto-reload"),
-    )
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
 
     stop = threading.Event()
     got = {}
 
     def on_gateway(gateway):
         got["port"] = gateway.port
+        got["bind"] = gateway.bind
         stop.set()
 
     options = cli.RuntimeOptions(
-        mode="serve",
+        mode="desktop",
         model="llama3.2",
         cwd=tmp_path / "work",
-        port=port,
         on_gateway=on_gateway,
         stop_event=stop,
     )
@@ -283,6 +279,13 @@ def test_serve_mode_hands_an_embedding_host_the_gateway(tmp_path, monkeypatch):
     assert not worker.is_alive()
     assert result["code"] == 0
     assert got["port"] >= port
+    assert got["bind"] == "127.0.0.1", "loopback unless LAN mode is switched on"
+
+
+def test_desktop_mode_is_refused_without_a_window():
+    """The gateway lives in the desktop app; there is no standalone mode to start it in."""
+    with pytest.raises(ValueError):
+        cli._run_runtime(cli.RuntimeOptions(mode="desktop", model="llama3.2"))
 
 
 # ---------------------------------------------------------------- packaging ----------------

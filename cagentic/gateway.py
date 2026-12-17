@@ -1,13 +1,22 @@
-"""/gateway — a local web app for Cagentic.
+"""The gateway — the desktop app's server, and the way in for everything else.
 
-Starts an HTTP server (default port 8700) that serves a polished chat UI
-and runs the full agent behind it: the same tools, notes, reminders, MCP
-servers, browser control — everything the terminal REPL can do.
+It runs inside the Cagentic desktop app, whether its window is open or it is
+sitting in the tray (`desktop.py`, `desktop_background.py`). There is no
+standalone gateway any more: no `--serve`, no login service, no container, and
+the terminal never hosts one. The desktop app *is* the gateway.
 
-The app has a sidebar of saved chats, a settings panel, and streams each
-turn token-by-token. Rich visual output opens in a responsive workspace.
-Tools that need approval surface an Approve / Deny prompt right in the
-page. Bound to localhost only.
+From that one process it serves:
+
+- the app's own window (pywebview pointed at this server);
+- the Chrome extension's side panel, which frames the same page;
+- phones and other devices on the LAN, opt-in (``gateway.lan``), found over
+  mDNS (`discovery.py`) and paired with a short code (``/token``).
+
+It runs the full agent behind a polished chat UI: the same tools, notes,
+reminders, MCP servers and browser control as the terminal REPL, over the same
+shared AppState. Each turn streams token-by-token, and tools that need approval
+surface an Approve / Deny prompt in the page. Loopback only unless LAN mode is
+switched on, and every /api/* request needs the secret token either way.
 """
 
 from __future__ import annotations
@@ -29,8 +38,10 @@ from urllib.parse import parse_qs, urlparse
 
 from . import (
     command_utils,
+    hardware,
     inbox,
     model_hub,
+    paired_devices,
     permissions,
     personal_os,
     proactive,
@@ -39,6 +50,7 @@ from . import (
     sessions,
 )
 from . import config as _config
+from . import learn as _learn
 from .providers import (
     build_client as _build_client,
 )
@@ -54,12 +66,33 @@ from .providers import (
 )
 from .services.compact import SUMMARY_MARKER, auto_compact
 from .token_count import count_messages
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS
 from .workspaces import WorkspaceError, WorkspacePolicy
 
 if TYPE_CHECKING:
     from .discovery import ServiceAdvertiser
 
 _log = logging.getLogger(__name__)
+
+
+def _sandbox_windows_enabled(config: object) -> bool:
+    from . import sandbox as _sandbox
+
+    return _sandbox.windows_sandbox_enabled(config)
+
+
+def _sandbox_backend(config: object) -> str:
+    from . import sandbox as _sandbox
+
+    return _sandbox.backend(config)
+
+
+# Why network access can't be switched on from the app for now. Shared by the
+# settings page, the web /token and the terminal's /token so they say one thing.
+LAN_PAUSED = (
+    "Pairing over Wi-Fi is paused: those connections aren't encrypted yet, so anyone on "
+    "the same network could read the key. It comes back, encrypted, with the phone app."
+)
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
@@ -100,29 +133,74 @@ def _site_origins(raw: object) -> frozenset[str]:
 
 # The web command catalog is intentionally smaller than the terminal catalog:
 # chat save/delete/resend already have dedicated controls, and terminal-only
-# Terminal-only commands such as /login and /gateway have no honest web equivalent.
+# Terminal-only commands such as /login have no honest web equivalent.
 GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
-    ("help", "", "show web slash commands"),
-    ("new", "[title]", "start a new chat"),
-    ("clear", "", "clear the current chat"),
-    ("retry", "", "regenerate the most recent reply"),
-    ("model", "[name]", "show or switch model"),
-    ("models", "", "list available models"),
-    ("effort", "[low|medium|high]", "set reasoning effort"),
-    ("stream", "[on|off]", "toggle provider token streaming"),
-    ("tools", "", "list active tools"),
-    ("groups", "[enable|disable <name>]", "show or change tool groups"),
-    ("plan", "[on|off]", "toggle read-only plan mode"),
-    ("yolo", "[on|off]", "toggle automatic tool approval"),
-    ("notes", "", "list saved notes"),
-    ("mcp", "[server]", "list MCP servers or one server's tools"),
-    ("name", "[name]", "show or set your name"),
-    ("host", "[url]", "show or change the Ollama host"),
-    ("token", "[off]", "pair a phone with this computer"),
-    ("config", "", "show redacted configuration"),
-    ("set", "<key> <value>", "set a validated config value"),
-    ("diag", "", "show runtime diagnostics"),
+    # The hints are read by people in the app's "/" menu, so they say what a
+    # command does for the user, in sentence case, not what it toggles inside.
+    ("help", "", "Show every command"),
+    ("new", "[title]", "Start a new chat"),
+    ("clear", "", "Clear this chat"),
+    ("retry", "", "Regenerate the last reply"),
+    ("model", "[name]", "Show or switch the model"),
+    ("models", "", "List the models you can use"),
+    ("effort", "[low|medium|high]", "Set how hard the model thinks"),
+    ("stream", "[on|off]", "Show replies as they are written"),
+    ("tools", "", "List the tools that are on"),
+    ("groups", "[enable|disable <name>]", "Turn groups of tools on or off"),
+    ("plan", "[on|off]", "Plan first, without changing anything"),
+    ("yolo", "[on|off]", "Run tools without asking each time"),
+    ("notes", "", "List saved notes"),
+    ("mcp", "[server]", "List connected MCP servers and their tools"),
+    ("name", "[name]", "Show or set your name"),
+    ("host", "[url]", "Show or change the Ollama address"),
+    ("token", "[off]", "Pair a phone with this computer"),
+    ("config", "", "Show the configuration, with secrets hidden"),
+    ("set", "<key> <value>", "Change one configuration value"),
+    ("diag", "", "Show diagnostics for troubleshooting"),
 )
+# Settings > Personalization > Response style. Like the effort dial, it steers a
+# model with no native knob by adding a short section to the system prompt;
+# "default" adds nothing, so an untouched install sends the prompt it always did.
+_MODEL_GROUP_LABELS = (
+    ("local", "On this computer"),
+    ("openai", "OpenAI"),
+    ("anthropic", "Anthropic"),
+)
+_HF_PREFIXES = ("hf.co/", "huggingface.co/")
+
+
+def model_display_name(spec: str) -> tuple[str, str]:
+    """What the picker shows for a model spec: ``(name, owner)``.
+
+    A provider prefix is dropped because the group heading already says it. A Hugging Face tag
+    (`hf.co/<owner>/<repo>-GGUF:<quant>`) is named by its repository, with the owner returned
+    separately: the full tag is too long for a menu row and its quantization is shown as a
+    fact beside the name. Anything that doesn't have that shape is shown as it is spelled.
+    """
+    name = re.sub(r"^(anthropic|openai|ollama):", "", spec or "")
+    for prefix in _HF_PREFIXES:
+        if name.startswith(prefix):
+            parts = name[len(prefix) :].split("/")
+            if len(parts) != 2 or not all(parts):
+                return name, ""
+            repo = parts[1].split(":", 1)[0]
+            repo = re.sub(r"[-_.]gguf$", "", repo, flags=re.IGNORECASE) or repo
+            return repo, parts[0]
+    return name, ""
+
+
+RESPONSE_STYLES = ("default", "concise", "detailed")
+_RESPONSE_STYLE_PROMPTS = {
+    "concise": (
+        "Response style: concise. Lead with the answer. Skip preamble, restating the "
+        "question, and closing summaries. Keep replies as short as the question allows."
+    ),
+    "detailed": (
+        "Response style: detailed. Explain the reasoning behind the answer, include the "
+        "context and examples that help, and give longer answers clear structure."
+    ),
+}
+
 GATEWAY_COMMAND_NAMES = frozenset(name for name, _args, _hint in GATEWAY_COMMANDS)
 _GATEWAY_ARGUMENTS = {name: args for name, args, _hint in GATEWAY_COMMANDS}
 
@@ -130,7 +208,7 @@ _GATEWAY_ARGUMENTS = {name: args for name, args, _hint in GATEWAY_COMMANDS}
 def _gateway_help_text() -> str:
     usages = [f"/{name}{f' {args}' if args else ''}" for name, args, _ in GATEWAY_COMMANDS]
     width = max(len(usage) for usage in usages) + 2
-    lines = ["Web slash commands:"]
+    lines = ["Commands:"]
     for usage, (_name, _args, hint) in zip(usages, GATEWAY_COMMANDS):
         lines.append(f"  {usage:<{width}}{hint}")
     return "\n".join(lines)
@@ -360,6 +438,24 @@ Rules:
 """
 
 
+# Long enough for any real procedure; a runaway file is cut rather than shipped
+# whole to the Settings page on every open.
+_SKILL_STEPS_CHARS = 6000
+
+
+def _skill_steps(path: object) -> str:
+    """The instructions of a skill file, without its front matter."""
+    from . import skills as _skills
+
+    try:
+        text = Path(str(path)).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    _fields, body = _skills.parse_front_matter(text)
+    body = body.strip()
+    return body if len(body) <= _SKILL_STEPS_CHARS else body[:_SKILL_STEPS_CHARS].rstrip() + "\n\n…"
+
+
 class Gateway:
     def __init__(self, agent, config: dict, port: int = 8700) -> None:
         self.agent = agent
@@ -399,6 +495,12 @@ class Gateway:
         self._pair_code: str | None = None
         self._pair_expires_at = 0.0
         self._pair_attempts = 0
+        # Wrong guesses per client address. Five from one address used to close
+        # the window for everyone, so anyone else on the Wi-Fi could burn a
+        # pairing the person had just opened (checklist audit, gap 10). Now an
+        # address is cut off after five and the window survives, up to a total
+        # that still keeps the six-digit space out of reach.
+        self._pair_attempts_by_client: dict[str, int] = {}
         self.advertiser: ServiceAdvertiser | None = None
 
         # Opt-in LAN exposure (config gateway.lan=true): binds all interfaces
@@ -408,17 +510,10 @@ class Gateway:
         raw_lan = gw_cfg.get("lan", False)
         self.lan = raw_lan if isinstance(raw_lan, bool) else False
 
-        # Which interface to listen on, independent of `lan`. A container has
-        # to bind 0.0.0.0 to be reachable at all — the *publish* rule
-        # (`-p 127.0.0.1:8700:8700`) is what keeps it loopback-only — but it is
-        # not on the LAN, so it must keep the anti-rebinding Host check that
-        # `lan` turns off. Conflating the two would silently drop that check
-        # for every containerised gateway. Env first so an image can set it
-        # without pre-seeding the user's config volume.
-        env_bind = os.environ.get("CAGENTIC_GATEWAY_BIND", "").strip()
-        raw_bind = gw_cfg.get("bind")
-        cfg_bind = raw_bind.strip() if isinstance(raw_bind, str) else ""
-        self.bind = env_bind or cfg_bind or ("0.0.0.0" if self.lan else "127.0.0.1")
+        # The interface follows `lan` and nothing else. A separate bind override
+        # existed only for the container image, which is gone; leaving it would
+        # be a way to listen on every interface without the LAN opt-in.
+        self.bind = "0.0.0.0" if self.lan else "127.0.0.1"
 
         # Websites allowed to ask "is Cagentic running here?" (GET /api/presence)
         # from a visitor's browser — the cagentic.app page uses it to hand a
@@ -502,6 +597,10 @@ class Gateway:
         self._user_system_prompt = (
             configured_prompt.strip() if isinstance(configured_prompt, str) else ""
         )
+        configured_style = str(config.get("response_style") or "").strip().lower()
+        self._response_style = (
+            configured_style if configured_style in RESPONSE_STYLES else "default"
+        )
         self._rebuild_suffix()
         # Wire up widget action callback — emits SSE widget events
         self._setup_widget_action()
@@ -523,9 +622,7 @@ class Gateway:
             return False
         # Loopback by default — the gateway exposes the full assistant
         # (shell, files, browser, MCP). LAN binding is an explicit opt-in
-        # (config gateway.lan=true) and keeps the token requirement; a bare
-        # interface override (gateway.bind / CAGENTIC_GATEWAY_BIND, used by the
-        # container image) changes the socket only, not the checks.
+        # (config gateway.lan=true) and keeps the token requirement.
         bind = self.bind
         raw_gw_cfg = self.config.get("gateway")
         gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}
@@ -563,6 +660,7 @@ class Gateway:
         self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
         self.proactive_monitor.start()
+        self._start_backups()
         self._start_advertising()
         return True
 
@@ -594,6 +692,9 @@ class Gateway:
 
     def stop(self) -> None:
         self.proactive_monitor.stop()
+        backup_stop = getattr(self, "_backup_stop", None)
+        if backup_stop is not None:
+            backup_stop.set()
         if self.advertiser is not None:
             try:
                 self.advertiser.stop()
@@ -658,7 +759,9 @@ class Gateway:
                 self._perm_rules[prompt_id] = (rule,)
         # Say which confinement a shell command will actually run under —
         # "approve this command" means something different with the sandbox off.
-        if name in ("run_bash", "bash_async"):
+        if name in ("run_bash", "bash_async") or (
+            name == "powershell" and _sandbox_backend(self.config) == "appcontainer"
+        ):
             from . import sandbox as _sandbox
 
             shell_cfg = self.config.get("shell") if isinstance(self.config, dict) else None
@@ -669,10 +772,21 @@ class Gateway:
                 net = bool(args.get("network")) or (
                     str(shell_cfg.get("network", "deny")).lower() == "allow"
                 )
-                payload["sandbox"] = _sandbox.describe() + (
+                payload["sandbox"] = _sandbox.describe(self.config) + (
                     " · network allowed" if net else " · no network"
                 )
             payload["network"] = bool(args.get("network"))
+        from .permissions import FETCH_TOOLS, NOVEL_FETCH_NOTE
+
+        if name in FETCH_TOOLS:
+            # It only reaches the prompt when the address is new (see
+            # permissions.fetch_is_novel), so say why it is being asked.
+            payload["note"] = NOVEL_FETCH_NOTE
+        # A plain-words name for the prompt's heading ("Run a command"); `tool`
+        # stays as it was, because the extension reads it.
+        from .tool_labels import permission_label
+
+        payload["label"] = permission_label(name)
         emit("permission", payload)
         try:
             with self._perm_cv:
@@ -801,6 +915,9 @@ class Gateway:
         prompt = self._user_system_prompt if system_prompt is None else system_prompt
         if prompt:
             parts.append(prompt)
+        style = _RESPONSE_STYLE_PROMPTS.get(self._response_style)
+        if style:
+            parts.append(style)
         if self.panels_enabled if panels is None else panels:
             parts.append(_HUD_INSTRUCTIONS)
         parts.append(personal_os.system_context())
@@ -1017,13 +1134,13 @@ class Gateway:
     def is_busy(self) -> bool:
         """Is a turn in flight, on the main engine or any saved-session actor?
 
-        Used by the auto-reloader to avoid restarting the daemon out from under
-        a request. Non-blocking and best-effort: a false negative costs at most
-        one dropped reply, and the reloader re-checks every second anyway.
+        What anything that would restart the app (an update, say) should ask
+        first. Non-blocking and best-effort: a false negative costs at most one
+        dropped reply.
         """
         if self._turn_lock.locked() or self._routine_lock.locked():
             return True
-        # A re-exec would kill a model download mid-stream. Ollama keeps the
+        # A restart would kill a model download mid-stream. Ollama keeps the
         # layers, but the user would see their progress bar silently vanish.
         if self.pulls.active():
             return True
@@ -1424,7 +1541,9 @@ class Gateway:
                 model or engine.model, ask, options={"temperature": 0.2}
             )
             lines = _clean(reply.get("content") or "").strip().strip("\"'").splitlines()
-            title = lines[0].strip()[:60] if lines else ""
+            # A model often answers in Markdown even when asked for plain words, and
+            # "**Binary search**" then sat in the sidebar with its asterisks.
+            title = re.sub(r"[*_`#]+", "", lines[0]).strip()[:60] if lines else ""
         except Exception:
             _log.warning("autotitle: model call failed, falling back", exc_info=True)
             title = ""
@@ -1493,6 +1612,10 @@ class Gateway:
             sessions.save(data)
         # If this is the current chat, apply project config
         if self.session.get("id") == chat_id:
+            # The open chat lives in memory, and every list/switch flushes that
+            # copy back to disk (`_save_current`) — so without this the write
+            # above was overwritten at once and filing the open chat did nothing.
+            self.session["project_id"] = project_id
             if proj:
                 self.engine.project_system_prompt = proj.get("system_prompt", "")
                 self.engine.project_context = proj.get("context", "")
@@ -1511,6 +1634,10 @@ class Gateway:
             sessions.save(data)
         # If this is the current chat, clear project config
         if self.session.get("id") == chat_id:
+            # Same in-memory copy as in add_chat_to_project: clear it too, or
+            # the next flush files the chat straight back.
+            if self.session.get("project_id") == project_id:
+                self.session["project_id"] = ""
             self.engine.project_system_prompt = ""
             self.engine.project_context = ""
             self.engine.refresh_system_prompt()
@@ -1600,6 +1727,10 @@ class Gateway:
             "gateway_port": gateway_port,
             "gateway_auto_start": command_utils.boolean_value(gw_cfg.get("auto_start", True), True),
             "panels": self.panels_enabled,
+            # The Windows AppContainer is opt-in (appcontainer.py says why); the
+            # row only shows where it exists.
+            "windows_sandbox": _sandbox_windows_enabled(self.config),
+            "windows_sandbox_available": os.name == "nt",
             "proactive_enabled": command_utils.boolean_value(
                 proactive_cfg.get("enabled", True), True
             ),
@@ -1607,7 +1738,103 @@ class Gateway:
                 proactive_cfg.get("desktop_notifications", True), True
             ),
             "system_prompt": self._user_system_prompt or "",
+            "response_style": self._response_style,
+            "effort": getattr(self.agent.state, "effort", "medium"),
+            "tool_groups": self._tool_group_settings(),
+            "memory_enabled": "memory"
+            in set(
+                self.agent.state.tool_groups
+                if self.agent.state.tool_groups is not None
+                else DEFAULT_GROUPS
+            ),
+            "memory_learn": _learn.enabled(self.config),
+            "providers": self._provider_settings(all_provider_models),
+            "lan": command_utils.boolean_value(gw_cfg.get("lan", False), False),
+            "lan_active": self.lan,
+            "lan_url": self.lan_url() if self.lan else "",
+            "workspace": str(self.agent.state.workspace),
+            "version": __import__("cagentic").__version__,
         }
+
+    # The settings page shows the tool groups by what they let the assistant do,
+    # not by their internal names. A group missing from this table still appears
+    # (under its own name), so adding one to TOOL_GROUPS cannot hide it.
+    _TOOL_GROUP_LABELS: dict[str, tuple[str, str]] = {
+        "files": ("Files", "Read, search and edit files in the workspace"),
+        "web": ("Web", "Search the web and fetch pages"),
+        "shell": ("Shell", "Run commands, each one confined to the workspace"),
+        "coding": ("Coding", "Code-aware edits, diffs and project checks"),
+        "git": ("Git", "Status, diffs, commits and branches"),
+        "github": ("GitHub", "Issues, pull requests and repository files"),
+        "workspace": ("Workspaces", "Switch folders and work in isolated copies"),
+        "tasks": ("Tasks", "Keep a task list for longer jobs"),
+        "planning": ("Planning", "Draft a plan before acting"),
+        "subagent": ("Sub-agents", "Hand part of a job to a helper"),
+        "teams": ("Teams", "Long-lived teammates with their own inbox"),
+        "memory": ("Memory", "Remember things about you between chats"),
+        "notes": ("Notes", "Save and search notes and past chats"),
+        "reminders": ("Reminders", "Set and manage reminders"),
+        "life": ("Goals and calendar", "Goals, deadlines and calendar events"),
+        "browser": ("Browser", "See and act in Chrome through the extension"),
+        "mcp": ("MCP servers", "Tools from the MCP servers you configured"),
+        "interaction": ("Questions", "Ask you a question when a choice is yours"),
+        "widgets": ("Charts and tables", "Draw charts, tables and cards in replies"),
+        "system": ("System", "Time, diagnostics and environment facts"),
+    }
+
+    def _tool_group_settings(self) -> list[dict]:
+        active = (
+            self.agent.state.tool_groups
+            if self.agent.state.tool_groups is not None
+            else DEFAULT_GROUPS
+        )
+        groups = []
+        for name, names in TOOL_GROUPS.items():
+            label, hint = self._TOOL_GROUP_LABELS.get(name, (name.capitalize(), ""))
+            groups.append(
+                {
+                    "name": name,
+                    "label": label,
+                    "hint": hint,
+                    "tools": len(names),
+                    "enabled": name in active,
+                }
+            )
+        return groups
+
+    @staticmethod
+    def _key_hint(key: object) -> str:
+        """The last four characters, so a saved key can be recognised without being shown."""
+        text = key.strip() if isinstance(key, str) else ""
+        return text[-4:] if len(text) >= 12 else ""
+
+    def _provider_settings(self, models: dict[str, list[str]]) -> dict:
+        """What the settings page needs to know about each provider. Never the key itself."""
+        cfg = self.config
+        out: dict[str, dict] = {
+            "ollama": {
+                "host": os.environ.get("OLLAMA_HOST") or str(cfg.get("host") or ""),
+                "host_from_env": bool(os.environ.get("OLLAMA_HOST")),
+                "models": len(models.get("ollama") or []),
+            }
+        }
+        for provider, env in (("openai", "OPENAI_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY")):
+            env_key = os.environ.get(env)
+            saved = _config.get_value(cfg, f"providers.{provider}.api_key")
+            key = env_key or saved
+            out[provider] = {
+                "configured": bool(isinstance(key, str) and key.strip()),
+                "key_hint": self._key_hint(key),
+                "from_env": bool(env_key),
+                "models": len(models.get(provider) or []),
+            }
+        base_url = _config.get_value(cfg, "providers.openai.base_url", "")
+        out["openai"]["base_url"] = (
+            base_url
+            if isinstance(base_url, str) and base_url.strip()
+            else "https://api.openai.com/v1"
+        )
+        return out
 
     # -- model browser --------------------------------------------------------
 
@@ -1651,20 +1878,96 @@ class Gateway:
         models.sort(key=lambda x: x["modified"], reverse=True)
         return {"available": True, "models": models, "active": self._model_spec}
 
+    def model_catalog(self) -> dict:
+        """Every model that can be switched to, grouped by where it runs, for the picker.
+
+        Unlike `installed_models` this never fails as a whole: Ollama being down only empties
+        the facts about local models (and says so in `local_available`), because the cloud
+        models and the one in use still have to be choosable.
+        """
+        from .ollama_client import OllamaError
+
+        listed = _all_models(self.config, cached_only=True)
+        facts: dict[str, dict] = {}
+        local_available = True
+        try:
+            for m in _build_client(self.config, "ollama").list_models_detailed():
+                raw_details = m.get("details")
+                details: dict = raw_details if isinstance(raw_details, dict) else {}
+                facts[str(m.get("name"))] = {
+                    "size": int(m.get("size") or 0),
+                    "params": details.get("parameter_size") or "",
+                    "quant": details.get("quantization_level") or "",
+                }
+        except (OllamaError, RuntimeError, OSError):
+            local_available = False
+
+        specs: dict[str, list[str]] = {
+            "local": list(dict.fromkeys([*(listed.get("ollama") or []), *facts])),
+            "openai": list(listed.get("openai") or []),
+            "anthropic": list(listed.get("anthropic") or []),
+        }
+        current = self._model_spec
+        if current and not any(current in group for group in specs.values()):
+            # The model in use always has a row, or the menu would show nothing ticked.
+            prefix = current.split(":", 1)[0]
+            specs[prefix if prefix in ("openai", "anthropic") else "local"].insert(0, current)
+
+        groups = []
+        for group_id, label in _MODEL_GROUP_LABELS:
+            rows = []
+            for spec in specs[group_id]:
+                name, owner = model_display_name(spec)
+                bare = re.sub(r"^ollama:", "", spec)
+                rows.append(
+                    {
+                        "spec": spec,
+                        "name": name,
+                        "owner": owner,
+                        "source": "huggingface"
+                        if bare.startswith(_HF_PREFIXES)
+                        else group_id
+                        if group_id != "local"
+                        else "ollama",
+                        **facts.get(bare, {"size": 0, "params": "", "quant": ""}),
+                    }
+                )
+            if rows:
+                groups.append({"id": group_id, "label": label, "models": rows})
+        return {
+            "active": current,
+            "effort": self.agent.state.effort or "",
+            "local_available": local_available,
+            "groups": groups,
+        }
+
+    def model_recommendations(self) -> dict:
+        """This machine and the library models picked for it, for the browser's first tab."""
+        hw = hardware.detect()
+        return {"hardware": hardware.describe(hw), "picks": model_hub.recommend(hw)}
+
     def hub_search(self, query: str, sort: str) -> dict:
         try:
-            return {"results": model_hub.search_hf(query, sort)}
+            # Twice the rows that are shown: re-uploads of one model fold into a single entry,
+            # and a page of thirty must not shrink to a handful because of it.
+            found = model_hub.search_hf(query, sort, limit=60)
+            return {"results": model_hub.group_repos(found)[:30]}
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}
 
     def hub_files(self, repo: str) -> dict:
         try:
-            return model_hub.hf_files(repo)
+            return model_hub.fit_quants(model_hub.hf_files(repo), hardware.detect())
         except model_hub.HubError as exc:
             return {"error": str(exc), "quants": []}
 
     def library_search(self, query: str) -> dict:
-        return {"results": model_hub.search_library(query)}
+        hw = hardware.detect()
+        results = []
+        for entry in model_hub.search_library(query):
+            fits, best = model_hub.library_fits(entry, hw)
+            results.append({**entry, "fits": fits, "best": best})
+        return {"results": results}
 
     def start_pull(self, model: str, label: str = "") -> tuple[dict, int]:
         try:
@@ -1690,8 +1993,30 @@ class Gateway:
 
     # -- pairing ------------------------------------------------------------
 
+    BACKUP_CHECK_SECONDS = 6 * 3600
+
+    def _start_backups(self) -> None:
+        """Daily database copies while the app runs (storage.maybe_backup).
+
+        Its own thread rather than the proactive monitor's, because the monitor
+        can be switched off and backups shouldn't go with it. Checks every few
+        hours; the copy itself happens at most once a day.
+        """
+        from . import storage as _storage
+
+        stop = threading.Event()
+        self._backup_stop = stop
+
+        def run() -> None:
+            while not stop.is_set():
+                _storage.maybe_backup()
+                stop.wait(self.BACKUP_CHECK_SECONDS)
+
+        threading.Thread(target=run, name="cagentic-backup", daemon=True).start()
+
     PAIR_WINDOW_SECONDS = 120
     PAIR_MAX_ATTEMPTS = 5
+    PAIR_MAX_TOTAL_ATTEMPTS = 20
 
     def begin_pairing(self) -> dict:
         """Open a short window in which a device can trade a code for the token.
@@ -1704,6 +2029,7 @@ class Gateway:
             self._pair_code = code
             self._pair_expires_at = time.monotonic() + self.PAIR_WINDOW_SECONDS
             self._pair_attempts = 0
+            self._pair_attempts_by_client = {}
         return {
             "code": code,
             "expires_in": self.PAIR_WINDOW_SECONDS,
@@ -1717,6 +2043,7 @@ class Gateway:
             self._pair_code = None
             self._pair_expires_at = 0.0
             self._pair_attempts = 0
+            self._pair_attempts_by_client = {}
 
     def pairing_status(self) -> dict:
         """Whether a window is open, and how much of it is left."""
@@ -1728,56 +2055,82 @@ class Gateway:
                 "open": True,
                 "code": self._pair_code,
                 "expires_in": int(remaining),
-                "attempts_left": self.PAIR_MAX_ATTEMPTS - self._pair_attempts,
+                "attempts_left": max(0, self.PAIR_MAX_TOTAL_ATTEMPTS - self._pair_attempts),
             }
 
-    def redeem_pairing_code(self, supplied: str) -> tuple[dict, int]:
-        """Trade a correct code for the gateway token.
+    def redeem_pairing_code(
+        self, supplied: str, client: str = "", device_name: str = ""
+    ) -> tuple[dict, int]:
+        """Trade a correct code for a token of the device's own.
 
         The comparison is constant-time and the window is destroyed on the first
         success, so a code is worth exactly one device. Wrong guesses are
-        counted, not merely rejected: five closes the window rather than letting
-        a caller walk the six-digit space.
+        counted, not merely rejected: five from one address cuts that address
+        off, and PAIR_MAX_TOTAL_ATTEMPTS from everyone closes the window, so
+        nobody gets to walk the six-digit space.
+
+        The token handed over is the device's own (paired_devices), not the
+        gateway's, so one device can be removed without touching the others.
         """
         supplied = "".join(ch for ch in str(supplied) if ch.isdigit())
+        client = str(client or "")
         with self._pair_lock:
             expired = self._pair_code is None or time.monotonic() > self._pair_expires_at
             if expired:
                 self._pair_code = None
                 return {"error": "no pairing is in progress; run /token on the computer"}, 409
+            if self._pair_attempts_by_client.get(client, 0) >= self.PAIR_MAX_ATTEMPTS:
+                return {"error": "too many attempts; run /token on the computer again"}, 429
             self._pair_attempts += 1
-            if self._pair_attempts > self.PAIR_MAX_ATTEMPTS:
+            tries = self._pair_attempts_by_client.get(client, 0) + 1
+            self._pair_attempts_by_client[client] = tries
+            if self._pair_attempts > self.PAIR_MAX_TOTAL_ATTEMPTS:
                 self._pair_code = None
                 return {"error": "too many attempts; run /token on the computer again"}, 429
             if not secrets.compare_digest(supplied, str(self._pair_code)):
-                remaining = self.PAIR_MAX_ATTEMPTS - self._pair_attempts
+                remaining = self.PAIR_MAX_ATTEMPTS - tries
                 _log.warning("rejected an incorrect pairing code")
                 return {"error": f"that code is not right ({remaining} tries left)"}, 403
             self._pair_code = None
             self._pair_expires_at = 0.0
+        token, device = paired_devices.pair(device_name)
         _log.info("paired a new device")
         return {
-            "token": self.token,
+            "token": token,
+            "device_id": device["id"],
             "name": self.advertised_name(),
             "version": __import__("cagentic").__version__,
         }, 200
 
-    @staticmethod
-    def open_pairing_on_running_gateway(port: int, token: str) -> tuple[dict | None, str | None]:
-        """Ask an already-running gateway to open a pairing window.
+    def list_devices(self) -> dict:
+        return {"devices": paired_devices.list_devices()}
 
-        The gateway usually runs as a background service, in its own process. A
-        second one started here would advertise a different port and hand out a
-        different token, so the phone could pair with an instance that dies when
-        this terminal does. Talking to the one that is already there avoids that
-        entirely — when its token matches the pinned one.
+    def remove_device(self, body: dict) -> dict:
+        """Unpair one device, or every device with {"all": true}."""
+        if body.get("all") is True:
+            removed = paired_devices.remove_all()
+        else:
+            removed = 1 if paired_devices.remove(str(body.get("id") or "")) else 0
+        return {"removed": removed, "devices": paired_devices.list_devices()}
+
+    @staticmethod
+    def open_pairing_on_running_gateway(
+        port: int, token: str, path: str = "/api/pair/open"
+    ) -> tuple[dict | None, str | None]:
+        """Ask the running desktop app (the gateway) to open a pairing window.
+
+        This is how the terminal's /token works: the gateway lives in the
+        desktop app's process, so the terminal talks to it rather than starting
+        a second one that would advertise another port with another token and
+        die with the terminal. Only works when its token matches the pinned one.
+        `path` is ``/api/pair/cancel`` to close the window instead.
         """
         import json as _json
         import urllib.error
         import urllib.request
 
         request = urllib.request.Request(
-            f"http://127.0.0.1:{int(port)}/api/pair/open",
+            f"http://127.0.0.1:{int(port)}{path}",
             data=b"{}",
             headers={"Content-Type": "application/json", "X-Cagentic-Token": str(token)},
             method="POST",
@@ -1872,6 +2225,13 @@ class Gateway:
             enabled = incoming_bool("gateway_auto_start")
             if enabled is not None:
                 _config.set_value(cfg, "gateway.auto_start", enabled)
+        if "windows_sandbox" in data:
+            enabled = incoming_bool("windows_sandbox")
+            if enabled is not None:
+                # Read on every command, so it applies to the next one; no restart.
+                _config.set_value(
+                    cfg, "shell.windows_sandbox", "appcontainer" if enabled else "off"
+                )
         if "panels" in data:
             enabled = incoming_bool("panels")
             if enabled is not None:
@@ -1897,6 +2257,80 @@ class Gateway:
             self._user_system_prompt = str(data["system_prompt"]).strip()
             self._rebuild_suffix()
             cfg["system_prompt"] = self._user_system_prompt
+        if "response_style" in data:
+            style = str(data.get("response_style") or "").strip().lower()
+            if style in RESPONSE_STYLES:
+                self._response_style = style
+                cfg["response_style"] = style
+                self._rebuild_suffix()
+            else:
+                errors.append(f"response_style must be one of {', '.join(RESPONSE_STYLES)}")
+        if "effort" in data:
+            result = self.set_effort(str(data.get("effort") or ""))
+            if result.get("error"):
+                errors.append(str(result["error"]))
+        if "memory_enabled" in data:
+            enabled = incoming_bool("memory_enabled")
+            if enabled is not None:
+                # Memory is a tool group: off means no tool, no prompt section
+                # and no learning pass, in one switch.
+                error = self._update_tool_groups({"memory": enabled})
+                if error:
+                    errors.append(error)
+        if "memory_learn" in data:
+            enabled = incoming_bool("memory_learn")
+            if enabled is not None:
+                _config.set_value(cfg, "memory.learn", enabled)
+        if "tool_groups" in data:
+            error = self._update_tool_groups(data["tool_groups"])
+            if error:
+                errors.append(error)
+        if "lan" in data:
+            enabled = incoming_bool("lan")
+            if enabled:
+                # Connections over the network are plain HTTP, so the token can be
+                # read by anyone on the same Wi-Fi (checklist audit, gap 3). The
+                # page no longer offers to turn it on; it comes back with
+                # encryption, alongside the phone app. Turning it off still works.
+                errors.append(LAN_PAUSED)
+            elif enabled is not None:
+                # Read once, when the gateway binds: the page says it applies after a restart.
+                _config.set_value(cfg, "gateway.lan", enabled)
+        providers_changed = False
+        if "ollama_host" in data:
+            error = self._update_ollama_host(data["ollama_host"])
+            if error:
+                errors.append(error)
+            else:
+                providers_changed = True
+        for provider in ("openai", "anthropic"):
+            field = f"{provider}_api_key"
+            if field not in data:
+                continue
+            raw_key = data[field]
+            if raw_key is not None and not isinstance(raw_key, str):
+                errors.append(f"{field} must be text")
+                continue
+            # Empty removes the saved key. The key is stored and never sent back.
+            key = (raw_key or "").strip() or None
+            if key and (len(key) > 512 or any(ch.isspace() for ch in key)):
+                errors.append("That doesn't look like an API key.")
+                continue
+            _config.set_value(cfg, f"providers.{provider}.api_key", key)
+            providers_changed = True
+        if "openai_base_url" in data:
+            base_url = str(data.get("openai_base_url") or "").strip()
+            if not base_url:
+                base_url = "https://api.openai.com/v1"
+            if urlparse(base_url).scheme in ("http", "https") and urlparse(base_url).netloc:
+                _config.set_value(cfg, "providers.openai.base_url", base_url.rstrip("/"))
+                providers_changed = True
+            else:
+                errors.append("The OpenAI base URL must start with http:// or https://")
+        if providers_changed:
+            # Ask every provider again, so a new key's models are in the picker by
+            # the time this request returns rather than a minute later.
+            self._refresh_model_list()
         try:
             _config.save(cfg)
         except Exception:
@@ -1905,6 +2339,320 @@ class Gateway:
         if errors:
             result["error"] = "; ".join(errors)
         return result
+
+    # ------------------------------------------------------------- memory ----
+
+    def memory_overview(self) -> dict:
+        """Everything Settings > Personalization shows about memory and learned skills."""
+        from . import memory as _memory
+        from . import skills as _skills
+
+        items = _memory.list_memories(everything=True)
+        return {
+            "memories": [
+                {
+                    "id": m.id,
+                    "text": m.text,
+                    "kind": m.kind,
+                    "kind_label": _memory.KINDS.get(m.kind, m.kind),
+                    "folder": m.scope,
+                    "source": m.source,
+                    "updated_at": m.updated_at,
+                }
+                for m in items
+            ],
+            "skills": [
+                {
+                    "name": sk.name,
+                    "description": sk.description,
+                    "updated": sk.updated,
+                    "path": str(sk.path),
+                    # The steps themselves, so Settings can show what Cagentic
+                    # wrote instead of only a name: a skill you can't read is a
+                    # skill you can't judge.
+                    "steps": _skill_steps(sk.path),
+                }
+                for sk in _skills.learned_skills()
+            ],
+        }
+
+    def memory_forget(self, data: dict) -> dict:
+        from . import memory as _memory
+
+        if data.get("all") is True:
+            count = _memory.forget_all()
+            self._refresh_shared_prompts()
+            return {"ok": True, "forgotten": count, **self.memory_overview()}
+        gone = _memory.forget(str(data.get("id") or ""))
+        if gone is None:
+            return {"error": "That memory no longer exists."}
+        self._refresh_shared_prompts()
+        return {"ok": True, "forgotten": 1, **self.memory_overview()}
+
+    def memory_restore(self, data: dict) -> dict:
+        """Put back a memory just forgotten from Settings (the toast's Undo).
+
+        Forgetting has no confirmation, the way it doesn't in other assistants,
+        so it needs a way back. The memory returns with a new id; its text,
+        kind, folder and source are what Settings was showing a moment ago.
+        """
+        from . import memory as _memory
+
+        try:
+            _memory.remember(
+                str(data.get("text") or ""),
+                str(data.get("kind") or "about"),
+                workspace=str(data.get("folder") or "") or None,
+                source=str(data.get("source") or "told"),
+            )
+        except _memory.MemoryRefused as exc:
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
+
+    def memory_update(self, data: dict) -> dict:
+        from . import memory as _memory
+
+        try:
+            _memory.update(str(data.get("id") or ""), str(data.get("text") or ""))
+        except _memory.MemoryRefused as exc:
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
+
+    def skill_delete(self, data: dict) -> dict:
+        from . import skills as _skills
+
+        name = str(data.get("name") or "")
+        # Settings only lists skills Cagentic wrote; refuse anything else here too.
+        if name not in {sk.name for sk in _skills.learned_skills()}:
+            return {"error": "Only skills Cagentic wrote can be removed here."}
+        try:
+            _skills.delete_skill(name)
+        except _skills.SkillRefused as exc:
+            return {"error": str(exc)}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
+
+    def _update_tool_groups(self, changes: object) -> str | None:
+        """Turn tool groups on or off from the settings page: ``{name: bool}``."""
+        if not isinstance(changes, dict):
+            return "tool_groups must map a group name to true or false"
+        state = self.agent.state
+        groups = set(state.tool_groups if state.tool_groups is not None else DEFAULT_GROUPS)
+        for name, enabled in changes.items():
+            if name not in TOOL_GROUPS or not isinstance(enabled, bool):
+                return f"unknown tool group '{name}'"
+            if enabled:
+                groups.add(name)
+            else:
+                groups.discard(name)
+        state.update(tool_groups=groups)
+        _config.set_value(self.config, "tool_groups", sorted(groups))
+        self._refresh_shared_prompts()
+        return None
+
+    def _update_ollama_host(self, raw: object) -> str | None:
+        """Point Cagentic at another Ollama. Applies to the running client when one is in use."""
+        from .ollama_client import OllamaClient
+
+        host = str(raw or "").strip() or "http://localhost:11434"
+        if "://" not in host:
+            host = "http://" + host
+        parsed = urlparse(host)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return "The Ollama address must look like http://localhost:11434"
+        if os.environ.get("OLLAMA_HOST"):
+            return "OLLAMA_HOST is set in the environment and overrides this setting."
+        self.config["host"] = host.rstrip("/")
+        for client in {id(c): c for c in (self.agent.client, self.engine.client)}.values():
+            if isinstance(client, OllamaClient):
+                try:
+                    client.host = host
+                    self.config["host"] = client.host
+                except Exception as exc:
+                    return f"That address couldn't be used: {exc}"
+        return None
+
+    def delete_all_chats(self) -> dict:
+        """Delete every saved chat and start a fresh one. There is no undo."""
+        locked = self._interrupt_turn()
+        if not locked:
+            return {"error": "Cagentic is still working on the previous message."}
+        try:
+            with self._actors_lock:
+                if any(actor["lock"].locked() for actor in self._actors.values()):
+                    return {"error": "a chat is busy in another request"}
+                self._actors.clear()
+            # Detach the chat on screen first, or the save that precedes opening a
+            # new one would write it straight back (the same trap delete_chat avoids).
+            self._detach_current_session()
+            removed = 0
+            for entry in sessions.list_all():
+                chat_id = entry["id"]
+                if sessions.delete(chat_id):
+                    removed += 1
+                for proj in projects.list_all():
+                    if chat_id in proj.get("chats", []):
+                        projects.remove_chat(proj["id"], chat_id)
+            self._new_chat_unlocked()
+            return {
+                "removed": removed,
+                "chats": self.list_chats(),
+                "current": self.current_chat(),
+                "projects": self.list_projects(),
+            }
+        finally:
+            self._turn_lock.release()
+
+    def export_chats(self) -> dict:
+        """Every saved chat as one JSON document, for the settings page's export."""
+        self._save_current()
+        chats = []
+        for entry in sessions.list_all():
+            session = sessions.load(entry["id"])
+            if not session:
+                continue
+            chats.append(
+                {
+                    "id": session.get("id"),
+                    "title": session.get("title"),
+                    "model": session.get("model"),
+                    "created_at": session.get("created_at"),
+                    "updated_at": session.get("updated_at"),
+                    "project": session.get("project"),
+                    "messages": [
+                        {"role": m.get("role"), "content": m.get("content")}
+                        for m in session.get("messages") or []
+                        if m.get("role") in ("user", "assistant") and m.get("content")
+                    ],
+                }
+            )
+        return {
+            "app": "Cagentic",
+            "version": __import__("cagentic").__version__,
+            "exported_at": int(time.time()),
+            "chats": chats,
+        }
+
+    # Namespaces that are credentials, not the person's data: an export is a file
+    # people email to themselves and drop into cloud folders.
+    _EXPORT_SKIP = frozenset({paired_devices.NAMESPACE})
+
+    def export_everything(self) -> dict:
+        """The whole local store as one document (Settings > Data > Export everything).
+
+        "Export chats" covered conversations only; memories, goals, calendar,
+        inbox, tasks and notes had no way out but copying the database (audit
+        gap 7). Every secret-named field is dropped, so the file carries no
+        passwords or keys, and settings come with their secrets masked.
+        """
+        from . import notes as _notes
+        from . import storage as _storage
+
+        self._save_current()
+
+        def scrub(value):
+            if isinstance(value, dict):
+                return {k: scrub(v) for k, v in value.items() if not _config.is_secret_key(str(k))}
+            if isinstance(value, list):
+                return [scrub(v) for v in value]
+            return value
+
+        notes_out: dict[str, str] = {}
+        try:
+            for path in sorted(_notes.notes_dir(create=False).glob("*.md")):
+                try:
+                    notes_out[path.stem] = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+        except OSError:
+            pass
+        return {
+            "app": "Cagentic",
+            "kind": "everything",
+            "version": __import__("cagentic").__version__,
+            "exported_at": int(time.time()),
+            "store": scrub(_storage.export_all(exclude=self._EXPORT_SKIP)),
+            "notes": notes_out,
+            "settings": _config.redact_secrets(self.config),
+        }
+
+    # Folders and files under the config folder that hold the person's data.
+    # Settings (config.json), the browser bridge key and the desktop app's own
+    # state are kept, so the app still opens set up; the page says so.
+    _ERASE_DIRS = (
+        "sessions",
+        "projects",
+        "tasks",
+        "teams",
+        "notes",
+        "skills",
+        "transcripts",
+        "backups",
+    )
+    _ERASE_FILES = ("reminders.json", "history")
+
+    def erase_all_data(self) -> dict:
+        """Delete every chat, memory, note, skill, task, goal, event, inbox item,
+        routine, paired device and backup on this computer (audit gap 8).
+
+        "Delete all chats" removed chats only, and the uninstaller leaves the
+        folder behind, so there was no one place to start over from.
+        """
+        import shutil
+
+        from . import storage as _storage
+
+        locked = self._interrupt_turn()
+        if not locked:
+            return {"error": "Cagentic is still working on the previous message."}
+        try:
+            with self._actors_lock:
+                if any(actor["lock"].locked() for actor in self._actors.values()):
+                    return {"error": "a chat is busy in another request"}
+                self._actors.clear()
+            self._detach_current_session()
+            root = _config.config_dir()
+            failed: list[str] = []
+            # Files first: the JSON mirrors would otherwise be migrated straight
+            # back into the database the next time something lists them.
+            for name in self._ERASE_DIRS:
+                target = root / name
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+                    if target.exists():
+                        failed.append(name)
+            for name in self._ERASE_FILES:
+                target = root / name
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    failed.append(name)
+            # The log is held open by its handler (and Windows won't unlink an
+            # open file), so empty it in place instead.
+            for log in (root / "logs").glob("*.log*") if (root / "logs").is_dir() else ():
+                try:
+                    with open(log, "w", encoding="utf-8"):
+                        pass
+                except OSError:
+                    failed.append(f"logs/{log.name}")
+            removed = _storage.erase_all()
+            paired_devices.forget_cache()
+            self._new_chat_unlocked()
+            if failed:
+                _log.warning("erase left behind: %s", ", ".join(failed))
+            return {
+                "removed": removed,
+                "left_behind": failed,
+                "chats": self.list_chats(),
+                "current": self.current_chat(),
+                "projects": self.list_projects(),
+            }
+        finally:
+            self._turn_lock.release()
 
     def set_model(self, model: str) -> dict:
         """Switch the active model instantly (used by the header dropdown).
@@ -1982,6 +2730,11 @@ class Gateway:
             "current": self.current_chat(),
             "settings": settings,
             "projects": self.list_projects(),
+            # The composer lists these when "/" is typed, from the same catalogue
+            # _handle_cmd answers to.
+            "commands": [
+                {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
+            ],
             # Collama-compat keys, kept for existing API clients.
             "workspace": str(self.agent.state.workspace),
             "effort": getattr(self.agent.state, "effort", "medium"),
@@ -2343,6 +3096,7 @@ class Gateway:
         should_autotitle = self._needs_autotitle(self.session, self.engine.messages)
         completed = False
         title_job = None
+        partial: list[str] = []
         try:
             # Refresh the user's live goals/calendar context before every turn.
             self._rebuild_suffix()
@@ -2359,6 +3113,11 @@ class Gateway:
                 ):
                     if ev.kind == "done":
                         completed = True
+                    elif ev.kind == "delta":
+                        partial.append(str(ev.data.get("text") or ""))
+                    elif ev.kind in ("assistant", "tool_call"):
+                        # The engine has recorded this text itself.
+                        partial.clear()
                     emit(ev.kind, ev.data)
         except _ClientGone:
             raise
@@ -2372,6 +3131,8 @@ class Gateway:
         finally:
             self._active_emit = None
             self._thread_context.emit = None
+            if not completed:
+                self._keep_stopped_reply("".join(partial))
             try:
                 self._save_current()
             except Exception:
@@ -2393,6 +3154,22 @@ class Gateway:
                 client=client,
                 model=model,
             )
+
+    def _keep_stopped_reply(self, text: str) -> None:
+        """Record what the model had written when the user pressed Stop.
+
+        The engine appends a reply only once its stream completes, so a stopped
+        turn left the user's message with nothing after it: the half-written
+        answer vanished on reload, and the next message sat directly after the
+        first, where context collapse merged the two into one bubble. Only a
+        turn whose last message is still the user's is touched — a turn stopped
+        between a tool call and its result must keep the engine's own pairing.
+        """
+        text = text.strip()
+        messages = self.engine.messages
+        if not text or not messages or messages[-1].get("role") != "user":
+            return
+        messages.append({"role": "assistant", "content": text})
 
     def _session_actor(self, session_id: str) -> dict | None:
         """Build an isolated engine/runtime for a saved-session API actor."""
@@ -2544,7 +3321,7 @@ class Gateway:
         interactive terminal commands do not have safe web equivalents.
         """
         from . import config as _cfg
-        from .tools import DEFAULT_GROUPS, TOOL_GROUPS, _all_tools
+        from .tools import _all_tools
 
         cmd = cmd.lstrip("/").lower()
         arg1 = arg1.strip()
@@ -2847,14 +3624,7 @@ class Gateway:
                 self.cancel_pairing()
                 return {"ok": True, "text": "pairing cancelled."}
             if not self.lan:
-                return {
-                    "ok": False,
-                    "text": (
-                        "this gateway only listens on the computer itself, so a phone cannot "
-                        "reach it. Set gateway.lan to true (or run /token in the terminal, "
-                        "which offers to do it for you) and restart the gateway."
-                    ),
-                }
+                return {"ok": False, "text": LAN_PAUSED}
             pairing = self.begin_pairing()
             minutes = max(1, pairing["expires_in"] // 60)
             return {
@@ -2976,7 +3746,9 @@ class _Handler(BaseHTTPRequestHandler):
         "default-src 'self'; "
         "script-src 'self'; "
         "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: https:; "
+        # blob: is the composer's own preview of an image the user just attached
+        # (URL.createObjectURL). Without it every thumbnail was a broken image.
+        "img-src 'self' data: blob: https:; "
         "connect-src 'self'; "
         "object-src 'none'; "
         "frame-ancestors 'none'"
@@ -3035,10 +3807,16 @@ class _Handler(BaseHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query)
             vals = qs.get("token")
             supplied = vals[0] if vals else None
-        if not supplied or not secrets.compare_digest(str(supplied), str(expected)):
+        if not supplied:
             _log.warning("rejected /api request with missing/invalid token")
             return False
-        return True
+        if secrets.compare_digest(str(supplied), str(expected)):
+            return True
+        # A paired device presents its own token (paired_devices).
+        if paired_devices.token_is_paired(str(supplied)):
+            return True
+        _log.warning("rejected /api request with missing/invalid token")
+        return False
 
     def _deny(self) -> None:
         self._send(b"forbidden", "text/plain", status=403)
@@ -3142,6 +3920,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().bootstrap())
         elif path == "/api/settings":
             self._json(self._gw().get_settings())
+        elif path == "/api/devices":
+            self._json(self._gw().list_devices())
+        elif path == "/api/memory":
+            self._json(self._gw().memory_overview())
+        elif path == "/api/export/everything":
+            self._json(self._gw().export_everything())
+        elif path == "/api/chats/export":
+            self._json(self._gw().export_chats())
         elif path == "/api/projects":
             self._json(self._gw().list_projects())
         elif path == "/api/sessions":
@@ -3153,6 +3939,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(self._gw().browse_workspace((qs.get("path") or [""])[0]))
             except WorkspaceError as exc:
                 self._json({"error": str(exc)}, status=exc.status)
+        elif path == "/api/models/catalog":
+            self._json(self._gw().model_catalog())
+        elif path == "/api/models/recommended":
+            self._json(self._gw().model_recommendations())
         elif path == "/api/models/installed":
             self._json(self._gw().installed_models())
         elif path == "/api/models/pulls":
@@ -3196,7 +3986,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._deny()
                 return
             body = self._body()
-            result, status = self._gw().redeem_pairing_code(str(body.get("code", "")))
+            result, status = self._gw().redeem_pairing_code(
+                str(body.get("code", "")),
+                client=str(self.client_address[0]) if self.client_address else "",
+                device_name=str(body.get("name") or body.get("device") or ""),
+            )
             self._json(result, status=status)
             return
         # Every other POST route lives under /api/* — require auth (token + Host
@@ -3212,6 +4006,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/pair/cancel":
             gw.cancel_pairing()
             self._json({"ok": True})
+            return
+        if path == "/api/devices/remove":
+            self._json(gw.remove_device(self._body()))
             return
         if path == "/api/abort":
             gw.abort_generation()
@@ -3379,6 +4176,24 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/chats/delete":
             self._json(gw.delete_chat(str(self._body().get("id", ""))))
             return
+        if path == "/api/chats/delete-all":
+            # The page confirms first; the flag keeps a stray or replayed POST from
+            # emptying the history.
+            if self._body().get("confirm") is not True:
+                self._json({"error": "confirmation required"}, status=400)
+                return
+            result = gw.delete_all_chats()
+            self._json(result, status=409 if result.get("error") else 200)
+            return
+        if path == "/api/data/erase":
+            # Same guard as delete-all: a stray or replayed POST must not empty
+            # everything.
+            if self._body().get("confirm") is not True:
+                self._json({"error": "confirmation required"}, status=400)
+                return
+            result = gw.erase_all_data()
+            self._json(result, status=409 if result.get("error") else 200)
+            return
         if path == "/api/chats/rename":
             b = self._body()
             self._json(gw.rename_chat(str(b.get("id", "")), str(b.get("title", ""))))
@@ -3388,6 +4203,21 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/settings":
             result = gw.update_settings(self._body())
+            self._json(result, status=400 if result.get("error") else 200)
+            return
+        if path in (
+            "/api/memory/forget",
+            "/api/memory/restore",
+            "/api/memory/update",
+            "/api/skills/delete",
+        ):
+            handler = {
+                "/api/memory/forget": gw.memory_forget,
+                "/api/memory/restore": gw.memory_restore,
+                "/api/memory/update": gw.memory_update,
+                "/api/skills/delete": gw.skill_delete,
+            }[path]
+            result = handler(self._body())
             self._json(result, status=400 if result.get("error") else 200)
             return
         if path == "/api/models/pull":

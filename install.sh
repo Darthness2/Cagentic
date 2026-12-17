@@ -159,13 +159,11 @@ hr
 echo ""
 if [[ "$INSTALL_OLLAMA" == "true" && -n "$MODEL" ]]; then
   echo -e "  Start chatting:   ${BLD}cagentic${NC}"
-  echo -e "  Web interface:    ${BLD}cagentic${NC}  then type  ${BLD}/gateway${NC}"
 else
   echo -e "  Set up OpenAI:         ${BLD}cagentic --login openai${NC}"
   echo -e "  Start with OpenAI:     ${BLD}cagentic -m openai:gpt-4o${NC}"
   echo -e "  Set up Anthropic:      ${BLD}cagentic --login anthropic${NC}"
   echo -e "  Start with Anthropic:  ${BLD}cagentic -m anthropic:claude-opus-4-8${NC}"
-  echo -e "  Web interface:         ${BLD}cagentic${NC}  then type  ${BLD}/gateway${NC}"
 fi
 echo ""
 echo -e "  Switch to a cloud model anytime:"
