@@ -289,7 +289,7 @@ def launch_installer(installer: Path) -> None:
 
 def launch_install(downloaded: Path, update: Update) -> None:
     """Hand the verified download to whatever replaces the app on this platform."""
-    if sys.platform == "darwin":
+    if platform_key().startswith("macos"):
         launch_mac_swap(prepare_mac_bundle(downloaded, update))
     else:
         launch_installer(downloaded)

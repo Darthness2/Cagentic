@@ -190,7 +190,9 @@ def install_app_hooks(on_quit: Callable[[], None], on_reopen: Callable[[], None]
             _log.warning("pywebview's app delegate changed; Cmd+Q will hide the window")
             return False
 
-        @objc.typedSelector(b"Q@:@")
+        # The same encoding pywebview's own method was registered with (PyObjC refuses a
+        # replacement whose signature differs, even NSUInteger "Q" for its "I").
+        @objc.typedSelector(b"I@:@")
         def applicationShouldTerminate_(self: Any, app: Any) -> int:
             # Quit the way the menu bar's Quit does — close the window so pywebview's loop ends
             # and the runtime shuts down in order — and cancel this terminate, which would
