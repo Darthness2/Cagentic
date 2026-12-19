@@ -200,6 +200,9 @@ class PullCancelled(Exception):
     pass
 
 
+PULL_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 15.0, 30.0)
+
+
 def pull_model(
     host: str,
     model: str,
@@ -209,25 +212,60 @@ def pull_model(
     """Download a model through Ollama's /api/pull, reporting combined progress.
 
     Ollama streams one line per layer update; the totals here add the layers up, so the bar
-    describes the whole download rather than restarting at every layer.
+    describes the whole download rather than restarting at every layer. A first-run download
+    is the first thing a new person sees, so it retries what passes on its own (a dropped
+    connection, a damaged piece) the way the model browser does, and fails with
+    `model_hub.explain_pull_error`'s sentence rather than a requests traceback.
     """
-    import requests
+    from .model_hub import explain_pull_error
+    from .ollama_client import OllamaClient
 
+    client = OllamaClient(host)
     layers: dict[str, tuple[int, int]] = {}
     started = time.monotonic()
-    with requests.post(
-        f"{host.rstrip('/')}/api/pull",
-        json={"model": model, "stream": True},
-        stream=True,
-        timeout=(10, 120),
-    ) as response:
-        response.raise_for_status()
-        for line in response.iter_lines():
+    failures = 0
+    while True:
+        before = sum(done for done, _ in layers.values())
+        try:
+            _pull_once(client, model, layers, started, on_progress, cancelled)
+            return
+        except PullCancelled:
+            raise
+        except Exception as exc:
+            if cancelled.is_set():
+                raise PullCancelled() from exc
+            friendly, retryable = explain_pull_error(str(exc) or exc.__class__.__name__)
+            if sum(done for done, _ in layers.values()) > before:
+                failures = 0
+            failures += 1
+            if not retryable or failures > len(PULL_RETRY_DELAYS):
+                raise RuntimeError(friendly) from exc
+            delay = PULL_RETRY_DELAYS[failures - 1]
+            on_progress(
+                {
+                    "status": f"{friendly} Trying again in {delay:g}s…",
+                    "completed": sum(done for done, _ in layers.values()),
+                    "total": sum(size for _, size in layers.values()),
+                    "rate": 0,
+                }
+            )
+            if cancelled.wait(delay):
+                raise PullCancelled() from exc
+
+
+def _pull_once(
+    client: Any,
+    model: str,
+    layers: dict[str, tuple[int, int]],
+    started: float,
+    on_progress: Callable[[dict], None],
+    cancelled: threading.Event,
+) -> None:
+    stream = client.pull_stream(model)
+    try:
+        for event in stream:
             if cancelled.is_set():
                 raise PullCancelled()
-            if not line:
-                continue
-            event = json.loads(line)
             if event.get("error"):
                 raise RuntimeError(str(event["error"]))
             digest = event.get("digest")
@@ -246,7 +284,11 @@ def pull_model(
             )
             if event.get("status") == "success":
                 return
-    raise RuntimeError("the download ended before Ollama reported success")
+    finally:
+        close = getattr(stream, "close", None)
+        if close is not None:
+            close()  # closing the connection is how Ollama is told to stop
+    raise RuntimeError("Ollama closed the download before it finished")
 
 
 # ------------------------------------------------------------------- preferences & theme ----

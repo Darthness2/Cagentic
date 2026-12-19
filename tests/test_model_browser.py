@@ -248,6 +248,9 @@ def test_cancel_stops_the_stream_and_closes_the_connection():
     assert manager.cancel("llama3.2:3b")
     gate.set()
     _wait(manager, "llama3.2:3b", "cancelled")
+    deadline = time.time() + 5
+    while not client.closed and time.time() < deadline:
+        time.sleep(0.01)
     assert client.closed
 
 
@@ -272,6 +275,194 @@ def test_invalid_model_names_are_refused(name):
     manager = model_hub.PullManager(lambda: _FakeClient([]))
     with pytest.raises(ValueError):
         manager.start(name)
+
+
+# ----------------------------------------------- downloads that go wrong --
+# Mete hit errors "for a plethora of reasons" (Dec 2026). What passes on its own
+# is retried; what can't fails at once with a sentence saying what to do.
+
+
+class _Script:
+    """A client factory whose every connection plays the next script: a list of
+    events, or an exception raised before any event."""
+
+    def __init__(self, *scripts):
+        self.scripts = list(scripts)
+        self.connections = 0
+
+    def __call__(self):
+        self.connections += 1
+        script = self.scripts.pop(0) if self.scripts else [{"status": "success"}]
+
+        class _C:
+            def pull_stream(self, model):
+                if isinstance(script, Exception):
+                    raise script
+                for event in script:
+                    if isinstance(event, Exception):
+                        raise event
+                    yield event
+
+        return _C()
+
+
+def _manager(script, **kw):
+    return model_hub.PullManager(script, retry_delays=(0, 0, 0), **kw)
+
+
+def test_a_dropped_connection_is_retried_and_keeps_its_progress():
+    script = _Script(
+        [
+            {"status": "pulling a", "digest": "a", "total": 100, "completed": 40},
+            {
+                "error": "max retries exceeded: read tcp: wsarecv: An existing connection was forcibly closed by the remote host."
+            },
+        ],
+        [
+            {"status": "pulling a", "digest": "a", "total": 100, "completed": 100},
+            {"status": "success"},
+        ],
+    )
+    manager = _manager(script)
+    manager.start("qwen3:8b")
+    entry = _wait(manager, "qwen3:8b", "done")
+    assert script.connections == 2
+    assert (entry["completed"], entry["total"]) == (100, 100)
+
+
+def test_a_permanent_error_is_not_retried():
+    script = _Script(
+        [
+            {
+                "error": "pull model manifest: 412: The model you are attempting to pull requires a newer version of Ollama."
+            }
+        ]
+    )
+    manager = _manager(script)
+    manager.start("gemma9:4b")
+    entry = _wait(manager, "gemma9:4b", "error")
+    assert script.connections == 1
+    assert "newer Ollama" in entry["error"]
+    assert "412" in entry["detail"]  # Ollama's own words stay available
+
+
+def test_retries_give_up_with_a_way_to_continue():
+    script = _Script(*[[{"error": "unexpected EOF"}]] * 10)
+    manager = _manager(script)
+    manager.start("phi4")
+    entry = _wait(manager, "phi4", "error")
+    assert script.connections == 4  # the first try and three retries
+    assert "picks up where it stopped" in entry["error"]
+
+
+def test_progress_refills_the_retry_budget():
+    drops = [
+        [
+            {"status": "pulling a", "digest": "a", "total": 100, "completed": n},
+            {"error": "unexpected EOF"},
+        ]
+        for n in (10, 20, 30, 40, 50, 60)
+    ]
+    script = _Script(*drops, [{"status": "success"}])
+    manager = _manager(script)
+    manager.start("phi4")
+    _wait(manager, "phi4", "done")
+    assert script.connections == 7
+
+
+def test_a_stream_that_ends_without_success_is_not_called_ready():
+    script = _Script(
+        [{"status": "pulling a", "digest": "a", "total": 9, "completed": 3}],
+        [{"status": "success"}],
+    )
+    manager = _manager(script)
+    manager.start("llama3.2")
+    _wait(manager, "llama3.2", "done")
+    assert script.connections == 2
+
+
+def test_an_ollama_that_stopped_is_started_again():
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    started = []
+    script = _Script(OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434"))
+    manager = _manager(script, ensure_ollama=lambda: started.append(1) or True)
+    manager.start("llama3.2")
+    _wait(manager, "llama3.2", "done")
+    assert started == [1]
+
+
+def test_cancel_is_immediate_and_a_resume_is_not_overwritten_by_the_old_worker():
+    gate, gate2 = threading.Event(), threading.Event()
+    first = _FakeClient([{"status": "pulling manifest"}, {"status": "success"}], gate)
+    second = _FakeClient([{"status": "pulling manifest"}, {"status": "success"}], gate2)
+    clients = [first, second]
+    manager = model_hub.PullManager(lambda: clients.pop(0), retry_delays=())
+    manager.start("qwen3:8b")
+    assert manager.cancel("qwen3:8b")
+    assert manager.list()[0]["state"] == "cancelled"  # not "Cancelling…" until Ollama speaks
+    manager.start("qwen3:8b")  # Resume, while the first worker is still blocked
+    gate.set()  # the old worker wakes and winds down
+    deadline = time.time() + 5
+    while not first.closed and time.time() < deadline:
+        time.sleep(0.01)
+    assert first.closed
+    assert manager.list()[0]["state"] == "running"  # the old worker's ending wasn't written
+    gate2.set()
+    _wait(manager, "qwen3:8b", "done")
+
+
+@pytest.mark.parametrize(
+    "message, words, retryable",
+    [
+        ("pull model manifest: file does not exist", "wasn't found", False),
+        (
+            "HTTP 400: The specified repository contains sharded GGUF. Ollama does not support this yet.",
+            "split",
+            False,
+        ),
+        ('pull model manifest: 401: {"error":"Invalid username or password."}', "gated", False),
+        (
+            "write C:\\Users\\m\\.ollama\\models\\blobs\\sha256-1: There is not enough space on the disk.",
+            "disk space",
+            False,
+        ),
+        (
+            'Get "https://registry.ollama.ai/v2/": tls: failed to verify certificate: x509: certificate signed by unknown authority',
+            "certificate",
+            False,
+        ),
+        (
+            "digest mismatch, file must be downloaded again: want sha256:9f403b1, got sha256:aa401c",
+            "damaged",
+            True,
+        ),
+        ("dial tcp: lookup registry.ollama.ai: no such host", "internet", True),
+        ("nothing is listening at http://localhost:11434", "isn't running", True),
+        ("429 Too Many Requests", "busy", True),
+        (
+            "open sha256-x-partial: The process cannot access the file because it is being used by another process.",
+            "antivirus",
+            True,
+        ),
+        (
+            "context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
+            "dropped",
+            True,
+        ),
+    ],
+)
+def test_pull_errors_are_explained(message, words, retryable):
+    text, can_retry = model_hub.explain_pull_error(message)
+    assert words in text
+    assert can_retry is retryable
+
+
+def test_a_digest_that_contains_403_is_not_a_gated_repo():
+    text, _ = model_hub.explain_pull_error(
+        "verifying sha256 digest sha256-9f403b2c failed: unexpected EOF"
+    )
+    assert "gated" not in text
 
 
 # ------------------------------------------------------------ Ollama client --
@@ -310,6 +501,30 @@ def test_pull_stream_yields_events_and_closes(monkeypatch):
         "stream": True,
     }
     assert resp.closed
+
+
+def test_pull_stream_relays_ollamas_own_error_text(monkeypatch):
+    body = '{"error":"pull model manifest: file does not exist"}'
+    monkeypatch.setattr(
+        "cagentic.ollama_client.requests.post", lambda *a, **k: _Resp(status=404, text=body)
+    )
+    with pytest.raises(OllamaError) as err:
+        list(OllamaClient().pull_stream("nope:1b"))
+    assert "file does not exist" in str(err.value)
+    assert "ollama pull" not in str(err.value)  # the chat-side advice made no sense here
+
+
+def test_pull_stream_says_when_nothing_is_listening(monkeypatch):
+    import requests
+
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    def refuse(*a, **k):
+        raise requests.ConnectionError("refused")
+
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", refuse)
+    with pytest.raises(OllamaUnreachableError):
+        list(OllamaClient().pull_stream("qwen3:8b"))
 
 
 def test_delete_model_reports_a_missing_model(monkeypatch):

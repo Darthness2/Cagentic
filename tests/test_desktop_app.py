@@ -189,6 +189,11 @@ def test_pull_progress_adds_up_every_layer(monkeypatch):
     ]
 
     class FakeResponse:
+        status_code = 200
+
+        def close(self):
+            pass
+
         def __enter__(self):
             return self
 
@@ -451,3 +456,38 @@ def test_the_sign_in_command_starts_hidden_and_windowless(monkeypatch, tmp_path)
         bg._windows_command_line(command)
         == r'"C:\Program Files\Cagentic\Cagentic.exe" --background'
     )
+
+
+def test_first_run_download_retries_a_dropped_connection_and_explains_a_dead_end(monkeypatch):
+    """The first download is a new person's first impression: a drop is retried, and
+    a failure is a sentence, not a requests traceback."""
+    from cagentic import ollama_client
+
+    plays = [
+        [
+            {"status": "pulling a", "digest": "a", "total": 10, "completed": 4},
+            {"error": "unexpected EOF"},
+        ],
+        [
+            {"status": "pulling a", "digest": "a", "total": 10, "completed": 10},
+            {"status": "success"},
+        ],
+    ]
+
+    class Client:
+        def __init__(self, host):
+            pass
+
+        def pull_stream(self, model):
+            return iter(plays.pop(0))
+
+    monkeypatch.setattr(ollama_client, "OllamaClient", Client)
+    monkeypatch.setattr(desktop, "PULL_RETRY_DELAYS", (0, 0))
+    updates: list[dict] = []
+    desktop.pull_model("http://127.0.0.1:11434", "llama3.2", updates.append, threading.Event())
+    assert any("Trying again" in u["status"] for u in updates)
+    assert updates[-1]["completed"] == 10
+
+    plays[:] = [[{"error": "pull model manifest: file does not exist"}]]
+    with pytest.raises(RuntimeError, match="wasn't found"):
+        desktop.pull_model("http://127.0.0.1:11434", "nope", updates.append, threading.Event())

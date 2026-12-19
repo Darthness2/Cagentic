@@ -692,23 +692,45 @@ def search_library(query: str = "") -> list[dict]:
 # ----------------------------------------------------------- downloads --
 
 
+class _Interrupted(Exception):
+    """Ollama's stream ended without "success": it closed, crashed or restarted."""
+
+
 class PullManager:
     """Ollama pulls running in the background, with progress the page can poll.
 
     `client_factory` returns an object with `pull_stream(name)` — the real
     OllamaClient in the gateway, a fake in tests. `on_change` runs after a pull
     finishes successfully, so the gateway can refresh its model list.
+
+    Downloads fail for many reasons and most of them pass (Dec 2026: a Windows
+    user hit "a plethora" of errors). A dropped connection, a corrupted piece,
+    a rate limit or an Ollama that restarted for its own update are retried
+    here with growing waits, and Ollama keeps the layers it already has, so a
+    retry continues instead of starting over. The budget refills whenever an
+    attempt moved the bar forward, so a long download on flaky Wi-Fi isn't
+    given up on just because it dropped five times in an hour. What can't pass
+    by waiting (no such model, a gated repo, a full disk, an Ollama too old for
+    the model) fails at once with a sentence saying what to do.
+    `ensure_ollama`, when given, is asked to start Ollama when nothing answers.
     """
 
     _KEEP_FINISHED = 300.0  # seconds a finished entry stays visible
+    RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 15.0, 30.0)
+    MAX_ATTEMPTS = 30  # a ceiling over every refill, so nothing retries forever
 
     def __init__(
         self,
         client_factory: Callable[[], Any],
         on_change: Callable[[], None] | None = None,
+        *,
+        ensure_ollama: Callable[[], bool] | None = None,
+        retry_delays: tuple[float, ...] | None = None,
     ) -> None:
         self._client_factory = client_factory
         self._on_change = on_change
+        self._ensure_ollama = ensure_ollama
+        self._delays = self.RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
         self._lock = threading.Lock()
         self._pulls: dict[str, dict] = {}
         self._cancels: dict[str, threading.Event] = {}
@@ -729,6 +751,8 @@ class PullManager:
                 "completed": 0,
                 "total": 0,
                 "error": "",
+                "detail": "",
+                "attempt": 1,
                 "started": time.time(),
                 "finished": 0.0,
             }
@@ -742,13 +766,22 @@ class PullManager:
         return dict(entry)
 
     def cancel(self, model: str) -> bool:
+        # The entry lands in "cancelled" now rather than when the worker next
+        # hears from Ollama: a stalled connection can stay silent for many
+        # minutes, and "Cancelling…" for that long reads as a hang. The worker
+        # still closes the connection (which is what stops Ollama) when it wakes,
+        # and it can't overwrite a newer entry, because each run owns its event.
         with self._lock:
             event = self._cancels.get(model)
             entry = self._pulls.get(model)
             if not event or not entry or entry["state"] != "running":
                 return False
             event.set()
-            entry["status"] = "Cancelling…"
+            entry.update(
+                state="cancelled",
+                status="Cancelled. Downloading again resumes where it stopped.",
+                finished=time.time(),
+            )
         return True
 
     def dismiss(self, model: str) -> None:
@@ -774,25 +807,93 @@ class PullManager:
         with self._lock:
             return any(e["state"] == "running" for e in self._pulls.values())
 
-    def _update(self, model: str, **changes: Any) -> None:
+    def _update(self, model: str, cancel: threading.Event, **changes: Any) -> None:
         with self._lock:
             entry = self._pulls.get(model)
-            if entry is not None:
-                entry.update(changes)
+            # Only the run that owns this entry may change it: after a cancel and
+            # a quick "Resume", the old worker is still winding down.
+            # A cancelled entry is already final, so it stays as the person left it.
+            if entry is not None and self._cancels.get(model) is cancel:
+                if entry["state"] == "running":
+                    entry.update(changes)
 
     def _run(self, model: str, cancel: threading.Event) -> None:
         # Ollama reports progress per layer (digest). Summing every layer it has
         # mentioned gives one bar that only moves forward, instead of a bar that
-        # refills for each blob.
+        # refills for each blob. It lives across retries for the same reason.
         layers: dict[str, tuple[int, int]] = {}
-        state, error = "done", ""
+        state, error, detail = "done", "", ""
+        failures = 0
+        attempt = 0
+        while True:
+            attempt += 1
+            before = sum(c for c, _ in layers.values())
+            try:
+                state = self._attempt(model, cancel, layers)
+                break
+            except Exception as exc:  # the worker must always land in a final state
+                if cancel.is_set():
+                    state = "cancelled"
+                    break
+                raw = str(exc) or exc.__class__.__name__
+                friendly, retryable = explain_pull_error(raw)
+                unreachable = exc.__class__.__name__ == "OllamaUnreachableError"
+                if sum(c for c, _ in layers.values()) > before:
+                    failures = 0  # it was getting somewhere: a fresh budget
+                failures += 1
+                if not retryable or failures > len(self._delays) or attempt >= self.MAX_ATTEMPTS:
+                    state, error, detail = "error", friendly, raw[:600]
+                    if retryable:
+                        error += " Retry picks up where it stopped."
+                    break
+                if unreachable and self._ensure_ollama is not None:
+                    self._update(model, cancel, status="Starting Ollama…")
+                    try:
+                        self._ensure_ollama()
+                    except Exception:
+                        _log.debug("starting Ollama for a download failed", exc_info=True)
+                delay = self._delays[failures - 1]
+                _log.info("pull of %s failed (%s); retry %d in %ss", model, raw, failures, delay)
+                self._update(
+                    model,
+                    cancel,
+                    attempt=attempt + 1,
+                    status=f"{friendly} Trying again in {delay:g}s…",
+                )
+                if cancel.wait(delay):
+                    state = "cancelled"
+                    break
+                self._update(model, cancel, status="Reconnecting…")
+        final_status = {
+            "done": "Ready to use",
+            "cancelled": "Cancelled. Downloading again resumes where it stopped.",
+            "error": "Download failed",
+        }[state]
+        self._update(
+            model,
+            cancel,
+            state=state,
+            status=final_status,
+            error=error,
+            detail=detail,
+            finished=time.time(),
+        )
+        if state == "done" and self._on_change is not None:
+            try:
+                self._on_change()
+            except Exception:
+                _log.debug("model list refresh after pull failed", exc_info=True)
+
+    def _attempt(
+        self, model: str, cancel: threading.Event, layers: dict[str, tuple[int, int]]
+    ) -> str:
+        """One connection to Ollama: "done" or "cancelled", or an exception."""
         stream = None
         try:
             stream = self._client_factory().pull_stream(model)
             for event in stream:
                 if cancel.is_set():
-                    state = "cancelled"
-                    break
+                    return "cancelled"
                 if event.get("error"):
                     raise RuntimeError(str(event["error"]))
                 status = str(event.get("status") or "")
@@ -805,30 +906,22 @@ class PullManager:
                 completed = sum(c for c, _ in layers.values())
                 total = sum(t for _, t in layers.values())
                 self._update(
-                    model, status=_friendly_status(status), completed=completed, total=total
+                    model, cancel, status=_friendly_status(status), completed=completed, total=total
                 )
-            else:
-                if cancel.is_set():
-                    state = "cancelled"
-        except Exception as exc:  # the worker must always land in a final state
-            state, error = "error", _friendly_error(str(exc) or exc.__class__.__name__)
+                if status == "success":
+                    return "done"
+            if cancel.is_set():
+                return "cancelled"
+            # The stream ending is not success: Ollama closing early (it was
+            # restarted, or crashed) used to be reported as "Ready to use" for a
+            # model that wasn't there.
+            raise _Interrupted("Ollama closed the download before it finished")
         finally:
             if stream is not None and hasattr(stream, "close"):
                 try:
                     stream.close()
                 except Exception:
                     pass
-        final_status = {
-            "done": "Ready to use",
-            "cancelled": "Cancelled. Downloading again resumes where it stopped.",
-            "error": "Download failed",
-        }[state]
-        self._update(model, state=state, status=final_status, error=error, finished=time.time())
-        if state == "done" and self._on_change is not None:
-            try:
-                self._on_change()
-            except Exception:
-                _log.debug("model list refresh after pull failed", exc_info=True)
 
 
 def _friendly_status(status: str) -> str:
@@ -846,14 +939,110 @@ def _friendly_status(status: str) -> str:
     return status[:1].upper() + status[1:] if status else "Working…"
 
 
-def _friendly_error(message: str) -> str:
-    m = message.lower()
-    if "file does not exist" in m or "not found" in m:
-        return "That model or quantization wasn't found. Check the name and try again."
-    if "split" in m or "sharded" in m:
-        return "This quantization is split across several files, which Ollama can't pull from Hugging Face. Pick a smaller one."
-    if "unauthorized" in m or "gated" in m or "401" in m or "403" in m:
-        return "This repository is gated. Accept its licence on Hugging Face and add your Ollama key to your Hugging Face account first."
-    if "no space" in m or "disk" in m:
-        return "There isn't enough disk space for this model."
-    return message[:400]
+def _has(m: str, *needles: str) -> bool:
+    return any(n in m for n in needles)
+
+
+def _code(m: str, *codes: int) -> bool:
+    # Whole numbers only: a blob digest ("sha256-9f403b…") once read as a 403
+    # and was reported as a gated repository.
+    return any(re.search(rf"(?<![\w-]){c}(?![\w-])", m) for c in codes)
+
+
+def explain_pull_error(message: str) -> tuple[str, bool]:
+    """(what to tell the person, whether trying again can help) for a pull error.
+
+    The texts matched are Ollama's own (its registry client, Hugging Face's
+    answers relayed through it, Go's network errors on Windows and Unix) and
+    the client's connection messages.
+    """
+    m = (message or "").lower()
+    # -- won't pass by retrying --
+    if _has(m, "newer version of ollama", "requires a newer version", "update ollama"):
+        return (
+            "This model needs a newer Ollama than the one installed. "
+            "Update Ollama from ollama.com/download, then download it again.",
+            False,
+        )
+    if _has(m, "sharded", "split gguf", "split across"):
+        return (
+            "This quantization is split across several files, which Ollama can't pull "
+            "from Hugging Face. Pick a smaller one.",
+            False,
+        )
+    if _has(m, "not a valid quantization", "invalid quantization", "quantization scheme"):
+        return (
+            "That quantization isn't in this repository. Pick another size from the list.",
+            False,
+        )
+    if _has(m, "not gguf", "compatible with llama.cpp", "no gguf"):
+        return ("This repository has no GGUF file Ollama can use.", False)
+    if _has(m, "gated", "unauthorized", "access to model", "authentication required") or _code(
+        m, 401, 403
+    ):
+        return (
+            "This repository is gated. Accept its licence on Hugging Face and add your "
+            "Ollama key to your Hugging Face account, then try again.",
+            False,
+        )
+    if _has(m, "no space left", "not enough space", "disk full", "disk quota", "insufficient"):
+        return (
+            "There isn't enough disk space for this model. Free some space or delete "
+            "a model you no longer use, then try again.",
+            False,
+        )
+    if _has(m, "x509", "certificate", "unknown authority"):
+        return (
+            "Ollama couldn't verify the download server's certificate. A VPN, proxy or "
+            "antivirus that inspects HTTPS usually causes this: let Ollama through it.",
+            False,
+        )
+    if _has(m, "invalid model name", "invalid reference", "invalid model path"):
+        return ("Ollama doesn't accept that model name.", False)
+    if _has(m, "file does not exist", "manifest unknown", "not found", "no such model") or _code(
+        m, 404
+    ):
+        return ("That model or quantization wasn't found. Check the name and try again.", False)
+    # -- usually passes --
+    if _has(m, "nothing is listening", "connection refused", "actively refused", "10061"):
+        return ("Ollama isn't running.", True)
+    if _has(m, "digest mismatch", "checksum"):
+        return ("A downloaded piece was damaged.", True)
+    if _has(m, "too many requests", "rate limit") or _code(m, 429):
+        return ("The download server is busy.", True)
+    if _has(
+        m,
+        "no such host",
+        "getaddrinfo",
+        "network is unreachable",
+        "no route to host",
+        "temporary failure in name resolution",
+        "lookup ",
+    ):
+        return ("Ollama can't reach the download server. Check your internet connection.", True)
+    if _has(m, "being used by another process", "access is denied", "sharing violation"):
+        return (
+            "Another program had the model file open (often antivirus scanning it).",
+            True,
+        )
+    if _has(
+        m,
+        "max retries exceeded",
+        "unexpected eof",
+        "eof",
+        "connection reset",
+        "forcibly closed",
+        "broken pipe",
+        "timeout",
+        "timed out",
+        "deadline exceeded",
+        "stalled",
+        "stopped responding",
+        "closed the download",
+        "connection aborted",
+        "temporar",
+        "service unavailable",
+        "bad gateway",
+    ) or _code(m, 500, 502, 503, 504):
+        return ("The connection dropped.", True)
+    return (message.strip()[:400] or "The download failed.", False)

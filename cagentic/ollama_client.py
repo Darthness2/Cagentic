@@ -147,6 +147,17 @@ def _explain_connection_error(host: str, exc: Exception) -> str:
     return f"could not reach Ollama at {host}: {exc}"
 
 
+def _error_text(body: str) -> str:
+    """The message inside an Ollama error body, or the body itself."""
+    try:
+        data = json.loads(body or "")
+    except ValueError:
+        return (body or "").strip()[:500]
+    if isinstance(data, dict) and data.get("error"):
+        return str(data["error"])[:500]
+    return (body or "").strip()[:500]
+
+
 class _ThinkingUnsupported(Exception):
     """This model has no reasoning to give. Internal: the caller retries without asking."""
 
@@ -174,6 +185,14 @@ def _looks_like_tools_error(body: str) -> bool:
 
 class OllamaError(RuntimeError):
     pass
+
+
+class OllamaUnreachableError(OllamaError):
+    """Nothing answered at the Ollama address: it isn't running, or is restarting.
+
+    Its own type because a download can do something about it (start Ollama and
+    try again), where a refused model name or a full disk can't be retried away.
+    """
 
 
 class ToolsUnsupportedError(OllamaError):
@@ -304,11 +323,18 @@ class OllamaClient:
                 stream=True,
                 timeout=(self.connect_timeout, max(self.read_timeout, 600.0)),
             )
+        except requests.ConnectionError as e:
+            if not isinstance(e, requests.exceptions.SSLError):
+                raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
+            raise OllamaError(_explain_connection_error(self.host, e)) from e
         except requests.RequestException as e:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
         try:
             if r.status_code != 200:
-                raise OllamaError(_explain_http_error(r.status_code, r.text[:500]))
+                # Ollama's own words ({"error": "..."}), not the chat-side advice
+                # in _explain_http_error: a 404 here means the registry has no such
+                # model, and "run ollama pull" is exactly what just failed.
+                raise OllamaError(f"HTTP {r.status_code}: {_error_text(r.text)}")
             for line in r.iter_lines():
                 if not line:
                     continue

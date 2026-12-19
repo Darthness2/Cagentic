@@ -551,6 +551,7 @@ class Gateway:
         self.pulls = model_hub.PullManager(
             lambda: _build_client(self.config, "ollama"),
             on_change=self._refresh_model_list,
+            ensure_ollama=self._ensure_ollama_running,
         )
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
@@ -1837,6 +1838,33 @@ class Gateway:
         return out
 
     # -- model browser --------------------------------------------------------
+
+    def _ensure_ollama_running(self) -> bool:
+        """Start a local, installed Ollama that isn't answering, and wait for it.
+
+        A download is the one place where nothing answering has an obvious fix:
+        Ollama's tray app quits, or restarts to update itself, mid-download. The
+        desktop app already starts Ollama the same way at launch.
+        """
+        from . import desktop
+        from .ollama_client import OllamaError
+
+        client = _build_client(self.config, "ollama")
+        host = str(getattr(client, "host", ""))
+        if not host or not desktop._is_local_host(host):
+            return False
+        command = desktop.ollama_launch_command()
+        if not command or not desktop.start_ollama(command):
+            return False
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            try:
+                client.list_models()
+                return True
+            except OllamaError:
+                continue
+        return False
 
     def _refresh_model_list(self) -> None:
         """Re-ask every provider for its models, so a fresh download shows up."""
