@@ -554,6 +554,7 @@ class Gateway:
             lambda: _build_client(self.config, "ollama"),
             on_change=self._refresh_model_list,
             ensure_ollama=self._ensure_ollama_running,
+            load_check=lambda name: _build_client(self.config, "ollama").load_check(name),
         )
 
         # Permission prompt bridge. Each prompt gets a unique id; the client

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Iterator
 
 import requests
@@ -70,6 +71,26 @@ def _normalize_host(host: str) -> str:
     return s
 
 
+def _is_load_failure(body: str) -> bool:
+    """Ollama couldn't start the model at all (as opposed to failing mid-reply)."""
+    b = body.lower()
+    return (
+        "error loading model" in b
+        or "wrong number of tensors" in b
+        or "unknown model architecture" in b
+        or "unknown projector type" in b
+        or "llama-server process has terminated" in b
+        or "llama runner process has terminated" in b
+    )
+
+
+def _http_error(status: int, body: str) -> OllamaError:
+    """The exception for a failed chat request: a load failure is its own type."""
+    if status == 500 and _is_load_failure(body):
+        return ModelLoadError(_explain_http_error(status, body))
+    return OllamaError(_explain_http_error(status, body))
+
+
 def _explain_http_error(status: int, body: str) -> str:
     """Translate raw Ollama HTTP errors into something actionable.
 
@@ -87,16 +108,25 @@ def _explain_http_error(status: int, body: str) -> str:
             "→ this is an Ollama parser hiccup, usually transient. Try /retry. "
             "If it repeats, try a different model or a smaller prompt (/new)."
         )
+    # A vision projector (the mmproj file a Hugging Face upload carries beside the
+    # model) of a type Ollama's llama.cpp doesn't know yet. Mete, Windows, Dec 2026:
+    # meta-models/Muse-Glimmer-1.5-30B-GGUF on a day-old release, "load_hparams:
+    # unknown projector type: muse-glimmer-1.5". The model weights were fine.
+    projector = re.search(r"unknown projector type:?\s*([\w.\-]+)", body, re.IGNORECASE)
+    if status == 500 and projector:
+        return (
+            f"Ollama can't run this model yet: its vision part (projector type "
+            f'"{projector.group(1)}") is newer than the llama.cpp inside your Ollama.\n'
+            "→ Update Ollama from ollama.com/download. If the newest Ollama still can't run it, "
+            "support hasn't landed yet: use another model for now, or a build of this one "
+            "without vision."
+        )
     # A GGUF that Ollama's bundled llama.cpp can't read: a newer architecture, or
     # extra tensors (multi-token prediction heads) it doesn't expect. Seen on a Mac
     # in Dec 2026 with a qwen35 Hugging Face upload: "error loading model:
     # done_getting_tensors: wrong number of tensors". Checked before the memory
     # case below because the load log can mention Metal without being an OOM.
-    if status == 500 and (
-        "error loading model" in b
-        or "wrong number of tensors" in b
-        or "unknown model architecture" in b
-    ):
+    if status == 500 and _is_load_failure(b):
         return (
             f"Ollama couldn't load this model ({body[:200]}).\n"
             "→ the model file was made for a newer llama.cpp than your Ollama has. "
@@ -192,6 +222,15 @@ class OllamaUnreachableError(OllamaError):
 
     Its own type because a download can do something about it (start Ollama and
     try again), where a refused model name or a full disk can't be retried away.
+    """
+
+
+class ModelLoadError(OllamaError):
+    """Ollama couldn't start the model: a file its llama.cpp can't read.
+
+    Its own type so the engine doesn't answer it with a non-streaming retry,
+    which loads the same file and fails the same way (and used to show
+    "streaming connection broke … retrying without streaming" for it).
     """
 
 
@@ -349,6 +388,29 @@ class OllamaClient:
         finally:
             r.close()
 
+    def load_check(self, model: str) -> str | None:
+        """Load *model* once and unload it: None if Ollama can run it, else why not.
+
+        A download can succeed for a model Ollama can't start (a vision part or
+        architecture newer than its llama.cpp), and the person used to find out
+        only when their first message failed. Only a load failure counts; anything
+        else (Ollama busy, a timeout) is not this model's fault and returns None.
+        """
+        try:
+            r = requests.post(
+                f"{self.host}/api/generate",
+                json={"model": model, "prompt": "", "keep_alive": 0, "stream": False},
+                timeout=(self.connect_timeout, 600.0),
+            )
+        except requests.RequestException:
+            return None
+        if r.status_code == 200:
+            return None
+        body = r.text[:800]
+        if r.status_code == 500 and _is_load_failure(body):
+            return _explain_http_error(500, body)
+        return None
+
     def delete_model(self, model: str) -> None:
         """Remove *model* from Ollama's store. Raises OllamaError on failure."""
         try:
@@ -448,7 +510,7 @@ class OllamaClient:
             body = r.text[:500]
             if r.status_code == 400 and tools and _looks_like_tools_error(body):
                 raise ToolsUnsupportedError(body)
-            raise OllamaError(_explain_http_error(r.status_code, body))
+            raise _http_error(r.status_code, body)
         try:
             data = r.json()
         except json.JSONDecodeError as e:
@@ -501,7 +563,7 @@ class OllamaClient:
                         # Remember, then let the caller retry without it.
                         self._no_thinking.add(model)
                         raise _ThinkingUnsupported(body)
-                    raise OllamaError(_explain_http_error(r.status_code, body))
+                    raise _http_error(r.status_code, body)
                 for line in r.iter_lines(decode_unicode=True):
                     if not line:
                         continue

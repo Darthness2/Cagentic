@@ -433,6 +433,50 @@ def test_cancel_is_immediate_and_a_resume_is_not_overwritten_by_the_old_worker()
     _wait(manager, "qwen3:8b", "done")
 
 
+def test_a_download_ollama_cannot_run_says_so_before_the_first_chat():
+    # Mete, Dec 2026: Muse-Glimmer-1.5 downloaded, then every chat failed with
+    # "unknown projector type". The download row now says so and offers Delete.
+    checked = []
+
+    def load_check(name):
+        checked.append(name)
+        return "Ollama can't run this model yet: its vision part is newer than your Ollama."
+
+    manager = model_hub.PullManager(
+        lambda: _FakeClient([{"status": "success"}]), load_check=load_check
+    )
+    manager.start("hf.co/a/b:Q8_0")
+    entry = _wait(manager, "hf.co/a/b:Q8_0", "done")
+    assert checked == ["hf.co/a/b:Q8_0"]
+    assert "can't run" in entry["warning"]
+    assert entry["status"] == "Downloaded, but Ollama can't run it"
+
+
+def test_a_model_that_loads_is_ready_with_no_warning():
+    manager = model_hub.PullManager(
+        lambda: _FakeClient([{"status": "success"}]), load_check=lambda name: None
+    )
+    manager.start("phi4")
+    entry = _wait(manager, "phi4", "done")
+    assert entry["warning"] == "" and entry["status"] == "Ready to use"
+
+
+def test_load_check_reports_only_load_failures(monkeypatch):
+    body = (
+        '{"error":"llama-server process has terminated: exit status 1: unknown projector type: x"}'
+    )
+    monkeypatch.setattr(
+        "cagentic.ollama_client.requests.post", lambda *a, **k: _Resp(status=500, text=body)
+    )
+    assert "can't run this model yet" in OllamaClient().load_check("m")
+    monkeypatch.setattr(
+        "cagentic.ollama_client.requests.post", lambda *a, **k: _Resp(status=503, text="busy")
+    )
+    assert OllamaClient().load_check("m") is None  # Ollama busy isn't the model's fault
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", lambda *a, **k: _Resp())
+    assert OllamaClient().load_check("m") is None
+
+
 @pytest.mark.parametrize(
     "message, words, retryable",
     [
