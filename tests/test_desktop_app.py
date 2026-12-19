@@ -574,3 +574,21 @@ def test_the_windows_run_value_is_repaired_ignoring_case(monkeypatch):
 
     values["Cagentic"] = exe.upper() + " --background"
     assert not bg.repair_autostart(), "Windows paths compare without case"
+
+
+def test_the_splash_url_carries_its_settings_in_the_fragment_not_a_query():
+    # WebView2 gets the URL through .NET's System.Uri under 4.0 quirks, which escapes a file
+    # URI's "?" into the file name: every Windows launch showed "may have been moved, edited,
+    # or deleted" until the gateway loaded.
+    from urllib.parse import parse_qs, urlsplit
+
+    from cagentic import desktop
+
+    parts = urlsplit(desktop.splash_page_url("light", "9.9.9"))
+    assert parts.scheme == "file" and not parts.query
+    assert parts.path.endswith("/splash.html")
+    assert parse_qs(parts.fragment) == {"theme": ["light"], "v": ["9.9.9"]}
+    page = (Path(desktop.__file__).parent / "desktop_assets" / "splash.html").read_text(
+        encoding="utf-8"
+    )
+    assert "location.hash" in page, "the splash reads what the app passes"

@@ -42,6 +42,7 @@ import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlencode
 
 from . import __version__, config, desktop_background, updater
 
@@ -519,6 +520,19 @@ def _asset_path(name: str) -> Path:
     from importlib.resources import files
 
     return Path(str(files("cagentic") / "desktop_assets" / name))
+
+
+def splash_page_url(theme: str, version: str = __version__) -> str:
+    """The splash's file URL, with its theme and version in the fragment, never a query.
+
+    pywebview hands the URL to WebView2 through .NET's System.Uri, and pythonnet's CLR runs
+    with .NET 4.0 compatibility quirks, under which a file: URI can't have a query: the "?"
+    is escaped into the file name. WebView2 then looked for "splash.html%3Ftheme=..." and
+    showed Chromium's "may have been moved, edited, or deleted" page at every Windows launch
+    until the gateway replaced it a second or two later (Dec 2026). The fragment survives:
+    MayHaveFragment holds for file: URIs in every quirks mode.
+    """
+    return _asset_path("splash.html").as_uri() + "#" + urlencode({"theme": theme, "v": version})
 
 
 def window_icon_name() -> str:
@@ -1157,8 +1171,7 @@ def main(argv: list[str] | None = None) -> int:
     if not (isinstance(x, int) and isinstance(y, int) and -50 < x < 10000 and -50 < y < 10000):
         x = y = None
 
-    query = f"?theme={app.theme}&v={__version__}"
-    splash_url = _asset_path("splash.html").as_uri() + query
+    splash_url = splash_page_url(app.theme)
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
     webview.settings["ALLOW_DOWNLOADS"] = True
     window = webview.create_window(

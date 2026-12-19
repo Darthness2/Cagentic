@@ -244,7 +244,8 @@ footer {
 <script>
 (function () {
   'use strict';
-  var params = new URLSearchParams(location.search);
+  // The fragment, not the query: see splash_page_url in desktop.py.
+  var params = new URLSearchParams(location.hash.slice(1) || location.search.slice(1));
   document.documentElement.setAttribute('data-theme', params.get('theme') === 'light' ? 'light' : 'dark');
   if (params.get('v')) document.getElementById('version').textContent = 'v' + params.get('v');
 
