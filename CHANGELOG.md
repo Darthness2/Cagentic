@@ -4,6 +4,25 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## 0.6.2 — 2026-12-19
+
+### Fixes
+
+- **Models Ollama can't run yet say so.** A model whose vision projector is newer
+  than the llama.cpp inside Ollama failed every chat with a raw "llama-server process
+  has terminated" error that read like a network fault, then retried the same load.
+  It now says Ollama can't run this model yet, names the projector, and suggests
+  updating Ollama or picking another model, without the pointless retry.
+- **Downloads are checked right away.** After a model downloads, the Models dialog
+  loads it once; if Ollama can't start it, the download row says why and offers
+  Delete instead of Use now.
+- **No "file moved or deleted" flash on Windows.** Opening the app after quitting it
+  briefly showed a missing-file page before the splash, because the splash's address
+  carried a query Windows' web view couldn't handle.
+- **Start at sign-in points at the installed app.** An entry left by an older or
+  moved copy read as on while launching the wrong thing; the app now repairs it at
+  start. If start at sign-in is off, it stays off.
+
 ## 0.6.1 — 2026-12-19
 
 ### Fixes
