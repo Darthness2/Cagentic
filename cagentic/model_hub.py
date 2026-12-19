@@ -756,10 +756,13 @@ class PullManager:
         *,
         ensure_ollama: Callable[[], bool] | None = None,
         retry_delays: tuple[float, ...] | None = None,
+        load_check: Callable[[str], str | None] | None = None,
     ) -> None:
         self._client_factory = client_factory
         self._on_change = on_change
         self._ensure_ollama = ensure_ollama
+        # After a download: can Ollama actually start it? (None = yes, else why not.)
+        self._load_check = load_check
         self._delays = self.RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
         self._lock = threading.Lock()
         self._pulls: dict[str, dict] = {}
@@ -782,6 +785,7 @@ class PullManager:
                 "total": 0,
                 "error": "",
                 "detail": "",
+                "warning": "",
                 "attempt": 1,
                 "started": time.time(),
                 "finished": 0.0,
@@ -894,8 +898,18 @@ class PullManager:
                     state = "cancelled"
                     break
                 self._update(model, cancel, status="Reconnecting…")
+        warning = ""
+        if state == "done" and self._load_check is not None:
+            # Mete, Dec 2026: a Hugging Face model downloaded fine, then every chat
+            # failed with "unknown projector type". Better to say so here, where
+            # deleting it is one click, than in the first reply.
+            self._update(model, cancel, status="Checking it runs…")
+            try:
+                warning = self._load_check(model) or ""
+            except Exception:
+                _log.debug("load check after pull failed", exc_info=True)
         final_status = {
-            "done": "Ready to use",
+            "done": "Downloaded, but Ollama can't run it" if warning else "Ready to use",
             "cancelled": "Cancelled. Downloading again resumes where it stopped.",
             "error": "Download failed",
         }[state]
@@ -906,6 +920,7 @@ class PullManager:
             status=final_status,
             error=error,
             detail=detail,
+            warning=warning,
             finished=time.time(),
         )
         if state == "done" and self._on_change is not None:

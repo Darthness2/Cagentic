@@ -2750,6 +2750,7 @@ div.mb-row { cursor: default; }
 .mb-dl-meta { flex: 1; min-width: 0; font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .mb-dl-error .mb-dl-meta { color: var(--hot); white-space: normal; }
 .mb-dl-done .mb-dl-meta { color: var(--ok); }
+.mb-dl-done.mb-dl-warn .mb-dl-meta { color: var(--hot); white-space: normal; }
 .mb-dl-actions { display: flex; align-items: center; gap: var(--s-1); flex: none; }
 .mb-dl-x { width: 32px; height: 32px; color: var(--text-dim); }
 .mb-bar { position: relative; height: 4px; margin-top: 6px; border-radius: 2px; background: var(--surface-2); overflow: hidden; }

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import sys
 import tempfile
 import unittest
@@ -242,3 +243,69 @@ class TestOllamaLoadFailure(unittest.TestCase):
             Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets" / "app.js"
         ).read_text(encoding="utf-8")
         self.assertIn("withReason('The response could not be completed.',outcome.errorText)", js)
+
+
+GLIMMER_BODY = (
+    '{"error":"llama-server process has terminated: exit status 1: error: load_hparams: '
+    "unknown projector type: muse-glimmer-1.5\\nerror: load_hparams: unknown projector "
+    'type: muse-glimmer-1.5"}'
+)
+
+
+class TestModelNewerThanOllama(unittest.TestCase):
+    """Mete, Windows, Dec 2026: a day-old Hugging Face model downloaded fine, then the
+    chat said "streaming connection broke (chat HTTP 500: …unknown projector type…);
+    retrying without streaming" and retried a load that could only fail again."""
+
+    def test_an_unknown_projector_is_named_with_the_way_out(self) -> None:
+        from cagentic.ollama_client import _explain_http_error
+
+        text = _explain_http_error(500, GLIMMER_BODY)
+        self.assertIn("can't run this model yet", text)
+        self.assertIn("muse-glimmer-1.5", text)
+        self.assertIn("Update Ollama", text)
+
+    def test_a_load_failure_is_its_own_error(self) -> None:
+        from cagentic.ollama_client import ModelLoadError, _http_error
+
+        self.assertIsInstance(_http_error(500, GLIMMER_BODY), ModelLoadError)
+        self.assertNotIsInstance(_http_error(500, "xml syntax error"), ModelLoadError)
+
+    def test_the_engine_does_not_retry_a_model_that_cannot_load(self) -> None:
+        import tempfile
+
+        from cagentic.engine import QueryEngine
+        from cagentic.ollama_client import ModelLoadError, _explain_http_error
+        from cagentic.state import AppState
+
+        class Client:
+            nonstream_calls = 0
+
+            def chat_stream_assembled(self, **_kw):
+                raise ModelLoadError(_explain_http_error(500, GLIMMER_BODY))
+                yield  # pragma: no cover - makes this a generator
+
+            def chat(self, **_kw):
+                Client.nonstream_calls += 1
+                raise AssertionError("the non-streaming retry ran")
+
+        # SQLite holds its file open on Windows, so the cleanup must tolerate it.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = tmp
+            try:
+                ws = Path(tmp) / "ws"
+                ws.mkdir()
+                state = AppState(workspace=ws, home=Path(tmp), tools_enabled=False)
+                engine = QueryEngine(Client(), state, "m", stream=True)
+                engine.learning = False
+                events = list(engine.submit_message("hey"))
+            finally:
+                if old is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old
+        kinds = [(e.kind, (e.data or {}).get("text", "")) for e in events]
+        self.assertEqual(Client.nonstream_calls, 0)
+        self.assertFalse(any("retrying without streaming" in t for _, t in kinds))
+        self.assertTrue(any(k == "error" and "can't run this model yet" in t for k, t in kinds))

@@ -4951,7 +4951,8 @@ async function mbPoll(){
       if(p.state==='done'&&!mb.lastDone.has(p.model)&&was&&was.state==='running'){
         mb.lastDone.add(p.model);
         await mbRefreshInstalled(); await mbRefreshSettings();
-        mbToast((p.label||p.model)+' is ready to use');
+        if(p.warning) mbToast((p.label||p.model)+' downloaded, but Ollama can\u2019t run it.',true);
+        else mbToast((p.label||p.model)+' is ready to use');
       } else if(p.state==='error'&&was&&was.state==='running'){
         mbToast(p.error||'A download failed.',true);
       }
@@ -4993,12 +4994,16 @@ function mbRenderDownloads(){
     const name=(p.label||p.model).replace(/^(hf\.co|huggingface\.co)\//,'');
     let action='';
     if(running) action='<button class="icon-btn mb-dl-x" type="button" data-cancel="'+esc(p.model)+'" aria-label="Cancel download of '+esc(name)+'" title="Cancel"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
+    // Downloaded but Ollama can't start it (a model newer than its llama.cpp): say why
+    // and offer Delete, rather than a "Use now" whose first reply would fail.
+    else if(p.state==='done'&&p.warning) action='<button class="mb-btn" type="button" data-delete="'+esc(p.model)+'">Delete</button>'+
+      '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
     else if(p.state==='done') action=(mbKey(state.settings.model)===mbKey(p.model)?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':'<button class="mb-btn primary" type="button" data-use="'+esc(p.model)+'">Use now</button>')+
       '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
     else action=(p.state==='error'||p.state==='cancelled'?'<button class="mb-btn" type="button" data-pull="'+esc(p.model)+'" data-label="'+esc(p.label||'')+'">'+(p.state==='error'?'Retry':'Resume')+'</button>':'')+
       '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    return '<div class="mb-dl mb-dl-'+esc(p.state)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
-      '<span class="mb-dl-meta"'+(p.state==='error'&&p.detail?' title="'+esc('Ollama said: '+p.detail)+'"':'')+'>'+esc(p.state==='error'?(p.error||p.status):p.status)+(running&&sizes?' · '+esc(sizes):'')+'</span>'+
+    return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
+      '<span class="mb-dl-meta"'+(p.state==='error'&&p.detail?' title="'+esc('Ollama said: '+p.detail)+'"':'')+'>'+esc(p.state==='error'?(p.error||p.status):(p.warning||p.status))+(running&&sizes?' · '+esc(sizes):'')+'</span>'+
       '<span class="mb-dl-actions">'+action+'</span></div>'+
       (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="'+esc(name)+'"><i style="width:'+pct+'%"></i></div>':'')+'</div>';
   }).join('');

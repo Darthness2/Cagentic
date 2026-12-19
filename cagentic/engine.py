@@ -19,7 +19,7 @@ from .background import BackgroundExecutor
 from .config import set_model_capability
 from .learn import Learner
 from .learn import enabled as learn_enabled
-from .ollama_client import OllamaClient, OllamaError, ToolsUnsupportedError
+from .ollama_client import ModelLoadError, OllamaClient, OllamaError, ToolsUnsupportedError
 from .permissions import (
     CONCURRENT_SAFE,
     FETCH_TOOLS,
@@ -1551,6 +1551,13 @@ class QueryEngine:
                                 yield Message("delta", {"text": payload})
                             elif kind == "done":
                                 final_msg = payload
+                    except ModelLoadError as e:
+                        # Not a broken connection: Ollama can't start this model, and a
+                        # non-streaming retry loads the same file and fails the same way.
+                        spinner.stop()
+                        watchdog.stop()
+                        yield Message("error", {"text": str(e)})
+                        return
                     except OllamaError as e:
                         spinner.stop()
                         watchdog.stop()
