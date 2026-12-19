@@ -4,10 +4,16 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.6.1 — 2026-12-19
 
 ### Fixes
 
+- **Model downloads recover instead of failing.** A dropped connection or a busy
+  server is retried on its own (a download that made progress keeps going), Ollama is
+  started if it isn't running, and a download that can't work says why in plain words,
+  with Ollama's own message one hover away. Hugging Face quants that aren't standard
+  llama.cpp names (like Q4_K) now download by their file name. The first-run download
+  on the splash screen gets the same retries.
 - **The Mac app offers updates.** The update card and Settings > About > Updates never
   appeared on the Mac, and Settings buttons that call into the app (Open at Login, Open
   logs, Open data folder) did nothing: the Mac's web view held the app's own scripts to
