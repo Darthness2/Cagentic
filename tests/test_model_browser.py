@@ -104,7 +104,28 @@ def test_an_untagged_single_file_pulls_the_bare_repo(monkeypatch):
         model_hub, "_hf_get", lambda path, params=None: _tree(("ggml-model.gguf", 5))
     )
     info = model_hub.hf_files("a/b")
-    assert [q["model"] for q in info["quants"]] == ["hf.co/a/b"]
+    assert [q["model"] for q in info["quants"]] == ["hf.co/a/b:ggml-model.gguf"]
+
+
+def test_a_quant_name_hugging_face_refuses_is_pulled_by_its_filename(monkeypatch):
+    # Mete, Dec 2026: meta-models/Muse-Glimmer-1.5-30B-GGUF ships "…-Q4_K.gguf", and
+    # hf.co/…:Q4_K failed with "The specified tag is not a valid quantization scheme".
+    tree = _tree(
+        ("Muse-Glimmer-1.5-30B-Q4_K.gguf", 14_600),
+        ("Muse-Glimmer-1.5-30B-FP16.gguf", 56_000),
+        ("Muse-Glimmer-1.5-30B-Q8_0.gguf", 30_000),
+        ("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", 15_000),
+    )
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+    repo = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+    models = {q["quant"]: q["model"] for q in model_hub.hf_files(repo)["quants"]}
+    assert models == {
+        "Q4_K": f"hf.co/{repo}:Muse-Glimmer-1.5-30B-Q4_K.gguf",
+        "FP16": f"hf.co/{repo}:Muse-Glimmer-1.5-30B-FP16.gguf",
+        "Q8_0": f"hf.co/{repo}:Q8_0",
+        "UD-Q4_K_XL": f"hf.co/{repo}:UD-Q4_K_XL",
+    }
+    assert all(model_hub.valid_model_name(m) for m in models.values())
 
 
 @pytest.mark.parametrize("repo", ["", "nouser", "a/b/c", "../etc", "a/..", "a/b c", "a/b?x=1"])

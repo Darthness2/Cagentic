@@ -68,6 +68,24 @@ _PREFERRED_QUANTS = (
 _QUANT_TOKEN_RX = re.compile(
     r"^(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|FP16|F32|MXFP4(?:_MOE)?|TQ\d_\d)$", re.IGNORECASE
 )
+# The quantization names Hugging Face's Ollama endpoint accepts as a tag: llama.cpp's
+# file types. Anything else a filename says ("Q4_K", "FP16", "Q5_K_XXL") is refused with
+# "The specified tag is not a valid quantization scheme" (Mete, Dec 2026, on a repo whose
+# files end in -Q4_K.gguf), so those are pulled by their filename instead, which the same
+# endpoint documents as a tag. unsloth's "UD-" dynamic quants are matched by HF as names.
+_HF_TAG_QUANTS = frozenset(
+    {
+        "F32", "F16", "BF16",
+        "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0",
+        "Q2_K", "Q2_K_S", "Q3_K_S", "Q3_K_M", "Q3_K_L",
+        "Q4_K_S", "Q4_K_M", "Q5_K_S", "Q5_K_M", "Q6_K",
+        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M",
+        "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M", "IQ4_NL", "IQ4_XS",
+        "TQ1_0", "TQ2_0", "MXFP4", "MXFP4_MOE",
+    }
+)  # fmt: skip
+# Ollama's own rule for the part after ":".
+_OLLAMA_TAG_RX = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}$")
 _SHARD_RX = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.IGNORECASE)
 
 
@@ -332,6 +350,18 @@ def _is_helper_file(path: str) -> bool:
     return any(d in _HELPER_DIRS for d in parts[:-1]) or parts[-1].startswith(_HELPER_PREFIXES)
 
 
+def _hf_tag(repo: str, group: dict) -> str:
+    """The Ollama name that pulls this group's file ('' when none can)."""
+    quant = group["quant"]
+    if quant and (quant in _HF_TAG_QUANTS or quant.startswith("UD-")):
+        return f"hf.co/{repo}:{quant}"
+    path = group["files"][0]
+    # One file at the top of the repo: its filename is a tag Hugging Face resolves exactly.
+    if not group["split"] and "/" not in path and _OLLAMA_TAG_RX.match(path):
+        return f"hf.co/{repo}:{path}"
+    return f"hf.co/{repo}:{quant}" if quant else ""
+
+
 def hf_files(repo: str) -> dict:
     """The downloadable quantizations of one GGUF repo, with an Ollama tag each."""
     if not valid_repo(repo):
@@ -369,10 +399,10 @@ def hf_files(repo: str) -> dict:
         quants = []
         for group in groups.values():
             group["split"] = len(group["files"]) > 1
-            group["model"] = f"hf.co/{repo}:{group['quant']}" if group["quant"] else ""
+            group["model"] = _hf_tag(repo, group)
             quants.append(group)
-        # A file whose name carries no quant label can only be pulled untagged,
-        # which Ollama resolves itself — offer that only when it's unambiguous.
+        # A file whose name can't be a tag can only be pulled untagged, which
+        # Ollama resolves itself — offer that only when it's unambiguous.
         if len(quants) == 1 and not quants[0]["model"]:
             quants[0]["model"] = f"hf.co/{repo}"
         quants = [q for q in quants if q["model"]]
