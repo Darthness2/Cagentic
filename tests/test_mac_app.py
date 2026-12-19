@@ -269,3 +269,67 @@ def test_nothing_outside_the_mac_module_imports_pyobjc():
 def test_the_app_hooks_install_on_a_real_mac():
     pytest.importorskip("webview")
     assert desktop_macos.install_app_hooks(on_quit=lambda: None, on_reopen=lambda: None)
+
+
+# ------------------------------------------------- the page's script policy on the Mac -----
+
+
+class _GatewayStub:
+    port = 8700
+    desktop_shell_eval = False
+
+
+class _WindowStub:
+    def __init__(self) -> None:
+        self.url: str | None = None
+
+    def evaluate_js(self, script: str) -> None:
+        pass
+
+    def load_url(self, url: str) -> None:
+        self.url = url
+
+
+@pytest.mark.parametrize(("platform", "allowed"), [("darwin", True), ("win32", False)])
+def test_only_the_mac_window_lets_pywebview_eval(tmp_path, monkeypatch, platform, allowed) -> None:
+    # A 0.5.0 Mac app never offered 0.6.0: WKWebView held pywebview's eval() to the page's
+    # "script-src 'self'", so the update card and Settings > Updates were never added.
+    app = desktop.DesktopApp(tmp_path / "desktop.log")
+    monkeypatch.setattr(desktop.sys, "platform", platform)
+    monkeypatch.setattr(desktop.time, "sleep", lambda _s: None)
+    app.window = _WindowStub()
+    monkeypatch.setattr(app.updates, "start", lambda *a, **k: None)
+    gateway = _GatewayStub()
+    app._on_gateway(gateway)
+    assert gateway.desktop_shell_eval is allowed
+    assert app.window.url.endswith("/?shell=desktop")
+
+
+def test_the_gateway_relaxes_its_policy_only_for_the_desktop_window(tmp_path, monkeypatch) -> None:
+    import urllib.request
+
+    from cagentic.agent import Agent
+    from cagentic.gateway import Gateway
+    from cagentic.ollama_client import OllamaClient
+
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(root))
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "test", root)
+    gateway = Gateway(agent, {"gateway": {"port": 19417}}, port=19417)
+
+    def policy(path: str) -> str:
+        with urllib.request.urlopen(f"http://127.0.0.1:{gateway.port}{path}") as response:
+            return response.headers["Content-Security-Policy"]
+
+    assert gateway.start()
+    try:
+        assert "unsafe-eval" not in policy("/?shell=desktop")  # off until the Mac app asks
+        gateway.desktop_shell_eval = True
+        assert "script-src 'self' 'unsafe-eval';" in policy("/?shell=desktop")
+        # A browser tab on the same gateway, and every other response, keep the strict policy.
+        assert "unsafe-eval" not in policy("/")
+        assert "unsafe-eval" not in policy("/app.js")
+        assert "object-src 'none'" in policy("/?shell=desktop")
+    finally:
+        gateway.stop()

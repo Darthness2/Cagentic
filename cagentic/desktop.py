@@ -685,7 +685,7 @@ class DesktopApp:
             self.window.evaluate_js(script)
             self._push_update_state(self.updates.state)
         except Exception:
-            _log.debug("could not add the update card", exc_info=True)
+            _log.warning("could not add the update card", exc_info=True)
 
     def _push_update_state(self, state: dict) -> None:
         if self.window is None or self.gateway is None:
@@ -695,7 +695,7 @@ class DesktopApp:
                 f"window.cagenticUpdate && cagenticUpdate.render({json.dumps(state)})"
             )
         except Exception:
-            _log.debug("could not update the update card", exc_info=True)
+            _log.warning("could not update the update card", exc_info=True)
         if state.get("step") == "available" and self._window_hidden and self.tray is not None:
             self.tray.notify(f"Cagentic {state.get('version')} is available. Open it to update.")
 
@@ -943,6 +943,14 @@ class DesktopApp:
             time.sleep(0.28)  # the splash's fade-out
         except Exception:
             pass
+        # WKWebView holds the scripts pywebview runs to the page's Content-Security-Policy, and
+        # pywebview needs eval: evaluate_js wraps every script in eval(), and window.pywebview.api
+        # is built with new Function. Under the gateway's plain "script-src 'self'" the Mac app
+        # never got its update card or Settings > Updates row (0.5.0 never offered 0.6.0), and
+        # every Settings button that calls back into the app was dead. WebView2 lets the
+        # embedder's eval through, so Windows keeps the strict policy.
+        if sys.platform == "darwin":
+            gateway.desktop_shell_eval = True
         self.gateway = gateway
         _log.info("gateway ready on port %s", gateway.port)
         self.window.load_url(url)
