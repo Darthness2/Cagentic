@@ -9,6 +9,7 @@ serve-mode hook it relies on in cli.py.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from pathlib import Path
 
@@ -491,3 +492,103 @@ def test_first_run_download_retries_a_dropped_connection_and_explains_a_dead_end
     plays[:] = [[{"error": "pull model manifest: file does not exist"}]]
     with pytest.raises(RuntimeError, match="wasn't found"):
         desktop.pull_model("http://127.0.0.1:11434", "nope", updates.append, threading.Event())
+
+
+def _frozen_linux(monkeypatch, tmp_path, exe):
+    from cagentic import desktop_background as bg
+
+    monkeypatch.setattr(bg.sys, "platform", "linux")
+    monkeypatch.setattr(bg.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(bg.sys, "executable", exe)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    return bg
+
+
+def test_a_sign_in_entry_for_another_copy_is_pointed_back_at_this_app(monkeypatch, tmp_path):
+    # The entry stores a full path; a source run or a moved install left it naming a file that
+    # was gone, and the toggle still read "on" (the "file moved or deleted" report).
+    bg = _frozen_linux(monkeypatch, tmp_path, "/old/place/Cagentic")
+    assert bg.set_autostart(True)
+    monkeypatch.setattr(bg.sys, "executable", "/opt/Cagentic/Cagentic")
+
+    assert bg.repair_autostart()
+    assert bg._stored_command() == "/opt/Cagentic/Cagentic --background"
+    assert not bg.repair_autostart(), "an entry that already names this app is left alone"
+
+
+def test_repair_never_turns_start_at_sign_in_on(monkeypatch, tmp_path):
+    bg = _frozen_linux(monkeypatch, tmp_path, "/opt/Cagentic/Cagentic")
+    assert not bg.repair_autostart()
+    assert not bg.autostart_enabled()
+
+
+def test_a_source_run_does_not_take_sign_in_from_the_installed_app(monkeypatch, tmp_path):
+    bg = _frozen_linux(monkeypatch, tmp_path, "/opt/Cagentic/Cagentic")
+    assert bg.set_autostart(True)
+    monkeypatch.setattr(bg.sys, "frozen", False)
+    monkeypatch.setattr(bg.sys, "executable", "/home/me/Cagentic/.venv/bin/python")
+
+    assert not bg.repair_autostart()
+    assert bg._stored_command() == "/opt/Cagentic/Cagentic --background"
+
+
+def test_the_windows_run_value_is_repaired_ignoring_case(monkeypatch):
+    import types
+
+    from cagentic import desktop_background as bg
+
+    values: dict[str, str] = {}
+
+    class Key:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def query(key, name):
+        if name not in values:
+            raise FileNotFoundError(name)
+        return values[name], 1
+
+    fake = types.SimpleNamespace(
+        HKEY_CURRENT_USER=object(),
+        KEY_SET_VALUE=2,
+        REG_SZ=1,
+        OpenKey=lambda *a, **k: Key(),
+        QueryValueEx=query,
+        SetValueEx=lambda key, name, _r, _t, value: values.__setitem__(name, value),
+        DeleteValue=lambda key, name: values.pop(name),
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    monkeypatch.setattr(bg.sys, "platform", "win32")
+    monkeypatch.setattr(bg.sys, "frozen", True, raising=False)
+    exe = r"C:\Users\Me\AppData\Local\Programs\Cagentic\Cagentic.exe"
+    monkeypatch.setattr(bg.sys, "executable", exe)
+
+    values["Cagentic"] = (
+        r"C:\Users\Me\Cagentic\.venv\Scripts\pythonw.exe -m cagentic.desktop --background"
+    )
+    assert bg.repair_autostart()
+    assert values["Cagentic"] == exe + " --background"
+
+    values["Cagentic"] = exe.upper() + " --background"
+    assert not bg.repair_autostart(), "Windows paths compare without case"
+
+
+def test_the_splash_url_carries_its_settings_in_the_fragment_not_a_query():
+    # WebView2 gets the URL through .NET's System.Uri under 4.0 quirks, which escapes a file
+    # URI's "?" into the file name: every Windows launch showed "may have been moved, edited,
+    # or deleted" until the gateway loaded.
+    from urllib.parse import parse_qs, urlsplit
+
+    from cagentic import desktop
+
+    parts = urlsplit(desktop.splash_page_url("light", "9.9.9"))
+    assert parts.scheme == "file" and not parts.query
+    assert parts.path.endswith("/splash.html")
+    assert parse_qs(parts.fragment) == {"theme": ["light"], "v": ["9.9.9"]}
+    page = (Path(desktop.__file__).parent / "desktop_assets" / "splash.html").read_text(
+        encoding="utf-8"
+    )
+    assert "location.hash" in page, "the splash reads what the app passes"
