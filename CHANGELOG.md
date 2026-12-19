@@ -4,6 +4,16 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+### Fixes
+
+- **The Mac app offers updates.** The update card and Settings > About > Updates never
+  appeared on the Mac, and Settings buttons that call into the app (Open at Login, Open
+  logs, Open data folder) did nothing: the Mac's web view held the app's own scripts to
+  the page's script policy. A Mac app from before this fix can't update itself to it;
+  download the new .dmg once.
+
 ## 0.6.0 — 2026-12-17
 
 ### The website

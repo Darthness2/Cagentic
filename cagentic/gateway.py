@@ -486,6 +486,8 @@ class Gateway:
         raw_token = gw_cfg.get("token")
         pinned = raw_token.strip() if isinstance(raw_token, str) else ""
         self.token = pinned or secrets.token_urlsafe(32)
+        # Set by the Mac desktop app: its window's page may use eval (see _CSP_DESKTOP_EVAL).
+        self.desktop_shell_eval = False
 
         # A pairing window is opened deliberately (/token) and closes on the
         # first success, after five wrong codes, or on expiry — whichever comes
@@ -3785,8 +3787,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _gw(self) -> Gateway:
         return self.server.gateway  # type: ignore[attr-defined]
 
-    def _security_headers(self) -> None:
-        self.send_header("Content-Security-Policy", self._CSP)
+    # The desktop window's page on macOS: the same policy plus 'unsafe-eval', which pywebview's
+    # bridge needs there (see DesktopApp._on_gateway). Only for the page the app itself opens
+    # (?shell=desktop), only when the app turned it on; a browser tab keeps the strict policy.
+    _CSP_DESKTOP_EVAL = _CSP.replace("script-src 'self';", "script-src 'self' 'unsafe-eval';")
+
+    def _security_headers(self, csp: str | None = None) -> None:
+        self.send_header("Content-Security-Policy", csp or self._CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
 
@@ -3855,6 +3862,7 @@ class _Handler(BaseHTTPRequestHandler):
         content_type: str,
         status: int = 200,
         extra_headers: dict[str, str] | None = None,
+        csp: str | None = None,
     ) -> None:
         try:
             self.send_response(status)
@@ -3862,7 +3870,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             for name, value in (extra_headers or {}).items():
                 self.send_header(name, value)
-            self._security_headers()
+            self._security_headers(csp)
             self.end_headers()
             self.wfile.write(body)
         except OSError:
@@ -3924,7 +3932,9 @@ class _Handler(BaseHTTPRequestHandler):
                 # authenticate. Done at serve time since _HTML is a constant.
                 token = self._gw().token
                 html = _HTML.replace("{{CAGENTIC_TOKEN}}", token)
-                self._send(html.encode("utf-8"), "text/html; charset=utf-8")
+                desktop = parse_qs(urlparse(self.path).query).get("shell") == ["desktop"]
+                csp = self._CSP_DESKTOP_EVAL if desktop and self._gw().desktop_shell_eval else None
+                self._send(html.encode("utf-8"), "text/html; charset=utf-8", csp=csp)
             elif path == "/app.css":
                 self._send(_CSS.encode("utf-8"), "text/css; charset=utf-8")
             elif path in _FAVICONS:
