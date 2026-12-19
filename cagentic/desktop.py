@@ -1145,6 +1145,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     instance.claim()
     _hold_running_mutex()
+    # After the single-instance check, so only the copy that actually runs rewrites it.
+    desktop_background.repair_autostart()
 
     prefs = app.prefs
     width = max(int(prefs.get("width") or 1280), 760)

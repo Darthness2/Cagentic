@@ -170,6 +170,65 @@ def set_autostart(enabled: bool) -> bool:
     return False
 
 
+def _stored_command() -> str | None:
+    """What the sign-in entry launches now, in the form set_autostart writes it; None if off."""
+    try:
+        if sys.platform == "win32":
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:  # type: ignore[attr-defined]
+                value, _kind = winreg.QueryValueEx(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
+            return str(value)
+        if sys.platform.startswith("linux"):
+            path = _xdg_autostart_file()
+            if not path.is_file():
+                return None
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("Exec="):
+                    return line[len("Exec=") :]
+            return ""
+        if sys.platform == "darwin":
+            path = _launch_agent_file()
+            if not path.is_file():
+                return None
+            args = plistlib.loads(path.read_bytes()).get("ProgramArguments") or []
+            return shlex.join(str(a) for a in args)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _expected_command() -> str:
+    args = launch_command()
+    return _windows_command_line(args) if sys.platform == "win32" else shlex.join(args)
+
+
+def repair_autostart() -> bool:
+    """Point an existing sign-in entry back at this app if it names another copy. True if fixed.
+
+    The entry holds a full path, and nothing rewrote it when that path stopped being this app:
+    a run from source writes the venv's pythonw, a Mac app dragged somewhere else leaves the
+    LaunchAgent on the old bundle, an uninstall-then-reinstall elsewhere leaves the old exe.
+    Sign-in then starts the wrong copy or a file that is gone (a "might have been moved or
+    deleted" report on Windows, Dec 2026, is what sent us looking), while the toggle still shows
+    on because it only asks whether an entry exists. Only the packaged app repairs: a source checkout opened once must
+    not take sign-in away from the installed app. Off stays off; this never turns it on.
+    """
+    if not getattr(sys, "frozen", False) or not autostart_supported():
+        return False
+    stored = _stored_command()
+    if stored is None:
+        return False
+    expected = _expected_command()
+    same = (
+        stored.casefold() == expected.casefold() if sys.platform == "win32" else stored == expected
+    )
+    if same:
+        return False
+    _log.info("start-at-sign-in pointed at %r; pointing it at this app", stored)
+    return set_autostart(True)
+
+
 # ------------------------------------------------------------------------------ the tray ----
 
 
