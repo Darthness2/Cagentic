@@ -289,7 +289,8 @@ class TestModelNewerThanOllama(unittest.TestCase):
                 Client.nonstream_calls += 1
                 raise AssertionError("the non-streaming retry ran")
 
-        with tempfile.TemporaryDirectory() as tmp:
+        # SQLite holds its file open on Windows, so the cleanup must tolerate it.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             old = os.environ.get("XDG_CONFIG_HOME")
             os.environ["XDG_CONFIG_HOME"] = tmp
             try:
