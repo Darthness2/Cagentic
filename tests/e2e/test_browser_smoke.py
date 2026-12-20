@@ -62,6 +62,14 @@ class ScriptedClient:
                     {"function": {"name": "read_file", "arguments": {"path": "notes.txt"}}}
                 ],
             }
+        if "reason" in str(last_user) and not tool_done:
+            return {
+                "role": "assistant",
+                "content": "<think>Check the folder first.</think>",
+                "tool_calls": [{"function": {"name": "list_dir", "arguments": {"path": "."}}}],
+            }
+        if "reason" in str(last_user) and tool_done:
+            return {"role": "assistant", "content": "The folder is empty."}
         if "picture" in str(last_user):
             return {
                 "role": "assistant",
@@ -81,8 +89,11 @@ class ScriptedClient:
     def chat_stream_assembled(self, model=None, messages=(), **_k):
         self.calls += 1
         msg = self._reply(messages)
-        if msg["content"]:
-            yield ("delta", msg["content"])
+        # Small pieces, so the page sees reasoning whose closing tag has not
+        # arrived yet, the way a real model streams it.
+        text = msg["content"]
+        for i in range(0, len(text), 7):
+            yield ("delta", text[i : i + 7])
         yield (
             "done",
             {"message": msg, "eval_count": 5, "prompt_eval_count": 5, "total_duration_ns": 1},
@@ -176,4 +187,22 @@ def test_stop_closes_an_open_approval_card(page):
     pg.wait_for_selector(".perm-box.decided", timeout=5000)
     assert pg.query_selector(".perm-box .perm-btns") is None
     assert pg.query_selector(".tool-row.pending") is None
+    assert errors == []
+
+
+def test_reasoning_and_tools_fold_into_the_reply_they_belong_to(page):
+    """Dec 20 chat review: streamed <think> text was painted into the answer
+    until its closing tag arrived, the reasoning block landed outside the reply,
+    live tool rows showed raw ids, and the header said "Using 1 tool…" under a
+    finished answer."""
+    pg, errors = page
+    send(pg, "reason about it")
+    pg.wait_for_selector(".msg-body:has-text('The folder is empty.')", timeout=15000)
+    row = pg.query_selector(".msg-row.assistant:has-text('The folder is empty.')")
+    assert row.query_selector(".assistant-content > .think-box") is not None
+    assert row.query_selector(".think-label").inner_text().startswith("Thought")
+    assert "Check the folder first." in row.query_selector(".think-body").text_content()
+    assert "<think" not in row.inner_text()
+    assert "list_dir" not in row.query_selector(".tname").text_content()
+    assert row.query_selector(".tool-summary").text_content() == "Used 1 tool"
     assert errors == []

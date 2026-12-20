@@ -130,6 +130,24 @@ class TestWebUIReasoning(unittest.TestCase):
         this path must match."""
         self.assertIn("esc(text)+'</div>'", self.js)
 
+    def test_unclosed_reasoning_never_reaches_the_answer(self) -> None:
+        """A streaming reply has no </think> until the reasoning ends; the
+        live render must treat the open block as reasoning, not as answer."""
+        self.assertIn("stripThinkLive(stripHud(live.raw)", self.js)
+        self.assertIn("THINK_OPEN_RX", self.js)
+
+    def test_reasoning_lives_inside_its_reply(self) -> None:
+        """Appending to the thread put it below the answer, or outside the
+        avatar column on reload."""
+        box = self.js[
+            self.js.index("function rowThinkBox(") : self.js.index("function addThinkingBlock(")
+        ]
+        self.assertIn(".assistant-content", box)
+        add = self.js[
+            self.js.index("function addThinkingBlock(") : self.js.index("function setThinkLabel(")
+        ]
+        self.assertNotIn("getThread()", add)
+
     def test_the_reasoning_block_has_styling(self) -> None:
         css = (_APP_JS.parent / "app.css").read_text(encoding="utf-8")
         self.assertIn(".think-box", css)

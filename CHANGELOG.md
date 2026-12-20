@@ -4,6 +4,36 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## 0.6.3 — 2026-12-20
+
+### A calmer, clearer chat
+
+- **Reasoning stays out of the answer.** A model that thinks out loud no longer
+  streams "<think>…" into its reply while it reasons. Its thinking now folds into one
+  "Thought for 4s" line at the top of the reply it led to, instead of landing below
+  the answer (or outside the reply after a reload).
+- **Tool use reads like a list of steps.** Each step shows a spinner while it runs,
+  a check when it worked and a cross when it failed, with what came back on the same
+  line. Running steps no longer turn amber and results are no longer green and red
+  text pinned to the far edge.
+- **A steady "Thinking" line.** The indicator now stays up while the context is
+  being compacted, instead of disappearing during the slowest part of a turn, and
+  shows the seconds without debug token counts.
+- **Quieter transcript.** Notes read as sentences and the context-size warning is
+  said once per chat instead of every turn. Speed and token counts show on the latest
+  reply and on hover. The streaming cursor is a soft dot instead of a flashing block.
+
+### Fixes from the desktop bug hunt
+
+- **Tool rows use plain words while a reply streams** and say "Used" once they finish.
+- **Stop closes everything it should**: open approval cards and running tool rows.
+- **Switching chats mid-reply is instant** instead of freezing for up to 15 seconds.
+- **Projects behave**: "New project" from Add to project files the chat, a new project
+  is listed first, and a moved chat leaves its old project.
+- **No false "compacting context" note**, and first-run retry notices are visible.
+- **A hidden start at sign-in with no tray icon opens the window** instead of running
+  out of reach.
+
 ## 0.6.2 — 2026-12-19
 
 ### Fixes
