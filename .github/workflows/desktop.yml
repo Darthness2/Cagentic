@@ -4,7 +4,13 @@ name: Desktop
 # (Cagentic.app in a .dmg, for Apple silicon and Intel) with the same scripts a local build uses,
 # then runs each frozen app's self-test — the failures packaging
 # introduces (a data file left behind, a lazily imported module not collected) only show up in
-# the built app, never in the test suite. On a v* tag the installer is attached to the release.
+# the built app, never in the test suite.
+#
+# Publishing (packaging/release/README.md): Actions > Desktop > Run workflow on main with
+# "Publish" ticked, or push a v* tag. Either way the version comes from cagentic/__init__.py and
+# the release is v<version>. Unticked, a manual run is a test build: installers land as workflow
+# artifacts and nothing is published. The dispatch route is AnyGear's: it needs nobody's PC to push
+# a tag, only the Actions tab.
 
 on:
   push:
@@ -16,9 +22,63 @@ on:
       - "pyproject.toml"
       - ".github/workflows/desktop.yml"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish a release of the version on main (unticked: test build only)"
+        type: boolean
+        default: false
 
 jobs:
+  # Every check a release can fail for that doesn't need a build, so a bad Publish run stops in
+  # seconds instead of after twenty minutes of Windows and Mac builds. On a PR or a test build it
+  # only reports the version.
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_KEY: ${{ secrets.CAGENTIC_UPDATE_KEY != '' }}
+          PUBLISH_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' cagentic/__init__.py)
+          [ -n "$version" ] || { echo "::error::no __version__ in cagentic/__init__.py"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          publish=false
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "${GITHUB_REF_NAME#v}" != "$GITHUB_REF_NAME" ]; then
+            publish=true
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME doesn't match cagentic/__init__.py ($version)"; exit 1
+            fi
+          elif [ "$PUBLISH_INPUT" = true ]; then
+            publish=true
+            # A release is what main says it is; publishing a branch would ship unreviewed code.
+            if [ "$GITHUB_REF" != refs/heads/main ]; then
+              echo "::error::Publish runs only on main (this run is on $GITHUB_REF_NAME)"; exit 1
+            fi
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          [ "$publish" = true ] || exit 0
+          if [ "$HAS_KEY" != true ]; then
+            echo "::error::the CAGENTIC_UPDATE_KEY secret is empty; installed apps couldn't verify this release"; exit 1
+          fi
+          if [ ! -f "packaging/release/notes/$version.md" ]; then
+            echo "::error::packaging/release/notes/$version.md is missing; every release needs its notes"; exit 1
+          fi
+          # AnyGear's gotcha: publishing without bumping the version re-uploads the old release in
+          # place, and apps already on it are never offered the new build. A release that already
+          # has its latest.json is finished; one without it (a run that died halfway) may be resumed.
+          if gh release view "v$version" --json assets -q '.assets[].name' 2>/dev/null | grep -qx latest.json; then
+            echo "::error::v$version is already released; bump cagentic/__init__.py first"; exit 1
+          fi
+          echo "Publishing v$version"
+
   windows:
+    needs: prepare
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,10 +122,12 @@ jobs:
             dist/Cagentic-Setup-*.exe
             dist/Cagentic-*-portable.zip
           if-no-files-found: error
+          retention-days: 14
 
   # The Mac app, on both kinds of Mac.
   macos:
     name: macos (${{ matrix.arch }})
+    needs: prepare
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -116,18 +178,25 @@ jobs:
             dist/Cagentic-*-mac-${{ matrix.arch }}.dmg
             dist/Cagentic-*-mac-${{ matrix.arch }}.zip
           if-no-files-found: error
+          retention-days: 14
 
-  # On a v* tag: one signed latest.json naming every build, then everything onto the release.
+  # When publishing: one signed latest.json naming every build, then everything onto the release.
   # One job after the builds, because the manifest must be signed over all of them at once and
   # uploaded last — a Windows app polling mid-release must never see a manifest that names an
   # installer not yet uploaded. Windows is required (installed Windows apps read its block); a
   # Mac build that failed is left out, and Mac apps simply see no update for that release.
   release:
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.windows.result == 'success' }}
-    needs: [windows, macos]
+    if: ${{ always() && needs.prepare.outputs.publish == 'true' && needs.windows.result == 'success' }}
+    needs: [prepare, windows, macos]
     runs-on: ubuntu-latest
+    # Two Publish clicks must not race each other onto one release.
+    concurrency:
+      group: desktop-release
+      cancel-in-progress: false
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -138,19 +207,26 @@ jobs:
           pattern: cagentic-*
           path: dist
           merge-multiple: true
-      # A tag without the signing secret fails here rather than shipping a release no installed
-      # app could update to.
+      # sign_update.py re-checks the key against update_key.pub and refuses a mismatched one, so a
+      # wrong secret fails here rather than shipping a release no installed app could update to.
       - name: Sign the update manifest
         env:
           CAGENTIC_UPDATE_KEY: ${{ secrets.CAGENTIC_UPDATE_KEY }}
         run: |
           shopt -s nullglob
           python packaging/release/sign_update.py dist/Cagentic-Setup-*.exe dist/Cagentic-*-mac-*.zip
-      - name: Attach to the release
+      # The release starts as a draft and is published only once every file is on it, so
+      # releases/latest keeps pointing at the previous release (and its latest.json) until this
+      # one is whole. From a Publish run the tag is created here, at the commit that was built;
+      # a tag made with GITHUB_TOKEN doesn't start the workflow again.
+      - name: Attach to the release and publish it
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "Cagentic ${GITHUB_REF_NAME#v}" --notes-file "packaging/release/notes/${GITHUB_REF_NAME#v}.md"
-          gh release upload "$GITHUB_REF_NAME" dist/Cagentic-Setup-*.exe dist/Cagentic-*-portable.zip dist/Cagentic-*-mac-*.dmg dist/Cagentic-*-mac-*.zip --clobber
-          gh release upload "$GITHUB_REF_NAME" dist/latest.json --clobber
+          tag="v$VERSION"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Cagentic $VERSION" --notes-file "packaging/release/notes/$VERSION.md"
+          gh release upload "$tag" dist/Cagentic-Setup-*.exe dist/Cagentic-*-portable.zip dist/Cagentic-*-mac-*.dmg dist/Cagentic-*-mac-*.zip --clobber
+          gh release upload "$tag" dist/latest.json --clobber
+          # A full release, never a pre-release: releases/latest skips pre-releases.
+          gh release edit "$tag" --draft=false --prerelease=false --latest
