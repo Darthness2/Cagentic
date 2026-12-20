@@ -138,7 +138,10 @@ The version lives in `cagentic/__init__.py` and nowhere else — `pyproject.toml
 reads it via `[tool.setuptools.dynamic]`. Pushing a `v*` tag publishes to PyPI
 through trusted publishing, gated on the full lint+test matrix, and CI fails the
 release if the tag disagrees with `cagentic.__version__`. Bump the version and
-move the `## Unreleased` section under it before tagging.
+move the `## Unreleased` section under it before tagging. The desktop apps are
+published by the *Desktop* workflow: Actions > Desktop > Run workflow on `main`
+with **Publish** ticked (or a `v*` tag); `packaging/release/README.md` is the
+checklist.
 
 ## Security & Configuration Tips
 

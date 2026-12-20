@@ -504,6 +504,25 @@ def test_every_release_has_notes():
     assert notes.is_file() and notes.read_text(encoding="utf-8").strip()
 
 
+def test_the_publish_run_can_read_the_version():
+    """The Desktop workflow's prepare job reads the version with sed, not Python; a reformatted
+    line (single quotes, a type annotation) would leave it empty and fail every Publish run."""
+    init = (ROOT / "cagentic" / "__init__.py").read_text(encoding="utf-8")
+    assert f'__version__ = "{__version__}"' in init.splitlines()
+
+
+def test_a_release_is_published_only_once_whole():
+    """Draft first, latest.json last, then public: releases/latest must never point at a release
+    whose manifest is missing or names an installer not yet uploaded."""
+    workflow = (ROOT / ".github" / "workflows" / "desktop.yml").read_text(encoding="utf-8")
+    create = workflow.index("gh release create")
+    manifest = workflow.index("dist/latest.json --clobber")
+    public = workflow.index("--draft=false")
+    assert "--draft" in workflow[create : workflow.index("\n", create)]
+    assert create < manifest < public
+    assert "publish:" in workflow and "type: boolean" in workflow
+
+
 def test_no_private_key_is_committed():
     for path in ROOT.rglob("*.key"):
         assert ".venv" in path.parts, f"a key file is in the repository: {path}"

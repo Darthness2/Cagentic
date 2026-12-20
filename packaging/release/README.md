@@ -17,16 +17,37 @@ update. It never goes in the repository or a chat.
 
 ## Each release
 
-1. Set the version in `cagentic/__init__.py` (the only place it lives).
+1. Set the version in `cagentic/__init__.py` (the only place it lives). Bump it for **every**
+   release: a Publish run of a version that's already out is refused, because re-uploading in
+   place would never be offered to apps already on that version.
 2. Write `packaging/release/notes/<version>.md`: a few lines a person will read in the update
    card's "What's new" and on the release page. The release fails without it.
 3. Move the CHANGELOG's *Unreleased* section under the version.
-4. Merge to `main`, then tag it: `git tag v<version> && git push origin v<version>`.
-5. The *Desktop* workflow builds the Windows installer and the two Mac apps (Apple silicon,
-   Intel), self-tests each, then its `release` job signs one `latest.json` naming all of them
-   and attaches everything to the release, the manifest last. A Mac build that failed is left
-   out (Mac apps see no update for that release); a failed Windows build stops the release. Publish it as a full release, not a pre-release:
-   `releases/latest` skips pre-releases, so installed apps would never see it.
+4. Merge all of that to `main` in one PR.
+5. On GitHub: **Actions > Desktop > Run workflow**, branch `main`, tick **Publish**, Run.
+   (Pushing the tag `v<version>` does the same and still works, but needs a machine with push
+   rights; the button needs only a browser.)
+6. The run checks first, in seconds: on `main`, the signing secret is set, the notes file exists,
+   and `v<version>` isn't already released. Then it builds the Windows installer and the two Mac
+   apps (Apple silicon, Intel) and self-tests each. Its `release` job signs one `latest.json`
+   naming all of them, puts everything on a draft release, and publishes it as a full release
+   (not a pre-release: `releases/latest` skips those) only when every file is there. A Mac build
+   that failed is left out (Mac apps see no update for that release); a failed Windows build
+   stops the release.
+7. Check the release page has the installer, the portable zip, both `.dmg`s and zips, and
+   `latest.json`.
+
+Things that are easy to get wrong:
+
+- **Publish unticked is a test build.** It builds and self-tests everything and keeps the
+  installers as workflow artifacts for 14 days, and publishes nothing.
+- **Don't merge the next version bump before publishing this one.** A Publish run builds `main`
+  as it is when you click.
+- **A run that died halfway can be re-run.** A release without `latest.json` isn't finished, so
+  the next run picks it up instead of refusing it.
+- The PyPI upload in the CI workflow still runs only on a pushed `v*` tag (and only when the
+  `PUBLISH_PYPI` variable is `true`); a tag the Publish button creates doesn't start other
+  workflows.
 
 ## When a release is bad: rolling back
 
