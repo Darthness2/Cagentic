@@ -87,6 +87,41 @@ def test_a_filed_chat_can_be_seen_and_taken_back_out() -> None:
     assert "!c.project_id||!projChats[c.project_id]" in _JS
 
 
+def test_moving_a_chat_takes_it_out_of_the_project_it_was_in(gw) -> None:
+    # A chat is in one project. Moving it used to leave it in the old project's list too,
+    # so that project went on counting a chat it no longer held.
+    first, second = projects.create("Thesis"), projects.create("Taxes")
+    gw.engine.messages.append({"role": "user", "content": "hello"})
+    gw._save_current()
+    chat_id = gw.session["id"]
+    gw.add_chat_to_project(first["id"], chat_id)
+
+    result = gw.add_chat_to_project(second["id"], chat_id)
+
+    counts = {p["id"]: p["chat_count"] for p in result["projects"]}
+    assert counts == {first["id"]: 0, second["id"]: 1}
+
+
+def test_filing_into_a_project_that_is_gone_is_refused(gw) -> None:
+    # It used to stamp the chat with the dead id, and the chat dropped out of its group.
+    gw.engine.messages.append({"role": "user", "content": "hello"})
+    gw._save_current()
+    result = gw.add_chat_to_project("no-such-project", gw.session["id"])
+    assert "error" in result
+    assert not gw.session.get("project_id")
+
+
+def test_new_project_from_add_to_project_files_the_chat() -> None:
+    # "New project" in the Add to project dialog made an empty project and left the chat
+    # where it was; and the group it opened was the list's last, which is the oldest.
+    assert "showNewProjectModal(chatId)" in _JS[_JS.index("$('#projectModalNewBtn').onclick") :]
+    create = _JS[_JS.index("$('#newProjectOk').onclick") :]
+    create = create[: create.index("\n};")]
+    assert "'/api/projects/add_chat'" in create
+    assert "r.projects[r.projects.length-1]" not in create
+    assert "state._openProjects.add(made.id)" in create
+
+
 # -- stopping a reply ---------------------------------------------------------
 
 
@@ -120,6 +155,38 @@ def test_a_stopped_reply_is_kept(gw, monkeypatch) -> None:
     assert stored["messages"][-1]["role"] == "assistant"
 
 
+def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
+    # Switching chats asks the turn to stop and waits for it, but the engine only looked at
+    # the request between tool calls: a long answer streamed on to its end while the app sat
+    # on the old chat for up to 15 seconds. The stream is closed and what arrived is kept.
+    closed: list[bool] = []
+
+    class StreamingClient:
+        def chat_stream_assembled(self, model=None, messages=(), **_k):
+            try:
+                for i in range(1000):
+                    yield ("delta", f"word{i} ")
+            finally:
+                closed.append(True)
+
+    gw.engine.client = StreamingClient()
+    gw.engine.stream = True
+    gw.engine.learning = False
+    seen: list[str] = []
+
+    def emit(kind: str, data: dict) -> None:
+        if kind == "delta":
+            seen.append(data["text"])
+            if len(seen) == 3:
+                gw.engine._abort_turn = True  # what _interrupt_turn does
+
+    gw.run_turn("write something long", emit)
+
+    assert len(seen) == 3
+    assert closed == [True]
+    assert gw.engine.messages[-1] == {"role": "assistant", "content": "word0 word1 word2"}
+
+
 def test_a_stop_between_a_tool_call_and_its_result_is_left_alone(gw) -> None:
     # Every tool call needs exactly one result; appending prose after an unanswered call
     # would break that pairing, so only a turn still ending on the user's message is touched.
@@ -144,6 +211,26 @@ def test_stop_settles_the_live_reply_and_escape_closes_dialogs_first() -> None:
     # Stop is the last resort, after every dialog and menu has had its turn.
     assert keys.index("closeSettings()") < keys.index("abortGeneration()")
     assert keys.index("closePalette()") < keys.index("abortGeneration()")
+
+
+def test_a_finished_tool_says_used_and_is_named_in_plain_words() -> None:
+    # Live tool rows dropped the label the engine sends, so they read "read_file" until a
+    # reload, and the group heading kept saying "Using 1 tool…" after the tool was done.
+    handler = _function("handle")
+    call = handler[handler.index("k==='tool_call'") : handler.index("k==='tool_result'")]
+    assert "label:d.label" in call and "label_plural:d.label_plural" in call
+    result = handler[handler.index("k==='tool_result'") : handler.index("k==='permission'")]
+    assert "syncToolActivity(" in result
+
+
+def test_a_stopped_turn_closes_its_approval_card_and_running_tools() -> None:
+    # After Stop the gateway has already answered "no", but the card kept live Approve
+    # buttons (Enter still pointed at one) and the tool row said "Running…" for good.
+    assert "settleStaleTurnUI();" in _function("finishTurn")
+    settle = _function("settleStaleTurnUI")
+    assert ".perm-box:not(.decided)" in settle and ".tool-row.pending" in settle
+    # An answered question has to count as decided, or it would be closed as unanswered.
+    assert "box.classList.add('decided');" in _function("showQuestion")
 
 
 # -- small things that looked broken ------------------------------------------

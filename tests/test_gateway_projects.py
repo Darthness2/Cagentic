@@ -427,3 +427,22 @@ def test_context_compact_http_contract(tmp_path, monkeypatch):
         assert payload["usage"]["input"] == payload["after"]
     finally:
         gw.stop()
+
+
+def test_a_body_that_is_not_a_json_object_is_treated_as_empty(tmp_path, monkeypatch):
+    # Handlers read fields with .get(); a JSON list, or bytes that aren't UTF-8, raised
+    # inside the handler instead of being answered like any other malformed request.
+    gw = make_gateway(tmp_path, monkeypatch, 19008)
+    assert gw.start()
+    try:
+        for raw in (b"[1, 2]", b'"text"', b"\xff\xfe{"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{gw.port}/api/projects/create",
+                data=raw,
+                headers={"X-Cagentic-Token": gw.token, "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req) as response:
+                assert response.status == 200
+                assert json.loads(response.read())["project"]["name"] == "Untitled Project"
+    finally:
+        gw.stop()

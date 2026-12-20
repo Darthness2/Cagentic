@@ -251,6 +251,14 @@ footer {
 
   var $ = function (id) { return document.getElementById(id); };
   var selectedModel = null;
+  // The words each screen opens with. A state without a title of its own puts these back:
+  // keeping whatever the last one said showed "The download didn't finish" over a startup
+  // crash that came after a failed download.
+  var defaults = {
+    ollamaTitle: $('ollamaTitle').textContent,
+    ollamaDetail: $('ollamaDetail').textContent,
+    errorTitle: $('errorTitle').textContent
+  };
 
   // pywebview injects its bridge asynchronously; a click that lands before it does is queued
   // rather than dropped, because the first thing a person does on a stalled screen is click.
@@ -316,8 +324,8 @@ footer {
     show: function (s) {
       if (s.view === 'starting') { $('status').textContent = s.status || 'Starting…'; }
       if (s.view === 'ollama') {
-        if (s.title) $('ollamaTitle').textContent = s.title;
-        if (s.detail) $('ollamaDetail').textContent = s.detail;
+        $('ollamaTitle').textContent = s.title || defaults.ollamaTitle;
+        $('ollamaDetail').textContent = s.detail || defaults.ollamaDetail;
       }
       if (s.view === 'models') renderModels(s.models || []);
       if (s.view === 'pulling') {
@@ -326,11 +334,14 @@ footer {
         var known = s.total > 0;
         bar.classList.toggle('indeterminate', !known);
         bar.firstElementChild.style.width = known ? Math.min(100, s.completed / s.total * 100).toFixed(1) + '%' : '';
-        $('pullDone').textContent = known ? fmtBytes(s.completed) + ' of ' + fmtBytes(s.total) : (s.status || 'Preparing…');
+        // A retry says so in words ("The connection dropped. Trying again in 5s…"); under the
+        // byte count it was hidden, and the bar just stopped with no reason given.
+        $('pullDone').textContent = s.retrying ? s.status
+          : known ? fmtBytes(s.completed) + ' of ' + fmtBytes(s.total) : (s.status || 'Preparing…');
         $('pullRate').textContent = s.rate ? fmtBytes(s.rate) + '/s' : '';
       }
       if (s.view === 'error') {
-        if (s.title) $('errorTitle').textContent = s.title;
+        $('errorTitle').textContent = s.title || defaults.errorTitle;
         $('errorDetail').textContent = s.detail || '';
       }
       view(s.view);
