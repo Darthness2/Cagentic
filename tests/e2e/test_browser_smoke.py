@@ -54,6 +54,14 @@ class ScriptedClient:
                     }
                 ],
             }
+        if "read the notes" in str(last_user) and not tool_done:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "read_file", "arguments": {"path": "notes.txt"}}}
+                ],
+            }
         if "picture" in str(last_user):
             return {
                 "role": "assistant",
@@ -87,6 +95,7 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     workspace = tmp_path / "work"
     workspace.mkdir()
+    (workspace / "notes.txt").write_text("one\ntwo\n")
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))
     agent = Agent(ScriptedClient(), "test-model", workspace, stream=True)
     gw = Gateway(agent, {"gateway": {"port": PORT}}, port=PORT)
@@ -144,4 +153,27 @@ def test_a_remote_image_waits_for_a_click(page):
     assert not any("images.example" in u for u in requested)
     gate.click()
     pg.wait_for_selector("img.md-img, .msg-body:has-text('a cat')", timeout=5000)
+    assert errors == []
+
+
+def test_a_finished_tool_reads_used_with_its_plain_name(page):
+    # While streaming, the row showed "read_file" and the heading stayed on "Using 1 tool…".
+    pg, errors = page
+    send(pg, "please read the notes")
+    pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
+    pg.wait_for_selector(".tool-summary:has-text('Used 1 tool')", timeout=5000)
+    names = pg.eval_on_selector_all(".tool-row .tname", "els => els.map(e => e.textContent)")
+    assert names and "read_file" not in names
+    assert errors == []
+
+
+def test_stop_closes_an_open_approval_card(page):
+    # The card kept live Approve buttons after Stop, for a request nobody was waiting on.
+    pg, errors = page
+    send(pg, "please write the file")
+    pg.wait_for_selector(".perm-box .perm-btns", timeout=15000)
+    pg.click("#stopBtn")
+    pg.wait_for_selector(".perm-box.decided", timeout=5000)
+    assert pg.query_selector(".perm-box .perm-btns") is None
+    assert pg.query_selector(".tool-row.pending") is None
     assert errors == []

@@ -248,6 +248,7 @@ def pull_model(
                     "completed": sum(done for done, _ in layers.values()),
                     "total": sum(size for _, size in layers.values()),
                     "rate": 0,
+                    "retrying": True,
                 }
             )
             if cancelled.wait(delay):
@@ -693,7 +694,10 @@ class DesktopApp:
 
         def progress(p: dict) -> None:
             now = time.monotonic()
-            if now - last[0] >= 0.15:  # the page needs ~7 updates a second, not hundreds
+            # The page needs ~7 updates a second, not hundreds. A retry notice always goes
+            # through: it follows the last progress line within milliseconds, so the throttle
+            # dropped it, and the screen sat frozen through the whole wait with no reason given.
+            if p.get("retrying") or now - last[0] >= 0.15:
                 last[0] = now
                 self.splash("pulling", name=model.name, **p)
 

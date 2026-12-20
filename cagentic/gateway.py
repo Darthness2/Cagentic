@@ -1609,6 +1609,15 @@ class Gateway:
 
     def add_chat_to_project(self, project_id: str, chat_id: str) -> dict:
         proj = projects.add_chat(project_id, chat_id)
+        if proj is None:
+            # Filing into a project that is gone used to stamp the chat with its id anyway,
+            # and the chat then vanished from every group in the sidebar but "Chats".
+            return {"error": "That project no longer exists."}
+        # A chat is in one project. Moving it left it listed in the old one as well, so
+        # that project kept counting it.
+        for other in projects.list_all():
+            if other["id"] != project_id and chat_id in other.get("chats", []):
+                projects.remove_chat(other["id"], chat_id)
         # Also update the session's project_id
         data = sessions.load(chat_id)
         if data:
@@ -3915,9 +3924,11 @@ class _Handler(BaseHTTPRequestHandler):
             return {}
         raw = self.rfile.read(length) if length else b"{}"
         try:
-            return json.loads(raw or b"{}")
-        except json.JSONDecodeError:
+            data = json.loads(raw or b"{}")
+        except ValueError:  # bad JSON, or bytes that aren't UTF-8
             return {}
+        # Every handler reads fields with .get(); a JSON list or string here was a 500.
+        return data if isinstance(data, dict) else {}
 
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?")[0]

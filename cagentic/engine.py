@@ -1467,7 +1467,11 @@ class QueryEngine:
                     },
                 )
 
-        _pre = estimate_tokens(self.messages) + _schema_tokens
+        # Measured the way manage_context measures it: the messages alone. Adding the tool
+        # definitions here (which compaction can't touch) announced "compacting context" on
+        # turns where nothing was compacted, every turn for a small window, while auto_compact
+        # below compared the messages alone against the same budget and did nothing.
+        _pre = estimate_tokens(self.messages)
         _budget = self.compact_threshold()
         will_compact = _pre > _budget
         if will_compact:
@@ -1540,7 +1544,19 @@ class QueryEngine:
                     watchdog = ui.SilenceWatchdog()
                     got_first = False
                     try:
-                        for kind, payload in msg.iter():
+                        stream_iter = msg.iter()
+                        for kind, payload in stream_iter:
+                            if self._abort_turn:
+                                # Opening another chat, deleting this one or editing a message
+                                # asks the turn to stop and then waits for it. The flag was only
+                                # read between tool calls, so a long answer streamed on to its
+                                # end while the app sat frozen on the old chat for up to 15s.
+                                # Closing the generator closes the connection, which is how the
+                                # provider is told to stop; the gateway keeps what arrived.
+                                close = getattr(stream_iter, "close", None)
+                                if close is not None:
+                                    close()
+                                return
                             if kind == "delta":
                                 if not got_first:
                                     spinner.stop()

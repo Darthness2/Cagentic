@@ -2090,6 +2090,7 @@ function showQuestion(d){
   box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>';
 
   const send=(text)=>{
+    box.classList.add('decided');
     box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>'
       +'<div class="perm-decided">'+esc(text)+'</div>';
     fetch('/api/answer',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -2303,12 +2304,17 @@ function handle(ev){
   } else if(k==='plan'){
     addPlanBlock(d.steps||[]); settleLiveSegment();
   } else if(k==='tool_call'){
-    const row=ensureLiveAssistant(); settleLiveSegment(); live.toolRow=addToolRow({name:d.name,summary:d.summary},false,row);
+    // The engine sends the plain-words label with every call. Dropping it here showed
+    // "read_file" while a reply streamed, and "Read a file" only after a reload.
+    const row=ensureLiveAssistant(); settleLiveSegment(); live.toolRow=addToolRow({name:d.name,label:d.label,label_plural:d.label_plural,summary:d.summary},false,row);
   } else if(k==='tool_result'){
     if(live.toolRow){
       // Live and reloaded tool rows deliberately share one finalizer so their
       // status, result excerpt, and error treatment cannot drift again.
       finishToolRow(live.toolRow,{ok:d.ok,first_line:d.first_line});
+      // The group's heading counts pending rows; without this it kept saying
+      // "Using 1 tool…" after the tool had finished and the reply was written.
+      syncToolActivity(live.toolRow.closest('.tool-activity'));
       live.toolRow=null;
     }
   } else if(k==='permission'){ settleLiveSegment(); showPermission(d);
@@ -2537,7 +2543,12 @@ function showCtx(e,chatId){
   positionCtxMenu(m,e);
   requestAnimationFrame(()=>m.querySelector('.ctx-item')?.focus());
 }
-function showNewProjectModal(){
+// Set when "New project" is picked from the Add to project dialog: the chat that
+// dialog was opened for goes into the project once it exists. Without it the
+// project was made empty and the chat stayed where it was.
+let _newProjectForChat=null;
+function showNewProjectModal(forChat=null){
+  _newProjectForChat=forChat||null;
   $('#newProjectInput').value='';
   openDialog('#newProjectModal','#newProjectInput');
 }
@@ -2707,9 +2718,9 @@ $('#projectModalClose').onclick=closeProjectPicker;
 $('#projectModalCancel').onclick=closeProjectPicker;
 $('#projectModal').addEventListener('click',e=>{ if(e.target.id==='projectModal') closeProjectPicker(); });
 $('#projectModalNewBtn').onclick=()=>{
+  const chatId=_projPickChatId;
   closeProjectPicker();
-  showNewProjectModal();
-  // After creating, the new project modal handler will refresh
+  showNewProjectModal(chatId);
 };
 
 // ---- PROJECT CONFIG MODAL ---------------------------------------------------
@@ -3358,7 +3369,28 @@ function setBusy(on){
   sendBtn.classList.toggle('hidden',on);
   $('#stopBtn').classList.toggle('hidden',!on); syncComposerState(); _syncWorkspacePane();
 }
+// A turn that ends early (Stop, an error, a dropped connection) can leave an
+// approval card with live buttons and a tool row that says "Running…" forever.
+// The gateway has already answered "no" for the card, so a click would only post
+// an answer nobody is waiting for. Close them as what they are: not run.
+function settleStaleTurnUI(){
+  getThread().querySelectorAll('.perm-box:not(.decided)').forEach(box=>{
+    box.classList.add('decided');
+    box.querySelectorAll('.perm-btns,.ask-row').forEach(el=>el.remove());
+    const note=document.createElement('div'); note.className='perm-decided denied';
+    note.textContent='Not answered: the reply stopped';
+    box.appendChild(note);
+  });
+  getThread().querySelectorAll('.tool-row.pending').forEach(row=>{
+    row.classList.remove('pending'); row.classList.add('bad');
+    let res=row.querySelector('.tres'); if(!res){ res=document.createElement('span'); res.className='tres'; row.appendChild(res); }
+    res.textContent='Stopped';
+    syncToolActivity(row.closest('.tool-activity'));
+  });
+  live.toolRow=null;
+}
 function finishTurn(announce=true, refresh=true){
+  settleStaleTurnUI();
   setBusy(false); const ts=$('#tokenStats'); if(ts) ts.classList.add('hidden');
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
@@ -3767,9 +3799,22 @@ $('#newProjectModalClose').onclick=closeNewProjectModal;
 $('#newProjectCancel').onclick=closeNewProjectModal;
 $('#newProjectOk').onclick=async()=>{
   const name=$('#newProjectInput').value.trim(); if(!name) return;
+  const forChat=_newProjectForChat; _newProjectForChat=null;
   closeNewProjectModal();
-  const r=await api('/api/projects/create',{name});
-  state.projects=r.projects; state._openProjectsRoot=true; state._openProjects.add(r.projects[r.projects.length-1].id); renderSessions();
+  try{
+    const r=await api('/api/projects/create',{name});
+    state.projects=r.projects; state._openProjectsRoot=true;
+    // The new project by its id: the list is newest-first, so its last entry was
+    // the oldest project, which is the one that used to be opened.
+    const made=r.project||{};
+    if(made.id) state._openProjects.add(made.id);
+    if(forChat&&made.id){
+      const moved=await api('/api/projects/add_chat',{project_id:made.id,chat_id:forChat});
+      state.projects=moved.projects; state.chats=moved.chats;
+      toast('Moved to '+(made.name||name));
+    }
+    renderSessions();
+  }catch(e){ toast(e.message||'The project could not be created.',true); }
 };
 $('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#newProjectOk').click(); });
 $('#backdrop').onclick=()=>{closeSessions();};

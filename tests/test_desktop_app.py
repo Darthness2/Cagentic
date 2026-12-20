@@ -487,6 +487,7 @@ def test_first_run_download_retries_a_dropped_connection_and_explains_a_dead_end
     updates: list[dict] = []
     desktop.pull_model("http://127.0.0.1:11434", "llama3.2", updates.append, threading.Event())
     assert any("Trying again" in u["status"] for u in updates)
+    assert all(u.get("retrying") for u in updates if "Trying again" in u["status"])
     assert updates[-1]["completed"] == 10
 
     plays[:] = [[{"error": "pull model manifest: file does not exist"}]]
@@ -592,3 +593,37 @@ def test_the_splash_url_carries_its_settings_in_the_fragment_not_a_query():
         encoding="utf-8"
     )
     assert "location.hash" in page, "the splash reads what the app passes"
+
+
+def test_a_retry_notice_reaches_the_first_run_screen(tmp_path, monkeypatch):
+    """It follows the last progress line within milliseconds, so the screen's throttle used to
+    drop it, and the bar sat frozen through the whole wait with no reason given."""
+    app, window = make_app(tmp_path)
+
+    def fake_pull(host, model, on_progress, cancelled):
+        on_progress({"status": "pulling", "completed": 4, "total": 10, "rate": 1})
+        on_progress(
+            {
+                "status": "Lost the connection. Trying again in 2s…",
+                "completed": 4,
+                "total": 10,
+                "rate": 0,
+                "retrying": True,
+            }
+        )
+
+    monkeypatch.setattr(desktop, "pull_model", fake_pull)
+    app._pull(desktop.STARTER_MODELS[1])
+    assert any("Trying again" in script for script in window.scripts)
+
+
+def test_the_first_run_screen_puts_back_its_own_words():
+    """A state without a title kept the previous one: a startup crash after a failed download
+    was headed "The download didn't finish". And a retry was hidden under the byte count."""
+    page = (Path(desktop.__file__).parent / "desktop_assets" / "splash.html").read_text(
+        encoding="utf-8"
+    )
+    assert "if (s.title) $('errorTitle')" not in page
+    assert "s.title || defaults.errorTitle" in page
+    assert "s.title || defaults.ollamaTitle" in page
+    assert "s.retrying ? s.status" in page
