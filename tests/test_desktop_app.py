@@ -423,6 +423,22 @@ def test_a_sign_in_launch_shows_the_window_when_setup_needs_the_person(tmp_path,
     assert window.shown == 1 and app.background is False
 
 
+def test_a_hidden_launch_whose_tray_failed_shows_the_window(tmp_path, monkeypatch):
+    # Hidden is only reachable through the tray; without one the app would be running with
+    # no window and no icon.
+    app = desktop.DesktopApp(tmp_path / "log")
+    window = HideableWindow()
+    app.window = window
+    app._window_hidden = True
+    app.tray = None
+    monkeypatch.setattr(app, "_prepare", lambda: app._stop.set())
+    monkeypatch.setattr(
+        app, "_retry", type("E", (), {"wait": lambda s: None, "clear": lambda s: None})()
+    )
+    app.boot()
+    assert window.shown == 1 and app._window_hidden is False
+
+
 def test_a_sign_in_launch_does_not_pop_an_open_window():
     shown = threading.Event()
     first = desktop.SingleInstance(on_show=shown.set)

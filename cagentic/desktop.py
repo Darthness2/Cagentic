@@ -862,6 +862,11 @@ class DesktopApp:
 
     def boot(self) -> None:
         """Runs on pywebview's worker once the window exists: prepare, then start the runtime."""
+        if self._window_hidden and self.tray is None:
+            # A sign-in launch opens hidden because the tray can bring the window back. If the
+            # tray then failed to start there was no way to reach the app at all short of
+            # launching it a second time, so it shows itself instead.
+            self.bring_forward()
         try:
             while not self._stop.is_set():
                 model = self._prepare()
