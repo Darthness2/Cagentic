@@ -469,11 +469,55 @@ function extractThink(text){
   while((m=THINK_RX.exec(text||''))!==null){ const t=(m[1]||'').trim(); if(t) out.push(t); }
   return out;
 }
-function addThinkingBlock(text){
+/* A streaming reply is open-ended: until </think> arrives the reasoning has no
+   closing tag, so THINK_RX matched nothing and "<think>The user wants..." was
+   painted into the answer as text (Dec 20 chat review). While streaming, an
+   unclosed block is reasoning still being written, and a half-typed tag at the
+   very end is held back for the frame it takes the rest to arrive. */
+const THINK_OPEN_RX=/<think(?:ing)?>([\s\S]*)$/i;
+const THINK_PARTIAL_RX=/<\/?(?:t|th|thi|thin|think|thinki|thinkin|thinking)?$/i;
+function stripThinkLive(text,final){
+  let s=stripThink(text).replace(THINK_OPEN_RX,'');
+  if(!final) s=s.replace(THINK_PARTIAL_RX,'');
+  return s.trim();
+}
+function openThink(text){
+  const m=THINK_OPEN_RX.exec((text||'').replace(THINK_RX,''));
+  return m?m[1].replace(THINK_PARTIAL_RX,'').trim():null;
+}
+/* Reasoning belongs to the reply it explains. It used to be appended to the
+   thread wherever the stream happened to be: below the finished answer while
+   streaming, outside the avatar column on reload. Now each reply has at most
+   one "Thought process" disclosure at the top of its content, above the tools,
+   the way the other assistants show it. Reasoning from later steps of the same
+   reply is added to that one block rather than stacking new ones. */
+function rowThinkBox(row){
+  const content=row&&row.querySelector('.assistant-content'); if(!content) return null;
+  let box=content.querySelector(':scope > .think-box');
+  if(!box){
+    box=document.createElement('details'); box.className='think-box';
+    box.innerHTML='<summary><svg class="ico sm think-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="think-label">Thought process</span></summary><div class="think-body"></div>';
+    content.insertBefore(box,content.firstChild);
+  }
+  return box;
+}
+function addThinkingBlock(text,row){
   text=(text||'').trim(); if(!text) return null;
-  const box=document.createElement('details'); box.className='think-box';
-  box.innerHTML='<summary>reasoning</summary><div class="think-body">'+esc(text)+'</div>';
-  getThread().appendChild(box); scrollDown(); return box;
+  row=row||ensureLiveAssistant();
+  const box=rowThinkBox(row); if(!box) return null;
+  const body=box.querySelector('.think-body');
+  const prev=(body.textContent||'').trim();
+  if(prev) body.insertAdjacentHTML('beforeend','\n\n'+esc(text));
+  else body.outerHTML='<div class="think-body">'+esc(text)+'</div>';
+  box._prev=box.querySelector('.think-body').textContent;
+  scrollDown(); return box;
+}
+function setThinkLabel(box,text){ const l=box&&box.querySelector('.think-label'); if(l) l.textContent=text; }
+function finishThinkBox(box){
+  if(!box||!box.classList.contains('live')) return;
+  box.classList.remove('live');
+  const secs=box._start?Math.max(1,Math.round((Date.now()-box._start)/1000)):0;
+  setThinkLabel(box,secs?'Thought for '+secs+'s':'Thought process');
 }
 function addPlanBlock(steps){
   if(!steps||!steps.length) return null;
@@ -484,11 +528,15 @@ function addPlanBlock(steps){
 /* Reasoning arrives incrementally on the delta stream, so the live block is
    rewritten in place rather than appended once per token. */
 function syncThinking(raw){
-  const blocks=extractThink(raw);
-  if(!blocks.length) return;
-  const text=blocks.join('\n\n');
-  if(!live.thinkBox||!live.thinkBox.isConnected) live.thinkBox=addThinkingBlock(text);
-  else { const body=live.thinkBox.querySelector('.think-body'); if(body) body.textContent=text; }
+  const blocks=extractThink(raw), open=openThink(raw);
+  if(!blocks.length&&open===null) return;
+  if(!live.thinkBox||!live.thinkBox.isConnected) live.thinkBox=rowThinkBox(ensureLiveAssistant());
+  const box=live.thinkBox; if(!box) return;
+  const cur=blocks.concat(open?[open]:[]).join('\n\n');
+  box.querySelector('.think-body').textContent=[box._prev||'',cur].filter(Boolean).join('\n\n');
+  if(open!==null){
+    if(!box.classList.contains('live')){ box._start=box._start||Date.now(); box.classList.add('live'); setThinkLabel(box,'Thinking'); }
+  } else finishThinkBox(box);
 }
 
 function stripHud(text){ return (text||'').replace(HUD_RX,'').trim(); }
@@ -1894,6 +1942,8 @@ function syncToolActivity(activity){
   const count=rows.reduce((total,row)=>total+(parseInt(row.dataset.cnt)||1),0);
   const label=activity.querySelector('.tool-summary');
   if(label) label.textContent=(pending?'Using ':'Used ')+count+' tool'+(count===1?'':'s')+(pending?'\u2026':'');
+  activity.classList.toggle('running',pending);
+  activity.classList.toggle('has-error',!pending&&rows.some(row=>row.classList.contains('bad')));
 }
 // The gateway sends both a singular phrase and a plural template with every tool
 // event, so a collapsed run reads "Listed 4 directories" rather than "list_dir x4".
@@ -1933,13 +1983,14 @@ function addToolRow(t, done, hostRow){
   const row=document.createElement('div'); row.className='tool-row'+outcome;
   row.setAttribute('role','status'); row.setAttribute('aria-live','polite');
   row.dataset.name=t.name||'';
-  const isCmd=(t.name||'').startsWith('run_')||(t.name||'').startsWith('bash');
-  const icon='<svg class="ico sm" aria-hidden="true"><use href="#'+(isCmd?'i-chevron-right':'i-check')+'"/></svg>';
-  const iconColor=isCmd?'var(--warn)':'var(--accent)';
-  row.innerHTML='<span class="tool-icon" style="color:'+iconColor+'">'+icon+'</span>'+
+  /* One status mark per row: a spinner while it runs, a check when it worked,
+     a cross when it failed. It used to be a check from the start (and a
+     chevron for commands), so a running or failed call looked done. */
+  row.innerHTML='<span class="tool-icon" aria-hidden="true"><span class="tool-spin"></span>'+
+    '<svg class="ico sm tool-ok"><use href="#i-check"/></svg><svg class="ico sm tool-bad"><use href="#i-close"/></svg></span>'+
     '<span class="tname">'+esc(toolLabel(t,1))+'</span>'+
     (t.summary?'<span class="tsum">'+esc(t.summary)+'</span>':'')+
-    '<span class="tres">'+(done?esc(t.first_line||(t.ok===false?'Failed':'Done')):'Running&#8230;')+'</span>';
+    '<span class="tres"></span>';
   if(done) finishToolRow(row,t);
   thread.appendChild(row); syncToolActivity(activity); scrollDown(); return row;
 }
@@ -1970,6 +2021,7 @@ function finishToolRow(row,t){
       b.textContent='Manage'; b.onclick=()=>openSettings('personalization',{focus:'#stMemTitle'});
       row.appendChild(b);
     }
+    syncToolActivity(row.closest('.tool-activity'));
     return;
   }
   row.classList.remove('pending','ok','bad');
@@ -1978,8 +2030,15 @@ function finishToolRow(row,t){
   let res=row.querySelector('.tres');
   if(t.ok===true||t.ok===false){
     if(!res){res=document.createElement('span');res.className='tres';row.appendChild(res);}
-    res.textContent=(t.ok?'\u2713 ':'\u2717 ')+(t.first_line||'').slice(0,90);
-  } else if(res) res.remove();
+    // The icon carries pass/fail now, so the result is just what happened, in
+    // words: no tick prefix, and no "ERROR:" (the engine's marker, not a sentence).
+    const line=String(t.first_line||'').replace(/^ERROR:\s*/i,'');
+    res.textContent=line?line.slice(0,90):(t.ok?'':'Failed');
+    res.title=line;
+  } else if(res) res.textContent='';
+  // The header counted "Using 3 tools…" and was never told the calls had
+  // finished, so it said "Using" under a completed answer.
+  syncToolActivity(row.closest('.tool-activity'));
 }
 // One app-wide toast for things that are about the app, not about the reply:
 // "Now using llama3.2", "Moved to Thesis". They used to be written into the
@@ -2003,9 +2062,16 @@ function toast(text,isErr,action){
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
 }
 function addNote(text, isErr){
+  text=String(text||'').trim();
+  // Engine notes are written lowercase for the terminal ("the 54 enabled
+  // tools take…"); in the chat they read as sentences.
+  if(text) text=text.charAt(0).toUpperCase()+text.slice(1);
+  // The context-size warning arrived on every turn, so a chat grew one
+  // identical paragraph per message. Say a note once per chat.
+  if(!isErr&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.textContent===text)) return;
   const n=document.createElement('div'); n.className='note-row'+(isErr?' err':'');
   n.setAttribute('role',isErr?'alert':'status');
-  n.textContent=text||''; getThread().appendChild(n); scrollDown();
+  n.textContent=text; getThread().appendChild(n); scrollDown();
 }
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
@@ -2178,12 +2244,21 @@ function ensureLiveBody(){
   live.body=body; live.raw=''; return body;
 }
 // Keep each finished stretch of the live reply as markdown, for Copy.
+// A reply's reasoning can come in several steps (think, use a tool, think
+// again). Each finished step is kept so the next one adds to it.
+function settleLiveThink(){
+  const box=live.thinkBox; if(!box||!box.isConnected) return;
+  finishThinkBox(box); box._prev=box.querySelector('.think-body').textContent;
+}
 function stashLiveRaw(){
   if(live.row&&live.raw) (live.row._rawParts=live.row._rawParts||[]).push(live.raw);
 }
 function settleLiveSegment(){
   stashLiveRaw();
   if(live.body){ flushLiveBody(); live.body.classList.remove('cursor'); live.body.dataset.settled='true'; }
+  // After the last paint: settling first and painting after added this
+  // step's reasoning to the block a second time.
+  settleLiveThink();
   live.body=null; live.raw='';
 }
 // md() parses a whole document, so running it on a half-arrived reply makes the
@@ -2230,7 +2305,7 @@ function paintLiveBody(final){
   _liveRenderFrame=0; _liveLastPaint=Date.now();
   if(!live.body||!live.body.isConnected) return;
   syncThinking(live.raw);
-  live.body.innerHTML=md(completeStreamingMarkdown(stripThink(stripHud(live.raw)),final===true));
+  live.body.innerHTML=md(completeStreamingMarkdown(stripThinkLive(stripHud(live.raw),final===true),final===true));
   live.body.classList.add('cursor'); scrollDown();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
@@ -2254,7 +2329,7 @@ function settleLiveBody(discard=false){
     _liveRenderFrame=0;
     live.body.closest('.msg-row.assistant')?.remove();
   } else {
-    flushLiveBody(); stashLiveRaw();
+    flushLiveBody(); stashLiveRaw(); settleLiveThink();
     live.body.classList.remove('cursor');
   }
   live.body=null; live.raw='';
@@ -2269,18 +2344,24 @@ function showThinking(){
   _curVerb=randomVerb();
   const t=document.createElement('div'); t.className='thinking-row';
   t.setAttribute('role','status'); t.setAttribute('aria-live','polite');
-  t.innerHTML=avatarHTML()+'<span>'+_curVerb+'\u2026</span><div class="thinking-dots" aria-hidden="true"><span></span><span></span><span></span></div><span class="thinking-timer" id="thinkTimer"></span>';
+  /* One quiet line in the reply's own column: the mark, a shimmering verb and
+     the seconds. It used to add three bouncing dots and live token arrows
+     (an estimate, counted as characters / 4), which read as a debug panel. */
+  t.innerHTML=avatarHTML()+'<span class="thinking-label">'+_curVerb+'</span><span class="thinking-timer" id="thinkTimer"></span>';
   getThread().appendChild(t); scrollDown(); live.thinking=t;
   live.turnStart=Date.now(); live.tokensIn=0; live.tokensOut=0;
   const timerEl=t.querySelector('#thinkTimer');
-  _thinkTimer=setInterval(()=>{ if(!live.turnStart){clearInterval(_thinkTimer);_thinkTimer=null;return;} const s=((Date.now()-live.turnStart)/1000).toFixed(1); let parts=[s+'s']; if(live.tokensIn) parts.push('\u2193'+live.tokensIn); if(live.tokensOut) parts.push('\u2191'+live.tokensOut); if(timerEl) timerEl.textContent=parts.join(' \u00b7 '); },100);
+  _thinkTimer=setInterval(()=>{ if(!live.turnStart){clearInterval(_thinkTimer);_thinkTimer=null;return;} const s=Math.floor((Date.now()-live.turnStart)/1000); if(timerEl) timerEl.textContent=s>=1?s+'s':''; },250);
 }
 function clearThinking(){ if(live.thinking){live.thinking.remove();live.thinking=null;} if(_thinkTimer){clearInterval(_thinkTimer);_thinkTimer=null;} }
+// A note ("Compacting context…") is not the model answering. It used to
+// dismiss the indicator, so the slowest part of a turn showed nothing at all.
+function keepThinkingLast(){ if(live.thinking&&live.thinking.isConnected) getThread().appendChild(live.thinking); }
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
-  if(k!=='user'&&k!=='context') clearThinking();
+  if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn') clearThinking();
   if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.row.classList.remove('tool-only');
@@ -2299,7 +2380,7 @@ function handle(ev){
     /* The engine emits this for models that wrap reasoning in <think> tags.
        Nothing rendered it before, so on the web the reasoning was either lost
        (non-streaming) or dumped raw into the answer body (streaming). */
-    addThinkingBlock(d.text||'');
+    addThinkingBlock(d.text||'',ensureLiveAssistant());
     settleLiveSegment();
   } else if(k==='plan'){
     addPlanBlock(d.steps||[]); settleLiveSegment();
@@ -2325,8 +2406,8 @@ function handle(ev){
     live.tokensIn=+d.used||0;
     showContextMeter(+d.used||0, +d.limit||0);
   } else if(k==='info'){
-    addNote(d.text,false); settleLiveBody(false);
-  } else if(k==='warn'){ settleLiveBody(true); addNote(d.text,false);
+    addNote(d.text,false); settleLiveBody(false); keepThinkingLast();
+  } else if(k==='warn'){ settleLiveBody(true); addNote(d.text,false); keepThinkingLast();
   } else if(k==='error'){ settleLiveBody(false); addNote(d.text||'Something went wrong. Try again.',true);
   } else if(k==='widget'){
     // show_widget SSE event — render a dedicated specialty card in the output
@@ -2334,7 +2415,7 @@ function handle(ev){
     live.body=null;
     renderWidget(d);
   } else if(k==='done'){
-    flushLiveBody(); stashLiveRaw(); live.raw='';
+    flushLiveBody(); stashLiveRaw(); settleLiveThink(); live.raw='';
     if(live.body) live.body.classList.remove('cursor'); live.body=null;
     if(_thinkTimer){clearInterval(_thinkTimer);_thinkTimer=null;}
     /* turn_usage is this turn alone; usage is the session running total, which
@@ -2940,16 +3021,18 @@ function setCurrent(cur){
   clearLog();
   if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); return; }
   compactOrb(true);
-  let idx=0, pendingTools=[];
+  let idx=0, pendingTools=[], pendingThinks=[];
+  // Reasoning is shown inside the reply it led to, so it waits for that row.
+  const withThinks=row=>{ if(pendingThinks.length){ addThinkingBlock(pendingThinks.join('\n\n'),row); pendingThinks=[]; } return row; };
   _stick=true;
   cur.messages.forEach(m=>{
     let row;
     if(m.role==='user'){
-      if(pendingTools.length){ const toolsRow=addAssistant('',pendingTools); toolsRow.style.setProperty('--i',Math.min(idx++,5)); pendingTools=[]; }
+      if(pendingTools.length||pendingThinks.length){ const toolsRow=withThinks(addAssistant('',pendingTools)); toolsRow.style.setProperty('--i',Math.min(idx++,5)); pendingTools=[]; }
       row=addUser(m.content); idx++;
     }
     else {
-      (m.thinking||[]).forEach(text=>addThinkingBlock(text));
+      pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim()));
       addPlanBlock(m.plan||[]);
       const html=md(stripThink(stripHud(m.content)));
       const hasContent=html&&html.trim();
@@ -2957,12 +3040,12 @@ function setCurrent(cur){
       // Use that same shape as the live SSE renderer; falling back to names
       // keeps older saved chats compatible.
       const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]);
-      if(hasContent){ row=addAssistant(html,pendingTools.concat(tools),m.content); pendingTools=[]; renderPanels(m.content); idx++; }
+      if(hasContent){ row=withThinks(addAssistant(html,pendingTools.concat(tools),m.content)); pendingTools=[]; renderPanels(m.content); idx++; }
       else pendingTools.push(...tools);
     }
     if(row) row.style.setProperty('--i',Math.min(idx-1,5));
   });
-  if(pendingTools.length){ const row=addAssistant('',pendingTools); row.style.setProperty('--i',Math.min(idx,5)); }
+  if(pendingTools.length||pendingThinks.length){ const row=withThinks(addAssistant('',pendingTools)); row.style.setProperty('--i',Math.min(idx,5)); }
   scrollDown(true);
 }
 
