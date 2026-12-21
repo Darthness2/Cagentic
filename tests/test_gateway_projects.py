@@ -265,18 +265,21 @@ def test_gateway_model_switch_changes_provider_and_persists_full_spec(tmp_path, 
     assert gw.engine.client is clients["openai"]
 
 
-def test_first_successful_turn_gets_one_ai_generated_title(tmp_path, monkeypatch):
+def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
+    """Dec 21 (Mete): name the chat first. The title used to be written after the
+    reply but before the stream ended, so a large local model kept Stop up for
+    minutes under a finished answer."""
     gw = make_gateway(tmp_path, monkeypatch, 19009)
+    order = []
     title_requests = []
 
     def fake_title(model, messages, **_kwargs):
-        title_requests.append((model, messages))
-        return {"content": "Gateway Reliability Fixes"}
+        title_requests.append(messages)
+        order.append("title-call")
+        return {"content": "**Gateway Reliability Fixes**"}
 
-    # run_turn calls submit_message(model_message, display_prompt=...); a stub that
-    # only takes the positional arg raises TypeError, which run_turn's broad handler
-    # turns into an "error" event, so the turn never completes and no title is built.
     def fake_turn(message, **_kwargs):
+        order.append("reply")
         gw.engine.messages.extend(
             [
                 {"role": "user", "content": message},
@@ -289,36 +292,46 @@ def test_first_successful_turn_gets_one_ai_generated_title(tmp_path, monkeypatch
     monkeypatch.setattr(gw.engine.client, "chat", fake_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
 
-    gw.run_turn("Please improve gateway reliability", lambda *_args: None)
+    events = []
+
+    def emit(kind, data):
+        events.append((kind, data))
+        if kind == "chat_titled":
+            order.append("titled")
+            # The chat is listed, under its title, while the reply is still to come.
+            listed = {c["id"]: c["title"] for c in sessions.list_all()}
+            assert listed.get(gw.session["id"]) == "Gateway Reliability Fixes"
+
+    gw.run_turn("Please improve gateway reliability", emit)
+    assert order == ["title-call", "titled", "reply"]
+    assert events[0] == (
+        "chat_titled",
+        {"id": gw.session["id"], "title": "Gateway Reliability Fixes"},
+    )
+    # Asked from the user's words alone: there is no reply yet.
+    assert "Please improve gateway reliability" in title_requests[0][0]["content"]
+    assert "assistant:" not in title_requests[0][0]["content"]
     assert gw.session["title"] == "Gateway Reliability Fixes"
     assert sessions.load(gw.session["id"])["title"] == "Gateway Reliability Fixes"
-    assert len(title_requests) == 1
+    assert sessions.load(gw.session["id"])["messages"][-1]["content"] == "Done."
 
     gw.run_turn("One more change", lambda *_args: None)
     assert len(title_requests) == 1
 
 
-def test_ai_title_generation_does_not_block_new_chat(tmp_path, monkeypatch):
+def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch, 19011)
     title_started = threading.Event()
     release_title = threading.Event()
+    replies = []
 
     def slow_title(_model, _messages, **_kwargs):
         title_started.set()
-        assert release_title.wait(2)
+        release_title.wait(5)
         return {"content": "Original Chat Title"}
 
-    # run_turn calls submit_message(model_message, display_prompt=...); a stub that
-    # only takes the positional arg raises TypeError, which run_turn's broad handler
-    # turns into an "error" event, so the turn never completes and no title is built.
     def fake_turn(message, **_kwargs):
-        gw.engine.messages.extend(
-            [
-                {"role": "user", "content": message},
-                {"role": "assistant", "content": "Done."},
-            ]
-        )
-        yield Message("assistant", {"text": "Done."})
+        replies.append(message)
         yield Message("done", {})
 
     old_id = gw.session["id"]
@@ -327,19 +340,52 @@ def test_ai_title_generation_does_not_block_new_chat(tmp_path, monkeypatch):
     turn = threading.Thread(target=gw.run_turn, args=("First message", lambda *_args: None))
     turn.start()
     assert title_started.wait(1)
-    assert not gw._turn_lock.locked()
 
+    # New chat stops the waiting turn rather than queueing behind the model call.
     current = gw.new_chat()
     assert "error" not in current
     assert current["id"] != old_id
-    new_title = current["title"]
-
-    release_title.set()
     turn.join(2)
     assert not turn.is_alive()
-    assert sessions.load(old_id)["title"] == "Original Chat Title"
-    assert gw.session["id"] == current["id"]
-    assert gw.current_chat()["title"] == new_title
+    assert replies == []
+    # A turn stopped before its reply leaves no empty chat behind.
+    assert sessions.load(old_id) is None
+    release_title.set()
+
+    # And the stop does not carry over into the next turn.
+    gw.run_turn("Second message", lambda *_args: None)
+    assert replies == ["Second message"]
+
+
+def test_the_title_asks_ollama_not_to_reason_and_survives_a_refusal(monkeypatch):
+    """The title now runs before the reply, so a reasoning model must not spend
+    a minute thinking about five words; a model without the switch refuses it."""
+    from cagentic import ollama_client
+    from cagentic.ollama_client import OllamaClient
+
+    sent = []
+
+    class Reply:
+        def __init__(self, status, body):
+            self.status_code, self._body, self.text = status, body, str(body)
+
+        def json(self):
+            return self._body
+
+    def fake_post(_url, json=None, **_kwargs):
+        sent.append(dict(json))
+        if "think" in json:
+            return Reply(400, {"error": "registry.ollama.ai/x does not support thinking"})
+        return Reply(200, {"message": {"role": "assistant", "content": "Short Title"}})
+
+    monkeypatch.setattr(ollama_client.requests, "post", fake_post)
+    title = Gateway._ask_title(
+        OllamaClient("http://127.0.0.1:1"), "x", [{"role": "user", "content": "hi"}]
+    )
+    assert title == "Short Title"
+    assert sent[0]["think"] is False
+    assert sent[0]["options"]["num_predict"] == 32
+    assert "think" not in sent[1]
 
 
 def test_context_compact_is_hidden_persistent_and_idempotent(tmp_path, monkeypatch):

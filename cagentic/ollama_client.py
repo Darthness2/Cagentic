@@ -483,8 +483,12 @@ class OllamaClient:
         messages: list[dict],
         tools: list[dict] | None = None,
         options: dict | None = None,
+        think: bool | None = None,
     ) -> dict:
-        """Non-streaming chat call. Returns the raw 'message' object."""
+        """Non-streaming chat call. Returns the raw 'message' object.
+
+        `think=False` asks a reasoning model to answer straight away (the chat
+        title uses it); None leaves the model's own default."""
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -494,6 +498,8 @@ class OllamaClient:
             payload["tools"] = tools
         if options:
             payload["options"] = options
+        if think is not None:
+            payload["think"] = think
         self._apply_keep_alive(payload)
         try:
             r = requests.post(
@@ -510,6 +516,9 @@ class OllamaClient:
             body = r.text[:500]
             if r.status_code == 400 and tools and _looks_like_tools_error(body):
                 raise ToolsUnsupportedError(body)
+            if r.status_code == 400 and think is not None and _looks_like_think_error(body):
+                # A model with no reasoning switch can refuse the field itself.
+                return self.chat(model, messages, tools, options)
             raise _http_error(r.status_code, body)
         try:
             data = r.json()

@@ -2207,11 +2207,16 @@ async function readSSE(response, onEvent){
     while((i=buf.indexOf('\n\n'))>=0){ const line=buf.slice(0,i); buf=buf.slice(i+2);
       if(line.startsWith('data: ')){
         let event; try{event=JSON.parse(line.slice(6));}catch(e){throw new Error('The gateway sent an invalid stream event.');}
-        if(event.kind==='end') ended=true;
         if(event.kind==='error'){ hadError=true; errorText=String((event.data&&event.data.text)||''); }
         onEvent(event);
+        /* "end" is the turn's last word. Waiting for the socket to close as well
+           kept Stop showing, and the next message queued, for as long as the
+           gateway had anything left to do after the reply (it used to write a new
+           chat's title there: minutes on a large local model). */
+        if(event.kind==='end'){ ended=true; try{ reader.cancel(); }catch(e){} break; }
       }
     }
+    if(ended) break;
   }
   if(!ended) throw new Error('Response stream ended before completion.');
   return {hadError,errorText};
@@ -2361,7 +2366,7 @@ function handle(ev){
   const k=ev.kind, d=ev.data||{};
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
-  if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn') clearThinking();
+  if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='chat_titled') clearThinking();
   if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.row.classList.remove('tool-only');
@@ -2414,6 +2419,12 @@ function handle(ev){
     // workspace, using the same renderer as fenced visual-output directives.
     live.body=null;
     renderWidget(d);
+  } else if(k==='chat_titled'){
+    // A new chat is named before its first reply, so it joins the sidebar now
+    // rather than once the reply (and, before that, its title) had finished.
+    if(d.id===state.currentId&&d.title) setConversationTitle(d.title);
+    api('/api/bootstrap').then(b=>{ if(b&&Array.isArray(b.chats)){ state.chats=b.chats; state.projects=b.projects||state.projects; renderSessions(); } }).catch(()=>{});
+    return;
   } else if(k==='done'){
     flushLiveBody(); stashLiveRaw(); settleLiveThink(); live.raw='';
     if(live.body) live.body.classList.remove('cursor'); live.body=null;
