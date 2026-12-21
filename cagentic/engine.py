@@ -19,7 +19,13 @@ from .background import BackgroundExecutor
 from .config import set_model_capability
 from .learn import Learner
 from .learn import enabled as learn_enabled
-from .ollama_client import ModelLoadError, OllamaClient, OllamaError, ToolsUnsupportedError
+from .ollama_client import (
+    ModelCrashError,
+    ModelLoadError,
+    OllamaClient,
+    OllamaError,
+    ToolsUnsupportedError,
+)
 from .permissions import (
     CONCURRENT_SAFE,
     FETCH_TOOLS,
@@ -1138,6 +1144,8 @@ class QueryEngine:
         self._counted_results_this_turn: set[tuple[str, str]] = set()
         self._abort_turn = False
         self._plan_shown_this_turn = False
+        # Why the last non-streaming retry failed, so the chat can say so.
+        self._last_retry_error = ""
         self._usage = {"input": 0, "output": 0, "ms": 0, "cache_read": 0, "cache_write": 0}
         self._usage_at_turn_start: dict = dict(self._usage)
         self._read_cache: dict = {}
@@ -1567,9 +1575,11 @@ class QueryEngine:
                                 yield Message("delta", {"text": payload})
                             elif kind == "done":
                                 final_msg = payload
-                    except ModelLoadError as e:
-                        # Not a broken connection: Ollama can't start this model, and a
-                        # non-streaming retry loads the same file and fails the same way.
+                    except (ModelLoadError, ModelCrashError) as e:
+                        # Not a broken connection: Ollama can't start this model, or its runner
+                        # crashed on the graphics card. A non-streaming retry loads the same
+                        # file with the same context size and fails the same way, a minute
+                        # later, with no reason given (Mete, Dec 2026, CUDA illegal memory access).
                         spinner.stop()
                         watchdog.stop()
                         yield Message("error", {"text": str(e)})
@@ -1582,7 +1592,7 @@ class QueryEngine:
                             yield Message(
                                 "warn",
                                 {
-                                    "text": f"streaming connection broke ({e}); retrying without streaming."
+                                    "text": f"the streamed reply failed ({e}); trying once more without streaming."
                                 },
                             )
                             msg = self._chat_nonstream()
@@ -1607,7 +1617,16 @@ class QueryEngine:
                             )
                         if msg is None:
                             if overflow is None:
-                                yield Message("error", {"text": "non-streaming retry also failed"})
+                                # The retry's own reason, not just that it failed: the chat
+                                # used to end on "non-streaming retry also failed" and nothing else.
+                                why = self._last_retry_error or str(e)
+                                # Mid-sentence: "the retry failed too: the model crashed…"
+                                if why[:1].isupper() and why[1:2].islower():
+                                    why = why[0].lower() + why[1:]
+                                yield Message(
+                                    "error",
+                                    {"text": f"the retry failed too: {why}"},
+                                )
                             else:
                                 yield Message(
                                     "error",
@@ -1789,6 +1808,7 @@ class QueryEngine:
     def _chat_nonstream(self) -> dict | None:
         api_messages = normalize_messages_for_api(self.messages)
         tools = self._tool_schemas() if self.state.tools_enabled else None
+        self._last_retry_error = ""
         try:
             with ui.Spinner("retrying (no stream)"):
                 return self.client.chat(
@@ -1797,7 +1817,8 @@ class QueryEngine:
                     tools=tools,
                     options={"temperature": self.temperature},
                 )
-        except OllamaError:
+        except OllamaError as e:
+            self._last_retry_error = str(e)
             return None
 
     def _summarize_with_model(self, middle: list[dict]) -> str | None:
