@@ -372,22 +372,81 @@ function setEmptyMode(empty){
   if(!empty&&list) list.innerHTML='';
 }
 function clearLog(){ log.innerHTML=''; setEmptyMode(false); }
-// How full the model's context window is. Drawn from the `context` event rather than guessed:
-// running out of it used to surface as "the gateway reported an error", which is the least
-// legible way a window can fill up.
-function showContextMeter(used, limit){
-  const el=$('#tokenStats');
-  if(!el) return;
-  if(!limit||!used){ el.classList.add('hidden'); return; }
-  const share=Math.max(0,Math.min(1,used/limit));
-  const pct=Math.round(share*100);
-  el.innerHTML='<span class="ctx-bar"><span class="ctx-fill" style="width:'+(share*100).toFixed(1)+'%"></span></span>'
-    +'<span class="ctx-text">'+fmtTokens(used)+'/'+fmtTokens(limit)+'</span>';
+// How full the model's context window is: a small ring under the composer that opens a
+// breakdown. It stays for as long as the chat is open. It used to exist only while a reply
+// streamed, then turned into two unlabelled numbers and vanished, so the one moment you
+// would check it (before typing the next message) was the moment it was gone.
+let _ctxUsage=null, _ctxSeq=0;
+const CTX_PARTS=[['instructions','Instructions'],['tools','Tool definitions'],['results','Files and tool results'],['conversation','Conversation']];
+// A local model's window is a power of two and Settings calls 131,072 "128K"; dividing by
+// 1,000 here would call the same setting 131.1k. The parts use the same unit, so they add up.
+function ctxTokens(n,limit){
+  if(limit%1024) return fmtTokens(n);
+  return n<1024?String(n):(n/1024).toFixed(1).replace(/\.0$/,'')+'K';
+}
+function ctxPercent(n,limit){
+  const pct=n/limit*100;
+  return n>0&&pct<1?'<1%':Math.min(100,Math.round(pct))+'%';
+}
+function hideContextMeter(){
+  _ctxUsage=null; _ctxSeq++; closeContextPanel();
+  $('#tokenStats').classList.add('hidden');
+}
+function showContextMeter(d){
+  const used=+d.used||0, limit=+d.limit||0;
+  if(!limit||!used){ hideContextMeter(); return; }
+  // Any refresh still on its way is older than this reading.
+  _ctxSeq++; _ctxUsage=d;
+  const el=$('#tokenStats'), share=Math.min(1,used/limit), pct=ctxPercent(used,limit);
   // Only coloured once it matters; a permanently amber meter stops meaning anything.
-  el.classList.toggle('ctx-warn', share>=0.75 && share<0.9);
-  el.classList.toggle('ctx-hot', share>=0.9);
-  el.title='Context: '+pct+'% of '+fmtTokens(limit)+' tokens used. Click to change the length.';
+  const level=share>=0.9?'hot':share>=0.75?'warn':'';
+  $('#ctxRing').style.strokeDashoffset=String(100-share*100);
+  $('#ctxText').textContent='Context '+pct;
+  for(const node of [el,$('#ctxPanel')]){
+    node.classList.toggle('ctx-warn',level==='warn'); node.classList.toggle('ctx-hot',level==='hot');
+  }
+  el.setAttribute('aria-label','Context '+pct+' full. Show what is using it');
   el.classList.remove('hidden');
+  renderContextPanel();
+}
+function renderContextPanel(){
+  const d=_ctxUsage; if(!d) return;
+  const parts=d.parts||{}, rows=CTX_PARTS.filter(([key])=>+parts[key]>0);
+  $('#ctxTotal').textContent=ctxTokens(d.used,d.limit)+' of '+ctxTokens(d.limit,d.limit)+' tokens';
+  // Past the limit the parts still have to fit the bar, so they share it by size.
+  const whole=Math.max(d.limit,d.used);
+  $('#ctxBar').innerHTML=rows.map(([key])=>'<span class="ctx-seg '+key+'" style="width:'+(parts[key]/whole*100).toFixed(2)+'%"></span>').join('');
+  $('#ctxRows').innerHTML=rows.map(([key,label])=>
+    '<li><span class="ctx-dot '+key+'" aria-hidden="true"></span><span>'+label+'</span><span class="ctx-num">'+ctxTokens(parts[key],d.limit)+'</span></li>').join('')
+    +'<li><span class="ctx-dot" aria-hidden="true"></span><span>Free</span><span class="ctx-num">'+ctxTokens(Math.max(0,d.limit-d.used),d.limit)+'</span></li>';
+  const fixed=(+parts.instructions||0)+(+parts.tools||0);
+  // Shortening only touches the chat, so when the fixed part is the problem say that instead.
+  $('#ctxNote').textContent=fixed>=d.limit*0.5
+    ?'Instructions and tools fill most of this model\u2019s context before you type. '+(d.adjustable?'A longer context or fewer tools':'Turning off tools you don\u2019t need')+' leaves more room for the chat.'
+    :d.shorten_at?'Cagentic condenses older messages when this reaches about '+ctxPercent(d.shorten_at,d.limit)+'.':'Cagentic condenses older messages when the chat gets long.';
+  $('#ctxLength').hidden=!d.adjustable;
+}
+// Asks for the meter of the open chat: after a reply, on opening a chat, and after anything
+// that changes the size of the window or what is in it.
+async function refreshContextMeter(){
+  if(!getThread().querySelector('.msg-row')){ hideContextMeter(); return; }
+  const seq=++_ctxSeq;
+  let d;
+  try{ d=await api('/api/context'); }catch(e){ return; }
+  if(seq===_ctxSeq&&d.id===state.currentId) showContextMeter(d);
+}
+function closeContextPanel(restoreFocus=false){
+  const panel=$('#ctxPanel'), wasOpen=!panel.classList.contains('hidden');
+  panel.classList.add('hidden'); $('#tokenStats').setAttribute('aria-expanded','false');
+  if(wasOpen&&restoreFocus) $('#tokenStats').focus();
+}
+function toggleContextPanel(){
+  const opening=$('#ctxPanel').classList.contains('hidden');
+  closeModelMenu(); closeHeaderMenu(); hideCtx();
+  if(!opening){ closeContextPanel(); return; }
+  renderContextPanel();
+  $('#ctxPanel').classList.remove('hidden'); $('#tokenStats').setAttribute('aria-expanded','true');
+  $('#ctxPanel').focus();
 }
 
 function avatarHTML(){
@@ -2061,6 +2120,12 @@ function toast(text,isErr,action){
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
 }
+function addCompactMark(d){
+  const n=document.createElement('div'); n.className='compact-mark'; n.setAttribute('role','status');
+  const freed=(+d.before||0)-(+d.after||0);
+  n.textContent='Older messages condensed'+(freed>0?', '+fmtTokens(freed)+' tokens freed':'');
+  getThread().appendChild(n); scrollDown();
+}
 function addNote(text, isErr){
   text=String(text||'').trim();
   // Engine notes are written lowercase for the terminal ("the 54 enabled
@@ -2366,7 +2431,7 @@ function handle(ev){
   const k=ev.kind, d=ev.data||{};
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
-  if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='chat_titled') clearThinking();
+  if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
   if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.row.classList.remove('tool-only');
@@ -2409,8 +2474,13 @@ function handle(ev){
     // Used to arrive as an `info` message reading "sending ~N tokens to <model>", which this
     // had to recognise by its wording to keep out of the transcript. It is a number now.
     live.tokensIn=+d.used||0;
-    showContextMeter(+d.used||0, +d.limit||0);
+    showContextMeter(d);
+  } else if(k==='compact'){
+    // One quiet line where it happened. The terminal's "compacting context (~96,412 \u2192
+    // \u226496,000 tokens)\u2026" used to be printed into the chat, and what it freed never was.
+    settleLiveBody(false); addCompactMark(d); keepThinkingLast();
   } else if(k==='info'){
+    if(d.topic==='compact') return;
     addNote(d.text,false); settleLiveBody(false); keepThinkingLast();
   } else if(k==='warn'){ settleLiveBody(true); addNote(d.text,false); keepThinkingLast();
   } else if(k==='error'){ settleLiveBody(false); addNote(d.text||'Something went wrong. Try again.',true);
@@ -2456,9 +2526,6 @@ function handle(ev){
       if(actions) actions.before(row); else getThread().appendChild(row);
       scrollDown();
     }
-    /* Show token stats in footer */
-    const ts=$('#tokenStats');
-    if(ts){ let tp=[]; if(usage.input) tp.push('\u2193'+usage.input); if(usage.output) tp.push('\u2191'+usage.output); if(tp.length){ts.textContent=tp.join(' ');ts.classList.remove('hidden');}else{ts.classList.add('hidden');} }
     live.turnStart=null;
   }
   scrollDown();
@@ -3030,6 +3097,7 @@ function setCurrent(cur){
   const s=$('#jSession'); if(s) s.textContent=(cur.id||'--------').slice(0,8).toUpperCase();
   setOrbLabel(cur.title||'New Chat');
   clearLog();
+  hideContextMeter();
   if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); return; }
   compactOrb(true);
   let idx=0, pendingTools=[], pendingThinks=[];
@@ -3058,6 +3126,7 @@ function setCurrent(cur){
   });
   if(pendingTools.length||pendingThinks.length){ const row=withThinks(addAssistant('',pendingTools)); row.style.setProperty('--i',Math.min(idx,5)); }
   scrollDown(true);
+  refreshContextMeter();
 }
 
 // ---- NETWORK ----------------------------------------------------------------
@@ -3269,7 +3338,7 @@ async function switchModel(m){
   try{
     const r=await api('/api/model',{model:m});
     state.settings.model=r.model; if(mm.catalog) mm.catalog.active=r.model;
-    setModelBadge(r.model); renderModelMenu();
+    setModelBadge(r.model); renderModelMenu(); refreshContextMeter();
     toast('Now using '+modelShortName(r.model)); setConnectionState('online'); input.focus();
   }catch(e){ toast(e.message||'The model could not be switched.',true); }
 }
@@ -3486,7 +3555,7 @@ function settleStaleTurnUI(){
 }
 function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI();
-  setBusy(false); const ts=$('#tokenStats'); if(ts) ts.classList.add('hidden');
+  setBusy(false); refreshContextMeter();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
@@ -3547,7 +3616,7 @@ async function send(text,presentation={}){
         streamEdit(idx,String(d.action.message||''));
         return;
       }
-      addNote(d.text||'Done',!d.ok);
+      addNote(d.text||'Done',!d.ok); refreshContextMeter();
     }catch(e){ restoreComposerDraft(text,presentation); addNote('Command failed: '+(e.message||e),true); }
     clearThinking(); setBusy(false);
     return;
@@ -3947,6 +4016,7 @@ document.addEventListener('keydown',e=>{
     else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
     else if(!$('#headerMenu').classList.contains('hidden')) closeHeaderMenu(true);
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
+    else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
     // With nothing open, Escape mid-reply means "stop", as it does in the
     // other chat apps.
@@ -4010,7 +4080,7 @@ async function saveSetting(patch){
 function stAfterSave(){
   const s=state.settings;
   state.userName=s.user_name||'';
-  setModelBadge(s.model); renderModelMenu();
+  setModelBadge(s.model); renderModelMenu(); refreshContextMeter();
   const title=document.querySelector('.j-empty-title');
   if(title){ const who=state.userName.trim().split(/\s+/)[0]; title.textContent='What should we work on'+(who?', '+who:'')+'?'; }
   stFill();
@@ -4438,7 +4508,11 @@ $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
 $('#tnReset').onclick=()=>showConfirm('Every setting on this page, temperature included, goes back to how Cagentic came.',
   ()=>{ saveSetting({tuning_reset:true}); },{title:'Reset tuning?',ok:'Reset all'});
-$('#tokenStats').onclick=()=>openSettings('tuning');
+$('#tokenStats').onclick=toggleContextPanel;
+$('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
+$('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };
+document.addEventListener('click',e=>{ if(!e.target.closest('#ctxPanel,#tokenStats')) closeContextPanel(); });
+$('#ctxPanel').addEventListener('focusout',e=>{ if(e.relatedTarget&&!e.relatedTarget.closest('#ctxPanel,#tokenStats')) closeContextPanel(); });
 
 // ---- PAIRED DEVICES (Settings > Devices) ----------------------------------------
 // Each paired device holds a key of its own, so one can be signed out without

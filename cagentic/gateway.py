@@ -1327,6 +1327,10 @@ class Gateway:
             "kind": _upload_kind(target),
         }, 200
 
+    def context_status(self) -> dict:
+        """The context meter for the open chat, whether or not a reply is running."""
+        return {"id": self.session["id"], **self.engine.context_usage()}
+
     def current_chat(self) -> dict:
         current = {
             "id": self.session["id"],
@@ -4039,6 +4043,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().get_settings())
         elif path == "/api/tuning":
             self._json(self._gw().tuning_status())
+        elif path == "/api/context":
+            self._json(self._gw().context_status())
         elif path == "/api/devices":
             self._json(self._gw().list_devices())
         elif path == "/api/memory":

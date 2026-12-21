@@ -17,6 +17,16 @@ publishes a release.
   values its author set, and how much of it currently fits on the graphics card.
 - Reach it from the model menu ("Tune") or Ctrl+K. Temperature moved here from Models.
 
+### Context, shown properly
+
+- **The context meter stays.** It sits under the message box for as long as a chat is
+  open, including one you just reopened. It used to show only while a reply was being
+  written, then vanish.
+- **Click it to see what is using the space:** instructions, tool definitions, the
+  conversation, and files and tool results, with how much is free and when older messages
+  get condensed. From there you can change the context length or turn off tools.
+- When older messages are condensed, the chat marks the spot and says how much it freed.
+
 ### Fixed
 
 - **A model that crashes says so in plain words.** When Ollama's runner crashes on the

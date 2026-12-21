@@ -255,3 +255,30 @@ def test_tuning_saves_each_dial_and_refuses_a_bad_one(page, app):
         time.sleep(0.05)
     assert gw.get_settings()["tuning"]["top_k"] is None
     assert errors == []
+
+
+def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
+    # It showed only while a reply streamed, then turned into "↓5 ↑5" and vanished.
+    pg, errors = page
+    gw, _workspace = app
+    assert not pg.is_visible("#tokenStats")
+    send(pg, "please read the notes")
+    pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
+    pg.wait_for_selector("#stopBtn", state="hidden")
+    pg.wait_for_selector("#tokenStats:has-text('Context')")
+
+    pg.click("#tokenStats")
+    rows = pg.inner_text("#ctxRows")
+    for label in ("Instructions", "Tool definitions", "Conversation", "Files and tool results"):
+        assert label in rows
+    pg.keyboard.press("Escape")
+    assert not pg.is_visible("#ctxPanel")
+    assert pg.evaluate("document.activeElement.id") == "tokenStats"
+
+    # Reopening a saved chat shows it too; a new, empty chat has nothing to measure.
+    first = gw.session["id"]
+    pg.evaluate("newChat()")
+    pg.wait_for_selector("#tokenStats", state="hidden")
+    pg.evaluate("id => loadChat(id)", first)
+    pg.wait_for_selector("#tokenStats:has-text('Context')")
+    assert errors == []
