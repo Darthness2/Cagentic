@@ -35,6 +35,8 @@ class ScriptedClient:
         self.calls = 0
         # Seconds the chat-title request takes, to stand in for a large local model.
         self.title_delay = 0.0
+        # Seconds before a reply starts streaming.
+        self.reply_delay = 0.0
 
     def list_models(self):
         return [{"name": "test-model"}]
@@ -94,6 +96,7 @@ class ScriptedClient:
 
     def chat_stream_assembled(self, model=None, messages=(), **_k):
         self.calls += 1
+        time.sleep(self.reply_delay)
         msg = self._reply(messages)
         # Small pieces, so the page sees reasoning whose closing tag has not
         # arrived yet, the way a real model streams it.
@@ -214,20 +217,19 @@ def test_reasoning_and_tools_fold_into_the_reply_they_belong_to(page):
     assert errors == []
 
 
-def test_a_finished_reply_frees_the_composer_while_its_title_is_written(page, app):
+def test_a_new_chat_is_named_first_and_frees_the_composer_when_the_reply_ends(page, app):
     """Dec 21: on a 30B local model the reply had ended, with its stats showing,
-    but Stop stayed up and the next message stayed queued. The gateway wrote the
-    new chat's title (a second full generation) before closing the stream."""
+    but Stop stayed up and the next message stayed queued, because the gateway
+    wrote the chat's title after the reply and before closing the stream. The
+    title now comes first, and the reply's end is the end of the turn."""
     pg, errors = page
     gw, _workspace = app
-    gw.engine.client.title_delay = 8.0
+    gw.engine.client.title_delay = 1.0
+    gw.engine.client.reply_delay = 3.0
     send(pg, "hi there")
+    # Listed under its title while the reply is still on its way.
+    pg.wait_for_selector("#sessionList >> text=Greeting the fake model", timeout=10000)
+    assert pg.query_selector(".msg-body:has-text('Hello from the fake model.')") is None
     pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=15000)
     pg.wait_for_selector("#stopBtn.hidden", state="attached", timeout=3000)
-    # A message sent now goes out at once instead of waiting behind the title.
-    send(pg, "hi again")
-    pg.wait_for_function("document.querySelectorAll('.msg-row.user').length === 2", timeout=3000)
-    pg.wait_for_selector("#stopBtn.hidden", state="attached", timeout=10000)
-    # The title still reaches the sidebar once it is written.
-    pg.wait_for_selector("text=Greeting the fake model", timeout=20000)
     assert errors == []

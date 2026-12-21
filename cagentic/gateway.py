@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import inspect
 import json
 import logging
 import math
@@ -539,9 +540,6 @@ class Gateway:
         self._routine_lock = threading.Lock()
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
-        # Chat titles being written in the background (see _start_title_job).
-        self._title_threads: list[threading.Thread] = []
-        self._titling: set[str] = set()
         self._thread_context = threading.local()
         self._active_emit = None
         self._default_workspace = agent.state.workspace.resolve()
@@ -1337,9 +1335,6 @@ class Gateway:
         }
         if self.session.get("project") is not None:
             current["project"] = self.session["project"]
-        # The page keeps asking while this is set, so the sidebar picks up the title
-        # the background job writes (see _start_title_job).
-        current["titling"] = str(self.session.get("id") or "") in self._titling
         # So a client can show which profile and approval mode this chat is on without
         # having to remember what it last asked for.
         current["chat_config"] = self.chat_config(self.session)
@@ -1535,28 +1530,7 @@ class Gateway:
             messages or session.get("messages") or engine.messages
         )
 
-        convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
-        ask = [
-            {
-                "role": "user",
-                "content": (
-                    "Give this conversation a short title: 3-6 plain words, no "
-                    "quotes, no trailing punctuation. Reply with the title only.\n\n" + convo
-                ),
-            }
-        ]
-        title = ""
-        try:
-            reply = (client or engine.client).chat(
-                model or engine.model, ask, options={"temperature": 0.2}
-            )
-            lines = _clean(reply.get("content") or "").strip().strip("\"'").splitlines()
-            # A model often answers in Markdown even when asked for plain words, and
-            # "**Binary search**" then sat in the sidebar with its asterisks.
-            title = re.sub(r"[*_`#]+", "", lines[0]).strip()[:60] if lines else ""
-        except Exception:
-            _log.warning("autotitle: model call failed, falling back", exc_info=True)
-            title = ""
+        title = self._ask_title(client or engine.client, model or engine.model, msgs)
         if not title:
             # Model unavailable — fall back to the first user message
             title = fallback_title
@@ -1579,38 +1553,69 @@ class Gateway:
             self.session["title"] = title
         return title
 
-    def _start_title_job(self, engine, session: dict, messages, client, model) -> None:
-        """Write the chat's title on its own thread, after the reply has ended.
+    @staticmethod
+    def _ask_title(client, model: str, msgs: list[dict]) -> str:
+        """Ask *model* for a 3-6 word title; "" when it can't give one."""
+        convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
+        ask = [
+            {
+                "role": "user",
+                "content": (
+                    "Give this conversation a short title: 3-6 plain words, no "
+                    "quotes, no trailing punctuation. Reply with the title only.\n\n" + convo
+                ),
+            }
+        ]
+        options: dict = {"temperature": 0.2}
+        extra: dict = {}
+        try:
+            # A new chat is now named before its first reply starts, so this call is
+            # time the user waits through. Only the Ollama client takes `think`: a
+            # reasoning model would otherwise think about a five-word title first.
+            if "think" in inspect.signature(client.chat).parameters:
+                extra["think"] = False
+                options["num_predict"] = 32
+            reply = client.chat(model, ask, options=options, **extra)
+            lines = _clean(reply.get("content") or "").strip().strip("\"'").splitlines()
+            # A model often answers in Markdown even when asked for plain words, and
+            # "**Binary search**" then sat in the sidebar with its asterisks.
+            return re.sub(r"[*_`#]+", "", lines[0]).strip()[:60] if lines else ""
+        except Exception:
+            _log.warning("autotitle: model call failed, falling back", exc_info=True)
+            return ""
 
-        This ran inline, before the stream's closing "end" event. With a large
-        local model the title call is a second full generation (a thinking model
-        reasons about it first), so the reply sat finished on screen for minutes
-        while the app still showed Stop, kept the next message queued and kept
-        the chat out of the sidebar. The page polls for the title instead.
+    def _title_before_reply(self, engine, session: dict, message: str, emit) -> bool:
+        """Name a new chat and put it in the sidebar before its first reply.
+
+        Mete's call (Dec 21): the title used to be written after the reply, and
+        before the stream ended, so on a large local model a finished reply kept
+        Stop up for minutes. Now it comes first, from the user's message alone.
+        The model call can't be interrupted, so it runs on its own thread while
+        this waits on the turn's abort flag: Stop or New chat still answer at
+        once. Returns False when the turn was stopped while waiting.
         """
-
-        chat_id = str(session.get("id") or "")
-        self._titling.add(chat_id)
+        result: dict[str, str] = {}
+        client, model = engine.client, engine.model
+        first = [{"role": "user", "content": message}]
 
         def work() -> None:
-            try:
-                self._generate_chat_title(
-                    engine, session, messages=messages, client=client, model=model
-                )
-            except Exception:
-                _log.warning("autotitle: background job failed", exc_info=True)
-            finally:
-                self._titling.discard(chat_id)
+            result["title"] = self._ask_title(client, model, first)
 
-        thread = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
-        self._title_threads = [t for t in self._title_threads if t.is_alive()] + [thread]
-        thread.start()
-
-    def wait_for_title_jobs(self, timeout: float | None = None) -> bool:
-        """Join background title jobs; True when none is still running."""
-        for thread in list(self._title_threads):
-            thread.join(timeout)
-        return not any(t.is_alive() for t in self._title_threads)
+        worker = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
+        worker.start()
+        while worker.is_alive():
+            if engine._abort_turn:
+                return False
+            worker.join(0.1)
+        if engine._abort_turn:
+            return False
+        title = result.get("title") or sessions.derive_title(first)
+        session["title"] = title
+        # Saved with the user's message so the sidebar lists it; the save after
+        # the turn replaces this copy with the whole conversation.
+        sessions.save({**session, "messages": list(session.get("messages") or []) or first})
+        emit("chat_titled", {"id": session.get("id"), "title": title})
+        return True
 
     def autotitle_chat(self) -> dict:
         """Ask the active model for a short title for the current chat."""
@@ -3172,9 +3177,11 @@ class Gateway:
         self._active_emit = emit
         self._thread_context.emit = emit
         self.engine.model = self.agent.model
+        # The engine clears this when a reply starts, but the title now runs before
+        # that: a Stop left over from the last turn would end this one unseen.
+        self.engine._abort_turn = False
         should_autotitle = self._needs_autotitle(self.session, self.engine.messages)
         completed = False
-        title_job = None
         partial: list[str] = []
         try:
             # Refresh the user's live goals/calendar context before every turn.
@@ -3186,6 +3193,10 @@ class Gateway:
             with self._chat_settings_applied(
                 self.session, self.engine, self.agent.state, panels=panels
             ):
+                if should_autotitle and not self._title_before_reply(
+                    self.engine, self.session, display_message, emit
+                ):
+                    return
                 for ev in self.engine.submit_message(
                     model_message,
                     display_prompt=display_message,
@@ -3216,17 +3227,7 @@ class Gateway:
                 self._save_current()
             except Exception:
                 _log.warning("failed to save chat after turn", exc_info=True)
-            if should_autotitle and completed:
-                title_job = (
-                    self.session,
-                    self.engine.client,
-                    self.engine.model,
-                    [dict(item) for item in self.engine.messages],
-                )
             self._turn_lock.release()
-        if title_job is not None:
-            session, client, model, messages = title_job
-            self._start_title_job(self.engine, session, messages, client, model)
 
     def _keep_stopped_reply(self, text: str) -> None:
         """Record what the model had written when the user pressed Stop.
@@ -3335,16 +3336,15 @@ class Gateway:
         engine = actor["engine"]
         data = actor["session"]
         should_autotitle = self._needs_autotitle(data, engine.messages)
-        completed = False
-        title_job = None
+        engine._abort_turn = False
         self._thread_context.emit = emit
         try:
             # A saved-session actor has its own engine and state, so its chat's profile and mode
             # apply here without touching the primary engine at all.
             with self._chat_settings_applied(data, engine, engine.state, panels=panels):
+                if should_autotitle and not self._title_before_reply(engine, data, message, emit):
+                    return
                 for event in engine.submit_message(message):
-                    if event.kind == "done":
-                        completed = True
                     emit(event.kind, event.data)
         except _ClientGone:
             raise
@@ -3359,16 +3359,7 @@ class Gateway:
                 if item.get("role") != "system" or SUMMARY_MARKER in str(item.get("content") or "")
             ]
             sessions.save(data)
-            if should_autotitle and completed:
-                title_job = (
-                    engine.client,
-                    engine.model,
-                    [dict(item) for item in engine.messages],
-                )
             actor["lock"].release()
-        if title_job is not None:
-            client, model, messages = title_job
-            self._start_title_job(engine, data, messages, client, model)
 
     # -- slash command handler for web UI -----------------------------------
 

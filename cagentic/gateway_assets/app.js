@@ -2211,8 +2211,8 @@ async function readSSE(response, onEvent){
         onEvent(event);
         /* "end" is the turn's last word. Waiting for the socket to close as well
            kept Stop showing, and the next message queued, for as long as the
-           gateway had anything left to do after the reply (it used to write the
-           chat's title there, a second full generation on a large local model). */
+           gateway had anything left to do after the reply (it used to write a new
+           chat's title there: minutes on a large local model). */
         if(event.kind==='end'){ ended=true; try{ reader.cancel(); }catch(e){} break; }
       }
     }
@@ -2366,7 +2366,7 @@ function handle(ev){
   const k=ev.kind, d=ev.data||{};
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
-  if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn') clearThinking();
+  if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='chat_titled') clearThinking();
   if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.row.classList.remove('tool-only');
@@ -2419,6 +2419,12 @@ function handle(ev){
     // workspace, using the same renderer as fenced visual-output directives.
     live.body=null;
     renderWidget(d);
+  } else if(k==='chat_titled'){
+    // A new chat is named before its first reply, so it joins the sidebar now
+    // rather than once the reply (and, before that, its title) had finished.
+    if(d.id===state.currentId&&d.title) setConversationTitle(d.title);
+    api('/api/bootstrap').then(b=>{ if(b&&Array.isArray(b.chats)){ state.chats=b.chats; state.projects=b.projects||state.projects; renderSessions(); } }).catch(()=>{});
+    return;
   } else if(k==='done'){
     flushLiveBody(); stashLiveRaw(); settleLiveThink(); live.raw='';
     if(live.body) live.body.classList.remove('cursor'); live.body=null;
@@ -3180,32 +3186,7 @@ async function refreshChats(){
     const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
     renderSessions(); setConversationTitle(current.title); setOrbLabel(current.title||'New Chat');
     setConnectionState('online');
-    if(current.titling) watchForTitle(current.id);
-    return current;
-  }catch(e){ setConnectionState('offline'); return null; }
-}
-/* A new chat's title is written after its first reply has ended, and on a large
-   local model that can take minutes. Ask again, less often each time, until it
-   lands, the chat is left, or about five minutes have gone by. */
-let _titleWatch=null;
-function watchForTitle(id){
-  if(_titleWatch&&_titleWatch.id===id) return;
-  if(_titleWatch) clearTimeout(_titleWatch.timer);
-  const w={id,delay:1500,until:Date.now()+5*60*1000,timer:0}; _titleWatch=w;
-  const tick=async()=>{
-    if(_titleWatch!==w) return;
-    if(state.currentId!==id||Date.now()>w.until){ _titleWatch=null; return; }
-    let current=null;
-    try{
-      const b=await api('/api/bootstrap'); current=b&&b.current;
-      if(_titleWatch!==w) return;
-      if(b&&Array.isArray(b.chats)){ state.chats=b.chats; state.projects=b.projects||state.projects; renderSessions(); }
-      if(current&&current.id===id&&state.currentId===id){ setConversationTitle(current.title); if(!state.busy) setOrbLabel(current.title||'New Chat'); }
-    }catch(e){}
-    if(current&&current.id===id&&!current.titling){ _titleWatch=null; return; }
-    w.delay=Math.min(w.delay*1.6,15000); w.timer=setTimeout(tick,w.delay);
-  };
-  w.timer=setTimeout(tick,w.delay);
+  }catch(e){ setConnectionState('offline'); }
 }
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
