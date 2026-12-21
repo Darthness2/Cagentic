@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
-from . import hooks, ui
+from . import hooks, tuning, ui
 from .background import BackgroundExecutor
 from .config import set_model_capability
 from .learn import Learner
@@ -46,7 +46,6 @@ from .tools import ToolContext, all_tool_schemas, dispatch
 _log = logging.getLogger(__name__)
 
 
-MAX_TOOL_ITERATIONS = 1000
 # How many identical tool-call/result repeats to tolerate before steering
 # the model. Was 2 — far too eager: any innocent duplicate tripped a steer.
 # At 4 a tool can repeat three times before we intervene, which still
@@ -65,7 +64,8 @@ LOOP_THRESHOLD = 4
 COMPACT_TOKENS = 32000
 # Leave headroom for the model's reply and the next few tool results rather
 # than compacting the instant the window is nominally full.
-COMPACT_FRACTION = 0.6
+# The person can move it (Settings > Tuning, `context.compact_at`); this is the default.
+COMPACT_FRACTION = tuning.BY_NAME["compact_at"].default / 100
 # Above this share of the window, the tool definitions are squeezing the
 # conversation hard enough to be worth saying out loud.
 TOOL_SCHEMA_WARN_FRACTION = 0.5
@@ -75,7 +75,8 @@ COMPACT_MIN_TOKENS = 4000
 # Keep this many of the most recent messages full-fidelity (the rest get
 # bulletized). With many tool calls per turn 12 didn't span a full user
 # turn; 24 keeps roughly the last 2–3 turns intact.
-COMPACT_KEEP_RECENT = 24
+# `context.keep_recent` in the config overrides it.
+COMPACT_KEEP_RECENT = tuning.BY_NAME["keep_recent"].default
 
 
 EventKind = Literal[
@@ -1238,7 +1239,14 @@ class QueryEngine:
         window = self.context_window()
         if window <= 0:
             return COMPACT_TOKENS
-        return max(COMPACT_MIN_TOKENS, int(window * COMPACT_FRACTION))
+        standard = int(window * COMPACT_FRACTION)
+        chosen = int(window * tuning.read(self.config, "compact_at") / 100)
+        if chosen > standard:
+            # The threshold counts messages alone. Waiting longer than the default is only
+            # safe while the tool definitions and a reply still fit in what's left, or the
+            # setting would trade a compaction for an overflow error.
+            chosen = max(standard, min(chosen, window - self._tool_schema_tokens() - 2048))
+        return max(COMPACT_MIN_TOKENS, chosen)
 
     def _system_content(self) -> str:
         prompt = fetch_system_prompt_parts(self.state)
@@ -1488,7 +1496,7 @@ class QueryEngine:
         for r in manage_context(
             self.messages,
             max_tokens=_budget,
-            keep_recent=COMPACT_KEEP_RECENT,
+            keep_recent=tuning.read(self.config, "keep_recent"),
             summarize_with_model=summarize_fn,
         ):
             if r.triggered:
@@ -1501,7 +1509,8 @@ class QueryEngine:
                     },
                 )
 
-        for _ in range(MAX_TOOL_ITERATIONS):
+        max_steps = tuning.read(self.config, "max_steps")
+        for _ in range(max_steps):
             for note in self.background.drain_notifications():
                 inject = (
                     f"[background] {note['kind']} {note['id']} "
@@ -1758,7 +1767,12 @@ class QueryEngine:
                 )
                 return
 
-        yield Message("error", {"text": f"hit tool-call limit ({MAX_TOOL_ITERATIONS}); stopping."})
+        yield Message("error", {"text": f"hit tool-call limit ({max_steps}); stopping."})
+
+    def _reply_options(self) -> dict:
+        """Sampling for a reply. Read from the config each time, so a change in Settings
+        reaches the next reply, sub-agents included. Cloud clients take what they know."""
+        return {**tuning.sample_options(self.config), "temperature": self.temperature}
 
     def _chat_once(self, *, yield_deltas: bool):
         api_messages = normalize_messages_for_api(self.messages)
@@ -1769,7 +1783,7 @@ class QueryEngine:
                 model=self.model,
                 messages=api_messages,
                 tools=tools,
-                options={"temperature": self.temperature},
+                options=self._reply_options(),
             )
             return _StreamGen(gen), {}
 
@@ -1778,7 +1792,7 @@ class QueryEngine:
                 model=self.model,
                 messages=api_messages,
                 tools=tools,
-                options={"temperature": self.temperature},
+                options=self._reply_options(),
             )
         # Providers that report usage on the non-streaming path (Anthropic)
         # attach it to the message; the streaming path gets it from the 'done'
@@ -1795,7 +1809,7 @@ class QueryEngine:
                     model=self.model,
                     messages=api_messages,
                     tools=tools,
-                    options={"temperature": self.temperature},
+                    options=self._reply_options(),
                 )
         except OllamaError:
             return None

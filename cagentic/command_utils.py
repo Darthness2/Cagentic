@@ -6,6 +6,8 @@ import json
 import math
 from typing import Any
 
+from . import tuning
+
 _BOOLEAN_SETTINGS = {
     "browser.enabled",
     "gateway.auto_port",
@@ -85,10 +87,8 @@ def validate_config_value(key: str, value: Any) -> str | None:
             return f"{key} must be a positive number"
     if key == "ollama.num_predict" and (isinstance(value, bool) or not isinstance(value, int)):
         return "ollama.num_predict must be an integer"
-    if key == "ollama.keep_alive" and not (
-        value is None or isinstance(value, (str, int, float)) and not isinstance(value, bool)
-    ):
-        return "ollama.keep_alive must be text, a number, or null"
+    if key in tuning.BY_KEY and (wrong := tuning.problem(tuning.BY_KEY[key], value)):
+        return wrong
     if key == "proactive.interval":
         if isinstance(value, bool) or not isinstance(value, int) or not 30 <= value <= 3600:
             return "proactive.interval must be an integer between 30 and 3600 seconds"
@@ -141,6 +141,21 @@ def apply_runtime_setting(state: Any, engine: Any, key: str, value: Any) -> bool
         return True
     if key == "ollama.keep_alive" and hasattr(engine.client, "keep_alive"):
         engine.client.keep_alive = value
+        return True
+    if key == "ollama.think" and hasattr(engine.client, "think"):
+        engine.client.think = value
+        return True
+    dial = tuning.BY_KEY.get(key)
+    if dial is not None and dial.kind == "load":
+        options = getattr(engine.client, "load_options", None)
+        if options is None:
+            return False  # a cloud model is active; the next Ollama client reads the config
+        # Replaced, not edited: a reply on another thread may be reading the old one.
+        merged = {**options, dial.name: value}
+        engine.client.load_options = {k: v for k, v in merged.items() if v is not None}
+        return True
+    if dial is not None and dial.name not in ("think", "num_predict"):
+        # Sampling and conversation dials are read from the config on every turn.
         return True
     if key == "yolo":
         state.update(yolo=value)

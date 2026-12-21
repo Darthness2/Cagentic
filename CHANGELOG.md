@@ -4,6 +4,19 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+### Tune your local models
+
+- **Settings > Tuning** puts every local-model setting in one place: context length,
+  when older messages are condensed, thinking, reply length, graphics card layers,
+  processor threads, batch size, how long a model stays loaded, and the sampling
+  settings (Top K, Top P, Min P, penalties, seed). Each one says what it does, applies
+  as you change it, and goes back to automatic when you empty it.
+- **It reads your model.** The page shows the longest context the model supports, the
+  values its author set, and how much of it currently fits on the graphics card.
+- Reach it from the model menu ("Tune") or Ctrl+K. Temperature moved here from Models.
+
 ## 0.6.3 — 2026-12-20
 
 ### A calmer, clearer chat

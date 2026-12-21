@@ -249,6 +249,8 @@ class OllamaClient:
         keep_alive: str | int | None = "30m",
         num_ctx: int | None = 8192,
         num_predict: int | None = -1,
+        load_options: dict[str, Any] | None = None,
+        think: bool | None = None,
     ):
         """Timeouts split by transport because they mean different things:
 
@@ -263,6 +265,11 @@ class OllamaClient:
           ('30m', '1h', 0 to unload immediately, -1 to keep forever).
         - num_ctx: caps the context window Ollama allocates; protects
           VRAM from KV-cache balloon on big prompts.
+        - load_options: the other options fixed when a model is loaded
+          (num_gpu, num_thread, num_batch, use_mmap). Sent with every request:
+          Ollama reloads the model whenever one differs from the last request.
+        - think: False tells reasoning models to answer straight away. None
+          and True both ask for reasoning, which is the default.
 
         `timeout` is kept for back-compat: if you pass it and leave both
         read timeouts at their defaults, it overrides them both.
@@ -282,6 +289,8 @@ class OllamaClient:
         self.keep_alive = keep_alive
         self.num_ctx = num_ctx
         self.num_predict = num_predict
+        self.load_options = dict(load_options or {})
+        self.think = think
         # Models that answered a `think` request with a 400. Asking again every turn would be a
         # wasted round trip, so a refusal is remembered for the life of the client.
         self._no_thinking: set[str] = set()
@@ -302,11 +311,14 @@ class OllamaClient:
             payload["keep_alive"] = self.keep_alive
         opts = (
             payload.setdefault("options", {})
-            if (self.num_ctx or self.num_predict is not None)
+            if (self.num_ctx or self.num_predict is not None or self.load_options)
             else None
         )
         if self.num_ctx and opts is not None:
             opts.setdefault("num_ctx", self.num_ctx)
+        for key, value in self.load_options.items():
+            if opts is not None:
+                opts.setdefault(key, value)
         # num_predict: only ever send a POSITIVE cap.
         #
         # Ollama uses -1 ("generate until stop") and -2 ("fill context") as
@@ -438,6 +450,36 @@ class OllamaClient:
         except (requests.RequestException, ValueError):
             return []
 
+    def model_limits(self, model: str) -> dict:
+        """What the model itself allows: `{context, layers, parameters}` from /api/show.
+
+        `context` is the longest window it was trained for, `layers` how many can
+        go on the graphics card, `parameters` the defaults its Modelfile sets.
+        Best-effort: anything that can't be read is 0 or empty, never guessed.
+        """
+        out: dict[str, Any] = {"context": 0, "layers": 0, "parameters": {}}
+        try:
+            r = requests.post(f"{self.host}/api/show", json={"model": model}, timeout=5)
+            data = r.json() if r.status_code == 200 else {}
+        except (requests.RequestException, ValueError):
+            return out
+        if not isinstance(data, dict):
+            return out
+        info = data.get("model_info")
+        if isinstance(info, dict):
+            # Keys are prefixed by architecture ("qwen3.context_length"). Vision parts have
+            # their own ("qwen3.vision.block_count"), so only the exact name counts.
+            arch = info.get("general.architecture")
+            for field, key in (("context", "context_length"), ("layers", "block_count")):
+                value = info.get(f"{arch}.{key}")
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                    out[field] = value
+        for line in str(data.get("parameters") or "").splitlines():
+            name, _, raw = line.strip().partition(" ")
+            if name and name != "stop":
+                out["parameters"][name] = raw.strip().strip('"')
+        return out
+
     def model_vram_status(self, name: str) -> dict | None:
         """Return {loaded, size, size_vram, cpu_bytes, cpu_percent, fully_gpu}
         for the given model name, or None if the model isn't currently loaded.
@@ -456,6 +498,8 @@ class OllamaClient:
                     "cpu_bytes": cpu,
                     "cpu_percent": pct,
                     "fully_gpu": cpu == 0,
+                    # Newer Ollama versions report the window it was loaded with.
+                    "context": int(m.get("context_length") or 0),
                 }
         return None
 
@@ -498,6 +542,8 @@ class OllamaClient:
             payload["tools"] = tools
         if options:
             payload["options"] = options
+        if think is None and self.think is False and model not in self._no_thinking:
+            think = False
         if think is not None:
             payload["think"] = think
         self._apply_keep_alive(payload)
@@ -518,6 +564,8 @@ class OllamaClient:
                 raise ToolsUnsupportedError(body)
             if r.status_code == 400 and think is not None and _looks_like_think_error(body):
                 # A model with no reasoning switch can refuse the field itself.
+                # Remembered, or a saved "thinking off" would be added right back.
+                self._no_thinking.add(model)
                 return self.chat(model, messages, tools, options)
             raise _http_error(r.status_code, body)
         try:
@@ -550,9 +598,13 @@ class OllamaClient:
         # rejects `think` outright for a model that has no reasoning to give, so asking is the
         # only way to find out — and asking twice per session would be a wasted round trip on
         # every turn.
+        #
+        # "Thinking off" has to be said out loud: a reasoning model reasons when the field is
+        # merely left out. An explicit think=False from the caller is the retry after a refusal,
+        # and that one does leave it out.
         wants_thinking = think is not False and model not in self._no_thinking
         if wants_thinking:
-            payload["think"] = True
+            payload["think"] = self.think is not False
         self._apply_keep_alive(payload)
         try:
             with requests.post(

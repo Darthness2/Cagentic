@@ -310,6 +310,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
         return AnthropicClient(api_key=api_key, prompt_cache=cache is not False)
 
     if provider == "ollama":
+        from . import tuning
         from .ollama_client import OllamaClient
 
         raw_host = os.environ.get("OLLAMA_HOST") or cfg.get("host", "http://localhost:11434")
@@ -330,6 +331,8 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             keep_alive=keep_alive,
             num_ctx=_integer(cfg, "ollama.num_ctx", 8192, positive=True),
             num_predict=_integer(cfg, "ollama.num_predict", -1),
+            load_options=tuning.load_options(cfg),
+            think=tuning.read(cfg, "think"),
         )
 
     raise RuntimeError(f"Unknown provider '{provider}'. Supported: ollama, openai, anthropic.")

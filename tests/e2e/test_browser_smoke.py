@@ -233,3 +233,25 @@ def test_a_new_chat_is_named_first_and_frees_the_composer_when_the_reply_ends(pa
     pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=15000)
     pg.wait_for_selector("#stopBtn.hidden", state="attached", timeout=3000)
     assert errors == []
+
+
+def test_tuning_saves_each_dial_and_refuses_a_bad_one(page, app):
+    pg, errors = page
+    gw, _workspace = app
+    pg.evaluate("openSettings('tuning')")
+    pg.fill("#tn-top_k", "25")
+    pg.press("#tn-top_k", "Tab")
+    pg.wait_for_selector("#settingsStatus:has-text('Saved')", timeout=5000)
+    assert gw.get_settings()["tuning"]["top_k"] == 25
+    pg.fill("#tn-top_p", "3")
+    pg.press("#tn-top_p", "Tab")
+    pg.wait_for_selector(".st-field-error:has-text('from 0 to 1')", timeout=5000)
+    assert gw.get_settings()["tuning"]["top_p"] is None
+    # Emptying the box is how a dial goes back to automatic.
+    pg.fill("#tn-top_k", "")
+    pg.press("#tn-top_k", "Tab")
+    deadline = time.monotonic() + 5
+    while gw.get_settings()["tuning"]["top_k"] is not None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert gw.get_settings()["tuning"]["top_k"] is None
+    assert errors == []

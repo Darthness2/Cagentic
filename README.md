@@ -65,7 +65,8 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
 ollama pull qwen3-coder:30b
 ```
 
-Cagentic ships a 32k context window (`ollama.num_ctx`). It needs it: the tool
+Cagentic ships a 32k context window (`ollama.num_ctx`; change it and every other
+model setting in the app under Settings > Tuning). It needs it: the tool
 definitions and system prompt are a fixed cost on every request that no amount
 of compaction can shrink. Run `cagentic --doctor` — the `context_floor` check
 reports exactly what that costs against your model's window and fails if the two

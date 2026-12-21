@@ -1,0 +1,197 @@
+"""Settings > Tuning: every local-model dial reaches Ollama, and automatic sends nothing.
+
+Cagentic used to expose only temperature; context length and the rest meant editing the config
+file. The rules worth pinning: load options go out with every request (Ollama reloads the model
+when they change between two), sampling goes out with replies only, an untouched install sends
+what it always did, and waiting longer to compact can't push the request past the window.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+from cagentic import command_utils, tuning
+from cagentic import gateway as gateway_module
+from cagentic.agent import Agent
+from cagentic.gateway import Gateway
+from cagentic.ollama_client import OllamaClient
+from cagentic.providers import build_client
+
+_ASSETS = Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets"
+_HTML = (_ASSETS / "index.html").read_text(encoding="utf-8")
+
+
+class _Reply:
+    def __init__(self, body: dict, status: int = 200) -> None:
+        self.status_code = status
+        self._body = body
+        self.text = str(body)
+
+    def json(self) -> dict:
+        return self._body
+
+    def iter_lines(self, decode_unicode: bool = False):
+        import json
+
+        yield json.dumps({**self._body, "done": True})
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        return None
+
+
+@pytest.fixture
+def sent(monkeypatch) -> list[dict]:
+    """Every request body posted to Ollama."""
+    bodies: list[dict] = []
+
+    def post(url, json=None, **kwargs):
+        bodies.append({"url": url, **(json or {})})
+        return _Reply({"message": {"role": "assistant", "content": "ok"}})
+
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
+    return bodies
+
+
+@pytest.fixture
+def gw(tmp_path, monkeypatch) -> Gateway:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "root"))
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    monkeypatch.setattr(gateway_module, "_all_models", lambda cfg, **kwargs: {"ollama": []})
+    (tmp_path / "root").mkdir()
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "test", tmp_path / "root")
+    return Gateway(agent, {"gateway": {"port": 19516}}, port=19516)
+
+
+def test_every_dial_has_a_control_and_every_control_a_dial() -> None:
+    assert set(re.findall(r'data-tune="(\w+)"', _HTML)) == set(tuning.BY_NAME)
+
+
+def test_automatic_sends_nothing_new(sent) -> None:
+    client = build_client({}, "ollama")
+    client.chat("m", [], options={"temperature": 0.4})
+    assert set(sent[0]["options"]) == {"temperature", "num_ctx"}
+    assert "think" not in sent[0]
+
+
+def test_dials_reach_the_right_requests(gw, sent) -> None:
+    result = gw.update_settings(
+        {"tuning": {"num_ctx": 65536, "num_gpu": 0, "use_mmap": False, "top_k": 20, "seed": 7}}
+    )
+    assert "error" not in result
+    gw.engine._chat_once(yield_deltas=False)
+    reply = sent[-1]["options"]
+    assert reply["num_ctx"] == 65536 and reply["num_gpu"] == 0 and reply["use_mmap"] is False
+    assert reply["top_k"] == 20 and reply["seed"] == 7
+    # The title is a different kind of request on the same loaded model.
+    gw._ask_title(gw.engine.client, "test", [{"role": "user", "content": "hi"}])
+    title = sent[-1]["options"]
+    assert title["num_ctx"] == 65536 and title["num_gpu"] == 0 and title["use_mmap"] is False
+    assert "top_k" not in title and "seed" not in title
+
+
+def test_a_dial_goes_back_to_automatic(gw, sent) -> None:
+    gw.update_settings({"tuning": {"num_gpu": 12, "top_p": 0.5}})
+    result = gw.update_settings({"tuning": {"num_gpu": None, "top_p": None}})
+    assert result["tuning"]["num_gpu"] is None
+    gw.engine._chat_once(yield_deltas=False)
+    assert not {"num_gpu", "top_p"} & set(sent[-1]["options"])
+
+
+def test_a_bad_value_is_refused_and_the_rest_saved(gw) -> None:
+    result = gw.update_settings({"tuning": {"top_p": 3, "top_k": 10, "nonsense": 1}})
+    assert "top_p" in result["error"] and "nonsense" in result["error"]
+    assert result["tuning"]["top_p"] is None
+    assert result["tuning"]["top_k"] == 10
+
+
+def test_a_hand_broken_config_reads_as_the_default() -> None:
+    cfg = {"ollama": {"top_k": "lots", "num_gpu": True}, "context": "x"}
+    assert tuning.sample_options(cfg) == {} and tuning.load_options(cfg) == {}
+    assert tuning.read(cfg, "compact_at") == 60
+
+
+def test_reset_restores_every_dial_and_the_temperature(gw) -> None:
+    gw.update_settings({"temperature": 1.1, "tuning": {"num_ctx": 4096, "top_k": 3}})
+    result = gw.update_settings({"tuning_reset": True})
+    assert result["tuning"] == tuning.defaults()
+    assert result["temperature"] == 0.4
+    assert gw.engine.client.num_ctx == 32768
+
+
+def test_thinking_off_is_said_out_loud(sent) -> None:
+    client = OllamaClient(think=False)
+    list(client.chat_stream("m", []))
+    assert sent[-1]["think"] is False  # left out, a reasoning model still reasons
+
+
+def test_thinking_off_survives_a_model_that_refuses_the_field(monkeypatch) -> None:
+    bodies: list[dict] = []
+
+    def post(url, json=None, **kwargs):
+        bodies.append(json)
+        if "think" in json:
+            return _Reply({"error": '"m" does not support thinking'}, 400)
+        return _Reply({"message": {"role": "assistant", "content": "ok"}})
+
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
+    client = OllamaClient(think=False)
+    assert client.chat("m", [])["content"] == "ok"
+    assert len(bodies) == 2
+    events = list(client.chat_stream_assembled("m", []))
+    assert events[-1][1]["message"]["content"] == "ok"
+    assert len(bodies) == 3  # the refusal was remembered
+
+
+def test_compacting_later_still_leaves_room_for_the_tools(gw, monkeypatch) -> None:
+    gw.config["model"] = "test"
+    gw.update_settings({"tuning": {"num_ctx": 32768, "compact_at": 95}})
+    monkeypatch.setattr(gw.engine, "_tool_schema_tokens", lambda: 9000)
+    assert gw.engine.compact_threshold() == 32768 - 9000 - 2048
+    gw.update_settings({"tuning": {"compact_at": 30}})
+    assert gw.engine.compact_threshold() == int(32768 * 0.3)
+
+
+def test_steps_per_message_is_a_limit(gw, sent, monkeypatch) -> None:
+    gw.update_settings({"tuning": {"max_steps": 1}})
+    call = {"function": {"name": "get_time", "arguments": {}}}
+    monkeypatch.setattr(
+        gw.engine,
+        "_chat_once",
+        lambda **kw: ({"role": "assistant", "content": "", "tool_calls": [call]}, {}),
+    )
+    gw.engine.stream = False
+    events = list(gw.engine.submit_message("go"))
+    assert any(e.kind == "error" and "limit (1)" in e.data["text"] for e in events)
+
+
+def test_model_limits_reads_only_what_ollama_reports(monkeypatch) -> None:
+    shown = {
+        "model_info": {
+            "general.architecture": "qwen3",
+            "qwen3.context_length": 40960,
+            "qwen3.block_count": 36,
+            "qwen3.vision.block_count": 99,
+        },
+        "parameters": 'stop "<|im_end|>"\ntop_k 20\ntop_p 0.95',
+    }
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", lambda *a, **k: _Reply(shown))
+    limits = OllamaClient().model_limits("qwen3:8b")
+    assert limits == {
+        "context": 40960,
+        "layers": 36,
+        "parameters": {"top_k": "20", "top_p": "0.95"},
+    }
+
+
+def test_the_terminal_accepts_the_same_dials() -> None:
+    assert command_utils.validate_config_value("ollama.top_k", 40) is None
+    assert command_utils.validate_config_value("ollama.min_p", 2)
+    assert command_utils.validate_config_value("ollama.keep_alive", "-1")  # Ollama rejects it
+    assert command_utils.validate_config_value("ollama.keep_alive", -1) is None

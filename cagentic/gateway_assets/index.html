@@ -49,6 +49,7 @@
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
   <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M5.6 18.4a9 9 0 1 1 12.8 0M12 13l4-4.5"/><circle cx="12" cy="13" r="1.5"/></symbol>
   <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></symbol>
   <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 0 0 5 5L11 20a2.1 2.1 0 0 1-3-3l8.5-8.5a4 4 0 0 0-2-2z"/><path d="m14.5 6.5 3-3"/></symbol>
   <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20a2 2 0 0 0 4 0"/></symbol>
@@ -136,7 +137,8 @@
             </div>
           </div>
           <div class="mm-foot">
-            <button type="button" class="mm-link" id="mmBrowse"><svg class="ico sm" aria-hidden="true"><use href="#i-cube"/></svg>Browse and download</button>
+            <button type="button" class="mm-link" id="mmBrowse"><svg class="ico sm" aria-hidden="true"><use href="#i-cube"/></svg>Get models</button>
+            <button type="button" class="mm-link" id="mmTuning"><svg class="ico sm" aria-hidden="true"><use href="#i-gauge"/></svg>Tune</button>
             <button type="button" class="mm-link" id="mmProviders"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg>Add a provider</button>
           </div>
         </div>
@@ -233,7 +235,7 @@
       </span>
       <span id="hintText" class="keyboard-hint" aria-hidden="true"></span>
       <span id="busyLabel" class="busy-label sr-only" role="status" aria-live="polite"></span>
-      <span id="tokenStats" class="token-stats hidden"></span>
+      <button id="tokenStats" class="token-stats hidden" type="button" aria-label="Context length settings"></button>
     </div>
   </section>
 
@@ -284,6 +286,7 @@
         <button class="st-tab" type="button" role="tab" id="stTab-appearance" data-pane="appearance" aria-controls="stPane-appearance"><svg class="ico" aria-hidden="true"><use href="#i-theme"/></svg><span>Appearance</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-personalization" data-pane="personalization" aria-controls="stPane-personalization"><svg class="ico" aria-hidden="true"><use href="#i-user"/></svg><span>Personalization</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-models" data-pane="models" aria-controls="stPane-models"><svg class="ico" aria-hidden="true"><use href="#i-cube"/></svg><span>Models</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-tuning" data-pane="tuning" aria-controls="stPane-tuning"><svg class="ico" aria-hidden="true"><use href="#i-gauge"/></svg><span>Tuning</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-tools" data-pane="tools" aria-controls="stPane-tools"><svg class="ico" aria-hidden="true"><use href="#i-tool"/></svg><span>Tools</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-voice" data-pane="voice" aria-controls="stPane-voice"><svg class="ico" aria-hidden="true"><use href="#i-volume"/></svg><span>Voice</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-notifications" data-pane="notifications" aria-controls="stPane-notifications"><svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg><span>Notifications</span></button>
@@ -444,10 +447,6 @@
               </div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setTemp">Temperature</label><small>Lower is more predictable, higher is more varied.</small></div>
-              <div class="st-range"><input id="setTemp" type="range" min="0" max="1.5" step="0.05" data-setting="temperature" /><output id="tempVal" for="setTemp">0.40</output></div>
-            </div>
-            <div class="st-row">
               <div class="st-label"><label for="setStream">Stream responses</label><small>Show a reply as it is written rather than all at once.</small></div>
               <label class="toggle"><input id="setStream" type="checkbox" data-setting="stream" /><span></span></label>
             </div>
@@ -511,6 +510,117 @@
             </div>
           </div>
           <p class="st-note">Keys are stored in Cagentic's config file on this computer and are never shown again after saving.</p>
+        </section>
+
+        <section class="st-pane" id="stPane-tuning" role="tabpanel" aria-labelledby="stTab-tuning" data-pane="tuning" hidden>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><span id="tnModel">Local model</span><small id="tnLoaded" aria-live="polite">Checking how it is loaded&#8230;</small></div>
+              <button id="tnReset" class="st-btn" type="button">Reset all</button>
+            </div>
+          </div>
+          <p class="st-note">These apply to every model that runs through Ollama. Leave a box empty for automatic, which uses the model's own value.</p>
+          <div class="st-section-head"><h4>Context</h4></div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="tn-num_ctx">Context length</label><small id="tnCtxHint"></small></div>
+              <div class="st-range wide"><input id="tnCtxRange" type="range" min="0" max="12" step="1" aria-label="Context length" /><input id="tn-num_ctx" class="st-input narrow" type="number" inputmode="numeric" min="1024" max="10485760" step="1" autocomplete="off" aria-describedby="tnCtxHint" data-tune="num_ctx" /></div>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before earlier messages are condensed. Also applies to cloud models.</small></div>
+              <div class="st-range"><input id="tn-compact_at" type="range" min="20" max="95" step="5" data-tune="compact_at" /><output id="tnCompactVal" for="tn-compact_at">60%</output></div>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-keep_recent">Recent messages kept whole</label><small>The newest messages are never condensed. Tool results count as messages.</small></div>
+              <input id="tn-keep_recent" class="st-input narrow" type="number" inputmode="numeric" min="4" max="200" step="1" placeholder="Auto" autocomplete="off" data-tune="keep_recent" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-llm_summarize">Let the model write the summary</label><small>Keeps more of the meaning when messages are condensed, but takes an extra model call.</small></div>
+              <label class="toggle"><input id="tn-llm_summarize" type="checkbox" data-tune="llm_summarize" /><span></span></label>
+            </div>
+          </div>
+          <div class="st-section-head"><h4>Replies</h4></div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="setTemp">Temperature</label><small>Lower is more predictable, higher is more varied.</small></div>
+              <div class="st-range"><input id="setTemp" type="range" min="0" max="2" step="0.05" data-setting="temperature" /><output id="tempVal" for="setTemp">0.40</output></div>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-think">Think before answering</label><small>Reasoning models work through the problem first. Off answers sooner. Models without reasoning ignore this.</small></div>
+              <label class="toggle"><input id="tn-think" type="checkbox" data-tune="think" /><span></span></label>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-num_predict">Longest reply</label><small>In tokens. A reply that reaches the limit is cut off, so leave it empty unless a model rambles.</small></div>
+              <input id="tn-num_predict" class="st-input narrow" type="number" inputmode="numeric" min="1" max="1048576" step="1" placeholder="Auto" autocomplete="off" data-tune="num_predict" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-max_steps">Steps per message</label><small>How many times the model can use tools before it has to stop. Also applies to cloud models.</small></div>
+              <input id="tn-max_steps" class="st-input narrow" type="number" inputmode="numeric" min="1" max="1000" step="1" placeholder="Auto" autocomplete="off" data-tune="max_steps" />
+            </div>
+          </div>
+          <div class="st-section-head"><h4>Memory and speed</h4></div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="tn-keep_alive">Keep the model loaded</label><small>A loaded model answers right away but holds on to its memory.</small></div>
+              <select id="tn-keep_alive" class="st-select short" data-tune="keep_alive"><option value="0">Unload right away</option><option value="5m">5 minutes</option><option value="30m">30 minutes</option><option value="1h">1 hour</option><option value="4h">4 hours</option><option value="-1">Until Ollama quits</option></select>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-num_gpu">Layers on the graphics card</label><small><span id="tnLayersHint">0 runs the model on the processor only. Automatic fits as many as it can.</span></small></div>
+              <input id="tn-num_gpu" class="st-input narrow" type="number" inputmode="numeric" min="0" max="999" step="1" placeholder="Auto" autocomplete="off" data-tune="num_gpu" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-num_thread">Processor threads</label><small>Only matters for the part that runs on the processor. Try your number of physical cores.</small></div>
+              <input id="tn-num_thread" class="st-input narrow" type="number" inputmode="numeric" min="1" max="512" step="1" placeholder="Auto" autocomplete="off" data-tune="num_thread" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-num_batch">Batch size</label><small>How much of your message is read at once. Higher reads long chats faster and uses more memory.</small></div>
+              <input id="tn-num_batch" class="st-input narrow" type="number" inputmode="numeric" min="1" max="16384" step="1" placeholder="Auto" autocomplete="off" data-tune="num_batch" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-use_mmap">Memory-map the model file</label><small>On starts faster. Off can help when memory is tight or the disk is slow.</small></div>
+              <select id="tn-use_mmap" class="st-select short" data-tune="use_mmap"><option value="">Automatic</option><option value="true">On</option><option value="false">Off</option></select>
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-read_timeout">Give up after</label><small>Seconds without a word from the model before the request counts as failed.</small></div>
+              <input id="tn-read_timeout" class="st-input narrow" type="number" inputmode="numeric" min="10" max="86400" step="1" placeholder="Auto" autocomplete="off" data-tune="read_timeout" />
+            </div>
+          </div>
+          <div class="st-section-head"><h4>Word choice</h4></div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="tn-top_k">Top K</label><small>Only consider this many of the likeliest next words. Lower is more focused.</small></div>
+              <input id="tn-top_k" class="st-input narrow" type="number" inputmode="numeric" min="0" max="1000" step="1" placeholder="Auto" autocomplete="off" data-tune="top_k" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-top_p">Top P</label><small>Only consider words until their chances add up to this. Lower is more focused.</small></div>
+              <input id="tn-top_p" class="st-input narrow" type="number" inputmode="decimal" min="0" max="1" step="any" placeholder="Auto" autocomplete="off" data-tune="top_p" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-min_p">Min P</label><small>Skip words far less likely than the best one. 0.05 is a common choice.</small></div>
+              <input id="tn-min_p" class="st-input narrow" type="number" inputmode="decimal" min="0" max="1" step="any" placeholder="Auto" autocomplete="off" data-tune="min_p" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-repeat_penalty">Repeat penalty</label><small>Above 1 discourages repeating. Small steps such as 1.1 go a long way.</small></div>
+              <input id="tn-repeat_penalty" class="st-input narrow" type="number" inputmode="decimal" min="0.1" max="2" step="any" placeholder="Auto" autocomplete="off" data-tune="repeat_penalty" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-repeat_last_n">Repeat window</label><small>How many recent tokens the repeat penalty looks at. 0 is off, -1 is the whole context.</small></div>
+              <input id="tn-repeat_last_n" class="st-input narrow" type="number" inputmode="numeric" min="-1" max="1048576" step="1" placeholder="Auto" autocomplete="off" data-tune="repeat_last_n" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-presence_penalty">Presence penalty</label><small>Above 0 nudges the model toward new topics.</small></div>
+              <input id="tn-presence_penalty" class="st-input narrow" type="number" inputmode="decimal" min="-2" max="2" step="any" placeholder="Auto" autocomplete="off" data-tune="presence_penalty" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-frequency_penalty">Frequency penalty</label><small>Above 0 discourages a word more each time it appears.</small></div>
+              <input id="tn-frequency_penalty" class="st-input narrow" type="number" inputmode="decimal" min="-2" max="2" step="any" placeholder="Auto" autocomplete="off" data-tune="frequency_penalty" />
+            </div>
+            <div class="st-row">
+              <div class="st-label"><label for="tn-seed">Seed</label><small>The same seed and message give the same reply. Empty is random.</small></div>
+              <input id="tn-seed" class="st-input narrow" type="number" inputmode="numeric" min="0" max="2147483647" step="1" placeholder="Auto" autocomplete="off" data-tune="seed" />
+            </div>
+          </div>
+          <p class="st-note">Anything under Memory and speed, and the context length, reloads the model with your next message, so that reply starts slower.</p>
         </section>
 
         <section class="st-pane" id="stPane-tools" role="tabpanel" aria-labelledby="stTab-tools" data-pane="tools" hidden>
