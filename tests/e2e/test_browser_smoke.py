@@ -14,6 +14,7 @@ CAGENTIC_E2E_CHROMIUM to use a browser binary that's already on the machine.
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,8 @@ class ScriptedClient:
 
     def __init__(self) -> None:
         self.calls = 0
+        # Seconds the chat-title request takes, to stand in for a large local model.
+        self.title_delay = 0.0
 
     def list_models(self):
         return [{"name": "test-model"}]
@@ -81,6 +84,9 @@ class ScriptedClient:
 
     def chat(self, model=None, messages=(), **_k):
         self.calls += 1
+        if messages and "short title" in str(messages[-1].get("content")):
+            time.sleep(self.title_delay)
+            return {"content": "Greeting the fake model"}
         return {"message": self._reply(messages), "content": self._reply(messages)["content"]}
 
     def chat_stream(self, model=None, messages=(), **_k):
@@ -205,4 +211,23 @@ def test_reasoning_and_tools_fold_into_the_reply_they_belong_to(page):
     assert "<think" not in row.inner_text()
     assert "list_dir" not in row.query_selector(".tname").text_content()
     assert row.query_selector(".tool-summary").text_content() == "Used 1 tool"
+    assert errors == []
+
+
+def test_a_finished_reply_frees_the_composer_while_its_title_is_written(page, app):
+    """Dec 21: on a 30B local model the reply had ended, with its stats showing,
+    but Stop stayed up and the next message stayed queued. The gateway wrote the
+    new chat's title (a second full generation) before closing the stream."""
+    pg, errors = page
+    gw, _workspace = app
+    gw.engine.client.title_delay = 8.0
+    send(pg, "hi there")
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=15000)
+    pg.wait_for_selector("#stopBtn.hidden", state="attached", timeout=3000)
+    # A message sent now goes out at once instead of waiting behind the title.
+    send(pg, "hi again")
+    pg.wait_for_function("document.querySelectorAll('.msg-row.user').length === 2", timeout=3000)
+    pg.wait_for_selector("#stopBtn.hidden", state="attached", timeout=10000)
+    # The title still reaches the sidebar once it is written.
+    pg.wait_for_selector("text=Greeting the fake model", timeout=20000)
     assert errors == []

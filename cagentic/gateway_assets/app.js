@@ -2207,11 +2207,16 @@ async function readSSE(response, onEvent){
     while((i=buf.indexOf('\n\n'))>=0){ const line=buf.slice(0,i); buf=buf.slice(i+2);
       if(line.startsWith('data: ')){
         let event; try{event=JSON.parse(line.slice(6));}catch(e){throw new Error('The gateway sent an invalid stream event.');}
-        if(event.kind==='end') ended=true;
         if(event.kind==='error'){ hadError=true; errorText=String((event.data&&event.data.text)||''); }
         onEvent(event);
+        /* "end" is the turn's last word. Waiting for the socket to close as well
+           kept Stop showing, and the next message queued, for as long as the
+           gateway had anything left to do after the reply (it used to write the
+           chat's title there, a second full generation on a large local model). */
+        if(event.kind==='end'){ ended=true; try{ reader.cancel(); }catch(e){} break; }
       }
     }
+    if(ended) break;
   }
   if(!ended) throw new Error('Response stream ended before completion.');
   return {hadError,errorText};
@@ -3175,7 +3180,32 @@ async function refreshChats(){
     const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
     renderSessions(); setConversationTitle(current.title); setOrbLabel(current.title||'New Chat');
     setConnectionState('online');
-  }catch(e){ setConnectionState('offline'); }
+    if(current.titling) watchForTitle(current.id);
+    return current;
+  }catch(e){ setConnectionState('offline'); return null; }
+}
+/* A new chat's title is written after its first reply has ended, and on a large
+   local model that can take minutes. Ask again, less often each time, until it
+   lands, the chat is left, or about five minutes have gone by. */
+let _titleWatch=null;
+function watchForTitle(id){
+  if(_titleWatch&&_titleWatch.id===id) return;
+  if(_titleWatch) clearTimeout(_titleWatch.timer);
+  const w={id,delay:1500,until:Date.now()+5*60*1000,timer:0}; _titleWatch=w;
+  const tick=async()=>{
+    if(_titleWatch!==w) return;
+    if(state.currentId!==id||Date.now()>w.until){ _titleWatch=null; return; }
+    let current=null;
+    try{
+      const b=await api('/api/bootstrap'); current=b&&b.current;
+      if(_titleWatch!==w) return;
+      if(b&&Array.isArray(b.chats)){ state.chats=b.chats; state.projects=b.projects||state.projects; renderSessions(); }
+      if(current&&current.id===id&&state.currentId===id){ setConversationTitle(current.title); if(!state.busy) setOrbLabel(current.title||'New Chat'); }
+    }catch(e){}
+    if(current&&current.id===id&&!current.titling){ _titleWatch=null; return; }
+    w.delay=Math.min(w.delay*1.6,15000); w.timer=setTimeout(tick,w.delay);
+  };
+  w.timer=setTimeout(tick,w.delay);
 }
 
 // ---- MODEL SWITCHER ---------------------------------------------------------

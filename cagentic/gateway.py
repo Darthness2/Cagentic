@@ -539,6 +539,9 @@ class Gateway:
         self._routine_lock = threading.Lock()
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
+        # Chat titles being written in the background (see _start_title_job).
+        self._title_threads: list[threading.Thread] = []
+        self._titling: set[str] = set()
         self._thread_context = threading.local()
         self._active_emit = None
         self._default_workspace = agent.state.workspace.resolve()
@@ -1334,6 +1337,9 @@ class Gateway:
         }
         if self.session.get("project") is not None:
             current["project"] = self.session["project"]
+        # The page keeps asking while this is set, so the sidebar picks up the title
+        # the background job writes (see _start_title_job).
+        current["titling"] = str(self.session.get("id") or "") in self._titling
         # So a client can show which profile and approval mode this chat is on without
         # having to remember what it last asked for.
         current["chat_config"] = self.chat_config(self.session)
@@ -1572,6 +1578,39 @@ class Gateway:
         if self.session.get("id") == session.get("id"):
             self.session["title"] = title
         return title
+
+    def _start_title_job(self, engine, session: dict, messages, client, model) -> None:
+        """Write the chat's title on its own thread, after the reply has ended.
+
+        This ran inline, before the stream's closing "end" event. With a large
+        local model the title call is a second full generation (a thinking model
+        reasons about it first), so the reply sat finished on screen for minutes
+        while the app still showed Stop, kept the next message queued and kept
+        the chat out of the sidebar. The page polls for the title instead.
+        """
+
+        chat_id = str(session.get("id") or "")
+        self._titling.add(chat_id)
+
+        def work() -> None:
+            try:
+                self._generate_chat_title(
+                    engine, session, messages=messages, client=client, model=model
+                )
+            except Exception:
+                _log.warning("autotitle: background job failed", exc_info=True)
+            finally:
+                self._titling.discard(chat_id)
+
+        thread = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
+        self._title_threads = [t for t in self._title_threads if t.is_alive()] + [thread]
+        thread.start()
+
+    def wait_for_title_jobs(self, timeout: float | None = None) -> bool:
+        """Join background title jobs; True when none is still running."""
+        for thread in list(self._title_threads):
+            thread.join(timeout)
+        return not any(t.is_alive() for t in self._title_threads)
 
     def autotitle_chat(self) -> dict:
         """Ask the active model for a short title for the current chat."""
@@ -3187,13 +3226,7 @@ class Gateway:
             self._turn_lock.release()
         if title_job is not None:
             session, client, model, messages = title_job
-            self._generate_chat_title(
-                self.engine,
-                session,
-                messages=messages,
-                client=client,
-                model=model,
-            )
+            self._start_title_job(self.engine, session, messages, client, model)
 
     def _keep_stopped_reply(self, text: str) -> None:
         """Record what the model had written when the user pressed Stop.
@@ -3335,13 +3368,7 @@ class Gateway:
             actor["lock"].release()
         if title_job is not None:
             client, model, messages = title_job
-            self._generate_chat_title(
-                engine,
-                data,
-                messages=messages,
-                client=client,
-                model=model,
-            )
+            self._start_title_job(engine, data, messages, client, model)
 
     # -- slash command handler for web UI -----------------------------------
 

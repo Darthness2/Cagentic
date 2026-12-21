@@ -290,6 +290,7 @@ def test_first_successful_turn_gets_one_ai_generated_title(tmp_path, monkeypatch
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
 
     gw.run_turn("Please improve gateway reliability", lambda *_args: None)
+    assert gw.wait_for_title_jobs(2)
     assert gw.session["title"] == "Gateway Reliability Fixes"
     assert sessions.load(gw.session["id"])["title"] == "Gateway Reliability Fixes"
     assert len(title_requests) == 1
@@ -324,10 +325,20 @@ def test_ai_title_generation_does_not_block_new_chat(tmp_path, monkeypatch):
     old_id = gw.session["id"]
     monkeypatch.setattr(gw.engine.client, "chat", slow_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
-    turn = threading.Thread(target=gw.run_turn, args=("First message", lambda *_args: None))
+    events = []
+    turn = threading.Thread(
+        target=gw.run_turn, args=("First message", lambda kind, _data: events.append(kind))
+    )
     turn.start()
     assert title_started.wait(1)
     assert not gw._turn_lock.locked()
+    # The turn itself is over while the title is still being written: the title
+    # used to run inline, holding the reply's stream open so the app kept showing
+    # Stop (and kept the next message queued) for as long as the title took.
+    turn.join(1)
+    assert not turn.is_alive()
+    assert events[-1] == "done"
+    assert gw.current_chat()["titling"] is True
 
     current = gw.new_chat()
     assert "error" not in current
@@ -335,8 +346,7 @@ def test_ai_title_generation_does_not_block_new_chat(tmp_path, monkeypatch):
     new_title = current["title"]
 
     release_title.set()
-    turn.join(2)
-    assert not turn.is_alive()
+    assert gw.wait_for_title_jobs(2)
     assert sessions.load(old_id)["title"] == "Original Chat Title"
     assert gw.session["id"] == current["id"]
     assert gw.current_chat()["title"] == new_title
