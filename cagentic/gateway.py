@@ -49,6 +49,7 @@ from . import (
     projects,
     routines,
     sessions,
+    tuning,
 )
 from . import config as _config
 from . import learn as _learn
@@ -1778,6 +1779,8 @@ class Gateway:
             "model": current,
             "models": models,
             "temperature": self.engine.temperature,
+            "tuning": tuning.values(self.config),
+            "tuning_defaults": tuning.defaults(),
             "user_name": self.agent.state.user_name or "",
             "stream": self.engine.stream,
             "yolo": self.agent.state.yolo,
@@ -2281,6 +2284,13 @@ class Gateway:
                 cfg["temperature"] = t
             except (TypeError, ValueError):
                 _log.warning("ignoring invalid temperature %r", data.get("temperature"))
+        if "tuning" in data:
+            errors.extend(self._update_tuning(data["tuning"]))
+        if data.get("tuning_reset") is True:
+            errors.extend(self._update_tuning(tuning.defaults()))
+            default_temperature = float(_config.default("temperature"))
+            self._apply_shared_runtime_setting("temperature", default_temperature)
+            cfg["temperature"] = default_temperature
         if "user_name" in data:
             name = str(data.get("user_name") or "").strip() or None
             self._apply_shared_runtime_setting("user_name", name)
@@ -2423,6 +2433,45 @@ class Gateway:
         if errors:
             result["error"] = "; ".join(errors)
         return result
+
+    def _update_tuning(self, changes: object) -> list[str]:
+        """Save and apply the Settings > Tuning dials: ``{name: value}``, None for automatic."""
+        if not isinstance(changes, dict):
+            return ["tuning must map a setting to its value"]
+        errors: list[str] = []
+        for name, value in changes.items():
+            dial = tuning.BY_NAME.get(str(name))
+            if dial is None:
+                errors.append(f"unknown tuning setting: {name}")
+                continue
+            wrong = command_utils.validate_config_value(dial.key, value)
+            if wrong:
+                errors.append(wrong)
+                continue
+            tuning.store(self.config, dial.name, value)
+            self._apply_shared_runtime_setting(dial.key, tuning.read(self.config, dial.name))
+        return errors
+
+    def tuning_status(self) -> dict:
+        """What the active local model allows, and how it is loaded right now.
+
+        This is what makes the dials more than guesses: the longest context the
+        model supports, how many layers it has, the values its author set, and
+        whether it currently fits on the graphics card.
+        """
+        provider, name = _parse_model(self._model_spec)
+        if provider != "ollama":
+            return {"local": False, "model": name}
+        from .ollama_client import _is_apple_silicon
+
+        client = _build_client(self.config, "ollama")
+        return {
+            "local": True,
+            "unified": _is_apple_silicon(),
+            "model": name,
+            "limits": client.model_limits(name),
+            "loaded": client.model_vram_status(name),
+        }
 
     # ------------------------------------------------------------- memory ----
 
@@ -3988,6 +4037,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().bootstrap())
         elif path == "/api/settings":
             self._json(self._gw().get_settings())
+        elif path == "/api/tuning":
+            self._json(self._gw().tuning_status())
         elif path == "/api/devices":
             self._json(self._gw().list_devices())
         elif path == "/api/memory":

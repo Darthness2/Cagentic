@@ -386,7 +386,7 @@ function showContextMeter(used, limit){
   // Only coloured once it matters; a permanently amber meter stops meaning anything.
   el.classList.toggle('ctx-warn', share>=0.75 && share<0.9);
   el.classList.toggle('ctx-hot', share>=0.9);
-  el.title='Context: '+pct+'% of '+fmtTokens(limit)+' tokens used';
+  el.title='Context: '+pct+'% of '+fmtTokens(limit)+' tokens used. Click to change the length.';
   el.classList.remove('hidden');
 }
 
@@ -3326,6 +3326,7 @@ $('#mmEffort').addEventListener('keydown',e=>{
   e.preventDefault(); next.focus(); setMenuEffort(next.dataset.effort);
 });
 $('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
+$('#mmTuning').onclick=()=>{ closeModelMenu(); openSettings('tuning'); };
 $('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models'); };
 
 // ---- COMPACT HEADER ACTIONS -------------------------------------------------
@@ -3959,7 +3960,7 @@ document.addEventListener('keydown',e=>{
 // replaces sent every field on Save, so a single rejected value (a bad port)
 // held back the nine that were fine.
 const ST_PANES={general:'General',appearance:'Appearance',personalization:'Personalization',models:'Models',
-  tools:'Tools',voice:'Voice',notifications:'Notifications',devices:'Devices',shortcuts:'Shortcuts',data:'Data',about:'About'};
+  tuning:'Tuning',tools:'Tools',voice:'Voice',notifications:'Notifications',devices:'Devices',shortcuts:'Shortcuts',data:'Data',about:'About'};
 let _stPane='general', _stStatusTimer=null, _stPairTimer=null;
 function stStatus(text,isErr){
   const el=$('#settingsStatus'); if(!el) return;
@@ -3978,6 +3979,7 @@ function stSelectPane(name,{focus=false}={}){
   document.querySelectorAll('.st-pane').forEach(p=>{ p.hidden=p.dataset.pane!==name; });
   $('#stPaneTitle').textContent=ST_PANES[name];
   $('#stBody').scrollTop=0;
+  if(name==='tuning') tnLoadStatus();
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
 }
 function stFieldError(field,message){
@@ -4068,7 +4070,7 @@ function stFill(){
     ? 'Shows a one-time code to enter on the device.'
     : 'Turn on network access above and restart Cagentic first.';
   stLoadDevices();
-  stRenderProviders(); stRenderToolGroups(); stRenderMemory();
+  stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill();
 }
 function stPromptCount(){
   const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
@@ -4342,6 +4344,102 @@ $('#stDeleteAll').onclick=()=>{
   },{title:'Delete all '+n+' chat'+(n===1?'':'s')+'?',ok:'Delete all chats'});
 };
 
+// ---- TUNING (Settings > Tuning) -------------------------------------------------
+// Every dial Ollama takes, plus how Cagentic manages the context. A control names its
+// dial in data-tune and posts only that one; an empty box is "automatic" (null). What the
+// model allows and how it is loaded right now come from /api/tuning, asked for when the
+// pane opens rather than on every settings read, because it talks to Ollama.
+let _tuneStatus=null, _tuneAsk=0;
+const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
+const tnGB=b=>(b/1073741824).toFixed(1)+' GB';
+const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString();
+// The slider stops at what the model supports; the box beside it takes any number.
+function tnStops(){
+  const max=_tuneStatus&&_tuneStatus.limits&&_tuneStatus.limits.context;
+  if(!max) return TN_CTX;
+  const stops=TN_CTX.filter(n=>n<max); stops.push(max); return stops;
+}
+async function tnLoadStatus(){
+  const ask=++_tuneAsk;
+  let got=null;
+  try{ got=await api('/api/tuning'); }catch(e){}
+  if(ask!==_tuneAsk) return;  // a newer question is on its way
+  _tuneStatus=got; tnFill();
+}
+function tnCtxHint(value){
+  const el=$('#tnCtxHint'), max=_tuneStatus&&_tuneStatus.limits&&_tuneStatus.limits.context;
+  let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(max?' This model supports up to '+tnK(max)+'.':''), warn=false;
+  if(max&&value>max){ text='This model only supports up to '+tnK(max)+'. Anything past that is lost.'; warn=true; }
+  else if(value<16384){ text='Cagentic\u2019s own instructions and tools can take around 10K, so this leaves little room for the chat.'; warn=true; }
+  el.textContent=text; el.classList.toggle('pending',warn);
+}
+function tnFill(){
+  const t=(state.settings&&state.settings.tuning)||null; if(!t) return;
+  const active=document.activeElement, st=_tuneStatus, limits=(st&&st.limits)||{}, params=limits.parameters||{};
+  document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
+    const name=el.dataset.tune; let v=t[name];
+    if(el.type==='checkbox'){ el.checked=name==='think'?v!==false:!!v; return; }
+    if(name==='num_predict'&&!(v>0)) v=null;
+    if(el.tagName==='SELECT'){
+      const s=v===null||v===undefined?'':String(v);
+      // A value set by hand in the config file still shows as itself.
+      if(![...el.options].some(o=>o.value===s)){ const o=document.createElement('option'); o.value=s; o.textContent=s||'Ollama\u2019s default'; el.appendChild(o); }
+      el.value=s; return;
+    }
+    if(el.type==='number'){ el.placeholder=params[name]!==undefined?'Auto ('+params[name]+')':'Auto'; }
+    if(el===active&&el.type==='number') return;
+    el.value=v===null||v===undefined?'':v;
+    if(!el.closest('.st-row').querySelector('.st-field-error')) return;
+    stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
+  });
+  $('#tnCompactVal').textContent=t.compact_at+'%';
+  const stops=tnStops(), range=$('#tnCtxRange'); range.max=stops.length-1;
+  if(range!==active){ let at=stops.findIndex(n=>n>=t.num_ctx); range.value=at<0?stops.length-1:at; }
+  range.setAttribute('aria-valuetext',tnK(t.num_ctx)+' tokens');
+  tnCtxHint(t.num_ctx);
+  $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
+  $('#tnModel').textContent=st&&st.model?st.model:'Local model';
+  const now=$('#tnLoaded'); now.classList.remove('pending');
+  if(!st) now.textContent='Ollama\u2019s status isn\u2019t available right now.';
+  else if(!st.local) now.textContent='This is a cloud model. Only temperature, steps and the summary settings affect it.';
+  else if(!st.loaded) now.textContent='Not loaded right now. Your next message loads it with these settings.';
+  else {
+    // Apple silicon shares one memory, so "on the processor" means nothing there.
+    const l=st.loaded, cpu=st.unified?0:Math.round(l.cpu_percent||0), ctx=l.context?' with '+tnK(l.context)+' context':'';
+    now.classList.toggle('pending',cpu>0);
+    now.textContent='Loaded'+ctx+', using '+tnGB(l.size)+(cpu>0
+      ?'. '+cpu+'% of it is on the processor, which is slower. A shorter context leaves more room on the graphics card.'
+      :st.unified?' of memory.':', all of it on the graphics card.');
+  }
+}
+async function tnSave(name,value){ return saveSetting({tuning:{[name]:value}}); }
+document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
+  const name=el.dataset.tune;
+  el.addEventListener('change',()=>{
+    if(el.type==='checkbox') return tnSave(name,name==='think'&&el.checked?null:el.checked);
+    if(el.tagName==='SELECT'){
+      const v=el.value;
+      return tnSave(name,v===''?null:v==='true'?true:v==='false'?false:/^-?\d+$/.test(v)?+v:v);
+    }
+    // A number box holding something that isn't a number reads as empty; badInput tells them apart.
+    if(el.validity.badInput||(el.value!==''&&!el.validity.valid)){
+      const lo=+el.min, hi=+el.max, whole=el.step==='1'?'a whole number':'a number';
+      stFieldError(el,hi>=1048576?'Enter '+whole+', '+lo.toLocaleString()+' or more.':'Enter '+whole+' from '+lo+' to '+hi.toLocaleString()+'.');
+      return;
+    }
+    stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
+    // Emptying a box goes back to the default: automatic, or Cagentic's own number.
+    const fallback=(state.settings.tuning_defaults||{})[name];
+    tnSave(name,el.value===''?(fallback===undefined?null:fallback):+el.value).then(()=>{ if(el.value==='') tnFill(); });
+  });
+});
+$('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent=e.target.value+'%'; });
+$('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; $('#tn-num_ctx').value=n; tnCtxHint(n); });
+$('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
+$('#tnReset').onclick=()=>showConfirm('Every setting on this page, temperature included, goes back to how Cagentic came.',
+  ()=>{ saveSetting({tuning_reset:true}); },{title:'Reset tuning?',ok:'Reset all'});
+$('#tokenStats').onclick=()=>openSettings('tuning');
+
 // ---- PAIRED DEVICES (Settings > Devices) ----------------------------------------
 // Each paired device holds a key of its own, so one can be signed out without
 // touching the others (paired_devices.py).
@@ -4534,6 +4632,7 @@ function paletteActions(){
     {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
     {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',run:()=>toggleVoiceOut()},
     {icon:'i-keyboard',label:'Keyboard shortcuts',run:()=>openSettings('shortcuts')},
+    {icon:'i-gauge',label:'Tune local models: context, sampling, memory',run:()=>openSettings('tuning')},
     {icon:'i-theme',label:'Appearance settings',run:()=>openSettings('appearance')},
     {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
     {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},

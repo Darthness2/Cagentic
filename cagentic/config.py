@@ -195,6 +195,11 @@ def save(cfg: dict) -> None:
             raise
 
 
+def default(key: str) -> Any:
+    """The shipped value of a top-level setting."""
+    return _DEFAULTS[key]
+
+
 def set_value(cfg: dict, dotted_key: str, value: Any) -> dict:
     parts = dotted_key.split(".")
     cur = cfg

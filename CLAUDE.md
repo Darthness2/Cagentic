@@ -377,6 +377,11 @@ before when only one of them did.
   Looks-only choices (text size, width, send key) are per-device instead:
   `PREF_DEFAULTS` in `app.js`, a `data-*` attribute set by `applyPrefs()`, and a
   `:root[data-…]` rule in `app.css`. A secret is stored and never sent back.
+- **New tuning dial** — a `Dial` row in `tuning.py` (the one table `/set`, the
+  Ollama client, the engine and the gateway read) and a control with
+  `data-tune="<name>"` in the Tuning pane; `tests/test_tuning.py` asserts the two
+  match. `load` dials must go out with every request, titles included, or Ollama
+  reloads the model between them.
 - **New provider capability** — every client in `providers.py` exposes the same
   four methods; adding a fifth means adding it to all three.
 - **New persisted subsystem** — SQLite-only via `storage.py` with its own

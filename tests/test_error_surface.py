@@ -337,6 +337,7 @@ class TestModelCrashMidReply(unittest.TestCase):
         self.assertIn("crashed on your graphics card", text)
         self.assertIn("an illegal memory access was encountered", text)
         self.assertIn("128K", text)
+        self.assertIn("Settings > Tuning", text)
         self.assertIn("/set ollama.num_ctx", text)
         self.assertNotIn('{"error"', text)
 

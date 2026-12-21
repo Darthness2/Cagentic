@@ -575,6 +575,9 @@ body {
 .msg-row.assistant .done-stats { padding-left: 0; }
 .done-stats .ds-sep { margin: 0 4px; }
 .token-stats { font-size: var(--fs-xs); color: var(--text-dim); display: inline-flex; align-items: center; gap: 6px; }
+button.token-stats { background: none; border: 0; padding: 0; cursor: pointer; }
+button.token-stats:hover { color: var(--text-2); }
+button.token-stats:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Context meter. Neutral until the window is actually filling up — a bar that is always
    coloured is a bar nobody reads. */
 .ctx-bar { width: 46px; height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; }
@@ -2999,6 +3002,12 @@ div.mb-row { cursor: default; }
 .st-range { display: flex; align-items: center; gap: var(--s-3); width: 240px; max-width: 100%; }
 .st-range input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); height: 20px; }
 .st-range output { font: var(--fs-xs) var(--code); color: var(--text-2); width: 34px; text-align: right; }
+/* Tuning: a slider with the exact number beside it, and boxes wide enough for "Auto (0.95)". */
+.st-range.wide { width: 280px; flex: none; }
+#stPane-tuning .st-input.narrow { width: 112px; flex: none; }
+#stPane-tuning input[type=number] { appearance: textfield; -moz-appearance: textfield; }
+#stPane-tuning input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+#stPane-tuning .st-select.short { width: 180px; flex: none; }
 .st-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px; flex: none;
   background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: var(--r-control);
@@ -3110,7 +3119,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
   .st-provider-body { grid-template-columns: minmax(0, 1fr); }
   .st-provider-note { grid-column: 1; }
   .st-provider-kind { display: none; }
-  .st-input, .st-select, .st-range { width: 100%; }
+  .st-input, .st-select, .st-range, .st-range.wide { width: 100%; }
   .st-inline { flex-wrap: wrap; }
 }
 
@@ -3486,7 +3495,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 
 /* -- Settings: an error sits under the field it is about; the workspace path
    can be copied; and on a narrow window the tab strip shows it scrolls. */
-.st-field-error { display: block; margin-top: var(--s-1); color: var(--hot); font-size: var(--fs-xs); }
+.st-label > small.st-field-error { display: block; margin-top: var(--s-1); color: var(--hot); font-size: var(--fs-xs); }
 .st-input[aria-invalid="true"] { border-color: var(--hot); }
 .st-value-row { display: inline-flex; align-items: center; gap: var(--s-2); min-width: 0; max-width: 60%; }
 .st-value-row .st-value { max-width: none; min-width: 0; }
