@@ -1620,6 +1620,9 @@ class QueryEngine:
                                 # The retry's own reason, not just that it failed: the chat
                                 # used to end on "non-streaming retry also failed" and nothing else.
                                 why = self._last_retry_error or str(e)
+                                # Mid-sentence: "the retry failed too: the model crashed…"
+                                if why[:1].isupper() and why[1:2].islower():
+                                    why = why[0].lower() + why[1:]
                                 yield Message(
                                     "error",
                                     {"text": f"the retry failed too: {why}"},

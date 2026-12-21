@@ -450,3 +450,17 @@ class TestModelCrashMidReply(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("bad gateway", errors[0])
         self.assertNotIn("non-streaming retry also failed", errors[0])
+
+    def test_a_retry_that_crashes_reads_as_one_sentence(self) -> None:
+        from cagentic.ollama_client import OllamaError, _http_error
+
+        class Client:
+            def chat_stream_assembled(self, **_kw):
+                raise OllamaError("chat HTTP 500: first failure")
+                yield  # pragma: no cover - makes this a generator
+
+            def chat(self, **_kw):
+                raise _http_error(500, CUDA_CRASH_BODY, 8192)
+
+        errors = [t for k, t in self._run(Client()) if k == "error"]
+        self.assertTrue(errors[0].startswith("the retry failed too: the model crashed"))
