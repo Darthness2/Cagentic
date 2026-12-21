@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import sys
@@ -309,3 +310,143 @@ class TestModelNewerThanOllama(unittest.TestCase):
         self.assertEqual(Client.nonstream_calls, 0)
         self.assertFalse(any("retrying without streaming" in t for _, t in kinds))
         self.assertTrue(any(k == "error" and "can't run this model yet" in t for k, t in kinds))
+
+
+CUDA_CRASH_BODY = json.dumps(
+    {
+        "error": "an error was encountered while running the model: CUDA error\n"
+        "CUDA error: an illegal memory access was encountered"
+    }
+)
+
+
+class TestModelCrashMidReply(unittest.TestCase):
+    """Mete, Windows, Dec 2026, a 30B model with a 128K context: the chat showed
+    "Streaming connection broke (chat HTTP 500: {"error":"…CUDA error: an illegal memory
+    access was encountered"}); retrying without streaming", sat on "Thinking" for a
+    minute while the retry crashed the same way, then ended on "non-streaming retry
+    also failed" with no reason."""
+
+    def test_a_cuda_crash_is_its_own_error_in_plain_words(self) -> None:
+        from cagentic.ollama_client import ModelCrashError, ModelLoadError, _http_error
+
+        err = _http_error(500, CUDA_CRASH_BODY, 131072)
+        self.assertIsInstance(err, ModelCrashError)
+        self.assertNotIsInstance(err, ModelLoadError)
+        text = str(err)
+        self.assertIn("crashed on your graphics card", text)
+        self.assertIn("an illegal memory access was encountered", text)
+        self.assertIn("128K", text)
+        self.assertIn("/set ollama.num_ctx", text)
+        self.assertNotIn('{"error"', text)
+
+    def test_a_small_context_does_not_blame_the_context(self) -> None:
+        from cagentic.ollama_client import _http_error
+
+        text = str(_http_error(500, CUDA_CRASH_BODY, 8192))
+        self.assertNotIn("num_ctx", text)
+        self.assertIn("smaller model", text)
+
+    def test_other_errors_lose_the_json_wrapper(self) -> None:
+        from cagentic.ollama_client import ModelCrashError, _http_error
+
+        err = _http_error(500, '{"error":"something odd"}')
+        self.assertNotIsInstance(err, ModelCrashError)
+        self.assertEqual(str(err), "chat HTTP 500: something odd")
+
+    def test_boom_is_not_out_of_memory(self) -> None:
+        from cagentic.ollama_client import _explain_http_error
+
+        self.assertNotIn("out of memory", _explain_http_error(500, '{"error":"boom"}'))
+        self.assertIn("out of memory", _explain_http_error(500, "CUDA OOM while allocating"))
+
+    def test_an_error_line_inside_a_stream_raises(self) -> None:
+        from unittest import mock
+
+        from cagentic.ollama_client import ModelCrashError, OllamaClient
+
+        lines = [
+            json.dumps({"message": {"role": "assistant", "content": "Sure"}, "done": False}),
+            CUDA_CRASH_BODY,
+        ]
+
+        class Resp:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def iter_lines(self, decode_unicode=True):
+                yield from lines
+
+        client = OllamaClient(num_ctx=131072)
+        with mock.patch("cagentic.ollama_client.requests.post", return_value=Resp()):
+            stream = client.chat_stream_assembled("m", [{"role": "user", "content": "hi"}])
+            self.assertEqual(next(stream), ("delta", "Sure"))
+            with self.assertRaises(ModelCrashError):
+                next(stream)
+
+    def _run(self, client) -> list[tuple[str, str]]:
+        import tempfile
+
+        from cagentic.engine import QueryEngine
+        from cagentic.state import AppState
+
+        # SQLite holds its file open on Windows, so the cleanup must tolerate it.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = tmp
+            try:
+                ws = Path(tmp) / "ws"
+                ws.mkdir()
+                state = AppState(workspace=ws, home=Path(tmp), tools_enabled=False)
+                engine = QueryEngine(client, state, "m", stream=True)
+                engine.learning = False
+                events = list(engine.submit_message("look through my computer"))
+            finally:
+                if old is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old
+        return [(e.kind, (e.data or {}).get("text", "")) for e in events]
+
+    def test_the_engine_does_not_retry_a_crash(self) -> None:
+        from cagentic.ollama_client import _http_error
+
+        class Client:
+            nonstream_calls = 0
+
+            def chat_stream_assembled(self, **_kw):
+                raise _http_error(500, CUDA_CRASH_BODY, 131072)
+                yield  # pragma: no cover - makes this a generator
+
+            def chat(self, **_kw):
+                Client.nonstream_calls += 1
+                raise AssertionError("the non-streaming retry ran")
+
+        kinds = self._run(Client())
+        self.assertEqual(Client.nonstream_calls, 0)
+        self.assertFalse(any("without streaming" in t for _, t in kinds))
+        self.assertTrue(
+            any(k == "error" and "crashed on your graphics card" in t for k, t in kinds)
+        )
+
+    def test_a_failed_retry_says_why(self) -> None:
+        from cagentic.ollama_client import OllamaError
+
+        class Client:
+            def chat_stream_assembled(self, **_kw):
+                raise OllamaError("chat HTTP 500: first failure")
+                yield  # pragma: no cover - makes this a generator
+
+            def chat(self, **_kw):
+                raise OllamaError("chat HTTP 502: bad gateway")
+
+        kinds = self._run(Client())
+        errors = [t for k, t in kinds if k == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("bad gateway", errors[0])
+        self.assertNotIn("non-streaming retry also failed", errors[0])
