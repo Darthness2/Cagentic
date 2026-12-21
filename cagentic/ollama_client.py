@@ -84,10 +84,61 @@ def _is_load_failure(body: str) -> bool:
     )
 
 
-def _http_error(status: int, body: str) -> OllamaError:
-    """The exception for a failed chat request: a load failure is its own type."""
+def _is_runtime_crash(body: str) -> bool:
+    """The model loaded but its runner died while working on the reply.
+
+    Mete, Windows, Dec 2026, a 30B model with a 128K context: "an error was
+    encountered while running the model: CUDA error: an illegal memory access
+    was encountered". It comes back as a 500 before the reply starts, or as an
+    `{"error": …}` line in the middle of a stream that began fine.
+    """
+    b = body.lower()
+    return (
+        "error was encountered while running the model" in b
+        or "cuda error" in b
+        or "illegal memory access" in b
+        or "ggml_cuda" in b
+        or "rocm error" in b
+        or "hip error" in b
+        or "vulkan error" in b
+        or "runner has unexpectedly stopped" in b
+        or "runner process no longer running" in b
+    )
+
+
+def _explain_crash(body: str, num_ctx: int | None = None) -> str:
+    """Plain words for a runner crash, with what to try. No raw JSON."""
+    detail = _error_text(body)
+    # Ollama prefixes the useful part with its own boilerplate; the CUDA line is what matters.
+    detail = re.sub(
+        r"^an error was encountered while running the model:\s*", "", detail, flags=re.IGNORECASE
+    )
+    # "CUDA error\nCUDA error: an illegal memory access…": the last line is the specific one.
+    lines = [ln.strip() for ln in detail.replace("\\n", "\n").splitlines() if ln.strip()]
+    detail = lines[-1] if lines else "no details"
+    if len(detail) > 160:
+        detail = detail[:157].rstrip() + "…"
+    gpu = re.search(r"\b(cuda|rocm|hip|vulkan|metal)\b", body, re.IGNORECASE)
+    where = "on your graphics card" if gpu else "in Ollama"
+    text = f"The model crashed {where} while answering ({detail})."
+    # A big context window is the usual cause: its cache has to fit beside the weights.
+    if num_ctx and num_ctx >= 32768:
+        text += (
+            f" A large context size is the usual cause, and yours is {num_ctx // 1024}K tokens. "
+            "Lower the context length in Settings > Tuning (in the terminal: "
+            "/set ollama.num_ctx 16384), or pick a smaller model."
+        )
+    else:
+        text += " Try a smaller model, or update Ollama if it keeps happening."
+    return text + " Then send your message again."
+
+
+def _http_error(status: int, body: str, num_ctx: int | None = None) -> OllamaError:
+    """The exception for a failed chat request: a load failure and a crash are their own types."""
     if status == 500 and _is_load_failure(body):
         return ModelLoadError(_explain_http_error(status, body))
+    if status >= 500 and _is_runtime_crash(body):
+        return ModelCrashError(_explain_crash(body, num_ctx))
     return OllamaError(_explain_http_error(status, body))
 
 
@@ -133,11 +184,13 @@ def _explain_http_error(status: int, body: str) -> str:
             "Update Ollama, or pick another download of this model "
             "(the Ollama library build usually works)."
         )
-    if status == 500 and ("out of memory" in b or "oom" in b or "metal" in b):
+    # Whole word: a bare "oom" substring also matched "boom" and "room".
+    if status == 500 and ("out of memory" in b or re.search(r"\boom\b", b) or "metal" in b):
         return (
             f"ollama out of memory (HTTP 500): {body[:200]}\n"
             "→ the model doesn't fit on your GPU. Try a smaller model "
-            "(/model qwen2.5-coder:14b) or lower num_ctx in config."
+            "(/model qwen2.5-coder:14b) or lower the "
+            "context length in Settings > Tuning."
         )
     if status == 404 and "model" in b:
         return (
@@ -150,7 +203,8 @@ def _explain_http_error(status: int, body: str) -> str:
             "→ the model needs a positive max output length. Set a positive "
             "value, e.g.  /set ollama.num_predict 4096"
         )
-    return f"chat HTTP {status}: {body}"
+    # Ollama wraps its message in {"error": "…"}; the braces and escapes helped nobody.
+    return f"chat HTTP {status}: {_error_text(body)}"
 
 
 def _explain_connection_error(host: str, exc: Exception) -> str:
@@ -231,6 +285,16 @@ class ModelLoadError(OllamaError):
     Its own type so the engine doesn't answer it with a non-streaming retry,
     which loads the same file and fails the same way (and used to show
     "streaming connection broke … retrying without streaming" for it).
+    """
+
+
+class ModelCrashError(OllamaError):
+    """The model loaded, then its runner crashed mid-reply (a CUDA fault, say).
+
+    Its own type so the engine doesn't follow it with a non-streaming retry:
+    that reloads the same model with the same context size and usually crashes
+    the same way, after another minute of "Thinking", and then said only
+    "non-streaming retry also failed".
     """
 
 
@@ -567,7 +631,7 @@ class OllamaClient:
                 # Remembered, or a saved "thinking off" would be added right back.
                 self._no_thinking.add(model)
                 return self.chat(model, messages, tools, options)
-            raise _http_error(r.status_code, body)
+            raise _http_error(r.status_code, body, self.num_ctx)
         try:
             data = r.json()
         except json.JSONDecodeError as e:
@@ -624,14 +688,20 @@ class OllamaClient:
                         # Remember, then let the caller retry without it.
                         self._no_thinking.add(model)
                         raise _ThinkingUnsupported(body)
-                    raise _http_error(r.status_code, body)
+                    raise _http_error(r.status_code, body, self.num_ctx)
                 for line in r.iter_lines(decode_unicode=True):
                     if not line:
                         continue
                     try:
-                        yield json.loads(line)
+                        chunk = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    # A runner that dies after the reply started can't change the status
+                    # code any more, so Ollama sends the error as a line of the stream. It
+                    # used to be skipped, and the reply ended as if it had merely been cut.
+                    if isinstance(chunk, dict) and chunk.get("error") and not chunk.get("message"):
+                        raise _http_error(500, line[:500], self.num_ctx)
+                    yield chunk
         except requests.RequestException as e:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
 

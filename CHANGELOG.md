@@ -17,6 +17,17 @@ publishes a release.
   values its author set, and how much of it currently fits on the graphics card.
 - Reach it from the model menu ("Tune") or Ctrl+K. Temperature moved here from Models.
 
+### Fixed
+
+- **A model that crashes says so in plain words.** When Ollama's runner crashes on the
+  graphics card mid-reply (for example "CUDA error: an illegal memory access"), the chat
+  now says the model crashed, names a large context size as the usual cause, and how to
+  lower it. It no longer shows the raw error, waits a minute on a retry that crashes the
+  same way, and ends on "non-streaming retry also failed".
+- **A failed retry keeps its reason.** Any other retry that fails now says why.
+- An error Ollama sends in the middle of a reply is reported instead of passing as a
+  reply that was merely cut short.
+
 ## 0.6.3 — 2026-12-20
 
 ### A calmer, clearer chat
