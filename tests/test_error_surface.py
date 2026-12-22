@@ -320,6 +320,63 @@ CUDA_CRASH_BODY = json.dumps(
 )
 
 
+class TestToolResultsNameTheirTool(unittest.TestCase):
+    """Mete, Windows, Dec 2026, Muse-Glimmer-1.5-30B: every chat died right after its
+    first tool call with "non-streaming retry also failed". Ollama reads the tool's
+    name from `tool_name`; Cagentic sent only `name`, which Ollama drops, and that
+    model's template refuses a tool result with no name."""
+
+    HISTORY = [
+        {"role": "user", "content": "look around"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "list_dir", "arguments": {}}}],
+        },
+        {"role": "tool", "name": "list_dir", "content": "37 entries"},
+    ]
+
+    def _post(self, url, json=None, **kwargs):  # noqa: A002 - requests' own argument name
+        """Ollama with a strict template: it knows only the fields its API documents."""
+        import json as js
+
+        nameless = any(m["role"] == "tool" and not m.get("tool_name") for m in json["messages"])
+        reply = {"message": {"role": "assistant", "content": "Done"}, "done": True}
+
+        class Resp:
+            status_code = 500 if nameless else 200
+            text = '{"error":"Jinja Exception: tool message has no name"}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def json(self):
+                return reply
+
+            def iter_lines(self, decode_unicode=True):
+                return iter([js.dumps(reply)])
+
+        return Resp()
+
+    def test_both_request_paths_send_the_name_ollama_reads(self) -> None:
+        import copy
+        from unittest import mock
+
+        from cagentic.ollama_client import OllamaClient
+
+        history = copy.deepcopy(self.HISTORY)
+        client = OllamaClient("http://127.0.0.1:9")
+        with mock.patch("cagentic.ollama_client.requests.post", side_effect=self._post):
+            self.assertEqual(client.chat("m", history)["content"], "Done")
+            events = list(client.chat_stream_assembled("m", history))
+        self.assertEqual(events[-1][1]["message"]["content"], "Done")
+        # Added on the way out only: saved chats and the cloud providers keep their shape.
+        self.assertEqual(history, self.HISTORY)
+
+
 class TestModelCrashMidReply(unittest.TestCase):
     """Mete, Windows, Dec 2026, a 30B model with a 128K context: the chat showed
     "Streaming connection broke (chat HTTP 500: {"error":"…CUDA error: an illegal memory

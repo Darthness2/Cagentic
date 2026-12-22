@@ -4,7 +4,7 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.6.4 — 2026-12-22
 
 ### Tune your local models
 
@@ -29,6 +29,15 @@ publishes a release.
 
 ### Fixed
 
+- **Chats no longer die after a tool call.** A model whose template is strict about tool
+  results (Muse Glimmer 1.5) refused every one, because Cagentic sent the tool's name in
+  a field Ollama ignores. The chat stopped with "non-streaming retry also failed" as
+  soon as the model used a tool. The name now goes where Ollama reads it, in saved chats
+  too.
+- **A finished reply is finished.** The first reply in a new chat kept showing Stop and
+  held your next message until the chat's title was written, which took minutes on a
+  large local model. The title now comes first, from your message, so the chat appears
+  in the sidebar right away and the message box is free as soon as the reply ends.
 - **A model that crashes says so in plain words.** When Ollama's runner crashes on the
   graphics card mid-reply (for example "CUDA error: an illegal memory access"), the chat
   now says the model crashed, names a large context size as the usual cause, and how to
