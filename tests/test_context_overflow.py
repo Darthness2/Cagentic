@@ -115,3 +115,39 @@ def test_a_short_chat_with_many_tools_is_not_announced_as_compacting(tmp_path, m
     texts = [str((e.data or {}).get("text", "")) for e in engine.submit_message("hello")]
 
     assert not any(t.startswith("compacting context") for t in texts)
+
+
+# -- the meter --------------------------------------------------------------
+
+
+def test_the_context_breakdown_adds_up_to_what_the_meter_says(tmp_path, monkeypatch):
+    # A new chat read "13.9k/128k" with nothing to say that most of it was tool definitions.
+    from cagentic.engine import QueryEngine
+    from cagentic.services.compact import SUMMARY_MARKER
+    from cagentic.state import AppState
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    state = AppState(workspace=tmp_path, home=tmp_path)
+    engine = QueryEngine(object(), state, "m", config={"ollama": {"num_ctx": 32768}})
+    monkeypatch.setattr(engine, "_tool_schema_tokens", lambda: 6000)
+    engine.messages = [
+        {"role": "system", "content": "s" * 400},
+        {"role": "system", "content": SUMMARY_MARKER + "c" * 400},
+        {"role": "user", "content": "u" * 400},
+        {"role": "tool", "name": "read_file", "content": "t" * 800},
+        {"role": "user", "content": "Tool result for read_file: " + "t" * 373},
+    ]
+
+    usage = engine.context_usage()
+
+    assert usage["used"] == sum(usage["parts"].values())
+    assert usage["parts"]["instructions"] == 100
+    assert usage["parts"]["tools"] == 6000
+    assert usage["parts"]["results"] == 300
+    # Condensed history is conversation, though it is stored as a system message.
+    assert usage["parts"]["conversation"] > 200
+    assert usage["limit"] == 32768 and usage["adjustable"]
+    assert 0 < usage["shorten_at"] < usage["limit"]
+
+    state.update(active_model_spec="anthropic:claude-opus-4-8")
+    assert not engine.context_usage()["adjustable"]

@@ -1210,6 +1210,42 @@ class QueryEngine:
             return 0
         return approx_schema_tokens(schemas)
 
+    def context_usage(self) -> dict:
+        """How full the model's window is, and with what.
+
+        The `context` event and the gateway's /api/context both send this, so the
+        meter reads the same while a reply streams, after it, and in a chat that was
+        just opened. `parts` always adds up to `used`: a new chat that already says
+        13.9k looks broken until you can see the tool definitions in it.
+        """
+        from .providers import parse_model
+
+        # A copy: the gateway asks from another thread while a turn may be appending.
+        parts = {"instructions": 0, "tools": 0, "conversation": 0, "results": 0}
+        for message in list(self.messages):
+            role = message.get("role")
+            content = str(message.get("content") or "")
+            if role == "tool" or (role == "user" and content.startswith("Tool result for ")):
+                part = "results"
+            elif role == "system" and SUMMARY_MARKER not in content:
+                part = "instructions"
+            else:
+                part = "conversation"
+            parts[part] += estimate_tokens([message])
+        parts["tools"] = self._tool_schema_tokens()
+        limit = int(self.context_window())
+        # The threshold counts messages alone; on the meter it sits above the tools too.
+        shorten_at = self.compact_threshold() + parts["tools"]
+        spec = self.state.active_model_spec or self.model
+        return {
+            "used": sum(parts.values()),
+            "limit": limit,
+            "parts": parts,
+            "shorten_at": shorten_at if shorten_at < limit else 0,
+            # Only a local model's window is a setting; a cloud model's is fixed.
+            "adjustable": parse_model(spec)[0] == "ollama",
+        }
+
     def _compact_to_provider_limit(self, prompt_tokens: int, limit: int) -> bool:
         """Compact hard enough that the provider's own count should fit.
 
@@ -1493,7 +1529,11 @@ class QueryEngine:
         if will_compact:
             yield Message(
                 "info",
-                {"text": f"compacting context (~{_pre:,} → ≤{_budget:,} tokens)…"},
+                {
+                    "text": f"compacting context (~{_pre:,} → ≤{_budget:,} tokens)…",
+                    # The web page draws the `compact` event that follows instead.
+                    "topic": "compact",
+                },
             )
         ollama_config = self.config.get("ollama") if self.config else None
         summarize_fn = (
@@ -1534,13 +1574,10 @@ class QueryEngine:
             # recognise by its wording and hide — the terminal printed it, the web page and the
             # phone both pattern-matched the string to keep it out of the transcript. A number a
             # meter can draw is what was wanted in the first place.
-            est_tokens = estimate_tokens(self.messages) + self._tool_schema_tokens()
-            limit = self.context_window()
             yield Message(
                 "context",
                 {
-                    "used": int(est_tokens),
-                    "limit": int(limit),
+                    **self.context_usage(),
                     "model": self.model,
                     "tools": len(self._tool_schemas()) if self.state.tools_enabled else 0,
                 },
