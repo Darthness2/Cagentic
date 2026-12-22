@@ -242,6 +242,23 @@ def _error_text(body: str) -> str:
     return (body or "").strip()[:500]
 
 
+def _name_tool_results(messages: list[dict]) -> list[dict]:
+    """The messages as Ollama wants them: a tool result's name goes in `tool_name`.
+
+    Ollama silently drops the `name` that Cagentic's own messages carry. Most chat
+    templates never look, but a strict one (Muse-Glimmer-1.5-30B, Dec 2026) refuses a
+    tool result with no name, so every chat died with a 500 right after its first tool
+    call. Done here, on copies, so chats saved before this work too and the other
+    providers' requests don't change.
+    """
+    return [
+        {**m, "tool_name": m["name"]}
+        if m.get("role") == "tool" and m.get("name") and not m.get("tool_name")
+        else m
+        for m in messages
+    ]
+
+
 class _ThinkingUnsupported(Exception):
     """This model has no reasoning to give. Internal: the caller retries without asking."""
 
@@ -599,7 +616,7 @@ class OllamaClient:
         title uses it); None leaves the model's own default."""
         payload: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": _name_tool_results(messages),
             "stream": False,
         }
         if tools:
@@ -651,7 +668,7 @@ class OllamaClient:
         """Streaming chat. Yields raw chunks (each has a 'message' delta)."""
         payload: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": _name_tool_results(messages),
             "stream": True,
         }
         if tools:
