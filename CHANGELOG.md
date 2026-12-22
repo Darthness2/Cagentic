@@ -30,9 +30,10 @@ publishes a release.
 ### Fixed
 
 - **Chats no longer die after a tool call.** A model whose template is strict about tool
-  results (Muse Glimmer 1.5) refused every one, because Cagentic sent the tool's name in a field Ollama
-  ignores. The chat stopped with "non-streaming retry also failed" as soon as the model
-  used a tool. The name now goes where Ollama reads it, in saved chats too.
+  results (Muse Glimmer 1.5) refused every one, because Cagentic sent the tool's name in
+  a field Ollama ignores. The chat stopped with "non-streaming retry also failed" as
+  soon as the model used a tool. The name now goes where Ollama reads it, in saved chats
+  too.
 - **A finished reply is finished.** The first reply in a new chat kept showing Stop and
   held your next message until the chat's title was written, which took minutes on a
   large local model. The title now comes first, from your message, so the chat appears
