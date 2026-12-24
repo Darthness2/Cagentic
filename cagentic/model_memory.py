@@ -87,7 +87,7 @@ class ModelMemory:
         with self._lock:
             op["running"] = False
             op["since"] = time.monotonic()
-            # Unload was pressed while it was still loading. Ollama has no way to
+            # Unload was pressed while it was still loading. Ollama has no request to
             # stop a load, so it is freed as soon as it is in.
             unwanted = op["state"] == "unloading"
             if error and not unwanted:
