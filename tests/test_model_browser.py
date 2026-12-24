@@ -461,6 +461,16 @@ def test_a_model_that_loads_is_ready_with_no_warning():
     assert entry["warning"] == "" and entry["status"] == "Ready to use"
 
 
+def test_load_check_really_loads_the_model(monkeypatch):
+    # An empty prompt with keep_alive 0 tells Ollama to unload: 200 in 29 ms, nothing checked.
+    sent = {}
+    monkeypatch.setattr(
+        "cagentic.ollama_client.requests.post", lambda *a, **k: sent.update(k["json"]) or _Resp()
+    )
+    OllamaClient().load_check("m")
+    assert sent["prompt"] == "" and sent["keep_alive"] not in (0, "0", "0s")
+
+
 def test_load_check_reports_only_load_failures(monkeypatch):
     body = (
         '{"error":"llama-server process has terminated: exit status 1: unknown projector type: x"}'
@@ -533,6 +543,16 @@ def test_pull_errors_are_explained(message, words, retryable):
             'pull model manifest: realm host "" does not match original host "huggingface.co"',
             "gated",
             False,
+        ),
+        (
+            'pull model manifest: realm host "huggingface.co" does not match original host "hf.co"',
+            "gated",
+            False,
+        ),
+        (
+            'pull model manifest: realm host "10.0.0.1" does not match original host "hf.co"',
+            "VPN",
+            True,
         ),
         (
             "pull model manifest: invalid character '<' looking for beginning of value",

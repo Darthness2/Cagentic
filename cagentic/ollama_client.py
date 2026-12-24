@@ -504,11 +504,15 @@ class OllamaClient:
         architecture newer than its llama.cpp), and the person used to find out
         only when their first message failed. Only a load failure counts; anything
         else (Ollama busy, a timeout) is not this model's fault and returns None.
+
+        An empty prompt with `keep_alive: 0` is Ollama's "unload this", answered at once
+        without loading anything, so for a while this check passed every model. One
+        second is the shortest stay that is still a load.
         """
         try:
             r = requests.post(
                 f"{self.host}/api/generate",
-                json={"model": model, "prompt": "", "keep_alive": 0, "stream": False},
+                json={"model": model, "prompt": "", "keep_alive": "1s", "stream": False},
                 timeout=(self.connect_timeout, 600.0),
             )
         except requests.RequestException:

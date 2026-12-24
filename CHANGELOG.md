@@ -20,6 +20,8 @@ publishes a release.
 - **Every download error is in plain words** and says what to do. Ollama's own message is
   under "Technical details". A failed download stays listed until you dismiss it, and is
   written to the log.
+- **The check that a new model runs now loads it.** It was asking Ollama to unload the
+  model instead, so it never caught one that can't start.
 - **Paste what you copied.** The model search takes an `ollama run …` command or a model
   page's address, not only the bare name.
 

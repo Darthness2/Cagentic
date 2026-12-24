@@ -1142,8 +1142,10 @@ def explain_pull_error(message: str, model: str = "") -> tuple[str, bool]:
             "Wi-Fi sign-in page, a VPN or a web filter. Open any website to check.",
             True,
         )
+    # Hugging Face's own 401 names huggingface.co while Ollama asked hf.co. That is how a
+    # gated or missing repo really arrives (seen on Mete-PC, Dec 2026), not a bad network.
     if _has(m, "redirect target not allowed", "blocked redirect") or re.search(
-        r'realm host "[^"]', m
+        r'realm host "(?!huggingface\.co"|hf\.co")[^"]', m
     ):
         return (
             "This network sent Ollama to an address it doesn't trust. A VPN or a DNS filter "
