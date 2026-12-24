@@ -30,7 +30,7 @@ from typing import Any, Callable
 
 import requests
 
-from . import hardware
+from . import hardware, pull_repair
 
 _log = logging.getLogger(__name__)
 
@@ -99,6 +99,28 @@ def valid_repo(repo: str) -> bool:
 
 def valid_model_name(name: str) -> bool:
     return bool(_MODEL_RX.match(name or "")) and ".." not in name
+
+
+def clean_model_name(text: str) -> str:
+    """The model name in what a person pasted: a command, a web address, or the name.
+
+    Model pages show `ollama run hf.co/…` to copy and have an address of their own. Both
+    used to be refused as "not a valid model name", or sent to the wrong registry.
+    """
+    name = re.sub(r"^\s*(?:ollama\s+(?:pull|run)\s+)?", "", text or "", flags=re.IGNORECASE)
+    name = name.strip().strip("\"'`").strip()
+    name = re.sub(r"^https?://(?:www\.)?", "", name, flags=re.IGNORECASE)
+    name = re.split(r"[?#]", name, maxsplit=1)[0].rstrip("/")
+    hub = re.match(r"(?:huggingface\.co|hf\.co)/([^/:]+/[^/:]+)(/.*)?$", name, re.IGNORECASE)
+    if hub:
+        file = re.search(r"/(?:blob|resolve)/[^/]+/([^/]+\.gguf)$", hub[2] or "", re.IGNORECASE)
+        return f"hf.co/{hub[1]}:{file[1]}" if file else f"hf.co/{hub[1]}"
+    name = re.sub(r"^ollama\.com/(?:library/)?", "", name, flags=re.IGNORECASE)
+    # "unsloth/Qwen3-8B-GGUF" is how Hugging Face names a repository; Ollama would look
+    # for it on ollama.com and not find it.
+    if re.match(r"^[^/:]+/[^/:]+-gguf(?::[^/]+)?$", name, re.IGNORECASE):
+        name = f"hf.co/{name}"
+    return name
 
 
 # ---------------------------------------------------------------- caching --
@@ -743,9 +765,14 @@ class PullManager:
     by waiting (no such model, a gated repo, a full disk, an Ollama too old for
     the model) fails at once with a sentence saying what to do.
     `ensure_ollama`, when given, is asked to start Ollama when nothing answers.
+    `prepare` runs before every attempt and `repair` when Ollama trips over its own
+    damaged leftovers (it returns whether it fixed any): see `pull_repair`.
     """
 
-    _KEEP_FINISHED = 300.0  # seconds a finished entry stays visible
+    # Seconds a finished entry stays visible. A failed one stays until it is dismissed or
+    # retried: a download left running used to fail and be gone, reason and all, by the
+    # time anyone looked.
+    _KEEP_FINISHED = 300.0
     RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 15.0, 30.0)
     MAX_ATTEMPTS = 30  # a ceiling over every refill, so nothing retries forever
 
@@ -757,21 +784,28 @@ class PullManager:
         ensure_ollama: Callable[[], bool] | None = None,
         retry_delays: tuple[float, ...] | None = None,
         load_check: Callable[[str], str | None] | None = None,
+        prepare: Callable[[str, threading.Event], Any] | None = None,
+        repair: Callable[[], Any] | None = None,
     ) -> None:
         self._client_factory = client_factory
         self._on_change = on_change
         self._ensure_ollama = ensure_ollama
         # After a download: can Ollama actually start it? (None = yes, else why not.)
         self._load_check = load_check
+        self._prepare = prepare
+        self._repair = repair
         self._delays = self.RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
         self._lock = threading.Lock()
         self._pulls: dict[str, dict] = {}
         self._cancels: dict[str, threading.Event] = {}
 
     def start(self, model: str, label: str = "") -> dict:
-        model = (model or "").strip()
+        model = clean_model_name(model)
         if not valid_model_name(model):
-            raise ValueError("That isn't a valid model name.")
+            raise ValueError(
+                "That isn't a model name. Use one like qwen3:8b, or paste the address of "
+                "the model's page on ollama.com or huggingface.co."
+            )
         with self._lock:
             current = self._pulls.get(model)
             if current and current["state"] == "running":
@@ -831,7 +865,7 @@ class PullManager:
             for name in [
                 n
                 for n, e in self._pulls.items()
-                if e["state"] != "running" and now - e["finished"] > self._KEEP_FINISHED
+                if e["state"] in ("done", "cancelled") and now - e["finished"] > self._KEEP_FINISHED
             ]:
                 self._pulls.pop(name, None)
                 self._cancels.pop(name, None)
@@ -859,6 +893,7 @@ class PullManager:
         state, error, detail = "done", "", ""
         failures = 0
         attempt = 0
+        repaired = False
         while True:
             attempt += 1
             before = sum(c for c, _ in layers.values())
@@ -870,7 +905,17 @@ class PullManager:
                     state = "cancelled"
                     break
                 raw = str(exc) or exc.__class__.__name__
-                friendly, retryable = explain_pull_error(raw)
+                friendly, retryable = explain_pull_error(raw, model)
+                _log.warning("pull of %s failed (attempt %d): %s", model, attempt, raw)
+                if self._repair is not None and not repaired:
+                    if pull_repair.is_damaged_leftover(raw):
+                        repaired = True  # once: if it didn't help, more of it won't
+                        self._update(model, cancel, status="Clearing a damaged leftover…")
+                        try:
+                            if self._repair():
+                                continue
+                        except Exception:
+                            _log.warning("clearing leftovers failed", exc_info=True)
                 unreachable = exc.__class__.__name__ == "OllamaUnreachableError"
                 if sum(c for c, _ in layers.values()) > before:
                     failures = 0  # it was getting somewhere: a fresh budget
@@ -887,7 +932,6 @@ class PullManager:
                     except Exception:
                         _log.debug("starting Ollama for a download failed", exc_info=True)
                 delay = self._delays[failures - 1]
-                _log.info("pull of %s failed (%s); retry %d in %ss", model, raw, failures, delay)
                 self._update(
                     model,
                     cancel,
@@ -934,6 +978,13 @@ class PullManager:
     ) -> str:
         """One connection to Ollama: "done" or "cancelled", or an exception."""
         stream = None
+        if self._prepare is not None:
+            try:
+                self._prepare(model, cancel)
+            except Exception:
+                _log.warning("preparing the pull of %s failed", model, exc_info=True)
+            if cancel.is_set():
+                return "cancelled"
         try:
             stream = self._client_factory().pull_stream(model)
             for event in stream:
@@ -994,16 +1045,136 @@ def _code(m: str, *codes: int) -> bool:
     return any(re.search(rf"(?<![\w-]){c}(?![\w-])", m) for c in codes)
 
 
-def explain_pull_error(message: str) -> tuple[str, bool]:
+def _server_error(m: str) -> bool:
+    """A 5xx from the download server, whatever its number (Cloudflare has its own 52x)."""
+    return bool(re.search(r"(?:^|: |http |status |status code )5\d\d(?![\w-])", m))
+
+
+def explain_pull_error(message: str, model: str = "") -> tuple[str, bool]:
     """(what to tell the person, whether trying again can help) for a pull error.
 
     The texts matched are Ollama's own (its registry client, Hugging Face's
     answers relayed through it, Go's network errors on Windows and Unix) and
-    the client's connection messages.
+    the client's connection messages. The order matters: the specific ones come
+    first, because a network error often quotes an address or a status that a
+    later rule would misread.
+
+    Nothing raw gets through. An error nobody has met yet is called that, and is
+    retried: it used to be shown as it came and given up on at once, which turned
+    every new wording of a passing fault into a dead end.
     """
     m = (message or "").lower()
-    # -- won't pass by retrying --
-    if _has(m, "newer version of ollama", "requires a newer version", "update ollama"):
+    hub = _has(f"{model} {message}".lower(), "hf.co", "huggingface")
+    # -- this computer --
+    if _has(m, "no space left", "not enough space", "disk full", "disk quota", "insufficient"):
+        return (
+            "There isn't enough disk space for this model. Free some space or delete "
+            "a model you no longer use, then try again.",
+            False,
+        )
+    if _has(m, "file too large", "file size exceeds", "file size limit"):
+        return (
+            "The drive Ollama saves models on can't hold a file this big. That is usual for "
+            "FAT32 drives: move Ollama's models folder to another drive.",
+            False,
+        )
+    if _has(
+        m,
+        "input/output error",
+        "i/o device error",
+        "cyclic redundancy",
+        "corrupted and unreadable",
+    ):
+        return (
+            "The drive Ollama saves models on reported a read or write error. Check the "
+            "drive, or move Ollama's models folder to another one.",
+            False,
+        )
+    if _has(
+        m,
+        "cannot find the path",
+        "cannot find the file",
+        "cannot find the drive",
+        "device is not ready",
+        "no such file or directory",
+        "read-only file system",
+        "permission denied",
+        "operation not permitted",
+    ):
+        return (
+            "Ollama can't write to its models folder. Check in Ollama's settings that the "
+            "folder exists, that its drive is connected, and that you may write there.",
+            False,
+        )
+    if _has(m, "being used by another process", "access is denied", "sharing violation"):
+        return (
+            "Another program had the model file open (often antivirus scanning it).",
+            True,
+        )
+    if _has(m, "invalid character '\\x00'") or m.strip() == "eof":
+        return (
+            "A leftover from an earlier download is damaged, and Ollama trips over it. Delete "
+            "the files with “-partial” in their name from the “blobs” folder inside Ollama's "
+            "models folder, then try again.",
+            False,
+        )
+    # -- the network --
+    if _has(m, "x509", "certificate", "unknown authority"):
+        return (
+            "Ollama couldn't verify the download server's certificate. A VPN, proxy or "
+            "antivirus that inspects HTTPS usually causes this: let Ollama through it.",
+            False,
+        )
+    if _has(m, "proxyconnect", "proxy authentication") or _code(m, 407):
+        return (
+            "Ollama couldn't get through this computer's proxy. Check the proxy address and "
+            "sign-in, then restart Ollama.",
+            False,
+        )
+    if _has(
+        m,
+        "looking for beginning of value",
+        "unexpected end of json",
+        "gave http response to https client",
+    ):
+        return (
+            "Something on this network answered instead of the download server, such as a "
+            "Wi-Fi sign-in page, a VPN or a web filter. Open any website to check.",
+            True,
+        )
+    if _has(m, "redirect target not allowed", "blocked redirect") or re.search(
+        r'realm host "[^"]', m
+    ):
+        return (
+            "This network sent Ollama to an address it doesn't trust. A VPN or a DNS filter "
+            "usually causes this: turn it off for the download.",
+            True,
+        )
+    if _has(
+        m,
+        "dial tcp",
+        "no such host",
+        "getaddrinfo",
+        "network is unreachable",
+        "no route to host",
+        "temporary failure in name resolution",
+        "lookup ",
+    ):
+        return (
+            "Ollama can't reach the download server. Check your internet connection, and any "
+            "firewall or VPN.",
+            True,
+        )
+    if _has(m, "nothing is listening", "connection refused", "actively refused", "10061"):
+        return ("Ollama isn't running. If it doesn't start by itself, open it.", True)
+    # -- the model --
+    if _has(
+        m,
+        "newer version of ollama",
+        "requires a newer version",
+        "update ollama",
+        "requires ollama version",
+    ):
         return (
             "This model needs a newer Ollama than the one installed. "
             "Update Ollama from ollama.com/download, then download it again.",
@@ -1022,72 +1193,77 @@ def explain_pull_error(message: str) -> tuple[str, bool]:
         )
     if _has(m, "not gguf", "compatible with llama.cpp", "no gguf"):
         return ("This repository has no GGUF file Ollama can use.", False)
-    if _has(m, "gated", "unauthorized", "access to model", "authentication required") or _code(
-        m, 401, 403
-    ):
+    if _has(m, "mlx support", "mlx runtime", "no compatible manifest"):
         return (
-            "This repository is gated. Accept its licence on Hugging Face and add your "
-            "Ollama key to your Hugging Face account, then try again.",
+            "There is no version of this model that Ollama can run on this computer. "
+            "Pick another size or another model.",
             False,
         )
-    if _has(m, "no space left", "not enough space", "disk full", "disk quota", "insufficient"):
+    if _has(m, "no location header"):
         return (
-            "There isn't enough disk space for this model. Free some space or delete "
-            "a model you no longer use, then try again.",
+            "Ollama couldn't fetch one of this model's files, because the server sent it in a "
+            "way Ollama doesn't accept.",
+            True,
+        )
+    if _has(
+        m, "gated", "unauthorized", "access to model", "authentication required", "realm host"
+    ) or _code(m, 401, 403):
+        if hub:
+            return (
+                "Hugging Face won't hand over this model: it is gated, private or no longer "
+                "there. If its page asks you to accept a licence, accept it, add your Ollama "
+                "key at huggingface.co/settings/keys, then try again.",
+                False,
+            )
+        return (
+            "The download server refused access to this model. It may be private or gated, or "
+            "a VPN or firewall is in the way.",
             False,
         )
-    if _has(m, "x509", "certificate", "unknown authority"):
-        return (
-            "Ollama couldn't verify the download server's certificate. A VPN, proxy or "
-            "antivirus that inspects HTTPS usually causes this: let Ollama through it.",
-            False,
-        )
-    if _has(m, "invalid model name", "invalid reference", "invalid model path"):
+    if _code(m, 451):
+        return ("This model isn't available where you are.", False)
+    if _has(m, "invalid model name", "invalid reference", "invalid model path", "unqualified"):
         return ("Ollama doesn't accept that model name.", False)
     if _has(m, "file does not exist", "manifest unknown", "not found", "no such model") or _code(
         m, 404
     ):
-        return ("That model or quantization wasn't found. Check the name and try again.", False)
+        return ("That model or size wasn't found. Check the name and try again.", False)
     # -- usually passes --
-    if _has(m, "nothing is listening", "connection refused", "actively refused", "10061"):
-        return ("Ollama isn't running.", True)
-    if _has(m, "digest mismatch", "checksum"):
+    if _has(m, "digest mismatch", "size mismatch", "checksum"):
         return ("A downloaded piece was damaged.", True)
     if _has(m, "too many requests", "rate limit") or _code(m, 429):
-        return ("The download server is busy.", True)
-    if _has(
-        m,
-        "no such host",
-        "getaddrinfo",
-        "network is unreachable",
-        "no route to host",
-        "temporary failure in name resolution",
-        "lookup ",
-    ):
-        return ("Ollama can't reach the download server. Check your internet connection.", True)
-    if _has(m, "being used by another process", "access is denied", "sharing violation"):
-        return (
-            "Another program had the model file open (often antivirus scanning it).",
-            True,
-        )
+        return ("The download server is limiting downloads right now.", True)
+    if _server_error(m) or _has(m, "service unavailable", "bad gateway", "internal server error"):
+        return ("The download server is having problems.", True)
+    if _has(m, "closed the download"):
+        return ("Ollama closed or restarted during the download.", True)
+    if _has(m, "stopped responding", "didn't answer in time"):
+        return ("Ollama stopped answering.", True)
     if _has(
         m,
         "max retries exceeded",
-        "unexpected eof",
         "eof",
         "connection reset",
         "forcibly closed",
+        "established connection",
+        "wsarecv",
+        "wsasend",
         "broken pipe",
         "timeout",
         "timed out",
         "deadline exceeded",
         "stalled",
-        "stopped responding",
-        "closed the download",
+        "too slow",
         "connection aborted",
+        "connection broken",
+        "closed network connection",
+        "context canceled",
+        "http2",
+        "stream error",
+        "goaway",
+        "tls:",
+        "tls handshake",
         "temporar",
-        "service unavailable",
-        "bad gateway",
-    ) or _code(m, 500, 502, 503, 504):
-        return ("The connection dropped.", True)
-    return (message.strip()[:400] or "The download failed.", False)
+    ) or _code(m, 408):
+        return ("The connection to the download server dropped.", True)
+    return ("The download stopped, and Ollama gave a reason Cagentic doesn't know.", True)

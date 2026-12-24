@@ -282,3 +282,30 @@ def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     pg.evaluate("id => loadChat(id)", first)
     pg.wait_for_selector("#tokenStats:has-text('Context')")
     assert errors == []
+
+
+def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(app, page):
+    # Mete, Dec 2026: the row showed "http: no Location header in response" and nothing else.
+    from cagentic import model_hub
+
+    class _Fails:
+        def pull_stream(self, model):
+            yield {"error": "pull model manifest: 520: error code: 520"}
+
+    gw, _ = app
+    gw.pulls = model_hub.PullManager(_Fails, retry_delays=())
+    pg, errors = page
+    pg.click("#sidebarModelsBtn")
+    pg.click('.mb-tab[data-tab="library"]')
+    pg.fill("#mbSearch", "ollama run hf.co/a/B-GGUF:Q4_K_M")
+    pg.wait_for_selector(".mb-direct code")
+    assert pg.inner_text(".mb-direct code") == "hf.co/a/B-GGUF:Q4_K_M"
+    pg.click(".mb-direct [data-pull]")
+    pg.wait_for_selector(".mb-dl-error")
+    assert "having problems" in pg.inner_text(".mb-dl-error .mb-dl-meta")
+    assert not pg.is_visible(".mb-dl-raw code")
+    pg.click(".mb-dl-raw summary")
+    assert "520" in pg.inner_text(".mb-dl-raw code")
+    if os.environ.get("CAGENTIC_E2E_SHOT"):
+        pg.screenshot(path=os.environ["CAGENTIC_E2E_SHOT"])
+    assert errors == []

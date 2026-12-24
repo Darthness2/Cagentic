@@ -5121,8 +5121,17 @@ function mbLibraryIntro(){
     '<ul class="mb-tips"><li>Smaller sizes (1b to 8b) run on most laptops.</li><li>Models marked <strong>Tools</strong> can use Cagentic’s tools: files, web, calendar and more.</li>'+
     '<li>Know the exact name? Type it in the search box, like <code>qwen3:8b</code>.</li></ul></div>';
 }
+// What people paste is often the command or the page's address, not the name. The server
+// cleans it the same way (model_hub.clean_model_name); this copy is so the row can offer it.
+function mbCleanName(text){
+  let n=text.trim().replace(/^ollama\s+(pull|run)\s+/i,'').replace(/^["'`]+|["'`]+$/g,'').replace(/^https?:\/\/(www\.)?/i,'').split(/[?#]/)[0].replace(/\/+$/,'');
+  const hub=n.match(/^(?:huggingface\.co|hf\.co)\/([^/:]+\/[^/:]+)(\/.*)?$/i);
+  if(hub){ const f=(hub[2]||'').match(/\/(?:blob|resolve)\/[^/]+\/([^/]+\.gguf)$/i); return 'hf.co/'+hub[1]+(f?':'+f[1]:''); }
+  n=n.replace(/^ollama\.com\/(library\/)?/i,'');
+  return /^[^/:]+\/[^/:]+-gguf(:[^/]+)?$/i.test(n)?'hf.co/'+n:n;
+}
 function mbRenderLibraryList(){
-  const list=$('#mbList'), q=(mb.query.library||'').trim();
+  const list=$('#mbList'), q=mbCleanName(mb.query.library||'');
   let html='';
   if(q&&/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(q)){
     html+='<div class="mb-direct"><span class="mb-direct-text"><span>Download by name</span><code>'+esc(q)+'</code></span>'+mbActionButton(q,q,{primary:true})+'</div>';
@@ -5315,9 +5324,11 @@ function mbRenderDownloads(){
     else action=(p.state==='error'||p.state==='cancelled'?'<button class="mb-btn" type="button" data-pull="'+esc(p.model)+'" data-label="'+esc(p.label||'')+'">'+(p.state==='error'?'Retry':'Resume')+'</button>':'')+
       '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
     return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
-      '<span class="mb-dl-meta"'+(p.state==='error'&&p.detail?' title="'+esc('Ollama said: '+p.detail)+'"':'')+'>'+esc(p.state==='error'?(p.error||p.status):(p.warning||p.status))+(running&&sizes?' · '+esc(sizes):'')+'</span>'+
+      '<span class="mb-dl-meta">'+esc(p.state==='error'?(p.error||p.status):(p.warning||p.status))+(running&&sizes?' · '+esc(sizes):'')+'</span>'+
       '<span class="mb-dl-actions">'+action+'</span></div>'+
-      (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="'+esc(name)+'"><i style="width:'+pct+'%"></i></div>':'')+'</div>';
+      (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="'+esc(name)+'"><i style="width:'+pct+'%"></i></div>':'')+
+      // The exact words, for searching or a bug report; the sentence above is for reading.
+      (p.state==='error'&&p.detail?'<details class="mb-dl-raw"><summary>Technical details</summary><code>'+esc(p.detail)+'</code></details>':'')+'</div>';
   }).join('');
   box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/cancel',{model:b.dataset.cancel}); mb.pulls=r.pulls||mb.pulls; mbRenderDownloads(); }catch(e){} });
   box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/dismiss',{model:b.dataset.dismiss}); mb.pulls=r.pulls||[]; mbRenderDownloads(); mbRerender(); }catch(e){} });

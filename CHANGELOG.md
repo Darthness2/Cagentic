@@ -4,6 +4,25 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+### Fixed
+
+- **Hugging Face models download again.** Many stopped with "http: no Location header in
+  response", often after the whole model had arrived. Hugging Face sends small files (the
+  licence, the chat template) in a way Ollama doesn't accept, so Cagentic now fetches
+  those itself, checks them, and hands them to Ollama.
+- **A damaged leftover no longer blocks a model for good.** If the computer lost power
+  mid-download, every later try could fail with "EOF". Cagentic clears that leftover and
+  carries on.
+- **Ollama restarting mid-download is retried**, as is any error Cagentic hasn't met
+  before. Both used to end the download at once.
+- **Every download error is in plain words** and says what to do. Ollama's own message is
+  under "Technical details". A failed download stays listed until you dismiss it, and is
+  written to the log.
+- **Paste what you copied.** The model search takes an `ollama run …` command or a model
+  page's address, not only the bare name.
+
 ## 0.6.4 — 2026-12-22
 
 ### Tune your local models

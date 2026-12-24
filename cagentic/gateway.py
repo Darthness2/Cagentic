@@ -47,6 +47,7 @@ from . import (
     personal_os,
     proactive,
     projects,
+    pull_repair,
     routines,
     sessions,
     tuning,
@@ -557,6 +558,12 @@ class Gateway:
             on_change=self._refresh_model_list,
             ensure_ollama=self._ensure_ollama_running,
             load_check=lambda name: _build_client(self.config, "ollama").load_check(name),
+            prepare=lambda name, cancel: pull_repair.hand_over_small_files(
+                _build_client(self.config, "ollama"), name, cancel
+            ),
+            repair=lambda: pull_repair.clear_damaged_leftovers(
+                str(getattr(_build_client(self.config, "ollama"), "host", ""))
+            ),
         )
 
         # Permission prompt bridge. Each prompt gets a unique id; the client

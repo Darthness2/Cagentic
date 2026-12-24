@@ -2736,10 +2736,13 @@ div.mb-row { cursor: default; }
 .mb-dl + .mb-dl { border-top: 1px solid var(--border); }
 .mb-dl-top { display: flex; align-items: center; gap: var(--s-3); min-height: 32px; }
 .mb-dl-name { font: 500 var(--fs-sm) var(--ui); color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
-.mb-dl-meta { flex: 1; min-width: 0; font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.mb-dl-error .mb-dl-meta { color: var(--hot); white-space: normal; }
+.mb-dl-meta { flex: 1; min-width: 0; font-size: var(--fs-xs); color: var(--text-dim); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.mb-dl-error .mb-dl-meta { color: var(--hot); }
+.mb-dl-raw { font-size: var(--fs-xs); color: var(--text-dim); }
+.mb-dl-raw summary { cursor: pointer; width: fit-content; }
+.mb-dl-raw code { display: block; padding: var(--s-1) 0; overflow-wrap: anywhere; user-select: text; }
 .mb-dl-done .mb-dl-meta { color: var(--ok); }
-.mb-dl-done.mb-dl-warn .mb-dl-meta { color: var(--hot); white-space: normal; }
+.mb-dl-done.mb-dl-warn .mb-dl-meta { color: var(--hot); }
 .mb-dl-actions { display: flex; align-items: center; gap: var(--s-1); flex: none; }
 .mb-dl-x { width: 32px; height: 32px; color: var(--text-dim); }
 .mb-bar { position: relative; height: 4px; margin-top: 6px; border-radius: 2px; background: var(--surface-2); overflow: hidden; }
