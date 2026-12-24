@@ -193,7 +193,7 @@ def test_a_quant_that_cannot_be_downloaded_is_never_the_recommendation() -> None
     MAC_32 = Hardware(ram=32 * GB, gpu="Apple M3 Pro", vram=0, unified=True)
     quants = [
         {"quant": "Q3_K_M", "size": 16 * GB, "model": "hf.co/a/b:Q3_K_M", "downloadable": True},
-        {"quant": "Q4_K_M", "size": 21 * GB, "model": "hf.co/a/b:Q4_K_M", "downloadable": False},
+        {"quant": "Q4_K_M", "size": 17 * GB, "model": "hf.co/a/b:Q4_K_M", "downloadable": False},
     ]
     info = {"repo": "a/b", "quants": quants, "recommended": "hf.co/a/b:Q4_K_M"}
     assert model_hub.fit_quants(info, MAC_32)["recommended"] == "hf.co/a/b:Q3_K_M"
