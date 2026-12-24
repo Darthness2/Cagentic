@@ -32,7 +32,9 @@ a = Analysis(  # noqa: F821
     hiddenimports=collect_submodules("cagentic") + collect_submodules("pystray"),
     # The window is WebView2 through pythonnet; none of the other GUI toolkits pywebview can
     # drive are needed, and each would add tens of megabytes.
-    excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6", "gi", "cefpython3"],
+    # ImageMath is the part of Pillow with CVE-2026-137940; nothing here uses it (see ci.yml).
+    excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6", "gi", "cefpython3"]
+    + ["PIL.ImageMath", "PIL._imagingmath"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)  # noqa: F821

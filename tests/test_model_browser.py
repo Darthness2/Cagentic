@@ -76,7 +76,7 @@ def test_files_are_grouped_by_quant_with_an_ollama_tag_each(monkeypatch):
     assert all("mmproj" not in f for q in info["quants"] for f in q["files"])
 
 
-def test_draft_heads_are_not_quants_and_split_ones_are_not_recommended(monkeypatch):
+def test_draft_heads_are_not_quants_and_split_ones_are_recommended(monkeypatch):
     # unsloth/Qwen4-35B-A3B-GGUF, Dec 2026: every real quant is two files, and the only single
     # files are speculative-decoding heads under MTP/. The 240 MB dflash head became the
     # "Q4_K_M" row and the recommendation; pulling it failed.
@@ -96,7 +96,8 @@ def test_draft_heads_are_not_quants_and_split_ones_are_not_recommended(monkeypat
     assert [q["quant"] for q in info["quants"]] == ["UD-Q2_K_XL", "UD-Q4_K_M"]
     assert all(q["split"] for q in info["quants"])
     assert all("MTP/" not in f for q in info["quants"] for f in q["files"])
-    assert info["recommended"] == ""
+    # Split models download too, since Cagentic fetches the parts itself.
+    assert info["recommended"] == "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
 
 
 def test_an_untagged_single_file_pulls_the_bare_repo(monkeypatch):
@@ -367,13 +368,13 @@ def test_a_permanent_error_is_not_retried():
     assert "412" in entry["detail"]  # Ollama's own words stay available
 
 
-def test_retries_give_up_with_a_way_to_continue():
+def test_retries_give_up_in_the_end():
     script = _Script(*[[{"error": "unexpected EOF"}]] * 10)
     manager = _manager(script)
     manager.start("phi4")
     entry = _wait(manager, "phi4", "error")
     assert script.connections == 4  # the first try and three retries
-    assert "picks up where it stopped" in entry["error"]
+    assert "dropped" in entry["error"]
 
 
 def test_progress_refills_the_retry_budget():
@@ -413,7 +414,7 @@ def test_an_ollama_that_stopped_is_started_again():
     assert started == [1]
 
 
-def test_cancel_is_immediate_and_a_resume_is_not_overwritten_by_the_old_worker():
+def test_cancel_is_immediate_and_a_new_start_is_not_overwritten_by_the_old_worker():
     gate, gate2 = threading.Event(), threading.Event()
     first = _FakeClient([{"status": "pulling manifest"}, {"status": "success"}], gate)
     second = _FakeClient([{"status": "pulling manifest"}, {"status": "success"}], gate2)
@@ -422,7 +423,7 @@ def test_cancel_is_immediate_and_a_resume_is_not_overwritten_by_the_old_worker()
     manager.start("qwen3:8b")
     assert manager.cancel("qwen3:8b")
     assert manager.list()[0]["state"] == "cancelled"  # not "Cancelling…" until Ollama speaks
-    manager.start("qwen3:8b")  # Resume, while the first worker is still blocked
+    manager.start("qwen3:8b")  # again, while the first worker is still blocked
     gate.set()  # the old worker wakes and winds down
     deadline = time.time() + 5
     while not first.closed and time.time() < deadline:
@@ -497,7 +498,7 @@ def test_load_check_reports_only_load_failures(monkeypatch):
         ("pull model manifest: file does not exist", "wasn't found", False),
         (
             "HTTP 400: The specified repository contains sharded GGUF. Ollama does not support this yet.",
-            "split",
+            "several files",
             False,
         ),
         ('pull model manifest: 401: {"error":"Invalid username or password."}', "gated", False),

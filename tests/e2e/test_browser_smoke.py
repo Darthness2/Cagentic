@@ -375,3 +375,80 @@ def test_big_models_offers_magnitude_and_then_its_models(app, page, monkeypatch)
     pg.wait_for_timeout(200)
     assert asked == [("pull", "hf:a/b/Big-Q4.gguf")]
     assert errors == []
+
+
+def test_a_model_ollama_cannot_run_says_so_before_and_after_the_download(app, page, monkeypatch):
+    # Mete, Dec 2026: 7.7 GB of Dory2.0 arrived first, and Installed still offered Load and Use.
+    from cagentic import model_hub
+    from cagentic.ollama_client import explain_unknown_architecture
+
+    gw, _ = app
+    pg, errors = page
+    why = explain_unknown_architecture("dory2")
+    name = "hf.co/nvidia/Dory-4B-GGUF:BF16"
+    pulled: list[str] = []
+
+    class _Client:
+        def pull_stream(self, model):
+            pulled.append(model)
+            yield {"status": "success"}
+
+    installed = {
+        "available": True,
+        "models": [
+            {
+                "name": name,
+                "size": 7_700_000_000,
+                "family": "dory2",
+                "params": "4.12B",
+                "quant": "BF16",
+                "source": "huggingface",
+                "unsupported": why,
+            }
+        ],
+    }
+    files = {
+        "repo": "nvidia/Dory-4B-GGUF",
+        "recommended": "hf.co/nvidia/Dory-4B-GGUF:Q8_0",
+        "unsupported": why,
+        "quants": [
+            {"label": "Q8_0", "model": "hf.co/nvidia/Dory-4B-GGUF:Q8_0", "size": 4_400_000_000}
+            | {"files": ["a.gguf"], "split": False, "downloadable": True, "fit": "good"}
+        ],
+    }
+    row = {"id": "nvidia/Dory-4B-GGUF", "name": "Dory-4B-GGUF", "author": "nvidia"}
+    monkeypatch.setattr(gw, "installed_models", lambda: installed)
+    monkeypatch.setattr(gw, "hub_search", lambda *_a: {"results": [row]})
+    monkeypatch.setattr(gw, "hub_files", lambda _repo: files)
+    gw.pulls = model_hub.PullManager(_Client, check=lambda _name: why)
+
+    pg.click("#sidebarModelsBtn")
+    pg.click('.mb-tab[data-tab="hf"]')
+    pg.click("#mbList .mb-row")
+    pg.wait_for_selector("#mbQuants .mb-callout:has-text('dory2')")
+    assert not pg.is_visible("#mbQuants .mb-rec")
+    assert not pg.is_visible("#mbQuants .mb-fit")
+    _shot(pg, "before")
+    pg.click("#mbQuants [data-pull]")
+    pg.wait_for_selector("#confirmModal:not(.hidden) >> text=anyway?")
+    pg.keyboard.press("Escape")
+    assert pulled == []
+
+    pg.click('.mb-tab[data-tab="library"]')
+    pg.fill("#mbSearch", "hf.co/nvidia/Dory-4B-GGUF:Q8_0")
+    pg.click(".mb-direct [data-pull]")
+    pg.wait_for_selector(".mb-dl-error:has-text('Download anyway')")
+    assert pulled == []
+
+    pg.click('.mb-tab[data-tab="installed"]')
+    pg.wait_for_selector(".mb-installed:has-text('Can’t run')")
+    assert not pg.is_visible(".mb-installed [data-use]")
+    assert not pg.is_visible(".mb-installed [data-mem]")
+    assert pg.is_visible(".mb-installed [data-delete]")
+    _shot(pg, "after")
+    assert errors == []
+
+
+def _shot(pg, name):
+    if os.environ.get("CAGENTIC_E2E_SHOTS"):
+        pg.screenshot(path=f"{os.environ['CAGENTIC_E2E_SHOTS']}/{name}.png")

@@ -44,14 +44,17 @@ from . import (
     magnitude,
     model_hub,
     model_memory,
+    ollama_support,
     paired_devices,
     permissions,
     personal_os,
     proactive,
     projects,
+    pull_cleanup,
     pull_repair,
     routines,
     sessions,
+    split_models,
     tuning,
 )
 from . import config as _config
@@ -567,12 +570,17 @@ class Gateway:
             lambda: _build_client(self.config, "ollama"),
             on_change=self._refresh_model_list,
             ensure_ollama=self._ensure_ollama_running,
-            load_check=lambda name: _build_client(self.config, "ollama").load_check(name),
+            load_check=self._check_download,
+            check=lambda name: self._unsupported(model_hub.architecture(name)),
             prepare=lambda name, cancel: pull_repair.hand_over_small_files(
                 _build_client(self.config, "ollama"), name, cancel
             ),
             repair=lambda: pull_repair.clear_damaged_leftovers(
                 str(getattr(_build_client(self.config, "ollama"), "host", ""))
+            ),
+            track=lambda name: pull_cleanup.Unfinished(_build_client(self.config, "ollama"), name),
+            split=lambda name, cancel: split_models.pull(
+                _build_client(self.config, "ollama"), name, cancel
             ),
         )
         self.model_memory = model_memory.ModelMemory(self._ollama_client)
@@ -1989,6 +1997,12 @@ class Gateway:
                     "source": "huggingface"
                     if name.startswith(("hf.co/", "huggingface.co/"))
                     else "ollama",
+                    # Ollama's own library only offers what Ollama runs, so it isn't asked.
+                    "unsupported": ollama_support.installed_problem(
+                        client, name, str(details.get("family") or "")
+                    )
+                    if name.startswith(("hf.co/", "huggingface.co/"))
+                    else "",
                 }
             )
         models.sort(key=lambda x: x["modified"], reverse=True)
@@ -2100,7 +2114,8 @@ class Gateway:
 
     def hub_files(self, repo: str) -> dict:
         try:
-            return model_hub.fit_quants(model_hub.hf_files(repo), hardware.detect())
+            info = model_hub.fit_quants(model_hub.hf_files(repo), hardware.detect())
+            return {**info, "unsupported": self._unsupported(model_hub.architecture(repo))}
         except model_hub.HubError as exc:
             return {"error": str(exc), "quants": []}
 
@@ -2112,9 +2127,21 @@ class Gateway:
             results.append({**entry, "fits": fits, "best": best})
         return {"results": results}
 
-    def start_pull(self, model: str, label: str = "") -> tuple[dict, int]:
+    def _unsupported(self, architecture: str) -> str:
+        """Why the installed Ollama can't run this kind of model; "" if it can or may."""
+        if not architecture:
+            return ""
+        return ollama_support.why_not(_build_client(self.config, "ollama"), architecture)
+
+    def _check_download(self, model: str) -> str | None:
+        client = _build_client(self.config, "ollama")
+        problem = client.load_check(model)
+        ollama_support.remember_failure(client, model, problem)
+        return problem
+
+    def start_pull(self, model: str, label: str = "", anyway: bool = False) -> tuple[dict, int]:
         try:
-            entry = self.pulls.start(model, label)
+            entry = self.pulls.start(model, label, anyway)
         except ValueError as exc:
             return {"error": str(exc)}, 400
         return {"pull": entry, "pulls": self.pulls.list()}, 200
@@ -2232,7 +2259,8 @@ class Gateway:
 
         Its own thread rather than the proactive monitor's, because the monitor
         can be switched off and backups shouldn't go with it. Checks every few
-        hours; the copy itself happens at most once a day.
+        hours; the copy itself happens at most once a day. What model downloads cut off
+        by a quit or a power cut left behind is cleared on the same round.
         """
         from . import storage as _storage
 
@@ -2242,6 +2270,10 @@ class Gateway:
         def run() -> None:
             while not stop.is_set():
                 _storage.maybe_backup()
+                try:
+                    self.pulls.clear_interrupted()
+                except Exception:
+                    _log.warning("clearing unfinished downloads failed", exc_info=True)
                 stop.wait(self.BACKUP_CHECK_SECONDS)
 
         threading.Thread(target=run, name="cagentic-backup", daemon=True).start()
@@ -4501,7 +4533,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/models/pull":
             data = self._body()
             result, status = self._gw().start_pull(
-                str(data.get("model") or ""), str(data.get("label") or "")
+                str(data.get("model") or ""),
+                str(data.get("label") or ""),
+                data.get("anyway") is True,
             )
             self._json(result, status=status)
             return
