@@ -11,6 +11,11 @@ publishes a release.
   fetches the parts itself and hands them to Ollama, which runs them as they are. A download
   picks up where it stopped after a dropped connection, a restart or a cancel. Needs Ollama
   0.35 or newer, and an open (not gated) repository.
+- **Cagentic says a model can't run before you download it.** It asks your Ollama whether it
+  knows how the model is built, and holds the download if it doesn't ("Download anyway" is
+  there if you want it). Under Installed, such a model shows why instead of Load and Use.
+- Errors from loading or chatting with a model are one plain sentence, without Ollama's raw
+  text, and no longer suggest another download of a model Ollama can't run in any form.
 
 ## 0.6.5 — 2026-12-23
 

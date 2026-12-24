@@ -387,6 +387,25 @@ def _hf_tag(repo: str, group: dict) -> str:
     return f"hf.co/{repo}:{quant}" if quant else ""
 
 
+def architecture(model: str) -> str:
+    """The architecture of a Hugging Face model, by its Ollama name or repository; "" if unknown."""
+    match = re.match(r"^(?:(?:hf\.co|huggingface\.co)/)?([^/:]+/[^/:]+)(?::.*)?$", model, re.I)
+    if not match or not valid_repo(match[1]):
+        return ""
+    repo = match[1]
+
+    def fetch() -> str:
+        info = _hf_get(f"/models/{repo}", [("expand[]", "gguf")])
+        gguf = info.get("gguf") if isinstance(info, dict) else None
+        return str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
+
+    try:
+        return _cached(f"architecture\0{repo}", fetch)
+    except HubError as exc:
+        _log.info("could not read the architecture of %s: %s", repo, exc)
+        return ""
+
+
 def _is_complete_set(paths: list[str]) -> bool:
     """Whether *paths* are exactly the parts 1…N of one model, by llama.cpp's naming."""
     found = [(p[: m.start()], int(m[1]), int(m[2])) for p in paths if (m := _SHARD_RX.search(p))]
@@ -839,6 +858,8 @@ class PullManager:
     damaged leftovers (it returns whether it fixed any): see `pull_repair`.
     `split` returns the event stream for a model stored in several files, which Ollama
     can't pull by itself, and None for any other: see `split_models`.
+    `check` says why a model can't run here ("" if it can), before gigabytes are spent on
+    finding out; `start(anyway=True)` skips it.
     """
 
     # Seconds a finished entry stays visible. A failed one stays until it is dismissed or
@@ -859,6 +880,7 @@ class PullManager:
         prepare: Callable[[str, threading.Event], Any] | None = None,
         repair: Callable[[], Any] | None = None,
         split: Callable[[str, threading.Event], Any] | None = None,
+        check: Callable[[str], str] | None = None,
     ) -> None:
         self._client_factory = client_factory
         self._on_change = on_change
@@ -868,12 +890,13 @@ class PullManager:
         self._prepare = prepare
         self._repair = repair
         self._split = split
+        self._check = check
         self._delays = self.RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
         self._lock = threading.Lock()
         self._pulls: dict[str, dict] = {}
         self._cancels: dict[str, threading.Event] = {}
 
-    def start(self, model: str, label: str = "") -> dict:
+    def start(self, model: str, label: str = "", anyway: bool = False) -> dict:
         model = clean_model_name(model)
         if not valid_model_name(model):
             raise ValueError(
@@ -894,6 +917,7 @@ class PullManager:
                 "error": "",
                 "detail": "",
                 "warning": "",
+                "blocked": False,  # refused by `check`: can still be downloaded on purpose
                 "attempt": 1,
                 "started": time.time(),
                 "finished": 0.0,
@@ -902,7 +926,7 @@ class PullManager:
             cancel = threading.Event()
             self._cancels[model] = cancel
         thread = threading.Thread(
-            target=self._run, args=(model, cancel), name="cagentic-pull", daemon=True
+            target=self._run, args=(model, cancel, anyway), name="cagentic-pull", daemon=True
         )
         thread.start()
         return dict(entry)
@@ -959,7 +983,30 @@ class PullManager:
                 if entry["state"] == "running":
                     entry.update(changes)
 
-    def _run(self, model: str, cancel: threading.Event) -> None:
+    def _blocked(self, model: str, cancel: threading.Event) -> bool:
+        if self._check is None:
+            return False
+        self._update(model, cancel, status="Checking that Ollama can run it…")
+        try:
+            reason = self._check(model)
+        except Exception:
+            _log.warning("checking %s before its download failed", model, exc_info=True)
+            return False
+        if reason:
+            self._update(
+                model,
+                cancel,
+                state="error",
+                status="Not downloaded",
+                error=f"Not downloaded. {reason}",
+                blocked=True,
+                finished=time.time(),
+            )
+        return bool(reason)
+
+    def _run(self, model: str, cancel: threading.Event, anyway: bool = False) -> None:
+        if not anyway and self._blocked(model, cancel):
+            return
         # Ollama reports progress per layer (digest). Summing every layer it has
         # mentioned gives one bar that only moves forward, instead of a bar that
         # refills for each blob. It lives across retries for the same reason.

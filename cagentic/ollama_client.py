@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 from pathlib import Path
 from typing import Any, Iterator
 
 import requests
+
+_log = logging.getLogger(__name__)
 
 
 def _is_apple_silicon() -> bool:
@@ -71,6 +74,20 @@ def _normalize_host(host: str) -> str:
             netloc = f"{cred}@{netloc}"
         s = urlunparse((p.scheme, netloc, p.path, p.params, p.query, p.fragment))
     return s
+
+
+# How every "this Ollama is too old for this model" message starts; `ollama_support` reads it.
+CANT_RUN = "Ollama can't run this model yet"
+# The throwaway model `ollama_support` tests an architecture with. Never listed.
+PROBE_MODEL = "cagentic-architecture-check"
+
+
+def _is_listed(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and bool(entry.get("name"))
+        and not str(entry["name"]).startswith(PROBE_MODEL)
+    )
 
 
 def _is_load_failure(body: str) -> bool:
@@ -152,14 +169,14 @@ def _explain_http_error(status: int, body: str) -> str:
     concrete next step instead of dumping the raw payload.
     """
     b = body.lower()
+    reason = _reason(body)
     # Common Ollama-internal parse failures — typically transient, retry works.
     if status == 500 and (
         "xml syntax error" in b or "template:" in b or "json: cannot unmarshal" in b
     ):
         return (
-            f"ollama internal error (HTTP 500): {body[:200]}\n"
-            "→ this is an Ollama parser hiccup, usually transient. Try /retry. "
-            "If it repeats, try a different model or a smaller prompt (/new)."
+            f"Ollama tripped over this model's reply or chat template ({reason}). Send the "
+            "message again (/retry). If it keeps happening, use another model or start a new chat."
         )
     # A vision projector (the mmproj file a Hugging Face upload carries beside the
     # model) of a type Ollama's llama.cpp doesn't know yet. Mete, Windows, Dec 2026:
@@ -168,45 +185,55 @@ def _explain_http_error(status: int, body: str) -> str:
     projector = re.search(r"unknown projector type:?\s*([\w.\-]+)", body, re.IGNORECASE)
     if status == 500 and projector:
         return (
-            f"Ollama can't run this model yet: its vision part (projector type "
-            f'"{projector.group(1)}") is newer than the llama.cpp inside your Ollama.\n'
-            "→ Update Ollama from ollama.com/download. If the newest Ollama still can't run it, "
-            "support hasn't landed yet: use another model for now, or a build of this one "
-            "without vision."
+            f'{CANT_RUN}: its vision part ("{projector.group(1)}") is newer than your Ollama. '
+            "Update Ollama from ollama.com/download. If you already have the newest one, support "
+            "hasn't landed yet: use another model for now, or a build of this one without vision."
         )
-    # A GGUF that Ollama's bundled llama.cpp can't read: a newer architecture, or
-    # extra tensors (multi-token prediction heads) it doesn't expect. Seen on a Mac
-    # in Dec 2026 with a qwen35 Hugging Face upload: "error loading model:
-    # done_getting_tensors: wrong number of tensors". Checked before the memory
-    # case below because the load log can mention Metal without being an OOM.
+    architecture = re.search(r"unknown model architecture:?\s*'?([\w.\-]+)", body, re.IGNORECASE)
+    if status == 500 and architecture:
+        return explain_unknown_architecture(architecture.group(1))
+    # Before the other load failures: a runner killed for memory also "has terminated", and
+    # was blamed on the file. Whole word: a bare "oom" also matched "boom" and "room", and
+    # "metal" alone is no sign of it, since every load log on a Mac mentions Metal.
+    no_memory = "out of memory" in b or re.search(
+        r"\boom\b|(?:unable|failed) to allocate|signal: killed|requires more system memory", b
+    )
+    if status == 500 and (no_memory or ("metal" in b and not _is_load_failure(b))):
+        return (
+            "This model ran out of memory. Unload other models, lower the context length in "
+            "Settings > Tuning, or use a smaller model."
+        )
+    # A GGUF that Ollama's bundled llama.cpp can't read, such as extra tensors (multi-token
+    # prediction heads) it doesn't expect. Seen on a Mac in Dec 2026 with a qwen35 Hugging
+    # Face upload: "error loading model: done_getting_tensors: wrong number of tensors".
     if status == 500 and _is_load_failure(b):
         return (
-            f"Ollama couldn't load this model ({body[:200]}).\n"
-            "→ the model file was made for a newer llama.cpp than your Ollama has. "
-            "Update Ollama, or pick another download of this model "
-            "(the Ollama library build usually works)."
-        )
-    # Whole word: a bare "oom" substring also matched "boom" and "room".
-    if status == 500 and ("out of memory" in b or re.search(r"\boom\b", b) or "metal" in b):
-        return (
-            f"ollama out of memory (HTTP 500): {body[:200]}\n"
-            "→ the model doesn't fit on your GPU. Try a smaller model "
-            "(/model qwen2.5-coder:14b) or lower the "
-            "context length in Settings > Tuning."
+            f"Ollama couldn't load this model ({reason}). The file may be damaged, or made for a "
+            "newer Ollama. Update Ollama, or try another download of this model."
         )
     if status == 404 and "model" in b:
         return (
-            f"ollama HTTP 404: {body[:200]}\n"
-            "→ the model isn't installed locally. Run: ollama pull <model>"
+            "That model isn't installed. Download it under Models, or in a terminal with: "
+            "ollama pull <model>"
         )
     if status == 400 and "max_tokens" in b and ("positive" in b or "-1" in b):
         return (
-            f"cloud model rejected the request (HTTP 400): {body[:200]}\n"
-            "→ the model needs a positive max output length. Set a positive "
-            "value, e.g.  /set ollama.num_predict 4096"
+            "This cloud model needs a limit on how long a reply can be. Set one, for example "
+            "with  /set ollama.num_predict 4096"
         )
     # Ollama wraps its message in {"error": "…"}; the braces and escapes helped nobody.
     return f"chat HTTP {status}: {_error_text(body)}"
+
+
+def explain_unknown_architecture(architecture: str) -> str:
+    # Another download used to be suggested here. Every build of a model shares its
+    # architecture, so that only cost another 7.7 GB (Dory2.0, Dec 2026, whose support was
+    # an unmerged llama.cpp change: the newest Ollama didn't have it either).
+    return (
+        f'{CANT_RUN}: it is built in a new way ("{architecture}") that your Ollama doesn\'t '
+        "know. Other downloads of the same model won't work either. If Ollama is up to date, "
+        "support hasn't landed yet, so use another model for now."
+    )
 
 
 def _explain_connection_error(host: str, exc: Exception) -> str:
@@ -234,14 +261,40 @@ def _explain_connection_error(host: str, exc: Exception) -> str:
 
 
 def _error_text(body: str) -> str:
-    """The message inside an Ollama error body, or the body itself."""
-    try:
-        data = json.loads(body or "")
-    except ValueError:
-        return (body or "").strip()[:500]
-    if isinstance(data, dict) and data.get("error"):
-        return str(data["error"])[:500]
-    return (body or "").strip()[:500]
+    """The message inside an Ollama error body, or the body itself. Never raw JSON.
+
+    Unwrapped more than once, because Ollama passes its runner's JSON on inside its own, and
+    from a cut-off body too: callers keep only the first few hundred characters.
+    """
+    text = (body or "").strip()
+    for _ in range(3):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            cut = re.match(r'\{\s*"(?:error|message)"\s*:\s*"(.*)', text, re.DOTALL)
+            if not cut:
+                break
+            text = re.sub(r'"\s*\}?\s*$', "", cut[1])
+            text = text.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+            continue
+        inner = data.get("error") or data.get("message") if isinstance(data, dict) else None
+        if not inner:
+            break
+        text = (inner if isinstance(inner, str) else json.dumps(inner)).strip()
+    return text[:500]
+
+
+def _reason(body: str) -> str:
+    """One short line of Ollama's own words, for the middle of a sentence.
+
+    The runner's log comes along with everything said twice; its last line is the specific
+    one, and what stands before the last known prefix is boilerplate.
+    """
+    lines = [ln.strip() for ln in _error_text(body).splitlines() if ln.strip()]
+    line = re.sub(
+        r"^.*(?:exit status \d+|error loading model|error):\s*", "", lines[-1] if lines else ""
+    ).rstrip(".")
+    return (line[:117].rstrip() + "…" if len(line) > 118 else line) or "no reason given"
 
 
 def _name_tool_results(messages: list[dict]) -> list[dict]:
@@ -424,7 +477,7 @@ class OllamaClient:
         # Guard against malformed entries (some proxies/custom builds omit
         # "name"); skip any entry we can't identify rather than crashing the
         # whole listing.
-        return [m["name"] for m in models if isinstance(m, dict) and m.get("name")]
+        return [m["name"] for m in models if _is_listed(m)]
 
     def list_models_detailed(self) -> list[dict]:
         """`/api/tags` as Ollama returns it: name, size, modified_at and `details`.
@@ -439,7 +492,7 @@ class OllamaClient:
             models = r.json().get("models", [])
         except (requests.RequestException, ValueError) as e:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
-        return [m for m in models if isinstance(m, dict) and m.get("name")]
+        return [m for m in models if _is_listed(m)]
 
     def pull_stream(self, model: str) -> Iterator[dict]:
         """Stream `/api/pull` progress events for *model*.
@@ -600,8 +653,27 @@ class OllamaClient:
             return None
         body = r.text[:800]
         if r.status_code == 500 and _is_load_failure(body):
+            _log.warning("%s was downloaded but doesn't load: %s", model, body)
             return _explain_http_error(500, body)
         return None
+
+    def load_error(self, model: str, options: dict) -> str:
+        """What Ollama says when asked to load *model*; "" when it loads."""
+        try:
+            r = requests.post(
+                f"{self.host}/api/generate",
+                json={
+                    "model": model,
+                    "prompt": "",
+                    "keep_alive": "1s",
+                    "stream": False,
+                    "options": options,
+                },
+                timeout=(self.connect_timeout, 30.0),
+            )
+        except requests.RequestException as e:
+            raise OllamaError(_explain_connection_error(self.host, e)) from e
+        return "" if r.status_code == 200 else _error_text(r.text)
 
     def delete_model(self, model: str) -> None:
         """Remove *model* from Ollama's store. Raises OllamaError on failure."""
@@ -654,7 +726,7 @@ class OllamaClient:
             )
         if r.status_code == 500 and _is_load_failure(body):
             raise ModelLoadError(_explain_http_error(500, body))
-        raise OllamaError(f"Ollama couldn't load this model: {_error_text(body)}")
+        raise OllamaError(f"Ollama couldn't load this model ({_reason(body)}).")
 
     def loaded_models(self, strict: bool = False) -> list[dict]:
         """List currently-resident models (calls Ollama's /api/ps).

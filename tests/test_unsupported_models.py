@@ -1,0 +1,187 @@
+"""A model Ollama can't run: known before the download, and said without raw JSON.
+
+Mete, Mac, Dec 2026: NVIDIA's Dory2.0 took 7.7 GB to download, then showed Ollama's JSON
+error, twice over, with advice (update, or another download) that couldn't have helped.
+"""
+
+import json
+import time
+
+import pytest
+
+from cagentic import model_hub, ollama_support
+from cagentic.ollama_client import (
+    PROBE_MODEL,
+    OllamaClient,
+    _error_text,
+    _explain_http_error,
+    explain_unknown_architecture,
+)
+
+DORY = json.dumps(
+    {
+        "error": "llama-server process has terminated: exit status 1: error loading model: "
+        "unknown model architecture: 'dory2'\nerror loading model: unknown model architecture: 'dory2'"
+    }
+)
+
+
+def _body(text):
+    return json.dumps({"error": text})
+
+
+@pytest.mark.parametrize(
+    "status,body,words",
+    [
+        (500, DORY, "dory2"),
+        (500, _body("template: :3:5: executing at <.Name>: nil"), "chat template"),
+        (500, _body("error loading model: wrong number of tensors; expected 8, got 7"), "tensors"),
+        (500, _body("llama-server process has terminated: signal: killed"), "ran out of memory"),
+        (500, _body("CUDA error: out of memory"), "ran out of memory"),
+        (500, _body("something\nodd"), "odd"),
+        (500, _body("error loading model: " + "x" * 900)[:500], "couldn't load"),
+        (400, _body(_body("request too odd")), "request too odd"),
+        (404, _body("model 'x' not found"), "isn't installed"),
+        (400, _body("max_tokens must be positive"), "num_predict"),
+    ],
+)
+def test_no_error_shows_ollamas_json(status, body, words):
+    text = _explain_http_error(status, body)
+    assert words in text
+    assert '{"' not in text and "\\n" not in text and "llama-server" not in text
+
+
+def test_the_text_is_found_in_a_cut_off_or_doubly_wrapped_body():
+    assert _error_text(_body("first\nsecond" + "y" * 900)[:60]).startswith("first\nsecond")
+    assert _error_text(_body(json.dumps({"error": {"message": "inner"}}))) == "inner"
+    assert _error_text("plain") == "plain"
+
+
+def test_an_unknown_architecture_does_not_suggest_another_download_of_it():
+    text = _explain_http_error(500, DORY)
+    assert text == explain_unknown_architecture("dory2")
+    assert text.count("dory2") == 1 and "won't work either" in text
+
+
+class _Ollama:
+    host = "http://localhost:11434"
+
+    def __init__(self, knows=("llama",), version=(0, 40, 25)):
+        self.knows, self._version = knows, version
+        self.tries, self.deleted = 0, []
+
+    def version(self):
+        return self._version
+
+    def put_blob(self, _digest, data):
+        assert data.startswith(b"GGUF") and len(data) < 200
+        self.asked = data.rsplit(b"\0", 1)[1].decode()
+
+    def create_stream(self, _name, _files):
+        yield {"status": "success"}
+
+    def load_error(self, _name, options):
+        assert options["num_gpu"] == 0  # never pushes a loaded model off the graphics card
+        self.tries += 1
+        if self.asked in self.knows:
+            return (
+                f"error loading model hyperparameters: key not found: {self.asked}.context_length"
+            )
+        return f"error loading model: unknown model architecture: '{self.asked}'"
+
+    def delete_model(self, name):
+        self.deleted.append(name)
+
+
+@pytest.fixture(autouse=True)
+def _own_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+
+
+def test_ollama_is_asked_once_per_version():
+    old = _Ollama()
+    assert ollama_support.can_run(old, "dory2") is False
+    assert ollama_support.can_run(old, "dory2") is False
+    assert ollama_support.can_run(old, "llama") is True
+    assert old.tries == 2 and old.deleted == [PROBE_MODEL] * 2
+    # An update may bring support, so the old answer doesn't outlive it.
+    assert ollama_support.can_run(_Ollama(("dory2",), (0, 41, 0)), "dory2") is True
+
+
+def test_an_unclear_answer_never_blocks_a_model():
+    class Busy(_Ollama):
+        def load_error(self, _name, _options):
+            return "server busy, please try again"
+
+    class Gone(_Ollama):
+        def version(self):
+            raise OSError("down")
+
+    assert ollama_support.why_not(Busy(), "dory2") == ""
+    assert ollama_support.why_not(Gone(), "dory2") == ""
+    assert ollama_support.can_run(_Ollama(), "clip") is None  # a vision part, not the model
+
+
+def test_a_failed_load_check_is_remembered_for_that_ollama_only():
+    ollama = _Ollama()
+    ollama_support.remember_failure(ollama, "hf.co/a/b:Q4", explain_unknown_architecture("dory2"))
+    assert "dory2" in ollama_support.installed_problem(ollama, "hf.co/a/b:Q4", "llama")
+    newer = _Ollama(version=(0, 41, 0))
+    assert ollama_support.installed_problem(newer, "hf.co/a/b:Q4", "llama") == ""
+    # Too little memory today says nothing about tomorrow.
+    ollama_support.remember_failure(ollama, "hf.co/a/b:Q4", "This model ran out of memory.")
+    assert ollama_support.installed_problem(ollama, "hf.co/a/b:Q4", "llama") == ""
+
+
+def test_the_test_model_is_never_listed(monkeypatch):
+    class Tags:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"models": [{"name": f"{PROBE_MODEL}:latest"}, {"name": "qwen3:8b"}]}
+
+    monkeypatch.setattr("cagentic.ollama_client.requests.get", lambda *_a, **_k: Tags())
+    assert OllamaClient().list_models() == ["qwen3:8b"]
+    assert [m["name"] for m in OllamaClient().list_models_detailed()] == ["qwen3:8b"]
+
+
+def test_a_model_that_cannot_run_is_not_downloaded_unless_asked_to():
+    pulled = []
+
+    class Client:
+        def pull_stream(self, model):
+            pulled.append(model)
+            yield {"status": "success"}
+
+    manager = model_hub.PullManager(Client, check=lambda _name: "Ollama can't run this model yet.")
+
+    def run(**kw):
+        manager.start("hf.co/a/b:Q4", **kw)
+        deadline = time.time() + 5
+        while manager.active() and time.time() < deadline:
+            time.sleep(0.01)
+        return manager.list()[0]
+
+    entry = run()
+    assert (entry["state"], entry["blocked"], pulled) == ("error", True, [])
+    assert "can't run this model yet" in entry["error"]
+    assert run(anyway=True)["state"] == "done" and pulled == ["hf.co/a/b:Q4"]
+
+
+def test_the_architecture_comes_from_hugging_face(monkeypatch):
+    asked = []
+
+    def get(path, params=None):
+        asked.append(path)
+        return {"gguf": {"architecture": "dory2"}}
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+    assert model_hub.architecture("hf.co/nvidia/Dory-GGUF:BF16") == "dory2"
+    assert model_hub.architecture("nvidia/Dory-GGUF") == "dory2"
+    assert model_hub.architecture("qwen3:8b") == ""  # Ollama's own library
+    assert asked == ["/models/nvidia/Dory-GGUF"]
+    model_hub.clear_cache()
