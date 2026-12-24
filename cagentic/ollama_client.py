@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+from pathlib import Path
 from typing import Any, Iterator
 
 import requests
@@ -496,6 +498,74 @@ class OllamaClient:
         r = requests.post(f"{self.host}/api/blobs/{digest}", data=data, timeout=60)
         if r.status_code not in (200, 201):
             raise OllamaError(f"HTTP {r.status_code}: {_error_text(r.text)}")
+
+    def put_blob_file(self, digest: str, path: Path, cancel: threading.Event) -> None:
+        """Add one large file to Ollama's store, read from disk as it is sent.
+
+        Ollama copies it and checks it against *digest*. Setting *cancel* breaks the copy
+        off, and Ollama then discards what it had.
+        """
+
+        def chunks() -> Iterator[bytes]:
+            with open(path, "rb") as f:
+                while chunk := f.read(1024 * 1024):
+                    if cancel.is_set():
+                        raise OllamaError("The copy to Ollama was cancelled")
+                    yield chunk
+
+        try:
+            r = requests.post(
+                f"{self.host}/api/blobs/{digest}",
+                data=chunks(),
+                timeout=(self.connect_timeout, 600.0),
+            )
+        except requests.RequestException as e:
+            raise OllamaError(f"Ollama closed the download before it finished ({e})") from e
+        if r.status_code not in (200, 201):
+            raise OllamaError(f"HTTP {r.status_code}: {_error_text(r.text)}")
+
+    def version(self) -> tuple[int, ...]:
+        """Ollama's version as numbers; (0,) when it doesn't say, as in a home-made build."""
+        try:
+            r = requests.get(f"{self.host}/api/version", timeout=(self.connect_timeout, 30.0))
+            text = str(r.json().get("version") or "")
+        except requests.ConnectionError as e:
+            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
+        except (requests.RequestException, ValueError, AttributeError):
+            return (0,)
+        match = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", text)
+        return tuple(int(n or 0) for n in match.groups()) if match else (0,)
+
+    def models_folder(self) -> Path | None:
+        """The folder this Ollama keeps its models in, read off an installed one."""
+        try:
+            for name in self.list_models()[:5]:
+                r = requests.post(f"{self.host}/api/show", json={"model": name}, timeout=30)
+                text = str(r.json().get("modelfile") or "")
+                match = re.search(r"^FROM (.+)[\\/]blobs[\\/]sha256-", text, re.MULTILINE)
+                if match:
+                    return Path(match[1].strip('"'))
+        except (OllamaError, requests.RequestException, ValueError, AttributeError):
+            pass
+        return None
+
+    def create_stream(self, model: str, files: dict[str, str]) -> Iterator[dict]:
+        """Register files already in Ollama's store (name -> digest) as *model*."""
+        try:
+            with requests.post(
+                f"{self.host}/api/create",
+                json={"model": model, "files": files, "stream": True},
+                stream=True,
+                timeout=(self.connect_timeout, 600.0),
+            ) as r:
+                if r.status_code != 200:
+                    raise OllamaError(f"HTTP {r.status_code}: {_error_text(r.text)}")
+                for line in r.iter_lines():
+                    event = json.loads(line) if line else None
+                    if isinstance(event, dict):
+                        yield event
+        except (requests.RequestException, ValueError) as e:
+            raise OllamaError(f"Ollama closed the download before it finished ({e})") from e
 
     def load_check(self, model: str) -> str | None:
         """Load *model* once and unload it: None if Ollama can run it, else why not.

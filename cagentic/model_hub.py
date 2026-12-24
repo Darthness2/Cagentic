@@ -56,6 +56,7 @@ SORTS = {
 _PREFERRED_QUANTS = (
     "Q4_K_M",
     "UD-Q4_K_XL",
+    "UD-Q4_K_M",
     "Q4_K_S",
     "IQ4_XS",
     "Q4_0",
@@ -299,10 +300,9 @@ def fit_quants(info: dict, hw: hardware.Hardware) -> dict:
     """
     quants = [{**q, "fit": hardware.fit(hw, int(q.get("size") or 0))} for q in info["quants"]]
     recommended = info.get("recommended") or ""
-    # Ollama refuses split (sharded) GGUFs from Hugging Face, so one is never the
-    # suggestion: on a 32 GB Mac (Dec 2026) the pick was a 35 GB two-file quant
-    # that failed the moment it was clicked.
-    pullable = [q for q in quants if not q.get("split")]
+    # What can't be downloaded is never the suggestion: on a 32 GB Mac (Dec 2026) the pick
+    # was a 35 GB two-file quant, which nothing could fetch then, and it failed on the click.
+    pullable = [q for q in quants if q.get("downloadable", True)]
     for wanted in ("good", "slow"):
         fitting = [q for q in pullable if q["fit"] == wanted]
         if fitting:
@@ -381,7 +381,75 @@ def _hf_tag(repo: str, group: dict) -> str:
     # One file at the top of the repo: its filename is a tag Hugging Face resolves exactly.
     if not group["split"] and "/" not in path and _OLLAMA_TAG_RX.match(path):
         return f"hf.co/{repo}:{path}"
+    # Several files are registered by Cagentic itself, so any name Ollama accepts will do.
+    if group["split"] and not quant and _OLLAMA_TAG_RX.match(group["label"]):
+        return f"hf.co/{repo}:{group['label']}"
     return f"hf.co/{repo}:{quant}" if quant else ""
+
+
+def _is_complete_set(paths: list[str]) -> bool:
+    """Whether *paths* are exactly the parts 1…N of one model, by llama.cpp's naming."""
+    found = [(p[: m.start()], int(m[1]), int(m[2])) for p in paths if (m := _SHARD_RX.search(p))]
+    count = len(paths)
+    return (
+        len({name for name, _, _ in found}) == 1
+        and {total for _, _, total in found} == {count}
+        and sorted(number for _, number, _ in found) == list(range(1, count + 1))
+    )
+
+
+def _pick_projector(files: list[dict]) -> dict | None:
+    """The vision part to go with a model: F16 where there is a choice, as Ollama's own is."""
+    order = ["F16", "BF16", "F32"]
+    return min(
+        files,
+        key=lambda f: (
+            order.index(q) if (q := quant_of(f["path"])) in order else len(order),
+            f["path"],
+        ),
+        default=None,
+    )
+
+
+def split_files(model: str) -> dict | None:
+    """What to fetch for a Hugging Face model stored in several files; None if it isn't one.
+
+    `parts` are in order, each with `path`, `size`, `sha256` and whether it is the
+    `projector` (the part that reads images).
+    """
+    match = re.match(r"^(?:hf\.co|huggingface\.co)/([^/:]+/[^/:]+):([^/:]+)$", model, re.I)
+    if not match:
+        return None
+    repo = match[1]
+    wanted = f"hf.co/{repo}:{match[2]}".lower()
+    for group in hf_files(repo)["quants"]:
+        if group["model"].lower() == wanted and group["split"] and group["downloadable"]:
+            break
+    else:
+        return None
+    # Asked again rather than cached: these sizes and checksums decide what is accepted.
+    files: dict[str, dict] = {}
+    for entry in _hf_get(f"/models/{repo}/tree/main", {"recursive": "true"}):
+        path = str(entry.get("path") or "") if isinstance(entry, dict) else ""
+        if entry and path.lower().endswith(".gguf"):
+            raw = entry.get("lfs")
+            lfs: dict = raw if isinstance(raw, dict) else {}
+            sha = str(lfs.get("oid") or "").removeprefix("sha256:").lower()
+            files[path] = {
+                "path": path,
+                "size": int(lfs.get("size") or entry.get("size") or 0),
+                "sha256": sha if re.fullmatch(r"[0-9a-f]{64}", sha) else "",
+                "projector": False,
+            }
+    if any(path not in files for path in group["files"]):
+        raise HubError("The files of this model changed on Hugging Face. Open its page again.")
+    parts = [files[path] for path in sorted(group["files"])]
+    projector = _pick_projector(
+        [f for path, f in files.items() if "mmproj" in path.lower().rsplit("/", 1)[-1]]
+    )
+    if projector:
+        parts.append({**projector, "projector": True})
+    return {"repo": repo, "parts": parts}
 
 
 def hf_files(repo: str) -> dict:
@@ -412,7 +480,7 @@ def hf_files(repo: str) -> dict:
             lfs: dict = raw_lfs if isinstance(raw_lfs, dict) else {}
             size = int(entry.get("size") or lfs.get("size") or 0)
             quant = quant_of(path)
-            key = quant or path.rsplit("/", 1)[-1]
+            key = quant or _SHARD_RX.sub("", path.rsplit("/", 1)[-1])
             group = groups.setdefault(
                 key, {"quant": quant, "label": quant or key, "size": 0, "files": []}
             )
@@ -421,6 +489,8 @@ def hf_files(repo: str) -> dict:
         quants = []
         for group in groups.values():
             group["split"] = len(group["files"]) > 1
+            # Two different models can share a label; only the parts of one belong together.
+            group["downloadable"] = not group["split"] or _is_complete_set(group["files"])
             group["model"] = _hf_tag(repo, group)
             quants.append(group)
         # A file whose name can't be a tag can only be pulled untagged, which
@@ -430,7 +500,7 @@ def hf_files(repo: str) -> dict:
         quants = [q for q in quants if q["model"]]
         quants.sort(key=lambda q: (_bits(q["quant"]), q["size"]))
         recommended = min(
-            (q for q in quants if not q["split"]),
+            (q for q in quants if q["downloadable"]),
             key=lambda q: (_quant_rank(q["quant"]), q["size"]),
             default=None,
         )
@@ -767,6 +837,8 @@ class PullManager:
     `ensure_ollama`, when given, is asked to start Ollama when nothing answers.
     `prepare` runs before every attempt and `repair` when Ollama trips over its own
     damaged leftovers (it returns whether it fixed any): see `pull_repair`.
+    `split` returns the event stream for a model stored in several files, which Ollama
+    can't pull by itself, and None for any other: see `split_models`.
     """
 
     # Seconds a finished entry stays visible. A failed one stays until it is dismissed or
@@ -786,6 +858,7 @@ class PullManager:
         load_check: Callable[[str], str | None] | None = None,
         prepare: Callable[[str, threading.Event], Any] | None = None,
         repair: Callable[[], Any] | None = None,
+        split: Callable[[str, threading.Event], Any] | None = None,
     ) -> None:
         self._client_factory = client_factory
         self._on_change = on_change
@@ -794,6 +867,7 @@ class PullManager:
         self._load_check = load_check
         self._prepare = prepare
         self._repair = repair
+        self._split = split
         self._delays = self.RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
         self._lock = threading.Lock()
         self._pulls: dict[str, dict] = {}
@@ -977,8 +1051,8 @@ class PullManager:
         self, model: str, cancel: threading.Event, layers: dict[str, tuple[int, int]]
     ) -> str:
         """One connection to Ollama: "done" or "cancelled", or an exception."""
-        stream = None
-        if self._prepare is not None:
+        stream = self._split(model, cancel) if self._split is not None else None
+        if stream is None and self._prepare is not None:
             try:
                 self._prepare(model, cancel)
             except Exception:
@@ -986,7 +1060,8 @@ class PullManager:
             if cancel.is_set():
                 return "cancelled"
         try:
-            stream = self._client_factory().pull_stream(model)
+            if stream is None:
+                stream = self._client_factory().pull_stream(model)
             for event in stream:
                 if cancel.is_set():
                     return "cancelled"
@@ -1182,10 +1257,16 @@ def explain_pull_error(message: str, model: str = "") -> tuple[str, bool]:
             "Update Ollama from ollama.com/download, then download it again.",
             False,
         )
+    if _has(m, "split model is gated"):
+        return (
+            "This model is gated or private on Hugging Face and comes in several files. "
+            "Cagentic can only download those from open repositories.",
+            False,
+        )
     if _has(m, "sharded", "split gguf", "split across"):
         return (
-            "This quantization is split across several files, which Ollama can't pull "
-            "from Hugging Face. Pick a smaller one.",
+            "This model comes in several files, and Cagentic couldn't tell which ones belong "
+            "together. Open its page under Models and pick a size from the list.",
             False,
         )
     if _has(m, "not a valid quantization", "invalid quantization", "quantization scheme"):

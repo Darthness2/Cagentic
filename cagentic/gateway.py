@@ -51,6 +51,7 @@ from . import (
     pull_repair,
     routines,
     sessions,
+    split_models,
     tuning,
 )
 from . import config as _config
@@ -564,6 +565,9 @@ class Gateway:
             ),
             repair=lambda: pull_repair.clear_damaged_leftovers(
                 str(getattr(_build_client(self.config, "ollama"), "host", ""))
+            ),
+            split=lambda name, cancel: split_models.pull(
+                _build_client(self.config, "ollama"), name, cancel
             ),
         )
         self.model_memory = model_memory.ModelMemory(self._ollama_client)
@@ -2139,7 +2143,8 @@ class Gateway:
 
         Its own thread rather than the proactive monitor's, because the monitor
         can be switched off and backups shouldn't go with it. Checks every few
-        hours; the copy itself happens at most once a day.
+        hours; the copy itself happens at most once a day. Model downloads nobody
+        finished are cleared on the same round.
         """
         from . import storage as _storage
 
@@ -2149,6 +2154,10 @@ class Gateway:
         def run() -> None:
             while not stop.is_set():
                 _storage.maybe_backup()
+                try:
+                    split_models.clear_abandoned()
+                except Exception:
+                    _log.warning("clearing unfinished downloads failed", exc_info=True)
                 stop.wait(self.BACKUP_CHECK_SECONDS)
 
         threading.Thread(target=run, name="cagentic-backup", daemon=True).start()

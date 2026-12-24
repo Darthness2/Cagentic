@@ -5181,11 +5181,11 @@ function mbRenderQuants(repo){
   box.innerHTML=info.quants.map(q=>{
     const rec=q.model===info.recommended;
     return '<div class="mb-quant'+(rec?' recommended':'')+'">'+
-      '<span class="mb-quant-name"><code>'+esc(q.label)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+(q.split?'<span class="mb-cap" title="Split across '+q.files.length+' files">Split</span>':'')+'</span>'+
+      '<span class="mb-quant-name"><code>'+esc(q.label)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+(q.split?'<span class="mb-cap" title="Stored in several files. Cagentic downloads them all.">'+q.files.length+' files</span>':'')+'</span>'+
       '<span class="mb-quant-size">'+mbFit(q.fit,true)+esc(mbBytes(q.size))+'</span>'+
-      // Ollama refuses split GGUFs from Hugging Face, so a Download button there
-      // only leads to a failed row in Downloads.
-      '<span class="mb-quant-action">'+(q.split&&!mbInstalledSet().has(mbKey(q.model))?'<span class="mb-state-pill" title="Ollama can’t download a model that is split across several files.">Can’t download</span>':mbActionButton(q.model,name+' '+q.label,{primary:rec,fit:q.fit}))+'</span></div>';
+      // Files that share a label but aren't the parts of one model: a Download button
+      // there only leads to a failed row in Downloads.
+      '<span class="mb-quant-action">'+(q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))?'<span class="mb-state-pill" title="These files don’t add up to one model, so there is nothing to download.">Can’t download</span>':mbActionButton(q.model,name+' '+q.label,{primary:rec,fit:q.fit}))+'</span></div>';
   }).join('')+(info.vision?'<p class="mb-footnote"><svg class="ico sm" aria-hidden="true"><use href="#i-eye"/></svg>Includes a vision projector, so this model can read images.</p>':'');
   mbBindActions(box);
 }

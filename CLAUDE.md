@@ -327,6 +327,10 @@ under `variants`.
 `PullManager` runs pulls on daemon threads and the page polls
 `/api/models/pulls`, so a download outlives the dialog; `Gateway.is_busy` reports
 a running pull so nothing restarts the app mid-download.
+A model stored in several files (`…-00001-of-00003.gguf`) is the one download Cagentic does
+itself, in `split_models.py`: Hugging Face's Ollama endpoint refuses those, but Ollama's
+create call (0.35+) takes the parts. They wait in `cagentic-downloads` beside Ollama's
+`blobs`, because Ollama deletes files no model uses when it starts.
 `model_memory.py` is the other half: loading a model into memory and freeing it
 (`/api/models/load`, `/unload`, `/loaded`). What is loaded is always Ollama's `/api/ps`
 answer; only the in-between states are kept there. A load must send the same `load`

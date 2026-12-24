@@ -76,7 +76,7 @@ def test_files_are_grouped_by_quant_with_an_ollama_tag_each(monkeypatch):
     assert all("mmproj" not in f for q in info["quants"] for f in q["files"])
 
 
-def test_draft_heads_are_not_quants_and_split_ones_are_not_recommended(monkeypatch):
+def test_draft_heads_are_not_quants_and_split_ones_are_recommended(monkeypatch):
     # unsloth/Qwen4-35B-A3B-GGUF, Dec 2026: every real quant is two files, and the only single
     # files are speculative-decoding heads under MTP/. The 240 MB dflash head became the
     # "Q4_K_M" row and the recommendation; pulling it failed.
@@ -96,7 +96,8 @@ def test_draft_heads_are_not_quants_and_split_ones_are_not_recommended(monkeypat
     assert [q["quant"] for q in info["quants"]] == ["UD-Q2_K_XL", "UD-Q4_K_M"]
     assert all(q["split"] for q in info["quants"])
     assert all("MTP/" not in f for q in info["quants"] for f in q["files"])
-    assert info["recommended"] == ""
+    # Split models download too, since Cagentic fetches the parts itself.
+    assert info["recommended"] == "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
 
 
 def test_an_untagged_single_file_pulls_the_bare_repo(monkeypatch):
@@ -497,7 +498,7 @@ def test_load_check_reports_only_load_failures(monkeypatch):
         ("pull model manifest: file does not exist", "wasn't found", False),
         (
             "HTTP 400: The specified repository contains sharded GGUF. Ollama does not support this yet.",
-            "split",
+            "several files",
             False,
         ),
         ('pull model manifest: 401: {"error":"Invalid username or password."}', "gated", False),

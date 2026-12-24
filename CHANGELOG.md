@@ -4,6 +4,14 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Models that come in several files download now.** Hugging Face stores big models as
+  parts, and Ollama refuses to pull those, so they used to say "Can't download". Cagentic
+  fetches the parts itself and hands them to Ollama, which runs them as they are. A download
+  picks up where it stopped after a dropped connection, a restart or a cancel. Needs Ollama
+  0.35 or newer, and an open (not gated) repository.
+
 ## 0.6.5 — 2026-12-23
 
 ### Load and unload models
