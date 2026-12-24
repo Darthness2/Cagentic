@@ -309,3 +309,36 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
     if os.environ.get("CAGENTIC_E2E_SHOT"):
         pg.screenshot(path=os.environ["CAGENTIC_E2E_SHOT"])
     assert errors == []
+
+
+def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) -> None:
+    """The Load button, its in-between state and Unload all, against a pretend Ollama."""
+    gw, _ = app
+    pg, errors = page
+    inside: dict[str, dict] = {}
+
+    class Memory:
+        def load(self, model):
+            time.sleep(0.5)
+            inside[model] = {"name": model, "size": 6_000_000_000, "size_vram": 6_000_000_000}
+
+        def unload(self, model):
+            inside.pop(model, None)
+            return True
+
+        def loaded_models(self, strict=False):
+            return list(inside.values())
+
+    monkeypatch.setattr(gw.model_memory, "_client", Memory)
+    pg.click("#modelSwitch")
+    button = pg.locator('#mmList [data-mem="test-model"]')
+    sync_api.expect(button).to_have_text("Load")
+    button.click()
+    sync_api.expect(button).to_have_text("Cancel")
+    sync_api.expect(button).to_have_text("Unload")
+    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("In memory · 6.0 GB")
+    # Pressing Load is not choosing the model: the menu stays open.
+    sync_api.expect(pg.locator("#modelMenu")).to_be_visible()
+    pg.click("#modelMenu [data-mem-all]")
+    sync_api.expect(button).to_have_text("Load")
+    assert not inside and not errors

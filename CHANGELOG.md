@@ -4,7 +4,16 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.6.5 — 2026-12-23
+
+### Load and unload models
+
+- **Put a model in memory, or free it, with one click.** Every model on this computer
+  has a Load or Unload button in the model menu and under Models > Installed, with how
+  much memory it is using and how long it stays. "Unload all" frees everything at once.
+- Loading ahead of time makes the first reply quick. An unloaded model loads again by
+  itself when you message it.
+- A model that doesn't fit says how much memory it needs and how much is free.
 
 ### Fixed
 
@@ -24,6 +33,8 @@ publishes a release.
   model instead, so it never caught one that can't start.
 - **Paste what you copied.** The model search takes an `ollama run …` command or a model
   page's address, not only the bare name.
+- **A message to a chat that isn't open no longer locks the app.** It could leave every
+  chat answering "still working" until Cagentic was restarted.
 
 ## 0.6.4 — 2026-12-22
 
