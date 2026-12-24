@@ -344,6 +344,39 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
     assert not inside and not errors
 
 
+def test_big_models_offers_magnitude_and_then_its_models(app, page, monkeypatch):
+    from cagentic import magnitude
+
+    row = {
+        **magnitude.simplify({"modelId": "hf:a/b/Big-Q4.gguf"}),
+        **{"name": "Big <b>model</b>", "size": 44 * 1024**3, "speed": 12.3},
+        **{"gpu": 13 * 1024**3, "ram": 20 * 1024**3, "disk": 11 * 1024**3},
+    }
+    shown = {**magnitude.Engine().status(), "installed": False, "running": False}
+    monkeypatch.setattr(magnitude.engine, "status", lambda: dict(shown))
+    monkeypatch.setattr(
+        magnitude.engine,
+        "install",
+        lambda on_done=None: shown.update(installed=True, running=True, picks=[row]),
+    )
+    asked = []
+    monkeypatch.setattr(
+        magnitude.engine, "act", lambda action, model: asked.append((action, model))
+    )
+    pg, errors = page
+    pg.click("#sidebarModelsBtn")
+    pg.click('.mb-tab[data-tab="big"]')
+    pg.click('[data-big="install"]')
+    pg.wait_for_selector('[data-big="pull"]')
+    card = pg.inner_text(".mb-pick")
+    assert "Big <b>model</b>" in card and "up to 12.3 tokens/s (estimate)" in card
+    assert "13.0 GB on the graphics card · 20.0 GB in memory · 11.0 GB on the SSD" in card
+    pg.click('[data-big="pull"]')
+    pg.wait_for_timeout(200)
+    assert asked == [("pull", "hf:a/b/Big-Q4.gguf")]
+    assert errors == []
+
+
 def test_a_model_ollama_cannot_run_says_so_before_and_after_the_download(app, page, monkeypatch):
     # Mete, Dec 2026: 7.7 GB of Dory2.0 arrived first, and Installed still offered Load and Use.
     from cagentic import model_hub

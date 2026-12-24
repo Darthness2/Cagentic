@@ -3190,7 +3190,7 @@ function setBootReady(ready){
   }
   syncComposerState();
 }
-function modelLabel(m){ return (m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
+function modelLabel(m){ const big=/^magnitude:(?:hf:(?:[^/]+\/)*([^/]+?)(?:\.gguf)?|local:(.+?):[^:]*)$/i.exec(m||''); if(big) return big[1]||big[2]; return (m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
 function setModelBadge(m){ const n=$('#msName'); if(!n) return; n.textContent=modelShortName(m); const sw=$('#modelSwitch'); if(sw) sw.title=m?'Model: '+m:'Switch model'; }
 async function boot(){
   setBootReady(false);
@@ -3262,11 +3262,11 @@ async function refreshChats(){
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
 const mm={catalog:null,seq:0,at:0,rows:[]};
-const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
+const MM_GROUPS=[['local','On this computer'],['magnitude','On this computer, with Magnitude'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
-  const by={local:[],openai:[],anthropic:[]};
+  const by={local:[],magnitude:[],openai:[],anthropic:[]};
   (state.settings.models||[]).forEach(m=>{
-    const p=/^(openai|anthropic):/.exec(m);
+    const p=/^(magnitude|openai|anthropic):/.exec(m);
     by[p?p[1]:'local'].push({spec:m,name:modelLabel(m),owner:'',source:'',size:0,params:'',quant:''});
   });
   return {active:state.settings.model,effort:state.settings.effort||'',local_available:true,
@@ -4980,7 +4980,7 @@ function openModels(tab){
   if(tab) mb.tab=tab;
   openDialog('#modelsModal','#mbSearch');
   mbSelectTab(mb.tab,{focus:false});
-  if(mb.tab==='recommended') requestAnimationFrame(()=>$('#mbTabRec').focus());
+  if(mb.tab==='recommended'||mb.tab==='big') requestAnimationFrame(()=>$(mb.tab==='big'?'#mbTabBig':'#mbTabRec').focus());
   mbRefreshInstalled();
   mbPoll(); memPoll();
 }
@@ -4998,10 +4998,11 @@ function mbSelectTab(tab,{focus=true}={}){
   $('#mbSort').hidden=tab!=='hf';
   $('#modelsModal .mb-card').dataset.tab=tab;
   if(tab==='recommended') mbLoadRecommended();
+  else if(tab==='big') bigOpen();
   else if(tab==='hf') mbSearchHf();
   else if(tab==='library') mbSearchLibrary();
   else { mbRenderInstalled(); memPoll(); }
-  if(focus&&tab!=='recommended') search.focus();
+  if(focus&&tab!=='recommended'&&tab!=='big') search.focus();
 }
 function mbSkeleton(n){
   return Array.from({length:n},()=>'<div class="mb-row mb-skel" aria-hidden="true"><span class="mb-avatar"></span><span class="mb-skel-lines"><i></i><i></i></span></div>').join('');
@@ -5053,6 +5054,124 @@ function mbRenderRecommended(){
   mbBindActions(box);
   box.querySelectorAll('[data-goto]').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.goto));
 }
+
+// -- Big models --
+// Models larger than the graphics card, run by Magnitude instead of Ollama. The gateway starts and
+// talks to it; this page draws one state and asks again while something is moving. It keeps asking
+// after the dialog closes if a download is running, so the finish can be announced.
+const big={data:null,timer:0,seq:0,tried:false,busy:false,html:''};
+const BIG_NAME='Magnitude';
+function bigShown(){ return mb.tab==='big'&&!$('#modelsModal').classList.contains('hidden'); }
+function bigPending(){
+  const d=big.data; if(!d) return false;
+  return d.install.state==='running'||d.starting||d.measuring&&d.running||d.models.some(m=>/ing$/.test(m.state)||m.tuning);
+}
+function bigDownloading(){ return !!big.data&&big.data.models.some(m=>m.state==='downloading'); }
+function bigOpen(){ big.tried=false; big.html=''; $('#mbList').innerHTML=''; bigRender(); bigPoll(); }
+function bigApply(d){
+  if(!d||!Array.isArray(d.models)) return;
+  const before=big.data; big.data=d;
+  for(const was of (before&&before.models)||[]){
+    const now=d.models.find(m=>m.id===was.id);
+    if(!now) continue;
+    if(was.state==='downloading'&&now.state==='installed'){ mbToast(now.name+' is ready to use'); mbRefreshSettings(); loadModelCatalog(); }
+    else if(was.state==='loading'&&now.state==='loaded') mbToast(now.name+' is loaded and ready');
+    else if(now.error&&!was.error) mbToast(now.error,true);
+  }
+  // Opening the tab is reason enough to start it, once: a second try is the person's call.
+  if(d.installed&&!d.running&&!d.starting&&!big.tried&&bigShown()){ big.tried=true; bigAct('start'); return; }
+  bigRender();
+}
+async function bigPoll(){
+  clearTimeout(big.timer); const seq=++big.seq;
+  try{ const r=await api('/api/magnitude'); if(seq===big.seq) bigApply(r); }catch(e){}
+  if(seq===big.seq&&(bigShown()||bigDownloading())) big.timer=setTimeout(bigPoll,bigPending()?1500:5000);
+}
+async function bigAct(action,id){
+  clearTimeout(big.timer); ++big.seq; big.busy=true; bigRender();
+  try{ const r=await api('/api/magnitude/'+action,{model:id||''}); big.busy=false; bigApply(r); }
+  catch(e){ big.busy=false; mbToast(e.message||'That didn’t work. Try again.',true); bigRender(); }
+  clearTimeout(big.timer); big.timer=setTimeout(bigPoll,800);
+}
+function bigButton(action,label,m,cls){
+  return '<button class="mb-btn'+(cls?' '+cls:'')+'" type="button" data-big="'+action+'"'+(m?' data-id="'+esc(m.id)+'"':'')+(big.busy?' aria-disabled="true"':'')+(action==='cancel'?' title="Stop, and delete what was downloaded so far"':'')+' aria-label="'+esc(label+(m?' '+m.name:''))+'">'+
+    (action==='pull'?'<svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>':'')+esc(label)+'</button>';
+}
+function bigPlacement(m){
+  const parts=[[m.gpu,'on the graphics card'],[m.ram,'in memory'],[m.disk,'on the SSD']].filter(p=>p[0]>0);
+  const all=parts.reduce((a,p)=>a+p[0],0); if(!all) return '';
+  return '<div class="mb-split" aria-hidden="true">'+parts.map(p=>'<i style="width:'+Math.max(1,p[0]/all*100).toFixed(1)+'%"></i>').join('')+'</div>'+
+    '<p class="mb-split-text">'+esc(parts.map(p=>mbBytes(p[0])+' '+p[1]).join(' · '))+'</p>';
+}
+function bigFacts(m){
+  return [m.params?mbParams(m.params)+(m.active_params?', '+mbParams(m.active_params)+' active':''):'',m.quant,mbBytes(m.size),
+    m.speed?'up to '+m.speed+' tokens/s (estimate)':'',m.context?Math.round(m.context/1024)+'K context':''].filter(Boolean).join(' · ');
+}
+function bigBar(m){
+  const pct=m.total?Math.min(100,Math.floor(m.completed/m.total*100)):0;
+  return '<span class="mb-inline-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(m.name)+'"><i style="width:'+pct+'%"></i><b>'+(m.total?pct+'%':'Starting')+'</b></span>';
+}
+function bigRow(m){
+  const spec='magnitude:'+m.id, active=state.settings.model===spec;
+  const have=/^(installed|loaded|loading|unloading)$/.test(m.state);
+  let actions='';
+  if(m.state==='downloading') actions=bigBar(m)+bigButton('cancel','Cancel',m);
+  else if(m.state==='failed') actions=bigButton('pull','Try again',m)+bigButton('rm','Remove',m);
+  else if(m.state==='broken') actions=bigButton('rm','Remove',m);
+  else if(have) actions=(m.state==='loading'?bigButton('stop','Cancel',m):m.state==='loaded'?bigButton('stop','Unload',m):m.state==='installed'&&m.fit!=='no'&&m.fit!=='unsupported'?bigButton('load','Load',m):'')+
+    (active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':bigButton('use','Use',m))+
+    (m.external?'':'<button class="icon-btn mb-del" type="button" data-big="rm" data-id="'+esc(m.id)+'" aria-label="Delete '+esc(m.name)+'" title="Delete"'+(active?' disabled':'')+'><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button>');
+  const note=m.error?m.error:m.state==='downloading'&&m.total?mbBytes(m.completed)+' of '+mbBytes(m.total)
+    :m.state==='loading'?'Loading. The first time can take a few minutes.':m.state==='loaded'?'In memory':m.state==='unloading'?'Freeing its memory…'
+    :m.tuning?'Adjusting to this computer. You can use it already.':m.fit==='no'?'Too big for this computer':m.external?'Found in another app’s folder':'';
+  return '<div class="mb-row mb-installed'+(active?' active':'')+'">'+mbAvatar(m.name)+'<span class="mb-row-main"><span class="mb-row-title">'+esc(m.name)+'</span>'+
+    '<span class="mb-row-sub">'+esc(bigFacts(m))+'</span>'+(note?'<span class="mb-row-sub'+(m.error?' mb-big-error':'')+'">'+esc(note)+'</span>':'')+'</span>'+
+    '<span class="mb-row-actions">'+actions+'</span></div>';
+}
+function bigCard(m,i){
+  return '<div class="mb-pick'+(i===0?' lead':'')+'"><div class="mb-pick-name"><code>'+esc(m.name)+'</code><span class="mb-pick-size">'+esc(mbBytes(m.size))+' download</span></div>'+
+    '<p class="mb-pick-why">'+esc(m.desc)+'</p>'+bigPlacement(m)+
+    '<div class="mb-pick-foot"><span class="mb-split-text">'+esc([m.quant,m.speed?'up to '+m.speed+' tokens/s (estimate)':'',m.license].filter(Boolean).join(' · '))+'</span>'+bigButton('pull','Download',m,i===0?'primary':'')+'</div></div>';
+}
+function bigHtml(){
+  const d=big.data;
+  if(!d) return '<div class="mb-rec-page">'+mbSkeleton(4)+'</div>';
+  const mark='<div class="mb-intro"><span class="mb-intro-mark" aria-hidden="true"><svg class="ico"><use href="#i-cube"/></svg></span>';
+  if(d.install.state==='running') return mark+'<h3>Installing '+BIG_NAME+'</h3><p role="status">Downloading it and checking its signature. This takes a few minutes, and you can close this window.</p><div class="mb-bar indeterminate"><i></i></div></div>';
+  if(!d.installed) return mark+'<h3>Run models bigger than your graphics card</h3>'+
+    '<p>'+BIG_NAME+' keeps the busy parts of a model on the graphics card, the next ones in memory, and reads the rest from your SSD. Your other models stay on Ollama.</p>'+
+    (d.install.error?'<p class="mb-big-error" role="alert">'+esc(d.install.error)+'</p>':'')+
+    bigButton('install',d.install.error?'Try again':'Install '+BIG_NAME,null,'primary')+
+    '<p class="mb-footnote"><span>Free and open source, from <a class="mb-linkbtn" href="https://magnitude.dev" target="_blank" rel="noopener noreferrer">magnitude.dev</a>. Installs version '+esc(d.version)+' for your account only. Big models are large downloads and work best on a fast SSD.</span></p></div>';
+  if(!d.running){
+    if(d.starting||big.busy||!big.tried) return mark+'<h3>Starting '+BIG_NAME+'</h3><p role="status">The first start can take a minute.</p><div class="mb-bar indeterminate"><i></i></div></div>';
+    return mark+'<h3>'+BIG_NAME+' didn’t start</h3><p>'+esc(d.install.error||'It may still be busy, or another program may be using its port. Try again in a minute.')+'</p>'+bigButton('start','Start again',null,'primary')+'</div>';
+  }
+  const picks=d.picks;
+  return '<div class="mb-rec-page">'+
+    '<div class="mb-hw"><div class="mb-hw-text"><h3>Models for more than your graphics card</h3><p>'+BIG_NAME+' runs these across the graphics card, memory and SSD. Everything else stays on Ollama.</p></div></div>'+
+    (d.error?'<div class="mb-callout warn"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+esc(d.error)+'</span></div>':'')+
+    (d.models.length?'<div><div class="mb-section-label">On this computer</div>'+d.models.map(bigRow).join('')+'</div>':'')+
+    (picks.length?'<div><div class="mb-section-label">Recommended for this computer</div><div class="mb-picks">'+picks.map(bigCard).join('')+'</div></div>'
+      :d.measuring?'<p class="mb-split-text" role="status">Measuring this computer to pick models that suit it. This takes a few minutes.</p>'
+      :d.models.length?'':mbEmpty('i-cube','No suggestions right now','Magnitude has no model that suits this computer.'))+
+    (picks.length?'<p class="mb-footnote">Speeds are '+BIG_NAME+'’s own estimates. A model read partly from the SSD is slower than one that fits on the graphics card.</p>':'')+'</div>';
+}
+function bigRender(){
+  if(!bigShown()) return;
+  const box=$('#mbDetail'), html=bigHtml(); if(html===big.html&&box.childElementCount) return;
+  // Redrawn on every progress step, so the button that had the keyboard gets it back.
+  const at=document.activeElement, held=box.contains(at)?[at.dataset.big,at.dataset.id]:null;
+  big.html=html; box.innerHTML=html;
+  if(held) [...box.querySelectorAll('[data-big]')].find(b=>b.dataset.big===held[0]&&b.dataset.id===held[1])?.focus();
+}
+$('#mbDetail').addEventListener('click',e=>{
+  const b=e.target.closest('[data-big]'); if(!b||b.getAttribute('aria-disabled')==='true') return;
+  const {big:action,id}=b.dataset, m=big.data&&[...big.data.models,...big.data.picks].find(x=>x.id===id);
+  if(action==='use'){ mbUse('magnitude:'+id); return; }
+  if(action==='rm'&&m){ showConfirm('It will be removed from '+BIG_NAME+' and free its disk space. You can download it again later.',()=>bigAct('rm',id),{title:'Delete '+m.name+'?',ok:'Delete model'}); return; }
+  bigAct(action,id);
+});
 
 // -- Hugging Face --
 async function mbSearchHf(){
@@ -5309,6 +5428,7 @@ function mbRerender(){
   if($('#modelsModal').classList.contains('hidden')) return;
   if(mb.tab==='installed'){ mbRenderInstalled(); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
+  if(mb.tab==='big'){ bigRender(); return; }
   if(mb.tab==='hf'&&mb.selected) mbRenderQuants(mb.selected);
   if(mb.tab==='library'){ mbRenderLibraryList(); if(mb.selected) mbRenderFamily(); }
 }
@@ -5326,7 +5446,7 @@ async function mbUse(model){
     const r=await api('/api/model',{model});
     state.settings.model=r.model; setModelBadge(r.model);
     await mbRefreshSettings();
-    mbToast('Now using '+r.model.replace(/^(hf\.co|huggingface\.co)\//,''));
+    mbToast('Now using '+modelLabel(r.model));
     mbRerender(); mbRenderDownloads();
   }catch(e){ mbToast(e.message||'The model could not be switched.',true); }
 }

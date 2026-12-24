@@ -230,9 +230,8 @@ def get_model_capability(cfg: dict, model_spec: str, capability: str, default: A
 
     # Compatibility with older configs written through dotted set_value calls.
     provider, sep, model_name = model_spec.partition(":")
-    legacy_name = (
-        model_name if sep and provider in {"ollama", "openai", "anthropic"} else model_spec
-    )
+    providers = {"ollama", "magnitude", "openai", "anthropic"}
+    legacy_name = model_name if sep and provider in providers else model_spec
     return get_value(cfg, f"models.{legacy_name}.{capability}", default)
 
 

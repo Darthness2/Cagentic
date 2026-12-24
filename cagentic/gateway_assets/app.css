@@ -3296,10 +3296,10 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* ---- Model browser: recommendations, fit, other versions ---------------------------------
    Fit is a status, so it is the one place these pages use colour: a dot and a word, never a
    filled badge. "For this PC" is a single column, so the list pane and the search step aside. */
-.mb-card[data-tab="recommended"] .mb-body { grid-template-columns: 1fr; }
-.mb-card[data-tab="recommended"] .mb-list,
-.mb-card[data-tab="recommended"] .mb-toolbar { display: none; }
-.mb-card[data-tab="recommended"] .mb-detail { background: transparent; position: static; transform: none; visibility: visible; }
+.mb-card:is([data-tab="recommended"], [data-tab="big"]) .mb-body { grid-template-columns: 1fr; }
+.mb-card:is([data-tab="recommended"], [data-tab="big"]) .mb-list,
+.mb-card:is([data-tab="recommended"], [data-tab="big"]) .mb-toolbar { display: none; }
+.mb-card:is([data-tab="recommended"], [data-tab="big"]) .mb-detail { background: transparent; position: static; transform: none; visibility: visible; }
 .mb-rec-page { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--s-4); }
 .mb-hw { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--s-4); flex-wrap: wrap; }
 .mb-hw-text { min-width: 0; flex: 1 1 320px; }
@@ -3333,6 +3333,24 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .mb-fit-slow i { background: var(--warn); }
 .mb-fit-no i { background: var(--hot); }
 .mb-fit-no { color: var(--text-dim); }
+
+/* Big models: where a model's parts sit, as one bar split between card, memory and SSD. */
+.mb-split { display: flex; gap: 2px; height: 6px; border-radius: var(--r-pill); overflow: hidden; background: var(--surface-2); }
+.mb-split i { flex: 0 1 auto; min-width: 3px; background: var(--accent); }
+.mb-split i + i { opacity: .5; }
+.mb-split i + i + i { opacity: .22; }
+.mb-split-text { margin: 0; font: var(--fs-xs) var(--ui); color: var(--text-dim); line-height: 1.5; font-variant-numeric: tabular-nums; }
+.mb-intro .mb-btn + .mb-footnote { margin-top: var(--s-4); }
+.mb-row-sub.mb-big-error, .mb-big-error { color: var(--hot); white-space: normal; }
+@media (max-width: 760px) {
+  /* Five tabs are wider than a phone: they scroll, rather than widening the whole dialog. */
+  .mb-card { grid-template-columns: minmax(0, 1fr); }
+  .mb-tabs { min-width: 0; overflow-x: auto; justify-content: flex-start; scrollbar-width: none; }
+  .mb-tab { flex: none; }
+  .mb-card[data-tab="big"] .mb-installed { flex-wrap: wrap; }
+  .mb-card[data-tab="big"] .mb-row-main { flex-basis: calc(100% - 60px); }
+  .mb-card[data-tab="big"] .mb-row-actions { margin-left: auto; }
+}
 
 .mb-variants { border: 1px solid var(--border); border-radius: var(--r-card); overflow: hidden; }
 .mb-variant {

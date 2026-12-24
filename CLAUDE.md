@@ -207,7 +207,7 @@ has the same duty: `snip_compact` must never drop a `tool` message.
 ### Providers
 
 `providers.py` is the only place mapping `"provider:model"` → client. Only
-`ollama`, `openai`, `anthropic` are treated as prefixes; anything else
+`ollama`, `magnitude`, `openai`, `anthropic` are treated as prefixes; anything else
 (`llama3:8b`) is an Ollama tag. Clients expose the same surface: `chat`,
 `chat_stream`, `chat_stream_assembled`, `list_models`. Switching provider means
 rebuilding the client, in *both* directions — cloud→local included.
@@ -341,6 +341,28 @@ after) and caches the answer per Ollama version. Anything but a clear no must le
 (`/api/models/load`, `/unload`, `/loaded`). What is loaded is always Ollama's `/api/ps`
 answer; only the in-between states are kept there. A load must send the same `load`
 dials as a chat, or the next message reloads the model.
+
+### Magnitude, the second local engine
+
+`magnitude.py` installs, starts and manages Magnitude (Apache 2.0), which runs mixture-of-experts
+models larger than the graphics card; `magnitude_client.py` chats with it (`magnitude:<id>` specs).
+Ollama stays the default for everything else. Chat uses its OpenAI-style HTTP API on
+`127.0.0.1:10100`; downloads, loads and the model list go through `magnitude models … --json`,
+because the HTTP API has no public route for them. Rules that matter:
+
+- Nothing is installed without a click, and the version is pinned (`TESTED_VERSION`): it is 0.3.x
+  with near-daily releases. Retest chat, a tool call and `simplify()` before raising it.
+- We stop only the `magnitude serve` this process started. Listing models never starts it;
+  picking one of its models, messaging one or opening the Big models tab does.
+- Switching between the two engines frees the model left behind (`Gateway._hand_over_memory`),
+  since each sizes itself against free memory.
+- A stopped download is deleted, where Magnitude would keep it and resume. Ours are noted in
+  SQLite until they finish. `models rm`/`cancel` don't delete the files of a download that already
+  *failed* (0.3.51), hence the pull-then-cancel in `Engine._discard`.
+- Its context window is what it reports per model, never `ollama.num_ctx`. A model left on its
+  automatic size (the largest that fits anywhere, very slow) is limited to `MAX_CONTEXT` before its
+  first use, in `Engine.limit_context`; a size chosen in Magnitude stays.
+- Its speed estimates run high (161 tokens/s promised, 58 measured), so the page says "up to".
 
 ### Sub-agents and teams
 

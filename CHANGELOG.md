@@ -4,7 +4,25 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.7.0 — 2026-12-24
+
+### Models bigger than your graphics card
+
+- **A second local engine, Magnitude, for very large models.** Models > Big models installs
+  it with one click, then suggests models that suit this computer, with Magnitude's estimated
+  speed and how much sits on the graphics card, in memory and on the SSD. It is free and
+  open source (Apache 2.0).
+- **Its models work like any other.** They appear in the model menu in their own group, and
+  chat, reasoning and tools work as usual. Everything else stays on Ollama.
+- Cagentic starts Magnitude when you use it and closes it when you quit. Switching between the
+  two engines frees the memory of the model you left.
+- Tested on a 16 GB RTX 5080 with a 35 GB Qwen4: about 58 tokens a second. The first load of
+  a model takes a few minutes while Magnitude adjusts to the computer. Its context is limited to
+  128K, because the larger size Magnitude picks by itself was much slower.
+- A download that is cancelled, fails or is cut off leaves nothing behind.
+- Pictures can't be sent to Magnitude's models yet.
+
+### Model downloads
 
 - **Models that come in several files download now.** Hugging Face stores big models as
   parts, and Ollama refuses to pull those, so they used to say "Can't download". Cagentic

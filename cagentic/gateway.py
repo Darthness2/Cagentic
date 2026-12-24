@@ -41,6 +41,7 @@ from . import (
     command_utils,
     hardware,
     inbox,
+    magnitude,
     model_hub,
     model_memory,
     ollama_support,
@@ -170,6 +171,7 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
 # "default" adds nothing, so an untouched install sends the prompt it always did.
 _MODEL_GROUP_LABELS = (
     ("local", "On this computer"),
+    ("magnitude", "On this computer, with Magnitude"),
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic"),
 )
@@ -185,6 +187,13 @@ def model_display_name(spec: str) -> tuple[str, str]:
     fact beside the name. Anything that doesn't have that shape is shown as it is spelled.
     """
     name = re.sub(r"^(anthropic|openai|ollama):", "", spec or "")
+    if name.startswith("magnitude:"):
+        # `hf:<owner>/<repo>/<file>.gguf` or `local:<label>:<hash>`.
+        kind, _, rest = name.removeprefix("magnitude:").partition(":")
+        if kind == "local":
+            return rest.rsplit(":", 1)[0], ""
+        owner, _, path = rest.partition("/")
+        return re.sub(r"\.gguf$", "", path.rsplit("/", 1)[-1], flags=re.IGNORECASE), owner
     for prefix in _HF_PREFIXES:
         if name.startswith(prefix):
             parts = name[len(prefix) :].split("/")
@@ -684,6 +693,9 @@ class Gateway:
         self._thread.start()
         self.proactive_monitor.start()
         self._start_backups()
+        threading.Thread(
+            target=magnitude.engine.clean_up, name="cagentic-magnitude", daemon=True
+        ).start()
         self._start_advertising()
         return True
 
@@ -731,6 +743,8 @@ class Gateway:
             except Exception:
                 _log.warning("error shutting down gateway server", exc_info=True)
             self._server = None
+        # Only the copy this process started: it is holding a model's worth of memory.
+        magnitude.engine.stop()
 
     @property
     def running(self) -> bool:
@@ -1165,7 +1179,7 @@ class Gateway:
             return True
         # A restart would kill a model download mid-stream. Ollama keeps the
         # layers, but the user would see their progress bar silently vanish.
-        if self.pulls.active():
+        if self.pulls.active() or magnitude.engine.downloading():
             return True
         with self._actors_lock:
             actors = list(self._actors.values())
@@ -2018,9 +2032,27 @@ class Gateway:
                 }
         except (OllamaError, RuntimeError, OSError):
             local_available = False
+        ollama_names = list(facts)
+
+        for m in magnitude.engine.known_models():
+            facts[f"magnitude:{m['id']}"] = {
+                "size": m["size"],
+                "params": f"{m['params'] / 1e9:.3g}B" if m["params"] else "",
+                "quant": m["quant"],
+                "remote": False,
+                "name": m["name"],
+            }
 
         specs: dict[str, list[str]] = {
-            "local": list(dict.fromkeys([*(listed.get("ollama") or []), *facts])),
+            "local": list(dict.fromkeys([*(listed.get("ollama") or []), *ollama_names])),
+            "magnitude": list(
+                dict.fromkeys(
+                    [
+                        *(listed.get("magnitude") or []),
+                        *(f"magnitude:{m['id']}" for m in magnitude.engine.known_models()),
+                    ]
+                )
+            ),
             "openai": list(listed.get("openai") or []),
             "anthropic": list(listed.get("anthropic") or []),
         }
@@ -2028,7 +2060,7 @@ class Gateway:
         if current and not any(current in group for group in specs.values()):
             # The model in use always has a row, or the menu would show nothing ticked.
             prefix = current.split(":", 1)[0]
-            specs[prefix if prefix in ("openai", "anthropic") else "local"].insert(0, current)
+            specs[prefix if prefix in specs else "local"].insert(0, current)
 
         groups = []
         for group_id, label in _MODEL_GROUP_LABELS:
@@ -2048,7 +2080,12 @@ class Gateway:
                         else "ollama",
                         **facts.get(
                             bare,
-                            {"size": 0, "params": "", "quant": "", "remote": group_id != "local"},
+                            {
+                                "size": 0,
+                                "params": "",
+                                "quant": "",
+                                "remote": group_id in ("openai", "anthropic"),
+                            },
                         ),
                     }
                 )
@@ -2120,6 +2157,8 @@ class Gateway:
     def load_model(self, model: str) -> tuple[dict, int]:
         """Start putting a local model in memory; the page follows it in `model_memory.status`."""
         provider, name = _parse_model((model or "").strip())
+        if provider == "magnitude":
+            return {"error": "Load this model under Models > Big models."}, 400
         if provider != "ollama" or re.search(r"[:-]cloud$", name):
             return {"error": "That model runs in the cloud, so there is nothing to load."}, 400
         if not model_hub.valid_model_name(name):
@@ -2141,6 +2180,60 @@ class Gateway:
         except (OllamaError, RuntimeError) as exc:
             return {"error": str(exc)}, 502
         return self.model_memory.status(), 200
+
+    # -- Magnitude, for models bigger than the graphics card -----------------------------------
+
+    def magnitude_status(self) -> dict:
+        return {**magnitude.engine.status(), "active": self._model_spec}
+
+    def magnitude_action(self, action: str, model: str = "") -> tuple[dict, int]:
+        """One button of the Big models tab. Answers with the state the tab redraws from."""
+        engine = magnitude.engine
+        if action == "install":
+            engine.install(on_done=self._refresh_model_list)
+        elif action == "start":
+            if magnitude.executable() is None:
+                return {"error": "Magnitude isn't installed."}, 409
+            threading.Thread(target=engine.ensure, name="cagentic-magnitude", daemon=True).start()
+        elif action in ("pull", "cancel", "load", "stop", "rm"):
+            model = model.removeprefix("magnitude:")
+            if action == "rm" and f"magnitude:{model}" == self._model_spec:
+                return {"error": "That model is in use. Switch to another model first."}, 409
+            try:
+                engine.act(action, model)
+            except magnitude.MagnitudeError as exc:
+                return {"error": str(exc)}, 502
+            if action == "rm":
+                self._refresh_model_list()
+        else:
+            return {"error": "Unknown action."}, 404
+        return self.magnitude_status(), 200
+
+    def _hand_over_memory(self, before: str) -> None:
+        """Free the model just switched away from when the new one runs on the other engine.
+
+        Each engine sizes its models against the memory that is free, and neither can ask the
+        other to move over: 12 GB left loaded in Ollama would push most of a big model to the
+        SSD. Best-effort and in the background; a switch must not wait for it, or fail with it.
+        """
+        old, name = _parse_model(before or "")
+        new = _parse_model(self._model_spec)[0]
+        if {old, new} != {"ollama", "magnitude"} or self.is_busy():
+            return
+
+        def free() -> None:
+            try:
+                if old == "ollama":
+                    self.model_memory.unload(name)
+                elif magnitude.alive(magnitude.base_url()):
+                    magnitude.engine.act("stop", name)
+            except Exception:
+                _log.debug("could not free %s", before, exc_info=True)
+            if new == "magnitude":
+                # Starting it takes a while the first time, so begin before the first message.
+                magnitude.engine.ensure()
+
+        threading.Thread(target=free, name="cagentic-free-model", daemon=True).start()
 
     def delete_local_model(self, model: str) -> tuple[dict, int]:
         from .ollama_client import OllamaError
@@ -2880,9 +2973,11 @@ class Gateway:
         model = (model or "").strip()
         if not model:
             return {"model": self._model_spec}
+        before = self._model_spec
         error = self._activate_model(model)
         if error:
             return {"error": error, "model": self._model_spec}
+        self._hand_over_memory(before)
         self.config["model"] = self._model_spec
         save_error = self._persist_command_config()
         if save_error:
@@ -4148,6 +4243,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().model_catalog())
         elif path == "/api/models/recommended":
             self._json(self._gw().model_recommendations())
+        elif path == "/api/magnitude":
+            self._json(self._gw().magnitude_status())
         elif path == "/api/models/installed":
             self._json(self._gw().installed_models())
         elif path == "/api/models/loaded":
@@ -4451,6 +4548,12 @@ class _Handler(BaseHTTPRequestHandler):
             data = self._body()
             self._gw().pulls.dismiss(str(data.get("model") or ""))
             self._json({"pulls": self._gw().pulls.list()})
+            return
+        if path.startswith("/api/magnitude/"):
+            result, status = gw.magnitude_action(
+                path.rsplit("/", 1)[-1], str(self._body().get("model") or "")
+            )
+            self._json(result, status=status)
             return
         if path == "/api/models/load":
             result, status = gw.load_model(str(self._body().get("model") or ""))
