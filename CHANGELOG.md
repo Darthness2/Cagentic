@@ -4,6 +4,17 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+### Load and unload models
+
+- **Put a model in memory, or free it, with one click.** Every model on this computer
+  has a Load or Unload button in the model menu and under Models > Installed, with how
+  much memory it is using and how long it stays. "Unload all" frees everything at once.
+- Loading ahead of time makes the first reply quick. An unloaded model loads again by
+  itself when you message it.
+- A model that doesn't fit says how much memory it needs and how much is free.
+
 ## 0.6.4 — 2026-12-22
 
 ### Tune your local models

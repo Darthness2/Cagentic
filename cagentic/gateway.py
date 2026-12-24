@@ -34,7 +34,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 from . import (
@@ -42,6 +42,7 @@ from . import (
     hardware,
     inbox,
     model_hub,
+    model_memory,
     paired_devices,
     permissions,
     personal_os,
@@ -558,6 +559,7 @@ class Gateway:
             ensure_ollama=self._ensure_ollama_running,
             load_check=lambda name: _build_client(self.config, "ollama").load_check(name),
         )
+        self.model_memory = model_memory.ModelMemory(self._ollama_client)
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
         # must echo that id back when answering, so a stale/duplicate answer
@@ -1961,6 +1963,8 @@ class Gateway:
                     "params": details.get("parameter_size") or "",
                     "quant": details.get("quantization_level") or "",
                     "format": details.get("format") or "",
+                    # Listed by Ollama but run on its servers, so never in this PC's memory.
+                    "remote": bool(m.get("remote_host")),
                     "source": "huggingface"
                     if name.startswith(("hf.co/", "huggingface.co/"))
                     else "ollama",
@@ -1989,6 +1993,7 @@ class Gateway:
                     "size": int(m.get("size") or 0),
                     "params": details.get("parameter_size") or "",
                     "quant": details.get("quantization_level") or "",
+                    "remote": bool(m.get("remote_host")),
                 }
         except (OllamaError, RuntimeError, OSError):
             local_available = False
@@ -2020,7 +2025,10 @@ class Gateway:
                         else group_id
                         if group_id != "local"
                         else "ollama",
-                        **facts.get(bare, {"size": 0, "params": "", "quant": ""}),
+                        **facts.get(
+                            bare,
+                            {"size": 0, "params": "", "quant": "", "remote": group_id != "local"},
+                        ),
                     }
                 )
             if rows:
@@ -2066,6 +2074,39 @@ class Gateway:
         except ValueError as exc:
             return {"error": str(exc)}, 400
         return {"pull": entry, "pulls": self.pulls.list()}, 200
+
+    def _ollama_client(self) -> Any:
+        """The chat's own client when it is on Ollama, so a load uses the exact options the next
+        message will (a context length given on the command line isn't in the config)."""
+        from .ollama_client import OllamaClient
+
+        client = self.engine.client
+        return client if isinstance(client, OllamaClient) else _build_client(self.config, "ollama")
+
+    def load_model(self, model: str) -> tuple[dict, int]:
+        """Start putting a local model in memory; the page follows it in `model_memory.status`."""
+        provider, name = _parse_model((model or "").strip())
+        if provider != "ollama" or re.search(r"[:-]cloud$", name):
+            return {"error": "That model runs in the cloud, so there is nothing to load."}, 400
+        if not model_hub.valid_model_name(name):
+            return {"error": "That isn't a valid model name."}, 400
+        self.model_memory.load(name)
+        return self.model_memory.status(), 200
+
+    def unload_model(self, model: str, everything: bool = False) -> tuple[dict, int]:
+        from .ollama_client import OllamaError
+
+        provider, name = _parse_model((model or "").strip())
+        if not everything and (provider != "ollama" or not model_hub.valid_model_name(name)):
+            return {"error": "That isn't a model on this computer."}, 400
+        try:
+            if everything:
+                self.model_memory.unload_all()
+            else:
+                self.model_memory.unload(name)
+        except (OllamaError, RuntimeError) as exc:
+            return {"error": str(exc)}, 502
+        return self.model_memory.status(), 200
 
     def delete_local_model(self, model: str) -> tuple[dict, int]:
         from .ollama_client import OllamaError
@@ -4070,6 +4111,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().model_recommendations())
         elif path == "/api/models/installed":
             self._json(self._gw().installed_models())
+        elif path == "/api/models/loaded":
+            self._json(self._gw().model_memory.status())
         elif path == "/api/models/pulls":
             self._json({"pulls": self._gw().pulls.list()})
         elif path == "/api/models/library":
@@ -4361,6 +4404,17 @@ class _Handler(BaseHTTPRequestHandler):
             data = self._body()
             self._gw().pulls.dismiss(str(data.get("model") or ""))
             self._json({"pulls": self._gw().pulls.list()})
+            return
+        if path == "/api/models/load":
+            result, status = gw.load_model(str(self._body().get("model") or ""))
+            self._json(result, status=status)
+            return
+        if path == "/api/models/unload":
+            data = self._body()
+            result, status = gw.unload_model(
+                str(data.get("model") or ""), everything=data.get("all") is True
+            )
+            self._json(result, status=status)
             return
         if path == "/api/models/delete":
             data = self._body()

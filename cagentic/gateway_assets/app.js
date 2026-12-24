@@ -3281,6 +3281,88 @@ async function loadModelCatalog(){
     if(!$('#modelMenu').classList.contains('hidden')) renderModelMenu();
   }catch(e){}
 }
+// -- what is in memory --
+// Ollama keeps a model in memory to answer quickly and frees it when it likes, so the gateway is
+// asked again while anything on screen shows it, and every second while one is on its way in or
+// out. Rows are painted in place: redrawing them would drop keyboard focus from the button just
+// pressed and reset the marked row.
+const mem={available:false,unified:false,rows:new Map(),timer:0,seq:0};
+function memRow(name){ return mem.rows.get(mbKey(String(name||'').replace(/^ollama:/,''))); }
+function memPending(){ return [...mem.rows.values()].some(r=>r.state==='loading'||r.state==='unloading'); }
+function memWatched(){
+  return !$('#modelMenu').classList.contains('hidden')||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed');
+}
+function memLabel(name){ return modelShortName(String(name).replace(/^ollama:/,'')).replace(/^(hf\.co|huggingface\.co)\//,''); }
+function memApply(r){
+  if(!r||!Array.isArray(r.models)) return;
+  const before=mem.rows;
+  mem.available=!!r.available; mem.unified=!!r.unified;
+  mem.rows=new Map(r.models.map(m=>[mbKey(m.name),m]));
+  for(const [key,was] of before){
+    const now=mem.rows.get(key);
+    if(was.state==='loading'&&now&&now.state==='loaded') mbToast(memLabel(was.name)+' is loaded and ready');
+    else if(was.state==='loading'&&now&&now.state==='error') mbToast(now.error||'The model could not be loaded.',true);
+    else if(was.state==='unloading'&&!now&&r.available) mbToast(memLabel(was.name)+' unloaded');
+  }
+  memPaint();
+}
+function memDetail(row){
+  if(!row) return '';
+  if(row.state==='loading') return 'Loading into memory…';
+  if(row.state==='unloading') return 'Freeing its memory…';
+  if(row.state==='error') return 'Couldn’t load. '+(row.error||'');
+  if(row.state!=='loaded') return '';
+  const min=row.expires_in==null?0:Math.max(1,Math.round(row.expires_in/60));
+  return ['In memory',mmSize(row.size),
+    row.cpu_percent>0&&!mem.unified?row.cpu_percent+'% on CPU':'',
+    min?(min>=90?Math.round(min/60)+' h':min+' min')+' left':''].filter(Boolean).join(' · ');
+}
+function memPaint(){
+  document.querySelectorAll('[data-mem]').forEach(b=>{
+    const row=memRow(b.dataset.mem), state=row?row.state:'', name=memLabel(b.dataset.mem);
+    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':'Load';
+    b.classList.toggle('hidden',!mem.available);
+    b.classList.toggle('is-in',!!state&&state!=='error');
+    // aria-disabled, not disabled: a disabled button loses the keyboard focus it was pressed with.
+    b.setAttribute('aria-disabled',state==='unloading'?'true':'false');
+    b.setAttribute('aria-label',text+' '+name);
+    b.title=state==='loaded'?'Free the memory this model is using. It loads again when you message it.'
+      :state==='loading'?'Stop loading this model':state==='unloading'?'':'Put this model in memory now, so its first reply is quick';
+    if(b.textContent!==text) b.textContent=text;
+  });
+  document.querySelectorAll('[data-mem-detail]').forEach(el=>{
+    const row=mem.available?memRow(el.dataset.memDetail):null, text=memDetail(row);
+    el.textContent=text; el.title=text; el.classList.toggle('hidden',!text);
+    el.classList.toggle('is-bad',!!row&&row.state==='error');
+    el.classList.toggle('is-in',!!row&&row.state==='loaded');
+  });
+  const inside=[...mem.rows.values()].filter(r=>r.state==='loaded'), total=inside.reduce((a,r)=>a+r.size,0);
+  document.querySelectorAll('[data-mem-total]').forEach(el=>{
+    el.classList.toggle('hidden',!inside.length);
+    if(inside.length) el.querySelector('span').textContent=inside.length+(inside.length===1?' model':' models')+' in memory'+(total?' · '+mmSize(total):'');
+  });
+}
+async function memPoll(){
+  clearTimeout(mem.timer); const seq=++mem.seq;
+  // An older gateway has no such route, and Ollama can stop: either way the buttons just go.
+  try{ const r=await api('/api/models/loaded'); if(seq===mem.seq) memApply(r); }
+  catch(e){ if(seq===mem.seq){ mem.available=false; memPaint(); } }
+  if(seq===mem.seq&&(memPending()||memWatched())) mem.timer=setTimeout(memPoll,memPending()?1000:4000);
+}
+async function memAct(path,body){
+  clearTimeout(mem.timer); ++mem.seq;
+  try{ memApply(await api(path,body)); }
+  catch(e){ mbToast(e.message||'That didn’t work. Check that Ollama is running.',true); }
+  memPoll();
+}
+// One listener for every Load and Unload button, in the menu and in the Models dialog.
+document.addEventListener('click',e=>{
+  const b=e.target.closest&&e.target.closest('[data-mem],[data-mem-all]'); if(!b) return;
+  if(b.hasAttribute('data-mem-all')){ memAct('/api/models/unload',{all:true}); return; }
+  if(b.getAttribute('aria-disabled')==='true') return;
+  const row=memRow(b.dataset.mem), inside=!!row&&(row.state==='loaded'||row.state==='loading');
+  memAct(inside?'/api/models/unload':'/api/models/load',{model:b.dataset.mem.replace(/^ollama:/,'')});
+},true);
 function modelMenuFilter(catalog,query){
   const terms=(query||'').trim().toLowerCase().split(/\s+/).filter(Boolean);
   if(!terms.length) return catalog.groups;
@@ -3307,17 +3389,21 @@ function renderModelMenu(){
       const on=m.spec===active;
       const sub=[m.owner,m.source==='huggingface'?'Hugging Face':''].filter(Boolean).join(' · ');
       const meta=[m.params,m.quant,mmSize(m.size)].filter(Boolean).join(' · ');
-      html+='<button class="mm-item'+(on?' active':'')+'" type="button" role="option" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(m.spec)+'">'+
+      const local=g.id==='local'&&!m.remote;
+      html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+'" type="button" role="option" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(m.spec)+'">'+
         '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
-        '<span class="mm-text"><span class="mm-name">'+esc(m.name)+'</span>'+(sub?'<span class="mm-sub">'+esc(sub)+'</span>':'')+'</span>'+
-        (meta?'<span class="mm-meta">'+esc(meta)+'</span>':'')+'</button>';
+        '<span class="mm-text"><span class="mm-name">'+esc(m.name)+'</span>'+(sub?'<span class="mm-sub">'+esc(sub)+'</span>':'')+
+        (local?'<span class="mm-sub mem-detail hidden" data-mem-detail="'+esc(m.spec)+'"></span>':'')+'</span>'+
+        (meta?'<span class="mm-meta">'+esc(meta)+'</span>':'')+'</button>'+
+        (local?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
       n++;
     });
   });
   if(!n) html+='<div class="mm-empty">'+(query.trim()?'No models match “'+esc(query.trim())+'”.':'No models yet. Download one, or add a provider.')+'</div>';
   list.innerHTML=html;
   mm.rows=[...list.querySelectorAll('.mm-item')];
-  mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
+  mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.parentElement.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
+  memPaint();
   const current=mm.rows.findIndex(it=>it.dataset.m===active);
   modelMenuMark(query.trim()||current<0?0:current,true);
   stSetRadio($('#mmEffort'),catalog.effort||state.settings.effort||'');
@@ -3327,7 +3413,7 @@ function modelMenuMark(i,scroll){
   mm.at=(i+mm.rows.length)%mm.rows.length;
   // Not `cursor`: that class is the streaming caret (.cursor > :last-child::after)
   // and drew a stray block on the highlighted row.
-  mm.rows.forEach((it,k)=>it.classList.toggle('is-marked',k===mm.at));
+  mm.rows.forEach((it,k)=>{ it.classList.toggle('is-marked',k===mm.at); it.parentElement.classList.toggle('is-marked',k===mm.at); });
   $('#mmSearch').setAttribute('aria-activedescendant',mm.rows[mm.at].id);
   if(scroll) mm.rows[mm.at].scrollIntoView({block:'nearest'});
 }
@@ -3358,7 +3444,7 @@ function toggleModelMenu(){
   menu.classList.remove('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','true');
   renderModelMenu();
-  loadModelCatalog();
+  loadModelCatalog(); memPoll();
   requestAnimationFrame(()=>$('#mmSearch').focus());
 }
 function closeModelMenu(){
@@ -4896,7 +4982,7 @@ function openModels(tab){
   mbSelectTab(mb.tab,{focus:false});
   if(mb.tab==='recommended') requestAnimationFrame(()=>$('#mbTabRec').focus());
   mbRefreshInstalled();
-  mbPoll();
+  mbPoll(); memPoll();
 }
 function closeModels(){ closeDialog('#modelsModal'); }
 function mbSelectTab(tab,{focus=true}={}){
@@ -4914,7 +5000,7 @@ function mbSelectTab(tab,{focus=true}={}){
   if(tab==='recommended') mbLoadRecommended();
   else if(tab==='hf') mbSearchHf();
   else if(tab==='library') mbSearchLibrary();
-  else mbRenderInstalled();
+  else { mbRenderInstalled(); memPoll(); }
   if(focus&&tab!=='recommended') search.focus();
 }
 function mbSkeleton(n){
@@ -5186,17 +5272,19 @@ function mbRenderInstalled(){
     return;
   }
   const total=mb.installed.reduce((a,m)=>a+(m.size||0),0);
-  list.innerHTML='<div class="mb-installed-summary">'+mb.installed.length+' model'+(mb.installed.length===1?'':'s')+' · '+esc(mbBytes(total))+' on disk</div>'+rows.map(m=>{
+  list.innerHTML='<div class="mb-installed-summary">'+mb.installed.length+' model'+(mb.installed.length===1?'':'s')+' · '+esc(mbBytes(total))+' on disk'+
+    '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+rows.map(m=>{
     const active=mbKey(state.settings.model)===mbKey(m.name);
     const meta=[m.params,m.quant,mbBytes(m.size),m.modified?'added '+mbAgo(m.modified):''].filter(Boolean).join(' · ');
     const label=m.name.replace(/^(hf\.co|huggingface\.co)\//,'');
     return '<div class="mb-row mb-installed'+(active?' active':'')+'">'+mbAvatar(label)+
       '<span class="mb-row-main"><span class="mb-row-title">'+esc(label)+'</span><span class="mb-row-sub">'+esc(meta)+'</span>'+
+      (m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
       '<span class="mb-caps"><span class="mb-cap">'+(m.source==='huggingface'?'Hugging Face':'Ollama')+'</span>'+(m.family?'<span class="mb-cap">'+esc(m.family)+'</span>':'')+'</span></span>'+
-      '<span class="mb-row-actions">'+(active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':'<button class="mb-btn" type="button" data-use="'+esc(m.name)+'">Use</button>')+
+      '<span class="mb-row-actions">'+(m.remote?'':'<button class="mb-btn hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+(active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':'<button class="mb-btn" type="button" data-use="'+esc(m.name)+'">Use</button>')+
       '<button class="icon-btn mb-del" type="button" data-delete="'+esc(m.name)+'" aria-label="Delete '+esc(label)+'" title="Delete"'+(active?' disabled':'')+'><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button></span></div>';
   }).join('');
-  mbBindActions(list);
+  mbBindActions(list); memPaint();
 }
 function mbRerender(){
   if($('#modelsModal').classList.contains('hidden')) return;
