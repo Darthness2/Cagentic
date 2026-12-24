@@ -5149,6 +5149,7 @@ function mbBack(){
 // `primary` is for the one row a list recommends; every other Download is an
 // outline, so a list of sizes is not a wall of solid buttons. `fit` travels
 // with the button so a model marked "Too big" asks before it downloads.
+function mbCantRun(why){ return '<span class="mb-state-pill" title="'+esc(why)+'">Can’t run</span>'; }
 function mbActionButton(model,label,opts={}){
   const pull=mbPull(model);
   if(pull&&pull.state==='running'){
@@ -5156,14 +5157,22 @@ function mbActionButton(model,label,opts={}){
     return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(model)+'"><i style="width:'+pct+'%"></i><b>'+(pull.total?pct+'%':'Starting')+'</b></span>';
   }
   if(mbInstalledSet().has(mbKey(model))){
+    const broken=mb.installed.find(m=>mbKey(m.name)===mbKey(model)&&m.unsupported);
+    if(broken&&mbKey(state.settings.model)!==mbKey(model)) return mbCantRun(broken.unsupported);
     const active=mbKey(state.settings.model)===mbKey(model);
     return active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>'
       :'<button class="mb-btn" type="button" data-use="'+esc(model)+'">Use</button>';
   }
-  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+'><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
+  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+'><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
 function mbBindActions(root){
   root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>{
+    if(b.dataset.blocked!==undefined){
+      showConfirm('Your Ollama can’t run this kind of model, so it won’t start until Ollama adds support for it.',
+        ()=>mbStartPull(b.dataset.pull,b.dataset.label,true),
+        {title:'Download '+(b.dataset.label||b.dataset.pull)+' anyway?',ok:'Download anyway',danger:false});
+      return;
+    }
     if(b.dataset.fit!=='no'){ mbStartPull(b.dataset.pull,b.dataset.label); return; }
     showConfirm('It needs more memory than this computer has, so it may not load, or will run very slowly.',
       ()=>mbStartPull(b.dataset.pull,b.dataset.label),
@@ -5178,14 +5187,15 @@ function mbRenderQuants(repo){
     box.innerHTML=mbEmpty('i-cube','No downloadable GGUF files','This repository doesn’t have a GGUF file Ollama can pull.'); return;
   }
   const name=repo.split('/').pop();
-  box.innerHTML=info.quants.map(q=>{
-    const rec=q.model===info.recommended;
+  box.innerHTML=(info.unsupported?'<div class="mb-callout warn"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+esc(info.unsupported)+'</span></div>':'')+info.quants.map(q=>{
+    // Recommending a file of a model that can't start here would contradict the notice above it.
+    const rec=q.model===info.recommended&&!info.unsupported;
     return '<div class="mb-quant'+(rec?' recommended':'')+'">'+
-      '<span class="mb-quant-name"><code>'+esc(q.label)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+(q.split?'<span class="mb-cap" title="Split across '+q.files.length+' files">Split</span>':'')+'</span>'+
-      '<span class="mb-quant-size">'+mbFit(q.fit,true)+esc(mbBytes(q.size))+'</span>'+
-      // Ollama refuses split GGUFs from Hugging Face, so a Download button there
-      // only leads to a failed row in Downloads.
-      '<span class="mb-quant-action">'+(q.split&&!mbInstalledSet().has(mbKey(q.model))?'<span class="mb-state-pill" title="Ollama can’t download a model that is split across several files.">Can’t download</span>':mbActionButton(q.model,name+' '+q.label,{primary:rec,fit:q.fit}))+'</span></div>';
+      '<span class="mb-quant-name"><code>'+esc(q.label)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+(q.split?'<span class="mb-cap" title="Stored in several files. Cagentic downloads them all.">'+q.files.length+' files</span>':'')+'</span>'+
+      '<span class="mb-quant-size">'+(info.unsupported?'':mbFit(q.fit,true))+esc(mbBytes(q.size))+'</span>'+
+      // Files that share a label but aren't the parts of one model: a Download button
+      // there only leads to a failed row in Downloads.
+      '<span class="mb-quant-action">'+(q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))?'<span class="mb-state-pill" title="These files don’t add up to one model, so there is nothing to download.">Can’t download</span>':mbActionButton(q.model,name+' '+q.label,{primary:rec,fit:q.fit,blocked:!!info.unsupported}))+'</span></div>';
   }).join('')+(info.vision?'<p class="mb-footnote"><svg class="ico sm" aria-hidden="true"><use href="#i-eye"/></svg>Includes a vision projector, so this model can read images.</p>':'');
   mbBindActions(box);
 }
@@ -5288,9 +5298,9 @@ function mbRenderInstalled(){
     const label=m.name.replace(/^(hf\.co|huggingface\.co)\//,'');
     return '<div class="mb-row mb-installed'+(active?' active':'')+'">'+mbAvatar(label)+
       '<span class="mb-row-main"><span class="mb-row-title">'+esc(label)+'</span><span class="mb-row-sub">'+esc(meta)+'</span>'+
-      (m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
+      (m.unsupported?'<span class="mb-row-why">'+esc(m.unsupported)+'</span>':m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
       '<span class="mb-caps"><span class="mb-cap">'+(m.source==='huggingface'?'Hugging Face':'Ollama')+'</span>'+(m.family?'<span class="mb-cap">'+esc(m.family)+'</span>':'')+'</span></span>'+
-      '<span class="mb-row-actions">'+(m.remote?'':'<button class="mb-btn hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+(active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':'<button class="mb-btn" type="button" data-use="'+esc(m.name)+'">Use</button>')+
+      '<span class="mb-row-actions">'+(m.remote||m.unsupported?'':'<button class="mb-btn hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+(m.unsupported&&!active?mbCantRun(m.unsupported):active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':'<button class="mb-btn" type="button" data-use="'+esc(m.name)+'">Use</button>')+
       '<button class="icon-btn mb-del" type="button" data-delete="'+esc(m.name)+'" aria-label="Delete '+esc(label)+'" title="Delete"'+(active?' disabled':'')+'><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button></span></div>';
   }).join('');
   mbBindActions(list); memPaint();
@@ -5304,10 +5314,10 @@ function mbRerender(){
 }
 
 // -- actions --
-async function mbStartPull(model,label){
+async function mbStartPull(model,label,anyway){
   mb.lastDone.delete(model);
   try{
-    const r=await api('/api/models/pull',{model,label});
+    const r=await api('/api/models/pull',{model,label,anyway:!!anyway});
     mb.pulls=r.pulls||mb.pulls; mb.shape=null; mbRenderDownloads(); mbRerender(); mbPoll();
   }catch(e){ mbToast(e.message||'The download could not start.',true); }
 }
@@ -5409,7 +5419,7 @@ function mbRenderDownloads(){
       '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
     else if(p.state==='done') action=(mbKey(state.settings.model)===mbKey(p.model)?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':'<button class="mb-btn primary" type="button" data-use="'+esc(p.model)+'">Use now</button>')+
       '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    else action=(p.state==='error'||p.state==='cancelled'?'<button class="mb-btn" type="button" data-pull="'+esc(p.model)+'" data-label="'+esc(p.label||'')+'">'+(p.state==='error'?'Retry':'Resume')+'</button>':'')+
+    else action=(p.state==='error'||p.state==='cancelled'?'<button class="mb-btn" type="button" data-pull="'+esc(p.model)+'" data-label="'+esc(p.label||'')+'"'+(p.blocked?' data-blocked':'')+'>'+(p.blocked?'Download anyway':p.state==='error'?'Retry':'Download')+'</button>':'')+
       '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
     return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
       '<span class="mb-dl-meta">'+esc(p.state==='error'?(p.error||p.status):(p.warning||p.status))+(running&&sizes?' · '+esc(sizes):'')+'</span>'+

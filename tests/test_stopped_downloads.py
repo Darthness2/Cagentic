@@ -1,0 +1,221 @@
+"""A stopped download leaves no half model on the computer.
+
+Mete, Dec 2026: "make sure that cancelling downloads and just overall when a download is
+stopped the half model doesnt stay on the pc".
+"""
+
+import json
+import threading
+import time
+
+import pytest
+
+from cagentic import model_hub, pull_cleanup, storage
+
+NEW, OLD, OTHER = "a" * 64, "b" * 64, "c" * 64
+MODEL = "hf.co/a/b:Q4"
+
+
+@pytest.fixture
+def blobs(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setattr(pull_cleanup, "SETTLE", 0.02)
+    monkeypatch.setattr(pull_cleanup.pull_repair, "_model_dirs", lambda: [])
+    folder = tmp_path / "models" / "blobs"
+    folder.mkdir(parents=True)
+    (folder.parent / "manifests").mkdir()
+    (folder / f"sha256-{OLD}").write_bytes(b"installed long ago")
+    return folder
+
+
+class _Ollama:
+    """Writes the files a real one writes while it downloads."""
+
+    host = "http://127.0.0.1:11434"
+
+    def __init__(self, blobs, digest=NEW, end=None):
+        self.blobs, self.digest, self.end = blobs, digest, end
+        self.started = threading.Event()
+
+    def models_folder(self):
+        return self.blobs.parent
+
+    def pull_stream(self, model):
+        yield {"status": "pulling", "digest": f"sha256:{OLD}", "total": 5, "completed": 5}
+        yield {"status": "pulling", "digest": f"sha256:{self.digest}", "total": 9, "completed": 0}
+        _half(self.blobs, self.digest)
+        self.started.set()
+        while self.end is None:
+            time.sleep(0.005)
+            yield {"status": "pulling", "digest": f"sha256:{self.digest}", "total": 9}
+        yield self.end
+
+
+def _half(blobs, digest):
+    (blobs / f"sha256-{digest}-partial").write_bytes(b"half")
+    (blobs / f"sha256-{digest}-partial-0").write_text("{}")
+
+
+def _names(blobs):
+    return sorted(p.name.replace("sha256-", "")[:1] + p.name[71:] for p in blobs.iterdir())
+
+
+def _manager(ollama, **kw):
+    manager = model_hub.PullManager(
+        lambda: ollama,
+        retry_delays=(),
+        track=lambda name: pull_cleanup.Unfinished(ollama, name),
+        **kw,
+    )
+    manager.CLEANUP_DELAYS = (0.05, 0.05, 0.05)
+    return manager
+
+
+def _until(check):
+    deadline = time.time() + 5
+    while not check() and time.time() < deadline:
+        time.sleep(0.01)
+    assert check()
+
+
+def test_cancelling_removes_the_half_model_and_says_so(blobs):
+    ollama = _Ollama(blobs)
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    assert ollama.started.wait(5)
+    assert len(_names(blobs)) == 3
+    manager.cancel(MODEL)
+    _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
+    assert _names(blobs) == ["b"]  # what was there before stays
+    assert storage.list_values("unfinished_downloads") == []
+
+
+def test_a_download_that_fails_for_good_is_removed(blobs):
+    manager = _manager(_Ollama(blobs, end={"error": "no space left on device"}))
+    manager.start(MODEL)
+    _until(lambda: not manager.active())
+    assert "a retry starts over" in manager.list()[0]["error"]
+    assert _names(blobs) == ["b"]
+
+
+def test_a_finished_download_stays(blobs):
+    manager = _manager(_Ollama(blobs, end={"status": "success"}))
+    manager.start(MODEL)
+    _until(lambda: not manager.active())
+    assert manager.clear_interrupted() == 0 and len(_names(blobs)) == 3
+
+
+def test_a_download_cut_off_by_a_quit_is_removed_at_the_next_start(blobs):
+    stream = _Ollama(blobs)
+    seen = pull_cleanup.Unfinished(stream, MODEL)
+    seen.saw(f"sha256:{OLD}")
+    seen.saw(f"sha256:{NEW}")
+    _half(blobs, NEW)
+    _half(blobs, OTHER)  # someone else's, from a terminal
+    manager = _manager(stream)  # the app again
+    assert manager.clear_interrupted() == 1
+    assert _names(blobs) == ["b", "c-partial", "c-partial-0"]
+
+
+def test_a_complete_file_goes_too_unless_an_installed_model_uses_it(blobs):
+    def leave(digest):
+        seen = pull_cleanup.Unfinished(_Ollama(blobs), MODEL)
+        seen.saw(f"sha256:{digest}")
+        (blobs / f"sha256-{digest}").write_bytes(b"weights")
+        return seen
+
+    # A config names the files as well, without the model being installed.
+    (blobs / f"sha256-{'d' * 64}").write_text(json.dumps({"rootfs": {"diff_ids": [NEW]}}))
+    assert leave(NEW).discard() and _names(blobs) == ["b", "d"]
+
+    manifest = {"layers": [{"digest": f"sha256:{NEW}"}]}
+    (blobs.parent / "manifests" / "latest").write_text(json.dumps(manifest))
+    assert leave(NEW).discard() and _names(blobs) == ["a", "b", "d"]
+
+    # Newer Ollamas keep manifests among the files.
+    manifest = {"layers": [{"digest": f"sha256:{OTHER}"}]}
+    (blobs / f"sha256-{'e' * 64}").write_text(json.dumps(manifest))
+    assert leave(OTHER).discard() and "c" in _names(blobs)
+
+
+def test_a_file_that_is_still_being_written_is_left_alone(blobs, monkeypatch):
+    seen = pull_cleanup.Unfinished(_Ollama(blobs), MODEL)
+    seen.saw(f"sha256:{NEW}")
+    _half(blobs, NEW)
+    data = blobs / f"sha256-{NEW}-partial"
+
+    def a_terminal_goes_on(_seconds):
+        import os
+
+        os.utime(data, (1, 1))
+
+    monkeypatch.setattr(pull_cleanup.time, "sleep", a_terminal_goes_on)
+    assert not seen.discard() and data.exists()
+    monkeypatch.setattr(pull_cleanup.time, "sleep", lambda _s: None)
+    assert pull_cleanup.clear_interrupted() == 1 and not data.exists()
+
+
+def test_what_cannot_be_deleted_keeps_its_notes_and_is_tried_again(blobs, monkeypatch):
+    # Windows refuses to delete a file Ollama still has open.
+    real, refused = pull_cleanup.Path.unlink, []
+
+    def unlink(path, missing_ok=False):
+        if path.name.endswith("-partial") and len(refused) < 2:
+            refused.append(path)
+            raise PermissionError("in use")
+        real(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(pull_cleanup.Path, "unlink", unlink)
+    ollama = _Ollama(blobs)
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    assert ollama.started.wait(5)
+    manager.cancel(MODEL)
+    _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
+    assert len(refused) == 2 and _names(blobs) == ["b"]
+
+
+def test_a_file_another_download_needs_stays(blobs):
+    one, two = _Ollama(blobs), _Ollama(blobs)
+    clients = {MODEL: one, "qwen3:8b": two}
+    manager = model_hub.PullManager(
+        lambda: two if two.started.is_set() or one.started.is_set() else one,
+        retry_delays=(),
+        track=lambda name: pull_cleanup.Unfinished(clients[name], name),
+    )
+    manager.CLEANUP_DELAYS = ()
+    manager.start(MODEL)
+    assert one.started.wait(5)
+    manager.start("qwen3:8b")
+    assert two.started.wait(5)
+    manager.cancel(MODEL)
+    _until(lambda: MODEL not in manager._tracked)
+    assert f"sha256-{NEW}-partial" in {p.name for p in blobs.iterdir()}
+    manager.cancel("qwen3:8b")
+    _until(lambda: _names(blobs) == ["b"])
+
+
+def test_starting_again_right_after_a_cancel_is_not_undone(blobs):
+    ollama = _Ollama(blobs)
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    assert ollama.started.wait(5)
+    manager.cancel(MODEL)
+    ollama.end = {"status": "success"}
+    manager.start(MODEL)
+    _until(lambda: not manager.active())
+    time.sleep(0.2)
+    assert manager.list()[0]["state"] == "done"
+    assert storage.list_values("unfinished_downloads") == []
+
+
+def test_an_ollama_on_another_computer_is_left_alone(blobs):
+    ollama = _Ollama(blobs)
+    ollama.host = "http://192.168.1.5:11434"
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    assert ollama.started.wait(5)
+    manager.cancel(MODEL)
+    time.sleep(0.2)
+    assert manager.list()[0]["status"] == "Cancelled"  # no claim about its files
+    assert len(_names(blobs)) == 3

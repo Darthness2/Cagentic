@@ -2689,6 +2689,7 @@ div.mb-row { cursor: default; }
 .mb-btn .ico { width: 14px; height: 14px; }
 .mb-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .mb-state-pill { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: var(--r-pill); font: 500 var(--fs-xs) var(--ui); white-space: nowrap; }
+.mb-row-why { font: 400 var(--fs-xs)/1.5 var(--ui); color: var(--text-dim); white-space: normal; max-width: 70ch; }
 .mb-state-pill.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
 .mb-state-pill .ico { width: 13px; height: 13px; }
 .mb-inline-progress {
