@@ -4,6 +4,20 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+### Models bigger than your graphics card
+
+- **A second local engine, Magnitude, for very large models.** Models > Big models installs
+  it with one click, then suggests models that suit this computer, with Magnitude's estimated
+  speed and how much sits on the graphics card, in memory and on the SSD. It is free and
+  open source (Apache 2.0).
+- **Its models work like any other.** They appear in the model menu in their own group, and
+  chat, reasoning and tools work as usual. Everything else stays on Ollama.
+- Cagentic starts Magnitude when you use it and closes it when you quit. Switching between the
+  two engines frees the memory of the model you left.
+- Pictures can't be sent to Magnitude's models yet.
+
 ## 0.6.5 — 2026-12-23
 
 ### Load and unload models

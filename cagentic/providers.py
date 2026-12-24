@@ -50,10 +50,10 @@ def parse_model(model_str: str) -> tuple[str, str]:
 
     Plain model names (no colon, or starting with http) are treated as Ollama.
     Ollama model tags like 'llama3:8b' are also handled — only known provider
-    prefixes (ollama, openai, anthropic) are split off; everything else is
+    prefixes (ollama, magnitude, openai, anthropic) are split off; everything else is
     treated as an Ollama model name.
     """
-    _KNOWN_PROVIDERS = {"ollama", "openai", "anthropic"}
+    _KNOWN_PROVIDERS = {"ollama", "magnitude", "openai", "anthropic"}
     if ":" in model_str and not model_str.startswith("http"):
         provider, _, name = model_str.partition(":")
         if provider.lower() in _KNOWN_PROVIDERS:
@@ -160,6 +160,11 @@ def context_window_for(model_spec: str, cfg: dict, default: int = 8192) -> int:
         # allocate, not whatever the weights theoretically support.
         return _integer(cfg, "ollama.num_ctx", default, positive=True)
 
+    if provider == "magnitude":
+        from .magnitude_client import known_context
+
+        return known_context(name)
+
     lowered = name.lower()
     best: tuple[int, int] | None = None  # (prefix length, window)
     for prefix, window in _CONTEXT_WINDOWS:
@@ -200,7 +205,7 @@ CACHE_WRITE_RATE = 1.25
 def price_for(model_spec: str, cfg: dict) -> tuple[float, float] | None:
     """USD per million (input, output) tokens, or None when unknown.
 
-    Ollama is local and therefore free — an explicit (0, 0) rather than None,
+    Ollama and Magnitude are local and therefore free — an explicit (0, 0) rather than None,
     so `/cost` can say "$0.00" instead of "unknown" for a local model.
     """
     if not isinstance(model_spec, str) or not model_spec.strip():
@@ -224,7 +229,7 @@ def price_for(model_spec: str, cfg: dict) -> tuple[float, float] | None:
         _log.warning("ignoring malformed pricing override for %s: %r", model_spec, override)
 
     provider, name = parse_model(model_spec)
-    if provider == "ollama":
+    if provider in ("ollama", "magnitude"):
         return (0.0, 0.0)
 
     lowered = name.lower()
@@ -335,7 +340,21 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             think=tuning.read(cfg, "think"),
         )
 
-    raise RuntimeError(f"Unknown provider '{provider}'. Supported: ollama, openai, anthropic.")
+    if provider == "magnitude":
+        from . import magnitude, tuning
+        from .magnitude_client import MagnitudeClient
+
+        return MagnitudeClient(
+            magnitude.base_url(),
+            read_timeout=_positive_float(cfg, "ollama.read_timeout", 1800.0),
+            num_predict=_integer(cfg, "ollama.num_predict", -1),
+            think=tuning.read(cfg, "think"),
+            ensure=magnitude.engine.ensure,
+        )
+
+    raise RuntimeError(
+        f"Unknown provider '{provider}'. Supported: ollama, magnitude, openai, anthropic."
+    )
 
 
 _MODEL_CACHE: dict[str, list[str]] = {}
@@ -366,6 +385,16 @@ def list_all_models(
         result["ollama"] = client.list_models()
     except Exception:
         result["ollama"] = []
+
+    # Magnitude: listed when it is running, never started for a listing. What it had when it
+    # last ran stands in otherwise, because choosing one of those is what starts it.
+    from . import magnitude
+
+    if magnitude.executable() is not None:
+        try:
+            result["magnitude"] = build_client(cfg, "magnitude").list_models()
+        except Exception:
+            result["magnitude"] = [f"magnitude:{m['id']}" for m in magnitude.engine.known_models()]
 
     # OpenAI
     if os.environ.get("OPENAI_API_KEY") or _config.get_value(cfg, "providers.openai.api_key"):
