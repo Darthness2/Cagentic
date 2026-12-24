@@ -467,8 +467,12 @@ def test_load_check_really_loads_the_model(monkeypatch):
     monkeypatch.setattr(
         "cagentic.ollama_client.requests.post", lambda *a, **k: sent.update(k["json"]) or _Resp()
     )
-    OllamaClient().load_check("m")
-    assert sent["prompt"] == "" and sent["keep_alive"] not in (0, "0", "0s")
+    client = OllamaClient()
+    client.keep_alive, client.num_ctx = "30m", 32768
+    client.load_check("m")
+    assert sent["prompt"] == "" and sent["keep_alive"] == "1s"
+    # The context a chat uses, not Ollama's own default, which a large model may not fit.
+    assert sent["options"]["num_ctx"] == 32768
 
 
 def test_load_check_reports_only_load_failures(monkeypatch):

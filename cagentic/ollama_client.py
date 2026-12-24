@@ -507,12 +507,21 @@ class OllamaClient:
 
         An empty prompt with `keep_alive: 0` is Ollama's "unload this", answered at once
         without loading anything, so for a while this check passed every model. One
-        second is the shortest stay that is still a load.
+        second is the shortest stay that is still a load. It carries the options a chat
+        does: without them Ollama used its own context length (262,144 on Mete-PC against
+        the app's 32,768), and a large model could fail here that chats run fine.
         """
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": "",
+            "keep_alive": "1s",
+            "stream": False,
+        }
+        self._apply_keep_alive(payload)
         try:
             r = requests.post(
                 f"{self.host}/api/generate",
-                json={"model": model, "prompt": "", "keep_alive": "1s", "stream": False},
+                json=payload,
                 timeout=(self.connect_timeout, 600.0),
             )
         except requests.RequestException:
