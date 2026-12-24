@@ -16,6 +16,7 @@ and an `error` kept briefly so that every client polling gets to see it.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -40,8 +41,10 @@ def model_key(name: str) -> str:
 
 
 def _expires_in(raw: Any) -> int | None:
+    # Go writes up to nine fraction digits, and Python 3.10 reads only three or six.
+    text = re.sub(r"\.\d+", "", str(raw)).replace("Z", "+00:00")
     try:
-        when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        when = datetime.fromisoformat(text)
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
         left = (when - datetime.now(timezone.utc)).total_seconds()

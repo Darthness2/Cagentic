@@ -132,6 +132,13 @@ def test_how_long_a_model_stays(ends, expected) -> None:
     assert ModelMemory(lambda: fake).status()["models"][0]["expires_in"] == expected
 
 
+def test_ollamas_nanosecond_times_are_read_on_every_python() -> None:
+    fake = FakeOllama()
+    ends = (datetime.now(timezone.utc) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S")
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": f"{ends}.1234567Z"}
+    assert 1700 < ModelMemory(lambda: fake).status()["models"][0]["expires_in"] <= 1800
+
+
 class _Answer:
     def __init__(self, status: int = 200, text: str = "{}") -> None:
         self.status_code, self.text = status, text
