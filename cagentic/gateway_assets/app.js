@@ -5105,7 +5105,7 @@ function bigPlacement(m){
 }
 function bigFacts(m){
   return [m.params?mbParams(m.params)+(m.active_params?', '+mbParams(m.active_params)+' active':''):'',m.quant,mbBytes(m.size),
-    m.speed?'about '+m.speed+' tokens/s':'',m.context?Math.round(m.context/1024)+'K context':''].filter(Boolean).join(' · ');
+    m.speed?'up to '+m.speed+' tokens/s (estimate)':'',m.context?Math.round(m.context/1024)+'K context':''].filter(Boolean).join(' · ');
 }
 function bigBar(m){
   const pct=m.total?Math.min(100,Math.floor(m.completed/m.total*100)):0;
@@ -5131,7 +5131,7 @@ function bigRow(m){
 function bigCard(m,i){
   return '<div class="mb-pick'+(i===0?' lead':'')+'"><div class="mb-pick-name"><code>'+esc(m.name)+'</code><span class="mb-pick-size">'+esc(mbBytes(m.size))+' download</span></div>'+
     '<p class="mb-pick-why">'+esc(m.desc)+'</p>'+bigPlacement(m)+
-    '<div class="mb-pick-foot"><span class="mb-split-text">'+esc([m.quant,m.speed?'about '+m.speed+' tokens/s':'',m.license].filter(Boolean).join(' · '))+'</span>'+bigButton('pull','Download',m,i===0?'primary':'')+'</div></div>';
+    '<div class="mb-pick-foot"><span class="mb-split-text">'+esc([m.quant,m.speed?'up to '+m.speed+' tokens/s (estimate)':'',m.license].filter(Boolean).join(' · '))+'</span>'+bigButton('pull','Download',m,i===0?'primary':'')+'</div></div>';
 }
 function bigHtml(){
   const d=big.data;

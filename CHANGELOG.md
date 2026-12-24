@@ -16,6 +16,9 @@ publishes a release.
   chat, reasoning and tools work as usual. Everything else stays on Ollama.
 - Cagentic starts Magnitude when you use it and closes it when you quit. Switching between the
   two engines frees the memory of the model you left.
+- Tested on a 16 GB RTX 5080 with a 35 GB Qwen4: about 58 tokens a second. The first load of
+  a model takes a few minutes while Magnitude adjusts to the computer. Its context is limited to
+  128K, because the larger size Magnitude picks by itself was much slower.
 - A download that is cancelled, fails or is cut off leaves nothing behind.
 - Pictures can't be sent to Magnitude's models yet.
 

@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from cagentic import config, magnitude, providers
+from cagentic import config, magnitude, magnitude_client, providers
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import _context_overflow
@@ -225,6 +225,7 @@ def cli(monkeypatch):
         error = ""
         refuse = ""
         memory = ("System", "PhysicalDevice")
+        context = ("Auto", 32768)
 
     fake = Cli()
     fake.calls = []
@@ -238,6 +239,8 @@ def cli(monkeypatch):
         if command[1:3] == ["models", "list"]:
             ready = {"assessment": {"complete": True}, "measurement": {"_tag": "Measured"}}
             out = {"initializing": False, "preparation": ready, "models": fake.models}
+        elif command[1:3] == ["models", "context"]:
+            out = {"current": {"_tag": fake.context[0]}, "autoRung": fake.context[1]}
         elif command[1] == "hardware":
             out = {"hardware": {"memoryDomains": [{"kind": k} for k in fake.memory]}}
         elif command[1:3] == ["models", "recommend"]:
@@ -331,6 +334,39 @@ def test_no_graphics_card_is_claimed_where_there_is_none(cli, memory, gpu, ram):
 
 DOWNLOADING = {"_tag": "Installing", "progress": {"completedBytes": 5, "totalBytes": 9}}
 OFFLINE = {"_tag": "InstallFailed", "failure": {"_tag": "NetworkUnavailable"}}
+
+
+@pytest.mark.parametrize(
+    "chosen, largest, limited",
+    [("Auto", 786432, True), ("Auto", 65536, False), ("Fixed", 786432, False)],
+)
+def test_a_huge_automatic_context_is_limited_before_the_first_load(
+    cli, monkeypatch, chosen, largest, limited
+):
+    cli.context = (chosen, largest)
+    monkeypatch.setattr(magnitude_client, "_contexts", {MODEL: 786432})
+    engine = magnitude.Engine()
+    engine.act("load", MODEL)
+    engine.limit_context(MODEL)  # the first message, after the load: nothing left to ask
+    asked = [c for c in cli.calls if c[1] == "context"]
+    change = ["models", "context", MODEL, "131072", "--json"]
+    assert asked == [["models", "context", MODEL, "--json"]] + [change] * limited
+    assert cli.calls[-1][1] == "load"
+    assert (MODEL in magnitude_client._contexts) is not limited
+
+
+def test_a_model_still_loads_when_its_context_cannot_be_read(cli):
+    cli.refuse = "context"
+    magnitude.Engine().act("load", MODEL)
+    assert cli.calls[-1][1] == "load"
+
+
+def test_the_context_is_settled_before_the_first_message_is_sent(server):
+    order = []
+    server.reply = 200, json.dumps({"choices": [{"message": {"content": "hi"}}]}).encode()
+    client = _client(server, prepare=lambda model: order.append((model, len(server.bodies))))
+    client.chat(MODEL, ASK)
+    assert order == [(MODEL, 0)]
 
 
 def _actions(cli):

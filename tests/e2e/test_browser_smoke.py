@@ -369,7 +369,7 @@ def test_big_models_offers_magnitude_and_then_its_models(app, page, monkeypatch)
     pg.click('[data-big="install"]')
     pg.wait_for_selector('[data-big="pull"]')
     card = pg.inner_text(".mb-pick")
-    assert "Big <b>model</b>" in card and "about 12.3 tokens/s" in card
+    assert "Big <b>model</b>" in card and "up to 12.3 tokens/s (estimate)" in card
     assert "13.0 GB on the graphics card · 20.0 GB in memory · 11.0 GB on the SSD" in card
     pg.click('[data-big="pull"]')
     pg.wait_for_timeout(200)

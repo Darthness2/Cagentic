@@ -359,7 +359,10 @@ because the HTTP API has no public route for them. Rules that matter:
 - A stopped download is deleted, where Magnitude would keep it and resume. Ours are noted in
   SQLite until they finish. `models rm`/`cancel` don't delete the files of a download that already
   *failed* (0.3.51), hence the pull-then-cancel in `Engine._discard`.
-- Its context window is what it reports per model, never `ollama.num_ctx`.
+- Its context window is what it reports per model, never `ollama.num_ctx`. A model left on its
+  automatic size (the largest that fits anywhere, very slow) is limited to `MAX_CONTEXT` before its
+  first use, in `Engine.limit_context`; a size chosen in Magnitude stays.
+- Its speed estimates run high (161 tokens/s promised, 58 measured), so the page says "up to".
 
 ### Sub-agents and teams
 

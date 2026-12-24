@@ -57,6 +57,11 @@ def known_context(model: str) -> int:
     return _contexts.get(model, MIN_CONTEXT)
 
 
+def forget_context(model: str) -> None:
+    """Its window was changed, so the next message asks again."""
+    _contexts.pop(model, None)
+
+
 def _explain(error: Any) -> str:
     """The engine's own sentence out of its `error` object."""
     if not isinstance(error, dict):
@@ -91,6 +96,7 @@ class MagnitudeClient(OpenAIClient):
         num_predict: int = -1,
         think: bool | None = None,
         ensure: Callable[[], bool] | None = None,
+        prepare: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(api_key="local", base_url=base_url.rstrip("/") + "/inference/v1")
         self._session.trust_env = False
@@ -98,6 +104,7 @@ class MagnitudeClient(OpenAIClient):
         self.num_predict = num_predict
         self.think = think
         self._ensure = ensure
+        self._prepare = prepare
 
     # -- models ---------------------------------------------------------------
 
@@ -140,6 +147,8 @@ class MagnitudeClient(OpenAIClient):
     def _post(self, body: dict, *, stream: bool) -> requests.Response:
         url = f"{self.base_url}/chat/completions"
         for attempt in (1, 2):
+            if self._prepare is not None:
+                self._prepare(body["model"])  # each time: the engine may only be up since "ensure"
             try:
                 r = self._session.post(url, json=body, stream=stream, timeout=self._timeouts)
             except requests.ConnectionError as exc:

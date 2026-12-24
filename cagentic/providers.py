@@ -350,6 +350,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             num_predict=_integer(cfg, "ollama.num_predict", -1),
             think=tuning.read(cfg, "think"),
             ensure=magnitude.engine.ensure,
+            prepare=magnitude.engine.limit_context,
         )
 
     raise RuntimeError(

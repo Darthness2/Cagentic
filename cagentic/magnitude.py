@@ -47,6 +47,7 @@ from typing import Any
 import requests
 
 from . import storage
+from .magnitude_client import forget_context
 from .ollama_client import OllamaError
 
 _log = logging.getLogger(__name__)
@@ -59,6 +60,11 @@ WEBSITE = "https://magnitude.dev"
 # reported on Windows for 0.3.19 and 0.3.20 (one core at 100%, no port), which never ends.
 START_TIMEOUT = 90.0
 INSTALL_TIMEOUT = 1800.0
+# Left alone, Magnitude serves a model with the largest context that fits anywhere, SSD included:
+# 768K tokens for Qwen4 35B A3B on a 16 GB card, whose room pushes the model itself off the card.
+# Measured there with a 6,000-token prompt: 15 s to the first word and 31 tokens/s, against 1.3 s
+# and 58 with this. Changing it later costs a two-minute reload, so it is set before the first use.
+MAX_CONTEXT = 131072
 _NAMESPACE = "magnitude"
 _HAVE = ("installed", "loading", "loaded", "unloading")
 _GB = 1024**3  # as the Models dialog counts
@@ -292,6 +298,7 @@ class Engine:
         self._own_memory: bool | None = None
         self._known: list[dict] | None = None
         self._uses = 0
+        self._sized: set[str] = set()
         # Downloads whose files are gone but whose reason the person hasn't seen dismissed yet.
         self._failed: dict[str, dict] = {}
 
@@ -407,9 +414,30 @@ class Engine:
                 raise
             self._busy, self._looked = True, time.monotonic()
             return
+        if action == "load":
+            self.limit_context(model)
         self._run("models", action, model)
         if action in ("cancel", "rm"):
             self._note(model, unfinished=False)
+
+    def limit_context(self, model: str) -> None:
+        """Before a model's first use here, keep its context to MAX_CONTEXT if that was left open.
+
+        A size somebody chose in Magnitude is theirs and stays. Best-effort: without this the
+        model still answers, only slower.
+        """
+        if model in self._sized or not valid_model(model) or not alive(base_url()):
+            return
+        try:
+            sizes = self._run("models", "context", model)
+            chosen = (sizes.get("current") or {}).get("_tag")
+            if chosen == "Auto" and int(sizes.get("autoRung") or 0) > MAX_CONTEXT:
+                self._run("models", "context", model, str(MAX_CONTEXT))
+                forget_context(model)
+        except (MagnitudeError, TypeError, ValueError):
+            _log.warning("could not limit the context of %s", model, exc_info=True)
+            return
+        self._sized.add(model)
 
     # -- stopped downloads ----------------------------------------------------
 
