@@ -5094,7 +5094,7 @@ async function bigAct(action,id){
   clearTimeout(big.timer); big.timer=setTimeout(bigPoll,800);
 }
 function bigButton(action,label,m,cls){
-  return '<button class="mb-btn'+(cls?' '+cls:'')+'" type="button" data-big="'+action+'"'+(m?' data-id="'+esc(m.id)+'"':'')+(big.busy?' aria-disabled="true"':'')+' aria-label="'+esc(label+(m?' '+m.name:''))+'">'+
+  return '<button class="mb-btn'+(cls?' '+cls:'')+'" type="button" data-big="'+action+'"'+(m?' data-id="'+esc(m.id)+'"':'')+(big.busy?' aria-disabled="true"':'')+(action==='cancel'?' title="Stop, and delete what was downloaded so far"':'')+' aria-label="'+esc(label+(m?' '+m.name:''))+'">'+
     (action==='pull'?'<svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>':'')+esc(label)+'</button>';
 }
 function bigPlacement(m){

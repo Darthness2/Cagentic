@@ -223,6 +223,7 @@ def cli(monkeypatch):
         models: list[dict] = []
         picks: list[dict] = []
         error = ""
+        refuse = ""
         memory = ("System", "PhysicalDevice")
 
     fake = Cli()
@@ -230,8 +231,8 @@ def cli(monkeypatch):
 
     def run(command, **_k):
         fake.calls.append(command[1:])
-        if fake.error:
-            body = json.dumps({"error": {"message": fake.error}}).encode()
+        if fake.error or command[2:3] == [fake.refuse]:
+            body = json.dumps({"error": {"message": fake.error or "no"}}).encode()
             return subprocess.CompletedProcess(command, 1, b"", body)
         out: dict = {"modelId": MODEL}
         if command[1:3] == ["models", "list"]:
@@ -326,6 +327,75 @@ def test_no_graphics_card_is_claimed_where_there_is_none(cli, memory, gpu, ram):
     assert (row["gpu"], row["ram"], row["disk"]) == (gpu, ram, 11)
 
 
+# -- a stopped download leaves nothing ---------------------------------------
+
+DOWNLOADING = {"_tag": "Installing", "progress": {"completedBytes": 5, "totalBytes": 9}}
+OFFLINE = {"_tag": "InstallFailed", "failure": {"_tag": "NetworkUnavailable"}}
+
+
+def _actions(cli):
+    return [c[1] for c in cli.calls if c[0] == "models" and c[1] not in ("list", "recommend")]
+
+
+def test_a_failed_download_is_deleted_and_still_says_why(cli):
+    magnitude.engine.act("pull", MODEL)
+    cli.models = [record(OFFLINE)]
+    magnitude.engine.status()
+    # "rm" and "cancel" alone leave the files of a download that has ended (seen in 0.3.51).
+    assert _actions(cli) == ["pull", "pull", "cancel"]
+    cli.models = [record({"_tag": "NotInstalled"})]
+    row = magnitude.engine.status()["models"][0]
+    assert row["state"] == "failed" and "No connection" in row["error"]
+    cli.models = []
+    assert magnitude.engine.status()["models"][0]["error"] == row["error"]
+    magnitude.engine.act("rm", MODEL)
+    assert magnitude.engine.status()["models"] == []
+    assert _actions(cli) == ["pull", "pull", "cancel"]
+
+
+def test_quitting_deletes_a_running_download_of_ours(cli, monkeypatch):
+    process = _Process()
+    magnitude.engine.act("pull", MODEL)
+    magnitude.engine._process = process
+    monkeypatch.setattr(sys, "platform", "linux")
+    magnitude.engine.stop()
+    assert _actions(cli) == ["pull", "cancel"] and process.ended
+    assert magnitude.engine._unfinished() == []
+
+
+@pytest.mark.parametrize(("held", "expected"), [(DOWNLOADING, ["pull", "cancel"]), (INSTALLED, [])])
+def test_a_download_cut_off_by_a_power_loss_is_deleted_at_the_next_start(
+    cli, monkeypatch, held, expected
+):
+    magnitude.engine.act("pull", MODEL)
+    cli.calls.clear()
+    cli.models = [record(held)]
+    process, up = _Process(), []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(magnitude, "alive", lambda _url: bool(up) and not process.ended)
+    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: up.append(1) or process)
+    later = magnitude.Engine()
+    later.clean_up()
+    assert _actions(cli) == expected
+    assert later._unfinished() == [] and process.ended
+
+
+def test_a_finished_download_and_other_peoples_are_left_alone(cli):
+    magnitude.engine.act("pull", MODEL)
+    cli.models = [record(INSTALLED), record(OFFLINE, modelId="hf:a/b/theirs.gguf")]
+    magnitude.engine.status()
+    assert _actions(cli) == ["pull"] and magnitude.engine._unfinished() == []
+
+
+def test_a_clean_up_that_fails_is_tried_again_at_the_next_start(cli):
+    magnitude.engine.act("pull", MODEL)
+    cli.models, cli.refuse = [record(OFFLINE)], "cancel"
+    magnitude.engine.status()
+    magnitude.engine.status()
+    assert _actions(cli) == ["pull", "pull", "cancel"]
+    assert magnitude.engine._unfinished() == [MODEL]
+
+
 # -- starting, stopping, installing -----------------------------------------
 
 
@@ -378,6 +448,12 @@ def test_the_installer_is_pinned_and_never_asks_to_skip_the_script_policy(monkey
         "--version",
         magnitude.TESTED_VERSION,
     ]
+
+
+def test_the_installer_does_not_inherit_powershell_7s_modules(monkeypatch):
+    monkeypatch.setenv("PSModulePath", "C:/Program Files/PowerShell/7/Modules")
+    env = magnitude._install_env()
+    assert "PATH" in env and not [k for k in env if k.upper() == "PSMODULEPATH"]
 
 
 def test_a_failed_install_can_be_tried_again(monkeypatch):

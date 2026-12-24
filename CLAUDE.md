@@ -346,6 +346,9 @@ because the HTTP API has no public route for them. Rules that matter:
   picking one of its models, messaging one or opening the Big models tab does.
 - Switching between the two engines frees the model left behind (`Gateway._hand_over_memory`),
   since each sizes itself against free memory.
+- A stopped download is deleted, where Magnitude would keep it and resume. Ours are noted in
+  SQLite until they finish. `models rm`/`cancel` don't delete the files of a download that already
+  *failed* (0.3.51), hence the pull-then-cancel in `Engine._discard`.
 - Its context window is what it reports per model, never `ollama.num_ctx`.
 
 ### Sub-agents and teams

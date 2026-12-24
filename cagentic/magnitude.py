@@ -19,11 +19,17 @@ The trades made here:
     Install, or picks a Magnitude model.
   * **We stop what we started.** `magnitude serve` holds tens of gigabytes, so the copy this
     process launched ends with it. One that was already running is never touched.
+  * **No half a model stays behind.** Left alone, Magnitude keeps a stopped download's files and
+    carries on by itself the next time it runs. Mete asked for the opposite (Dec 2026): a download
+    that is cancelled, fails or is cut off by quitting is deleted. The ones Cagentic asked for are
+    written down until they finish, so one cut off by a power loss is deleted at the next start.
+    Downloads started in Magnitude's own app are not ours to delete.
 """
 
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import logging
 import os
@@ -54,6 +60,7 @@ WEBSITE = "https://magnitude.dev"
 START_TIMEOUT = 90.0
 INSTALL_TIMEOUT = 1800.0
 _NAMESPACE = "magnitude"
+_HAVE = ("installed", "loading", "loaded", "unloading")
 _GB = 1024**3  # as the Models dialog counts
 
 _MODEL_ID = re.compile(r"(hf|local):[^\s\x00-\x1f]{3,400}")
@@ -147,6 +154,16 @@ def install_command(script: str = "") -> list[str]:
     return ["sh", script, "--version", TESTED_VERSION]
 
 
+def _install_env() -> dict[str, str]:
+    """The environment without PSModulePath, which only means something to one PowerShell.
+
+    Started from a PowerShell 7 terminal, Cagentic passed version 7's folders on to the Windows
+    PowerShell that runs the installer. It then couldn't find Get-FileHash and every install
+    failed (seen on Mete's PC, Dec 2026). Without the variable it uses its own.
+    """
+    return {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+
+
 # ------------------------------------------------------------- its JSON, made flat ----
 
 
@@ -174,7 +191,7 @@ def _failure(raw: Any) -> str:
             f"Not enough disk space: it needs {need / _GB:.0f} GB and {free / _GB:.0f} GB is free."
         )
     return {
-        "Interrupted": "The download was interrupted. Download it again to continue.",
+        "Interrupted": "The download was interrupted. Try again.",
         "SourceUnavailable": "Hugging Face doesn't have this file any more.",
         "HuggingFaceAccessRequired": "This model needs you to accept its terms on Hugging Face first.",
         "NetworkUnavailable": "No connection to Hugging Face. Check your internet, then try again.",
@@ -274,11 +291,15 @@ class Engine:
         self._looked = 0.0
         self._own_memory: bool | None = None
         self._known: list[dict] | None = None
+        self._uses = 0
+        # Downloads whose files are gone but whose reason the person hasn't seen dismissed yet.
+        self._failed: dict[str, dict] = {}
 
     # -- running it -----------------------------------------------------------
 
     def ensure(self) -> bool:
         """Make sure Magnitude answers, starting it if it is installed. Can take a minute."""
+        self._uses += 1
         url = base_url()
         if alive(url):
             return True
@@ -305,6 +326,7 @@ class Engine:
             deadline = time.monotonic() + START_TIMEOUT
             while time.monotonic() < deadline and process.poll() is None:
                 if alive(url):
+                    self._discard_cut_off()
                     return True
                 time.sleep(0.5)
             _log.warning("Magnitude did not start (exit code %s)", process.poll())
@@ -316,6 +338,11 @@ class Engine:
         process, self._process = self._process, None
         if process is None or process.poll() is not None:
             return
+        # RuntimeError: at interpreter exit no thread can start, and the next start cleans up.
+        with contextlib.suppress(MagnitudeError, RuntimeError):
+            if self._unfinished() and alive(base_url()):
+                for model in self._unfinished():
+                    self._discard(model, timeout=10.0)
         if sys.platform == "win32":
             # `magnitude.exe` runs the engine as a child, and ending a process on Windows leaves
             # its children running with the model's memory still taken.
@@ -367,9 +394,82 @@ class Engine:
         if not valid_model(model):
             raise MagnitudeError("That isn't a model Magnitude can use.")
         # A pull answers once it is queued, but looks the files up on Hugging Face first.
-        self._run("models", action, model, timeout=180.0 if action == "pull" else 60.0)
+        if action == "rm" and model in self._failed:
+            del self._failed[model]
+            return  # its files went when it failed; this only puts the message away
         if action == "pull":
+            self._failed.pop(model, None)
+            self._note(model, unfinished=True)
+            try:
+                self._run("models", action, model, timeout=180.0)
+            except MagnitudeError:
+                self._discard(model)
+                raise
             self._busy, self._looked = True, time.monotonic()
+            return
+        self._run("models", action, model)
+        if action in ("cancel", "rm"):
+            self._note(model, unfinished=False)
+
+    # -- stopped downloads ----------------------------------------------------
+
+    def _unfinished(self) -> list[str]:
+        return [str(m) for m in storage.get(_NAMESPACE, "unfinished") or []]
+
+    def _note(self, model: str, *, unfinished: bool) -> None:
+        with self._lock:
+            before = self._unfinished()
+            after = [m for m in before if m != model] + ([model] if unfinished else [])
+            if after != before:
+                storage.put(_NAMESPACE, "unfinished", after)
+
+    def _discard(self, model: str, *, ended: bool = False, timeout: float = 60.0) -> None:
+        """Delete what a download of ours left. If that fails it stays noted, for the next start.
+
+        Magnitude deletes the files of a download only when it is cancelled while running: "rm"
+        and "cancel" both report success on one that has *ended* and leave them there (0.3.51).
+        So that one is asked for again first, which it accepts without a connection too.
+        """
+        try:
+            if ended:
+                self._run("models", "pull", model, timeout=timeout)
+            self._run("models", "cancel", model, timeout=timeout)
+        except MagnitudeError:
+            _log.warning("could not clean up the download of %s", model, exc_info=True)
+            return
+        self._note(model, unfinished=False)
+
+    def _discard_cut_off(self) -> None:
+        """Right after a start: whatever was still unfinished was cut off, so delete it.
+
+        Magnitude would otherwise pick it up again now, which is why this waits for its list: a
+        model that did finish has to be told from half of one.
+        """
+        waiting = self._unfinished()
+        if not waiting:
+            return
+        try:
+            for _ in range(40):
+                listed = self._run("models", "list")
+                if listed.get("initializing") is not True:
+                    break
+                time.sleep(0.5)
+        except MagnitudeError:
+            return
+        states = {m["id"]: m["state"] for m in map(simplify, listed.get("models") or [])}
+        for model in waiting:
+            if states.get(model) in _HAVE:
+                self._note(model, unfinished=False)
+            else:
+                self._discard(model, ended=True)
+
+    def clean_up(self) -> None:
+        """When the app opens: delete a download that a crash or power loss cut off."""
+        if not self._unfinished() or executable() is None or alive(base_url()):
+            return
+        self.ensure()
+        if self._uses == 1:
+            self.stop()  # started only for this, and nobody has used it since
 
     def downloading(self) -> bool:
         """Whether the last look at the list saw a download, for what would restart the app."""
@@ -401,7 +501,7 @@ class Engine:
         known = [
             {key: m[key] for key in ("id", "name", "quant", "size", "params")}
             for m in rows
-            if m["state"] in ("installed", "loading", "loaded", "unloading")
+            if m["state"] in _HAVE
         ]
         if known != self.known_models():
             self._known = known
@@ -439,6 +539,7 @@ class Engine:
         # A list read before its folders were looked through is short, not empty.
         if listed.get("initializing") is not True:
             self._remember(result["models"])
+        self._settle(result["models"])
         here = {m["id"] for m in result["models"]}
         for pick in picks.get("models") or []:
             row = _place(simplify(pick.get("model") or {}), own_memory)
@@ -450,6 +551,24 @@ class Engine:
         result["measuring"] = not (measured and assessed)
         self._busy = any(m["state"] == "downloading" for m in result["models"])
         return result
+
+    def _settle(self, rows: list[dict]) -> None:
+        """Follow our downloads to their end: finished ones are forgotten, failed ones deleted."""
+        by_id = {m["id"]: m for m in rows}
+        for model in self._unfinished():
+            row = by_id.get(model)
+            if row is None or row["state"] == "downloading" or model in self._failed:
+                continue
+            if row["state"] == "failed":
+                self._failed[model] = row
+                self._discard(model, ended=True)
+            elif row["state"] in _HAVE:
+                self._note(model, unfinished=False)
+        for model, row in self._failed.items():
+            if model not in by_id:
+                rows.append(row)
+            elif by_id[model]["state"] == "available":
+                by_id[model].update(state="failed", error=row["error"])
 
     # -- installing -----------------------------------------------------------
 
@@ -478,6 +597,7 @@ class Engine:
                     stdin=subprocess.DEVNULL,
                     timeout=INSTALL_TIMEOUT,
                     cwd=scratch,
+                    env=_install_env(),
                     **_quiet(),
                 )
             if done.returncode != 0 or executable() is None:

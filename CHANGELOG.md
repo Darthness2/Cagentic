@@ -16,6 +16,7 @@ publishes a release.
   chat, reasoning and tools work as usual. Everything else stays on Ollama.
 - Cagentic starts Magnitude when you use it and closes it when you quit. Switching between the
   two engines frees the memory of the model you left.
+- A download that is cancelled, fails or is cut off leaves nothing behind.
 - Pictures can't be sent to Magnitude's models yet.
 
 ## 0.6.5 — 2026-12-23

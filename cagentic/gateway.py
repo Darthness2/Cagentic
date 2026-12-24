@@ -685,6 +685,9 @@ class Gateway:
         self._thread.start()
         self.proactive_monitor.start()
         self._start_backups()
+        threading.Thread(
+            target=magnitude.engine.clean_up, name="cagentic-magnitude", daemon=True
+        ).start()
         self._start_advertising()
         return True
 
