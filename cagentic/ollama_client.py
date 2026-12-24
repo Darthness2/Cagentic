@@ -477,9 +477,25 @@ class OllamaClient:
                 if isinstance(event, dict):
                     yield event
         except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
+            # Mid-download. requests reports a silent Ollama and one that went away with
+            # the same exception types it uses for a refused connection, so the usual
+            # explanation ("nothing is listening") would be wrong here.
+            if "timed out" in str(e).lower():
+                raise OllamaError("Ollama stopped responding during the download") from e
+            raise OllamaError(f"Ollama closed the download before it finished ({e})") from e
         finally:
             r.close()
+
+    def has_blob(self, digest: str) -> bool:
+        """Whether Ollama already has this file (`sha256:…`) in its store."""
+        r = requests.head(f"{self.host}/api/blobs/{digest}", timeout=30)
+        return r.status_code == 200
+
+    def put_blob(self, digest: str, data: bytes) -> None:
+        """Add one file to Ollama's store; Ollama checks it against *digest*."""
+        r = requests.post(f"{self.host}/api/blobs/{digest}", data=data, timeout=60)
+        if r.status_code not in (200, 201):
+            raise OllamaError(f"HTTP {r.status_code}: {_error_text(r.text)}")
 
     def load_check(self, model: str) -> str | None:
         """Load *model* once and unload it: None if Ollama can run it, else why not.
@@ -488,11 +504,24 @@ class OllamaClient:
         architecture newer than its llama.cpp), and the person used to find out
         only when their first message failed. Only a load failure counts; anything
         else (Ollama busy, a timeout) is not this model's fault and returns None.
+
+        An empty prompt with `keep_alive: 0` is Ollama's "unload this", answered at once
+        without loading anything, so for a while this check passed every model. One
+        second is the shortest stay that is still a load. It carries the options a chat
+        does: without them Ollama used its own context length (262,144 on Mete-PC against
+        the app's 32,768), and a large model could fail here that chats run fine.
         """
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": "",
+            "keep_alive": "1s",
+            "stream": False,
+        }
+        self._apply_keep_alive(payload)
         try:
             r = requests.post(
                 f"{self.host}/api/generate",
-                json={"model": model, "prompt": "", "keep_alive": 0, "stream": False},
+                json=payload,
                 timeout=(self.connect_timeout, 600.0),
             )
         except requests.RequestException:
@@ -515,20 +544,64 @@ class OllamaClient:
         if r.status_code != 200:
             raise OllamaError(_explain_http_error(r.status_code, r.text[:500]))
 
-    def loaded_models(self) -> list[dict]:
+    def load(self, model: str) -> None:
+        """Load *model* into memory and leave it there. Returns once it is ready.
+
+        A request with no prompt is how Ollama is asked to load without replying.
+        It carries the same options a chat does, because Ollama reloads a model
+        whose options differ from the last request, which would undo the point.
+        Raises OllamaError with a plain reason when the model can't be loaded.
+        """
+        payload: dict[str, Any] = {"model": model, "stream": False}
+        # "Unload right away" is about after a reply; loading on purpose has to stick.
+        if str(self.keep_alive).strip() in ("0", "0.0", "0s", "0m", "0h"):
+            payload["keep_alive"] = "30m"
+        self._apply_keep_alive(payload)
+        try:
+            r = requests.post(
+                f"{self.host}/api/generate",
+                json=payload,
+                timeout=(self.connect_timeout, self.nonstream_read_timeout),
+            )
+        except requests.ConnectionError as e:
+            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
+        except requests.RequestException as e:
+            raise OllamaError(_explain_connection_error(self.host, e)) from e
+        if r.status_code == 200:
+            return
+        body = r.text[:800]
+        low = body.lower()
+        if r.status_code == 404:
+            raise OllamaError(f"{model} isn't installed.")
+        if "does not support generate" in low:
+            raise OllamaError("This model only makes embeddings, so it can't be loaded for chat.")
+        if "more system memory" in low or "out of memory" in low:
+            need = re.search(r"\(([\d.]+) GiB\).*?\(([\d.]+) GiB\)", body)
+            amounts = f": it needs {need[1]} GB and {need[2]} GB is free" if need else ""
+            raise OllamaError(
+                f"Not enough free memory{amounts}. Unload another model, or lower the context "
+                "length in Settings > Tuning."
+            )
+        if r.status_code == 500 and _is_load_failure(body):
+            raise ModelLoadError(_explain_http_error(500, body))
+        raise OllamaError(f"Ollama couldn't load this model: {_error_text(body)}")
+
+    def loaded_models(self, strict: bool = False) -> list[dict]:
         """List currently-resident models (calls Ollama's /api/ps).
 
         Each entry has at least: name, size (total bytes), size_vram (bytes
         actually in GPU memory). When size_vram < size, the difference is
         being held in CPU/system RAM and the model is partially offloaded.
-        Best-effort: returns [] if the endpoint is unreachable.
+        Best-effort: returns [] if the endpoint is unreachable, unless *strict*,
+        for a caller that has to tell "nothing loaded" from "Ollama isn't running".
         """
         try:
             r = requests.get(f"{self.host}/api/ps", timeout=5)
-            if r.status_code != 200:
-                return []
+            r.raise_for_status()
             return r.json().get("models", []) or []
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, ValueError) as e:
+            if strict:
+                raise OllamaError(_explain_connection_error(self.host, e)) from e
             return []
 
     def model_limits(self, model: str) -> dict:

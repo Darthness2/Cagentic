@@ -282,3 +282,63 @@ def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     pg.evaluate("id => loadChat(id)", first)
     pg.wait_for_selector("#tokenStats:has-text('Context')")
     assert errors == []
+
+
+def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(app, page):
+    # Mete, Dec 2026: the row showed "http: no Location header in response" and nothing else.
+    from cagentic import model_hub
+
+    class _Fails:
+        def pull_stream(self, model):
+            yield {"error": "pull model manifest: 520: error code: 520"}
+
+    gw, _ = app
+    gw.pulls = model_hub.PullManager(_Fails, retry_delays=())
+    pg, errors = page
+    pg.click("#sidebarModelsBtn")
+    pg.click('.mb-tab[data-tab="library"]')
+    pg.fill("#mbSearch", "ollama run hf.co/a/B-GGUF:Q4_K_M")
+    pg.wait_for_selector(".mb-direct code")
+    assert pg.inner_text(".mb-direct code") == "hf.co/a/B-GGUF:Q4_K_M"
+    pg.click(".mb-direct [data-pull]")
+    pg.wait_for_selector(".mb-dl-error")
+    assert "having problems" in pg.inner_text(".mb-dl-error .mb-dl-meta")
+    assert not pg.is_visible(".mb-dl-raw code")
+    pg.click(".mb-dl-raw summary")
+    assert "520" in pg.inner_text(".mb-dl-raw code")
+    if os.environ.get("CAGENTIC_E2E_SHOT"):
+        pg.screenshot(path=os.environ["CAGENTIC_E2E_SHOT"])
+    assert errors == []
+
+
+def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) -> None:
+    """The Load button, its in-between state and Unload all, against a pretend Ollama."""
+    gw, _ = app
+    pg, errors = page
+    inside: dict[str, dict] = {}
+
+    class Memory:
+        def load(self, model):
+            time.sleep(0.5)
+            inside[model] = {"name": model, "size": 6_000_000_000, "size_vram": 6_000_000_000}
+
+        def unload(self, model):
+            inside.pop(model, None)
+            return True
+
+        def loaded_models(self, strict=False):
+            return list(inside.values())
+
+    monkeypatch.setattr(gw.model_memory, "_client", Memory)
+    pg.click("#modelSwitch")
+    button = pg.locator('#mmList [data-mem="test-model"]')
+    sync_api.expect(button).to_have_text("Load")
+    button.click()
+    sync_api.expect(button).to_have_text("Cancel")
+    sync_api.expect(button).to_have_text("Unload")
+    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("In memory · 6.0 GB")
+    # Pressing Load is not choosing the model: the menu stays open.
+    sync_api.expect(pg.locator("#modelMenu")).to_be_visible()
+    pg.click("#modelMenu [data-mem-all]")
+    sync_api.expect(button).to_have_text("Load")
+    assert not inside and not errors

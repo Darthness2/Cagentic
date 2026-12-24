@@ -158,6 +158,26 @@ def test_web_chat_busy_conflict_is_json_409_before_streaming(tmp_path, monkeypat
         gw.stop()
 
 
+def test_a_message_for_another_chat_does_not_leak_the_main_turn_lock(tmp_path, monkeypatch):
+    """Messaging a chat other than the open one left the app "still working" for good."""
+    gw = make_gateway(tmp_path, monkeypatch, 19021)
+    ran = []
+    monkeypatch.setattr(gw, "run_session_turn", lambda sid, *_a, **_k: ran.append(sid))
+    assert gw.start()
+    try:
+        req = urllib.request.Request(
+            gw.url() + "/api/chat",
+            data=json.dumps({"message": "hi", "id": "another-chat"}).encode(),
+            headers={"X-Cagentic-Token": gw.token, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as response:
+            assert '"end"' in response.read().decode()
+        assert ran == ["another-chat"]
+        assert not gw._turn_lock.locked()
+    finally:
+        gw.stop()
+
+
 def test_project_persistence_immutability_legacy_assignment_and_bootstrap(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch, 18996)
     folder = tmp_path / "root" / "one"

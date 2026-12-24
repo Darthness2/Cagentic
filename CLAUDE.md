@@ -327,6 +327,10 @@ under `variants`.
 `PullManager` runs pulls on daemon threads and the page polls
 `/api/models/pulls`, so a download outlives the dialog; `Gateway.is_busy` reports
 a running pull so nothing restarts the app mid-download.
+`model_memory.py` is the other half: loading a model into memory and freeing it
+(`/api/models/load`, `/unload`, `/loaded`). What is loaded is always Ollama's `/api/ps`
+answer; only the in-between states are kept there. A load must send the same `load`
+dials as a chat, or the next message reloads the model.
 
 ### Sub-agents and teams
 

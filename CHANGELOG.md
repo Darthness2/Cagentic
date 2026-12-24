@@ -4,6 +4,38 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## 0.6.5 — 2026-12-23
+
+### Load and unload models
+
+- **Put a model in memory, or free it, with one click.** Every model on this computer
+  has a Load or Unload button in the model menu and under Models > Installed, with how
+  much memory it is using and how long it stays. "Unload all" frees everything at once.
+- Loading ahead of time makes the first reply quick. An unloaded model loads again by
+  itself when you message it.
+- A model that doesn't fit says how much memory it needs and how much is free.
+
+### Fixed
+
+- **Hugging Face models download again.** Many stopped with "http: no Location header in
+  response", often after the whole model had arrived. Hugging Face sends small files (the
+  licence, the chat template) in a way Ollama doesn't accept, so Cagentic now fetches
+  those itself, checks them, and hands them to Ollama.
+- **A damaged leftover no longer blocks a model for good.** If the computer lost power
+  mid-download, every later try could fail with "EOF". Cagentic clears that leftover and
+  carries on.
+- **Ollama restarting mid-download is retried**, as is any error Cagentic hasn't met
+  before. Both used to end the download at once.
+- **Every download error is in plain words** and says what to do. Ollama's own message is
+  under "Technical details". A failed download stays listed until you dismiss it, and is
+  written to the log.
+- **The check that a new model runs now loads it.** It was asking Ollama to unload the
+  model instead, so it never caught one that can't start.
+- **Paste what you copied.** The model search takes an `ollama run …` command or a model
+  page's address, not only the bare name.
+- **A message to a chat that isn't open no longer locks the app.** It could leave every
+  chat answering "still working" until Cagentic was restarted.
+
 ## 0.6.4 — 2026-12-22
 
 ### Tune your local models

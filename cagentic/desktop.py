@@ -218,6 +218,7 @@ def pull_model(
     connection, a damaged piece) the way the model browser does, and fails with
     `model_hub.explain_pull_error`'s sentence rather than a requests traceback.
     """
+    from . import pull_repair
     from .model_hub import explain_pull_error
     from .ollama_client import OllamaClient
 
@@ -225,6 +226,7 @@ def pull_model(
     layers: dict[str, tuple[int, int]] = {}
     started = time.monotonic()
     failures = 0
+    repaired = False
     while True:
         before = sum(done for done, _ in layers.values())
         try:
@@ -235,7 +237,13 @@ def pull_model(
         except Exception as exc:
             if cancelled.is_set():
                 raise PullCancelled() from exc
-            friendly, retryable = explain_pull_error(str(exc) or exc.__class__.__name__)
+            raw = str(exc) or exc.__class__.__name__
+            friendly, retryable = explain_pull_error(raw, model)
+            _log.warning("pull of %s failed: %s", model, raw)
+            if not repaired and pull_repair.is_damaged_leftover(raw):
+                repaired = True
+                if pull_repair.clear_damaged_leftovers(host):
+                    continue
             if sum(done for done, _ in layers.values()) > before:
                 failures = 0
             failures += 1

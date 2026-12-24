@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from cagentic import model_hub
+from cagentic import model_hub, pull_repair
 from cagentic.ollama_client import OllamaClient, OllamaError
 
 
@@ -461,6 +461,20 @@ def test_a_model_that_loads_is_ready_with_no_warning():
     assert entry["warning"] == "" and entry["status"] == "Ready to use"
 
 
+def test_load_check_really_loads_the_model(monkeypatch):
+    # An empty prompt with keep_alive 0 tells Ollama to unload: 200 in 29 ms, nothing checked.
+    sent = {}
+    monkeypatch.setattr(
+        "cagentic.ollama_client.requests.post", lambda *a, **k: sent.update(k["json"]) or _Resp()
+    )
+    client = OllamaClient()
+    client.keep_alive, client.num_ctx = "30m", 32768
+    client.load_check("m")
+    assert sent["prompt"] == "" and sent["keep_alive"] == "1s"
+    # The context a chat uses, not Ollama's own default, which a large model may not fit.
+    assert sent["options"]["num_ctx"] == 32768
+
+
 def test_load_check_reports_only_load_failures(monkeypatch):
     body = (
         '{"error":"llama-server process has terminated: exit status 1: unknown projector type: x"}'
@@ -504,7 +518,7 @@ def test_load_check_reports_only_load_failures(monkeypatch):
         ),
         ("dial tcp: lookup registry.ollama.ai: no such host", "internet", True),
         ("nothing is listening at http://localhost:11434", "isn't running", True),
-        ("429 Too Many Requests", "busy", True),
+        ("429 Too Many Requests", "limiting", True),
         (
             "open sha256-x-partial: The process cannot access the file because it is being used by another process.",
             "antivirus",
@@ -521,6 +535,221 @@ def test_pull_errors_are_explained(message, words, retryable):
     text, can_retry = model_hub.explain_pull_error(message)
     assert words in text
     assert can_retry is retryable
+
+
+@pytest.mark.parametrize(
+    "message, words, retryable",
+    [
+        # Each of these is what Ollama 0.40.25 really answered to a registry made to fail
+        # that way (Mete, Dec 2026: "i just keep getting errors"). They used to be shown raw.
+        ("http: no Location header in response", "doesn't accept", True),
+        (
+            'pull model manifest: realm host "" does not match original host "huggingface.co"',
+            "gated",
+            False,
+        ),
+        (
+            'pull model manifest: realm host "huggingface.co" does not match original host "hf.co"',
+            "gated",
+            False,
+        ),
+        (
+            'pull model manifest: realm host "10.0.0.1" does not match original host "hf.co"',
+            "VPN",
+            True,
+        ),
+        (
+            "pull model manifest: invalid character '<' looking for beginning of value",
+            "sign-in page",
+            True,
+        ),
+        ("pull model manifest: unexpected end of JSON input", "sign-in page", True),
+        ("pull model manifest: 520: error code: 520", "having problems", True),
+        ("pull model manifest: 451: Unavailable For Legal Reasons", "where you are", False),
+        ("model requires ollama version 0.41.0 or newer", "newer Ollama", False),
+        ("invalid character '\\x00' looking for beginning of value", "-partial", False),
+        ("EOF", "-partial", False),
+        # Go's Windows network errors. The first was read as "Ollama isn't running".
+        (
+            "dial tcp 104.21.75.227:443: connectex: No connection could be made because the "
+            "target machine actively refused it.",
+            "can't reach the download server",
+            True,
+        ),
+        (
+            "wsarecv: An established connection was aborted by the software in your host machine.",
+            "dropped",
+            True,
+        ),
+        ("open D:\\m\\blobs: The system cannot find the path specified.", "models folder", False),
+    ],
+)
+def test_errors_that_used_to_be_shown_raw(message, words, retryable):
+    text, can_retry = model_hub.explain_pull_error(message)
+    assert words in text and can_retry is retryable
+
+
+def test_an_error_nobody_has_met_is_retried_and_never_shown_raw():
+    text, can_retry = model_hub.explain_pull_error("flux capacitor: 0x88 desynchronised")
+    assert "flux" not in text and can_retry
+
+
+@pytest.mark.parametrize(
+    "pasted, name",
+    [
+        ("qwen3:8b", "qwen3:8b"),
+        ("  ollama run hf.co/a/B-GGUF:Q4_K_M ", "hf.co/a/B-GGUF:Q4_K_M"),
+        ("ollama pull llama3.2", "llama3.2"),
+        ("https://ollama.com/library/qwen3:8b", "qwen3:8b"),
+        ("https://ollama.com/someone/model", "someone/model"),
+        ("https://huggingface.co/a/B-GGUF?library=x", "hf.co/a/B-GGUF"),
+        ("https://huggingface.co/a/B-GGUF/tree/main", "hf.co/a/B-GGUF"),
+        ("https://huggingface.co/a/B/blob/main/B-Q4.gguf", "hf.co/a/B:B-Q4.gguf"),
+        ("unsloth/Qwen3-8B-GGUF:Q4_K_M", "hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M"),
+        ("../../etc", "../../etc"),
+    ],
+)
+def test_a_pasted_command_or_address_becomes_a_model_name(pasted, name):
+    assert model_hub.clean_model_name(pasted) == name
+
+
+def test_a_failed_download_stays_listed_until_dismissed():
+    manager = _manager(_Script([{"error": "pull model manifest: file does not exist"}]))
+    manager.start("nope")
+    _wait(manager, "nope", "error")
+    manager._pulls["nope"]["finished"] -= 3600
+    assert manager.list()[0]["error"]
+    manager.dismiss("nope")
+    assert manager.list() == []
+
+
+# -- pull_repair: what no retry gets past
+
+
+class _Store:
+    host = "http://127.0.0.1:11434"
+
+    def __init__(self):
+        self.blobs = {}
+
+    def has_blob(self, digest):
+        return digest in self.blobs
+
+    def put_blob(self, digest, data):
+        self.blobs[digest] = data
+
+
+def _hub(monkeypatch, files, weights=12 << 30):
+    import hashlib
+
+    digests = {"sha256:" + hashlib.sha256(f).hexdigest(): f for f in files}
+    big = "sha256:" + "0" * 64
+    layers = [{"digest": big, "size": weights}]
+    layers += [{"digest": d, "size": len(f)} for d, f in digests.items()]
+    asked = []
+
+    def get(url, limit, accept="*/*"):
+        asked.append(url)
+        if "/manifests/" in url:
+            return json.dumps({"layers": layers[:-1], "config": layers[-1]}).encode()
+        return digests[url.rsplit("/", 1)[1]]
+
+    monkeypatch.setattr(pull_repair, "_get", get)
+    return digests, asked
+
+
+def test_small_hugging_face_files_are_handed_to_ollama_first(monkeypatch):
+    # Mete, Dec 2026: 12.5 GB downloaded, then "http: no Location header in response" on
+    # an 11 KB LICENSE, which Hugging Face serves without the redirect Ollama insists on.
+    digests, asked = _hub(monkeypatch, [b"LICENSE text", b"{{ template }}", b"{}"])
+    store = _Store()
+    assert pull_repair.hand_over_small_files(store, "hf.co/a/B-GGUF:IQ3_S") == 3
+    assert store.blobs == digests  # and never the weights
+    assert asked[0] == "https://huggingface.co/v2/a/B-GGUF/manifests/IQ3_S"
+    assert pull_repair.hand_over_small_files(store, "hf.co/a/B-GGUF:IQ3_S") == 0
+
+
+def test_a_small_file_that_fails_its_checksum_is_not_handed_over(monkeypatch):
+    digests, _ = _hub(monkeypatch, [b"good"])
+    real = pull_repair._get
+    monkeypatch.setattr(
+        pull_repair, "_get", lambda u, *a: real(u, *a) if "manifests" in u else b"evil"
+    )
+    store = _Store()
+    assert pull_repair.hand_over_small_files(store, "hf.co/a/b") == 0
+    assert store.blobs == {}
+
+
+def test_library_models_never_touch_hugging_face(monkeypatch):
+    monkeypatch.setattr(pull_repair, "_get", lambda *a: pytest.fail("asked the network"))
+    assert pull_repair.hand_over_small_files(_Store(), "qwen3:8b") == 0
+    assert pull_repair.hand_over_small_files(_Store(), "someone/model:x") == 0
+
+
+def test_damaged_leftovers_are_cleared_and_healthy_ones_kept(tmp_path, monkeypatch):
+    # A power cut leaves Ollama's notes on a half-finished file empty or zeroed, and every
+    # later try then failed on reading them.
+    monkeypatch.setenv("OLLAMA_MODELS", str(tmp_path))
+    monkeypatch.setattr(pull_repair.Path, "home", lambda: tmp_path / "home")
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    bad, good = "sha256-" + "a" * 64, "sha256-" + "b" * 64
+    for name, body in {
+        bad: b"a finished file",
+        f"{bad}-partial": b"x",
+        f"{bad}-partial-0": b"\0" * 46,
+        f"{bad}-partial-1": b'{"N":1}',
+        f"{good}-partial": b"x",
+        f"{good}-partial-0": b'{"N":0}',
+        "notes.txt": b"",
+    }.items():
+        (blobs / name).write_bytes(body)
+    assert pull_repair.clear_damaged_leftovers("http://example.com:11434", settle=0) == 0
+    assert pull_repair.clear_damaged_leftovers("http://127.0.0.1:11434", settle=0) == 1
+    left = {p.name for p in blobs.iterdir()}
+    assert left == {bad, f"{good}-partial", f"{good}-partial-0", "notes.txt"}
+
+
+def test_the_download_goes_on_after_a_repair_but_repairs_only_once():
+    repairs = []
+    script = _Script([{"error": "EOF"}], [{"status": "success"}])
+    manager = _manager(script, repair=lambda: repairs.append(1) or 1)
+    manager.start("phi4")
+    _wait(manager, "phi4", "done")
+    script = _Script([{"error": "EOF"}], [{"error": "EOF"}])
+    manager = _manager(script, repair=lambda: repairs.append(1) or 1)
+    manager.start("phi4")
+    assert "-partial" in _wait(manager, "phi4", "error")["error"]
+    assert len(repairs) == 2
+
+
+def test_preparing_runs_before_the_pull_and_cannot_break_it():
+    calls = []
+
+    def prepare(model, cancel):
+        calls.append(model)
+        raise RuntimeError("offline")
+
+    manager = _manager(_Script([{"status": "success"}]), prepare=prepare)
+    manager.start("hf.co/a/b")
+    _wait(manager, "hf.co/a/b", "done")
+    assert calls == ["hf.co/a/b"]
+
+
+def test_ollama_going_away_mid_download_is_retried(monkeypatch):
+    # It arrives as a ChunkedEncodingError, whose text no rule knew: shown raw, given up on.
+    import requests
+
+    class _Dies(_Resp):
+        def iter_lines(self):
+            yield b'{"status": "pulling manifest"}'
+            raise requests.exceptions.ChunkedEncodingError("Response ended prematurely")
+
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", lambda *a, **k: _Dies())
+    with pytest.raises(OllamaError) as err:
+        list(OllamaClient().pull_stream("qwen3:8b"))
+    text, can_retry = model_hub.explain_pull_error(str(err.value))
+    assert "closed or restarted" in text and can_retry
 
 
 def test_a_digest_that_contains_403_is_not_a_gated_repo():
