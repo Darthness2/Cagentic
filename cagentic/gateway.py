@@ -4171,6 +4171,12 @@ class _Handler(BaseHTTPRequestHandler):
                     except WorkspaceError as exc:
                         self._json({"error": str(exc)}, status=exc.status)
                         return
+            elif session_id and session_id != gw.session.get("id"):
+                # A chat other than the open one runs on its own engine under its own
+                # lock (run_session_turn). Taking the main lock here leaked it: nothing
+                # on that path releases it, so every later message on this computer was
+                # refused with "still working" until the app restarted.
+                pass
             elif not gw._turn_lock.acquire(blocking=False):
                 # Reject before beginning an SSE response. The browser can
                 # then roll back its optimistic user bubble and restore the
