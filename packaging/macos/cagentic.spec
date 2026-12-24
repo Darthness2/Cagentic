@@ -50,6 +50,9 @@ a = Analysis(  # noqa: F821
         "cefpython3",
         "clr",
         "pythonnet",
+        # The part of Pillow with CVE-2026-137940; nothing here uses it (see ci.yml).
+        "PIL.ImageMath",
+        "PIL._imagingmath",
     ],
     noarchive=False,
 )

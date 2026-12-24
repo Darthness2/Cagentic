@@ -500,7 +500,7 @@ class OllamaClient:
         Each event is Ollama's own JSON line (`status`, and `digest`/`total`/
         `completed` while a layer downloads). Closing the generator closes the
         connection, which is how Ollama is told to stop; the layers it already
-        has stay in its blob store, so pulling again resumes rather than restarts.
+        has stay in its blob store, so pulling again resumes, until `pull_cleanup` removes them.
         The read timeout is a gap between lines, not a cap on the download.
         """
         try:

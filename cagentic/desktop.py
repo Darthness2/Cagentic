@@ -218,11 +218,31 @@ def pull_model(
     connection, a damaged piece) the way the model browser does, and fails with
     `model_hub.explain_pull_error`'s sentence rather than a requests traceback.
     """
-    from . import pull_repair
-    from .model_hub import explain_pull_error
+    from . import pull_cleanup
     from .ollama_client import OllamaClient
 
     client = OllamaClient(host)
+    unfinished = pull_cleanup.Unfinished(client, model)
+    try:
+        _pull_with_retries(client, host, model, on_progress, cancelled, unfinished.saw)
+    except Exception:
+        # Whatever can't be deleted yet is cleared by the gateway once the app is up.
+        unfinished.discard()
+        raise
+    unfinished.finished()
+
+
+def _pull_with_retries(
+    client: Any,
+    host: str,
+    model: str,
+    on_progress: Callable[[dict], None],
+    cancelled: threading.Event,
+    saw: Callable[[str], None],
+) -> None:
+    from . import pull_repair
+    from .model_hub import explain_pull_error
+
     layers: dict[str, tuple[int, int]] = {}
     started = time.monotonic()
     failures = 0
@@ -230,7 +250,7 @@ def pull_model(
     while True:
         before = sum(done for done, _ in layers.values())
         try:
-            _pull_once(client, model, layers, started, on_progress, cancelled)
+            _pull_once(client, model, layers, started, on_progress, cancelled, saw)
             return
         except PullCancelled:
             raise
@@ -270,6 +290,7 @@ def _pull_once(
     started: float,
     on_progress: Callable[[dict], None],
     cancelled: threading.Event,
+    saw: Callable[[str], None],
 ) -> None:
     stream = client.pull_stream(model)
     try:
@@ -280,6 +301,7 @@ def _pull_once(
                 raise RuntimeError(str(event["error"]))
             digest = event.get("digest")
             if digest and event.get("total"):
+                saw(str(digest))
                 layers[digest] = (int(event.get("completed") or 0), int(event["total"]))
             completed = sum(done for done, _ in layers.values())
             total = sum(size for _, size in layers.values())
@@ -1064,6 +1086,14 @@ def self_test() -> int:
     if sys.platform in ("win32", "darwin") and not desktop_background.tray_supported():
         # Without it, closing the window quits instead of going to the tray / menu bar.
         failures.append("pystray (the tray icon) is not in the build")
+    if getattr(sys, "frozen", False):
+        # The security check skips CVE-2026-137940 because the builds leave this out (ci.yml).
+        try:
+            from PIL import _imagingmath  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            failures.append("Pillow's ImageMath is in the build")
 
     if sys.platform == "darwin":
         # The Cocoa side a packager can lose: pywebview's backend, pystray's macOS backend

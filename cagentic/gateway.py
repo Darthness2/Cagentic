@@ -49,6 +49,7 @@ from . import (
     personal_os,
     proactive,
     projects,
+    pull_cleanup,
     pull_repair,
     routines,
     sessions,
@@ -568,6 +569,7 @@ class Gateway:
             repair=lambda: pull_repair.clear_damaged_leftovers(
                 str(getattr(_build_client(self.config, "ollama"), "host", ""))
             ),
+            track=lambda name: pull_cleanup.Unfinished(_build_client(self.config, "ollama"), name),
             split=lambda name, cancel: split_models.pull(
                 _build_client(self.config, "ollama"), name, cancel
             ),
@@ -2164,8 +2166,8 @@ class Gateway:
 
         Its own thread rather than the proactive monitor's, because the monitor
         can be switched off and backups shouldn't go with it. Checks every few
-        hours; the copy itself happens at most once a day. Model downloads nobody
-        finished are cleared on the same round.
+        hours; the copy itself happens at most once a day. What model downloads cut off
+        by a quit or a power cut left behind is cleared on the same round.
         """
         from . import storage as _storage
 
@@ -2176,7 +2178,7 @@ class Gateway:
             while not stop.is_set():
                 _storage.maybe_backup()
                 try:
-                    split_models.clear_abandoned()
+                    self.pulls.clear_interrupted()
                 except Exception:
                     _log.warning("clearing unfinished downloads failed", exc_info=True)
                 stop.wait(self.BACKUP_CHECK_SECONDS)

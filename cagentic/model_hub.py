@@ -30,7 +30,7 @@ from typing import Any, Callable
 
 import requests
 
-from . import hardware, pull_repair
+from . import hardware, pull_cleanup, pull_repair
 
 _log = logging.getLogger(__name__)
 
@@ -848,7 +848,8 @@ class PullManager:
     user hit "a plethora" of errors). A dropped connection, a corrupted piece,
     a rate limit or an Ollama that restarted for its own update are retried
     here with growing waits, and Ollama keeps the layers it already has, so a
-    retry continues instead of starting over. The budget refills whenever an
+    retry continues instead of starting over. A download that was cancelled or given
+    up on leaves nothing on the disk (`track`, see `pull_cleanup`). The budget refills whenever an
     attempt moved the bar forward, so a long download on flaky Wi-Fi isn't
     given up on just because it dropped five times in an hour. What can't pass
     by waiting (no such model, a gated repo, a full disk, an Ollama too old for
@@ -860,6 +861,7 @@ class PullManager:
     can't pull by itself, and None for any other: see `split_models`.
     `check` says why a model can't run here ("" if it can), before gigabytes are spent on
     finding out; `start(anyway=True)` skips it.
+    `track` returns the `pull_cleanup.Unfinished` that notes a download's files.
     """
 
     # Seconds a finished entry stays visible. A failed one stays until it is dismissed or
@@ -867,6 +869,8 @@ class PullManager:
     # time anyone looked.
     _KEEP_FINISHED = 300.0
     RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 15.0, 30.0)
+    # Waits between tries at deleting files Ollama (or antivirus) still has open.
+    CLEANUP_DELAYS: tuple[float, ...] = (1.0, 3.0, 10.0, 30.0, 60.0)
     MAX_ATTEMPTS = 30  # a ceiling over every refill, so nothing retries forever
 
     def __init__(
@@ -881,6 +885,7 @@ class PullManager:
         repair: Callable[[], Any] | None = None,
         split: Callable[[str, threading.Event], Any] | None = None,
         check: Callable[[str], str] | None = None,
+        track: Callable[[str], Any] | None = None,
     ) -> None:
         self._client_factory = client_factory
         self._on_change = on_change
@@ -891,6 +896,10 @@ class PullManager:
         self._repair = repair
         self._split = split
         self._check = check
+        self._track = track
+        self._tracked: dict[str, Any] = {}  # model -> the files of its running download
+        # Held while files are deleted, and while a new download looks at what is there.
+        self._files = threading.Lock()
         self._delays = self.RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
         self._lock = threading.Lock()
         self._pulls: dict[str, dict] = {}
@@ -945,7 +954,7 @@ class PullManager:
             event.set()
             entry.update(
                 state="cancelled",
-                status="Cancelled. Downloading again resumes where it stopped.",
+                status="Cancelled",
                 finished=time.time(),
             )
         return True
@@ -977,7 +986,7 @@ class PullManager:
         with self._lock:
             entry = self._pulls.get(model)
             # Only the run that owns this entry may change it: after a cancel and
-            # a quick "Resume", the old worker is still winding down.
+            # a quick new start, the old worker is still winding down.
             # A cancelled entry is already final, so it stays as the person left it.
             if entry is not None and self._cancels.get(model) is cancel:
                 if entry["state"] == "running":
@@ -1011,6 +1020,7 @@ class PullManager:
         # mentioned gives one bar that only moves forward, instead of a bar that
         # refills for each blob. It lives across retries for the same reason.
         layers: dict[str, tuple[int, int]] = {}
+        self._begin_tracking(model, cancel)
         state, error, detail = "done", "", ""
         failures = 0
         attempt = 0
@@ -1043,8 +1053,6 @@ class PullManager:
                 failures += 1
                 if not retryable or failures > len(self._delays) or attempt >= self.MAX_ATTEMPTS:
                     state, error, detail = "error", friendly, raw[:600]
-                    if retryable:
-                        error += " Retry picks up where it stopped."
                     break
                 if unreachable and self._ensure_ollama is not None:
                     self._update(model, cancel, status="Starting Ollama…")
@@ -1063,6 +1071,10 @@ class PullManager:
                     state = "cancelled"
                     break
                 self._update(model, cancel, status="Reconnecting…")
+        if state == "done" and self._owns(model, cancel):
+            tracked = self._tracked.pop(model, None)
+            if tracked is not None:
+                tracked.finished()
         warning = ""
         if state == "done" and self._load_check is not None:
             # Mete, Dec 2026: a Hugging Face model downloaded fine, then every chat
@@ -1073,9 +1085,20 @@ class PullManager:
                 warning = self._load_check(model) or ""
             except Exception:
                 _log.debug("load check after pull failed", exc_info=True)
+        left = False
+        if state == "error" and layers:
+            self._update(model, cancel, status="Removing the unfinished download…")
+            gone = self._discard(model, cancel)
+            left = gone is False
+            if gone is not None:
+                error += (
+                    " What had arrived was removed, so a retry starts over."
+                    if gone
+                    else " What had arrived is still being removed."
+                )
         final_status = {
             "done": "Downloaded, but Ollama can't run it" if warning else "Ready to use",
-            "cancelled": "Cancelled. Downloading again resumes where it stopped.",
+            "cancelled": "Cancelled",
             "error": "Download failed",
         }[state]
         self._update(
@@ -1088,11 +1111,81 @@ class PullManager:
             warning=warning,
             finished=time.time(),
         )
+        if state == "cancelled" and self._owns(model, cancel):
+            self._say(model, cancel, "Cancelled. Removing what had arrived…")
+            gone = self._discard(model, cancel)
+            left = gone is False
+            self._say(model, cancel, "Cancelled. Nothing was kept." if gone else "Cancelled")
+        if left:
+            self._keep_discarding(model, cancel, state)
         if state == "done" and self._on_change is not None:
             try:
                 self._on_change()
             except Exception:
                 _log.debug("model list refresh after pull failed", exc_info=True)
+
+    # -- leaving nothing behind --
+
+    def _owns(self, model: str, cancel: threading.Event) -> bool:
+        with self._lock:
+            return self._cancels.get(model, cancel) is cancel
+
+    def _say(self, model: str, cancel: threading.Event, status: str) -> None:
+        with self._lock:
+            entry = self._pulls.get(model)
+            if entry is not None and self._cancels.get(model) is cancel:
+                entry["status"] = status
+
+    def _begin_tracking(self, model: str, cancel: threading.Event) -> None:
+        if self._track is None:
+            return
+        try:
+            with self._files:
+                if self._owns(model, cancel):
+                    self._tracked[model] = self._track(model)
+        except Exception:
+            _log.warning("can't note the files of %s", model, exc_info=True)
+
+    def _discard(self, model: str, cancel: threading.Event) -> bool | None:
+        """Delete what a stopped download brought in; False if some of it is still there.
+
+        None when there was nothing to delete, or no way to (an Ollama on another computer).
+        """
+        with self._files:
+            tracked = self._tracked.get(model)
+            if tracked is None or not self._owns(model, cancel):
+                return None  # nothing noted, or a newer download of it took the files over
+            others = [t for name, t in list(self._tracked.items()) if name != model]
+            try:
+                gone = tracked.discard(lambda digest: any(digest in t.seen for t in others))
+            except Exception:
+                _log.warning("clearing the download of %s failed", model, exc_info=True)
+                gone = False
+            if gone:
+                self._tracked.pop(model, None)
+            return gone if tracked.touched or not gone else None
+
+    def _keep_discarding(self, model: str, cancel: threading.Event, state: str) -> None:
+        for delay in self.CLEANUP_DELAYS:
+            time.sleep(delay)
+            if self._discard(model, cancel) is not False:
+                if state == "cancelled":
+                    self._say(model, cancel, "Cancelled. Nothing was kept.")
+                return
+        with self._files:
+            if self._owns(model, cancel):
+                self._tracked.pop(model, None)
+        if state == "cancelled":
+            self._say(
+                model,
+                cancel,
+                "Cancelled. Some files are still in use, so Cagentic removes them later.",
+            )
+
+    def clear_interrupted(self) -> int:
+        """Clear what downloads cut off by a quit or a power cut left on the disk."""
+        with self._files:
+            return pull_cleanup.clear_interrupted(lambda model: model in self._tracked)
 
     def _attempt(
         self, model: str, cancel: threading.Event, layers: dict[str, tuple[int, int]]
@@ -1116,6 +1209,9 @@ class PullManager:
                     raise RuntimeError(str(event["error"]))
                 status = str(event.get("status") or "")
                 digest = event.get("digest")
+                tracked = self._tracked.get(model)
+                if tracked is not None:
+                    tracked.saw(str(digest or event.get("stored") or ""))
                 if digest and event.get("total"):
                     layers[str(digest)] = (
                         int(event.get("completed") or 0),

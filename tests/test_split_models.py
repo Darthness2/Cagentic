@@ -1,14 +1,13 @@
 """Models Hugging Face stores in several files: fetched part by part, never joined."""
 
 import hashlib
-import os
 import threading
 import time
 
 import pytest
 import requests
 
-from cagentic import model_hub, split_models, storage
+from cagentic import model_hub, pull_cleanup, split_models, storage
 
 REPO = "someone/Big-GGUF"
 MODEL = f"hf.co/{REPO}:Q4_K_M"
@@ -113,6 +112,7 @@ def _run(ollama, model=MODEL):
         lambda: ollama,
         retry_delays=(0.0, 0.0),
         split=lambda name, cancel: split_models.pull(ollama, name, cancel),
+        track=lambda name: pull_cleanup.Unfinished(ollama, name),
     )
     manager.start(model)
     deadline = time.time() + 10
@@ -151,19 +151,13 @@ def test_a_dropped_connection_continues_where_it_stopped(hub):
     assert [start for path, start in hub.ranges if path == second] == [0, 1234]
 
 
-def test_parts_survive_a_failed_download_and_are_not_fetched_twice(hub, tmp_path):
-    second = list(PARTS)[1]
-    good = hub.files[second]
-    hub.files[second] = b""  # never sends anything
+def test_a_failed_download_blames_the_right_server_and_leaves_no_parts(hub, tmp_path):
+    hub.files[list(PARTS)[1]] = b""  # never sends anything
     entry = _run(_Ollama())
     assert entry["state"] == "error"
-    assert "Retry picks up where it stopped" in entry["error"]
     assert "Ollama isn't running" not in entry["error"]  # it is Hugging Face that dropped
-
-    hub.files[second] = good
-    hub.ranges.clear()
-    assert _run(_Ollama())["state"] == "done"
-    assert (list(PARTS)[0], 0) not in hub.ranges
+    assert "a retry starts over" in entry["error"]
+    assert _waiting(tmp_path) == [] and storage.list_values("split_downloads") == []
 
 
 def test_a_damaged_part_is_fetched_again(hub):
@@ -216,17 +210,17 @@ def test_only_the_parts_of_one_model_are_put_together(hub, monkeypatch):
         assert split_models.pull(_Ollama(), name, threading.Event()) is None
 
 
-def test_only_abandoned_downloads_are_cleared(hub, tmp_path):
+def test_parts_left_by_a_quit_are_cleared_at_the_next_start(hub, tmp_path):
     hub.files[list(PARTS)[1]] = b""
-    _run(_Ollama())
-    assert split_models.clear_abandoned() == 0 and _waiting(tmp_path)
+    stream = split_models.pull(_Ollama(), MODEL, threading.Event())
+    with pytest.raises(split_models.SplitDownloadError):
+        list(stream)  # nobody cleans up, as when the app is killed
+    assert _waiting(tmp_path)
 
-    old = time.time() - 30 * 86400
-    for path in (tmp_path / "cfg/cagentic/downloads").rglob("*"):
-        os.utime(path, (old, old))
     precious = tmp_path / "precious"
     precious.mkdir()
-    os.utime(precious, (old, old))
-    storage.put("split_downloads", "x", {"folder": str(precious)})
-    assert split_models.clear_abandoned() == 1
+    storage.put("split_downloads", "x", {"folder": str(precious), "model": "x"})
+    assert pull_cleanup.clear_interrupted(busy=lambda model: model == MODEL) == 0
+    assert _waiting(tmp_path)  # still downloading
+    assert pull_cleanup.clear_interrupted() == 1
     assert _waiting(tmp_path) == [] and precious.is_dir()

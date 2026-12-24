@@ -8,9 +8,11 @@ publishes a release.
 
 - **Models that come in several files download now.** Hugging Face stores big models as
   parts, and Ollama refuses to pull those, so they used to say "Can't download". Cagentic
-  fetches the parts itself and hands them to Ollama, which runs them as they are. A download
-  picks up where it stopped after a dropped connection, a restart or a cancel. Needs Ollama
+  fetches the parts itself and hands them to Ollama, which runs them as they are. Needs Ollama
   0.35 or newer, and an open (not gated) repository.
+- **A stopped download leaves nothing behind.** Cancel a model download, or let one fail for
+  good, and what had arrived is deleted. If the app or the computer was shut down halfway, that
+  happens at the next start. Dropped connections still continue where they were.
 - **Cagentic says a model can't run before you download it.** It asks your Ollama whether it
   knows how the model is built, and holds the download if it doesn't ("Download anyway" is
   there if you want it). Under Installed, such a model shows why instead of Load and Use.

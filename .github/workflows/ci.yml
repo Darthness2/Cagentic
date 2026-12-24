@@ -44,9 +44,14 @@ jobs:
       - run: python -m pip install -e '.[dev]' pip-audit
       - name: Audit the installed environment
         run: python -m pip_audit --skip-editable --progress-spinner off
+      # CVE-2026-137940 is a crash in Pillow's ImageMath, and no release fixes it yet. Cagentic
+      # only uses Pillow for its tray icon, and both desktop builds leave ImageMath out. Mete
+      # agreed to skip this one advisory on Dec 24, 2026. Remove the flag, and the excludes in
+      # the two .spec files, once requirements-build.txt pins a fixed Pillow.
       - name: Audit the desktop build pins (Windows and Mac)
         run: >
           python -m pip_audit --progress-spinner off --no-deps --disable-pip
+          --ignore-vuln CVE-2026-137940
           -r packaging/windows/requirements-build.txt
 
   # The suite runs across the versions and platforms the package actually

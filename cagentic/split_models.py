@@ -11,8 +11,9 @@ The trades:
 
   * **The parts wait in a folder of Cagentic's own until all of them are there.** Ollama
     throws away files no model uses when it starts, so parts given to it one by one would
-    be gone after a restart, a day into a 100 GB download. This way a download survives
-    quitting, a restart and a dropped connection, and continues at the byte it had reached.
+    be gone if it restarted a day into a 100 GB download. This way a download survives that
+    and a dropped connection, and continues at the byte it had reached. (Once it is stopped
+    for good, `pull_cleanup` deletes the parts.)
     It costs the size of the largest part in extra space while the parts are copied over.
   * **Cagentic does this download, not Ollama,** so Ollama's Hugging Face key isn't used
     and a gated model in several files can't be fetched.
@@ -25,7 +26,6 @@ import logging
 import re
 import shutil
 import threading
-import time
 from collections.abc import Iterator
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -45,7 +45,6 @@ _AT_ONCE = 3
 _CHUNK = 1024 * 1024
 _TIMEOUT = (15.0, 60.0)
 _TICK = 0.5
-_KEEP_UNFINISHED = 14 * 86400.0
 _FOLDER = "cagentic-downloads"
 _NAMESPACE = "split_downloads"
 
@@ -95,7 +94,7 @@ def _staging_folder(client: Any, model: str) -> Path:
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", model)[-80:]
     folder = _staging_root(client) / f"{name}-{hashlib.sha256(model.encode()).hexdigest()[:8]}"
     folder.mkdir(exist_ok=True)
-    # Remembered so an abandoned download can be cleared later, whatever drive it is on.
+    # Remembered so an interrupted download can be cleared later, whatever drive it is on.
     storage.put(_NAMESPACE, str(folder), {"folder": str(folder), "model": model})
     return folder
 
@@ -106,26 +105,32 @@ def _forget(folder: Path) -> None:
         storage.delete(_NAMESPACE, str(folder))
 
 
-def clear_abandoned(max_age: float = _KEEP_UNFINISHED) -> int:
-    """Delete unfinished downloads nobody has continued for two weeks."""
-    cleared = 0
+def _folders() -> list[tuple[str, Path]]:
+    """(model, folder) of every unfinished download."""
+    found = []
     for record in storage.list_values(_NAMESPACE):
-        folder = Path(str(record.get("folder") or "")) if isinstance(record, dict) else Path()
+        if not isinstance(record, dict):
+            continue
+        folder = Path(str(record.get("folder") or ""))
         # Only ever a folder this module made: the record is data, and this deletes.
-        if folder.parent.name not in (_FOLDER, "downloads") or not folder.is_absolute():
-            continue
-        try:
-            newest = max(p.stat().st_mtime for p in [folder, *folder.iterdir()])
-        except FileNotFoundError:
+        if folder.is_absolute() and folder.parent.name in (_FOLDER, "downloads"):
+            found.append((str(record.get("model") or ""), folder))
+    return found
+
+
+def unfinished() -> set[str]:
+    return {model for model, _ in _folders()}
+
+
+def discard(model: str) -> bool:
+    """Delete the parts fetched for *model*; whether none are left. See `pull_cleanup`."""
+    gone = True
+    for name, folder in _folders():
+        if name == model:
             if folder.parent.is_dir():  # else its drive may only be unplugged
-                storage.delete(_NAMESPACE, str(folder))
-            continue
-        except OSError:
-            continue
-        if time.time() - newest > max_age:
-            _forget(folder)
-            cleared += 1
-    return cleared
+                _forget(folder)
+            gone = gone and folder.parent.is_dir() and not folder.exists()
+    return gone
 
 
 # ------------------------------------------------------------------- one part --
@@ -239,7 +244,6 @@ def _download(client: Any, model: str, found: dict, cancel: threading.Event) -> 
     yield from events()
 
     stop = threading.Event()
-    done = False
     pool = ThreadPoolExecutor(max_workers=_AT_ONCE, thread_name_prefix="cagentic-part")
     try:
         running = {pool.submit(_fetch, found["repo"], parts[i], files[i], stop) for i in waiting}
@@ -250,11 +254,13 @@ def _download(client: Any, model: str, found: dict, cancel: threading.Event) -> 
                 job.result()
 
         for i in waiting:
-            yield {"status": f"Adding to Ollama ({i + 1} of {len(parts)})…"}
+            adding = f"Adding to Ollama ({i + 1} of {len(parts)})…"
+            yield {"status": adding}
             if not parts[i]["sha256"]:
                 parts[i]["sha256"] = _sha256(files[i], cancel)
             digest = f"sha256:{parts[i]['sha256']}"
             if not client.has_blob(digest):
+                yield {"status": adding, "stored": digest}
                 try:
                     client.put_blob_file(digest, files[i], cancel)
                 except Exception as exc:
@@ -274,7 +280,6 @@ def _download(client: Any, model: str, found: dict, cancel: threading.Event) -> 
         names.update({"mmproj.gguf": f"sha256:{p['sha256']}" for p in parts if p["projector"]})
         for event in client.create_stream(model, names):
             if event.get("status") == "success":
-                done = True
                 _forget(folder)
             elif not event.get("error"):
                 event = {"status": "writing manifest"}
@@ -285,5 +290,3 @@ def _download(client: Any, model: str, found: dict, cancel: threading.Event) -> 
         stop.set()
         # Not waited for: a stalled connection may take a minute to notice.
         pool.shutdown(wait=False, cancel_futures=True)
-        if not done:
-            _log.info("the download of %s is unfinished; its parts stay in %s", model, folder)

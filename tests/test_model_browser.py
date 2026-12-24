@@ -368,13 +368,13 @@ def test_a_permanent_error_is_not_retried():
     assert "412" in entry["detail"]  # Ollama's own words stay available
 
 
-def test_retries_give_up_with_a_way_to_continue():
+def test_retries_give_up_in_the_end():
     script = _Script(*[[{"error": "unexpected EOF"}]] * 10)
     manager = _manager(script)
     manager.start("phi4")
     entry = _wait(manager, "phi4", "error")
     assert script.connections == 4  # the first try and three retries
-    assert "picks up where it stopped" in entry["error"]
+    assert "dropped" in entry["error"]
 
 
 def test_progress_refills_the_retry_budget():
@@ -414,7 +414,7 @@ def test_an_ollama_that_stopped_is_started_again():
     assert started == [1]
 
 
-def test_cancel_is_immediate_and_a_resume_is_not_overwritten_by_the_old_worker():
+def test_cancel_is_immediate_and_a_new_start_is_not_overwritten_by_the_old_worker():
     gate, gate2 = threading.Event(), threading.Event()
     first = _FakeClient([{"status": "pulling manifest"}, {"status": "success"}], gate)
     second = _FakeClient([{"status": "pulling manifest"}, {"status": "success"}], gate2)
@@ -423,7 +423,7 @@ def test_cancel_is_immediate_and_a_resume_is_not_overwritten_by_the_old_worker()
     manager.start("qwen3:8b")
     assert manager.cancel("qwen3:8b")
     assert manager.list()[0]["state"] == "cancelled"  # not "Cancelling…" until Ollama speaks
-    manager.start("qwen3:8b")  # Resume, while the first worker is still blocked
+    manager.start("qwen3:8b")  # again, while the first worker is still blocked
     gate.set()  # the old worker wakes and winds down
     deadline = time.time() + 5
     while not first.closed and time.time() < deadline:
