@@ -694,6 +694,26 @@ def _pasted_key(text: str) -> str:
     return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
 
 
+_URL_SIGN_IN = re.compile(r"://[^/\s@]+@")
+
+
+def _without_keys(value: object, kind: str) -> object:
+    """An MCP server's or a hook's command or address, for a file that promises to hold no keys.
+
+    A key can be any argument or any part of an address, so only the program and the host are
+    named.
+    """
+    if kind == "url":
+        try:
+            return urlparse(str(value)).hostname or "(left out)"
+        except ValueError:  # not an address: written by hand
+            return "(left out)"
+    words = value if isinstance(value, list) else str(value or "").split()
+    if kind == "args" or not words:
+        return "(left out)" if words else value
+    return str(words[0]) + (" (the rest is left out)" if len(words) > 1 else "")
+
+
 def _skill_steps(path: object) -> str:
     """The instructions of a skill file, without its front matter."""
     from . import skills as _skills
@@ -3766,30 +3786,40 @@ class Gateway:
         file carries no passwords or keys.
         """
         from . import integrations as _integrations
+        from . import memory as _memory
         from . import notes as _notes
         from . import storage as _storage
 
         self._flush()
 
-        def scrub(value, key=""):
+        def scrub(value, key="", settings=False):
             if isinstance(value, dict):
                 if key in ("env", "headers"):
                     # An MCP server's keys go by any name here, so none of the values go along.
                     return dict.fromkeys(value, "(left out)")
                 return {
-                    k: scrub(v, str(k))
+                    k: scrub(v, str(k), settings)
                     for k, v in value.items()
                     if not _config.is_secret_key(str(k))
                 }
+            if settings and key in ("command", "args", "url"):
+                return _without_keys(value, key)
             if isinstance(value, list):
-                return [scrub(v) for v in value]
+                return [scrub(v, key, settings) for v in value]
+            if settings and isinstance(value, str):
+                # An address with a sign-in in it, and a rule for a command that has a key in it.
+                value = _URL_SIGN_IN.sub("://", value)
+                if key in ("allow", "deny", "ask") and _memory.looks_secret(value):
+                    return "(left out)"
             return value
 
         store = scrub(_storage.export_all(exclude=self._EXPORT_SKIP))
         for calendar in store.get(_integrations._NS, []):
             # A calendar's private address is its password: whoever has it can read everything.
+            # The note about a failed update quotes the whole address.
             if isinstance(calendar, dict) and calendar.get("url"):
                 calendar["url"] = urlparse(str(calendar["url"])).hostname or ""
+                calendar.pop("last_error", None)
         notes_out: dict[str, str] = {}
         try:
             for path in sorted(_notes.notes_dir(create=False).glob("*.md")):
@@ -3806,7 +3836,7 @@ class Gateway:
             "exported_at": int(time.time()),
             "store": store,
             "notes": notes_out,
-            "settings": scrub(self.config),
+            "settings": scrub(self.config, settings=True),
         }
 
     def _upload_folders(self) -> list[Path]:
