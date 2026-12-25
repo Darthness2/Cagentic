@@ -279,6 +279,12 @@ class MagnitudeClient(OpenAIClient):
         """As `OllamaClient`'s: `vision`, absent while nobody has said (`QueryEngine.sees_pictures`)."""
         if model not in _sees:
             self._learn()
+        if model not in _sees:  # not running yet, so what its list said the last time
+            from . import magnitude  # not at the top, because it imports this file
+
+            for m in magnitude.engine.known_models():
+                if isinstance(m.get("vision"), bool):
+                    _sees.setdefault(m["id"], m["vision"])
         return {"vision": _sees[model]} if model in _sees else {}
 
     # -- chat -----------------------------------------------------------------

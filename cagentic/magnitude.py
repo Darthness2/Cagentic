@@ -418,6 +418,7 @@ def simplify(model: dict) -> dict:
             or 0
         ),
         "tools": bool(capabilities.get("tools")),
+        "vision": capabilities.get("vision"),  # None while it doesn't say
         "always_thinks": bool(thoughts) and "none" not in thoughts,
         "state": state,
         # Trying out what makes a new model quickest here. Nothing can use the model before that.
@@ -837,14 +838,17 @@ class Engine:
 
     def _remember(self, rows: list[dict]) -> None:
         keep = ("id", "name", "quant", "size", "params", "external", "found_in")
-        before = {m["id"]: m.get("context") for m in self.known_models()}
-        known = [
-            # It says how long a chat a model takes only once it has tried it out here, and starts
-            # over with that whenever something changed.
-            {**{key: m[key] for key in keep}, "context": m["context"] or before.get(m["id"]) or 0}
-            for m in rows
-            if m["state"] in HAVE
-        ]
+        before = {m["id"]: m for m in self.known_models()}
+        known = []
+        for m in rows:
+            if m["state"] not in HAVE:
+                continue
+            # It says how long a chat a model takes, and whether it can see, only once it has tried
+            # it out here, and starts over with that whenever something changed.
+            last = before.get(m["id"]) or {}
+            sees = last.get("vision") if m["vision"] is None else m["vision"]
+            context = m["context"] or last.get("context") or 0
+            known.append({**{key: m[key] for key in keep}, "context": context, "vision": sees})
         if known != self.known_models():
             self._known = known
             storage.put(_NAMESPACE, "models", known)

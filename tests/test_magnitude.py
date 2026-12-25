@@ -548,6 +548,21 @@ def test_the_window_is_known_before_the_first_message_after_a_start(cli, monkeyp
     assert providers.context_window_for(spec, {}) == 131072
 
 
+@pytest.mark.parametrize("sees", [True, False])
+def test_whether_a_model_can_see_is_known_before_magnitude_runs(cli, monkeypatch, sees):
+    # The first message after a start came without the warning, and the model, which had got only
+    # the name red.png, said that the picture was red.
+    serving = {"_tag": "Assessed", "capabilities": {"vision": sees}}
+    for said in (serving, {"_tag": "Pending"}):  # it says nothing in its first minutes, see above
+        cli.models = [record(INSTALLED, servingState=said)]
+        magnitude.engine.rows()
+    monkeypatch.setattr(magnitude_client, "_sees", {})  # and then Cagentic is started again
+    monkeypatch.setattr(magnitude, "engine", magnitude.Engine())
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    client = magnitude_client.MagnitudeClient("http://127.0.0.1:9")
+    assert client.model_limits(MODEL) == {"vision": sees}
+
+
 def test_a_loaded_model_takes_as_long_a_chat_as_it_was_loaded_for(cli):
     loaded = {"_tag": "Ready", "allocation": {"contextWindowTokens": 65536}}
     cli.models = [record({"_tag": "Installed", "residencyState": loaded})]
