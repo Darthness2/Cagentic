@@ -394,3 +394,43 @@ def test_the_terminal_reads_times_the_same_way(tmp_path, monkeypatch, capsys):
         ("buy milk", "10:00"),
     }
     assert "tomorrow at 09:00" in capsys.readouterr().out
+
+
+def test_january_said_in_december_is_the_next_one():
+    """A small model takes the year from the date it was told, and the appointment on the 5th was
+    saved eleven months in the past."""
+    for said, meant in (
+        ("2026-01-05 14:30", "2027-01-05 14:30"),
+        ("Jan 5, 2026", "2027-01-05 09:00"),
+        ("2026-12-24 15:00", "2026-12-24 15:00"),  # yesterday
+        ("2026-09-01", "2026-09-01 09:00"),  # nearer than the next one
+        ("2027-01-05", "2027-01-05 09:00"),
+        ("2024-12-26", "2024-12-26 09:00"),
+    ):
+        moment = when.parse(said, NOW)
+        assert moment is not None
+        at = datetime.fromtimestamp(when.coming(moment, NOW).at)
+        assert f"{at:%Y-%m-%d %H:%M}" == meant, said
+
+
+def test_an_appointment_with_the_wrong_year_is_still_announced():
+    gone = datetime.fromtimestamp(time.time() - 330 * 86400).replace(hour=14, minute=30)
+    gone = gone.replace(day=min(gone.day, 28), second=0, microsecond=0)
+    start, end = f"{gone:%Y-%m-%d %H:%M}", f"{gone:%Y-%m-%d} 16:00"
+    said = _call("calendar_event_add", title="Dentist", start=start, end=end)
+    assert said.startswith("OK") and "in the past" not in said
+    event = personal_os.list_events()[0]
+    assert event["start_at"] == gone.replace(year=gone.year + 1).timestamp()
+    assert event["end_at"] - event["start_at"] == 90 * 60
+    assert _call("reminder_add", text="Call the dentist", when=start).startswith("OK")
+    assert reminders.list_all()[0].due_at == event["start_at"]
+    # Over new year, with one year for both.
+    trip = personal_os.event_span("2028-12-30", "2028-01-02")
+    assert [datetime.fromtimestamp(at).strftime("%Y-%m-%d") for at in trip[:2]] == [
+        "2028-12-30",
+        "2029-01-03",
+    ]
+    # What was asked about the past stays in the past.
+    personal_os.create_event("Long ago", start_at=gone.timestamp())
+    month = _call("calendar_event_list", start=f"{gone:%Y-%m-%d}", end=f"{gone:%Y-%m-%d}")
+    assert "Long ago" in month and "Dentist" not in month

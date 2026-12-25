@@ -1840,6 +1840,7 @@ def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
             args.get("start") or "today",
             args.get("end") or (None if args.get("start") else "in 30 days"),
             all_day=True,
+            ahead=False,  # last January can be asked for
         )
     except ValueError:  # "this week": showing more than was asked beats an error
         start, end, _ = _personal_os.event_span("today", "in 30 days", all_day=True)

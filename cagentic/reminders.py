@@ -202,6 +202,7 @@ def time_of(said: str) -> tuple[float, dict | None]:
             f"no time could be read from '{said}'. Write it as YYYY-MM-DD HH:MM, "
             "'friday 15:00' or 'in 2 hours'"
         )
+    moment = when.coming(moment)
     if moment.at < time.time() - 60:
         raise ValueError(f"'{said}' is {when.say(moment.at).removeprefix('on ')}, which is over")
     return moment.at, None

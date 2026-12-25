@@ -43,7 +43,9 @@ def _new_id(prefix: str) -> str:
     return prefix + secrets.token_hex(4)
 
 
-def read_time(value: Any, name: str, now: float | None = None) -> when.Moment | None:
+def read_time(
+    value: Any, name: str, now: float | None = None, *, ahead: bool = False
+) -> when.Moment | None:
     """A number as it is, words as the time they mean, None for nothing at all.
 
     ValueError for words that can't be read: a goal lost its date without a word, and an event was
@@ -58,12 +60,12 @@ def read_time(value: Any, name: str, now: float | None = None) -> when.Moment | 
         raise ValueError(
             f"no time could be read from the {name} '{value}'. Write it as YYYY-MM-DD HH:MM"
         )
-    return moment
+    return when.coming(moment, now) if ahead else moment
 
 
 def parse_timestamp(value: Any, name: str = "time") -> float | None:
     """Unix seconds from a number, a date, or words such as "friday at 15:00"."""
-    moment = read_time(value, name)
+    moment = read_time(value, name, ahead=True)
     return moment.at if moment else None
 
 
@@ -74,10 +76,10 @@ def _midnight(at: float, days: int = 0) -> float:
 
 
 def event_span(
-    start_at: Any, end_at: Any = None, *, length: Any = None, all_day: bool = False
+    start_at: Any, end_at: Any = None, *, length: Any = None, all_day: bool = False, ahead=True
 ) -> tuple[float, float, bool]:
     """From when until when an event is, and whether it takes whole days."""
-    first = read_time(start_at, "start")
+    first = read_time(start_at, "start", ahead=ahead)
     if first is None:
         raise ValueError("event start time is required")
     return _until(first, end_at, length, all_day)
@@ -89,6 +91,8 @@ def _until(
     last = read_time(end_at, "end")
     if last and last.kind != "day":
         last = read_time(end_at, "end", first.at)  # "16:00" and "in an hour" count from the start
+    elif last and last.at < first.at:
+        last = when.coming(last, first.at)  # from December 30 to January 2
     if last and last.kind == "clock":
         if last.at - first.at > 23 * 3600 and when.clock(last.at) == when.clock(first.at):
             last = None  # a small model repeats the start: 15:00 to 15:00 is not a whole day
@@ -121,7 +125,7 @@ def moved_span(event: dict, changes: dict) -> tuple[float, float, bool]:
     old = datetime.fromtimestamp(begin)
     whole = bool(event.get("all_day"))
     all_day = bool(changes.get("all_day", whole))
-    first = read_time(changes.get("start_at"), "start")
+    first = read_time(changes.get("start_at"), "start", ahead=True)
     if first and first.kind == "clock":
         # "Move it to 17:00" is about the day it is on, not about today.
         first = read_time(f"{old:%Y-%m-%d} {changes['start_at']}", "start")
@@ -348,22 +352,21 @@ def create_event(
 
 
 def list_events(
-    *, start_at: Any = None, end_at: Any = None, include_cancelled: bool = False
+    *, start_at: float | None = None, end_at: float | None = None, include_cancelled: bool = False
 ) -> list[dict]:
-    start = parse_timestamp(start_at)
-    end = parse_timestamp(end_at)
     events = [item for item in storage.list_values("os_events") if isinstance(item, dict)]
     if not include_cancelled:
         events = [event for event in events if event.get("status") != "cancelled"]
-    if start is not None:
+    if start_at is not None:
         # One that ends as the day begins, like yesterday's birthday, is over.
         events = [
             event
             for event in events
-            if float(event.get("end_at") or 0) > start or float(event.get("start_at") or 0) >= start
+            if float(event.get("end_at") or 0) > start_at
+            or float(event.get("start_at") or 0) >= start_at
         ]
-    if end is not None:
-        events = [event for event in events if float(event.get("start_at") or 0) <= end]
+    if end_at is not None:
+        events = [event for event in events if float(event.get("start_at") or 0) <= end_at]
     events.sort(key=lambda event: (float(event.get("start_at") or 0), event.get("title", "")))
     return events
 

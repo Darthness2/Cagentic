@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
 MORNING = 9  # when only a day is named
@@ -202,6 +202,19 @@ def parse(text: str, now: float | None = None) -> Moment | None:
         return _read(plain, base)
     except (ValueError, OverflowError, OSError):
         return None  # the 31st of February, or a year no clock knows
+
+
+def coming(moment: Moment, now: float | None = None) -> Moment:
+    """The 5th of January, said in December, is the next one: a model adds the year it was told.
+
+    Only when that is nearer than the one that is over, so that yesterday stays yesterday.
+    """
+    base = datetime.fromtimestamp(time.time() if now is None else now)
+    day = datetime.fromtimestamp(moment.at)
+    later = _in_month(day, day.year + 1, day.month)
+    if moment.kind == "day" and timedelta(0) <= later - base < base - day:
+        return replace(moment, at=later.timestamp())
+    return moment
 
 
 def _normal(plain: str) -> str:
