@@ -211,7 +211,9 @@ class AnthropicClient:
                         )
                         pending.setdefault(name, []).append(cid)
                     raw.append({"role": "assistant", "content": blocks})
-                else:
+                elif content.strip():
+                    # A message with only reasoning in it has nothing to send, and
+                    # Anthropic refuses an empty one.
                     raw.append({"role": "assistant", "content": content})
                 continue
 

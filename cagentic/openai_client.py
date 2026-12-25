@@ -125,6 +125,11 @@ class OpenAIClient:
                         }
                     )
                     pending.setdefault(name, []).append(cid)
+                if not new_tcs and not (m.get("content") or "").strip():
+                    # Only reasoning so far, which has no field here. An empty
+                    # assistant message is refused by some servers and tells the
+                    # model it already answered.
+                    continue
                 out.append(
                     {
                         "role": "assistant",

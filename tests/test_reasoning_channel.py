@@ -325,6 +325,21 @@ def test_reasoning_is_never_sent_as_part_of_an_answer() -> None:
     assert api[1] == {"role": "assistant", "content": "b"}
 
 
+def test_a_message_with_only_reasoning_is_not_sent_as_an_empty_answer() -> None:
+    from cagentic.anthropic_client import AnthropicClient
+    from cagentic.openai_client import OpenAIClient
+
+    chat = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "thinking": "hm"},
+        {"role": "user", "content": "Write the answer."},
+    ]
+    sent = OpenAIClient("k")._normalize(chat)
+    assert [m["role"] for m in sent] == ["user"]
+    _system, sent = AnthropicClient("k")._convert_messages(chat)
+    assert [m["role"] for m in sent] == ["user"]
+
+
 def test_the_prompt_no_longer_tells_models_to_write_tags(home) -> None:
     prompt = _engine(home).messages[0]["content"]
     assert "<think>" not in prompt
