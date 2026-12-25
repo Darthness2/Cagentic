@@ -13,9 +13,10 @@ keeps its four dependencies; the Windows and Mac builds bundle it.
 What the shell adds on top of the gateway:
 
 - a branded first screen the instant the window opens, while the runtime boots behind it;
-- first-run setup in that screen: start Ollama if it is installed but not running, point at the
-  download if it isn't, and fetch a starter model when there are none — so someone who has never
-  seen a terminal gets from double-click to a chat;
+- the start itself: Ollama is started if it is installed but not running, behind the page. The app
+  always opens, with the chosen model, an installed one or none (the first one is chosen and
+  downloaded in the app). Only a missing Ollama has something to say before that, and it can be
+  skipped;
 - one instance: launching it again brings the existing window forward instead of starting a
   second gateway;
 - native chrome that follows the app's theme (the Windows title bar goes dark with it), the
@@ -29,6 +30,7 @@ gateway, routines and the extension keep running; quitting stops the gateway wit
 from __future__ import annotations
 
 import atexit
+import ipaddress
 import json
 import logging
 import os
@@ -40,10 +42,9 @@ import sys
 import threading
 import time
 import webbrowser
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from . import __version__, config, desktop_background, updater
 
@@ -58,77 +59,12 @@ WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2
 BACKGROUND = {"dark": "#000000", "light": "#ffffff"}
 
 
-# --------------------------------------------------------------------------- starter models --
+# What the start screen says about an error nobody foresaw. Its own words go to the log: "Port out
+# of range 0-65535" helps nobody who only opened an app.
+UNEXPECTED = "Something went wrong that Cagentic didn't expect. The log has the details."
 
 
-@dataclass(frozen=True)
-class StarterModel:
-    id: str
-    name: str
-    blurb: str
-    size: str
-    min_ram_gb: int
-
-
-# Two, because the choice that matters on first run is size against capability and more options
-# would only hide that. Both call tools natively, which the agent loop leans on; a model that
-# can't would fall back to the text protocol and feel worse than it is. Anything else is a
-# download away from the model menu once the app is open.
-STARTER_MODELS = (
-    StarterModel(
-        "qwen3:8b",
-        "Qwen 3 · 8B",
-        "Sharper reasoning and tool use. Best with 16 GB of memory.",
-        "5.2 GB",
-        16,
-    ),
-    StarterModel(
-        "llama3.2",
-        "Llama 3.2 · 3B",
-        "Quick and light. Runs well on almost any recent computer.",
-        "2.0 GB",
-        0,
-    ),
-)
-
-
-def total_memory_gb() -> float | None:
-    """Physical memory, to order the starter models. None when it can't be read."""
-    try:
-        if sys.platform == "win32":
-            import ctypes
-
-            class _MemoryStatus(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            status = _MemoryStatus()
-            status.dwLength = ctypes.sizeof(_MemoryStatus)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
-                return status.ullTotalPhys / 1024**3
-            return None
-        pages = os.sysconf("SC_PHYS_PAGES")
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        return pages * page_size / 1024**3
-    except (AttributeError, OSError, ValueError):
-        return None
-
-
-def starter_models(memory_gb: float | None) -> list[StarterModel]:
-    """The starter models, the one this machine can run comfortably first."""
-    models = list(STARTER_MODELS)
-    if memory_gb is None or memory_gb < STARTER_MODELS[0].min_ram_gb:
-        models.sort(key=lambda m: m.min_ram_gb)
-    return models
+# --------------------------------------------------------------------------- the first model --
 
 
 def pick_installed_model(
@@ -161,6 +97,12 @@ def pick_installed_model(
     return next((str(m["name"]) for m in sorted(here, key=rank) if not problem(m)), None)
 
 
+def first_model(client: Any) -> str:
+    """What the app uses while nobody has chosen a model: the best installed one, or ""."""
+    models = client.list_models_detailed()
+    return pick_installed_model(models, lambda model: _cant_run(client, model)) or ""
+
+
 def _cant_run(client: Any, model: dict) -> str:
     """Why this Ollama can't run one of its own models, or ""."""
     from . import ollama_support
@@ -178,6 +120,8 @@ def _cant_run(client: Any, model: dict) -> str:
 
 # Seconds between two looks for an Ollama that wasn't there.
 OLLAMA_POLL = 3.0
+# How long the start waits for Ollama's list of models, to open with one of them.
+OLLAMA_GLANCE = 1.5
 # The same while it is being started.
 OLLAMA_LOOK = 0.25
 # How long Ollama may take to come up. A Windows computer that was just switched on needs 20 s and
@@ -186,10 +130,25 @@ OLLAMA_PATIENCE = 90.0
 
 
 def _is_local_host(host: str) -> bool:
-    from urllib.parse import urlparse
+    name = (urlparse(host if "://" in host else f"http://{host}").hostname or "").lower()
+    if name in ("localhost", ""):
+        return True
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
 
-    hostname = (urlparse(host if "://" in host else f"http://{host}").hostname or "").lower()
-    return hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "")
+
+def _can_start(host: str) -> bool:
+    """Whether an Ollama started by Cagentic would answer at *host*.
+
+    Not one behind https or a path, even on this computer: Ollama serves neither itself, so that
+    is a proxy's address, and one started here would answer somewhere else.
+    """
+    at = urlparse(host)
+    ours = _is_local_host(host) and at.scheme == "http" and at.path in ("", "/")
+    return ours and ollama_launch_command() is not None
 
 
 def ollama_launch_command() -> list[str] | None:
@@ -219,8 +178,6 @@ def start_ollama(command: list[str], host: str = "") -> Any:
     Returns its process, or None when there was nothing to start. *host* is where Cagentic looks
     for it: on another port than its usual one it has to be told, or the wait would be in vain.
     """
-    from urllib.parse import urlparse
-
     env = dict(os.environ)
     at = urlparse(host)
     if at.port not in (None, 11434) and not env.get("OLLAMA_HOST"):
@@ -301,13 +258,13 @@ def _bring_up(client: Any) -> str:
     state = ollama_state(client)
     if state == "running":
         return ""
-    if not _is_local_host(client.host):
-        return _not_running(client.host)
+    command = ollama_launch_command()
+    if state == "stopped" and _is_local_host(client.host) and command is None:
+        return "Ollama isn't installed on this computer."
     process = None
     if state == "stopped":
-        command = ollama_launch_command()
-        if command is None:
-            return "Ollama isn't installed on this computer."
+        if command is None or not _can_start(client.host):
+            return _not_running(client.host)
         process = start_ollama(command, client.host)
         if process is None:
             return "Ollama couldn't be started. Open it yourself, then try again."
@@ -328,6 +285,8 @@ def _bring_up(client: Any) -> str:
 
 def ollama_state(client: Any, timeout: float = 2.0) -> str:
     """ "running", "slow" when it is there but doesn't answer in time, or "stopped"."""
+    import requests
+
     from .ollama_client import OllamaError, OllamaUnreachableError
 
     try:
@@ -335,134 +294,10 @@ def ollama_state(client: Any, timeout: float = 2.0) -> str:
         return "running"
     except OllamaUnreachableError:
         return "stopped"
-    except OllamaError:
-        return "slow"
-
-
-class PullCancelled(Exception):
-    pass
-
-
-PULL_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 15.0, 30.0)
-
-
-def pull_model(
-    host: str,
-    model: str,
-    on_progress: Callable[[dict], None],
-    cancelled: threading.Event,
-) -> None:
-    """Download a model through Ollama's /api/pull, reporting combined progress.
-
-    Ollama streams one line per layer update; the totals here add the layers up, so the bar
-    describes the whole download rather than restarting at every layer. A first-run download
-    is the first thing a new person sees, so it retries what passes on its own (a dropped
-    connection, a damaged piece) the way the model browser does, and fails with
-    `model_hub.explain_pull_error`'s sentence rather than a requests traceback.
-    """
-    from . import pull_cleanup
-    from .ollama_client import OllamaClient
-
-    client = OllamaClient(host)
-    unfinished = pull_cleanup.Unfinished(client, model)
-    try:
-        _pull_with_retries(client, host, model, on_progress, cancelled, unfinished.saw)
-    except Exception:
-        # Whatever can't be deleted yet is cleared by the gateway once the app is up.
-        unfinished.discard()
-        raise
-    unfinished.finished()
-
-
-def _pull_with_retries(
-    client: Any,
-    host: str,
-    model: str,
-    on_progress: Callable[[dict], None],
-    cancelled: threading.Event,
-    saw: Callable[[str], None],
-) -> None:
-    from . import pull_repair
-    from .model_hub import explain_pull_error
-
-    layers: dict[str, tuple[int, int]] = {}
-    started = time.monotonic()
-    failures = 0
-    repaired = False
-    while True:
-        before = sum(done for done, _ in layers.values())
-        try:
-            _pull_once(client, model, layers, started, on_progress, cancelled, saw)
-            return
-        except PullCancelled:
-            raise
-        except Exception as exc:
-            if cancelled.is_set():
-                raise PullCancelled() from exc
-            raw = str(exc) or exc.__class__.__name__
-            friendly, retryable = explain_pull_error(raw, model)
-            _log.warning("pull of %s failed: %s", model, raw)
-            if not repaired and pull_repair.is_damaged_leftover(raw):
-                repaired = True
-                if pull_repair.clear_damaged_leftovers(host):
-                    continue
-            if sum(done for done, _ in layers.values()) > before:
-                failures = 0
-            failures += 1
-            if not retryable or failures > len(PULL_RETRY_DELAYS):
-                raise RuntimeError(friendly) from exc
-            delay = PULL_RETRY_DELAYS[failures - 1]
-            on_progress(
-                {
-                    "status": f"{friendly} Trying again in {delay:g}s…",
-                    "completed": sum(done for done, _ in layers.values()),
-                    "total": sum(size for _, size in layers.values()),
-                    "rate": 0,
-                    "retrying": True,
-                }
-            )
-            if cancelled.wait(delay):
-                raise PullCancelled() from exc
-
-
-def _pull_once(
-    client: Any,
-    model: str,
-    layers: dict[str, tuple[int, int]],
-    started: float,
-    on_progress: Callable[[dict], None],
-    cancelled: threading.Event,
-    saw: Callable[[str], None],
-) -> None:
-    stream = client.pull_stream(model)
-    try:
-        for event in stream:
-            if cancelled.is_set():
-                raise PullCancelled()
-            if event.get("error"):
-                raise RuntimeError(str(event["error"]))
-            digest = event.get("digest")
-            if digest and event.get("total"):
-                saw(str(digest))
-                layers[digest] = (int(event.get("completed") or 0), int(event["total"]))
-            completed = sum(done for done, _ in layers.values())
-            total = sum(size for _, size in layers.values())
-            elapsed = max(time.monotonic() - started, 0.001)
-            on_progress(
-                {
-                    "status": str(event.get("status") or ""),
-                    "completed": completed,
-                    "total": total,
-                    "rate": completed / elapsed if completed else 0,
-                }
-            )
-            if event.get("status") == "success":
-                return
-    finally:
-        close = getattr(stream, "close", None)
-        if close is not None:
-            close()  # closing the connection is how Ollama is told to stop
-    raise RuntimeError("Ollama closed the download before it finished")
+    except OllamaError as exc:
+        # Windows takes over two seconds to say that nobody listens at a port of this computer. A
+        # program that does listen is connected to at once, however busy it is.
+        return "stopped" if isinstance(exc.__cause__, requests.ConnectTimeout) else "slow"
 
 
 # ------------------------------------------------------------------- preferences & theme ----
@@ -747,11 +582,8 @@ class DesktopApi:
     def get_ollama(self) -> None:
         webbrowser.open(OLLAMA_DOWNLOAD_URL)
 
-    def pull_model(self, model: str) -> None:
-        self._app.start_pull(str(model))
-
-    def cancel_pull(self) -> None:
-        self._app.cancel_pull()
+    def skip_setup(self) -> None:
+        self._app.skip_setup()
 
     def open_logs(self) -> None:
         open_folder(self._app.log_path.parent)
@@ -811,14 +643,12 @@ class DesktopApp:
         self._try_lock = threading.Lock()
         self._watch_over = threading.Event()
         self._loaded = threading.Event()
-        self._pull_cancel = threading.Event()
-        self._pulling = False
+        self._screen = ""  # what the start screen shows, or will once it is loaded
+        self._skipped = False  # open without Ollama: the person said so
         self._runtime: threading.Thread | None = None
         self._runtime_code: int | None = None
-        self._ollama_host = "http://localhost:11434"
         self._geometry: dict[str, int] = {}
         self.tray: desktop_background.Tray | None = None
-        self.background = False  # launched at sign-in: no window until something needs one
         self._quitting = False
         self._window_hidden = False
         self.updates = updater.UpdateManager(
@@ -856,11 +686,21 @@ class DesktopApp:
         self._wait(done, wait)
 
     def splash(self, view: str, **fields: Any) -> None:
+        """What the start screen shows from now on.
+
+        The start doesn't wait for the window, which on Windows takes a second or two to come up
+        cold: it draws the newest of these when it is there (`on_loaded`).
+        """
         if self.window is None or self.gateway is not None:
             return
-        self._wait(self._loaded, 10)
-        payload = json.dumps({"view": view, **fields})
-        self._run_js(f"window.cagenticSplash && cagenticSplash.show({payload})")
+        self._screen = json.dumps({"view": view, **fields})
+        if self._loaded.is_set():
+            self._draw()
+
+    def _draw(self, wait: float = 5.0) -> None:
+        if self._screen:
+            script = f"window.cagenticSplash && cagenticSplash.show({self._screen})"
+            self._run_js(script, wait=wait)
 
     def status(self, text: str) -> None:
         self.splash("starting", status=text)
@@ -870,6 +710,11 @@ class DesktopApp:
     def retry(self) -> None:
         self._retry.set()
 
+    def skip_setup(self) -> None:
+        """Open the app as it is. Ollama can be installed or started later, from in there."""
+        self._skipped = True
+        self._retry.set()
+
     def set_theme(self, theme: str) -> None:
         if theme == self.theme and self.prefs.get("theme") == theme:
             return
@@ -877,44 +722,6 @@ class DesktopApp:
         self.prefs["theme"] = theme
         save_prefs(self.prefs)
         self._apply_chrome()
-
-    def start_pull(self, model: str) -> None:
-        if self._pulling:
-            return
-        allowed = {m.id: m for m in STARTER_MODELS}
-        if model not in allowed:
-            return
-        self._pulling = True
-        self._pull_cancel.clear()
-        threading.Thread(target=self._pull, args=(allowed[model],), daemon=True).start()
-
-    def cancel_pull(self) -> None:
-        self._pull_cancel.set()
-
-    def _pull(self, model: StarterModel) -> None:
-        last = [0.0]
-
-        def progress(p: dict) -> None:
-            now = time.monotonic()
-            # The page needs ~7 updates a second, not hundreds. A retry notice always goes
-            # through: it follows the last progress line within milliseconds, so the throttle
-            # dropped it, and the screen sat frozen through the whole wait with no reason given.
-            if p.get("retrying") or now - last[0] >= 0.15:
-                last[0] = now
-                self.splash("pulling", name=model.name, **p)
-
-        self.splash("pulling", name=model.name, completed=0, total=0, status="Connecting…")
-        try:
-            pull_model(self._ollama_host, model.id, progress, self._pull_cancel)
-        except PullCancelled:
-            _log.info("pull of %s cancelled", model.id)
-        except Exception as exc:
-            _log.warning("pull of %s failed", model.id, exc_info=True)
-            self.splash("error", title="The download didn't finish", detail=str(exc))
-            self._pulling = False
-            return
-        self._pulling = False
-        self._retry.set()  # back through preparation, which now finds the model
 
     # -- window chrome -----------------------------------------------------
 
@@ -935,7 +742,9 @@ class DesktopApp:
 
     def on_loaded(self) -> None:
         self._loaded.set()
-        if self.gateway is not None:
+        if self.gateway is None:
+            self._draw(wait=0)
+        else:
             # Off the event thread: evaluate_js waits on the page, and the page is still settling.
             threading.Thread(target=self._inject_update_card, daemon=True).start()
 
@@ -1043,7 +852,6 @@ class DesktopApp:
 
     def _end(self) -> None:
         """Tell everything that is running or waiting to come to an end."""
-        self._pull_cancel.set()
         self._stop.set()
         self._watch_over.set()
         self._retry.set()
@@ -1075,30 +883,27 @@ class DesktopApp:
             # tray then failed to start there was no way to reach the app at all short of
             # launching it a second time, so it shows itself instead.
             self.bring_forward()
-        try:
-            while not self._stop.is_set():
+        while not self._stop.is_set():
+            try:
                 model = self._prepare()
-                if self._stop.is_set():
-                    return
-                if model is None and self.background:
-                    # A setup screen is up (Ollama missing, no model); in a sign-in launch
-                    # nobody would see it, so this is the moment the window has to appear.
-                    self.background = False
-                    self.bring_forward()
-                if model is not None:
+                if model is not None and not self._stop.is_set():
                     self._run(model)
-                    if self.gateway is not None or self._stop.is_set():
-                        return
-                self._retry.wait()
-                self._retry.clear()
-        except Exception as exc:  # never leave a frozen splash behind
-            _log.exception("desktop boot failed")
-            self.splash("error", detail=str(exc))
+            except Exception:  # never leave a frozen splash behind
+                _log.exception("desktop boot failed")
+                self.splash("error", detail=UNEXPECTED)
+            if self.gateway is not None or self._stop.is_set():
+                return  # it ran, and has come to its end; or the app is quitting
+            self._retry.wait()
+            self._retry.clear()
 
     def _prepare(self) -> str | None:
-        """The model to start with, or None after putting a setup screen up."""
-        from .ollama_client import OllamaClient, OllamaError
-        from .providers import parse_model
+        """The model to open with: the chosen one, else one that is installed, else "".
+
+        None means that the start screen has something to say first, which is only that Ollama
+        isn't on this computer (or not at its address). Whatever takes time is left for when the
+        page is there (`_catch_up`): the app doesn't need Ollama to open, only to answer.
+        """
+        from .providers import build_client, parse_model
 
         with self._try_lock:
             self._watch_over.set()
@@ -1107,39 +912,32 @@ class DesktopApp:
         configured = os.environ.get("CAGENTIC_MODEL") or cfg.get("model")
         configured = configured.strip() if isinstance(configured, str) else ""
         if configured and parse_model(configured)[0] != "ollama":
-            return configured  # a cloud model: nothing local to check
-
-        host = os.environ.get("OLLAMA_HOST") or cfg.get("host") or self._ollama_host
-        client = OllamaClient(str(host))
-        self._ollama_host = client.host
-        self.status("Looking for Ollama…")
-        models: list[dict] | None
-        try:
-            models = client.list_models_detailed()
-        except OllamaError:
-            models = None
-            command = ollama_launch_command() if _is_local_host(client.host) else None
-            if command and start_ollama(command):
-                self.status("Starting Ollama…")
-                deadline = time.monotonic() + 25
-                while models is None and time.monotonic() < deadline and not self._stop.is_set():
-                    time.sleep(1.0)
-                    try:
-                        models = client.list_models_detailed()
-                    except OllamaError:
-                        models = None
-            if models is None:
-                self._show_ollama_missing(client.host, installed=command is not None)
-                self._watch_for_ollama(client)
-                return None
-
-        if configured:
+            return configured  # Ollama has no part in it
+        if self._skipped:
             return configured
-        chosen = pick_installed_model(models, lambda model: _cant_run(client, model))
-        if chosen is None:
-            starters = starter_models(total_memory_gb())
-            self.splash("models", models=[m.__dict__ for m in starters])
+        client = build_client(cfg, "ollama")
+        # At sign-in nobody is there to be asked. Ollama may not be up yet, or be on a computer
+        # that is still asleep: the window used to come up by itself to say so.
+        can_ask = not self._window_hidden and not _can_start(client.host)
+        if configured and not can_ask:
+            return configured
+
+        self.status("Looking for Ollama…")
+
+        def ask() -> str:
+            if configured:
+                client.list_models_detailed()
+            return configured or first_model(client)
+
+        # When it is up this takes milliseconds. Where the answer decides whether the app opens,
+        # it may take the seconds that Windows needs to find out that nobody is listening.
+        chosen, missing = self._glance(ask, 6.0 if can_ask else OLLAMA_GLANCE)
+        if missing and can_ask:
+            self._show_ollama_missing(client.host)
+            self._watch_for_ollama(client)
             return None
+        if not chosen or configured:
+            return configured  # not known yet, or none: `_catch_up` goes on from here
         cfg["model"] = chosen
         try:
             config.save(cfg)
@@ -1148,29 +946,43 @@ class DesktopApp:
         _log.info("no model configured; using installed %s", chosen)
         return chosen
 
-    def _show_ollama_missing(self, host: str, *, installed: bool) -> None:
-        if not _is_local_host(host):
+    def _glance(self, ask: Callable[[], str], patience: float) -> tuple[str, bool]:
+        """What *ask* finds out from Ollama, "" if not in time; and whether nothing is there."""
+        from .ollama_client import OllamaError, OllamaUnreachableError
+
+        answered = threading.Event()
+        said: list[Any] = ["", False]
+
+        def run() -> None:
+            try:
+                said[0] = ask()
+            except OllamaError as exc:
+                said[1] = isinstance(exc, OllamaUnreachableError)
+            except Exception:
+                _log.exception("couldn't look for a model")
+            finally:
+                answered.set()
+
+        threading.Thread(target=run, name="cagentic-ollama-glance", daemon=True).start()
+        self._wait(answered, patience)
+        return said[0], said[1]
+
+    def _show_ollama_missing(self, host: str) -> None:
+        if _is_local_host(host):
+            self.splash("ollama")
+        else:
             self.splash(
                 "ollama",
                 title="Can't reach Ollama",
                 detail=f"Cagentic is set to use Ollama at {host}, which isn't answering.",
+                remote=True,
             )
-        elif installed:
-            self.splash(
-                "ollama",
-                title="Ollama didn't start",
-                detail="Ollama is installed but isn't responding. Open it from the Start menu, "
-                "or reinstall it, and Cagentic will continue on its own.",
-            )
-        else:
-            self.splash("ollama")
 
     def _watch_for_ollama(self, client: Any) -> None:
         """Poll while the setup screen is up, so installing Ollama is all it takes to move on.
 
         Each watcher belongs to one screen and ends with it (`_prepare`). They used to run on: after
-        three presses of "Try again" four of them found Ollama, each moved the start on, and the
-        last ones did it over the list of models or a running download.
+        three presses of "Try again" four of them found Ollama, and each moved the start on.
         """
         from .ollama_client import OllamaError
 
@@ -1202,27 +1014,25 @@ class DesktopApp:
             cwd=Path.home(),
             on_gateway=self._on_gateway,
             stop_event=self._stop,
+            result={},
         )
         try:
             self._runtime_code = cli._run_runtime(options)
         except SystemExit as exc:
             self._runtime_code = exc.code if isinstance(exc.code, int) else 1
-        except Exception as exc:
+        except Exception:
             _log.exception("runtime crashed")
             self._runtime_code = 1
-            if self.gateway is None:
-                self.splash("error", detail=str(exc))
-            return
         if self.gateway is None and not self._stop.is_set():
-            self.splash(
-                "error",
-                detail="The assistant stopped before it was ready. The log has the details.",
-            )
+            self.splash("error", detail=(options.result or {}).get("error") or UNEXPECTED)
 
     def _on_gateway(self, gateway: Any) -> None:
         # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
         # ::1 first, and the gateway binds IPv4 — a second of nothing on every launch.
         url = f"http://127.0.0.1:{gateway.port}/?shell=desktop"
+        # The webview may still be coming up. An address given to it before it has its first page
+        # would race with that one.
+        self._wait(self._loaded, 15.0)
         self._run_js("window.cagenticSplash && cagenticSplash.leave()", wait=1.0)
         time.sleep(0.28)  # the splash's fade-out
         # WKWebView holds the scripts pywebview runs to the page's Content-Security-Policy, and
@@ -1237,6 +1047,45 @@ class DesktopApp:
         _log.info("gateway ready on port %s", gateway.port)
         self.window.load_url(url)
         self.updates.start()
+        threading.Thread(
+            target=self._catch_up, args=(gateway,), name="cagentic-catch-up", daemon=True
+        ).start()
+
+    def _catch_up(self, gateway: Any) -> None:
+        """What the page didn't wait for: Ollama itself, and a first model from what it has.
+
+        While no model is chosen this goes on until Ollama answers, so that one installed or
+        started later is found like one that was there from the beginning.
+        """
+        from .ollama_client import OllamaError
+        from .providers import build_client, parse_model
+
+        if gateway.model and parse_model(gateway.model)[0] != "ollama":
+            return
+        problem = wake_ollama(build_client(gateway.config, "ollama"))
+        if problem:
+            _log.info("%s", problem)
+        else:
+            self._have_page_look()
+        while not gateway.model and not self._stop.is_set():
+            try:
+                chosen = first_model(build_client(gateway.config, "ollama"))
+            except OllamaError:
+                self._stop.wait(OLLAMA_POLL)
+                continue
+            if chosen and gateway.choose_first_model(chosen):
+                _log.info("no model chosen; using installed %s", chosen)
+                self._have_page_look()
+            return
+
+    def _have_page_look(self) -> None:
+        """Have the page ask again which models there are, and whether Ollama is on.
+
+        It does so by itself only now and then: for up to 20 seconds after Ollama had come up the
+        window went on saying "Ollama is off".
+        """
+        for ask in ("memPoll", "loadModelCatalog"):
+            self._run_js(f"typeof {ask} === 'function' && void {ask}()", wait=1.0)
 
 
 def _show_fatal(message: str) -> None:
@@ -1407,7 +1256,6 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     app = DesktopApp(log_path)
-    app.background = background
     app._window_hidden = background and desktop_background.tray_supported()
     instance = SingleInstance(on_show=app.bring_forward)
     if background and instance.signal_existing_quietly():

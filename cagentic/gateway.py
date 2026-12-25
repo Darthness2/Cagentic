@@ -241,6 +241,7 @@ def ollama_address(typed: str) -> str:
     return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
 
 
+_CHAT_GONE = "This chat isn't there any more. Was it deleted in another window?"
 _CHAT_BUSY = (
     "It is still being answered in another window. Stop it there, or wait until it is done."
 )
@@ -571,6 +572,13 @@ def _skill_steps(path: object) -> str:
     return body if len(body) <= _SKILL_STEPS_CHARS else body[:_SKILL_STEPS_CHARS].rstrip() + "\n\n…"
 
 
+def client_problem(provider: str, exc: Exception) -> str:
+    """Why no model of *provider* can be used, as a sentence for the page."""
+    if isinstance(exc, MissingKeyError):
+        return f"{_PROVIDER_NAMES[provider]} needs an API key. Add it in Settings > Models."
+    return str(exc)
+
+
 class Gateway:
     def __init__(self, agent, config: dict, port: int = 8700) -> None:
         self.agent = agent
@@ -579,6 +587,8 @@ class Gateway:
         self.requested_port = port
         self.port_fallback = False
         self.start_notice: str | None = None
+        # What is wrong with the settings this run started with, as a sentence. The window shows it.
+        self.start_problem = ""
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.error: str | None = None
@@ -586,7 +596,7 @@ class Gateway:
         _, configured_name = _parse_model(configured_model)
         self._model_spec = (
             agent.state.active_model_spec
-            or (configured_model if configured_model and configured_name == agent.model else None)
+            or (configured_model if configured_name and configured_name == agent.model else None)
             or agent.model
         )
         _warm_model_cache(config)
@@ -1631,7 +1641,7 @@ class Gateway:
                 return {"error": _CHAT_BUSY}
         data = sessions.load(chat_id)
         if not data:
-            return {"error": "It isn't there any more. Was it deleted in another window?"}
+            return {"error": _CHAT_GONE}
         if data.get("project") is not None:
             try:
                 data["project"] = self.validate_project(data["project"])
@@ -1948,7 +1958,7 @@ class Gateway:
         # Current model shown with provider prefix if cloud.
         current = self._model_spec
         models = list(dict.fromkeys(models))
-        if current not in models:
+        if current and current not in models:
             models.insert(0, current)
         raw_gw_cfg = self.config.get("gateway")
         gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}
@@ -2545,6 +2555,11 @@ class Gateway:
         self.config["model"] = ""
         self._persist_command_config()
 
+    @property
+    def model(self) -> str:
+        """The chosen model's spec, "" while there is none."""
+        return self._model_spec
+
     def choose_first_model(self, spec: str) -> bool:
         """Choose *spec* if there is no model yet. Whoever asked for one meanwhile was first."""
         with self._model_lock:
@@ -2553,11 +2568,19 @@ class Gateway:
             return not self.set_model(spec).get("error")
 
     def _model_for_chat(self, spec: str) -> str:
-        """A saved chat's own model, or the selected one if its model has been deleted."""
+        """A saved chat's own model, or the selected one if its model has been deleted.
+
+        The same without a key for it: the chat can still be read, and go on with another model.
+        """
         spec = str(spec or "").strip()
         if not spec or self._model_id(spec) == self._model_id(self._model_spec):
             return self._model_spec
         provider, name = _parse_model(spec)
+        if provider in _PROVIDER_NAMES:
+            try:
+                _build_client(self.config, provider)
+            except MissingKeyError:
+                return self._model_spec
         if provider == "magnitude":
             known = [m["id"] for m in magnitude.engine.known_models()]
             return spec if name in known else self._model_spec
@@ -3314,10 +3337,8 @@ class Gateway:
             return "model name is required"
         try:
             new_client = _build_client(self.config, provider)
-        except MissingKeyError:
-            return f"{_PROVIDER_NAMES[provider]} needs an API key. Add it in Settings > Models."
         except RuntimeError as exc:
-            return str(exc)
+            return client_problem(provider, exc)
         with self._model_lock:
             self.agent.client = self.agent.engine.client = new_client
             self.agent.model = model_name
@@ -3334,9 +3355,14 @@ class Gateway:
         """
         with self._actors_lock:  # these hold a client of their own
             self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
-        if _parse_model(self._model_spec)[0] not in _PROVIDER_NAMES:
+        # Without its key at the start the app runs without a model, and the choice is still there.
+        chosen = self._model_spec or str(self.config.get("model") or "")
+        if _parse_model(chosen)[0] not in _PROVIDER_NAMES:
             return
-        if self._activate_model(self._model_spec) is None:
+        if self._activate_model(chosen) is None:
+            self.start_problem = ""
+            return
+        if not self._model_spec:
             return
         # Without a key none of its models can answer, as if this one had been deleted.
         following = self._model_after(self._model_spec)
@@ -3926,8 +3952,12 @@ class Gateway:
         self, session_id: str, message: str, emit, panels: bool | None = None
     ) -> None:
         actor = self._session_actor(session_id)
-        if actor is None or not actor["lock"].acquire(blocking=False):
-            emit("error", {"text": "session is busy or unavailable"})
+        if actor is None:
+            missing = sessions.load(session_id) is None
+            emit("error", {"text": _CHAT_GONE if missing else NO_MODEL})
+            return
+        if not actor["lock"].acquire(blocking=False):
+            emit("error", {"text": _CHAT_BUSY})
             return
         engine = actor["engine"]
         data = actor["session"]
@@ -4014,7 +4044,7 @@ class Gateway:
                 return {
                     "ok": True,
                     "text": (
-                        f"current model: {self._model_spec}\n"
+                        f"current model: {self._model_spec or 'none'}\n"
                         "use /models, then /model <number|unique words>"
                     ),
                 }
@@ -4067,7 +4097,7 @@ class Gateway:
             groups = (
                 agent.state.tool_groups if agent.state.tool_groups is not None else DEFAULT_GROUPS
             )
-            lines = [f"model:     {self._model_spec}"]
+            lines = [f"model:     {self._model_spec or 'none'}"]
             lines.append(f"name:     {agent.state.user_name or '(not set)'}")
             lines.append(f"workspace: {agent.state.workspace}")
             lines.append(

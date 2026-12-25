@@ -124,9 +124,10 @@ the Chrome extension's side panel, a browser tab at `http://localhost:8700`, and
   `pip install "cagentic[desktop]"` and then `cagentic-desktop`.
 
 On first launch it finds Ollama for you: it starts Ollama if it is installed but
-not running, links to the download if it isn't, and offers to fetch a starter
-model if you have none, with a progress bar. After that it opens straight into
-your chats. Launching it again brings the open window forward.
+not running, and links to the download if it isn't. The app also opens without
+Ollama and without a model. Get your first one from the models picked for your
+computer, or use your own OpenAI or Anthropic key. Launching it again brings the
+open window forward.
 
 Closing the window doesn't quit Cagentic: it keeps running in the system tray,
 so routines fire and the Chrome extension stays connected. Open it again from

@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -117,12 +118,6 @@ def test_the_choice_skips_what_cannot_run_and_prefers_what_can_act(monkeypatch):
     assert pick(broken, problem) is None
 
 
-def test_a_small_machine_is_offered_the_small_model_first():
-    assert desktop.starter_models(8)[0].id == "llama3.2"
-    assert desktop.starter_models(None)[0].id == "llama3.2"
-    assert desktop.starter_models(32)[0].id == "qwen3:8b"
-
-
 def test_first_run_with_models_installed_saves_one_and_starts(tmp_path, monkeypatch):
     ollama_lists(monkeypatch, listed("llama3.2:latest"))
     app, window = make_app(tmp_path)
@@ -130,11 +125,15 @@ def test_first_run_with_models_installed_saves_one_and_starts(tmp_path, monkeypa
     assert config.load()["model"] == "llama3.2:latest", "the CLI should find the same model"
 
 
-def test_first_run_without_models_offers_the_starters(tmp_path, monkeypatch):
+def test_the_app_opens_without_a_model(tmp_path, monkeypatch):
+    """A computer without a model was held on a screen that offered two old ones and nothing else:
+    no way in for somebody with only a cloud key, or who had just deleted their last model."""
     ollama_lists(monkeypatch, [])
     app, window = make_app(tmp_path)
-    assert app._prepare() is None
-    assert window.splash_views()[-1] == "models"
+    assert app._prepare() == ""
+    ollama_lists(monkeypatch, listed("nomic-embed-text:latest"))
+    assert app._prepare() == "", "an embedding model can't answer anybody"
+    assert set(window.splash_views()) == {"starting"}
 
 
 def test_a_cloud_model_needs_no_ollama(tmp_path, monkeypatch):
@@ -149,42 +148,82 @@ def test_a_cloud_model_needs_no_ollama(tmp_path, monkeypatch):
     assert app._prepare() == "anthropic:claude-sonnet-5-5"
 
 
+def ollama_is_off(monkeypatch, *, installed: bool) -> None:
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    def down(self, *a, **k):
+        raise OllamaUnreachableError("connection refused")
+
+    for question in ("list_models_detailed", "loaded_models"):
+        monkeypatch.setattr(f"cagentic.ollama_client.OllamaClient.{question}", down)
+    monkeypatch.setattr(
+        desktop, "ollama_launch_command", lambda: ["ollama", "serve"] if installed else None
+    )
+
+
+def nobody_is(name: str) -> bool:
+    """Whether every thread called *name* has come to its end, or does within two seconds."""
+    for _ in range(100):
+        if not any(t.name == name for t in threading.enumerate()):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def choose(model: object) -> None:
+    cfg = config.load()
+    cfg["model"] = model
+    config.save(cfg)
+
+
 def test_missing_ollama_shows_the_install_screen(tmp_path, monkeypatch):
-    from cagentic.ollama_client import OllamaError
-
-    def down(self):
-        raise OllamaError("connection refused")
-
-    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", down)
-    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    ollama_is_off(monkeypatch, installed=False)
     monkeypatch.setattr(desktop.DesktopApp, "_watch_for_ollama", lambda self, client: None)
     app, window = make_app(tmp_path)
+    for model in (None, "qwen3:8b"):
+        choose(model)
+        assert app._prepare() is None
+        assert window.splash_views()[-1] == "ollama"
+
+
+@pytest.mark.parametrize("model", ["", "qwen3:8b"])
+def test_the_app_can_be_opened_without_ollama(tmp_path, monkeypatch, model):
+    ollama_is_off(monkeypatch, installed=False)
+    choose(model)
+    app, window = make_app(tmp_path)
     assert app._prepare() is None
-    assert window.splash_views()[-1] == "ollama"
+    desktop.DesktopApi(app).skip_setup()
+    assert app._retry.is_set(), "a click on the start screen moves the start on"
+    assert app._prepare() == model
+    assert nobody_is("cagentic-ollama-watch")
 
 
-def test_an_installed_but_idle_ollama_is_started(tmp_path, monkeypatch):
-    from cagentic.ollama_client import OllamaError
+def test_an_installed_ollama_is_not_waited_for(tmp_path, monkeypatch):
+    """The window stood on "Starting Ollama…" for up to 25 seconds, and then said that Ollama
+    didn't start, on a computer where it only needed 30. The app is there meanwhile."""
+    ollama_is_off(monkeypatch, installed=True)
+    monkeypatch.setattr(
+        desktop, "start_ollama", lambda *a: pytest.fail("the page is there before Ollama")
+    )
+    app, window = make_app(tmp_path)
+    for model in ("", "qwen3:8b"):
+        choose(model)
+        assert app._prepare() == model
+    assert set(window.splash_views()) == {"starting"}
 
-    calls = {"n": 0, "started": None}
 
-    def comes_up(self):
-        calls["n"] += 1
-        if calls["started"] is None:
-            raise OllamaError("connection refused")
-        return listed("llama3.2:latest")
-
-    def start(command):
-        calls["started"] = command
-        return True
-
-    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", comes_up)
-    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
-    monkeypatch.setattr(desktop, "start_ollama", start)
-    monkeypatch.setattr(desktop.time, "sleep", lambda s: None)
-    app, _ = make_app(tmp_path)
-    assert app._prepare() == "llama3.2:latest"
-    assert calls["started"] == ["ollama", "serve"]
+def test_an_ollama_that_answers_slowly_does_not_hold_the_window_back(tmp_path, monkeypatch):
+    never = threading.Event()
+    monkeypatch.setattr(
+        "cagentic.ollama_client.OllamaClient.list_models_detailed", lambda self: never.wait(20)
+    )
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    app, window = make_app(tmp_path)
+    choose("qwen3:8b")
+    start = time.monotonic()
+    assert app._prepare() == "qwen3:8b"
+    assert time.monotonic() - start < 8
+    never.set()
 
 
 class Ollama:
@@ -257,6 +296,37 @@ def test_an_ollama_that_is_only_slow_is_not_started_again(monkeypatch):
     assert not ollama.starts
 
 
+def test_a_port_that_windows_refuses_slowly_is_an_ollama_that_is_off(monkeypatch):
+    # On Windows it takes over two seconds until a connection to this computer is refused, which
+    # is a timeout by then. It counted as an Ollama that is only slow, and none was started.
+    import requests
+
+    from cagentic.ollama_client import OllamaClient
+
+    def times_out(error):
+        def get(*a, **k):
+            raise error("timed out")
+
+        monkeypatch.setattr("cagentic.ollama_client.requests.get", get)
+
+    times_out(requests.ConnectTimeout)
+    assert desktop.ollama_state(OllamaClient()) == "stopped"
+    times_out(requests.ReadTimeout)
+    assert desktop.ollama_state(OllamaClient()) == "slow"
+
+
+def test_ollama_behind_a_proxy_is_not_ours_to_start(monkeypatch):
+    # One started here would answer at another address than the one Cagentic asks.
+    for host in ("https://localhost", "http://127.0.0.1:8080/ollama", "http://192.168.1.20:11434"):
+        ollama = Ollama(monkeypatch)
+        ollama.host = host
+        assert desktop.wake_ollama(ollama) and not ollama.starts
+    for host in ("http://127.0.0.1:11434", "http://localhost:11500", "http://127.0.1.1:11434"):
+        ollama = Ollama(monkeypatch)
+        ollama.host = host
+        assert desktop.wake_ollama(ollama) == "" and ollama.starts
+
+
 def test_the_reason_why_ollama_cannot_be_started_is_a_sentence(monkeypatch):
     missing = Ollama(monkeypatch, installed=False)
     assert desktop.wake_ollama(missing) == "Ollama isn't installed on this computer."
@@ -311,14 +381,14 @@ def test_ollama_is_started_where_cagentic_looks_for_it(monkeypatch):
 
 def test_trying_again_leaves_one_watcher_and_the_old_ones_keep_quiet(tmp_path, monkeypatch):
     """Each press left one more thread watching for Ollama. When it appeared they all moved the
-    screen on, one after the other, throwing away a chosen model and covering a running download."""
-    from cagentic.ollama_client import OllamaError
+    screen on, one after the other."""
+    from cagentic.ollama_client import OllamaUnreachableError
 
     up = threading.Event()
 
     def ask(self):
         if not up.is_set():
-            raise OllamaError("connection refused")
+            raise OllamaUnreachableError("connection refused")
         return []
 
     monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", ask)
@@ -332,26 +402,129 @@ def test_trying_again_leaves_one_watcher_and_the_old_ones_keep_quiet(tmp_path, m
     up.set()
     assert app._retry.wait(5), "Ollama is there now, so the start goes on by itself"
     app._retry.clear()
-    assert app._prepare() is None
-    assert window.splash_views()[-1] == "models"
+    assert app._prepare() == ""
     before = len(window.scripts)
     assert not app._retry.wait(0.3), "a watcher from an earlier try moved the start on again"
     assert len(window.scripts) == before, "and drew over the screen"
-    assert not [t for t in threading.enumerate() if t.name == "cagentic-ollama-watch"]
+    assert nobody_is("cagentic-ollama-watch")
+
+
+def test_try_again_tries_again_whatever_went_wrong(tmp_path, monkeypatch):
+    """After an error the start was over for good. "Try again" put "Starting…" on the screen,
+    and nothing was there any more to start anything."""
+    app, window = make_app(tmp_path)
+    tries = []
+
+    def prepare():
+        tries.append(1)
+        if len(tries) == 1:
+            raise ValueError("Port out of range 0-65535")
+        return "qwen3:8b"
+
+    monkeypatch.setattr(app, "_prepare", prepare)
+    monkeypatch.setattr(app, "_run", lambda model: app._stop.set())
+    boot = threading.Thread(target=app.boot, daemon=True)
+    boot.start()
+    for _ in range(200):
+        if "error" in window.splash_views():
+            break
+        time.sleep(0.02)
+    assert window.splash_views()[-1] == "error"
+    assert "Port out of range" not in window.scripts[-1], "a sentence, not Python's words"
+    app.retry()
+    boot.join(5)
+    assert not boot.is_alive() and len(tries) == 2
+
+
+# ---------------------------------------------------------------- what follows the page -----
+
+
+class Gateway:
+    """As much of the gateway as the shell looks at once the page is there."""
+
+    port = 18765
+
+    def __init__(self, model: str = "") -> None:
+        self.model, self.config = model, config.load()
+
+    def choose_first_model(self, spec: str) -> bool:
+        if self.model:
+            return False
+        self.model = spec
+        return True
+
+
+def test_a_first_model_is_chosen_once_ollama_is_there(tmp_path, monkeypatch):
+    """The app is open before Ollama is up, so the choice between the installed models follows."""
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    up = threading.Event()
+
+    def ask(self, *a, **k):
+        if not up.is_set():
+            raise OllamaUnreachableError("connection refused")
+        return listed("nomic-embed-text:latest", "qwen3:8b")
+
+    for question in ("list_models_detailed", "loaded_models"):
+        monkeypatch.setattr(f"cagentic.ollama_client.OllamaClient.{question}", ask)
+    started = []
+    monkeypatch.setattr(desktop, "_starts", {})
+    monkeypatch.setattr(desktop, "OLLAMA_LOOK", 0.01)
+    monkeypatch.setattr(desktop, "OLLAMA_POLL", 0.01)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
+    monkeypatch.setattr(desktop, "start_ollama", lambda *a: started.append(up.set()) or object())
+    app, window = make_app(tmp_path)
+    gateway = Gateway()
+    app._catch_up(gateway)
+    assert len(started) == 1 and gateway.model == "qwen3:8b"
+
+    busy = Gateway("openai:gpt-5")
+    app._catch_up(busy)
+    assert busy.model == "openai:gpt-5", "somebody chose one meanwhile"
+
+
+def test_the_page_hears_that_ollama_has_come_up(tmp_path, monkeypatch):
+    # It asks every 20 seconds, and said "Ollama is off" until then.
+    monkeypatch.setattr(desktop, "wake_ollama", lambda client: "")
+    app, window = make_app(tmp_path)
+    app._catch_up(Gateway("qwen3:8b"))
+    page = (ROOT / "cagentic" / "gateway_assets" / "app.js").read_text(encoding="utf-8")
+    for ask in ("memPoll", "loadModelCatalog"):
+        assert any(f"{ask}()" in script for script in window.scripts)
+        assert f"function {ask}(" in page, "the page still has it under this name"
+
+
+def test_ollama_is_found_when_it_is_installed_later(tmp_path, monkeypatch):
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    looks = []
+
+    def ask(self, *a, **k):
+        looks.append(1)
+        if len(looks) < 6:
+            raise OllamaUnreachableError("connection refused")
+        return listed("qwen3:8b")
+
+    for question in ("list_models_detailed", "loaded_models"):
+        monkeypatch.setattr(f"cagentic.ollama_client.OllamaClient.{question}", ask)
+    monkeypatch.setattr(desktop, "_starts", {})
+    monkeypatch.setattr(desktop, "OLLAMA_POLL", 0.01)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    app, _ = make_app(tmp_path)
+    gateway = Gateway()
+    app._catch_up(gateway)
+    assert gateway.model == "qwen3:8b"
 
 
 # ---------------------------------------------------------------- the handoff --------------
 
 
 def test_the_window_moves_to_the_gateway_once_it_is_up(tmp_path, monkeypatch):
-    class FakeGateway:
-        port = 18765
-
     seen = {}
 
     def fake_runtime(options):
         seen["options"] = options
-        options.on_gateway(FakeGateway())
+        options.on_gateway(Gateway("openai:gpt-5.2"))
         return 0
 
     monkeypatch.setattr(cli, "_run_runtime", fake_runtime)
@@ -371,47 +544,6 @@ def test_a_runtime_that_dies_early_shows_an_error_not_a_frozen_splash(tmp_path, 
     app._run("llama3.2")
     assert window.loaded_url is None
     assert window.splash_views()[-1] == "error"
-
-
-def test_only_a_starter_model_can_be_pulled_from_the_page(tmp_path, monkeypatch):
-    started = []
-    monkeypatch.setattr(desktop, "pull_model", lambda *a, **k: started.append(a[1]))
-    app, _ = make_app(tmp_path)
-    app.start_pull("some/arbitrary-model")
-    assert not app._pulling and not started
-
-
-def test_pull_progress_adds_up_every_layer(monkeypatch):
-    lines = [
-        {"status": "pulling manifest"},
-        {"status": "pulling a", "digest": "a", "total": 100, "completed": 50},
-        {"status": "pulling b", "digest": "b", "total": 300, "completed": 0},
-        {"status": "pulling b", "digest": "b", "total": 300, "completed": 300},
-        {"status": "success"},
-    ]
-
-    class FakeResponse:
-        status_code = 200
-
-        def close(self):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def raise_for_status(self):
-            pass
-
-        def iter_lines(self):
-            return (json.dumps(line).encode() for line in lines)
-
-    monkeypatch.setattr("requests.post", lambda *a, **k: FakeResponse())
-    updates: list[dict] = []
-    desktop.pull_model("http://127.0.0.1:11434", "llama3.2", updates.append, threading.Event())
-    assert (updates[-2]["completed"], updates[-2]["total"]) == (350, 400)
 
 
 def test_the_page_api_exposes_nothing_but_its_methods(tmp_path):
@@ -610,18 +742,20 @@ def test_quit_from_the_tray_really_closes(tmp_path):
     assert app.on_closing() is True, "the close that destroy() triggers must go through"
 
 
-def test_a_sign_in_launch_shows_the_window_when_setup_needs_the_person(tmp_path, monkeypatch):
-    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", lambda self: [])
+def test_a_sign_in_launch_never_pops_up_a_question(tmp_path, monkeypatch):
+    """At sign-in Ollama is often not up yet, or on a computer that is still asleep: the window
+    opened by itself, on every such morning, to say so. The app opens behind the tray instead."""
+    ollama_is_off(monkeypatch, installed=False)
     app = desktop.DesktopApp(tmp_path / "log")
     window = HideableWindow()
     app.window = window
+    app.tray = TrayStub()
     app.on_loaded()
-    app.background = True
-    monkeypatch.setattr(
-        app, "_retry", type("E", (), {"wait": lambda s: app._stop.set(), "clear": lambda s: None})()
-    )
+    app._window_hidden = True
+    opened = []
+    monkeypatch.setattr(app, "_run", lambda model: opened.append(model) or app._stop.set())
     app.boot()
-    assert window.shown == 1 and app.background is False
+    assert opened == [""] and window.shown == 0
 
 
 def test_a_hidden_launch_whose_tray_failed_shows_the_window(tmp_path, monkeypatch):
@@ -633,9 +767,6 @@ def test_a_hidden_launch_whose_tray_failed_shows_the_window(tmp_path, monkeypatc
     app._window_hidden = True
     app.tray = None
     monkeypatch.setattr(app, "_prepare", lambda: app._stop.set())
-    monkeypatch.setattr(
-        app, "_retry", type("E", (), {"wait": lambda s: None, "clear": lambda s: None})()
-    )
     app.boot()
     assert window.shown == 1 and app._window_hidden is False
 
@@ -674,42 +805,6 @@ def test_the_sign_in_command_starts_hidden_and_windowless(monkeypatch, tmp_path)
         bg._windows_command_line(command)
         == r'"C:\Program Files\Cagentic\Cagentic.exe" --background'
     )
-
-
-def test_first_run_download_retries_a_dropped_connection_and_explains_a_dead_end(monkeypatch):
-    """The first download is a new person's first impression: a drop is retried, and
-    a failure is a sentence, not a requests traceback."""
-    from cagentic import ollama_client
-
-    plays = [
-        [
-            {"status": "pulling a", "digest": "a", "total": 10, "completed": 4},
-            {"error": "unexpected EOF"},
-        ],
-        [
-            {"status": "pulling a", "digest": "a", "total": 10, "completed": 10},
-            {"status": "success"},
-        ],
-    ]
-
-    class Client:
-        def __init__(self, host):
-            pass
-
-        def pull_stream(self, model):
-            return iter(plays.pop(0))
-
-    monkeypatch.setattr(ollama_client, "OllamaClient", Client)
-    monkeypatch.setattr(desktop, "PULL_RETRY_DELAYS", (0, 0))
-    updates: list[dict] = []
-    desktop.pull_model("http://127.0.0.1:11434", "llama3.2", updates.append, threading.Event())
-    assert any("Trying again" in u["status"] for u in updates)
-    assert all(u.get("retrying") for u in updates if "Trying again" in u["status"])
-    assert updates[-1]["completed"] == 10
-
-    plays[:] = [[{"error": "pull model manifest: file does not exist"}]]
-    with pytest.raises(RuntimeError, match="wasn't found"):
-        desktop.pull_model("http://127.0.0.1:11434", "nope", updates.append, threading.Event())
 
 
 def _frozen_linux(monkeypatch, tmp_path, exe):
@@ -812,28 +907,6 @@ def test_the_splash_url_carries_its_settings_in_the_fragment_not_a_query():
     assert "location.hash" in page, "the splash reads what the app passes"
 
 
-def test_a_retry_notice_reaches_the_first_run_screen(tmp_path, monkeypatch):
-    """It follows the last progress line within milliseconds, so the screen's throttle used to
-    drop it, and the bar sat frozen through the whole wait with no reason given."""
-    app, window = make_app(tmp_path)
-
-    def fake_pull(host, model, on_progress, cancelled):
-        on_progress({"status": "pulling", "completed": 4, "total": 10, "rate": 1})
-        on_progress(
-            {
-                "status": "Lost the connection. Trying again in 2s…",
-                "completed": 4,
-                "total": 10,
-                "rate": 0,
-                "retrying": True,
-            }
-        )
-
-    monkeypatch.setattr(desktop, "pull_model", fake_pull)
-    app._pull(desktop.STARTER_MODELS[1])
-    assert any("Trying again" in script for script in window.scripts)
-
-
 class DeafWindow(FakeWindow):
     """A window that is going away: pywebview waits for its page's answer, which never comes."""
 
@@ -897,12 +970,10 @@ def test_the_start_does_not_wait_for_a_page_that_never_loads(tmp_path):
 
 
 def test_the_first_run_screen_puts_back_its_own_words():
-    """A state without a title kept the previous one: a startup crash after a failed download
-    was headed "The download didn't finish". And a retry was hidden under the byte count."""
+    """A state without a title kept the one of the screen before it."""
     page = (Path(desktop.__file__).parent / "desktop_assets" / "splash.html").read_text(
         encoding="utf-8"
     )
     assert "if (s.title) $('errorTitle')" not in page
     assert "s.title || defaults.errorTitle" in page
     assert "s.title || defaults.ollamaTitle" in page
-    assert "s.retrying ? s.status" in page

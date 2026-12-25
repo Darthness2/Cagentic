@@ -2613,15 +2613,25 @@ def _run_runtime(args: RuntimeOptions) -> int:
             model_raw = parsed_model
 
     # Build initial client (Ollama by default; cloud if model has prefix).
+    start_problem = ""
     try:
         client = _build_client(cfg, provider)
-    except RuntimeError as e:
-        ui.error(str(e))
-        return 1
-    except ValueError as exc:
-        ui.error(f"invalid provider configuration: {exc}")
-        ui.warn("Pass a valid --host URL or correct the saved host setting, then retry.")
-        return 1
+    except (RuntimeError, ValueError) as exc:
+        if not desktop_mode:
+            if isinstance(exc, RuntimeError):
+                ui.error(str(exc))
+            else:
+                ui.error(f"invalid provider configuration: {exc}")
+                ui.warn("Pass a valid --host URL or correct the saved host setting, then retry.")
+            return 1
+        # In the app a key is added and an address corrected in Settings, so it has to open. The
+        # choice stays as it is saved: with the key the model is there again.
+        from .gateway import client_problem
+
+        start_problem = client_problem(provider, exc)
+        ui.warn(f"starting without {model_raw}: {start_problem}")
+        model_raw, provider = None, "ollama"
+        client = _build_client(cfg, provider)
 
     # Normalize the Ollama host so /config shows the routable address.
     if isinstance(client, OllamaClient):
@@ -2637,8 +2647,9 @@ def _run_runtime(args: RuntimeOptions) -> int:
                 f"connecting to {client.host} instead."
             )
 
-    model = model_raw
-    if not model:
+    # The app opens without a model, too: the first one is chosen in there.
+    model = model_raw or ""
+    if not model and not desktop_mode:
         if args.mode != "chat":
             ui.error("no model configured; pass --model MODEL or run `cagentic --setup`")
             return 1
@@ -2658,20 +2669,18 @@ def _run_runtime(args: RuntimeOptions) -> int:
                 return 1
             ui.info(f"saved model '{model}' to {config.config_path()}")
 
+    models: list[str] = []
     try:
-        with ui.Spinner("checking available models"):
-            models = _list_models_with_retry(client)
+        # Not in the app, which asks for its lists once the page is there. An Ollama that is
+        # still coming up, or a Magnitude that isn't running yet, held its window back for 8 s.
+        if not desktop_mode:
+            with ui.Spinner("checking available models"):
+                models = _list_models_with_retry(client)
     except OllamaError as e:
-        if desktop_mode:
-            # The app (or its start-at-sign-in launch) may come up before
-            # Ollama does — open anyway; chats error until it is reachable.
-            ui.warn(f"model list unavailable at startup: {e}")
-            models = []
-        else:
-            ui.error(str(e))
-            if isinstance(client, OllamaClient):
-                ui.warn("Is `ollama serve` running?")
-            return 1
+        ui.error(str(e))
+        if isinstance(client, OllamaClient):
+            ui.warn("Is `ollama serve` running?")
+        return 1
     available_names = {_parse_model_provider(item)[1] for item in models}
     if model not in available_names and models:
         if isinstance(client, OllamaClient):
@@ -2744,18 +2753,26 @@ def _run_runtime(args: RuntimeOptions) -> int:
     _apply_automation_options(agent, args)
     resumed_session = _resume_session(agent, args)
 
+    import threading
+
     from . import hooks as _hooks
 
-    _hooks.emit(
-        "SessionStart",
-        {
-            "event": "SessionStart",
-            "model": active_model_spec,
-            "workspace": str(agent.state.workspace),
-            "resumed": bool(resumed_session),
-        },
-        cfg,
-    )
+    started = {
+        "event": "SessionStart",
+        "model": active_model_spec,
+        "workspace": str(agent.state.workspace),
+        "resumed": bool(resumed_session),
+    }
+    if desktop_mode:
+        # Each handler may take its ten seconds, and nobody sees why the window is empty.
+        threading.Thread(
+            target=_hooks.emit,
+            args=("SessionStart", started, cfg),
+            name="cagentic-session-start",
+            daemon=True,
+        ).start()
+    else:
+        _hooks.emit("SessionStart", started, cfg)
 
     saved_groups = config.get_value(cfg, "tool_groups", None)
     if isinstance(saved_groups, list):
@@ -2840,7 +2857,6 @@ def _run_runtime(args: RuntimeOptions) -> int:
             logger.warning("shutdown: gateway stop failed", exc_info=True)
 
     atexit.register(_shutdown)
-    import threading
 
     # signal.signal() only works on the main thread. The desktop app runs this
     # whole function on a worker so its GUI can own the main thread, and every
@@ -2859,8 +2875,11 @@ def _run_runtime(args: RuntimeOptions) -> int:
         from .gateway import Gateway
 
         gw = Gateway(agent, cfg, port=_configured_port(cfg, "gateway", 8700))
+        gw.start_problem = start_problem
         if not gw.start():
             ui.error(f"the gateway couldn't start: {gw.error}")
+            if args.result is not None:
+                args.result["error"] = gw.error
             return 1
         gateway_holder["server"] = gw
         if gw.start_notice:
