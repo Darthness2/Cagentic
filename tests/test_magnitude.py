@@ -7,14 +7,16 @@ chat server speaks the event stream it was seen to send.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from cagentic import config, magnitude, magnitude_client, providers
+from cagentic import config, magnitude, magnitude_client, magnitude_files, providers, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import _context_overflow
@@ -215,6 +217,20 @@ def test_a_message_starts_the_engine_once_and_says_so_when_it_cannot():
 # -- its command line -------------------------------------------------------
 
 
+def _blobs(model=MODEL):
+    """The folder with the contents of a model's files."""
+    repo = magnitude_files.repository(model).replace("/", "--")
+    folder = magnitude._home() / "models" / "hub" / f"models--{repo}" / "blobs"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _blob(name, size=10, model=MODEL):
+    file = _blobs(model) / f"lfs-sha256-{name}"
+    file.write_bytes(b"x" * size)
+    return file
+
+
 @pytest.fixture()
 def cli(monkeypatch):
     """A `magnitude` that answers from a table and remembers what it was asked."""
@@ -227,6 +243,15 @@ def cli(monkeypatch):
         refuse = ""
         memory = ("System", "PhysicalDevice")
         context = ("Auto", 32768)
+
+        def drop(self, action, model):
+            """What "cancel" and "rm" do to a download, as 0.3.51 was seen to."""
+            held = {m["modelId"]: m["acquisitionState"]["_tag"] for m in self.models}
+            if action == "cancel" and held.get(model) == "Installing":
+                for part in _blobs(model).glob("*.incomplete"):
+                    part.unlink()
+            if held.get(model) == ("Installing" if action == "cancel" else "InstallFailed"):
+                self.models = [m for m in self.models if m["modelId"] != model]
 
     fake = Cli()
     fake.calls = []
@@ -246,11 +271,19 @@ def cli(monkeypatch):
             out = {"hardware": {"memoryDomains": [{"kind": k} for k in fake.memory]}}
         elif command[1:3] == ["models", "recommend"]:
             out = {"models": [{"model": m} for m in fake.picks]}
+        elif command[2] in ("cancel", "rm"):
+            fake.drop(*command[2:4])
         return subprocess.CompletedProcess(command, 0, json.dumps(out).encode(), b"")
+
+    def start(command, **_k):
+        process = _Process()
+        process.wait = lambda timeout=None: run(command).returncode
+        return process
 
     monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
     monkeypatch.setattr(magnitude, "alive", lambda _url: True)
     monkeypatch.setattr(magnitude.subprocess, "run", run)
+    monkeypatch.setattr(magnitude.subprocess, "Popen", start)
     return fake
 
 
@@ -378,57 +411,195 @@ def _actions(cli):
     return [c[1] for c in cli.calls if c[0] == "models" and c[1] not in ("list", "recommend")]
 
 
-def test_giving_up_on_a_failed_download_deletes_its_files(cli):
+# -- a stopped download leaves nothing (Mete, Dec 2026) ----------------------
+
+
+def _half_a_model():
+    """Two of its files are here, the third is on its way."""
+    done = [_blob("aa"), _blob("aa.integrity"), _blob("bb")]
+    return [*done, _blob("cc.incomplete")]
+
+
+@pytest.mark.parametrize(
+    ("held", "asked"), [(DOWNLOADING, ["pull", "cancel"]), (OFFLINE, ["pull", "rm"])]
+)
+def test_a_stopped_download_in_several_files_leaves_none_of_them(cli, held, asked):
+    # "cancel" deletes the file that is on its way, "rm" of a failed one deletes none, and both
+    # say it went well: 154 of 229 MB stayed for good (0.3.51).
+    magnitude.engine.note(MODEL)
     magnitude.engine.act("pull", MODEL)
+    cli.models = [record(held)]
+    files = _half_a_model()
+    assert magnitude.engine.discard(MODEL)
+    assert not any(f.exists() for f in files)
+    assert _actions(cli) == asked and cli.models == []
+    assert not magnitude.engine._unfinished()
+
+
+def test_a_download_is_deleted_without_magnitude_and_noted_for_its_next_start(cli, monkeypatch):
+    # It writes down what it was asked for, and goes on with that when it runs again.
+    magnitude.engine.note(MODEL)
+    files = _half_a_model()
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    assert magnitude.engine.discard(MODEL)
+    assert not any(f.exists() for f in files) and _actions(cli) == []
+    assert list(magnitude.engine._unfinished()) == [MODEL]
+
+
+@pytest.mark.parametrize("kind", ["link", "hard link", "copy"])
+def test_the_files_of_an_installed_model_stay(cli, kind):
+    other = MODEL.replace("Q4_K_M", "Q8_0")
+    theirs, half = _blob("dd", 77), _blob("ee", 20)
+    name = theirs.parent.parent / "snapshots" / "9f3c" / "Qwen4-35B-A3B-Q8_0.gguf"
+    name.parent.mkdir(parents=True)
+    try:
+        if kind == "link":
+            name.symlink_to(theirs)
+        elif kind == "hard link":
+            name.hardlink_to(theirs)
+        else:
+            name.write_bytes(theirs.read_bytes())
+    except OSError:
+        pytest.skip("links need special rights here")
+    magnitude.engine.note(MODEL)
+    cli.models = [record(OFFLINE), record(INSTALLED, modelId=other)]
+    assert magnitude.engine.discard(MODEL)
+    assert theirs.exists() and not half.exists()
+
+
+def test_nothing_is_deleted_where_the_names_are_of_an_unknown_kind(cli):
+    blob = _blob("aa")
+    note = blob.parent.parent / "snapshots" / "9f3c" / "model.gguf"
+    note.parent.mkdir(parents=True)
+    note.write_text("../../blobs/lfs-sha256-aa")
+    assert magnitude_files.clear(magnitude._home() / "models" / "hub", MODEL)
+    assert blob.exists()
+
+
+def test_a_download_beside_it_keeps_its_files(cli):
+    # Nobody can tell which of two downloads from one repository a finished part belongs to. So
+    # that waits until the other one is over.
+    other = MODEL.replace("Q4_K_M", "Q8_0")
+    for model in (MODEL, other):
+        magnitude.engine.note(model)
+    cli.models = [record(DOWNLOADING), record(OFFLINE, modelId=other)]
+    done = _blob("aa")
+    assert not magnitude.engine.discard(MODEL)
+    assert done.exists() and list(magnitude.engine._unfinished()) == [MODEL, other]
+    assert magnitude.engine.discard(other)
+    assert not done.exists() and not magnitude.engine._unfinished()
+
+
+def test_a_drafter_from_another_repository_goes_too(cli):
+    # Magnitude fetches a small second model that makes the first one quicker, from wherever.
+    elsewhere = "hf:somebody/Drafters-GGUF/x.gguf"
+    old = _blob("aa", model=elsewhere)
+    os.utime(old, (1, 1))
+    magnitude.engine.note(MODEL)
+    new = _blob("bb.incomplete", model=elsewhere)
     cli.models = [record(OFFLINE)]
-    row = magnitude.engine.follow(MODEL)
-    assert row["state"] == "failed" and row["passing"] and "No connection" in row["error"]
-    magnitude.engine.give_up(MODEL)
-    # "rm" and "cancel" alone leave the files of a download that has ended (seen in 0.3.51).
-    assert _actions(cli) == ["pull", "pull", "cancel"]
-    assert magnitude.engine._unfinished() == []
+    assert magnitude.engine.discard(MODEL)
+    assert old.exists() and not new.exists()
 
 
 def test_quitting_deletes_a_running_download_of_ours(cli, monkeypatch):
     process = _Process()
-    magnitude.engine.act("pull", MODEL)
+    magnitude.engine.note(MODEL)
+    cli.models = [record(DOWNLOADING)]
+    files = _half_a_model()
     magnitude.engine._process = process
     monkeypatch.setattr(sys, "platform", "linux")
     magnitude.engine.stop()
-    assert _actions(cli) == ["pull", "cancel"] and process.ended
-    assert magnitude.engine._unfinished() == []
+    assert _actions(cli) == ["cancel"] and process.ended
+    assert not any(f.exists() for f in files) and not magnitude.engine._unfinished()
 
 
-@pytest.mark.parametrize(("held", "expected"), [(DOWNLOADING, ["pull", "cancel"]), (INSTALLED, [])])
+def test_quitting_never_waits_for_a_magnitude_that_hangs(cli, monkeypatch):
+    # The program ends 10 seconds after a quit, whatever is busy then, and what it started and
+    # didn't stop stays behind with a model's memory.
+    process, killed = _Process(), []
+
+    class Hanging:
+        def wait(self, timeout=None):
+            time.sleep(min(timeout or 0, 0.05))
+            raise subprocess.TimeoutExpired("magnitude", timeout or 0)
+
+        def kill(self):
+            killed.append(1)
+
+    for n in range(3):
+        magnitude.engine.note(MODEL.replace("Q4", f"Q{n}"))
+    files = _half_a_model()
+    magnitude.engine._process = process
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(magnitude, "GOODBYE", 0.2)
+    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: Hanging())
+    began = time.monotonic()
+    magnitude.engine.stop()
+    assert time.monotonic() - began < 2 and process.ended and len(killed) == 3
+    assert not any(f.exists() for f in files)
+    assert len(magnitude.engine._unfinished()) == 3  # for its next start, to call them off
+
+
+def test_quitting_ends_our_download_in_somebody_elses_magnitude_too(cli):
+    theirs = MODEL.replace("Q4_K_M", "Q8_0")
+    magnitude.engine.note(MODEL)
+    cli.models = [record(DOWNLOADING), record(DOWNLOADING, modelId=theirs)]
+    files = _half_a_model()
+    magnitude.engine.stop()
+    # Which of the finished parts are whose, nobody can tell.
+    assert _actions(cli) == ["cancel"] and [f.exists() for f in files] == [True, True, True, False]
+    assert list(magnitude.engine._unfinished()) == [MODEL]
+
+
+@pytest.mark.parametrize(("held", "expected"), [(DOWNLOADING, ["cancel"]), (INSTALLED, [])])
 def test_a_download_cut_off_by_a_power_loss_is_deleted_at_the_next_start(
     cli, monkeypatch, held, expected
 ):
-    magnitude.engine.act("pull", MODEL)
-    cli.calls.clear()
+    magnitude.engine.note(MODEL)
     cli.models = [record(held)]
+    files = _half_a_model()
     process, up = _Process(), []
-    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(magnitude, "alive", lambda _url: bool(up) and not process.ended)
-    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: up.append(1) or process)
     later = magnitude.Engine()
     later.clean_up()
-    assert _actions(cli) == expected
-    assert later._unfinished() == [] and process.ended
+    # The files go at once. Magnitude, which still has it on its list, isn't started for that.
+    assert not up and list(later._unfinished()) == [MODEL]
+    assert not any(f.exists() for f in files)
+    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: up.append(1) or process)
+    assert later.ensure()
+    assert _actions(cli) == expected and not later._unfinished()
+
+
+def test_a_download_that_goes_on_is_not_taken_for_one_that_was_cut_off(cli, monkeypatch):
+    # Magnitude crashed in the middle of it, and the download starts it again.
+    magnitude.engine.note(MODEL)
+    cli.models = [record(DOWNLOADING)]
+    files, up = _half_a_model(), []
+    monkeypatch.setattr(magnitude, "alive", lambda _url: bool(up))
+    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: up.append(1) or _Process())
+    assert magnitude.engine.ensure()
+    assert _actions(cli) == [] and all(f.exists() for f in files)
 
 
 def test_a_finished_download_and_other_peoples_are_left_alone(cli):
-    magnitude.engine.act("pull", MODEL)
+    magnitude.engine.note(MODEL)
     cli.models = [record(INSTALLED), record(OFFLINE, modelId="hf:a/b/theirs.gguf")]
     assert magnitude.engine.follow(MODEL)["state"] == "installed"
-    assert _actions(cli) == ["pull"] and magnitude.engine._unfinished() == []
+    assert _actions(cli) == [] and not magnitude.engine._unfinished()
 
 
 def test_a_clean_up_that_fails_is_tried_again_at_the_next_start(cli):
-    magnitude.engine.act("pull", MODEL)
-    cli.models, cli.refuse = [record(OFFLINE)], "cancel"
-    magnitude.engine.give_up(MODEL)
-    assert _actions(cli) == ["pull", "pull", "cancel"]
-    assert magnitude.engine._unfinished() == [MODEL]
+    magnitude.engine.note(MODEL)
+    cli.models, cli.refuse = [record(DOWNLOADING)], "cancel"
+    with pytest.raises(magnitude.MagnitudeError):
+        magnitude.engine.discard(MODEL)
+    assert list(magnitude.engine._unfinished()) == [MODEL]
+
+
+def test_notes_an_older_version_wrote_are_read(cli):
+    storage.put("magnitude", "unfinished", [MODEL])
+    assert list(magnitude.engine._unfinished()) == [MODEL]
 
 
 # -- starting, stopping, installing -----------------------------------------

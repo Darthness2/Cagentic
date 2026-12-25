@@ -22,9 +22,10 @@ The trades made here:
     process launched ends with it. One that was already running is never touched.
   * **No half a model stays behind.** Left alone, Magnitude keeps a stopped download's files and
     carries on by itself the next time it runs. Mete asked for the opposite (Dec 2026): a download
-    that is cancelled, fails or is cut off by quitting is deleted. The ones Cagentic asked for are
-    written down until they finish, so one cut off by a power loss is deleted at the next start.
-    Downloads started in Magnitude's own app are not ours to delete.
+    that is cancelled, fails or is cut off by quitting is deleted (`magnitude_files` says what
+    Magnitude leaves). The ones Cagentic asked for are written down until they are over, so one cut
+    off by a power loss is deleted at the next start. Downloads started in Magnitude's own app are
+    not ours to delete.
 """
 
 from __future__ import annotations
@@ -41,12 +42,13 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 import requests
 
-from . import storage
+from . import magnitude_files, storage
 from .magnitude_client import forget_context
 from .ollama_client import OllamaError
 
@@ -60,6 +62,8 @@ WEBSITE = "https://magnitude.dev"
 # reported on Windows for 0.3.19 and 0.3.20 (one core at 100%, no port), which never ends.
 START_TIMEOUT = 90.0
 INSTALL_TIMEOUT = 1800.0
+# Seconds for calling downloads off when the app quits. The program ends after ten, done or not.
+GOODBYE = 4.0
 # The kinds of model (GGUF architectures) the tested version runs whose parts are used a few at a
 # time, which is what lets one bigger than the graphics card stay quick. From `models families`.
 MIXTURES = frozenset(
@@ -149,6 +153,12 @@ def _quiet() -> dict[str, Any]:
     if sys.platform == "win32":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     return {}
+
+
+def _unheard() -> dict[str, Any]:
+    """The same for a program whose output nobody reads."""
+    nowhere = subprocess.DEVNULL
+    return {"stdin": nowhere, "stdout": nowhere, "stderr": nowhere, **_quiet()}
 
 
 def alive(url: str) -> bool:
@@ -332,6 +342,12 @@ def _place(row: dict, own_memory: bool) -> dict:
     return {**row, "gpu": 0, "ram": row["gpu"] + row["ram"]}
 
 
+def _fetching(states: dict[str, str]) -> set[str]:
+    """The repositories whose files are still wanted by a download, also one that has failed."""
+    wanted = ("downloading", "failed")
+    return {magnitude_files.repository(m) for m, state in states.items() if state in wanted}
+
+
 class Engine:
     """The one Magnitude on this computer, as this process sees it."""
 
@@ -340,6 +356,7 @@ class Engine:
         self._lock = threading.Lock()
         self._process: subprocess.Popen | None = None
         self._install_lock = threading.Lock()
+        self._live: set[str] = set()  # what this process is downloading right now
         self._own_memory: bool | None = None
         self._known: list[dict] | None = None
         self._uses = 0
@@ -359,15 +376,11 @@ class Engine:
         with self._start_lock:
             if alive(url):
                 return True
-            self.stop()
+            self._end_process()
             _log.info("starting Magnitude")
             try:
                 process = subprocess.Popen(  # noqa: S603 - a located binary, fixed arguments
-                    [command, "serve"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    **_quiet(),
+                    [command, "serve"], **_unheard()
                 )
             except OSError:
                 _log.warning("could not start Magnitude", exc_info=True)
@@ -380,31 +393,72 @@ class Engine:
                     return True
                 time.sleep(0.5)
             _log.warning("Magnitude did not start (exit code %s)", process.poll())
-            self.stop()
+            self._end_process()
             return False
 
     def stop(self) -> None:
-        """End the copy this process started, freeing its memory."""
+        """The app quits: end its downloads, and the copy of Magnitude it started.
+
+        Within about eight seconds, whatever hangs: the program ends soon after, and a Magnitude
+        that is still there then keeps the memory of its model until the computer restarts.
+        """
+        with self._lock:
+            downloads = set(self._live)
+        deadline = time.monotonic() + GOODBYE
+        called_off, busy = set(), set()
+        if downloads and alive(base_url()):
+            called_off = self._all_at_once([("cancel", model) for model in downloads], deadline)
+        if not self._end_process() and called_off:
+            # One that isn't ours goes on, maybe with somebody else's download from there.
+            try:
+                left = max(0.5, deadline - time.monotonic())
+                rows = map(simplify, self._run("models", "list", timeout=left).get("models") or [])
+            except MagnitudeError:
+                return  # they stay noted
+            busy = _fetching({m["id"]: m["state"] for m in rows if m["id"] not in downloads})
+        for model in downloads:
+            if self._clear(model, busy) and model in called_off:
+                self.forget(model)
+
+    def _all_at_once(self, asked: list[tuple[str, str]], deadline: float) -> set[str]:
+        """Ask Magnitude several things side by side; the models it said yes for in time.
+
+        Without a thread for each, because none can start once the interpreter is ending.
+        """
+        command = executable()
+        running, taken = [], set()
+        for action, model in asked if command else ():
+            with contextlib.suppress(OSError):
+                line = [str(command), "models", action, model, "--json"]
+                process = subprocess.Popen(line, **_unheard())  # noqa: S603 - ids are its own
+                running.append((model, process))
+        for model, process in running:
+            try:
+                if process.wait(timeout=max(0.0, deadline - time.monotonic())) == 0:
+                    taken.add(model)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        return taken
+
+    def _end_process(self) -> bool:
+        """End the copy this process started, freeing its memory; False if there is none."""
         process, self._process = self._process, None
         if process is None or process.poll() is not None:
-            return
-        # RuntimeError: at interpreter exit no thread can start, and the next start cleans up.
-        with contextlib.suppress(MagnitudeError, RuntimeError):
-            if self._unfinished() and alive(base_url()):
-                for model in self._unfinished():
-                    self._discard(model, timeout=10.0)
+            return False
         if sys.platform == "win32":
             # `magnitude.exe` runs the engine as a child, and ending a process on Windows leaves
-            # its children running with the model's memory still taken.
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, **_quiet()
-            )
+            # its children running with the model's memory still taken. Its output isn't read:
+            # that takes threads on Windows, and at the end of the program none can start.
+            command = ["taskkill", "/PID", str(process.pid), "/T", "/F"]
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run(command, timeout=5, **_unheard())
         else:
             process.terminate()
         try:
-            process.wait(timeout=10)
+            process.wait(timeout=3)
         except subprocess.TimeoutExpired:
             process.kill()
+        return True
 
     # -- its command line -----------------------------------------------------
 
@@ -443,20 +497,10 @@ class Engine:
             raise ValueError(action)
         if not valid_model(model):
             raise MagnitudeError("That isn't a model Magnitude can use.")
-        # A pull answers once it is queued, but looks the files up on Hugging Face first.
-        if action == "pull":
-            self._note(model, unfinished=True)
-            try:
-                self._run("models", action, model, timeout=180.0)
-            except MagnitudeError:
-                self._discard(model)
-                raise
-            return
         if action == "load":
             self.limit_context(model)
-        self._run("models", action, model)
-        if action in ("cancel", "rm"):
-            self._note(model, unfinished=False)
+        # A pull answers once it is queued, but looks the files up on Hugging Face first.
+        self._run("models", action, model, timeout=180.0 if action == "pull" else 60.0)
 
     def delete(self, model: str) -> None:
         """Remove a model, freeing its memory first: Windows keeps a file that is still open."""
@@ -496,74 +540,107 @@ class Engine:
 
     # -- stopped downloads ----------------------------------------------------
 
-    def _unfinished(self) -> list[str]:
-        return [str(m) for m in storage.get(_NAMESPACE, "unfinished") or []]
+    def _unfinished(self) -> dict[str, float]:
+        """The downloads of ours that aren't known to be over, and when each began."""
+        saved = storage.get(_NAMESPACE, "unfinished") or {}
+        return saved if isinstance(saved, dict) else {str(m): 0.0 for m in saved}
 
-    def _note(self, model: str, *, unfinished: bool) -> None:
+    def note(self, model: str) -> None:
+        """A download of ours begins. Written down until it is over, however it ends."""
         with self._lock:
-            before = self._unfinished()
-            after = [m for m in before if m != model] + ([model] if unfinished else [])
-            if after != before:
-                storage.put(_NAMESPACE, "unfinished", after)
+            self._live.add(model)
+            noted = self._unfinished()
+            if model not in noted:
+                storage.put(_NAMESPACE, "unfinished", {**noted, model: time.time()})
 
-    def _discard(self, model: str, *, ended: bool = False, timeout: float = 60.0) -> None:
-        """Delete what a download of ours left. If that fails it stays noted, for the next start.
+    def forget(self, model: str) -> None:
+        """It is over: installed, or deleted without a trace."""
+        with self._lock:
+            self._live.discard(model)
+            noted = self._unfinished()
+            if noted.pop(model, None) is not None:
+                storage.put(_NAMESPACE, "unfinished", noted)
 
-        Magnitude deletes the files of a download only when it is cancelled while running: "rm"
-        and "cancel" both report success on one that has *ended* and leave them there (0.3.51).
-        So that one is asked for again first, which it accepts without a connection too.
-        """
-        try:
-            if ended:
-                self._run("models", "pull", model, timeout=timeout)
-            self._run("models", "cancel", model, timeout=timeout)
-        except MagnitudeError:
-            _log.warning("could not clean up the download of %s", model, exc_info=True)
-            return
-        self._note(model, unfinished=False)
+    def finished(self, model: str) -> None:
+        """A download of ours is installed."""
+        self.forget(model)
+        self._discard_cut_off()
 
-    def _discard_cut_off(self) -> None:
-        """Right after a start: whatever was still unfinished was cut off, so delete it.
+    def discard(self, model: str) -> bool:
+        """End a download of ours and delete what it brought in. False if some of that is still
+        there: it stays noted then, for another try or the next start. Raises MagnitudeError."""
+        gone = self._discard(model)
+        self._discard_cut_off(but=model)  # what had to wait for this one to be over
+        return gone
 
-        Magnitude would otherwise pick it up again now, which is why this waits for its list: a
-        model that did finish has to be told from half of one.
-        """
-        waiting = self._unfinished()
-        if not waiting:
-            return
-        try:
-            for _ in range(40):
-                listed = self._run("models", "list")
-                if listed.get("initializing") is not True:
-                    break
-                time.sleep(0.5)
-        except MagnitudeError:
-            return
-        states = {m["id"]: m["state"] for m in map(simplify, listed.get("models") or [])}
-        for model in waiting:
-            if states.get(model) in HAVE:
-                self._note(model, unfinished=False)
-            else:
-                self._discard(model, ended=True)
+    def _discard(self, model: str) -> bool:
+        """What Magnitude itself deletes is only the file that is on its way, and nothing at all of
+        a download that failed, though it reports success both times (0.3.51)."""
+        with self._lock:
+            self._live.discard(model)
+            others = set(self._live)
+        running = alive(base_url())
+        states: dict[str, str] = {}
+        state = ""
+        if running:
+            states = {m["id"]: m["state"] for m in self._settled()}
+            state = states.pop(model, "")
+            if state in HAVE:  # it was done before anybody could stop it
+                self.forget(model)
+                return True
+            if state == "downloading":
+                self._run("models", "cancel", model)
+        busy = _fetching(states) | {magnitude_files.repository(m) for m in others}
+        gone = self._clear(model, busy)
+        if state == "failed":
+            # Or it stays on Magnitude's list, and goes on at every start.
+            self._run("models", "rm", model)
+        if gone and running:
+            self.forget(model)
+        return gone
+
+    def _clear(self, model: str, busy: Collection[str]) -> bool:
+        since = self._unfinished().get(model) or 0.0
+        return magnitude_files.clear(_home() / "models" / "hub", model, busy, since)
+
+    def _settled(self) -> list[dict]:
+        """Its models, once it has read what it was downloading: that takes a moment at a start."""
+        for _ in range(40):
+            listed = self._run("models", "list")
+            if listed.get("initializing") is not True:
+                break
+            time.sleep(0.5)
+        return [simplify(m) for m in listed.get("models") or []]
+
+    def _discard_cut_off(self, but: str = "") -> None:
+        """Downloads that a quit, a crash or a power loss cut off: Magnitude, which has just
+        started, is going on with them now. Those of this process are none of them."""
+        for model in self._unfinished():
+            if model not in self._live and model != but:
+                try:
+                    self._discard(model)
+                except MagnitudeError:
+                    _log.warning("could not clean up the download of %s", model, exc_info=True)
 
     def clean_up(self) -> None:
-        """When the app opens: delete a download that a crash or power loss cut off."""
-        if not self._unfinished() or executable() is None or alive(base_url()):
+        """When the app opens: delete what downloads cut off by a crash or a power loss left.
+
+        Magnitude isn't started for it. It keeps a list of what it was asked for, so they stay
+        noted until it runs again (`_discard_cut_off`).
+        """
+        if alive(base_url()):
+            self._discard_cut_off()
             return
-        self.ensure()
-        if self._uses == 1:
-            self.stop()  # started only for this, and nobody has used it since
+        busy = {magnitude_files.repository(m) for m in self._live}
+        for model in set(self._unfinished()) - self._live:
+            self._clear(model, busy)
 
     def follow(self, model: str) -> dict | None:
         """One look at a download of ours; None once Magnitude no longer lists it.
 
-        A failed one is the caller's: it is asked for again, or given up with `give_up`.
+        A failed one is the caller's: it is asked for again, or given up with `discard`.
         """
         return next((m for m in self.rows() if m["id"] == model), None)
-
-    def give_up(self, model: str) -> None:
-        """Delete what a failed download left."""
-        self._discard(model, ended=True)
 
     # -- what the page shows --------------------------------------------------
 
@@ -612,7 +689,7 @@ class Engine:
             self._remember(rows)
         # A finished download is no longer one to clean up, whoever was watching it.
         for model in {m["id"] for m in rows if m["state"] in HAVE}.intersection(self._unfinished()):
-            self._note(model, unfinished=False)
+            self.forget(model)
         return rows
 
     def picks(self) -> list[dict]:

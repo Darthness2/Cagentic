@@ -61,8 +61,12 @@ class Engine:
     def follow(self, model):
         return next((m for m in self.rows() if m["id"] == model), None)
 
-    def give_up(self, _model):
+    def note(self, _model):
+        pass
+
+    def discard(self, model):
         self.gave_up += 1
+        return True
 
     def act(self, action, model):
         self.asked.append((action, model))
@@ -307,7 +311,7 @@ def test_a_cancelled_download_is_cancelled_in_magnitude_too(gateway, engine):
     gateway.start_pull(BIG)
     until(lambda: engine.asked)
     assert gateway.cancel_pull(BIG)["pulls"][0]["state"] == "cancelled"
-    until(lambda: ("cancel", BIG_ID) in engine.asked)
+    until(lambda: engine.gave_up)
 
 
 def test_a_cancel_during_the_setup_downloads_nothing(gateway, engine, monkeypatch):

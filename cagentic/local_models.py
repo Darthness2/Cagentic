@@ -357,9 +357,11 @@ class Downloads:
         failures = best = asked = 0
         while not cancel.is_set():
             self._set(spec, cancel, status="Checking that it runs here…")
+            engine.note(model)
             try:
                 engine.act("pull", model)
             except magnitude.MagnitudeRefused:
+                engine.discard(model)
                 self.refused.add(spec)
                 if not cancel.is_set() and self._hand_to_ollama(spec, cancel):
                     cancel.set()
@@ -370,7 +372,7 @@ class Downloads:
             if cancel.is_set():
                 # Unless it was started again meanwhile: then it is the same download.
                 if self._owns(spec, cancel):
-                    engine.act("cancel", model)
+                    engine.discard(model)
                 return ""
             if row is None:
                 return "The download stopped. Try again."
@@ -379,7 +381,7 @@ class Downloads:
             if row["completed"] > best:
                 failures, best = 0, row["completed"]  # it was getting somewhere
             if not row["passing"] or failures >= len(self.RETRY_DELAYS):
-                engine.give_up(model)
+                engine.discard(model)
                 return f"{row['error']} What had arrived was removed."
             delay = self.RETRY_DELAYS[failures]
             failures += 1
@@ -391,7 +393,7 @@ class Downloads:
             )
             cancel.wait(delay)
         if asked and self._owns(spec, cancel):
-            engine.give_up(model)
+            engine.discard(model)
         return ""
 
     def _follow(self, spec: str, cancel: threading.Event) -> dict | None:
