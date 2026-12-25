@@ -14,8 +14,9 @@ import time
 from pathlib import Path
 
 from cagentic.agent import Agent
-from cagentic.gateway import Gateway, _ClientGone
+from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
+from cagentic.replies import Reply
 from cagentic.tools import ToolContext, t_ask_user_question
 
 
@@ -118,19 +119,15 @@ def test_without_an_asker_the_tool_still_explains_itself():
 # ---- approvals, which wait the same way ------------------------------------
 
 
-class _Page:
-    """A page on the other end: records events, and can go away."""
+class _Page(Reply):
+    """A reply that a page can come back to, with what was written to it."""
 
     def __init__(self) -> None:
+        super().__init__("a chat")
         self.events: list[tuple[str, dict]] = []
-        self.gone = False
 
     def __call__(self, kind: str, data: dict) -> None:
         self.events.append((kind, data))
-
-    def ping(self) -> None:
-        if self.gone:
-            raise _ClientGone()
 
     def wait(self, count: int = 1) -> dict:
         for _ in range(500):
@@ -207,8 +204,9 @@ def test_an_answer_nobody_waits_for_is_refused_not_applied(tmp_path, monkeypatch
     assert not gw.deliver_permission("yes", prompt_id), "answered once is answered"
 
 
-def test_the_wait_lasts_as_long_as_the_page_does(tmp_path, monkeypatch):
-    """After five minutes the call counted as denied while the card still said Approve."""
+def test_the_wait_lasts_as_long_as_the_reply_does(tmp_path, monkeypatch):
+    """After five minutes the call counted as denied while the card still said Approve. And
+    then closing the window did: it answered for the person, who was only away from it."""
     gw = make_gateway(tmp_path, monkeypatch)
     page = _Page()
     now = time.monotonic
@@ -217,7 +215,21 @@ def test_the_wait_lasts_as_long_as_the_page_does(tmp_path, monkeypatch):
     monkeypatch.setattr("cagentic.gateway.time.monotonic", lambda: now() + 7200)
     thread.join(timeout=1.5)
     assert thread.is_alive() and not out
-    page.gone = True
+    gw._stop(gw.engine)
+    thread.join(timeout=5)
+    assert out == ["unanswered"]
+
+
+def test_a_caller_nobody_can_answer_does_not_wait_for_ever(tmp_path, monkeypatch):
+    gw = make_gateway(tmp_path, monkeypatch)
+    asked = threading.Event()
+    now = time.monotonic
+    gw._active_emit = lambda kind, data: asked.set()
+    out: list = []
+    thread = threading.Thread(target=lambda: out.append(_approve(gw)()), daemon=True)
+    thread.start()
+    assert asked.wait(5)
+    monkeypatch.setattr("cagentic.gateway.time.monotonic", lambda: now() + 301)
     thread.join(timeout=5)
     assert out == ["unanswered"]
 

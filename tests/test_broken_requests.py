@@ -140,8 +140,9 @@ def test_a_failure_halfway_through_a_reply_reaches_the_page(gw, monkeypatch) -> 
     monkeypatch.setattr(gw, "run_turn", fail)
     status, stream = ask(gw, "POST", "/api/chat", {"message": "hello"})
     events = [json.loads(line[6:]) for line in stream.decode().splitlines() if line]
-    assert status == 200 and [event["kind"] for event in events] == ["delta", "error"]
-    assert "Something went wrong" in events[-1]["data"]["text"]
+    # And its end: without one the page took it for a connection that broke.
+    assert status == 200 and [event["kind"] for event in events] == ["delta", "error", "end"]
+    assert "Something went wrong" in events[1]["data"]["text"]
 
 
 def test_a_full_disk_is_the_reason_given_when_the_open_chat_can_not_be_left(gw, monkeypatch):

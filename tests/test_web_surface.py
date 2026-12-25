@@ -518,9 +518,10 @@ class TestEditNamesOneMessage(_GatewayCase):
         self.assertIn("error", [kind for kind, _data in self.events])
         self.assertEqual(self._shown(), before)
 
-    def test_a_page_that_leaves_while_it_waits_gives_the_turn_back(self) -> None:
+    def test_a_page_that_leaves_while_it_waits_gets_its_reply_all_the_same(self) -> None:
         # The turn was claimed and never released: every later message got "still working on the
-        # previous message" until the app restarted.
+        # previous message" until the app restarted. Then it was released, and the message was
+        # neither answered nor in the chat.
         from cagentic.gateway import _Handler
 
         handler = _Handler.__new__(_Handler)
@@ -530,30 +531,25 @@ class TestEditNamesOneMessage(_GatewayCase):
             raise BrokenPipeError()
 
         handler._begin_sse = gone  # type: ignore[method-assign]
-        for leave in (
-            lambda: handler._stream_chat("hello", prelocked=True),
-            lambda: handler._stream_chat_edit(0, "hello"),
+        for leave, said in (
+            (lambda: handler._stream_chat("hello", prelocked=True), "hello"),
+            (lambda: handler._stream_chat_edit(0, "hello again"), "hello again"),
         ):
             self.assertTrue(self.gw._turn_lock.acquire(blocking=False))
-            leave()
-            self.assertFalse(self.gw._turn_lock.locked())
+            with self.assertRaises(BrokenPipeError):
+                leave()
+            self.assertTrue(self.gw._turn_lock.acquire(timeout=10))
+            self.gw._turn_lock.release()
+            self.assertEqual(self._shown(), [said, f"re: {said}"])
 
-    def test_a_message_whose_page_is_gone_stays_in_the_chat(self) -> None:
-        # Stop, or a closed window, before the first event: the page had shown the message, and
-        # it was in no saved chat.
-        from cagentic.gateway import _ClientGone
-
-        def gone(_kind: str, _data: dict) -> None:
-            raise _ClientGone()
-
+    def test_a_message_that_is_stopped_at_once_stays_in_the_chat(self) -> None:
+        # Stop before the first event: the page had shown the message, and it was in no saved chat.
         self._say("one")
-        with self.assertRaises(_ClientGone):
-            self.gw.run_turn("two", gone)
-        self.assertEqual(self._shown(), ["one", "re: one", "two"])
+        self.gw.run_turn("two", lambda _kind, _data: self.gw.abort_generation())
+        self.assertEqual(self._shown()[:3], ["one", "re: one", "two"])
+        self.assertNotIn("re: two", self._shown())
 
     def test_a_regenerated_reply_that_is_stopped_keeps_what_was_written(self) -> None:
-        from cagentic.gateway import _ClientGone
-
         self._say("tell me a story")
 
         class Storyteller:
@@ -561,14 +557,13 @@ class TestEditNamesOneMessage(_GatewayCase):
                 for piece in ("Once upon", " a time", ", there was more"):
                     yield ("delta", piece)
 
-        def hang_up(kind: str, data: dict) -> None:
+        def stop(kind: str, data: dict) -> None:
             if data.get("text") == " a time":
-                raise _ClientGone()
+                self.gw.abort_generation()
 
         self.gw.agent.client = self.gw.engine.client = Storyteller()
         self.gw.engine.stream = True
-        with self.assertRaises(_ClientGone):
-            self.gw.edit_and_resend(0, "tell me a story", hang_up, self._id("tell me a story"))
+        self.gw.edit_and_resend(0, "tell me a story", stop, self._id("tell me a story"))
         self.assertEqual(self._shown(), ["tell me a story", "Once upon a time"])
 
 

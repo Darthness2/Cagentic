@@ -719,6 +719,10 @@ function rowThinkBox(row){
   }
   return box;
 }
+// When the event being drawn happened. A reply that is joined halfway arrives all at once, and its
+// model thought for as long as it did all the same.
+let _eventAt=0;
+function clock(){ return _eventAt||Date.now(); }
 function fmtSeconds(ms){
   const s=Math.max(1,Math.round(ms/1000));
   return s<60?s+'s':Math.floor(s/60)+'m'+(s%60?' '+(s%60)+'s':'');
@@ -752,14 +756,14 @@ function liveThinking(d){
     // What this step had shown as its answer was still the model thinking, and so was the
     // time it took.
     dropLiveBody();
-    if(box._ended) box._ms+=Date.now()-box._ended;
+    if(box._ended) box._ms+=clock()-box._ended;
   }
-  if(d.delta&&!box._from){ box._from=Date.now(); box.classList.add('live'); live.thinkBox=box; }
+  if(d.delta&&!box._from){ box._from=clock(); box.classList.add('live'); live.thinkBox=box; }
   addThinking(row,text,d.ms);
 }
 function finishThinking(){
   const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
-  box._ended=Date.now(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
+  box._ended=clock(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
   box._text.data=box._text.data.trimEnd();
   box.classList.remove('live'); labelThinkBox(box);
 }
@@ -2217,12 +2221,10 @@ function undoEmptyEdit(){
 // text came from: `cancel` puts the old text back, `reopen` offers the new one again.
 async function streamEdit(idx,text,edit){
   const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
-  resetLive(); live.userRow=target;
-  showThinking(); setBusy(true); compactOrb(true); input.focus({preventScroll:true});
-  _abortCtrl=new AbortController();
+  const ctrl=beginReply(target); input.focus({preventScroll:true});
   try{
     if(target&&!target._id) adoptIds(requireCurrent(await api('/api/bootstrap')));
-    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text,...shownChat()}),signal:_abortCtrl.signal});
+    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text,reply:live.id,...shownChat()}),signal:ctrl.signal});
     if(!response.ok||!response.body){   // refused, so the chat is as it was
       const why=String((await response.json().catch(()=>({}))).error||'');
       clearThinking(); finishTurn(false,false); if(response.status!==403) addNote(why||'This message can\u2019t be sent again.',true); return false;
@@ -2239,20 +2241,15 @@ async function streamEdit(idx,text,edit){
         return edit?edit.reopen:()=>{};
       };
     }
-    setConnectionState('online');
-    const outcome=await readSSE(response,handle);
+    setConnectionState('online'); live.began=Date.now();
+    const outcome=await followReply(response,ctrl);
     clearThinking();
-    const undone=outcome.hadError?undoEmptyEdit():null;
-    if(state.busy) finishTurn(!outcome.hadError,!undone&&!outcome.refused);
+    const undone=outcome.ok?null:undoEmptyEdit();
+    if(state.busy) finishTurn(outcome.ok,!undone&&!outcome.refused);
     if(undone){ addNote('There is no new reply, so the old one is back. '+(outcome.errorText||''),true); undone(); return; }
     if(outcome.refused) await reconcileCurrent(outcome.errorText);
     else if(target){ target._replaced=true; offerOtherVersion(target); }
-  }catch(e){
-    if(e&&e.name==='AbortError') return;
-    setConnectionState('offline'); clearThinking();
-    if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
-  }
+  }catch(e){ await replyLost(ctrl); }
 }
 
 function editMsg(idx,row,origText){
@@ -2735,6 +2732,8 @@ function showPermission(d){
     box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(summary?'<span class="pq-sum">'+esc(summary)+'</span>':'')+'</div>'+
       '<div class="perm-decided'+(denied?' denied':'')+'"><svg class="ico sm" aria-hidden="true"><use href="#'+(denied?'i-close':'i-check')+'"/></svg>'+esc(past)+'</div>';
   };
+  box._prompt=d.id;
+  box._answered=a=>{ const c=choices.find(c=>c[0]===a); if(c){ decide(c[2],a==='no'); asking(box,false); } };
   const answer=(a,past,rule)=>{
     decide(past,a==='no'); asking(box,false);
     // The buttons that had focus are gone; go back to the composer, not <body>.
@@ -2808,6 +2807,7 @@ function showQuestion(d,saved){
     if(focused&&!_visibleDialog()) input.focus();
   };
   if(saved){ addPart(box); settle(d.answer||'Not answered',!d.answer); return; }
+  box._prompt=d.id; box._answered=a=>{ settle(a||'Not answered',!a); asking(box,false); };
   box.innerHTML=question;
   const send=(text)=>{
     settle(text); asking(box,false);
@@ -2846,40 +2846,97 @@ function showQuestion(d,saved){
   focusCard(box);
 }
 
-// ---- SSE STREAM READER (shared) -------------------------------------------
+// ---- THE REPLY BEING WRITTEN --------------------------------------------------
+// It is the gateway's, and goes on without this page. The page reads its events: from the first one
+// after a reload or in another window, and from where it was when the connection broke.
 async function readSSE(response, onEvent){
-  if(!response||!response.body) throw new Error('Response stream is unavailable.');
-  const reader=response.body.getReader(), dec=new TextDecoder(); let buf='', ended=false, hadError=false, errorText='', refused=false;
+  const reader=response.body.getReader(), dec=new TextDecoder(); let buf='';
   while(true){
-    let chunk;
-    try{chunk=await reader.read();}catch(e){
-      if(e&&e.name==='AbortError') throw e;
-      throw new Error('Response stream interrupted.');
-    }
-    if(chunk.done){ buf+=dec.decode(); break; }
+    const chunk=await reader.read();
+    if(chunk.done) throw new Error('The connection was cut.');
     buf+=dec.decode(chunk.value,{stream:true}); let i;
     while((i=buf.indexOf('\n\n'))>=0){ const line=buf.slice(0,i); buf=buf.slice(i+2);
       if(line.startsWith('data: ')){
-        let event; try{event=JSON.parse(line.slice(6));}catch(e){throw new Error('The gateway sent an invalid stream event.');}
-        // `refused`: the turn never began, so the saved chat doesn't have this message.
-        if(event.kind==='error'){ hadError=true; errorText=String((event.data&&event.data.text)||''); refused=!!(event.data&&event.data.refused); }
+        const event=JSON.parse(line.slice(6));
         onEvent(event);
         /* "end" is the turn's last word. Waiting for the socket to close as well
            kept Stop showing, and the next message queued, for as long as the
            gateway had anything left to do after the reply (it used to write a new
            chat's title there: minutes on a large local model). */
-        if(event.kind==='end'){ ended=true; try{ reader.cancel(); }catch(e){} break; }
+        if(event.kind==='end'){ reader.cancel().catch(()=>{}); return; }
       }
     }
-    if(ended) break;
   }
-  if(!ended) throw new Error('Response stream ended before completion.');
-  return {hadError,errorText,refused};
+}
+// The name of a reply is made here, so that a Stop can say which one it means, also when it gets to
+// the gateway before the message does.
+const newReplyId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,12);
+// The page gets ready to draw the reply to the message in *row*: a new one, or *joined*, one that
+// was already being written when this chat was opened.
+function beginReply(row, joined){
+  resetLive(); live.userRow=row; live.chat=state.currentId;
+  live.id=joined?joined.id:newReplyId(); live.old=joined?joined.events:0;
+  live.began=Date.now()-(joined?joined.age:0);
+  _eventAt=live.began; showThinking(); _eventAt=0;
+  setBusy(true); compactOrb(true);
+  return _abortCtrl=new AbortController();
+}
+function takeEvent(ev){
+  // What was there before this page was is put together at once, as a saved chat is.
+  const old=ev.n<=live.old;
+  live.seen=ev.n||live.seen;
+  _drawing=old; _eventAt=live.began+(ev.at||0);
+  // One event that can't be drawn must not cost the rest of the reply.
+  try{ handle(ev); }catch(e){ console.error('Part of the reply could not be drawn:',e); }
+  _drawing=false; _eventAt=0;
+  if(old&&ev.n===live.old) scrollDown();
+}
+// Draws the reply until it is over, and tells how it went. Without a *response* it asks for one.
+async function followReply(response, ctrl){
+  const mine=live, out={ok:true,errorText:'',refused:false,undone:false};
+  for(let tries=0;;){
+    try{
+      if(!response) response=await fetch('/api/chat/events?chat='+encodeURIComponent(mine.chat)+'&reply='+encodeURIComponent(mine.id)+'&after='+mine.seen,{signal:ctrl.signal});
+      if(!response.ok) throw new Error('This reply is no longer being written.');
+      await readSSE(response,ev=>{
+        if(live!==mine) return;
+        const d=ev.data||{}; tries=0;
+        // `refused`: the turn never began, so the saved chat doesn't have this message.
+        if(ev.kind==='error'){ out.ok=false; out.errorText=String(d.text||''); out.refused=!!d.refused; }
+        if(ev.kind==='end'){ out.undone=!!d.undone; if(d.undone||d.ending) out.ok=false; }
+        takeEvent(ev);
+      });
+      return out;
+    }catch(e){
+      const gone=response&&!response.ok; response=null;
+      if(ctrl.signal.aborted||gone||++tries>5) throw e;
+      await new Promise(go=>setTimeout(go,tries*200));
+    }
+  }
+}
+async function joinReply(reply){
+  const row=[...getThread().querySelectorAll('.msg-row.user')].pop(), ctrl=beginReply(row,reply);
+  try{
+    const out=await followReply(null,ctrl);
+    clearThinking();
+    if(state.busy) finishTurn(out.ok,!out.undone);
+    if(out.undone||out.refused) await reconcileCurrent();
+    else if(reply.replaces&&row){ row._replaced=true; offerOtherVersion(row); }
+  }catch(e){ await replyLost(ctrl); }
+}
+// The connection broke and there was no way back to the reply. The chat is drawn as it is saved, and
+// if the reply is still being written after all, that joins it.
+async function replyLost(ctrl){
+  if(ctrl.signal.aborted) return;   // Stop and leaving the chat tidy up themselves
+  setConnectionState('offline'); settleLiveBody(); clearThinking(); settleStaleTurnUI();
+  setBusy(false); resetLive(); _abortCtrl=null;
+  if(await reconcileCurrent()&&!state.busy) unqueue(true);
 }
 
 // ---- LIVE TURN --------------------------------------------------------------
-// The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is final.
-const newLive=()=>({row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,turnStart:null,tokensIn:0,tokensOut:0});
+// The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is
+// final; `seen` counts its events, and the first `old` of them were there before this page was.
+const newLive=()=>({chat:'',id:'',began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
 let live=newLive();
 let _liveRenderFrame=0;
 let _liveLastPaint=0;
@@ -3054,8 +3111,8 @@ function paintWait(){
 }
 function setWaitPhase(phase,since){
   if(wait.phase===phase) return;
-  if(wait.phase==='loading') noteLoadTime(wait.spec,(Date.now()-wait.since)/1000);
-  wait.phase=phase; wait.since=since||Date.now();
+  if(wait.phase==='loading') noteLoadTime(wait.spec,(clock()-wait.since)/1000);
+  wait.phase=phase; wait.since=since||clock();
   paintWait(); paintModelState();
 }
 // What the last look at the engines says about the model being waited for.
@@ -3084,14 +3141,13 @@ function showThinking(again){
   // while, one line on why.
   t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
   getThread().appendChild(t); scrollDown(); live.thinking=t;
-  if(!live.turnStart) live.turnStart=Date.now();
   const spec=state.settings.model, row=memRow(spec);
   wait.spec=spec; wait.again=!!again; wait.phase=''; wait.told=false; wait.waitsFor=''; wait.size=0;
   const local=spec&&!isCloudModel(spec)&&(!isBig(spec)||!mem.known||mem.big);
   if(local&&!isBig(spec)&&(ollamaOff()||mem.ollama==='starting')) wait.waitsFor='engine';
   setWaitPhase(!local?'thinking':row&&row.state==='loaded'?'reading':'loading',local?memSince(spec):0);
   clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
-  if(local) memPoll();
+  if(local&&!_drawing) memPoll();
 }
 function clearThinking(){ stopWaiting(); if(live.thinking){live.thinking.remove();live.thinking=null;} }
 // A note ("Compacting context…") is not the model answering. It used to
@@ -3126,7 +3182,12 @@ function placeStats(reply,stats){
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
   if(k==='model'){ waitForModel(d); return; }
-  if(k==='ping') return;
+  if(k==='answered'){
+    // In another window, if the card is still open here.
+    const box=[...getThread().querySelectorAll('.perm-box:not(.decided)')].find(b=>b._prompt===d.id);
+    if(box) box._answered(d.answer);
+    return;
+  }
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
   if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
@@ -3147,7 +3208,7 @@ function handle(ev){
     // left out here, and there after a reload.
     const txt=(d.text||'');
     showAnswer(txt);
-    if(state.voiceOut){ const p=plain(txt); if(p) speak(p); }
+    if(state.voiceOut&&!_drawing){ const p=plain(txt); if(p) speak(p); }
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
@@ -3159,7 +3220,7 @@ function handle(ev){
   } else if(k==='tool_result'){
     const row=toolRowFor(d); if(row) finishToolRow(row,d);
   } else if(k==='permission'){ showPermission(d);
-  } else if(k==='question'){ showQuestion(d);
+  } else if(k==='question'){ showQuestion(d,'answer' in d);
   } else if(k==='context'){
     // Used to arrive as an `info` message reading "sending ~N tokens to <model>", which this
     // had to recognise by its wording to keep out of the transcript. It is a number now.
@@ -3186,6 +3247,7 @@ function handle(ev){
     // workspace, using the same renderer as fenced visual-output directives.
     renderWidget(d);
   } else if(k==='chat_titled'){
+    if(_drawing) return;   // the list this page got has the name it has by now
     // A new chat joins the sidebar as soon as its first message is sent, under its first words.
     // This comes again when the model has thought of a name, which can take as long as it loads.
     const known=state.chats.find(c=>c.id===d.id);
@@ -3203,7 +3265,8 @@ function handle(ev){
     const stats=statsRow(d.stats||{...(d.turn_usage||{}),cost:d.cost});
     if(stats) placeStats(live.row,stats);
     addEnding(d.ending);
-    live.turnStart=null;
+  } else if(k==='end'&&!d.undone){
+    settleLiveBody(); addEnding(d.ending);   // stopped in another window
   }
   scrollDown();
 }
@@ -3831,8 +3894,8 @@ function switchDraft(cur){
   _attachments=draft.files.map(a=>({...a,pending:false,error:null,thumb:null}));
   _queue=draft.queue.map(q=>({message:withMentions(q.text,q.files),presentation:{displayText:q.text,attachments:q.files}})); _queueAt=null;
   renderAttachments(); renderQueue(); autoGrow();
-  // No reply left to wait for (the window was closed, or the chat was left): as after a stop.
-  if(!state.busy&&state.settings.model) unqueue(true);
+  // No reply left to wait for (the app was closed, or the chat was left): as after a stop.
+  if(!cur.reply&&!state.busy&&state.settings.model) unqueue(true);
 }
 window.addEventListener('pagehide',saveDraft);
 
@@ -3890,9 +3953,10 @@ function setCurrent(cur){
   compactOrb(true);
   _stick=true;
   drawSaved(cur.messages);
-  offerOtherVersion([...getThread().querySelectorAll('.msg-row.user')].pop());
+  if(!cur.reply) offerOtherVersion([...getThread().querySelectorAll('.msg-row.user')].pop());
   scrollDown(true);
   refreshContextMeter();
+  if(cur.reply) joinReply(cur.reply);
 }
 
 // ---- NETWORK ----------------------------------------------------------------
@@ -4200,7 +4264,7 @@ async function catchUp(){
   if(same&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
   const turns=list=>(list.find(c=>c.id===state.currentId)||{}).turns, before=turns(state.chats);
   state.chats=b.chats; state.projects=b.projects||[];
-  if(b.current.id===state.currentId&&turns(state.chats)!==before) setCurrent(b.current);
+  if(b.current.id===state.currentId&&(b.current.reply||turns(state.chats)!==before)) setCurrent(b.current);
   setConversationTitle(currentTitle()); renderSessions();
 }
 window.addEventListener('focus',()=>setTimeout(catchUp,300));
@@ -4882,11 +4946,11 @@ async function abortGeneration({announce=true,refresh=true}={}){
   _stopping=true;
   // Let go of the stream before telling the gateway. The other way round, a reply that ended by
   // itself in between sent the waiting message, and this Stop then cut off its answer.
-  const own=_abortCtrl; if(own) own.abort();
+  const own=_abortCtrl, which={chat:state.currentId,reply:live.id}; if(own) own.abort();
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
   clearThinking(); settleLiveBody(); settleStaleTurnUI();
-  try{ await fetch('/api/abort',{method:'POST'}); }catch(e){}
+  try{ await fetch('/api/abort',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(which)}); }catch(e){}
   _stopping=false;
   if(_abortCtrl!==own) return;   // another chat was opened while the gateway answered
   const undone=undoEmptyEdit();
@@ -4967,11 +5031,9 @@ async function send(text,presentation={}){
   // The first message gives a chat its id. What is typed from here on is filed under it: under
   // "new" it came back in the next new chat.
   if(_draftKey==='new') _draftKey=state.currentId;
-  resetLive(); live.userRow=optimistic;
-  showThinking(); setBusy(true); compactOrb(true);
-  _abortCtrl=new AbortController();
+  const ctrl=beginReply(optimistic);
   let res;
-  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal:_abortCtrl.signal}); }
+  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,reply:live.id,...shown}),signal:ctrl.signal}); }
   catch(e){
     if(e.name==='AbortError') return;   // Stop and leaving the chat tidy up themselves
     setConnectionState('offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
@@ -4983,23 +5045,14 @@ async function send(text,presentation={}){
     setConnectionState(detail?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
     if(!res||res.status!==403) addNote(detail?detail+' Your message was not sent and your draft was restored.':'Your message could not be sent'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
   }
-  setConnectionState('online');
+  setConnectionState('online'); live.began=Date.now();
   try{
-    const outcome=await readSSE(res, handle);
+    const outcome=await followReply(res,ctrl);
     clearThinking();
-    if(outcome.hadError){
-      if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
-      if(state.busy) finishTurn(false,!outcome.refused);
-      if(outcome.refused) await reconcileCurrent(outcome.errorText+' Your message was not sent and your draft was restored.');
-      return;
-    }
-    if(state.busy) finishTurn(true);
-  }catch(e){
-    if(e&&e.name==='AbortError') return;
-    setConnectionState('offline'); settleLiveBody(); clearThinking();
-    if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
-  }
+    if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
+    if(state.busy) finishTurn(outcome.ok,!outcome.refused);
+    if(outcome.refused) await reconcileCurrent(outcome.errorText+' Your message was not sent and your draft was restored.');
+  }catch(e){ await replyLost(ctrl); }
 }
 
 // ---- ATTACHMENTS ------------------------------------------------------------

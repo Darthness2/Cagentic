@@ -460,31 +460,6 @@ def test_unload_right_away_also_after_a_stop_before_the_first_word(gw, ollama) -
     _until(lambda: ollama.loaded == {})
 
 
-def test_a_page_that_is_gone_does_not_keep_the_next_message_out(gw, ollama) -> None:
-    # Reloaded while the model was loading, the page got "still working on the previous message"
-    # for every new one, until the whole load was over and its answer had nobody to go to.
-    ollama.can_load.clear()
-
-    class Page(list):
-        left = False
-
-        def __call__(self, kind: str, data: dict) -> None:
-            self.append(kind)
-
-        def gone(self) -> bool:
-            return self.left
-
-    page = Page()
-    turn = threading.Thread(target=gw.run_turn, args=("Hello", page), daemon=True)
-    turn.start()
-    _until(lambda: "model" in page)
-    page.left = True
-    turn.join(3)
-    assert not turn.is_alive()
-    _until(lambda: ollama.hung_up == ["/api/generate"])
-    assert [m["content"] for m in gw.engine.messages[-2:]] == ["Hello", ""]
-
-
 def test_a_slow_ollama_is_given_time_to_say_what_is_loaded(gw, ollama, monkeypatch) -> None:
     # Taken for one that never says, it was asked for the chat's name at once: that loads the
     # model all the same, but nobody can see it or cancel it.

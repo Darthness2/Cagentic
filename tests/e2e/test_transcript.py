@@ -259,6 +259,20 @@ def test_a_chat_opened_again_looks_as_it_did(page, case) -> None:
     assert reloaded(page) == live
 
 
+@pytest.mark.parametrize("case", CASES)
+def test_a_reply_looks_the_same_to_a_window_that_came_halfway(app, page, case) -> None:
+    app[1].pace = 0.03
+    say(page, case)
+    for _ in range(3):
+        time.sleep(0.1)
+        page.reload()
+        page.wait_for_selector(".msg-row.user")
+    app[1].pace = 0.0
+    finish(page)
+    joined = page.evaluate(DUMP)
+    assert reloaded(page) == joined
+
+
 def test_every_call_of_one_message_gets_its_own_result(page) -> None:
     say(page, "together")
     finish(page)

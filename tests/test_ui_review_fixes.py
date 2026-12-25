@@ -150,10 +150,9 @@ def test_a_stopped_reply_is_kept(gw) -> None:
         if kind == "delta":
             seen.append(data["text"])
             if len(seen) == 3:
-                raise gateway_module._ClientGone()
+                gw.abort_generation()
 
-    with pytest.raises(gateway_module._ClientGone):
-        gw.run_turn("write something long", emit)
+    gw.run_turn("write something long", emit)
 
     kept = {"role": "assistant", "content": "Half an answer that is never sent", "ending": STOPPED}
     assert gw.engine.messages[-1] == kept

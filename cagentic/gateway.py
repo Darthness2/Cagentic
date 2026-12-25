@@ -37,6 +37,7 @@ import socketserver
 import threading
 import time
 import unicodedata
+from collections import deque
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -95,6 +96,7 @@ from .providers import (
 from .providers import (
     warm_model_cache as _warm_model_cache,
 )
+from .replies import Reply
 from .services import transcript as _transcript
 from .services.compact import (
     SUMMARY_MARKER,
@@ -130,6 +132,10 @@ LAN_PAUSED = (
 # The events that show that a reply has begun: from then on others get their turn, too.
 _FIRST_WORDS = {"delta", "thinking", "tool_call", "assistant", "done", "error"}
 STILL_WORKING = "Cagentic is still working on the previous message."
+# How many seconds a finished reply can still be read, by a page that was told that it is written.
+REPLY_KEPT = 60.0
+# How often a page that hears nothing for a while is sent a sign of life, in seconds.
+QUIET = 15.0
 # A routine leaves a model on this computer alone until nothing was said for so many seconds.
 ROUTINE_QUIET = 180.0
 # What a message gets after the last model on this computer was deleted.
@@ -155,6 +161,7 @@ NOT_SAVED = (
 UNREADABLE = "This didn't arrive complete, so nothing was changed. Try again."
 TOO_LONG = "This text is too long to send. Put it in a file and add that instead."
 NO_SUCH_ROUTE = "This version of Cagentic can't do that."
+REPLY_GONE = "This reply is done. Open the chat again to see it."
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
@@ -340,6 +347,23 @@ def _load(engine, messages: list[dict]) -> None:
     _name_user_messages(engine.messages)
 
 
+def _last_asked(messages: list[dict]) -> str:
+    """The id of the person's last message, "" in a chat without one."""
+    visible = _visible_user_indices(messages)
+    return str(messages[visible[-1]].get("_id") or "") if visible else ""
+
+
+def _asked_so_far(messages: list[dict], reply: Reply) -> list[dict]:
+    """A chat up to and with the message that *reply* answers. That one may not be in it yet."""
+    visible = _visible_user_indices(messages)
+    if reply.before is not None:
+        known = [messages[i].get("_id") for i in visible]
+        after = known.index(reply.before) + 1 if reply.before in known else 0
+        if after < len(visible) and (after or not reply.before):
+            return messages[: visible[after] + 1]
+    return [*messages, {"role": "user", "content": reply.message}]
+
+
 def _find_user_message(messages: list[dict], index: int, message_id: str = "") -> int | None:
     """Where the message a client means sits, or None when the chat no longer has it.
 
@@ -377,17 +401,19 @@ class _Stream:
         self._handler = handler
 
     def __call__(self, kind: str, data: dict) -> None:
-        payload = json.dumps({"kind": kind, "data": data})
-        try:
-            self._handler.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
-            self._handler.wfile.flush()
-        except OSError:
-            raise _ClientGone()
+        self.send(json.dumps({"kind": kind, "data": data}))
+
+    def send(self, event: str) -> None:
+        self._write(f"data: {event}\n\n")
 
     def ping(self) -> None:
-        """An SSE comment, which every client skips. See _await_answer."""
+        """An SSE comment, which every client skips. Only something that is sent finds out that a
+        computer on the network is gone, when it went without a word."""
+        self._write(": waiting\n\n")
+
+    def _write(self, text: str) -> None:
         try:
-            self._handler.wfile.write(b": waiting\n\n")
+            self._handler.wfile.write(text.encode("utf-8"))
             self._handler.wfile.flush()
         except OSError:
             raise _ClientGone()
@@ -955,6 +981,12 @@ class Gateway:
         self._lent_flags: dict[str, bool] | None = None
         self._thread_context = threading.local()
         self._active_emit = None
+        # The last reply of each chat, by the chat's id: the one being written, and for a little
+        # while the one that is done, because a page can have asked for it just before.
+        self._replies: dict[str, Reply] = {}
+        self._replies_lock = threading.Lock()
+        # Replies that were stopped before their message got here, see `abort_generation`.
+        self._stopped: deque[str] = deque(maxlen=50)
         # Holds a chosen model together with its client, and with the start and end of a reply.
         self._model_lock = threading.RLock()
         self._default_workspace = agent.state.workspace.resolve()
@@ -1258,11 +1290,14 @@ class Gateway:
             self._perm_pending[prompt_id] = self._waiting_engine()
             if rule:
                 self._perm_rules[prompt_id] = rule
+        answer: str | None = None
         try:
             emit("permission", payload)
             answer = self._await_answer(self._perm_cv, self._perm_answers, prompt_id, emit)
             return answer or "unanswered"
         finally:
+            if isinstance(emit, Reply):
+                emit.answered(prompt_id, answer or "")
             with self._perm_cv:
                 self._perm_pending.pop(prompt_id, None)
                 self._perm_answers.pop(prompt_id, None)
@@ -1303,15 +1338,14 @@ class Gateway:
     ) -> str | None:
         """Park the turn until its prompt is answered. None: nobody is going to.
 
-        As long as a page is showing the prompt there is no deadline. It used to
-        be five minutes, after which the call counted as "user denied" while the
-        card still offered to approve it: come back from lunch, press Approve,
-        and nothing ran. What does end the wait is the page going away, and only
-        writing to it finds that out, hence the ping. A caller that can't be
-        pinged keeps the five minutes, or a turn nobody watches would hold the
-        chat for good.
+        A reply that a page can come back to has no deadline. It used to be five
+        minutes, after which the call counted as "user denied" while the card
+        still offered to approve it: come back from lunch, press Approve, and
+        nothing ran. Then it was for as long as the page was open, and closing
+        the window answered for the person. What ends the wait is an answer, Stop,
+        deleting the chat, or quitting. Another caller keeps the five minutes, or
+        a turn that nobody can answer would hold the chat for good.
         """
-        ping = getattr(emit, "ping", None)
         engine = self._waiting_engine()
         deadline = time.monotonic() + 300
         while True:
@@ -1322,13 +1356,7 @@ class Gateway:
                     return answers.pop(prompt_id)
             if engine.stopping():
                 return None  # the Stop came just before the prompt, and found nothing to wake
-            if ping is None:
-                if time.monotonic() >= deadline:
-                    return None
-                continue
-            try:
-                ping()
-            except _ClientGone:
+            if not isinstance(emit, Reply) and time.monotonic() >= deadline:
                 return None
 
     def _drop_prompts(self, engine: object) -> None:
@@ -1362,6 +1390,7 @@ class Gateway:
         engine = self._waiting_engine()
         with self._ask_cv:
             self._ask_pending[prompt_id] = engine
+        answer: str | None = None
         try:
             emit("question", {"id": prompt_id, "question": question, "options": choices})
             answer = self._await_answer(self._ask_cv, self._ask_answers, prompt_id, emit)
@@ -1371,6 +1400,8 @@ class Gateway:
                 return "ERROR: not answered, because the reply was stopped."
             return "ERROR: nobody answered the question."
         finally:
+            if isinstance(emit, Reply):
+                emit.answered(prompt_id, answer or "")
             with self._ask_cv:
                 self._ask_pending.pop(prompt_id, None)
                 self._ask_answers.pop(prompt_id, None)
@@ -1750,10 +1781,7 @@ class Gateway:
             save()
         except Exception:
             _log.warning("failed to save chat after turn", exc_info=True)
-            try:
-                emit("warn", {"text": NOT_SAVED})
-            except _ClientGone:
-                pass
+            emit("warn", {"text": NOT_SAVED})
 
     def _catch_up(self) -> None:
         """Take in what the terminal or another window has done to the open chat since."""
@@ -1857,35 +1885,47 @@ class Gateway:
 
     @contextlib.contextmanager
     def _stoppable(self, engine, emit) -> Iterator[hang_up.Call]:
-        """Everything *engine*'s turn asks a model goes over one call, which `_stop` hangs up.
-
-        So does the page by closing the connection. That used to be noticed when something was
-        written to it, and a model that is being loaded or reads a long chat writes nothing for
-        minutes: a page that was reloaded meanwhile was told "still working on the previous
-        message" for as long, about an answer nobody would see. It also makes up for a Stop
-        pressed so soon after Send that it got here first, because the page hangs up as well.
-        """
+        """Everything *engine*'s turn asks a model goes over one call, which `_stop` hangs up."""
         call = hang_up.turns[engine] = hang_up.Call()
         # A Stop left over from the last turn would end this one unseen.
         engine._abort_turn = False
-        over = threading.Event()
-        gone: Callable[[], bool] | None = getattr(emit, "gone", None)
-
-        def watch() -> None:
-            while gone is not None and not over.wait(0.5):
-                if gone():
-                    self._stop(engine)
-                    return
-
-        watcher = threading.Thread(target=watch, name="cagentic-page-watch", daemon=True)
-        watcher.start()
+        if getattr(emit, "stop_asked", False):  # and one for this turn may have come before it
+            self._stop(engine)
         try:
             with hang_up.on(call):
                 yield call
         finally:
-            over.set()
-            watcher.join()  # or it could still stop the turn after this one
             hang_up.turns.pop(engine, None)
+
+    def _write_reply(self, reply: Reply, turn: Callable[[Reply], None]) -> None:
+        """Have *turn* write *reply*, on a thread of its own that no page can end by leaving."""
+
+        def write() -> None:
+            try:
+                turn(reply)
+            except Exception as exc:
+                _log.exception("a reply failed")
+                reply("error", {"text": _in_plain_words(exc), "code": "other"})
+            finally:
+                reply.end()
+
+        with self._replies_lock:
+            reply.stop_asked = reply.id in self._stopped
+            now = time.monotonic()
+            for chat, done in list(self._replies.items()):
+                if done.over and now - done.ended > REPLY_KEPT:
+                    del self._replies[chat]
+            self._replies[reply.chat] = reply
+        try:
+            threading.Thread(target=write, name="cagentic-reply", daemon=True).start()
+        except RuntimeError:  # no thread to be had: the page gets it when it is done
+            write()
+
+    def reply_in(self, chat_id: str, reply_id: str = "") -> Reply | None:
+        """The reply being written in a chat, or the one that was just finished there."""
+        with self._replies_lock:
+            reply = self._replies.get(chat_id or str(self.session.get("id")))
+        return reply if reply is not None and reply_id in ("", reply.id) else None
 
     def _claim_turn(self, timeout: float = 20.0) -> bool:
         """Take the turn lock for a new message, or say that a reply is running.
@@ -2232,12 +2272,30 @@ class Gateway:
 
     def current_chat(self) -> dict:
         _name_user_messages(self.engine.messages)
-        current = {
+        reply = self.reply_in(self.session["id"])
+        if reply is not None:
+            reply.settled.wait(5)  # an edit is about to take out what it replaces
+            reply = None if reply.over else reply
+        messages = list(self.engine.messages)
+        current: dict[str, Any] = {
             "id": self.session["id"],
             "title": self.session.get("title") or "New chat",
             "model": self._model_spec,
-            "messages": self.render_messages(self.engine.messages),
+            "messages": self.render_messages(
+                messages if reply is None else _asked_so_far(messages, reply)
+            ),
         }
+        if reply is not None:
+            # What has been written of it comes from /api/chat/events, and so does the rest: a
+            # page that comes later sees what one that never left has seen.
+            for later in ("notes", "ending"):
+                current["messages"][-1].pop(later, None)
+            current["reply"] = {
+                "id": reply.id,
+                "age": int(reply.age * 1000),
+                "events": reply.written,
+                "replaces": reply.replaces,
+            }
         if self._missing_folder and current["messages"]:
             current["messages"][-1].setdefault("notes", []).append(
                 {
@@ -3786,9 +3844,30 @@ class Gateway:
             return self.url()
         return f"http://{address}:{self.port}"
 
-    def abort_generation(self) -> None:
-        """Abort the current streaming generation."""
-        self._stop(self.engine)
+    def abort_generation(self, chat_id: str = "", reply_id: str = "") -> None:
+        """Stop the reply in a chat; in the open one for a client that doesn't say where.
+
+        *reply_id* is the name the page gave the reply when it sent the message. A Stop pressed
+        right after Send can be here first: it is kept for when the message comes. And one that
+        comes late doesn't end the reply after the one it was meant for.
+        """
+        with self._replies_lock:
+            reply = self._replies.get(chat_id or str(self.session.get("id")))
+            if reply_id and (reply is None or reply.id != reply_id):
+                self._stopped.append(reply_id)
+                return
+            if reply is not None:
+                reply.stop_asked = True
+        engine = self._engine_in(chat_id)
+        if engine is not None:
+            self._stop(engine)
+
+    def _engine_in(self, chat_id: str) -> Any:
+        if not chat_id or chat_id == self.session.get("id"):
+            return self.engine
+        with self._actors_lock:
+            actor = self._actors.get(chat_id)
+        return actor["engine"] if actor else None
 
     def _ask_again(self, key: str) -> None:
         """Take back an "always allow", or a saved rule (update_settings saves the config)."""
@@ -4910,12 +4989,13 @@ class Gateway:
         self.engine.messages = before[:target]
         self._run_on_main(message, emit, page=page, replaces=(before, target))
 
-    def _settle_edit(self, before: list[dict], target: int) -> None:
+    def _settle_edit(self, before: list[dict], target: int) -> bool:
         """What becomes of the messages that an edit or a regenerate took out of the chat.
 
         With a new answer there, they stay with the message that took their place, one click away
         (swap_version) until the next message is sent. Stopped or failed before a word was
-        written, the edit is undone: a good reply was gone, with nothing in its place.
+        written, the edit is undone: a good reply was gone, with nothing in its place. Returns
+        whether the edit stays.
         """
         messages, removed = self.engine.messages, before[target:]
         known = {m.get("_id") for m in before}
@@ -4929,8 +5009,9 @@ class Gateway:
             messages[at]["_replaced"] = [
                 {k: v for k, v in m.items() if k != "_replaced"} for m in removed
             ]
-        else:
-            self.engine.messages = messages[:at] + removed
+            return True
+        self.engine.messages = messages[:at] + removed
+        return False
 
     def swap_version(self, message_id: str) -> dict:
         """Show what the last Edit or Regenerate replaced, and keep what replaced it instead."""
@@ -5002,8 +5083,8 @@ class Gateway:
         finally:
             try:
                 self._end_reply()
-                if replaces:
-                    self._settle_edit(*replaces)
+                if replaces and not self._settle_edit(*replaces) and isinstance(emit, Reply):
+                    emit.outcome = {"undone": True}
                 self._save_after_turn(self._save_current, emit)
             except Exception:
                 # The lock is given back whatever happens: without that, every message was refused
@@ -5089,9 +5170,6 @@ class Gateway:
                     continue
                 since = since or time.monotonic()
                 call.wait(1.0 if local_models.is_big(spec) else 0.25)
-        except _ClientGone:
-            call.hang_up()  # nobody is left to read an answer
-            raise
         finally:
             self._waiting = False
             if call.ended and began:
@@ -5142,6 +5220,8 @@ class Gateway:
         # Going on from this version is the choice between the two (see _settle_edit).
         for earlier in engine.messages:
             earlier.pop("_replaced", None)
+        if isinstance(emit, Reply):
+            emit.begin(_last_asked(engine.messages))
         record = _ReplyRecord(engine)
         is_first = self._is_first_message(engine.messages)
         self._unanswered.add(id(engine))
@@ -5149,16 +5229,12 @@ class Gateway:
 
             def get_ready() -> int:
                 """The message is in the chat. What there is to do before its model is asked."""
-                loading = 0
-                try:
-                    words = self._list_chat(engine, session, emit, save)
-                    loading = self._bring_in_model(engine, emit, call)
-                    if not call.ended:
-                        self._fit_to_model(engine)
-                    if words and not call.ended:
-                        self._name_chat(engine, session, words, emit, call, save)
-                except _ClientGone:
-                    call.hang_up()  # nobody is left to read an answer
+                words = self._list_chat(engine, session, emit, save)
+                loading = self._bring_in_model(engine, emit, call)
+                if not call.ended:
+                    self._fit_to_model(engine)
+                if words and not call.ended:
+                    self._name_chat(engine, session, words, emit, call, save)
                 return loading
 
             engine.get_ready = get_ready
@@ -5180,13 +5256,11 @@ class Gateway:
                         if ev.kind == "context" or (asked and not is_first):
                             save()
                         emit(ev.kind, ev.data)
-            except _ClientGone:
-                raise
             except Exception as e:
-                # The emit callback may discard this (a headless caller, a dead SSE
-                # client, a test stub), so log the traceback too. Flattening every
-                # failure into an "error" event once hid a broken submit_message call
-                # signature behind a test that failed on a missing chat title instead.
+                # The emit callback may discard this (a headless caller, a test
+                # stub), so log the traceback too. Flattening every failure into
+                # an "error" event once hid a broken submit_message call signature
+                # behind a test that failed on a missing chat title instead.
                 _log.warning("gateway turn failed", exc_info=True)
                 emit("error", {"text": f"{type(e).__name__}: {e}", "code": "other"})
             finally:
@@ -5195,6 +5269,10 @@ class Gateway:
                 self._unanswered.discard(id(engine))
                 if call.ended:  # Stop is for everything the model does
                     self._stop_learning()
+                    ending = engine.messages[-1].get("ending") if engine.messages else None
+                    if ending and isinstance(emit, Reply):
+                        # The window it was pressed in knows, the others are told.
+                        emit.outcome["ending"] = ending
 
     def _session_actor(self, session_id: str) -> dict | None:
         """Build an isolated engine/runtime for a saved-session API actor."""
@@ -6061,6 +6139,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().get_settings())
         elif path == "/api/tuning":
             self._json(self._gw().tuning_status())
+        elif path == "/api/chat/events":
+            qs = parse_qs(urlparse(self.path).query)
+            chat, name, after = ((qs.get(k) or [""])[0] for k in ("chat", "reply", "after"))
+            reply = self._gw().reply_in(chat, name)
+            if reply is None:
+                raise _Refused(404, REPLY_GONE)
+            self._follow(reply, int(after) if re.fullmatch(r"[0-9]{1,9}", after) else 0)
         elif path == "/api/context":
             self._json(self._gw().context_status())
         elif path == "/api/commands":
@@ -6164,7 +6249,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(gw.remove_device(self._body()))
             return
         if path == "/api/abort":
-            gw.abort_generation()
+            b = self._body()
+            gw.abort_generation(str(b.get("chat") or ""), str(b.get("reply") or ""))
             self._json({"ok": True})
             return
         if path == "/api/context/compact":
@@ -6229,6 +6315,7 @@ class _Handler(BaseHTTPRequestHandler):
                 panels=bool(raw_panels) if isinstance(raw_panels, bool) else None,
                 prelocked=prelocked,
                 session_id=session_id or None,
+                name=str(b.get("reply") or ""),
             )
             return
         if path == "/api/chat/edit":
@@ -6245,7 +6332,8 @@ class _Handler(BaseHTTPRequestHandler):
                 gw._turn_lock.release()
                 self._json({"error": NOT_IN_CHAT}, status=409)
                 return
-            self._stream_chat_edit(index, str(b.get("message", "")).strip(), message_id)
+            message = str(b.get("message", "")).strip()
+            self._stream_chat_edit(index, message, message_id, str(b.get("reply") or ""))
             return
         if path == "/api/chat/swap":
             b = self._body()
@@ -6533,57 +6621,69 @@ class _Handler(BaseHTTPRequestHandler):
         self._emit = _Stream(self)
         return self._emit
 
+    def _follow(self, reply: Reply, after: int = 0) -> None:
+        """Send the page *reply*, from event *after* on, until it is over or the page is gone.
+
+        The page going away ends this and nothing else. It used to end the reply.
+        """
+        self._skip_unread()  # or what is left of the request looks like a page that is there
+        page = self._begin_sse()
+        quiet = time.monotonic()
+        for event in reply.read(after):
+            if event is not None:
+                page.send(event)
+            elif page.gone():
+                return
+            elif time.monotonic() - quiet < QUIET:
+                continue
+            else:
+                page.ping()
+            quiet = time.monotonic()
+
+    def _refuse_message(self, why: str) -> None:
+        """Answer a message that begins no reply, the way a reply would."""
+        self._begin_sse()("error", {"text": why, "refused": True})
+
     def _stream_chat(
         self,
         message: str,
         prelocked: bool = False,
         session_id: str | None = None,
         panels: bool | None = None,
+        name: str = "",
     ) -> None:
-        try:
-            emit = self._begin_sse()
-        except OSError:
-            # Gone while it waited for its turn. Without this the turn was never given back, and
-            # every later message was refused until the app restarted.
-            if prelocked:
-                self._gw()._turn_lock.release()
-            return
+        gw = self._gw()
         if not message:
-            try:
-                emit("error", {"text": "empty message", "refused": True})
-            except _ClientGone:
-                pass
             if prelocked:
-                self._gw()._turn_lock.release()
-            return
-        try:
-            if session_id and session_id != self._gw().session.get("id"):
-                self._gw().run_session_turn(session_id, message, emit, panels=panels)
-            else:
-                self._gw().run_turn(message, emit, prelocked=prelocked, panels=panels)
-            emit("end", {})
-        except _ClientGone:
-            return
-
-    def _stream_chat_edit(self, index: int, message: str, message_id: str = "") -> None:
-        """Run an edit whose turn is already claimed; the turn is given back in every case."""
-        gw, held = self._gw(), True
-        try:
-            emit = self._begin_sse()
-            if not message:
-                emit("error", {"text": "empty message", "refused": True})
-                return
-            if not gw._model_spec:
-                emit("error", {"text": NO_MODEL, "refused": True})
-                return
-            held = False  # edit_and_resend gives it back
-            gw.edit_and_resend(index, message, emit, message_id, prelocked=True)
-            emit("end", {})
-        except (_ClientGone, OSError):
-            return
-        finally:
-            if held:
                 gw._turn_lock.release()
+            self._refuse_message("empty message")
+            return
+        reply = Reply(session_id or gw.session["id"], message, name)
+        if session_id and session_id != gw.session.get("id"):
+            gw._write_reply(
+                reply, lambda emit: gw.run_session_turn(session_id, message, emit, panels=panels)
+            )
+        else:
+            gw._write_reply(
+                reply, lambda emit: gw.run_turn(message, emit, prelocked=prelocked, panels=panels)
+            )
+        self._follow(reply)
+
+    def _stream_chat_edit(
+        self, index: int, message: str, message_id: str = "", name: str = ""
+    ) -> None:
+        """Run an edit whose turn is already claimed; the turn is given back in every case."""
+        gw = self._gw()
+        why = "empty message" if not message else "" if gw._model_spec else NO_MODEL
+        if why:
+            gw._turn_lock.release()
+            self._refuse_message(why)
+            return
+        reply = Reply(gw.session["id"], message, name, replaces=True)
+        gw._write_reply(
+            reply, lambda emit: gw.edit_and_resend(index, message, emit, message_id, prelocked=True)
+        )
+        self._follow(reply)
 
 
 # ---------------------------------------------------------------- the page --
