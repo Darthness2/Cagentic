@@ -618,6 +618,23 @@ def test_memory_does_not_wait_for_it_either(gw, ollama, learning, need) -> None:
     assert time.monotonic() - began < 2
 
 
+def test_the_question_that_waited_is_learned_from_by_the_model_that_answers(gw, ollama) -> None:
+    # Tired of waiting for a local model, somebody picks a cloud one. What was said to the first
+    # is not the second one's to look through, but the question that waits is told to it anyway:
+    # it counted as read, so what the person said about themselves in it was never remembered.
+    gw.config["providers"] = {"openai": {"api_key": "k", "base_url": f"{ollama.url}/v1"}}
+    gw.engine.learning = True
+    assert Turn(gw, "I have a dog").ends_within(5)
+    ollama.loaded.clear()
+    ollama.can_load.clear()
+    turn = Turn(gw, "I moved to Lisbon")
+    _until(lambda: "model" in [k for k, _ in turn.events])
+    assert gw.set_model("openai:gpt-9") == {"model": "openai:gpt-9"}
+    assert turn.ends_within(5)
+    unread = gw.engine.messages[gw.engine.learner.mark :]
+    assert [m["content"] for m in unread if m["role"] == "user"] == ["I moved to Lisbon"]
+
+
 def test_unload_right_away_waits_for_it_and_does_not_load_twice(gw, ollama) -> None:
     gw.update_settings({"tuning": {"keep_alive": 0}})
     gw.engine.learning = True

@@ -4460,7 +4460,9 @@ class Gateway:
             # one. Left to the new model, a private chat with a local one went to a company
             # when New chat was pressed (Dec 2026). The model that was told can still do it.
             self.engine.maybe_learn(ending=True)
-            self.engine.learner.restart(self.engine.messages)
+            told = self.engine.messages
+            # A question still waiting for its model to load is the new one's to answer, and to read.
+            self.engine.learner.restart(told[:-1] if self._waiting else told)
         self.engine.client = self.agent.client
         self.engine.model = self.agent.model
         self.agent.state.update(active_model_spec=self._model_spec)
