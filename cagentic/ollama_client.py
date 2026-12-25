@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import ipaddress
 import json
@@ -17,7 +18,7 @@ import requests
 
 from . import hang_up
 from .hang_up import Call
-from .tuning import MEMORY_OPTIONS
+from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, problem
 
 _log = logging.getLogger(__name__)
 
@@ -26,6 +27,10 @@ _log = logging.getLogger(__name__)
 _LAST_ASKED: dict[tuple[str, str], dict[str, Any]] = {}
 # The longest context a model file allows, by digest: too much to ask at every look.
 _LONGEST: dict[str, int] = {}
+# Under "Unload right away" a model stays this long after each request, and `reply_over` frees
+# it. Long enough for a slow tool or a question to the person between two of them.
+BRIEF_STAY = "5m"
+_BRIEFLY_USED: set[tuple[str, str]] = set()  # (server, model) still to be freed that way
 
 
 def model_key(name: str) -> str:
@@ -464,6 +469,7 @@ class OllamaClient:
         self.num_predict = num_predict
         self.load_options = dict(load_options or {})
         self.think = think
+        self._alone = False  # see for_one_request
         # Models that answered a `think` request with a 400. Asking again every turn would be a
         # wasted round trip, so a refusal is remembered for the life of the client.
         self._no_thinking: set[str] = set()
@@ -481,7 +487,7 @@ class OllamaClient:
 
     def _apply_keep_alive(self, payload: dict) -> None:
         if self.keep_alive is not None and "keep_alive" not in payload:
-            payload["keep_alive"] = self.keep_alive
+            payload["keep_alive"] = self._stay(str(payload.get("model")))
         opts = (
             payload.setdefault("options", {})
             if (self.num_ctx or self.num_predict is not None or self.load_options)
@@ -507,6 +513,38 @@ class OllamaClient:
         _LAST_ASKED[self.host, model_key(str(payload.get("model")))] = {
             name: asked[name] for name in MEMORY_OPTIONS if name in asked
         }
+
+    def _stay(self, model: str) -> Any:
+        """How long Ollama is told to keep *model* after this request."""
+        dial = BY_KEY["ollama.keep_alive"]
+        if self.keep_alive != "0" and problem(dial, self.keep_alive):
+            return dial.default  # Ollama refuses the whole request over one it can't read
+        if not frees_at_once(self.keep_alive):
+            return self.keep_alive
+        if self._alone:
+            return 0
+        # Freed after each request, the model would be loaded again for the next one, and one
+        # reply is several: the chat's name, every step with a tool.
+        _BRIEFLY_USED.add((self.host, model))
+        return BRIEF_STAY
+
+    def for_one_request(self) -> OllamaClient:
+        """This client for a request that isn't part of a reply, such as a chat's name later on:
+        nothing follows it, so "Unload right away" can be left to Ollama."""
+        client = copy.copy(self)
+        client._alone = True
+        return client
+
+    def used_briefly(self) -> list[str]:
+        """The models used under "Unload right away" since this was last asked."""
+        used = [(host, model) for host, model in list(_BRIEFLY_USED) if host == self.host]
+        _BRIEFLY_USED.difference_update(used)
+        return [model for _, model in used]
+
+    def reply_over(self) -> None:
+        """Call this after every reply: with "Unload right away", now is when that is."""
+        for model in self.used_briefly():
+            self.unload(model)
 
     def loads_again(self, m: dict) -> bool:
         """Whether our next message makes Ollama load a model again that is in memory (*m*, from
@@ -844,7 +882,7 @@ class OllamaClient:
         """
         payload: dict[str, Any] = {"model": model, "stream": False}
         # "Unload right away" is about after a reply; loading on purpose has to stick.
-        if str(self.keep_alive).strip() in ("0", "0.0", "0s", "0m", "0h"):
+        if self.keep_alive is not None and frees_at_once(self.keep_alive):
             payload["keep_alive"] = "30m"
         self._apply_keep_alive(payload)
         call = call or Call()

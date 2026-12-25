@@ -40,6 +40,7 @@ class FakeOllama:
         self.awake = threading.Event()  # cleared: the program is there, but answers nothing
         self.awake.set()
         self.files: list[dict] = []
+        self.brief: list[str] = []
         self.replying = False
         self.cuts = 0  # so many loads lose their connection
         self.asked: list[str] = []
@@ -73,6 +74,10 @@ class FakeOllama:
 
     def loads_again(self, m: dict) -> bool:
         return False
+
+    def used_briefly(self) -> list[str]:
+        used, self.brief = self.brief, []
+        return used
 
     def loaded_models(self, strict: bool = False, timeout: float = 5) -> list[dict]:
         assert self.awake.wait(5)
@@ -504,6 +509,78 @@ def test_ollamas_nanosecond_times_are_read_on_every_python() -> None:
 class _Answer:
     def __init__(self, status: int = 200, text: str = "{}") -> None:
         self.status_code, self.text = status, text
+
+
+def _kept(keep) -> tuple[object, list[str]]:
+    client, payload = OllamaClient("http://h:1", keep_alive=keep), {"model": "m"}
+    client._apply_keep_alive(payload)
+    return payload.get("keep_alive"), client.used_briefly()
+
+
+@pytest.mark.parametrize("keep", [0, 0.0, "0", "0s", "0m", "0.0s", "0h0m"])
+def test_unload_right_away_is_about_the_reply_not_each_request(keep) -> None:
+    # One reply is several requests: the chat's name, each step with a tool. With 0 in each, a
+    # 36 GB model was loaded from disk again for every one of them.
+    stay, used = _kept(keep)
+    assert stay == ollama_client.BRIEF_STAY and used == ["m"]
+    alone = OllamaClient("http://h:1", keep_alive=keep).for_one_request()
+    payload = {"model": "m"}
+    alone._apply_keep_alive(payload)
+    assert payload["keep_alive"] == 0 and alone.used_briefly() == []
+
+
+@pytest.mark.parametrize("keep", ["30m", "1.5h", -1, "-1m", 90, 0.5, None])
+def test_other_stays_are_sent_as_they_are(keep) -> None:
+    assert _kept(keep) == (keep, [])
+
+
+@pytest.mark.parametrize("keep", ["300", "1d", "soon", ""])
+def test_a_stay_ollama_cannot_read_does_not_fail_every_message(keep) -> None:
+    # Only a hand-written config.json can hold one; Settings shows the default for it.
+    assert _kept(keep) == ("30m", [])
+
+
+def test_unload_right_away_frees_the_model_when_the_reply_ends() -> None:
+    fake, busy = FakeOllama(), {"m"}
+    memory = ModelMemory(lambda: fake, answering=busy.__contains__)
+    fake.inside = {n: {"name": n, "size": 1, "expires_at": _in(300)} for n in ("m", "other")}
+    memory.reply_over()
+    assert _states(memory) == {"m": "loaded", "other": "loaded"}
+    fake.brief = ["m"]
+    memory.reply_over()
+    time.sleep(0.4)
+    assert fake.unloads == []
+    busy.clear()
+    _until(lambda: _states(memory) == {"other": "loaded"})
+
+
+def test_every_kind_of_reply_says_when_it_is_over(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    from cagentic import routine_agent, sessions
+
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "m", tmp_path)
+    gw = Gateway(agent, {"gateway": {"port": 19535}}, port=19535)
+    over: list[str] = []
+    monkeypatch.setattr(gw.model_memory, "reply_over", lambda: over.append(gw.engine.model))
+    monkeypatch.setattr(type(gw.engine), "submit_message", lambda *a, **k: iter(()))
+    monkeypatch.setattr(Gateway, "_needs_autotitle", lambda *a: False)
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda *a, **k: [{"name": "m"}])
+    gw.run_turn("hi", lambda *a: None)
+    assert len(over) == 1
+    gw.engine.messages.append({"role": "user", "content": "hi"})
+    gw.edit_and_resend(0, "hello", lambda *a: None)
+    assert len(over) == 2
+    saved = sessions.make("m")
+    saved["messages"] = [{"role": "user", "content": "hello"}]
+    sessions.save(saved)
+    gw.run_session_turn(saved["id"], "hi", lambda *a: None)
+    assert len(over) == 3
+    monkeypatch.setattr(
+        routine_agent, "run_routine", lambda *a, **k: routine_agent.RoutineRun("ok")
+    )
+    gw._run_proactive_routine({"name": "Morning", "prompt": "plan"})
+    assert len(over) == 4
 
 
 @pytest.mark.parametrize(("keep", "sent"), [("1h", "1h"), (0, "30m"), ("0", "30m"), (-1, -1)])

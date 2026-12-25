@@ -561,6 +561,12 @@ def in_memory(client: Any, model: str) -> bool:
     return False
 
 
+def for_one_request(client: Any) -> Any:
+    """*client* for a request that isn't part of a reply (a chat's name, a summary): with "Unload
+    right away" its model goes as soon as that is answered."""
+    return client.for_one_request() if isinstance(client, OllamaClient) else client
+
+
 def _row(model: str, state: str, error: str) -> dict:
     return {
         "name": PREFIX + model,

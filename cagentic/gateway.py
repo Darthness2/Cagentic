@@ -1726,7 +1726,9 @@ class Gateway:
             messages or session.get("messages") or engine.messages
         )
 
-        title = self._ask_title(client or engine.client, model or engine.model, msgs)
+        title = self._ask_title(
+            local_models.for_one_request(client or engine.client), model or engine.model, msgs
+        )
         if not title:
             # Model unavailable — fall back to the first user message
             title = fallback_title
@@ -1942,6 +1944,7 @@ class Gateway:
             return run.render()
         finally:
             self._routine_lock.release()
+            self.model_memory.reply_over()
 
     # -- settings -----------------------------------------------------------
 
@@ -3581,7 +3584,7 @@ class Gateway:
             "Do not invent facts. Organize it for another model to continue the work without "
             "seeing the omitted messages.\n\n" + transcript
         )
-        result = client.chat(
+        result = local_models.for_one_request(client).chat(
             model=model_name,
             messages=[{"role": "user", "content": prompt}],
             tools=None,
@@ -3781,6 +3784,7 @@ class Gateway:
             except Exception:
                 _log.warning("failed to save chat after turn", exc_info=True)
             self._turn_lock.release()
+            self.model_memory.reply_over()
             if wrote_it:
                 self._hand_over_memory(wrote_it)
 
@@ -4052,6 +4056,7 @@ class Gateway:
             ]
             sessions.save(data)
             actor["lock"].release()
+            self.model_memory.reply_over()
 
     # -- slash command handler for web UI -----------------------------------
 

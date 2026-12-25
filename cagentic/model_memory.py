@@ -235,17 +235,31 @@ class ModelMemory:
 
     def unload(self, model: str) -> None:
         """Free *model*, or stop loading it. Raises OllamaError when Ollama refused at once."""
+        op = self._begin_unload(model)
+        if op:
+            op["told"].wait(PATIENCE)
+            if op.get("error"):
+                raise OllamaError(op["error"])
+
+    def reply_over(self) -> None:
+        """Call this when a reply has ended, or is about to: with "Unload right away" its models
+        go as soon as nothing uses them any more. Never waits."""
+        for model in self._client().used_briefly():
+            if self._ops.get(model_key(model), {}).get("state") != "loading":
+                self._begin_unload(model)
+
+    def _begin_unload(self, model: str) -> dict | None:
         key = model_key(model)
         with self._lock:
             op = self._ops.get(key)
             if op and op["state"] == "unloading":
-                return
+                return None
             if op and op["state"] == "loading":
                 # Ollama frees nothing that is still on its way in: its answer is "done", and the
                 # model comes in all the same. Hanging up on the load is what makes it stop.
                 del self._ops[key]
                 op["call"].hang_up()
-                return
+                return None
             op = {
                 "model": model,
                 "state": "unloading",
@@ -256,9 +270,7 @@ class ModelMemory:
         threading.Thread(
             target=self._unload, args=(key, op), name="cagentic-model-unload", daemon=True
         ).start()
-        op["told"].wait(PATIENCE)
-        if op.get("error"):
-            raise OllamaError(op["error"])
+        return op
 
     def _unload(self, key: str, op: dict) -> None:
         model = op["model"]

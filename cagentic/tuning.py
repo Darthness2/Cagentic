@@ -93,6 +93,14 @@ _SAMPLE_OPTIONS = (
 _DURATION = re.compile(r"-?(\d+(\.\d+)?(ms|s|m|h))+")
 
 
+def frees_at_once(keep_alive: Any) -> bool:
+    """Whether *keep_alive* is "unload right away", however it is written (0, "0m", "0.0s")."""
+    if isinstance(keep_alive, str):
+        text = keep_alive.strip()
+        return text == "0" or bool(_DURATION.fullmatch(text) and not re.search("[1-9]", text))
+    return not isinstance(keep_alive, bool) and keep_alive == 0
+
+
 def problem(dial: Dial, value: Any) -> str | None:
     """Why *value* can't be used for *dial*, or None when it can."""
     if value is None and dial.default is None:
