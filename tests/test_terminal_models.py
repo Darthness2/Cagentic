@@ -30,6 +30,7 @@ from cagentic.ollama_client import CANT_RUN, OllamaClient, OllamaError, OllamaUn
 
 GB = 10**9
 QWEN = "hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M"
+HUB = "hf.co/unsloth/Qwen3-8B-GGUF"
 EMBED = "hf.co/nomic-ai/nomic-embed-text-v1.5-GGUF:Q4_K_M"
 BIG = (
     "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
@@ -88,9 +89,8 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr(desktop, "_starts", {})
-    monkeypatch.setattr(
-        hardware, "detect", lambda *_a: hardware.Hardware(ram=32 * GB, vram=16 * GB)
-    )
+    machine = hardware.Hardware(ram=32 * 2**30, vram=16 * 2**30)
+    monkeypatch.setattr(hardware, "detect", lambda *_a: machine)
     monkeypatch.setattr(model_choice, "_cloud_models", fake.cloud_models)
     monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
@@ -551,7 +551,7 @@ def test_a_model_that_is_not_here_can_be_downloaded_from_the_chat(
     ollama.models = [tag("llama3.2:3b")]
     asked = answers("y")
     said, agent = chat("/model qwen3:8b", model="llama3.2:3b")
-    assert asked == [("Download qwen3:8b now?", "y/N")]
+    assert asked == [("Download qwen3:8b (5.2 GB) now?", "y/N")]
     assert "qwen3:8b is ready" in said
     assert agent.model == config.load()["model"] == "qwen3:8b"
 
@@ -614,6 +614,135 @@ def test_the_line_of_a_download(row: dict, text: str) -> None:
     assert (
         terminal_models.progress({**whole, "rate": None, "eta": None, "stalled": 0, **row}) == text
     )
+
+
+def repository(repo: str, *files: tuple[str, float], architecture: str = "qwen3") -> dict:
+    """What `model_hub.repository` says of one with these `(quantization, GB)`."""
+    return {
+        "repo": repo,
+        "quants": [
+            {
+                "quant": quant,
+                "label": quant,
+                "size": int(size * GB),
+                "files": [f"{repo.rpartition('/')[2]}-{quant}.gguf"],
+                "shared": False,
+                "downloadable": True,
+                "model": f"hf.co/{repo}:{quant}",
+            }
+            for quant, size in files
+        ],
+        "architecture": architecture,
+        "context_length": 32768,
+        "cannot_chat": "",
+    }
+
+
+@pytest.fixture()
+def hub(registry, monkeypatch) -> dict[str, dict]:
+    """The repositories on Hugging Face, by name."""
+    repos: dict[str, dict] = {}
+
+    def look(repo: str) -> dict:
+        if repo not in repos:
+            raise model_hub.HubError("That repository was not found on Hugging Face.")
+        return repos[repo]
+
+    monkeypatch.setattr(model_hub, "repository", look)
+    monkeypatch.setattr(ollama_support, "unreadable", lambda *_a: "")
+    return repos
+
+
+@pytest.mark.parametrize(
+    ("typed", "question", "model"),
+    [
+        # The one that suits this computer best, and what for, instead of "latest".
+        ("gemma4", "Download gemma4:26b (18 GB)?", "gemma4:26b"),
+        ("hf.co/unsloth/Qwen3-8B-GGUF", "Download Qwen3-8B (5 GB)?", f"{HUB}:Q4_K_M"),
+        (
+            "https://huggingface.co/unsloth/Qwen3-8B-GGUF",
+            "Download Qwen3-8B (5 GB)?",
+            f"{HUB}:Q4_K_M",
+        ),
+        # A size that was named is what is meant.
+        ("hf.co/unsloth/Qwen3-8B-GGUF:q8_0", None, f"{HUB}:Q8_0"),
+        ("qwen3:8b", None, "qwen3:8b"),
+        ("somebody/their-model", None, "somebody/their-model"),
+        # Too big: said before the hours it takes, not after.
+        ("qwen3:32b", "Download it anyway?", "qwen3:32b"),
+    ],
+)
+def test_pull_finds_out_what_a_name_means(
+    chat, hub, ollama, answers, monkeypatch, typed, question, model
+) -> None:
+    monkeypatch.setattr(
+        hardware, "detect", lambda *_a: hardware.Hardware(ram=16 * GB, vram=16 * GB)
+    )
+    hub["unsloth/Qwen3-8B-GGUF"] = repository(
+        "unsloth/Qwen3-8B-GGUF", ("Q2_K", 3), ("Q4_K_M", 5), ("Q8_0", 9)
+    )
+    asked = answers("y")
+    said, _ = chat(f"/pull {typed}")
+    assert [label for label, _default in asked] == ([question] if question else [])
+    assert ollama.models[-1]["name"] == model
+    assert "is ready" in said and "switches to it" in said
+
+
+@pytest.mark.parametrize(
+    ("typed", "why"),
+    [
+        (
+            "hf.co/unsloth/Qwen3-8B-GGUF:Q9",
+            "Qwen3-8B doesn't come as Q9. It comes as: Q2_K, Q4_K_M",
+        ),
+        ("hf.co/unsloth/nothing-GGUF", "not found on Hugging Face"),
+        ("hf.co/nomic-ai/embed-GGUF", "you can't chat with it"),
+        ("hf.co/unsloth/huge-GGUF", "No size of huge runs on this computer. Needs"),
+    ],
+)
+def test_pull_says_what_cannot_be_downloaded(chat, hub, ollama, typed, why) -> None:
+    hub["unsloth/Qwen3-8B-GGUF"] = repository("unsloth/Qwen3-8B-GGUF", ("Q2_K", 3), ("Q4_K_M", 5))
+    hub["unsloth/huge-GGUF"] = repository("unsloth/huge-GGUF", ("Q2_K", 300))
+    hub["nomic-ai/embed-GGUF"] = {
+        **repository("nomic-ai/embed-GGUF", ("Q8_0", 1)),
+        "cannot_chat": "This model searches text, so you can't chat with it.",
+    }
+    said, _ = chat(f"/pull {typed}")
+    assert why in said
+    assert ollama.models == []
+
+
+def test_pull_asks_before_it_installs_another_program(chat, hub, ollama, answers) -> None:
+    """A mixture of experts larger than this computer: Magnitude runs those, and isn't here."""
+    hub["unsloth/Big-120B-A5B-GGUF"] = repository(
+        "unsloth/Big-120B-A5B-GGUF", ("Q4_K_M", 70), architecture="qwen4exp"
+    )
+    asked = answers("")
+    said, _ = chat("/pull hf.co/unsloth/Big-120B-A5B-GGUF:Q4_K_M")
+    assert "one more free program: Magnitude" in said
+    assert asked == [("Install it and download Big-120B-A5B (70 GB)?", "y/N")]
+    assert "Starting download" not in said
+
+
+def test_pull_with_words_searches(chat, hub, ollama, answers, monkeypatch) -> None:
+    """ "gemma 4" isn't a name, but it is what somebody types who looks for one."""
+    row = {"id": "a/gemma-4-12b-it-GGUF", "author": "a", "downloads": 1234, "variants": []}
+    monkeypatch.setattr(model_hub, "search_hf", lambda *_a, **_kw: [row])
+    monkeypatch.setattr(model_hub, "group_repos", lambda rows: rows)
+    asked = answers("", "9")
+    said, _ = chat("/pull gemma 4", "/pull gemma 4")
+    assert "Ollama's library 1 gemma4:" in said
+    assert "gemma-4-12b-it a · 1,234 downloads" in said
+    assert "There is no number 9 in the list" in said
+    assert asked == [("Number or name to download", "")] * 2
+
+
+def test_pull_alone_suggests_what_suits_this_computer(chat, hub, ollama, answers) -> None:
+    answers("1")
+    said, _ = chat("/pull")
+    assert "Suggested for this computer (32 GB memory, 16 GB graphics memory)" in said
+    assert "The most capable model that runs well on this computer" in said
+    assert len(ollama.models) == 1 and "is ready" in said
 
 
 # -- models that can't chat --------------------------------------------------------------------

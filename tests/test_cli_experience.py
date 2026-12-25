@@ -1386,6 +1386,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/whoami": "/whoami",
         "/model": "/model",
         "/models": "/models",
+        "/pull": "/pull ../nothing",
         "/host": "/host",
         "/stream": "/stream on",
         "/config": "/config",

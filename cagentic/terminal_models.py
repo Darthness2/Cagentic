@@ -18,15 +18,28 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import signal
 import threading
 import time
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, replace
 from typing import Any
 
-from . import local_models, magnitude, model_hub, model_memory, ui
+import requests
+
+from . import (
+    hardware,
+    local_models,
+    magnitude,
+    model_hub,
+    model_memory,
+    ollama_support,
+    tuning,
+    ui,
+)
 from .fmt import fmt_bytes
-from .providers import build_client, list_all_models
+from .providers import build_client, list_all_models, ollama_host, on_this_computer
 
 
 def display_name(spec: str, others: Iterable[str] | None = None) -> str:
@@ -62,6 +75,18 @@ def _build_of(spec: str) -> str:
 
 def size_text(size: float) -> str:
     return fmt_bytes(size) if size else ""
+
+
+def this_computer(cfg: dict) -> tuple[hardware.Hardware, int]:
+    """What `hardware.verdict` needs to know: the computer that runs the models, and how many
+    tokens of context they are loaded with."""
+    from .desktop import _is_local_host
+
+    context = int(tuning.read(cfg, "num_ctx") or hardware.DEFAULT_CONTEXT)
+    # With Ollama on another computer, this one's memory says nothing about what fits.
+    if not _is_local_host(ollama_host(cfg)):
+        return hardware.Hardware(elsewhere=True), context
+    return hardware.detect(), context
 
 
 class _Line:
@@ -137,6 +162,31 @@ def progress(row: dict) -> str:
     return " · ".join(filter(None, [f"{int(_share(row) * 100)}%", f"{so_far} of {whole}", *going]))
 
 
+def _yes(question: str, *, enter: bool = False) -> bool:
+    """*enter* is what Enter alone means."""
+    answer = ui.input_prompt(question, "Y/n" if enter else "y/N").strip().casefold()
+    return answer in ("y", "yes") or enter and not answer
+
+
+@dataclass(frozen=True)
+class Offer:
+    """A model that can be downloaded, under the name the downloader takes."""
+
+    model: str
+    size: int = 0
+    fit: str = ""  # as `hardware.verdict` has it, "" where nothing is known
+    why: str = ""  # the sentence to that
+    chosen: str = ""  # why this size, when the name left that open
+    here: bool = False  # on this computer already, so this only looks for a newer version
+
+    def __str__(self) -> str:
+        about = size_text(self.size)
+        return display_name(self.model, ()) + (f" ({about})" if about else "")
+
+
+_ON_THE_HUB = re.compile(r"(?:hf\.co|huggingface\.co)/([^/]+/[^/:]+)(?::(.+))?", re.IGNORECASE)
+
+
 @contextlib.contextmanager
 def _closing_is_ctrl_c() -> Iterator[None]:
     """Closing the terminal window stops what runs here the way Ctrl+C does, tidying up included.
@@ -158,6 +208,13 @@ def _closing_is_ctrl_c() -> Iterator[None]:
     finally:
         for number, handler in before.items():
             signal.signal(number, handler)
+
+
+def _tags_of(q: dict) -> set[str]:
+    """Everything a file of a repository goes by: Ollama's tag for it, its label, its name."""
+    files = [str(file).rpartition("/")[2] for file in q.get("files") or ()]
+    names = [q["model"].rpartition(":")[2], q["quant"], q.get("label") or "", *files]
+    return {n.casefold() for name in names for n in (name, name.removesuffix(".gguf")) if n}
 
 
 class Engines:
@@ -197,6 +254,119 @@ class Engines:
         rows = self._pulls_of(model).list()
         return next((row for row in rows if row["model"] == model), None)
 
+    def fetch(self, typed: str, *, ask: bool = True) -> str:
+        """Download what *typed* means, and answer the name it can be used by now, or "".
+
+        *ask* is for a name that may have been a slip: it was given to choose a model, not to
+        download one. What costs more than the time is asked in any case.
+        """
+        try:
+            with ui.Spinner("looking it up"):
+                offer = self._look_up(typed)
+        except ValueError as exc:
+            ui.warn(str(exc))
+            return ""
+        return offer.model if self._agreed(offer, ask) and self.download(offer.model) else ""
+
+    def _agreed(self, offer: Offer, ask: bool) -> bool:
+        if offer.here:
+            return True
+        if local_models.is_big(offer.model) and magnitude.executable() is None:
+            ui.info(
+                "This model is too big to run the usual way, so it needs one more free program: "
+                "Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your "
+                "account only, then downloads the model."
+            )
+            return _yes(f"Install it and download {offer}?")
+        if offer.fit == "no" and not local_models.is_big(offer.model):
+            ui.warn(f"{offer} is too big for this computer. {offer.why}.")
+            return _yes("Download it anyway?")
+        if offer.chosen:
+            ui.meta(offer.chosen)
+            return _yes(f"Download {offer}?", enter=not ask)
+        return not ask or _yes(f"Download {offer} now?")
+
+    def _look_up(self, typed: str) -> Offer:
+        """What *typed* means as a download. ValueError says why it is none."""
+        here = on_this_computer(self.cfg)
+        have = {str(m["name"]) for m in (*here.ollama, *here.magnitude)}
+        offer = self._offer(typed, have)
+        keys = {model_memory.model_key(name) for name in have}
+        return replace(offer, here=model_memory.model_key(offer.model) in keys)
+
+    def _offer(self, typed: str, have: set[str]) -> Offer:
+        if local_models.is_big(typed):
+            return Offer(self.big_pulls._name(typed))
+        name = self.pulls._name(typed)
+        at_hub = _ON_THE_HUB.fullmatch(name)
+        if at_hub:
+            return self._on_the_hub(name, at_hub[1], at_hub[2] or "", have)
+        family, _, size = name.partition(":")
+        rows = model_hub.search_library(family, *this_computer(self.cfg))
+        row = next((r for r in rows if r["name"] == family.casefold()), None)
+        if row is None or size and size not in row["about"]:
+            return Offer(name)  # Ollama knows many more
+        chosen = ""
+        if not size and row["sizes"]:
+            fits = row["fits"]
+            # The largest that runs well; else one that runs at all; else the smallest there is.
+            size = row["best"] or next((s for s in row["sizes"] if fits[s] != "no"), "")
+            size = size or min(row["sizes"], key=lambda s: row["about"][s])
+            name, others = f"{family}:{size}", len(row["sizes"]) - 1
+            if others and fits[size] != "no":
+                chosen = (
+                    f"{family} comes in {others + 1} sizes, and this one suits this computer best"
+                )
+        return Offer(name, row["about"][size], row["fits"][size], row["fit_notes"][size], chosen)
+
+    def _on_the_hub(self, name: str, repo: str, tag: str, have: set[str]) -> Offer:
+        """The file of a repository that *tag* names, or the one that suits this computer best, by
+        the engine that runs it best: what the app's Models window offers (`Gateway.hub_files`)."""
+        machine, context = this_computer(self.cfg)
+        try:
+            info = model_hub.repository(repo)
+        except model_hub.HubError as exc:
+            if isinstance(exc.__cause__, requests.RequestException):
+                return Offer(name)  # offline: the download itself says so, and waits for the line
+            raise ValueError(str(exc)) from exc
+        if info["cannot_chat"]:
+            raise ValueError(info["cannot_chat"])
+        kind = info["architecture"]
+        about = {"context": context, "longest": info["context_length"]}
+        info = model_hub.fit_quants(info, machine, architecture=kind, **about)
+        tags = [_tags_of(q) for q in info["quants"]]
+        refused = self.big_pulls.refused
+        info = local_models.route_quants(info, kind, machine, have, refused, **about)
+        ollama = self._ollama()
+        info = model_hub.mark_unreadable(
+            info,
+            lambda model: (
+                "" if local_models.is_big(model) else ollama_support.unreadable(ollama, model)
+            ),
+        )
+        quants = info["quants"]
+        if tag and tag.casefold() != "latest":
+            named = [q for q, known in zip(quants, tags, strict=True) if tag.casefold() in known]
+        else:
+            tag = ""
+            named = [q for q in quants if q["model"] == info["recommended"]]
+        if named:
+            q = named[0]
+            chosen = ""
+            if not tag and len(quants) > 1:
+                chosen = (
+                    f"{q['label'] or 'this file'} suits this computer best, of {len(quants)} sizes"
+                )
+            return Offer(q["model"], q["size"], q["fit"], q["fit_note"], chosen)
+        title = display_name(name, ())
+        if not quants:
+            raise ValueError(f"There is nothing in {title} that can be downloaded and run here.")
+        if tag:
+            listed = ", ".join(q["label"] or q["quant"] for q in quants)
+            raise ValueError(f"{title} doesn't come as {tag}. It comes as: {listed}")
+        least = min(quants, key=lambda q: q["size"] or 0)
+        raise ValueError(f"No size of {title} runs on this computer. {least['fit_note']}.")
+
     def download(self, name: str) -> bool:
         """Fetch a model from Ollama's library or Hugging Face, showing how far it is.
 
@@ -209,7 +379,6 @@ class Engines:
             ui.warn(str(exc))
             return False
         model = row["model"]
-        ui.meta("Ctrl+C stops the download")
         try:
             with _closing_is_ctrl_c(), _Line() as line:
                 self._watch(model, line)
@@ -220,6 +389,10 @@ class Engines:
     def _watch(self, model: str, line: _Line) -> None:
         told: set[str] = set()
         while (row := self._row(model)) is not None and row["state"] == "running":
+            if row["completed"] < row["total"] and "" not in told:
+                told.add("")  # not for a look that finds everything here already
+                line.clear()
+                ui.meta("Ctrl+C stops the download")
             # The line only has room for "waiting". Why, and that it goes on by itself, is said
             # once above it, when it isn't over in a moment.
             why = row["status"] if row["waiting"] and "Trying again" not in row["status"] else ""
@@ -291,9 +464,3 @@ def move_ollama(cfg: dict, typed: str) -> str:
         # Asked before the settings, so the next `/model` went back to the old address.
         os.environ["OLLAMA_HOST"] = host
     return host
-
-
-def offer_download(name: str, cfg: dict) -> bool:
-    """Ask whether to fetch *name*, and do. Answers whether it can be used now."""
-    answer = ui.input_prompt(f"Download {name} now?", "y/N").strip().casefold()
-    return answer in ("y", "yes") and engines(cfg).download(name)

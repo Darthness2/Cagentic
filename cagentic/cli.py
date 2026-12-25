@@ -853,8 +853,9 @@ def repl(
 
     def _download_for(name: str) -> model_choice.Model | None:
         try:
-            if terminal_models.offer_download(name, cfg):
-                return model_choice.resolve(name, cfg)
+            fetched = terminal_models.engines(cfg).fetch(name)
+            if fetched:
+                return model_choice.resolve(fetched, cfg)
         except model_choice.Unusable as exc:
             ui.warn(str(exc))
         except (EOFError, KeyboardInterrupt):
@@ -1092,6 +1093,7 @@ def repl(
                     "login",
                     "logout",
                     "new",
+                    "pull",
                     "rename",
                     "save",
                     "set",
@@ -1819,6 +1821,15 @@ def repl(
                     ui.warn(f"{_active_name()}, the current model, isn't installed.")
                 if models:
                     ui.meta("switch with /model <number or name>")
+                continue
+            if cmd == "pull":
+                try:
+                    fetched = model_choice.pull(full_arg, cfg)
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    continue
+                if fetched:
+                    ui.meta(f"/model {terminal_models.display_name(fetched)} switches to it")
                 continue
             if cmd == "host":
                 if not arg1:

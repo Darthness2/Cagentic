@@ -40,7 +40,6 @@ from . import (
     model_hub,
     ollama_support,
     terminal_models,
-    tuning,
     ui,
 )
 from .model_hub import clean_model_name
@@ -49,7 +48,6 @@ from .ollama_client import can_chat
 from .providers import (
     _cloud_models,
     build_client,
-    ollama_host,
     on_this_computer,
     parse_model,
 )
@@ -120,13 +118,8 @@ class _Here:
     FIT = {"slow": "runs slowly", "no": "too big for this computer"}
 
     def __init__(self, cfg: dict) -> None:
-        from .desktop import _is_local_host
-
         self._inside = terminal_models.engines(cfg).in_memory()
-        self._context = int(tuning.read(cfg, "num_ctx") or hardware.DEFAULT_CONTEXT)
-        at_home = _is_local_host(ollama_host(cfg))
-        # With Ollama on another computer, this one's memory says nothing about what fits.
-        self._machine = hardware.detect() if at_home else hardware.Hardware(elsewhere=True)
+        self._machine, self._context = terminal_models.this_computer(cfg)
 
     def notes(self, spec: str, family: str = "", size: int = 0) -> tuple[str, ...]:
         """*size* 0 is for one this computer doesn't size: a cloud model, or Magnitude's."""
@@ -313,7 +306,8 @@ def show(models: list[Model], current: str = "") -> list[str]:
         if model.group != group:
             group = model.group
             print()
-            print("  " + ui.color(group, ui.MUTED))
+            for line in ui._wrap_visible(group, max(1, columns - 2)):
+                print("  " + ui.color(line, ui.MUTED))
         lead = ui.color("●" if used[number - 1] else " ", ui.GLOW)
         lead += ui.color(f" {number:>2}  ", ui.DUSK)
         name = ui.truncate(ui.single_line(model.name), max(1, columns - 9))
@@ -486,16 +480,79 @@ def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> M
 # ------------------------------------------------------------------------ choosing ----
 
 
-def _suggested() -> list[Model]:
-    """What the app's "For this PC" page suggests, for a computer without models."""
+def _suggested(cfg: dict) -> list[Model]:
+    """What the app's "For this PC" page suggests: `Gateway.model_recommendations`."""
     with ui.Spinner("looking at this computer"):
-        machine = hardware.detect()
-    facts = hardware.describe(machine)["facts"]
+        machine, context = terminal_models.this_computer(cfg)
+        here = on_this_computer(cfg)
+        found = model_hub.recommend(machine, context, [*here.ollama, *here.magnitude])
+        picks = [p for p in found if not p["have"]]
+        limit = 2 - sum(p["role"] == "big" for p in picks)
+        known = [str(m["name"]) for m in (*here.ollama, *here.magnitude)]
+        known += [p["model"] for p in found]
+        picks += local_models.big_picks(machine, limit, context, known)
+    facts = hardware.describe(machine, context)["facts"]
     title = f"Suggested for this computer ({', '.join(facts)})" if facts else "Suggested"
     return [
-        Model(p["model"], p["model"], f"about {size_text(p['size'])} · {p['why']}", group=title)
-        for p in model_hub.recommend(machine)
+        Model(
+            p["model"],
+            p.get("title") or p["model"],
+            f"about {size_text(p['size'])} · {p['why']}",
+            group=title,
+        )
+        for p in picks
     ]
+
+
+def _found(words: str, cfg: dict) -> list[Model]:
+    """Models to download that several words fit: the top of what the app's search shows."""
+    trouble, repos = "", []
+    with ui.Spinner(f"looking for {words}"):
+        families = model_hub.search_library(words, *terminal_models.this_computer(cfg))[:4]
+        try:
+            repos = model_hub.group_repos(model_hub.search_hf(words, limit=100))[:6]
+        except model_hub.HubError as exc:
+            trouble = str(exc)
+    if trouble:
+        ui.warn(trouble)
+    found = []
+    for row in families:
+        size = row["best"] or next(iter(row["about"]))
+        spec = f"{row['name']}:{size}" if size else row["name"]
+        facts = f"about {size_text(row['about'][size])} · {row['desc']}"
+        found.append(Model(spec, spec, facts, group="Ollama's library"))
+    for repo in repos:
+        spec, by = f"hf.co/{repo['id']}", repo["author"]
+        facts = f"{by} · {repo['downloads']:,} downloads"
+        found.append(Model(spec, display_name(spec, ()), facts, group="Hugging Face"))
+    return found
+
+
+def pull(typed: str, cfg: dict) -> str:
+    """Download what *typed* means. Without a name it is one of the models that suit this computer,
+    and with words that are no name one of those they fit.
+
+    Answers the name it can be used by, or "". Ctrl+C and Ctrl+D go through to the caller.
+    """
+    if not typed or " " in clean_model_name(typed):
+        offers = _found(typed, cfg) if typed else _suggested(cfg)
+        if not offers:
+            ui.warn(f"Nothing was found for {typed}." if typed else "There is nothing to suggest.")
+            return ""
+        print()
+        ui.heading("Download a model")
+        shown = show(offers)
+        print()
+        ui.meta("or any other name from ollama.com/library or huggingface.co")
+        typed = ui.input_prompt("Number or name to download").strip()
+        number = _number(typed)
+        if number is not None:
+            try:
+                typed = _row(number, shown)
+            except Unusable as exc:
+                ui.warn(str(exc))
+                return ""
+    return terminal_models.engines(cfg).fetch(typed, ask=False) if typed else ""
 
 
 def choose(
@@ -536,7 +593,7 @@ def choose(
     ui.heading("Choose a model")
     for exc in [trouble, *refused] if trouble else refused:
         ui.warn(str(exc))
-    offers = [] if usable else _suggested()
+    offers = [] if usable else _suggested(cfg)
     if not usable:
         ui.info("There is no model here to chat with yet, so the first step is a download.")
     shown = show([*models, *offers], current)
@@ -567,12 +624,9 @@ def choose(
             elif not missing and exc.outside:
                 ui.meta(exc.outside)
         # Asked for a download, a name is an answer. Asked for a model, it may be a slip.
-        if missing and (
-            terminal_models.engines(cfg).download(missing)
-            if offers
-            else terminal_models.offer_download(missing, cfg)
-        ):
-            return resolve(missing, cfg)
+        fetched = missing and terminal_models.engines(cfg).fetch(missing, ask=not offers)
+        if fetched:
+            return resolve(fetched, cfg)
 
 
 def project_model(workspace: Path) -> str:
