@@ -52,12 +52,9 @@ from . import (
     personal_os,
     proactive,
     projects,
-    pull_cleanup,
-    pull_repair,
     reasoning,
     routines,
     sessions,
-    split_models,
     tuning,
 )
 from . import config as _config
@@ -673,22 +670,11 @@ class Gateway:
         )
         # Model downloads (the model browser). They run on their own threads so
         # a pull survives the dialog — and the browser tab — that started it.
-        self.pulls = model_hub.PullManager(
+        self.pulls = model_hub.ollama_downloads(
             lambda: _build_client(self.config, "ollama"),
             on_change=self._refresh_model_list,
             ensure_ollama=self._ensure_ollama_running,
-            load_check=self._check_download,
-            check=lambda name: self._unsupported(model_hub.architecture(name)),
-            prepare=lambda name, cancel: pull_repair.hand_over_small_files(
-                _build_client(self.config, "ollama"), name, cancel
-            ),
-            repair=lambda: pull_repair.clear_damaged_leftovers(
-                str(getattr(_build_client(self.config, "ollama"), "host", ""))
-            ),
-            track=lambda name: pull_cleanup.Unfinished(_build_client(self.config, "ollama"), name),
-            split=lambda name, cancel: split_models.pull(
-                _build_client(self.config, "ollama"), name, cancel
-            ),
+            may_load=self._can_load_beside,
         )
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
@@ -2314,11 +2300,29 @@ class Gateway:
             return ""
         return ollama_support.why_not(_build_client(self.config, "ollama"), architecture)
 
-    def _check_download(self, model: str) -> str | None:
-        client = _build_client(self.config, "ollama")
-        problem = client.load_check(model)
-        ollama_support.remember_failure(client, model, problem)
-        return problem
+    def _can_load_beside(self, client: Any, model: str) -> bool:
+        """Whether loading a model for a moment leaves the ones in memory where they are.
+
+        Ollama makes room by unloading another model, so a finished download could cost the
+        person the one they were chatting with, and the next message minutes of waiting.
+        """
+        if self._answering():
+            return False
+        loaded = [m for m in self.memory_status()["models"] if m["state"] != "error"]
+        if not loaded:
+            return True
+        if any(m["state"] != "loaded" for m in loaded):
+            return False
+        if os.environ.get("OLLAMA_MAX_LOADED_MODELS", "").strip() == "1":
+            return False
+        key = model_hub.pull_key(model)
+        size = sum(
+            int(m.get("size") or 0)
+            for m in client.list_models_detailed()
+            if model_hub.pull_key(m["name"]) == key
+        )
+        used = sum(m["size"] for m in loaded) + 8 * hardware.GB  # and the system's share
+        return size > 0 and used + 2 * size < hardware.detect().ram
 
     def start_pull(
         self, model: str, label: str = "", anyway: bool = False, setup: bool = False

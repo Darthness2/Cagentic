@@ -64,6 +64,15 @@ def fmt_tokens(n: int) -> str:
     return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
 
 
+def fmt_bytes(n: float) -> str:
+    """ "36.0 GB", "167 MB", "12 KB". Decimal, as Ollama and Hugging Face count."""
+    for unit, name, digits in ((1e9, "GB", 1), (1e6, "MB", 0), (1e3, "KB", 0)):
+        # What rounds up to the next unit belongs to it: never "1000 MB".
+        if n >= unit * 0.9995:
+            return f"{n / unit:.{digits}f} {name}"
+    return f"{int(n)} bytes"
+
+
 def fmt_cost(usd: float | None) -> str:
     """USD for display. Sub-cent turns are the common case on cached traffic,
     so round to 4dp there rather than showing an uninformative '$0.00'."""

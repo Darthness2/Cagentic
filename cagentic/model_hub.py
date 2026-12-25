@@ -37,6 +37,7 @@ from urllib.parse import quote
 import requests
 
 from . import hardware, pull_cleanup, pull_repair
+from .fmt import fmt_bytes
 
 _log = logging.getLogger(__name__)
 
@@ -1153,6 +1154,39 @@ class _Interrupted(Exception):
     """Ollama's stream ended without "success": it closed, crashed or restarted."""
 
 
+def pull_key(model: str) -> str:
+    """One key per model: Ollama lists `qwen3:latest` where a person types `qwen3`."""
+    return (model or "").strip().lower().removesuffix(":latest")
+
+
+class _Run:
+    """One download from the click to its end: what its worker knows and the page doesn't need.
+
+    A cancel and a quick new start are two runs of one model, and only the newer one may
+    touch the row the page sees.
+    """
+
+    def __init__(self, model: str, anyway: bool) -> None:
+        self.model = model
+        self.anyway = anyway
+        self.cancel = threading.Event()
+        # Ollama reports progress per layer (digest). Summing every layer it has
+        # mentioned gives one bar that only moves forward, instead of a bar that
+        # refills for each blob. It lives across retries for the same reason.
+        self.layers: dict[str, tuple[int, int]] = {}
+        self.plan: pull_repair.Plan | None = None  # every file and its size, if that is known
+        # Whether the model was installed before this download; None if Ollama can't say.
+        self.had: bool | None = None
+        # Every byte is here. From now on Ollama sees it through, whoever hangs up.
+        self.finishing = False
+        self.installed = False  # and now it has: only our own check is left
+        self.over = False
+
+    def progress(self) -> dict[str, int]:
+        done, sizes = zip(*self.layers.values()) if self.layers else ((), ())
+        return {"completed": sum(done), "total": sum(sizes)}
+
+
 class PullManager:
     """Ollama pulls running in the background, with progress the page can poll.
 
@@ -1171,13 +1205,15 @@ class PullManager:
     by waiting (no such model, a gated repo, a full disk, an Ollama too old for
     the model) fails at once with a sentence saying what to do.
     `ensure_ollama`, when given, is asked to start Ollama when nothing answers.
-    `prepare` runs before every attempt and `repair` when Ollama trips over its own
-    damaged leftovers (it returns whether it fixed any): see `pull_repair`.
+    `plan` says what a model is made of before any of it is fetched, `prepare` runs before
+    every attempt, and `repair` when Ollama trips over its own damaged leftovers (it returns
+    whether it fixed any): see `pull_repair`.
     `split` returns the event stream for a model stored in several files, which Ollama
     can't pull by itself, and None for any other: see `split_models`.
     `check` says why a model can't run here ("" if it can), before gigabytes are spent on
     finding out; `start(anyway=True)` skips it.
     `track` returns the `pull_cleanup.Unfinished` that notes a download's files.
+    `ollama_downloads` puts all of these together for a real Ollama.
     """
 
     # Seconds a finished entry stays visible. A failed one stays until it is dismissed or
@@ -1196,7 +1232,8 @@ class PullManager:
         *,
         ensure_ollama: Callable[[], bool] | None = None,
         retry_delays: tuple[float, ...] | None = None,
-        load_check: Callable[[str], str | None] | None = None,
+        load_check: Callable[[str, threading.Event], str | None] | None = None,
+        plan: Callable[[str], pull_repair.Plan | None] | None = None,
         prepare: Callable[[str, threading.Event], Any] | None = None,
         repair: Callable[[], Any] | None = None,
         split: Callable[[str, threading.Event], Any] | None = None,
@@ -1206,8 +1243,10 @@ class PullManager:
         self._client_factory = client_factory
         self._on_change = on_change
         self._ensure_ollama = ensure_ollama
-        # After a download: can Ollama actually start it? (None = yes, else why not.)
+        # After a download: can Ollama actually start it? (None = yes, else why not.) It is
+        # given the cancel event, because loading a big model can take longer than anyone waits.
         self._load_check = load_check
+        self._plan = plan
         self._prepare = prepare
         self._repair = repair
         self._split = split
@@ -1219,7 +1258,7 @@ class PullManager:
         self._delays = self.RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
         self._lock = threading.Lock()
         self._pulls: dict[str, dict] = {}
-        self._cancels: dict[str, threading.Event] = {}
+        self._runs: dict[str, _Run] = {}
 
     def start(self, model: str, label: str = "", anyway: bool = False) -> dict:
         model = clean_model_name(model)
@@ -1248,12 +1287,14 @@ class PullManager:
                 "finished": 0.0,
             }
             self._pulls[model] = entry
-            cancel = threading.Event()
-            self._cancels[model] = cancel
-        thread = threading.Thread(
-            target=self._run, args=(model, cancel, anyway), name="cagentic-pull", daemon=True
-        )
-        thread.start()
+            run = _Run(model, anyway)
+            earlier = self._runs.get(model)
+            if earlier is not None and not earlier.over:
+                # Cancelled a moment ago and still winding down. If Ollama has installed the
+                # model meanwhile, that was this download's doing, not the person's.
+                run.had = earlier.had
+            self._runs[model] = run
+        threading.Thread(target=self._work, args=(run,), name="cagentic-pull", daemon=True).start()
         return dict(entry)
 
     def cancel(self, model: str) -> bool:
@@ -1263,16 +1304,15 @@ class PullManager:
         # still closes the connection (which is what stops Ollama) when it wakes,
         # and it can't overwrite a newer entry, because each run owns its event.
         with self._lock:
-            event = self._cancels.get(model)
+            run = self._runs.get(model)
             entry = self._pulls.get(model)
-            if not event or not entry or entry["state"] != "running":
+            if not run or not entry or entry["state"] != "running":
                 return False
-            event.set()
-            entry.update(
-                state="cancelled",
-                status="Cancelled",
-                finished=time.time(),
-            )
+            run.cancel.set()
+            if run.installed:  # it is all here and stays: only the check afterwards is skipped
+                entry.update(state="done", status="Ready to use", finished=time.time())
+            else:
+                entry.update(state="cancelled", status="Cancelled", finished=time.time())
         return True
 
     def dismiss(self, model: str) -> None:
@@ -1280,7 +1320,7 @@ class PullManager:
             entry = self._pulls.get(model)
             if entry and entry["state"] != "running":
                 self._pulls.pop(model, None)
-                self._cancels.pop(model, None)
+                self._runs.pop(model, None)
 
     def list(self) -> list[dict]:
         now = time.time()
@@ -1291,36 +1331,35 @@ class PullManager:
                 if e["state"] in ("done", "cancelled") and now - e["finished"] > self._KEEP_FINISHED
             ]:
                 self._pulls.pop(name, None)
-                self._cancels.pop(name, None)
+                self._runs.pop(name, None)
             return sorted((dict(e) for e in self._pulls.values()), key=lambda e: e["started"])
 
     def active(self) -> bool:
         with self._lock:
             return any(e["state"] == "running" for e in self._pulls.values())
 
-    def _update(self, model: str, cancel: threading.Event, **changes: Any) -> None:
+    def _update(self, run: _Run, **changes: Any) -> None:
         with self._lock:
-            entry = self._pulls.get(model)
+            entry = self._pulls.get(run.model)
             # Only the run that owns this entry may change it: after a cancel and
             # a quick new start, the old worker is still winding down.
             # A cancelled entry is already final, so it stays as the person left it.
-            if entry is not None and self._cancels.get(model) is cancel:
+            if entry is not None and self._runs.get(run.model) is run:
                 if entry["state"] == "running":
                     entry.update(changes)
 
-    def _blocked(self, model: str, cancel: threading.Event) -> bool:
+    def _blocked(self, run: _Run) -> bool:
         if self._check is None:
             return False
-        self._update(model, cancel, status="Checking that Ollama can run it…")
+        self._update(run, status="Checking that Ollama can run it…")
         try:
-            reason = self._check(model)
+            reason = self._check(run.model)
         except Exception:
-            _log.warning("checking %s before its download failed", model, exc_info=True)
+            _log.warning("checking %s before its download failed", run.model, exc_info=True)
             return False
         if reason:
             self._update(
-                model,
-                cancel,
+                run,
                 state="error",
                 status="Not downloaded",
                 error=f"Not downloaded. {reason}",
@@ -1329,15 +1368,17 @@ class PullManager:
             )
         return bool(reason)
 
-    def _run(self, model: str, cancel: threading.Event, anyway: bool = False) -> None:
-        if not anyway and self._blocked(model, cancel):
-            return
-        # Ollama reports progress per layer (digest). Summing every layer it has
-        # mentioned gives one bar that only moves forward, instead of a bar that
-        # refills for each blob. It lives across retries for the same reason.
-        layers: dict[str, tuple[int, int]] = {}
-        self._begin_tracking(model, cancel)
-        state, error, detail = "done", "", ""
+    def _work(self, run: _Run) -> None:
+        try:
+            if run.anyway or not self._blocked(run):
+                self._end(run, *self._download(run))
+        finally:
+            run.over = True
+
+    def _download(self, run: _Run) -> tuple[str, str, str]:
+        """Every connection it takes: (state, the sentence for the person, Ollama's words)."""
+        self._begin_tracking(run)
+        model, cancel, layers = run.model, run.cancel, run.layers
         failures = 0
         attempt = 0
         repaired = False
@@ -1345,19 +1386,17 @@ class PullManager:
             attempt += 1
             before = sum(c for c, _ in layers.values())
             try:
-                state = self._attempt(model, cancel, layers)
-                break
+                return self._attempt(run), "", ""
             except Exception as exc:  # the worker must always land in a final state
                 if cancel.is_set():
-                    state = "cancelled"
-                    break
+                    return "cancelled", "", ""
                 raw = str(exc) or exc.__class__.__name__
                 friendly, retryable = explain_pull_error(raw, model)
                 _log.warning("pull of %s failed (attempt %d): %s", model, attempt, raw)
                 if self._repair is not None and not repaired:
                     if pull_repair.is_damaged_leftover(raw):
                         repaired = True  # once: if it didn't help, more of it won't
-                        self._update(model, cancel, status="Clearing a damaged leftover…")
+                        self._update(run, status="Clearing a damaged leftover…")
                         try:
                             if self._repair():
                                 continue
@@ -1368,43 +1407,51 @@ class PullManager:
                     failures = 0  # it was getting somewhere: a fresh budget
                 failures += 1
                 if not retryable or failures > len(self._delays) or attempt >= self.MAX_ATTEMPTS:
-                    state, error, detail = "error", friendly, raw[:600]
-                    break
+                    return "error", friendly, raw[:600]
                 if unreachable and self._ensure_ollama is not None:
-                    self._update(model, cancel, status="Starting Ollama…")
+                    self._update(run, status="Starting Ollama…")
                     try:
                         self._ensure_ollama()
                     except Exception:
                         _log.debug("starting Ollama for a download failed", exc_info=True)
                 delay = self._delays[failures - 1]
                 self._update(
-                    model,
-                    cancel,
+                    run,
                     attempt=attempt + 1,
                     status=f"{friendly} Trying again in {delay:g}s…",
                 )
                 if cancel.wait(delay):
-                    state = "cancelled"
-                    break
-                self._update(model, cancel, status="Reconnecting…")
-        if state == "done" and self._owns(model, cancel):
-            tracked = self._tracked.pop(model, None)
-            if tracked is not None:
-                tracked.finished()
+                    return "cancelled", "", ""
+                self._update(run, status="Reconnecting…")
+
+    def _end(self, run: _Run, state: str, error: str, detail: str) -> None:
+        """What is left to do once Ollama is done, or was stopped, and what the row says then."""
+        model = run.model
+        if state == "done":
+            with self._lock:
+                run.installed = not run.cancel.is_set()
+            if not run.installed:
+                self._cancelled_too_late(run)
+                return
+            if self._owns(run):
+                tracked = self._tracked.pop(model, None)
+                if tracked is not None:
+                    tracked.finished()
+            self._changed()
         warning = ""
         if state == "done" and self._load_check is not None:
             # Mete, Dec 2026: a Hugging Face model downloaded fine, then every chat
             # failed with "unknown projector type". Better to say so here, where
             # deleting it is one click, than in the first reply.
-            self._update(model, cancel, status="Checking it runs…")
+            self._update(run, status="Downloaded. Making sure it runs…")
             try:
-                warning = self._load_check(model) or ""
+                warning = self._load_check(model, run.cancel) or ""
             except Exception:
                 _log.debug("load check after pull failed", exc_info=True)
         left = False
-        if state == "error" and layers:
-            self._update(model, cancel, status="Removing the unfinished download…")
-            gone = self._discard(model, cancel)
+        if state == "error" and run.layers:
+            self._update(run, status="Removing the unfinished download…")
+            gone = self._discard(run)
             left = gone is False
             if gone is not None:
                 error += (
@@ -1418,8 +1465,7 @@ class PullManager:
             "error": "Download failed",
         }[state]
         self._update(
-            model,
-            cancel,
+            run,
             state=state,
             status=final_status,
             error=error,
@@ -1427,49 +1473,81 @@ class PullManager:
             warning=warning,
             finished=time.time(),
         )
-        if state == "cancelled" and self._owns(model, cancel):
-            self._say(model, cancel, "Cancelled. Removing what had arrived…")
-            gone = self._discard(model, cancel)
+        if state == "cancelled" and self._owns(run):
+            self._say(run, "Cancelled. Removing what had arrived…")
+            gone = self._discard(run)
             left = gone is False
-            self._say(model, cancel, "Cancelled. Nothing was kept." if gone else "Cancelled")
+            self._say(run, "Cancelled. Nothing was kept." if gone else "Cancelled")
         if left:
-            self._keep_discarding(model, cancel, state)
-        if state == "done" and self._on_change is not None:
+            self._keep_discarding(run, state)
+
+    def _changed(self) -> None:
+        if self._on_change is not None:
             try:
                 self._on_change()
             except Exception:
                 _log.debug("model list refresh after pull failed", exc_info=True)
 
+    def _cancelled_too_late(self, run: _Run) -> None:
+        """Ollama had every byte when Cancel was pressed, and installed the model regardless."""
+        for delay in (*self.CLEANUP_DELAYS, None):
+            with self._files:  # held, so that a new download of it waits and starts clean
+                if not self._owns(run):
+                    return  # wanted again
+                if run.had is not False:
+                    break  # an update of a model that was here: that one isn't half of anything
+                try:
+                    self._client_factory().delete_model(run.model)
+                except Exception:
+                    _log.warning("deleting the cancelled %s failed", run.model, exc_info=True)
+                else:
+                    tracked = self._tracked.pop(run.model, None)
+                    if tracked is not None:
+                        tracked.finished()
+                    self._say(run, "Cancelled. Nothing was kept.")
+                    return
+            if delay is None:
+                self._say(run, "Cancelled too late: it is installed. Delete it under Installed.")
+                self._changed()
+                return
+            time.sleep(delay)
+        tracked = self._tracked.pop(run.model, None)
+        if tracked is not None:
+            tracked.finished()
+        self._say(run, "Ready to use. It had already finished when you cancelled.", state="done")
+        self._changed()
+
     # -- leaving nothing behind --
 
-    def _owns(self, model: str, cancel: threading.Event) -> bool:
+    def _owns(self, run: _Run) -> bool:
         with self._lock:
-            return self._cancels.get(model, cancel) is cancel
+            return self._runs.get(run.model, run) is run
 
-    def _say(self, model: str, cancel: threading.Event, status: str) -> None:
+    def _say(self, run: _Run, status: str, **changes: Any) -> None:
         with self._lock:
-            entry = self._pulls.get(model)
-            if entry is not None and self._cancels.get(model) is cancel:
-                entry["status"] = status
+            entry = self._pulls.get(run.model)
+            if entry is not None and self._runs.get(run.model) is run:
+                entry.update(status=status, **changes)
 
-    def _begin_tracking(self, model: str, cancel: threading.Event) -> None:
+    def _begin_tracking(self, run: _Run) -> None:
         if self._track is None:
             return
         try:
             with self._files:
-                if self._owns(model, cancel):
-                    self._tracked[model] = self._track(model)
+                if self._owns(run):
+                    self._tracked[run.model] = self._track(run.model)
         except Exception:
-            _log.warning("can't note the files of %s", model, exc_info=True)
+            _log.warning("can't note the files of %s", run.model, exc_info=True)
 
-    def _discard(self, model: str, cancel: threading.Event) -> bool | None:
+    def _discard(self, run: _Run) -> bool | None:
         """Delete what a stopped download brought in; False if some of it is still there.
 
         None when there was nothing to delete, or no way to (an Ollama on another computer).
         """
+        model = run.model
         with self._files:
             tracked = self._tracked.get(model)
-            if tracked is None or not self._owns(model, cancel):
+            if tracked is None or not self._owns(run):
                 return None  # nothing noted, or a newer download of it took the files over
             others = [t for name, t in list(self._tracked.items()) if name != model]
             try:
@@ -1481,21 +1559,19 @@ class PullManager:
                 self._tracked.pop(model, None)
             return gone if tracked.touched or not gone else None
 
-    def _keep_discarding(self, model: str, cancel: threading.Event, state: str) -> None:
+    def _keep_discarding(self, run: _Run, state: str) -> None:
         for delay in self.CLEANUP_DELAYS:
             time.sleep(delay)
-            if self._discard(model, cancel) is not False:
+            if self._discard(run) is not False:
                 if state == "cancelled":
-                    self._say(model, cancel, "Cancelled. Nothing was kept.")
+                    self._say(run, "Cancelled. Nothing was kept.")
                 return
         with self._files:
-            if self._owns(model, cancel):
-                self._tracked.pop(model, None)
+            if self._owns(run):
+                self._tracked.pop(run.model, None)
         if state == "cancelled":
             self._say(
-                model,
-                cancel,
-                "Cancelled. Some files are still in use, so Cagentic removes them later.",
+                run, "Cancelled. Some files are still in use, so Cagentic removes them later."
             )
 
     def clear_interrupted(self) -> int:
@@ -1503,27 +1579,82 @@ class PullManager:
         with self._files:
             return pull_cleanup.clear_interrupted(lambda model: model in self._tracked)
 
-    def _attempt(
-        self, model: str, cancel: threading.Event, layers: dict[str, tuple[int, int]]
-    ) -> str:
+    def _look_ahead(self, run: _Run, client: Any) -> None:
+        """Learn every file of the download before it begins; raises when they can't fit."""
+        # Ollama has to be up: only it knows which files are here, and where.
+        if self._plan is None or run.plan is not None or run.had is None:
+            return
+        plan = self._plan(run.model)
+        if plan is None:
+            return
+        room = None
+        try:
+            have = {digest for digest in plan.files if client.has_blob(digest)}
+            tracked = self._tracked.get(run.model)
+            if tracked is not None:
+                tracked.saw(*plan.files)
+                room = tracked.room(plan.files)
+        except Exception:
+            _log.warning("could not look ahead at %s", run.model, exc_info=True)
+            return
+        run.plan = plan
+        for digest, size in plan.files.items():
+            run.layers[digest] = (size if digest in have else 0, size)
+        self._update(run, **run.progress())
+        if room is not None:
+            needed, free, folder = room
+            free = max(0, free - self._promised(run))
+            if needed > free:
+                raise RuntimeError(pull_repair.no_room(needed, free, folder))
+
+    def _promised(self, run: _Run) -> int:
+        """Bytes the other running downloads are still going to write."""
+        with self._lock:
+            return sum(
+                max(0, e["total"] - e["completed"])
+                for name, e in self._pulls.items()
+                if e["state"] == "running" and self._runs.get(name) is not run
+            )
+
+    def _was_installed(self, client: Any, model: str) -> bool | None:
+        try:
+            names = {pull_key(str(m.get("name"))) for m in client.list_models_detailed()}
+        except Exception:
+            _log.debug("couldn't ask whether %s is installed", model, exc_info=True)
+            return None
+        return pull_key(model) in names
+
+    def _attempt(self, run: _Run) -> str:
         """One connection to Ollama: "done" or "cancelled", or an exception."""
+        model, cancel, layers = run.model, run.cancel, run.layers
+        client = self._client_factory()
+        if run.had is None:
+            run.had = self._was_installed(client, model)
         stream = self._split(model, cancel) if self._split is not None else None
-        if stream is None and self._prepare is not None:
-            try:
-                self._prepare(model, cancel)
-            except Exception:
-                _log.warning("preparing the pull of %s failed", model, exc_info=True)
+        if stream is None:
+            self._look_ahead(run, client)
+            if self._prepare is not None and not cancel.is_set():
+                try:
+                    self._prepare(model, cancel)
+                except Exception:
+                    _log.warning("preparing the pull of %s failed", model, exc_info=True)
+        try:
             if cancel.is_set():
                 return "cancelled"
-        try:
             if stream is None:
-                stream = self._client_factory().pull_stream(model)
+                stream = client.pull_stream(model)
             for event in stream:
+                status = str(event.get("status") or "")
+                if status.startswith(("verifying", "writing", "removing")):
+                    run.finishing = True
                 if cancel.is_set():
-                    return "cancelled"
+                    if not run.finishing:
+                        return "cancelled"
+                    # Hanging up doesn't stop Ollama any more: it goes on to install the model.
+                    # So see it through, and delete the model then (`_cancelled_too_late`).
+                    self._say(run, "Cancelled. Removing it once Ollama has checked the files…")
                 if event.get("error"):
                     raise RuntimeError(str(event["error"]))
-                status = str(event.get("status") or "")
                 digest = event.get("digest")
                 tracked = self._tracked.get(model)
                 if tracked is not None:
@@ -1533,11 +1664,7 @@ class PullManager:
                         int(event.get("completed") or 0),
                         int(event.get("total") or 0),
                     )
-                completed = sum(c for c, _ in layers.values())
-                total = sum(t for _, t in layers.values())
-                self._update(
-                    model, cancel, status=_friendly_status(status), completed=completed, total=total
-                )
+                self._update(run, status=_friendly_status(status), **run.progress())
                 if status == "success":
                     return "done"
             if cancel.is_set():
@@ -1552,6 +1679,60 @@ class PullManager:
                     stream.close()
                 except Exception:
                     pass
+
+
+def ollama_downloads(
+    client: Callable[[], Any],
+    *,
+    on_change: Callable[[], None] | None = None,
+    ensure_ollama: Callable[[], bool] | None = None,
+    may_load: Callable[[Any, str], bool] | None = None,
+) -> PullManager:
+    """The downloads of the Ollama that *client* returns, with all the help they get.
+
+    In one place, because the app, its first-run screen and the terminal each put this
+    together for themselves, and each lacked something the others had learned.
+
+    `may_load(client, model)` says whether a model may be loaded for a moment to see that it
+    runs. Without it, only while nothing else is in memory.
+    """
+    from . import ollama_support, split_models  # both import this module
+
+    plans: dict[str, pull_repair.Plan | None] = {}
+
+    def plan(name: str) -> pull_repair.Plan | None:
+        plans[name] = found = pull_repair.plan(name)
+        return found
+
+    def repair() -> int:
+        ollama = client()
+        return pull_repair.clear_damaged_leftovers(ollama.host, folder=ollama.models_folder())
+
+    def runs(name: str, cancel: threading.Event) -> str | None:
+        """Why Ollama can't run what it has just downloaded; None when it can, or may."""
+        ollama = client()
+        problem = ollama_support.why_not(ollama, ollama.architecture(name)) or None
+        # Ollama's own library holds what Ollama runs. A file from Hugging Face can hold anything.
+        if problem is None and name.lower().startswith(("hf.co/", "huggingface.co/")):
+            if may_load(ollama, name) if may_load else not ollama.loaded_models():
+                problem = ollama.load_check(name, cancel)
+        ollama_support.remember_failure(ollama, name, problem)
+        return problem
+
+    return PullManager(
+        client,
+        on_change,
+        ensure_ollama=ensure_ollama,
+        load_check=runs,
+        check=lambda name: ollama_support.why_not(client(), architecture(name)),
+        plan=plan,
+        prepare=lambda name, cancel: pull_repair.hand_over_small_files(
+            client(), name, cancel, plans.get(name)
+        ),
+        repair=repair,
+        track=lambda name: pull_cleanup.Unfinished(client(), name),
+        split=lambda name, cancel: split_models.pull(client(), name, cancel),
+    )
 
 
 def _friendly_status(status: str) -> str:
@@ -1600,6 +1781,18 @@ def explain_pull_error(message: str, model: str = "") -> tuple[str, bool]:
     m = (message or "").lower()
     hub = _has(f"{model} {message}".lower(), "hf.co", "huggingface")
     # -- this computer --
+    room = re.search(
+        r"not enough space: (\d+) bytes needed in (.*), (\d+) bytes free", message or ""
+    )
+    if room:
+        drive = re.match(r"([A-Za-z]:)", room[2])
+        where = f"drive {drive[1].upper()}" if drive else "the drive Ollama saves models on"
+        return (
+            f"This download needs {fmt_bytes(int(room[1]))} of disk space, and {where} has "
+            f"{fmt_bytes(int(room[3]))} free. Free some space or delete a model you no longer "
+            "use, then try again.",
+            False,
+        )
     if _has(m, "no space left", "not enough space", "disk full", "disk quota", "insufficient"):
         return (
             "There isn't enough disk space for this model. Free some space or delete "

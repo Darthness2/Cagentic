@@ -21,8 +21,11 @@ one is open) stay written down and are tried again.
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import re
+import shutil
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -39,16 +42,18 @@ SETTLE = 2.0
 _MANIFEST_LIMIT = 4 * 1024 * 1024
 
 
-def _blob_folders(client: Any) -> list[Path]:
+def _blob_folders(client: Any) -> tuple[Path | None, list[Path]]:
+    """The folder Ollama says it keeps its files in, and every one it may be."""
     from .desktop import _is_local_host
 
     host = getattr(client, "host", None)
     if not host or not _is_local_host(str(host)):
-        return []
+        return None, []
     # Asked first: on Windows a folder chosen in Ollama's settings is in no variable we see.
     asked = client.models_folder() if hasattr(client, "models_folder") else None
     models = [*([asked] if asked else []), *pull_repair._model_dirs()]
-    return list(dict.fromkeys(m / "blobs" for m in models if (m / "blobs").is_dir()))
+    folders = list(dict.fromkeys(m / "blobs" for m in models if (m / "blobs").is_dir()))
+    return (asked / "blobs" if asked and asked / "blobs" in folders else None), folders
 
 
 class Unfinished:
@@ -59,6 +64,7 @@ class Unfinished:
         self.seen: set[str] = set()
         self._client = client
         self._before: set[str] | None = None
+        self.home: Path | None = None  # where Ollama itself says the files go
         self.touched = False  # whether there was anything to delete
         record = storage.get(_NAMESPACE, model)
         record = record if isinstance(record, dict) else {}
@@ -73,22 +79,28 @@ class Unfinished:
 
         Not sooner: Ollama may have had to be started for this download.
         """
-        self.folders = list(dict.fromkeys([*self.folders, *_blob_folders(self._client)]))
+        self.home, folders = _blob_folders(self._client)
+        self.folders = list(dict.fromkeys([*self.folders, *folders]))
         names = [p.name for folder in self.folders if folder.is_dir() for p in folder.iterdir()]
         return {m[1] for n in names if (m := _DIGEST_RX.match(n))}
 
-    def saw(self, digest: str) -> None:
-        """Ollama is fetching *digest* for this download, or already had it."""
-        match = _DIGEST_RX.match(digest)
-        if not match or match[1] in self.seen:
+    def saw(self, *digests: str) -> None:
+        """These files belong to this download; Ollama fetches them, or already had them.
+
+        Best told all at once, before the first arrives (`pull_repair.plan`): Ollama itself
+        mentions a file only once it comes to it, and a small one often not at all.
+        """
+        new = {m[1] for d in digests if (m := _DIGEST_RX.match(d))} - self.seen
+        if not new:
             return
-        self.seen.add(match[1])
+        self.seen |= new
         try:
             if self._before is None:
                 self._before = self._look()
-            if not self.folders or match[1] in self._before or match[1] in self.ours:
+            new -= self._before | self.ours
+            if not self.folders or not new:
                 return
-            self.ours.add(match[1])
+            self.ours |= new
             storage.put(
                 _NAMESPACE,
                 self.model,
@@ -100,6 +112,17 @@ class Unfinished:
             )
         except Exception:  # bookkeeping must never stop a download
             _log.warning("could not note a file of %s", self.model, exc_info=True)
+
+    def room(self, files: dict[str, int]) -> tuple[int, int, Path] | None:
+        """(bytes *files* still need, bytes free on their drive, their folder), if known."""
+        if self.home is None:
+            return None
+        needed = 0
+        for digest, size in files.items():
+            whole = self.home / digest.replace(":", "-")
+            if not whole.exists():
+                needed += max(0, size - _on_disk(whole.with_name(f"{whole.name}-partial")))
+        return needed, shutil.disk_usage(self.home).free, self.home
 
     def finished(self) -> None:
         """The model is installed: its files are its own now."""
@@ -129,6 +152,23 @@ class Unfinished:
         if gone and self.ours:
             storage.delete(_NAMESPACE, self.model)
         return gone
+
+
+def _on_disk(path: Path) -> int:
+    """Bytes a file really takes. Ollama gives a half file its final size at once, unfilled."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return 0
+    if sys.platform != "win32":
+        return stat.st_blocks * 512
+    high = ctypes.c_ulong(0)
+    size = ctypes.windll.kernel32.GetCompressedFileSizeW
+    size.restype, size.argtypes = ctypes.c_ulong, [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+    low = size(str(path), ctypes.byref(high))
+    # 0xFFFFFFFF is its error. Then count the file as whole: a download refused for a wrong
+    # reason is worse than one that finds the disk full.
+    return stat.st_size if low == 0xFFFFFFFF else (high.value << 32) + low
 
 
 def _files_of(folder: Path, digest: str) -> list[Path]:

@@ -63,7 +63,7 @@ class Ollama:
             for n in self.names
         ]
 
-    def loaded_models(self, *_a, strict=False) -> list[dict]:
+    def loaded_models(self, *_a, strict=False, **_k) -> list[dict]:
         if not self.up and not strict:
             return []
         self._answers()
@@ -79,6 +79,9 @@ class Ollama:
     def unload(self, model: str, *_a, **_k) -> bool:
         self.inside.pop(model, None)
         return True
+
+    def loads_again(self, _m: dict) -> bool:
+        return False
 
 
 @pytest.fixture()
