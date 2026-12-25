@@ -1,0 +1,463 @@
+"""A chat is never lost, doubled or mixed with another one.
+
+The app, the terminal, a second window and a phone can all have one chat open, each with its own
+copy in memory. They used to write those copies over each other whole: a reply from the terminal
+was gone as soon as the app refreshed its list, and a deleted chat came back.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+
+import pytest
+
+from cagentic import cli, sessions, storage
+from cagentic import gateway as gateway_module
+from cagentic.agent import Agent
+from cagentic.gateway import Gateway
+
+
+class ScriptedClient:
+    """Answers "re: <question>", and names chats "Named: <first words>"."""
+
+    def __init__(self) -> None:
+        self.asked: list[list[dict]] = []
+
+    def chat(self, _model, messages, **_kwargs):
+        return {"content": "Named: " + str(messages[-1]["content"]).rsplit("user: ", 1)[-1][:20]}
+
+    def chat_stream(self, *_args, **_kwargs):
+        yield ""
+
+    def chat_stream_assembled(self, model, messages, *_args, **_kwargs):
+        self.asked.append([dict(m) for m in messages])
+        text = "re: " + str(messages[-1]["content"])
+        yield "delta", text
+        yield "done", {"message": {"role": "assistant", "content": text}}
+
+    def list_models(self):
+        return ["test-model"]
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch) -> Path:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    return tmp_path
+
+
+def make_gateway(home: Path, client=None) -> Gateway:
+    client = client or ScriptedClient()
+    agent = Agent(client, "test-model", home, stream=True)
+    gw = Gateway(agent, {"model": "test-model"}, port=18991)
+    # Every other chat gets its own engine; none of them may look for a real Ollama.
+    gw._model_for_chat = lambda _spec: "test-model"  # type: ignore[method-assign]
+    return gw
+
+
+@pytest.fixture(autouse=True)
+def no_real_ollama(monkeypatch):
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, _provider: ScriptedClient())
+
+
+def say(gw: Gateway, text: str, chat_id: str | None = None) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    if chat_id is None or chat_id == gw.session["id"]:
+        gw.run_turn(text, lambda kind, data: events.append((kind, data)))
+    else:
+        gw.run_session_turn(chat_id, text, lambda kind, data: events.append((kind, data)))
+    return events
+
+
+def said(chat_id: str) -> list[str]:
+    session = sessions.load(chat_id)
+    return [m["content"] for m in session["messages"]] if session else []
+
+
+def seed(*texts: str, title: str = "Seeded", updated_at: float = 1000.0) -> str:
+    session = sessions.make("test-model", title=title)
+    roles = ("user", "assistant")
+    session["messages"] = [{"role": roles[i % 2], "content": t} for i, t in enumerate(texts)]
+    session["updated_at"] = updated_at
+    sessions.save(session, touch=False)
+    return session["id"]
+
+
+def terminal_says(chat_id: str, question: str) -> None:
+    """What another process does: it has its own copy and saves that."""
+    copy = sessions.load(chat_id)
+    copy["messages"] += [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": f"terminal: {question}"},
+    ]
+    sessions.save(copy)
+
+
+# -- the same chat in two places -----------------------------------------------------
+
+
+def test_what_the_terminal_adds_to_the_open_chat_stays(home):
+    client = ScriptedClient()
+    gw = make_gateway(home, client)
+    say(gw, "one")
+    chat_id = gw.session["id"]
+
+    terminal_says(chat_id, "two")
+    gw.list_chats()
+
+    want = ["one", "re: one", "two", "terminal: two"]
+    assert said(chat_id) == want
+    assert [m["content"] for m in gw.current_chat()["messages"]] == want
+
+    terminal_says(chat_id, "three")
+    say(gw, "four")
+    assert said(chat_id) == [*want, "three", "terminal: three", "four", "re: four"]
+    assert "terminal: three" in [m["content"] for m in client.asked[-1]]
+
+
+def test_a_chat_deleted_in_the_terminal_stays_deleted(home):
+    gw = make_gateway(home)
+    say(gw, "one")
+    chat_id = gw.session["id"]
+
+    sessions.delete(chat_id)
+
+    assert gw.list_chats() == []
+    assert sessions.load(chat_id) is None
+
+
+def test_a_phone_and_the_window_take_turns_in_one_chat(home):
+    gw = make_gateway(home)
+    shared, other = seed("start", "ok"), seed("elsewhere", "ok")
+
+    gw.load_chat(other)
+    say(gw, "from the phone", shared)
+    gw.load_chat(shared)
+    say(gw, "from the window")
+    gw.rename_chat(shared, "My name for it")
+    gw.load_chat(other)
+    say(gw, "phone again", shared)
+
+    assert [t for t in said(shared) if not t.startswith("re: ")] == [
+        "start",
+        "ok",
+        "from the phone",
+        "from the window",
+        "phone again",
+    ]
+    assert sessions.load(shared)["title"] == "My name for it"
+
+
+def test_two_turns_at_once_are_both_kept_in_a_sensible_order(home):
+    chat_id = seed("one", "1")
+    app, terminal = sessions.load(chat_id), sessions.load(chat_id)
+
+    # The app stores the question first and its answer when that is done.
+    app["messages"].append({"role": "user", "content": "app asks"})
+    sessions.save(app)
+    terminal["messages"] += [
+        {"role": "user", "content": "terminal asks"},
+        {"role": "assistant", "content": "terminal answer"},
+    ]
+    sessions.save(terminal)
+    app["messages"] = [*app["messages"], {"role": "assistant", "content": "app answer"}]
+    sessions.save(app)
+
+    assert said(chat_id) == [
+        "one",
+        "1",
+        "app asks",
+        "app answer",
+        "terminal asks",
+        "terminal answer",
+    ]
+
+
+def test_a_question_stored_twice_is_in_the_chat_once(home):
+    """The question is stored when it is sent and again with its reply. Two copies of the chat
+    that both hold it (a second window opened while the reply was written) agree on it."""
+    chat_id = seed()
+    app, window = sessions.load(chat_id), sessions.load(chat_id)
+    question = {"role": "user", "content": "one"}
+
+    window["messages"] = [question]
+    sessions.save(window)
+    app["messages"] = [question, {"role": "assistant", "content": "1"}]
+    sessions.save(app)
+    window["messages"] = [question, {"role": "user", "content": "two"}]
+    sessions.save(window)
+
+    assert said(chat_id) == ["one", "1", "two"]
+    assert len(sessions.list_all()) == 1
+
+
+def test_a_rewritten_chat_and_a_continued_one_are_both_kept(home):
+    chat_id = seed("one", "1", "two", "2")
+    edited, continued = sessions.load(chat_id), sessions.load(chat_id)
+
+    edited["messages"] = [{"role": "user", "content": "one, differently"}]
+    sessions.save(edited)
+    continued["messages"] = [*continued["messages"], {"role": "user", "content": "three"}]
+    sessions.save(continued)
+
+    chats = {tuple(said(c["id"])) for c in sessions.list_all()}
+    assert chats == {("one", "1", "two", "2", "three"), ("one, differently",)}
+
+
+def test_the_terminal_goes_on_from_what_was_said_in_the_app(home, monkeypatch):
+    shown: list[str] = []
+    monkeypatch.setattr(cli.ui, "meta", shown.append)
+    agent = Agent(ScriptedClient(), "test-model", home, stream=False)
+    chat_id = seed("one", "1")
+    session = sessions.load(chat_id)
+    agent.load_messages(session["messages"])
+
+    terminal_says(chat_id, "written in the app")  # here the other process is the app
+    cli._catch_up(session, agent)
+
+    assert [m["content"] for m in agent.messages if m["role"] != "system"] == said(chat_id)
+    assert shown and "app" in shown[0]
+
+    agent.messages.append({"role": "user", "content": "and on"})
+    terminal_says(chat_id, "at the same moment")
+    cli._autosave(session, agent)
+    assert said(chat_id)[-3:] == ["at the same moment", "terminal: at the same moment", "and on"]
+    assert [m["content"] for m in agent.messages if m["role"] != "system"] == said(chat_id)
+
+
+def test_refreshing_the_list_during_a_switch_does_not_mix_two_chats(home):
+    gw = make_gateway(home)
+    first, second = seed("first chat", "1"), seed("second chat", "2")
+    gw.load_chat(first)
+    say(gw, "more in the first")
+    load_messages = gw.engine.load_messages
+
+    def slow_load(messages):
+        # The record is the new chat's by now and the engine still has the old messages.
+        refresh = threading.Thread(target=gw._save_current)
+        refresh.start()
+        refresh.join(0.3)
+        load_messages(messages)
+
+    gw.engine.load_messages = slow_load
+    gw.load_chat(second)
+
+    assert said(second) == ["second chat", "2"]
+    assert said(first)[:2] == ["first chat", "1"]
+    assert len(gw.list_chats()) == 2
+
+
+# -- from the moment it is sent ------------------------------------------------------
+
+
+class SlowTitleClient(ScriptedClient):
+    """The title call takes until `go` is set, the way it does while a model loads."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked_for_title, self.go = threading.Event(), threading.Event()
+
+    def chat(self, _model, messages, **_kwargs):
+        self.asked_for_title.set()
+        assert self.go.wait(5)
+        return super().chat(_model, messages)
+
+
+def test_leaving_a_new_chat_before_it_has_a_title_keeps_the_message(home):
+    client = SlowTitleClient()
+    gw = make_gateway(home, client)
+    chat_id = gw.session["id"]
+    turn = threading.Thread(target=say, args=(gw, "What is a monad, in plain words?"))
+    turn.start()
+    assert client.asked_for_title.wait(5)
+
+    # Already there while the model is still thinking of a title.
+    assert [c["title"] for c in gw.list_chats()] == ["What is a monad, in plain words?"]
+    assert said(chat_id) == ["What is a monad, in plain words?"]
+    assert [m["content"] for m in gw.current_chat()["messages"]] == said(chat_id)
+
+    gw.new_chat()
+    turn.join(5)
+    client.go.set()
+    shown = gw.load_chat(chat_id)
+    assert [m["content"] for m in shown["messages"]] == ["What is a monad, in plain words?"]
+
+    say(gw, "And in one word?")
+    kept = "\n".join(said(chat_id))
+    assert "What is a monad" in kept and "And in one word?" in kept and "re: " in kept
+
+
+@pytest.mark.parametrize("where", ["here", "in the terminal"])
+@pytest.mark.parametrize("which", ["the open chat", "another chat"])
+def test_a_name_given_while_the_title_is_written_stays(home, where, which):
+    client = SlowTitleClient()
+    gw = make_gateway(home, client)
+    if which == "another chat":
+        gw._model_for_chat = lambda _spec: "test-model"
+        chat_id = seed(title="untitled")
+        gateway_module._build_client = lambda _cfg, _provider: client
+    else:
+        chat_id = gw.session["id"]
+    turn = threading.Thread(target=say, args=(gw, "first words", chat_id))
+    turn.start()
+    assert client.asked_for_title.wait(5)
+
+    if where == "here":
+        gw.rename_chat(chat_id, "My name for it")
+    else:
+        copy = sessions.load(chat_id)
+        copy["title"] = "My name for it"
+        sessions.save(copy, touch=False)
+    client.go.set()
+    turn.join(5)
+
+    assert {c["id"]: c["title"] for c in gw.list_chats()}[chat_id] == "My name for it"
+    assert said(chat_id) == ["first words", "re: first words"]
+
+
+def test_a_long_turn_is_stored_step_by_step(home):
+    """Closed or killed in the middle of a long job, the app had kept nothing of it."""
+
+    class TwoSteps(ScriptedClient):
+        stored: list[list[str]] = []
+
+        def chat_stream_assembled(self, model, messages, *_args, **_kwargs):
+            self.stored.append([m["role"] for m in sessions.load(chat_id)["messages"]])
+            if messages[-1]["role"] != "tool":
+                call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
+                yield "delta", "Looking."
+                answer = {"role": "assistant", "content": "Looking.", "tool_calls": [call]}
+                yield "done", {"message": answer}
+            else:
+                yield from super().chat_stream_assembled(model, messages)
+
+    client = TwoSteps()
+    gw = make_gateway(home, client)
+    chat_id = gw.session["id"]
+    say(gw, "hello")
+    client.stored.clear()
+    say(gw, "look around")
+
+    before = ["user", "assistant", "tool", "assistant"]
+    assert client.stored == [[*before, "user"], [*before, "user", "assistant", "tool"]]
+
+
+def test_a_chat_that_cannot_be_saved_says_so_and_can_go_on(home, monkeypatch):
+    gw = make_gateway(home)
+    other = seed("one", "1")
+
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(gateway_module.sessions, "save", full)
+    for chat_id in (gw.session["id"], other):
+        errors = [data["text"] for kind, data in say(gw, "hi", chat_id) if kind == "error"]
+        assert errors == [gateway_module.NOT_SAVED]
+    monkeypatch.undo()
+    os.environ["XDG_CONFIG_HOME"] = str(home / "config")
+
+    say(gw, "again")
+    say(gw, "again", other)
+    assert said(gw.session["id"]) == ["hi", "re: hi", "again", "re: again"]
+    assert said(other) == ["one", "1", "hi", "re: hi", "again", "re: again"]
+
+
+def test_half_of_an_emoji_does_not_stop_a_chat_from_being_saved(home):
+    chat_id = seed("cut \ud83d", "ok")
+    assert said(chat_id) == ["cut \ud83d", "ok"]
+
+
+# -- looking is not changing ---------------------------------------------------------
+
+
+def test_opening_or_filing_an_old_chat_leaves_its_date_alone(home):
+    gw = make_gateway(home)
+    old, new = seed("old", "ok", updated_at=1000.0), seed("new", "ok", updated_at=2000.0)
+    stored = storage.text("sessions", old)
+
+    assert [c["id"] for c in gw.load_chat(old) and gw.list_chats()] == [new, old]
+    assert storage.text("sessions", old) == stored  # not even rewritten
+
+    gw.rename_chat(old, "Renamed while open")
+    gw.load_chat(new)
+    gw.rename_chat(old, "Renamed")
+    project = gw.create_project("P")["project"]
+    gw.add_chat_to_project(project["id"], old)
+    gw.remove_chat_from_project(project["id"], old)
+    gw.set_chat_config(old, mode="restricted")
+
+    chats = gw.list_chats()
+    assert [(c["id"], c["updated_at"]) for c in chats] == [(new, 2000.0), (old, 1000.0)]
+    assert chats[1]["title"] == "Renamed"
+
+
+# -- damaged and foreign records -----------------------------------------------------
+
+
+def test_a_record_in_another_shape_does_not_take_the_others_with_it(home):
+    good = seed("fine", "ok")
+    folder = sessions.sessions_dir()
+    odd = {
+        "nulls": {"id": "nulls", "messages": None, "title": None, "updated_at": None},
+        "dates": {"id": "dates", "messages": [], "updated_at": "2026-12-01T10:00:00"},
+        "parts": {
+            "id": "parts",
+            "title": "Parts",
+            "from_the_future": {"keep": "me"},
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "in parts"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "answered"}]},
+                "not a message",
+            ],
+        },
+        "list": ["not", "a", "chat"],
+    }
+    for name, value in odd.items():
+        (folder / f"{name}.json").write_text(json.dumps(value), encoding="utf-8")
+    (folder / "empty.json").write_text("", encoding="utf-8")
+    (folder / "half.json").write_text('{"id": "half", "messages": [{"ro', encoding="utf-8")
+    storage._MIGRATED.clear()
+
+    gw = make_gateway(home)
+    assert {c["id"] for c in gw.bootstrap()["chats"]} == {good, "nulls", "dates", "parts"}
+    for chat_id in (good, "nulls", "dates", "parts"):
+        assert "error" not in gw.load_chat(chat_id), chat_id
+
+    say(gw, "go on")  # the last one opened
+    assert said("parts") == ["in parts", "answered", "go on", "re: go on"]
+    assert sessions.load("parts")["from_the_future"] == {"keep": "me"}
+
+
+# -- another program has the file ----------------------------------------------------
+
+
+def test_a_reply_is_saved_even_when_its_file_is_locked(home, monkeypatch):
+    gw = make_gateway(home)
+
+    def locked(*_args, **_kwargs):
+        raise PermissionError("in use by another process")
+
+    monkeypatch.setattr(sessions.os, "replace", locked)
+    say(gw, "one")
+    monkeypatch.undo()
+    os.environ["XDG_CONFIG_HOME"] = str(home / "config")
+
+    assert said(gw.session["id"]) == ["one", "re: one"]
+
+
+def test_a_chat_whose_file_is_locked_is_not_half_deleted(home, monkeypatch):
+    gw = make_gateway(home)
+    chat_id = seed("one", "1")
+
+    def locked(*_args, **_kwargs):
+        raise PermissionError("in use by another process")
+
+    monkeypatch.setattr(sessions.Path, "unlink", locked)
+    result = gw.delete_chat(chat_id)
+
+    assert "another program" in result["error"]
+    assert said(chat_id) == ["one", "1"]

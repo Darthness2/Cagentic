@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import threading
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from .config import config_dir
 
@@ -62,16 +62,57 @@ def put(namespace: str, key: str, value: object, updated_at: float = 0) -> None:
         )
 
 
-def get(namespace: str, key: str):
+def edit(
+    namespace: str, key: str, change: Callable[[str | None], Iterable[tuple[str, str, float]]]
+) -> None:
+    """Read one record and write the result in a single transaction.
+
+    *change* gets the stored text (None when there is none) and returns the rows to write, as
+    (key, text, updated_at). The app and the terminal are two processes on one file: reading
+    first and writing later leaves a gap in which what the other one saved is lost.
+    """
+    with _LOCK, _connect() as db:
+        # On the disk before this returns: with NORMAL a power cut could take the last minutes.
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT payload FROM objects WHERE namespace=? AND key=?", (namespace, key)
+        ).fetchone()
+        for name, payload, updated_at in change(row[0] if row else None):
+            db.execute(
+                """INSERT INTO objects(namespace,key,payload,updated_at) VALUES(?,?,?,?)
+                   ON CONFLICT(namespace,key) DO UPDATE SET
+                     payload=excluded.payload, updated_at=excluded.updated_at""",
+                (namespace, name, payload, updated_at),
+            )
+
+
+def text(namespace: str, key: str) -> str | None:
+    """One record exactly as it is stored."""
     with _LOCK, _connect() as db:
         row = db.execute(
             "SELECT payload FROM objects WHERE namespace=? AND key=?", (namespace, key)
         ).fetchone()
-    if row is None:
+    return None if row is None else str(row[0])
+
+
+def texts(namespace: str) -> list[tuple[str, str]]:
+    """Every record as (key, text), newest first."""
+    with _LOCK, _connect() as db:
+        rows = db.execute(
+            "SELECT key, payload FROM objects WHERE namespace=? ORDER BY updated_at DESC, key",
+            (namespace,),
+        ).fetchall()
+    return [(str(key), str(payload)) for key, payload in rows]
+
+
+def get(namespace: str, key: str):
+    payload = text(namespace, key)
+    if payload is None:
         return None
     try:
-        return json.loads(row[0])
-    except (json.JSONDecodeError, TypeError):
+        return json.loads(payload)
+    except json.JSONDecodeError:
         return None
 
 
@@ -133,7 +174,11 @@ def migrate_json_files(namespace: str, paths: Iterable[Path]) -> int:
             ).fetchone()
             if exists is not None:
                 continue
-            updated = float(value.get("updated_at") or 0) if isinstance(value, dict) else 0
+            try:
+                updated = float(value.get("updated_at") or 0) if isinstance(value, dict) else 0.0
+            except (TypeError, ValueError):
+                # A date in another shape stopped the import, and every list with it.
+                updated = 0.0
             db.execute(
                 "INSERT INTO objects(namespace,key,payload,updated_at) VALUES(?,?,?,?)",
                 (namespace, key, json.dumps(value, ensure_ascii=False), updated),

@@ -108,6 +108,12 @@ LAN_PAUSED = (
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
 
+# Said under a reply that is on the screen and in no file.
+NOT_SAVED = (
+    "This chat can't be saved right now, so closing Cagentic would lose it. Check that your disk "
+    "isn't full, and copy what you want to keep."
+)
+
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
 
@@ -711,6 +717,11 @@ class Gateway:
         # The current chat is a session record (shared store with the REPL).
         self.session = sessions.make(self._model_spec)
         self.engine.session_id = self.session["id"]
+        # The record and the engine's messages are one chat and have to change together. The list
+        # is refreshed from other threads: one of those in the middle of a switch filed the old
+        # chat's messages under the new one, and the chat was there twice.
+        self._chat_lock = threading.RLock()
+        self._saved_mark = self._chat_mark()
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -1128,7 +1139,9 @@ class Gateway:
         normalised = self.chat_config(data)
         data["chat_config"] = normalised
         if target is None:
-            sessions.save(data)
+            sessions.save(data, touch=False)
+        else:
+            self._save_current()
         return {"ok": True, "chat_config": normalised}
 
     def _rebuild_suffix(self) -> None:
@@ -1193,17 +1206,98 @@ class Gateway:
 
     # -- chats --------------------------------------------------------------
 
-    def _save_current(self, *, allow_empty: bool = False) -> None:
-        msgs = [
+    @staticmethod
+    def _stored_messages(engine) -> list[dict]:
+        """An engine's conversation without the system prompt, which is built anew each time."""
+        return [
             m
-            for m in self.engine.messages
+            for m in engine.messages
             if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
         ]
-        if not msgs and not allow_empty:
-            return  # don't persist empty chats
-        self.session["model"] = self._model_spec
-        self.session["messages"] = msgs
-        sessions.save(self.session)
+
+    def _chat_mark(self) -> tuple[list[str], str]:
+        """What was said in the open chat, and everything else that is stored with it."""
+        messages = self._stored_messages(self.engine)
+        setup = [self.session.get(k) for k in ("title", "project_id", "project", "chat_config")]
+        rest = json.dumps([self._model_spec, *setup, messages], default=str)
+        return sessions.said(messages), rest
+
+    def _save_current(self, *, allow_empty: bool = False, mid_turn: bool = False) -> None:
+        """Store the open chat if anything in it has changed.
+
+        Every switch and every refresh of the list comes through here. Writing it each time gave
+        an old chat today's date for being looked at, brought back one that had been deleted in
+        the terminal, and put this copy over what the terminal had added.
+
+        `mid_turn` is for a turn that is still going. The engine is in the middle of that list of
+        messages, so what somebody else added to the chat has to wait until the turn is over.
+        """
+        with self._chat_lock:
+            messages = self._stored_messages(self.engine)
+            if not messages and not allow_empty:
+                return  # don't persist empty chats
+            mark = self._chat_mark()
+            if mark == self._saved_mark or (mid_turn and sessions.newer(self.session)):
+                return
+            self.session["model"] = self._model_spec
+            self.session["messages"] = messages
+            sessions.save(self.session, touch=mark[0] != self._saved_mark[0])
+            if self.session["messages"] is not messages:
+                self.engine.load_messages(self.session["messages"])  # somebody else added to it
+            self._saved_mark = self._chat_mark()
+
+    def _save_actor(self, actor: dict, *, mid_turn: bool = False) -> None:
+        """_save_current for a chat that is answered without being the open one."""
+        session, engine = actor["session"], actor["engine"]
+        if mid_turn and sessions.newer(session):
+            return
+        session["model"] = actor["model_spec"]
+        session["messages"] = messages = self._stored_messages(engine)
+        sessions.save(session)
+        if session["messages"] is not messages:
+            engine.load_messages(session["messages"])
+
+    def _save_after_turn(self, save: Callable[[], None], emit) -> None:
+        """Store a chat at the end of a turn. A reply that can't be kept (a full disk) is on the
+        screen all the same, so the person has to hear that it will be gone when it is closed."""
+        try:
+            save()
+        except Exception:
+            _log.warning("failed to save chat after turn", exc_info=True)
+            try:
+                emit("error", {"text": NOT_SAVED})
+            except _ClientGone:
+                pass
+
+    def _catch_up(self) -> None:
+        """Take in what the terminal or another window has done to the open chat since."""
+        with self._chat_lock:
+            newer = sessions.newer(self.session)
+            if newer is None:
+                return
+            if self._chat_mark() != self._saved_mark:
+                self._save_current()  # joins the two
+                return
+            self.session = newer
+            self.engine.load_messages(newer["messages"])
+            try:
+                self._activate_session_project()
+            except WorkspaceError:
+                _log.warning("the open chat's folder is gone", exc_info=True)
+            self._saved_mark = self._chat_mark()
+
+    def _flush(self) -> None:
+        """Bring the store and the open chat together before something reads the store.
+
+        Not during a turn: that one saves its own steps, and may be halfway through one."""
+        if self._turn_lock.locked():
+            return
+        try:
+            self._catch_up()
+            self._save_current()
+        except Exception:
+            # The list has to come up all the same; the app doesn't open without it.
+            _log.warning("could not save the open chat", exc_info=True)
 
     def _detach_current_session(self) -> None:
         """Drop the loaded chat without persisting it.
@@ -1259,7 +1353,7 @@ class Gateway:
         return any(a["lock"].locked() for a in actors)
 
     def list_chats(self) -> list[dict]:
-        self._save_current()
+        self._flush()
         out = []
         for s in sessions.list_all():
             out.append(
@@ -1466,12 +1560,14 @@ class Gateway:
         self._save_current()
         if project is not None:
             project = self.validate_project(project)
-        self.session = sessions.make(self._model_spec, project=project)
-        self.engine.project_system_prompt = ""
-        self.engine.project_context = ""
-        self.engine.reset()
-        self.engine.session_id = self.session["id"]
-        self._activate_session_project()
+        with self._chat_lock:
+            self.session = sessions.make(self._model_spec, project=project)
+            self.engine.project_system_prompt = ""
+            self.engine.project_context = ""
+            self.engine.reset()
+            self.engine.session_id = self.session["id"]
+            self._activate_session_project()
+            self._saved_mark = self._chat_mark()
         if project is not None:
             sessions.save(self.session)
         return self.current_chat()
@@ -1513,11 +1609,9 @@ class Gateway:
         repository = None
         boundary = None
         context_parts = []
-        pid = self.session.get("project_id")
-        if pid:
-            local_project = projects.load(pid)
-            if local_project and local_project.get("context"):
-                context_parts.append(local_project["context"])
+        local_project = projects.load(self.session.get("project_id") or "") or {}
+        if local_project.get("context"):
+            context_parts.append(local_project["context"])
         if project and project.get("kind") == "gatewayFolder":
             workspace = self.workspace_policy.validate(project.get("value"))
             boundary = workspace
@@ -1535,6 +1629,7 @@ class Gateway:
             workspace_boundary=boundary,
             worktree_stack=[],
         )
+        self.engine.project_system_prompt = local_project.get("system_prompt") or ""
         self.engine.project_context = "\n\n".join(context_parts)
         self.engine.refresh_system_prompt()
 
@@ -1565,23 +1660,12 @@ class Gateway:
         model_error = self._activate_model(chat_model) if chat_model else None
         if model_error:
             return {"error": f"cannot load chat model: {model_error}"}
-        self.session = data
-        self.engine.load_messages(data.get("messages", []))
-        self.engine.session_id = self.session["id"]
-        # Apply project config if chat belongs to a project
-        pid = data.get("project_id", "")
-        if pid:
-            proj = projects.load(pid)
-            if proj:
-                self.engine.project_system_prompt = proj.get("system_prompt", "")
-                self.engine.project_context = proj.get("context", "")
-            else:
-                self.engine.project_system_prompt = ""
-                self.engine.project_context = ""
-        else:
-            self.engine.project_system_prompt = ""
-            self.engine.project_context = ""
-        self._activate_session_project()
+        with self._chat_lock:
+            self.session = data
+            self.engine.load_messages(data.get("messages", []))
+            self.engine.session_id = self.session["id"]
+            self._activate_session_project()
+            self._saved_mark = self._chat_mark()
         return self.current_chat()
 
     def delete_chat(self, chat_id: str) -> dict:
@@ -1594,7 +1678,15 @@ class Gateway:
                 if actor is not None and actor["lock"].locked():
                     return {"error": "chat is busy in another request"}
                 self._actors.pop(chat_id, None)
-            sessions.delete(chat_id)
+            try:
+                sessions.delete(chat_id)
+            except OSError:
+                # Windows won't delete a file another program has open, a backup for instance.
+                _log.warning("could not delete chat %s", chat_id, exc_info=True)
+                return {
+                    "error": "The chat could not be deleted: another program is using its file. "
+                    "Try again in a moment."
+                }
             # Remove from any project
             for proj in projects.list_all():
                 if chat_id in proj.get("chats", []):
@@ -1659,7 +1751,7 @@ class Gateway:
                 session["title"] = latest_title
                 return latest_title
             latest["title"] = title
-            sessions.save(latest)
+            sessions.save(latest, touch=False)
         else:
             sessions.save({**session, "title": title})
         session["title"] = title
@@ -1695,8 +1787,10 @@ class Gateway:
             _log.warning("autotitle: model call failed, falling back", exc_info=True)
             return ""
 
-    def _title_before_reply(self, engine, session: dict, message: str, emit) -> bool:
-        """Name a new chat and put it in the sidebar before its first reply.
+    def _title_before_reply(
+        self, engine, session: dict, message: str, emit, save, model_message: str | None = None
+    ) -> bool:
+        """Put a new chat in the sidebar and name it, before its first reply.
 
         Mete's call (Dec 21): the title used to be written after the reply, and
         before the stream ended, so on a large local model a finished reply kept
@@ -1704,10 +1798,27 @@ class Gateway:
         The model call can't be interrupted, so it runs on its own thread while
         this waits on the turn's abort flag: Stop or New chat still answer at
         once. Returns False when the turn was stopped while waiting.
+
+        The chat is stored and listed before that call, under its first words. The call takes as
+        long as the model takes to load, and leaving the chat in that time, or closing the app,
+        lost the message for good: it was in no list, in no file and no longer in the box.
         """
+        sent = model_message or message
+        asked: dict[str, Any] = {"role": "user", "content": sent}
+        if sent != message:
+            asked["_display_content"] = message
+        first = [{"role": "user", "content": message}]
+        engine.messages.append(asked)
+        words = session["title"] = sessions.derive_title(first)
+
+        def listed() -> None:
+            save()
+            about = {k: session.get(k) for k in ("id", "title", "project_id")}
+            emit("chat_titled", about)
+
+        listed()
         result: dict[str, str] = {}
         client, model = engine.client, engine.model
-        first = [{"role": "user", "content": message}]
 
         def work() -> None:
             result["title"] = self._ask_title(client, model, first)
@@ -1720,13 +1831,21 @@ class Gateway:
             worker.join(0.1)
         if engine._abort_turn:
             return False
-        title = result.get("title") or sessions.derive_title(first)
-        session["title"] = title
-        # Saved with the user's message so the sidebar lists it; the save after
-        # the turn replaces this copy with the whole conversation.
-        sessions.save({**session, "messages": list(session.get("messages") or []) or first})
-        emit("chat_titled", {"id": session.get("id"), "title": title})
+        if result.get("title") and not self._named_by_hand(session, words):
+            session["title"] = result["title"]
+            listed()
+        if engine.messages[-1] is asked:
+            engine.messages.pop()  # the turn records it itself, with the files it mentions
         return True
+
+    @staticmethod
+    def _named_by_hand(session: dict, given: str) -> bool:
+        """Whether the person has named this chat since it was called *given*, here or elsewhere.
+        That name is never replaced by one a model thought of."""
+        elsewhere = sessions.newer(session)
+        if elsewhere is not None and elsewhere["title"] != given:
+            session["title"] = elsewhere["title"]
+        return session["title"] != given
 
     def autotitle_chat(self) -> dict:
         """Ask the active model for a short title for the current chat."""
@@ -1742,7 +1861,7 @@ class Gateway:
             data = sessions.load(chat_id)
             if data:
                 data["title"] = title or "New chat"
-                sessions.save(data)
+                sessions.save(data, touch=False)
         return {"chats": self.list_chats()}
 
     # -- projects ------------------------------------------------------------
@@ -1777,7 +1896,7 @@ class Gateway:
         data = sessions.load(chat_id)
         if data:
             data["project_id"] = project_id
-            sessions.save(data)
+            sessions.save(data, touch=False)
         # If this is the current chat, apply project config
         if self.session.get("id") == chat_id:
             # The open chat lives in memory, and every list/switch flushes that
@@ -1799,7 +1918,7 @@ class Gateway:
         data = sessions.load(chat_id)
         if data and data.get("project_id") == project_id:
             data["project_id"] = ""
-            sessions.save(data)
+            sessions.save(data, touch=False)
         # If this is the current chat, clear project config
         if self.session.get("id") == chat_id:
             # Same in-memory copy as in add_chat_to_project: clear it too, or
@@ -3020,8 +3139,12 @@ class Gateway:
             removed = 0
             for entry in sessions.list_all():
                 chat_id = entry["id"]
-                if sessions.delete(chat_id):
-                    removed += 1
+                try:
+                    removed += sessions.delete(chat_id)
+                except OSError:
+                    # In use by another program (Windows). The rest can still go.
+                    _log.warning("could not delete chat %s", chat_id, exc_info=True)
+                    continue
                 for proj in projects.list_all():
                     if chat_id in proj.get("chats", []):
                         projects.remove_chat(proj["id"], chat_id)
@@ -3566,6 +3689,7 @@ class Gateway:
         if not self._interrupt_turn():
             emit("error", {"text": "Cagentic is still working on the previous message."})
             return
+        self._catch_up()
         # Find user messages in the engine's message list
         user_indices = _visible_user_indices(self.engine.messages)
         if index < 0 or index >= len(user_indices):
@@ -3593,10 +3717,7 @@ class Gateway:
         finally:
             self._active_emit = None
             self._thread_context.emit = None
-            try:
-                self._save_current()
-            except Exception:
-                _log.warning("failed to save chat after edit_and_resend", exc_info=True)
+            self._save_after_turn(self._save_current, emit)
             self._turn_lock.release()
 
     def delete_message(self, index: int) -> dict:
@@ -3605,6 +3726,7 @@ class Gateway:
         if not locked:
             return {"error": "Cagentic is still working on the previous message."}
         try:
+            self._catch_up()
             user_indices = _visible_user_indices(self.engine.messages)
             if index < 0 or index >= len(user_indices):
                 return {"error": f"invalid message index {index}"}
@@ -3628,9 +3750,20 @@ class Gateway:
         # The engine clears this when a reply starts, but the title now runs before
         # that: a Stop left over from the last turn would end this one unseen.
         self.engine._abort_turn = False
+        self._catch_up()
         should_autotitle = self._needs_autotitle(self.session, self.engine.messages)
         completed = False
         partial = _PartialReply()
+
+        def save_step() -> None:
+            # A turn can run for many minutes, and what the app is closed or killed in the middle
+            # of was only stored at its end: the question and all the work so far were gone. A
+            # step begins with every message complete and every tool call answered.
+            try:
+                self._save_current(mid_turn=True)
+            except Exception:
+                _log.warning("failed to save chat during a turn", exc_info=True)
+
         try:
             # Refresh the user's live goals/calendar context before every turn.
             self._rebuild_suffix()
@@ -3642,7 +3775,7 @@ class Gateway:
                 self.session, self.engine, self.agent.state, panels=panels
             ):
                 if should_autotitle and not self._title_before_reply(
-                    self.engine, self.session, display_message, emit
+                    self.engine, self.session, display_message, emit, save_step, model_message
                 ):
                     return
                 for ev in self.engine.submit_message(
@@ -3651,6 +3784,8 @@ class Gateway:
                 ):
                     if ev.kind == "done":
                         completed = True
+                    elif ev.kind == "context":
+                        save_step()
                     partial.note(ev)
                     emit(ev.kind, ev.data)
         except _ClientGone:
@@ -3667,10 +3802,7 @@ class Gateway:
             self._thread_context.emit = None
             if not completed:
                 partial.keep(self.engine.messages)
-            try:
-                self._save_current()
-            except Exception:
-                _log.warning("failed to save chat after turn", exc_info=True)
+            self._save_after_turn(self._save_current, emit)
             self._turn_lock.release()
 
     def _session_actor(self, session_id: str) -> dict | None:
@@ -3764,20 +3896,37 @@ class Gateway:
             emit("error", {"text": "session is busy or unavailable"})
             return
         engine = actor["engine"]
+        newer = sessions.newer(actor["session"])
+        if newer is not None:
+            # Said in the window or the terminal since this copy was made. Going on without it
+            # answered from an old conversation and then saved that one over the new messages.
+            actor["session"] = newer
+            engine.load_messages(newer["messages"])
         data = actor["session"]
         should_autotitle = self._needs_autotitle(data, engine.messages)
         engine._abort_turn = False
         self._thread_context.emit = emit
         completed = False
         partial = _PartialReply()
+
+        def save_step() -> None:
+            try:
+                self._save_actor(actor, mid_turn=True)
+            except Exception:
+                _log.warning("failed to save chat during a turn", exc_info=True)
+
         try:
             # A saved-session actor has its own engine and state, so its chat's profile and mode
             # apply here without touching the primary engine at all.
             with self._chat_settings_applied(data, engine, engine.state, panels=panels):
-                if should_autotitle and not self._title_before_reply(engine, data, message, emit):
+                if should_autotitle and not self._title_before_reply(
+                    engine, data, message, emit, save_step
+                ):
                     return
                 for event in engine.submit_message(message):
                     completed = completed or event.kind == "done"
+                    if event.kind == "context":
+                        save_step()
                     partial.note(event)
                     emit(event.kind, event.data)
         except _ClientGone:
@@ -3788,13 +3937,7 @@ class Gateway:
             self._thread_context.emit = None
             if not completed:
                 partial.keep(engine.messages)
-            data["model"] = actor["model_spec"]
-            data["messages"] = [
-                item
-                for item in engine.messages
-                if item.get("role") != "system" or SUMMARY_MARKER in str(item.get("content") or "")
-            ]
-            sessions.save(data)
+            self._save_after_turn(lambda: self._save_actor(actor), emit)
             actor["lock"].release()
 
     # -- slash command handler for web UI -----------------------------------

@@ -312,22 +312,21 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
     monkeypatch.setattr(gw.engine.client, "chat", fake_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
 
-    events = []
+    titled = []
 
     def emit(kind, data):
-        events.append((kind, data))
         if kind == "chat_titled":
             order.append("titled")
+            titled.append(data["title"])
+            assert data["id"] == gw.session["id"]
             # The chat is listed, under its title, while the reply is still to come.
             listed = {c["id"]: c["title"] for c in sessions.list_all()}
-            assert listed.get(gw.session["id"]) == "Gateway Reliability Fixes"
+            assert listed.get(gw.session["id"]) == data["title"]
 
     gw.run_turn("Please improve gateway reliability", emit)
-    assert order == ["title-call", "titled", "reply"]
-    assert events[0] == (
-        "chat_titled",
-        {"id": gw.session["id"], "title": "Gateway Reliability Fixes"},
-    )
+    # Listed the moment it is sent, under its first words, and named before the reply.
+    assert order == ["titled", "title-call", "titled", "reply"]
+    assert titled == ["Please improve gateway reliability", "Gateway Reliability Fixes"]
     # Asked from the user's words alone: there is no reply yet.
     assert "Please improve gateway reliability" in title_requests[0][0]["content"]
     assert "assistant:" not in title_requests[0][0]["content"]
@@ -368,8 +367,12 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     turn.join(2)
     assert not turn.is_alive()
     assert replies == []
-    # A turn stopped before its reply leaves no empty chat behind.
-    assert sessions.load(old_id) is None
+    # A turn stopped before its reply leaves the message where the person can find it again.
+    left = sessions.load(old_id)
+    assert (left["title"], left["messages"]) == (
+        "First message",
+        [{"role": "user", "content": "First message"}],
+    )
     release_title.set()
 
     # And the stop does not carry over into the next turn.

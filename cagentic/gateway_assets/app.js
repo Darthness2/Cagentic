@@ -2555,10 +2555,13 @@ function handle(ev){
     live.body=null;
     renderWidget(d);
   } else if(k==='chat_titled'){
-    // A new chat is named before its first reply, so it joins the sidebar now
-    // rather than once the reply (and, before that, its title) had finished.
-    if(d.id===state.currentId&&d.title) setConversationTitle(d.title);
-    api('/api/bootstrap').then(b=>{ if(b&&Array.isArray(b.chats)){ state.chats=b.chats; state.projects=b.projects||state.projects; renderSessions(); } }).catch(()=>{});
+    // A new chat joins the sidebar as soon as its first message is sent, under its first words.
+    // This comes again when the model has thought of a name, which can take as long as it loads.
+    const known=state.chats.find(c=>c.id===d.id);
+    if(known) known.title=d.title;
+    else state.chats.unshift({id:d.id,title:d.title,updated_at:Date.now()/1000,turns:1,project_id:d.project_id||''});
+    if(d.id===state.currentId) setConversationTitle(d.title);
+    renderSessions();
     return;
   } else if(k==='done'){
     flushLiveBody(); stashLiveRaw(); live.raw='';
