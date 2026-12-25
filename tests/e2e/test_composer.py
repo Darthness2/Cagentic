@@ -10,6 +10,7 @@ Skipped unless Playwright is installed, like test_browser_smoke.py.
 
 from __future__ import annotations
 
+import base64
 import os
 import time
 from pathlib import Path
@@ -318,3 +319,74 @@ def test_stop_never_sends_the_waiting_message(page):
     time.sleep(0.5)
     assert page.input_value("#input") == "waiting"
     assert rows(page) == ["hello", "re: hello", "quiet"]
+
+
+# -- attachments, long messages and double clicks ----------------------------------
+
+
+def double_click(pg, selector: str) -> None:
+    """With the mouse itself: the second click lands on whatever is there by then."""
+    box = pg.locator(selector).last.bounding_box()
+    pg.mouse.dblclick(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+
+
+def test_a_refused_file_says_why_and_does_not_hold_up_the_message(page, app):
+    # Every refusal read "upload failed", and the chip stayed after the message was sent.
+    gw, _workspace = app
+    page.set_input_files(
+        "#fileInput",
+        files=[
+            {"name": "old.doc", "mimeType": "application/msword", "buffer": b"\xd0\xcf\x11\xe0\0"}
+        ],
+    )
+    assert until(lambda: "save it as .docx" in attached(page))
+    say(page, "hello")
+    assert attached(page) == ""
+    assert saved(gw)[:2] == ["hello", "re: hello"]
+
+
+def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
+    pixel = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    page.set_input_files(
+        "#fileInput",
+        files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": pixel}],
+    )
+    assert until(lambda: "tatil fotoğrafı.png" in attached(page) and "adding" not in attached(page))
+    say(page, "look")
+    shown = "img.user-picture[alt='tatil fotoğrafı.png']"
+    assert until(lambda: page.query_selector(shown))
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    assert until(lambda: page.query_selector(shown))
+
+
+def test_a_message_too_long_for_the_model_is_asked_about_first(page, app):
+    gw, _workspace = app
+    paste = "a paragraph of text. " * 20000
+    page.fill("#input", paste)
+    page.press("#input", "Enter")
+    assert until(lambda: page.is_visible("#confirmModal"))
+    page.click("#confirmCancel")
+    assert page.input_value("#input") == paste
+    assert not busy(page) and saved(gw) == []
+
+
+def test_a_double_click_on_the_pencil_opens_the_editor_and_sends_nothing(page, app):
+    # Send appeared under the pointer, and the second click pressed it.
+    gw, _workspace = app
+    say(page, "hello")
+    page.hover(".msg-row.user")
+    double_click(page, '[data-act="edit"]')
+    time.sleep(0.4)
+    page.keyboard.type(" again")
+    assert page.input_value(".edit-area") == "hello again"
+    assert len(gw.engine.client.requests) == 1
+
+
+def test_a_double_click_on_send_does_not_stop_the_reply(page):
+    page.fill("#input", "quiet")
+    double_click(page, "#send")
+    assert until(lambda: rows(page)[-1:] == ["re: quiet"])
+    assert not page.query_selector(".note-row:has-text('Stopped')")

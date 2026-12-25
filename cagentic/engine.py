@@ -728,6 +728,9 @@ _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 # A single inlined image is expensive in context and some providers cap the
 # request size outright; refuse rather than blow up the turn.
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024
+# What the text beside a picture calls it, and what a model that can't look at it is told instead.
+_PICTURE_HERE = "(image attached)"
+_PICTURE_UNSEEN = "(a picture. You can't see pictures, so say that.)"
 
 
 def _encode_image(path: Path) -> str | None:
@@ -747,6 +750,8 @@ def process_user_input(raw: str, workspace: Path | None = None, home: Path | Non
         return {"role": "user", "content": raw}
     attachments: list[str] = []
     images: list[str] = []
+    pictures: list[str] = []
+    problems: list[str] = []
     seen: set[Path] = set()
     for m in _MENTION_RX.finditer(raw):
         path_part = m.group("double") or m.group("single") or m.group("bare")
@@ -771,20 +776,20 @@ def process_user_input(raw: str, workspace: Path | None = None, home: Path | Non
             encoded = _encode_image(p)
             if encoded:
                 images.append(encoded)
-                attachments.append(f"--- @{p}  (image attached) ---")
+                pictures.append(p.name)
+                attachments.append(f"--- @{p}  {_PICTURE_HERE} ---")
             else:
+                problems.append(f"{p.name}: this picture is too large or can't be opened.")
                 attachments.append(f"--- @{p} (image too large or unreadable) ---")
             continue
-        # @-mentioning a PDF or .docx inlines its extracted text, same as
+        # @-mentioning a PDF, Word or Excel file inlines its extracted text, same as
         # any plain file — so "summarize @report.pdf" works in one shot.
         try:
             from . import documents as _documents
 
-            if _documents.is_document(p):
-                text = _documents.extract_text(p)
-            else:
-                text = p.read_text(errors="replace")
+            text = _documents.read_text_or_document(p)
         except Exception as exc:
+            problems.append(f"{p.name}: {exc}")
             attachments.append(f"--- @{p} (read failed: {exc}) ---")
             continue
         lines = text.splitlines()
@@ -805,7 +810,9 @@ def process_user_input(raw: str, workspace: Path | None = None, home: Path | Non
     msg: dict = {
         "role": "user",
         "content": body,
-        "_attachment_count": len(attachments),
+        "_attachment_count": len(attachments) - len(problems),
+        "_attachment_problems": problems,
+        "_attachment_pictures": pictures,
         "_display_content": raw,
     }
     if images:
@@ -1183,6 +1190,7 @@ class QueryEngine:
         self._usage_at_turn_start: dict = dict(self._usage)
         self._turn_started = time.monotonic()
         self._read_cache: dict = {}
+        self._sight: dict[tuple[str, str], bool] = {}  # see sees_pictures
 
     def turn_usage(self) -> dict:
         """Tokens spent by the CURRENT turn alone.
@@ -1454,12 +1462,37 @@ class QueryEngine:
             self.learner.note_turn(tool_calls)
             self.maybe_learn()
 
+    def sees_pictures(self, model: str = "") -> bool | None:
+        """Whether the model can look at a picture. None when its server doesn't say."""
+        model = model or self.model
+        key = (type(self.client).__name__, model)
+        limits = getattr(self.client, "model_limits", None)
+        if key not in self._sight and limits is not None:
+            sight = limits(model).get("vision")
+            if sight is None:
+                return None  # not running right now, perhaps: ask again next time
+            self._sight[key] = sight
+        return self._sight.get(key)
+
     def user_message(
         self, prompt: str, visible_prompt: str, page_context: str = ""
-    ) -> tuple[dict, int]:
-        """The message a turn adds to the chat, and how many files came with it."""
+    ) -> tuple[dict, list[Message]]:
+        """The message a turn adds to the chat, and what to say about the files with it."""
         user_msg = process_user_input(prompt, workspace=self.state.workspace, home=self.state.home)
+        notes: list[Message] = []
         attachment_count = int(user_msg.pop("_attachment_count", 0))
+        if attachment_count:
+            noun = "file" if attachment_count == 1 else "files"
+            said = f"attached {attachment_count} {noun} to this turn"
+            notes.append(Message("info", {"text": said, "topic": "attached"}))
+        for problem in user_msg.pop("_attachment_problems", ()):
+            notes.append(Message("warn", {"text": f"The model did not get {problem}"}))
+        pictures = user_msg.pop("_attachment_pictures", ())
+        if pictures and self.sees_pictures() is False:
+            it = "the name of " + pictures[0] if len(pictures) == 1 else "their names"
+            said = f"This model can't see pictures, so it only got {it}. "
+            said += "Choose a model with vision and ask again."
+            notes.append(Message("warn", {"text": said}))
         if page_context:
             # Added after the @mentions are read: a web page that says "@~/notes.txt" must not
             # attach that file. Kept by itself too, so Edit and Regenerate can send it again.
@@ -1473,7 +1506,7 @@ class QueryEngine:
         # What Edit and Regenerate name the message by. They used to send its position, which
         # is a different message as soon as the page and the saved chat count differently.
         user_msg["_id"] = uuid.uuid4().hex
-        return user_msg, attachment_count
+        return user_msg, notes
 
     def _submit_message(
         self,
@@ -1534,14 +1567,12 @@ class QueryEngine:
             # Allowed, with something to say. It goes in as context the model
             # reads rather than as chat the user has to scroll past.
             prompt = f"{prompt}\n\n[hook] {prompt_note}"
-        user_msg, attachment_count = self.user_message(prompt, visible_prompt, page_context)
+        user_msg, notes = self.user_message(prompt, visible_prompt, page_context)
         # In the chat before anyone is told: a front end that is gone by then (Stop pressed, window
         # closed) ends the turn at the next line, and the message was on the page but never saved.
         self.messages.append(user_msg)
         yield Message("user", {"text": visible_prompt, "id": user_msg["_id"]})
-        if attachment_count:
-            noun = "file" if attachment_count == 1 else "files"
-            yield Message("info", {"text": f"attached {attachment_count} {noun} to this turn"})
+        yield from notes
 
         self._record_transcript("user", visible_prompt)
         # Stamp edits made from here on with this turn's number, so /rewind can
@@ -1939,6 +1970,11 @@ class QueryEngine:
         # templates insist that roles alternate, so the model reads them as one.
         snip_compact(messages)
         context_collapse(messages)
+        if any(m.get("images") for m in messages) and self.sees_pictures() is False:
+            # Ollama drops the picture without a word, and the model describes one it never saw.
+            for m in messages:
+                if m.pop("images", None):
+                    m["content"] = str(m["content"]).replace(_PICTURE_HERE, _PICTURE_UNSEEN)
         if self._nudge:
             # Said to the model, not by the user, so it is never part of the chat.
             messages.append({"role": "user", "content": self._nudge})

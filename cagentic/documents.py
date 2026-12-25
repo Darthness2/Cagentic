@@ -1,30 +1,59 @@
-"""Text extraction for non-plain-text documents — PDF and Word (.docx).
+"""Text extraction for files that are not plain text.
 
-`read_file` routes `.pdf` and `.docx` paths through here so the assistant
-can read résumés, contracts, reports, letters, etc. without the user
-converting them to plain text first.
+`read_file` and the files a person attaches go through here, so the assistant can read a résumé,
+a contract, a spreadsheet or a deck without the user converting it first.
 
-- DOCX — an Office Open XML file is a ZIP of XML parts. We pull the text
-  out of `word/document.xml` with the standard library; no dependency.
-- PDF  — needs the `pypdf` package. If it isn't installed we raise a
-  clear, actionable DocumentError instead of a stack trace.
+- Word, Excel, PowerPoint (.docx .xlsx .pptx) and LibreOffice (.odt .ods .odp) files are ZIPs of
+  XML parts. We pull the text out with the standard library; no dependency.
+- PDF needs the `pypdf` package. If it isn't installed we raise a clear, actionable
+  DocumentError instead of a stack trace.
 
-The old binary `.doc` format (pre-2007 Word) is not supported — it's an
-OLE compound file with no stdlib reader. Ask the user to "Save As .docx".
+What can't be read is refused with a sentence that says what to do instead. An Excel file used to
+reach the model as its raw bytes ("PK\\x03\\x04..."): thousands of tokens of noise, and an answer
+made up from them.
 """
 
 from __future__ import annotations
 
+import codecs
+import locale
+import posixpath
+import re
 import xml.etree.ElementTree as ET
 import zipfile
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import IO, Iterable, Iterator
 
 # Extensions this module knows how to turn into text.
-SUPPORTED = {".pdf", ".docx"}
+SUPPORTED = {".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".odt", ".ods", ".odp"}
 
 # Stop pulling text out of a huge document once we have comfortably more
 # than read_file will ever surface — keeps a 2000-page PDF from hanging.
 _EXTRACT_CHAR_CAP = 120_000
+_MAX_PART_BYTES = 200 * 1024 * 1024
+
+_PICTURE = "This kind of picture can't be read. Save it as a PNG or JPEG and add that."
+_EXPORT = "This file can't be read. Export it as a PDF and add that."
+# What people attach that has no reader in the standard library, and the way to get its text in.
+_INSTEAD = {
+    ".doc": "This is the old Word format. Open it in Word, save it as .docx and add that.",
+    ".xls": "This is the old Excel format. Open it in Excel, save it as .xlsx and add that.",
+    ".ppt": "This is the old PowerPoint format. Open it in PowerPoint, save it as .pptx and add that.",
+    **dict.fromkeys((".heic", ".heif", ".avif", ".tif", ".tiff", ".ico", ".psd"), _PICTURE),
+    **dict.fromkeys((".pages", ".numbers", ".key", ".epub", ".one", ".vsdx", ".pub"), _EXPORT),
+    **dict.fromkeys(
+        (".zip", ".rar", ".7z", ".gz", ".tar", ".tgz"),
+        "This is a packed folder. Unpack it and add the files you need.",
+    ),
+}
+_NOT_TEXT = "There is no text in this file, so a model can't read it."
+_DAMAGED = "This file is damaged and can't be opened."
+_NO_TEXT = "(the document has no readable text)"
+_SCANNED = (
+    "(no extractable text — this PDF is likely scanned images. "
+    "It would need OCR, which Cagentic doesn't do.)"
+)
 
 
 class DocumentError(RuntimeError):
@@ -42,27 +71,330 @@ def extract_text(path: Path) -> str:
     Raises DocumentError with a human-readable reason on any failure.
     """
     ext = path.suffix.lower()
-    if ext == ".docx":
-        return _extract_docx(path)
     if ext == ".pdf":
         return _extract_pdf(path)
-    if ext == ".doc":
-        raise DocumentError(
-            "the old binary .doc format isn't supported — open it in Word "
-            "and 'Save As' .docx, then try again"
-        )
-    raise DocumentError(f"unsupported document type: {ext or '(no extension)'}")
+    if ext in (".docx", ".docm"):
+        return _extract_docx(path)
+    readers = {".xlsx": _xlsx, ".xlsm": _xlsx, ".pptx": _pptx, ".pptm": _pptx}
+    if ext in SUPPORTED:
+        with _open_zip(path) as zf:
+            try:
+                return _capped(readers.get(ext, _open_document)(zf)) or _NO_TEXT
+            except (KeyError, ValueError, ET.ParseError, zipfile.BadZipFile, OSError) as e:
+                raise DocumentError(_DAMAGED) from e
+    raise DocumentError(_INSTEAD.get(ext, f"unsupported document type: {ext or '(no extension)'}"))
 
 
 def read_text_or_document(path: Path) -> str:
-    """Read any file as text — transparently extracting PDF/DOCX.
+    """Read any file as text — transparently extracting documents.
 
-    Plain files are read with errors='replace'. Raises DocumentError on a
-    document failure, OSError on a plain-file IO error.
+    Raises DocumentError for a document that can't be read and for a file that isn't text,
+    OSError on a plain-file IO error.
     """
     if is_document(path):
         return extract_text(path)
-    return path.read_text(errors="replace")
+    data = path.read_bytes()
+    text = _decoded(data)
+    if text is None:
+        raise DocumentError(_INSTEAD.get(path.suffix.lower(), _NOT_TEXT))
+    return text
+
+
+def check(path: Path) -> tuple[str, int]:
+    """Why a model would get nothing out of this file, in words for the person adding it ("" when
+    it can be read), and how many characters it would get.
+
+    Asked while the file is being added: found out at send time it was the model that got the
+    bad news, and it answered as if it had read something.
+    """
+    try:
+        text = read_text_or_document(path)
+    except DocumentError as exc:
+        return str(exc), 0
+    except OSError:
+        return "This file could not be opened.", 0
+    if text == _SCANNED:
+        return "This PDF is a scan: pictures of pages, with no text a model can read.", 0
+    if text == _NO_TEXT or not text.strip():
+        return "There is no text in this file.", 0
+    return "", len(text)
+
+
+_MARKS = (
+    (codecs.BOM_UTF8, "utf-8"),
+    (codecs.BOM_UTF32_LE, "utf-32-le"),  # before UTF-16, whose mark it starts with
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
+)
+
+
+def _decoded(data: bytes) -> str | None:
+    """These bytes as text, or None when they aren't text."""
+    for mark, codec in _MARKS:
+        if data.startswith(mark):
+            return data[len(mark) :].decode(codec, "replace")
+    if b"\0" in data[:8192]:  # git's own test for a binary file
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    # What older Windows programs save in: every accented letter came out as a question mark.
+    page = locale.getpreferredencoding(False)
+    if codecs.lookup(page).name in ("utf-8", "ascii"):
+        page = "cp1252"
+    return data.decode(page, "replace")
+
+
+def _capped(lines: Iterable[str]) -> str:
+    out: list[str] = []
+    total = 0
+    for line in lines:
+        out.append(line)
+        total += len(line) + 1
+        if total > _EXTRACT_CHAR_CAP:
+            out.append("… [the rest is left out: the file is too long to read in one go]")
+            break
+    return "\n".join(out).strip()
+
+
+# ----------------------------------------------- Excel, PowerPoint, LibreOffice --
+
+
+def _open_zip(path: Path) -> zipfile.ZipFile:
+    try:
+        return zipfile.ZipFile(path)
+    except zipfile.BadZipFile as e:
+        # A password turns an Office file into another kind of container altogether.
+        with open(path, "rb") as f:
+            locked = f.read(4) == b"\xd0\xcf\x11\xe0"
+        raise DocumentError(
+            "This file is protected with a password. Save a copy without one and add that."
+            if locked
+            else _DAMAGED
+        ) from e
+    except OSError as e:
+        raise DocumentError(f"could not open '{path.name}': {e}") from e
+
+
+# Tags are compared without their namespace: Office writes the same parts in two of them
+# ("Strict Open XML" has its own), and there is nothing to confuse them with.
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _find(root: ET.Element, *names: str) -> Iterator[ET.Element]:
+    return (el for el in root.iter() if _local(el.tag) in names)
+
+
+def _part(zf: zipfile.ZipFile, part: str) -> IO[bytes]:
+    # A small file can unpack to gigabytes, by design or because a sheet was filled to the end.
+    if zf.getinfo(part).file_size > _MAX_PART_BYTES:
+        raise DocumentError("This file is too big to read. Save the part you need as its own file.")
+    return zf.open(part)
+
+
+def _xml(zf: zipfile.ZipFile, part: str) -> ET.Element:
+    with _part(zf, part) as f:
+        return ET.parse(f).getroot()
+
+
+def _targets(zf: zipfile.ZipFile, part: str) -> dict[str, str]:
+    """The parts that `part` refers to, by the id it uses for them."""
+    folder, name = posixpath.split(part)
+    try:
+        rels = _xml(zf, f"{folder}/_rels/{name}.rels")
+    except KeyError:
+        return {}
+    return {
+        rel.get("Id", ""): posixpath.normpath(posixpath.join("/", folder, rel.get("Target", "")))[
+            1:
+        ]
+        for rel in _find(rels, "Relationship")
+    }
+
+
+def _ref(el: ET.Element) -> str:
+    """The r:id of an element that also has an id of its own."""
+    return next((v for k, v in el.attrib.items() if k.startswith("{") and _local(k) == "id"), "")
+
+
+def _paragraphs(root: ET.Element) -> Iterator[str]:
+    for p in _find(root, "p"):
+        text = "".join(
+            "\n" if _local(el.tag) == "br" else (el.text or "") for el in _find(p, "t", "br")
+        )
+        if text.strip():
+            yield text
+
+
+def _pptx(zf: zipfile.ZipFile) -> Iterator[str]:
+    deck = "ppt/presentation.xml"
+    parts = _targets(zf, deck)
+    slides = [parts[_ref(el)] for el in _find(_xml(zf, deck), "sldId")]
+    for n, slide in enumerate(slides, 1):
+        yield f"[slide {n} of {len(slides)}]"
+        yield from _paragraphs(_xml(zf, slide))
+        for part in _targets(zf, slide).values():
+            if "notesSlide" in part:
+                # The page number sits on the notes page too.
+                notes = [
+                    t for t in _paragraphs(_xml(zf, part)) if not re.fullmatch(r"\d+|<number>", t)
+                ]
+                if notes:
+                    yield "Notes: " + "\n".join(notes)
+
+
+# Excel keeps a date as a number and says "date" in the cell's style. Without that a due date
+# reads as 45992.
+_DATE_FORMATS = {*range(14, 23), *range(27, 37), *range(45, 48), *range(50, 59)}
+
+
+def _date_styles(zf: zipfile.ZipFile) -> set[int]:
+    try:
+        styles = _xml(zf, "xl/styles.xml")
+    except KeyError:
+        return set()
+    dates = set(_DATE_FORMATS)
+    for fmt in _find(styles, "numFmt"):
+        code = str(fmt.get("formatCode") or "")
+        if re.search(r"\[[hms]+\]", code, re.I):
+            continue  # a length of time, not a moment
+        code = re.sub(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]', "", code)
+        if re.search(r"[dmyhs]", code, re.I) and "general" not in code.lower():
+            dates.add(int(fmt.get("numFmtId") or 0))
+    formats = next(_find(styles, "cellXfs"), None)
+    return {
+        i
+        for i, xf in enumerate(formats if formats is not None else ())
+        if int(xf.get("numFmtId") or 0) in dates
+    }
+
+
+def _cell(c: ET.Element, strings: list[str], dates: set[int], epoch: datetime) -> str:
+    kind = c.get("t") or "n"
+    if kind == "inlineStr":
+        return "".join(el.text or "" for el in _find(c, "t"))
+    parts = {_local(el.tag): el.text or "" for el in c}
+    raw = parts.get("v", "")
+    if not raw:
+        return "=" + parts["f"] if parts.get("f") else ""
+    if kind == "s":
+        return strings[int(raw)] if int(raw) < len(strings) else ""
+    if kind == "b":
+        return "TRUE" if raw == "1" else "FALSE"
+    if kind != "n":
+        return raw
+    if int(c.get("s") or 0) in dates:
+        try:
+            moment = epoch + timedelta(days=float(raw))
+        except OverflowError:
+            return raw
+        moment = (moment + timedelta(milliseconds=500)).replace(microsecond=0)
+        if float(raw) < 1:
+            return moment.strftime("%H:%M:%S")
+        return moment.strftime("%Y-%m-%d" if float(raw).is_integer() else "%Y-%m-%d %H:%M:%S")
+    # 0.1 + 0.2 is stored as 0.30000000000000004; Excel shows 15 digits.
+    return raw if raw.lstrip("-").isdigit() else f"{float(raw):.15g}"
+
+
+def _column(ref: str) -> int:
+    n = 0
+    for ch in ref:
+        if not ch.isalpha():
+            break
+        n = n * 26 + ord(ch.upper()) - 64
+    return n
+
+
+def _row(cells: Iterable[tuple[int, str]]) -> str:
+    """Cells as one line, in their columns: a gap stays a gap, or prices end up under names."""
+    line, at = "", 1
+    for column, text in cells:
+        if text:
+            line += "\t" * min(max(column - at, 0), 50) + " ".join(text.split())
+            at = column
+    return line
+
+
+def _xlsx(zf: zipfile.ZipFile) -> Iterator[str]:
+    book = "xl/workbook.xml"
+    root, parts, dates = _xml(zf, book), _targets(zf, book), _date_styles(zf)
+    from_1904 = any(el.get("date1904") in ("1", "true") for el in _find(root, "workbookPr"))
+    epoch = datetime(1904, 1, 1) if from_1904 else datetime(1899, 12, 30)
+    strings: list[str] = []
+    if "xl/sharedStrings.xml" in zf.namelist():
+        for si in _xml(zf, "xl/sharedStrings.xml"):
+            # rPh is the reading aid over Japanese text, which repeats the word.
+            hidden = {t for ph in _find(si, "rPh") for t in ph.iter()}
+            strings.append("".join(t.text or "" for t in _find(si, "t") if t not in hidden))
+    for sheet in _find(root, "sheet"):
+        yield f"[sheet: {sheet.get('name') or ''}]"
+        with _part(zf, parts[_ref(sheet)]) as f:
+            # Row by row: the XML of a big sheet is many times the file, and only its start is read.
+            for _event, el in ET.iterparse(f):
+                if _local(el.tag) != "row":
+                    continue
+                cells, column = [], 0
+                for c in _find(el, "c"):
+                    column = _column(c.get("r") or "") or column + 1
+                    cells.append((column, _cell(c, strings, dates, epoch)))
+                line = _row(cells)
+                if line:
+                    yield line
+                el.clear()
+
+
+def _odf_text(el: ET.Element) -> str:
+    """The text of one LibreOffice paragraph. Paragraphs inside it (a text box) come on their own."""
+    out = el.text or ""
+    for child in el:
+        name = _local(child.tag)
+        if name == "tab":
+            out += "\t"
+        elif name == "line-break":
+            out += "\n"
+        elif name == "s":
+            out += " " * min(int(_named(child, "c") or 1), 50)
+        elif name not in ("p", "h"):
+            out += _odf_text(child)
+        out += child.tail or ""
+    return out
+
+
+def _named(el: ET.Element, name: str) -> str:
+    return next((v for k, v in el.attrib.items() if _local(k) == name), "")
+
+
+def _open_document(zf: zipfile.ZipFile) -> Iterator[str]:
+    root = _xml(zf, "content.xml")
+    body = next(_find(root, "body"), root)
+    if next(_find(body, "spreadsheet"), None) is not None:
+        for table in _find(body, "table"):
+            yield f"[sheet: {_named(table, 'name')}]"
+            for row in _find(table, "table-row"):
+                cells, column = [], 1
+                for cell in _find(row, "table-cell", "covered-table-cell"):
+                    text = " ".join(_odf_text(p) for p in _find(cell, "p"))
+                    repeated = int(_named(cell, "number-columns-repeated") or 1)
+                    # The blank rest of a sheet is one cell repeated 16,000 times.
+                    for i in range(min(repeated, 200) if text else 0):
+                        cells.append((column + i, text))
+                    column += repeated
+                line = _row(cells)
+                for _ in range(
+                    min(int(_named(row, "number-rows-repeated") or 1), 200) if line else 0
+                ):
+                    yield line
+        return
+    pages = list(_find(body, "page"))
+    for n, page in enumerate(pages or [body], 1):
+        if pages:
+            yield f"[slide {n} of {len(pages)}]"
+        for p in _find(page, "p", "h"):
+            text = _odf_text(p)
+            if text.strip():
+                yield text
 
 
 # --------------------------------------------------------------- DOCX -------
@@ -72,27 +404,11 @@ _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
 def _extract_docx(path: Path) -> str:
-    try:
-        zf = zipfile.ZipFile(path)
-    except zipfile.BadZipFile as e:
-        raise DocumentError(
-            f"'{path.name}' is not a valid .docx (not a ZIP archive — maybe it's an old .doc?): {e}"
-        ) from e
-    except OSError as e:
-        raise DocumentError(f"could not open '{path.name}': {e}") from e
-
-    with zf:
+    with _open_zip(path) as zf:
         try:
-            xml = zf.read("word/document.xml")
-        except KeyError as e:
-            raise DocumentError(
-                f"'{path.name}' is missing word/document.xml — corrupt or not a Word document"
-            ) from e
-
-    try:
-        root = ET.fromstring(xml)
-    except ET.ParseError as e:
-        raise DocumentError(f"could not parse '{path.name}' XML: {e}") from e
+            root = _xml(zf, "word/document.xml")
+        except (KeyError, ET.ParseError, zipfile.BadZipFile) as e:
+            raise DocumentError(_DAMAGED) from e
 
     body = root.find(f"{_W}body")
     if body is None:
@@ -120,7 +436,7 @@ def _extract_docx(path: Path) -> str:
             break
 
     text = "\n".join(paragraphs).strip()
-    return text or "(the document has no readable text)"
+    return text or _NO_TEXT
 
 
 # --------------------------------------------------------------- PDF --------
@@ -192,9 +508,6 @@ def _extract_pdf(path: Path) -> str:
 
     if not extracted_any:
         # A PDF that's all scanned images yields no text layer.
-        return (
-            "(no extractable text — this PDF is likely scanned images. "
-            "It would need OCR, which Cagentic doesn't do.)"
-        )
+        return _SCANNED
 
     return "\n\n".join(out)

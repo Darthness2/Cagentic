@@ -1841,10 +1841,27 @@ function _splitUserPayload(raw, explicitAttachments){
 function _userAttachmentsHTML(attachments){
   if(!attachments.length) return '';
   return '<div class="user-attachments" aria-label="Attachments">'+attachments.map(a=>
-    '<span class="user-attachment"><svg class="ico sm" aria-hidden="true"><use href="#i-attach"/></svg>'+
-    '<span class="user-attachment-name">'+esc(a.name)+'</span>'+
-    (a.size?'<span class="user-attachment-size">'+esc(fmtBytes(a.size))+'</span>':'')+'</span>'
+    '<span class="user-attachment"'+(/\.(png|jpe?g|gif|webp|bmp)$/i.test(a.path)?' data-picture="'+esc(a.path)+'"':'')+'>'+
+    '<svg class="ico sm" aria-hidden="true"><use href="#i-attach"/></svg>'+
+    '<span class="user-attachment-name">'+esc(a.name)+'</span></span>'
   ).join('')+'</div>';
+}
+// A picture that was sent is shown, not named. An <img src> can't carry the page's token, so the
+// bytes are fetched like everything else. One that is gone keeps its name.
+const _pictures=new Map();
+function showPictures(row){
+  row.querySelectorAll('[data-picture]').forEach(async el=>{
+    const path=el.dataset.picture;
+    try{
+      if(!_pictures.has(path)){
+        const r=await fetch('/api/upload?path='+encodeURIComponent(path)); if(!r.ok) return;
+        _pictures.set(path,URL.createObjectURL(await r.blob()));
+      }
+    }catch(e){ return; }
+    const img=document.createElement('img'); img.className='user-picture'; img.alt=img.title=el.textContent;
+    img.onload=()=>{ el.replaceWith(img); scrollDown(); };
+    img.src=_pictures.get(path);
+  });
 }
 function addUser(text,presentation={}){
   const parsed=_splitUserPayload(text,presentation.attachments);
@@ -1854,7 +1871,7 @@ function addUser(text,presentation={}){
   r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
-  wireMsgActions(r,idx,text,displayText);
+  wireMsgActions(r,idx,text,displayText); showPictures(r);
   getThread().appendChild(r); trimThread(); scrollDown(true); return r;
 }
 // ---- DOM HELPERS (shared) ---------------------------------------------------
@@ -1953,11 +1970,10 @@ function editMsg(idx,row,origText){
   const resend=async()=>{
     const newText=ta.value.trim();
     row.classList.remove('editing');
-    const mentions=originalAttachments.filter(a=>a.path).map(a=>a.path.includes(' ')?'@"'+a.path+'"':'@'+a.path).join(' ');
-    const newRaw=mentions?newText+'\n\n'+mentions:newText;
+    const newRaw=withMentions(newText,originalAttachments.filter(a=>a.path));
     row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=originalAttachments;
     bubble.innerHTML='<div class="user-message-text">'+esc(newText)+'</div>'+_userAttachmentsHTML(originalAttachments);
-    actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText);
+    actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText); showPictures(row);
     // Refused: the message keeps its old text, and the new text is not lost.
     if(await streamEdit(idx,newRaw)===false){ cancel(); restoreComposerDraft(newRaw,{displayText:newText,attachments:originalAttachments}); input.focus(); }
   };
@@ -1969,7 +1985,9 @@ function editMsg(idx,row,origText){
     wireMsgActions(row,idx,originalRaw,origText);
     actions.querySelector('[data-act="edit"]').focus();
   };
-  actions.querySelector('.edit-save').onclick=save;
+  // Send appears where the pencil was: the second half of a double click sent the message again
+  // before there was a chance to change it.
+  actions.querySelector('.edit-save').onclick=e=>{ if(e.detail<2) save(); else ta.focus(); };
   actions.querySelector('.edit-cancel').onclick=cancel;
   ta.addEventListener('keydown',e=>{
     if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();save();}
@@ -2585,7 +2603,7 @@ function handle(ev){
     // \u226496,000 tokens)\u2026" used to be printed into the chat, and what it freed never was.
     settleLiveBody(false); addCompactMark(d); keepThinkingLast();
   } else if(k==='info'){
-    if(d.topic==='compact') return;
+    if(d.topic==='compact'||d.topic==='attached') return;   // the message itself shows its files
     addNote(d.text,{once:true}); settleLiveBody(false); keepThinkingLast();
   } else if(k==='warn'){ settleLiveBody(true); addNote(d.text,{once:true}); keepThinkingLast();
   } else if(k==='error'){ settleLiveBody(false); addNote(d.text||'Something went wrong. Try again.',true);
@@ -3155,7 +3173,7 @@ function saveDraft(){
   const all=_drafts(), waiting=_queued?_queued.presentation:{displayText:'',attachments:[]};
   // A slash command is an action, not a thought to come back to.
   const text=[waiting.displayText,input.value.startsWith('/')?'':input.value].filter(t=>t.trim()).join('\n\n');
-  const files=[...waiting.attachments,..._attachments].filter(a=>a.path&&!a.error).map(({name,path,size,kind})=>({name,path,size,kind}));
+  const files=[...waiting.attachments,..._attachments].filter(a=>a.path&&!a.error).map(({name,path,size,kind,chars})=>({name,path,size,kind,chars}));
   if(files.length) all[_draftKey]={text,files}; else if(text) all[_draftKey]=text; else delete all[_draftKey];
   // Bounded: drafts for chats long gone must not pile up for ever.
   const keys=Object.keys(all); if(keys.length>40) keys.slice(0,keys.length-40).forEach(k=>delete all[k]);
@@ -3851,7 +3869,7 @@ function syncComposerState(){
   // can be drafted immediately. Sending and input side effects stay gated
   // until the current turn completes.
   input.disabled=!state.bootReady;
-  $('#attachBtn').disabled=state.busy||!state.bootReady;
+  $('#attachBtn').disabled=!state.bootReady;
   $('#micBtn').disabled=state.busy||!state.bootReady;
   sendBtn.disabled=state.busy||!state.bootReady||uploading||(!input.value.trim()&&!ready);
 }
@@ -4033,7 +4051,7 @@ function renderAttachments(){
     chip.className='attach-chip'+(a.pending?' pending':'')+(a.error?' failed':'');
     const thumb=a.thumb?'<img class="ac-thumb" src="'+esc(a.thumb)+'" alt="">':_attachIcon(a.kind);
     chip.innerHTML=thumb+'<span class="ac-name">'+esc(a.name)+'</span>'+
-      '<span class="ac-meta">'+(a.error?esc(a.error):(a.pending?'uploading…':fmtBytes(a.size)))+'</span>'+
+      '<span class="ac-meta">'+(a.error?esc(a.error):(a.pending?'adding…':fmtBytes(a.size)))+'</span>'+
       '<button class="ac-x" title="Remove" aria-label="Remove attachment"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>';
     chip.querySelector('.ac-x').onclick=()=>{ _attachments=_attachments.filter(x=>x!==a); renderAttachments(); };
     bar.appendChild(chip);
@@ -4050,11 +4068,11 @@ function _readAsBase64(file){
 }
 async function addFiles(files){
   for(const file of Array.from(files||[])){
-    if(file.size>MAX_ATTACH_BYTES){
-      addNote(file.name+' is larger than '+fmtBytes(MAX_ATTACH_BYTES)+' — not attached.',true);
-      continue;
-    }
     const entry={name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
+    if(file.size>MAX_ATTACH_BYTES){
+      entry.pending=false; entry.error='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.';
+      _attachments.push(entry); renderAttachments(); continue;
+    }
     if(/^image\//.test(file.type)){
       entry.kind='image';
       try{ entry.thumb=URL.createObjectURL(file); }catch(e){}
@@ -4063,23 +4081,27 @@ async function addFiles(files){
     try{
       const data=await _readAsBase64(file);
       const r=await api('/api/upload',{name:file.name,data});
-      if(r&&r.ok){ entry.path=r.path; entry.kind=r.kind||entry.kind; entry.size=r.size; entry.pending=false; }
-      else { entry.pending=false; entry.error=(r&&r.error)||'upload failed'; }
-    }catch(e){ entry.pending=false; entry.error='upload failed'; }
+      Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
+      if(r.unseen&&_attachments.includes(entry)) toast('This model can\u2019t see pictures. Choose one with vision before you send it.',true);
+    }catch(e){
+      // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
+      entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'This file could not be added. Try again.';
+    }
     renderAttachments();
   }
 }
 // Turn ready attachments into @path mentions appended to the outgoing message.
 function consumeAttachments(text){
   const ready=_attachments.filter(a=>a.path&&!a.error);
-  if(!ready.length) return {message:text,attachments:[]};
-  const attachments=ready.map(a=>({name:a.name,path:a.path,size:a.size,kind:a.kind}));
-  _attachments=[]; renderAttachments();
+  if(!ready.length&&!text) return {message:'',attachments:[]};
+  const attachments=ready.map(a=>({name:a.name,path:a.path,size:a.size,kind:a.kind,chars:a.chars}));
+  ready.forEach(a=>{ if(a.thumb) _pictures.set(a.path,a.thumb); });
+  if(_attachments.length){ _attachments=[]; renderAttachments(); }
   return {message:withMentions(text,attachments),attachments};
 }
 function withMentions(text,attachments){
-  // Quote paths containing spaces so the mention regex takes the whole path.
-  const mentions=attachments.map(a=>a.path.includes(' ')?'@"'+a.path+'"':'@'+a.path).join(' ');
+  // Quoted unless it is plain, so the mention regex takes the whole path.
+  const mentions=attachments.map(a=>/^[~\w./\\-]+$/.test(a.path)?'@'+a.path:'@"'+a.path+'"').join(' ');
   return [text,mentions].filter(Boolean).join('\n\n');
 }
 $('#attachBtn').onclick=()=>$('#fileInput').click();
@@ -4102,7 +4124,10 @@ window.addEventListener('dragleave',e=>{ if(--_dragDepth<=0){ _dragDepth=0; drop
 window.addEventListener('drop',e=>{
   if(!e.dataTransfer||!e.dataTransfer.files.length) return;
   e.preventDefault(); _dragDepth=0; dropOverlay.classList.add('hidden');
-  addFiles(e.dataTransfer.files);
+  // A folder looks like a file until it is read, and then it only says "failed".
+  const folders=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(x=>x&&x.isDirectory).map(x=>x.name);
+  if(folders.length) toast('Folders can\u2019t be added. Open \u201c'+folders[0]+'\u201d and add the files you need.',true);
+  addFiles([...e.dataTransfer.files].filter(f=>!folders.includes(f.name)));
 });
 
 // ---- CHAT SEARCH ------------------------------------------------------------
@@ -4239,9 +4264,25 @@ function syncHint(){
   else if(document.activeElement===input&&!input.value) text=key+' to send \u00b7 '+other+' for a new line';
   el.textContent=text; el.classList.toggle('show',!!text);
 }
-function submit(){
+// A paste many times longer than the model can read went out without a word, and the answer was
+// about what was left of it. Four characters to a token is close enough to tell.
+async function tooLong(chars){
+  let d; try{ d=await api('/api/context'); }catch(e){ return ''; }
+  const parts=d.parts||{}, room=(d.limit||0)-(parts.instructions||0)-(parts.tools||0), size=Math.round(chars/4);
+  if(room<=0||size<room*.9) return '';
+  return 'It is about '+fmtTokens(size)+' tokens long and the model has room for '+fmtTokens(room)+', so it would miss part of it. Shorten it, or '+
+    (d.adjustable?'raise the context length in Settings > Tuning.':'choose a model with a longer context.');
+}
+function submit(checked){
   if(!state.bootReady) return;
   if(_attachments.some(a=>a.pending)){ toast('Your file is still being added. Send again in a moment.'); return; }
+  const chars=input.value.length+_attachments.reduce((n,a)=>n+(a.chars||0),0);
+  if(checked!==true&&chars>8000&&!input.value.startsWith('/')){
+    tooLong(chars).then(why=>{
+      if(why) showConfirm(why,()=>submit(true),{title:'This is too long for the model',ok:'Send anyway',danger:false}); else submit(true);
+    });
+    return;
+  }
   if(state.busy){
     if(!queueMessage()){
       // Nothing to queue (empty, or a command that can't wait): draw the eye to
@@ -4278,8 +4319,10 @@ function copyLastReply(){
   if(btn){ btn.click(); toast('Reply copied'); } else toast('There is no reply to copy yet.',true);
 }
 $('#queuedCancel').onclick=()=>{ unqueue(true); input.focus(); };
-sendBtn.onclick=submit;
-$('#stopBtn').onclick=abortGeneration;
+// Back to the box: Send hides while a reply is written, and what was typed next went nowhere.
+sendBtn.onclick=()=>{ submit(); if(!_visibleDialog()) input.focus({preventScroll:true}); };
+// Stop takes the place of Send, so a double click on Send stopped the reply it had just asked for.
+$('#stopBtn').onclick=e=>{ if(e.detail<2) abortGeneration(); };
 $('#micBtn').onclick=toggleMic;
 $('#logsBtn').onclick=toggleSessions;
 $('#newMissionBtn').onclick=newChat;

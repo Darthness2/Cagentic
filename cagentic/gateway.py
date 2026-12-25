@@ -33,6 +33,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,6 +42,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import (
     command_utils,
+    documents,
     hardware,
     inbox,
     local_models,
@@ -308,7 +310,7 @@ class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
 
-from .engine import _PLAN_RX, _extract_plan, normalize_messages_for_api
+from .engine import _MAX_IMAGE_BYTES, _PLAN_RX, _extract_plan, normalize_messages_for_api
 
 _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 
@@ -318,23 +320,36 @@ UPLOAD_DIR = ".cagentic/uploads"
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 # One page of browser context; a whole article would swamp the turn.
 MAX_PAGE_CONTEXT = 8000
-_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
-_UNSAFE_NAME_RX = re.compile(r"[^A-Za-z0-9._-]+")
+_PICTURE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+_IMAGE_SUFFIXES = set(_PICTURE_TYPES)
+# Letters of every alphabet stay: "ödev şeması.xlsx" came back from a reload as "_dev_emas_.xlsx".
+_UNSAFE_NAME_RX = re.compile(r"[^\w .()&,+-]+")
+# Names that Windows keeps for devices, with any extension.
+_DEVICE_NAME_RX = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\.|$)", re.I)
 
 
 def _safe_upload_name(name: str) -> str:
     """Reduce a browser-supplied filename to something safe to join onto a path.
 
     Deliberately strict rather than clever: strip every directory component,
-    collapse anything outside [A-Za-z0-9._-], and refuse names that are only
-    dots. `_resolve_contained` is still the real boundary — this just means a
-    hostile name never gets that far.
+    collapse anything but letters, digits and a few harmless marks, and refuse
+    names that are only dots. `_resolve_contained` is still the real boundary —
+    this just means a hostile name never gets that far.
     """
     base = str(name or "").replace("\\", "/").split("/")[-1].strip()
-    base = _UNSAFE_NAME_RX.sub("_", base).strip("._")
-    if not base:
-        return ""
-    return base[:120]
+    # A Mac spells "ö" as "o" and two dots, which are not a letter.
+    base = _UNSAFE_NAME_RX.sub("_", unicodedata.normalize("NFC", base)).strip("._ ")
+    if _DEVICE_NAME_RX.match(base):
+        base = "_" + base
+    # Cut from the middle: the end says what kind of file it is.
+    return base if len(base) <= 120 else base[:100].rstrip() + base[-20:]
 
 
 def _search_snippet(messages: list, needle: str, width: int = 90) -> str:
@@ -356,7 +371,7 @@ def _upload_kind(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in _IMAGE_SUFFIXES:
         return "image"
-    if suffix in {".pdf", ".docx"}:
+    if documents.is_document(path):
         return "document"
     return "text"
 
@@ -1437,16 +1452,17 @@ class Gateway:
 
         safe = _safe_upload_name(name)
         if not safe:
-            return {"error": "invalid file name"}, 400
+            return {"error": "This file's name can't be used. Rename it and add it again."}, 400
         try:
             raw = base64.b64decode(data_b64 or "", validate=True)
         except (ValueError, TypeError):
             return {"error": "attachment was not valid base64"}, 400
         if not raw:
-            return {"error": "attachment was empty"}, 400
-        if len(raw) > MAX_UPLOAD_BYTES:
-            limit = MAX_UPLOAD_BYTES // (1024 * 1024)
-            return {"error": f"attachment is larger than {limit}MB"}, 413
+            return {"error": "This file is empty."}, 400
+        picture = Path(safe).suffix.lower() in _IMAGE_SUFFIXES
+        most = _MAX_IMAGE_BYTES if picture else MAX_UPLOAD_BYTES
+        if len(raw) > most:
+            return {"error": f"This file is larger than {most // (1024 * 1024)} MB."}, 413
 
         chat_id = str(self.session.get("id") or "chat")
         rel = f"{UPLOAD_DIR}/{_safe_upload_name(chat_id) or 'chat'}/{safe}"
@@ -1468,7 +1484,12 @@ class Gateway:
             target.write_bytes(raw)
         except OSError as exc:
             _log.warning("upload failed", exc_info=True)
-            return {"error": f"could not save attachment: {exc}"}, 500
+            return {"error": f"The file could not be saved: {exc.strerror or exc}."}, 500
+        problem, chars = ("", 0) if picture else documents.check(target)
+        if problem:
+            with contextlib.suppress(OSError):
+                target.unlink()
+            return {"error": problem}, 415
 
         try:
             # Compare against the RESOLVED workspace: _resolve_contained hands
@@ -1484,7 +1505,26 @@ class Gateway:
             "path": mention,
             "size": len(raw),
             "kind": _upload_kind(target),
+            "chars": chars,
+            # Said while there is still time to pick another model.
+            "unseen": picture and self.engine.sees_pictures(self.agent.model) is False,
         }, 200
+
+    def read_picture(self, path: str) -> tuple[bytes, str] | None:
+        """A picture someone sent, for the page to show in their message. Only what save_upload
+        wrote, and only pictures: this is not a way to read the workspace."""
+        from .tools import PathEscapeError, _resolve_contained
+
+        workspace = self.agent.state.workspace
+        kind = _PICTURE_TYPES.get(Path(path).suffix.lower())
+        try:
+            target = _resolve_contained(path, workspace)
+            uploads = _resolve_contained(UPLOAD_DIR, workspace)
+            if kind and target.is_relative_to(uploads):
+                return target.read_bytes(), kind
+        except (PathEscapeError, OSError, ValueError):
+            pass
+        return None
 
     def context_status(self) -> dict:
         """The context meter for the open chat, whether or not a reply is running."""
@@ -3707,7 +3747,7 @@ class Gateway:
                 ):
                     # Stopped before the reply began. The message stays in the chat, as after
                     # any other Stop: the page showed it, and a reload lost it.
-                    stopped, _files = self.engine.user_message(message, display_message, page)
+                    stopped, _notes = self.engine.user_message(message, display_message, page)
                     self.engine.messages.append(stopped)
                     emit("user", {"text": display_message, "id": stopped["_id"]})
                     return
@@ -4271,14 +4311,14 @@ class Gateway:
             last = self.engine.messages[user_indices[-1]]
             # What the user wrote, not what the model was sent: re-sending the text of an
             # attached file as the message put the whole file in the bubble, and in the chat twice.
-            action = {
+            again: dict[str, Any] = {
                 "type": "retry",
                 "index": len(user_indices) - 1,
                 "message": _display_user_content(last),
             }
             if last.get("_id"):
-                action["id"] = last["_id"]
-            return {"ok": True, "text": "retrying the most recent message", "action": action}
+                again["id"] = last["_id"]
+            return {"ok": True, "text": "retrying the most recent message", "action": again}
 
         return {
             "ok": False,
@@ -4493,6 +4533,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return
         if path == "/api/bootstrap":
             self._json(self._gw().bootstrap())
+        elif path == "/api/upload":
+            asked = parse_qs(urlparse(self.path).query).get("path") or [""]
+            found = self._gw().read_picture(asked[0])
+            if found:
+                self._send(*found)
+            else:
+                self._json({"error": "not found"}, status=404)
         elif path == "/api/settings":
             self._json(self._gw().get_settings())
         elif path == "/api/tuning":

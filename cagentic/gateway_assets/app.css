@@ -716,7 +716,10 @@ body {
 .attach-chip.pending { opacity: .7; }
 .attach-chip.pending .ac-meta { color: var(--accent); }
 .attach-chip.failed { border-color: rgba(255,90,95,.5); }
-.attach-chip.failed .ac-meta { color: var(--hot); }
+/* The reason is a sentence with the way out in it, so it gets the room to be read. */
+.attach-chip.failed { max-width: 100%; }
+.attach-chip.failed .ac-name { flex: 0 1 auto; min-width: 60px; max-width: 220px; }
+.attach-chip.failed .ac-meta { color: var(--hot); flex-shrink: 1; }
 .attach-chip .ac-x {
   background: transparent; border: 0; color: var(--text-dim); cursor: pointer;
   font-size: var(--fs-sm); line-height: 1; padding: 2px; border-radius: var(--r-control); flex-shrink: 0;
@@ -2469,7 +2472,7 @@ body {
 }
 .user-attachment .ico { color: var(--accent); }
 .user-attachment-name { overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
-.user-attachment-size { color: var(--text-dim); white-space: nowrap; }
+.user-picture { display: block; max-width: min(320px, 100%); max-height: 240px; border-radius: var(--r-control); object-fit: contain; }
 
 .setting-risk {
   margin-bottom: 0; padding: var(--s-3); border: 1px solid rgba(245,165,36,.28);

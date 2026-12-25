@@ -18,6 +18,19 @@ from cagentic.browser import URL_ACTIONS, _clean_site_rules, host_allowed
 from cagentic.engine import _IMAGE_SUFFIXES, process_user_input
 
 
+def _docx(text: str) -> bytes:
+    """The smallest Word file there is."""
+    import io
+    import zipfile
+
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zf:
+        space = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        body = f"<w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body>"
+        zf.writestr("word/document.xml", f'<w:document xmlns:w="{space}">{body}</w:document>')
+    return out.getvalue()
+
+
 class _ReplyClient:
     def __init__(self) -> None:
         self.messages: list[dict] = []
@@ -205,8 +218,60 @@ class TestUploads(_GatewayCase):
 
     def test_kind_is_classified_for_the_chip(self) -> None:
         self.assertEqual(self._upload("a.png", b"x")[0]["kind"], "image")
-        self.assertEqual(self._upload("a.pdf", b"x")[0]["kind"], "document")
+        self.assertEqual(self._upload("a.docx", _docx("hello"))[0]["kind"], "document")
         self.assertEqual(self._upload("a.py", b"x")[0]["kind"], "text")
+
+    def test_a_name_keeps_its_letters_and_loses_only_what_a_path_could_misread(self) -> None:
+        names = {
+            "ödev şeması (son).txt": "ödev şeması (son).txt",
+            "o\u0308dev.txt": "ödev.txt",
+            "🎉 parti.txt": "parti.txt",
+            'a"b<c>:d|e?.txt': "a_b_c_d_e_.txt",
+            "..\\..\\con.txt": "_con.txt",
+            "a" * 300 + ".txt": "a" * 116 + ".txt",
+        }
+        for name, kept in names.items():
+            with self.subTest(name=name):
+                payload, status = self._upload(name, b"x")
+                self.assertEqual((status, payload["name"]), (200, kept))
+                msg = process_user_input(
+                    f'read @"{payload["path"]}"', workspace=self.root, home=self.root
+                )
+                self.assertIn("1  x", msg["content"])
+
+    def test_a_file_a_model_can_not_read_is_refused_and_not_kept(self) -> None:
+        for name, data, why in (
+            ("photo.heic", b"\0\0\0 ftypheic", "PNG or JPEG"),
+            ("old.xls", b"\xd0\xcf\x11\xe0" + b"\0" * 40, "save it as .xlsx"),
+            ("locked.xlsx", b"\xd0\xcf\x11\xe0" + b"\0" * 40, "password"),
+            ("cut.docx", _docx("hello")[:50], "damaged"),
+            ("song.mp3", b"ID3\x04\0\0", "no text"),
+            ("empty.txt", b"", "empty"),
+            ("blank.txt", b" \n", "no text"),
+        ):
+            with self.subTest(name=name):
+                payload, status = self._upload(name, data)
+                self.assertGreaterEqual(status, 400)
+                self.assertIn(why, payload["error"])
+        self.assertEqual([p for p in self.root.rglob("*") if p.is_file()], [])
+
+    def test_only_a_sent_picture_can_be_read_back(self) -> None:
+        payload, _ = self._upload("photo.png", b"\x89PNG")
+        self.assertEqual(self.gw.read_picture(payload["path"]), (b"\x89PNG", "image/png"))
+        (self.root / "private.png").write_bytes(b"\x89PNG")
+        note, _ = self._upload("note.txt", b"text")
+        uploads = str(Path(payload["path"]).parent)
+        for path in (
+            "private.png",
+            f"{uploads}/../../../private.png",
+            str(self.root / "private.png"),
+            "../outside.png",
+            note["path"],
+            f"{uploads}/gone.png",
+            "",
+        ):
+            with self.subTest(path=path):
+                self.assertIsNone(self.gw.read_picture(path))
 
     def test_uploaded_file_is_reachable_through_an_at_mention(self) -> None:
         """The whole point of writing into the workspace: the existing mention
