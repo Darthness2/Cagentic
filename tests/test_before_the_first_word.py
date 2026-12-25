@@ -219,7 +219,7 @@ def test_stop_ends_the_wait_for_a_silent_model(gw, ollama, waiting_for, first_me
     _until(lambda: len(ollama.hung_up) == 1)  # Ollama was told, so it stopped as well
     assert not turn.text("error")
     asked_for, answer = gw.engine.messages[-2:]
-    assert asked_for == {"role": "user", "content": "Wait for it"}
+    assert (asked_for["role"], asked_for["content"]) == ("user", "Wait for it")
     assert answer == {"role": "assistant", "content": "", "ending": STOPPED}
     getattr(ollama, waiting_for).set()
     following = Turn(gw, "Next")

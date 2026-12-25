@@ -368,7 +368,7 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
             f"range.]"
         )
 
-    # PDF / DOCX get their text extracted; everything else is read as text.
+    # PDF and Office files get their text extracted; everything else is read as text.
     kind = p.suffix.lower().lstrip(".") if _documents.is_document(p) else None
     try:
         if kind:
@@ -381,7 +381,7 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
         return f"ERROR: {exc}"
     except text_files.NotTextError:
         size = _size(p.stat().st_size)
-        return f"ERROR: {path} is not a text file ({size}), so there is nothing in it to read."
+        return f"ERROR: {path} is not a text file ({size}). {_documents.instead(p)}"
     except OSError as exc:
         return f"ERROR: {_blocked(path, exc)}"
     except Exception as exc:
@@ -4021,8 +4021,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "read_file",
             "description": (
-                "Read a text, PDF or Word (.docx) file, with line numbers. start_line and "
-                "end_line read a part of a long one."
+                "Read a file with line numbers: text, PDF, Word, Excel, PowerPoint, "
+                "LibreOffice. start_line and end_line read a part."
             ),
             "parameters": {
                 "type": "object",

@@ -10,9 +10,18 @@ window.fetch = (resource, options={}) => {
     const headers = new Headers(options.headers || (resource&&resource.headers) || {});
     headers.set('X-Cagentic-Token', _gatewayToken);
     options={...options,headers};
+    return _nativeFetch(resource,options).then(r=>{ if(r.status===403) sayRestarted(); return r; });
   }
   return _nativeFetch(resource,options);
 };
+// The page's token is made anew each time the app starts. A page left open over a restart was
+// refused everything it asked, as "failed (403)", with no word on what to do.
+let _saidRestarted=false;
+function sayRestarted(){
+  if(_saidRestarted) return;
+  _saidRestarted=true;
+  addNote('Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+}
 let state = {
   chats: [], currentId: null, settings: {}, busy: false, bootReady: false, creatingChat: false,
   voiceOut: false, voiceName: '', renderedPanels: new Set(), closedWindows: [],
@@ -757,7 +766,8 @@ function renderPanels(text){
 // ---- INTERACTIVE WIDGETS ----------------------------------------------------
 function _sendFromWidget(text){
   text=(text||'').trim();
-  if(!text||state.busy) return;
+  if(!text) return;
+  if(state.busy){ enqueue({message:text,presentation:{displayText:text,attachments:[]}}); return; }
   if(log.querySelector('.j-empty')) clearLog();
   send(text);
 }
@@ -1966,6 +1976,10 @@ const _ICO={
 const REPLY_ACTIONS_HTML=
   '<button class="msg-act-btn" type="button" data-act="copy" title="Copy reply" aria-label="Copy reply">'+_ICO.copy+'<span>Copy</span></button>'+
   '<button class="msg-act-btn" type="button" data-act="regen" title="Regenerate this reply" aria-label="Regenerate this reply">'+_ICO.redo+'<span>Regenerate</span></button>';
+// Beside Regenerate, while there is another version to go back to (see offerOtherVersion).
+const OTHER_VERSION_HTML=
+  '<button class="msg-act-btn" type="button" data-act="swap" title="Show the other version" aria-label="Show the other version">'+
+  '<svg class="ico sm" aria-hidden="true"><use href="#i-back"/></svg><span>Other version</span></button>';
 function _wireCopy(btn, getText){
   btn.onclick=()=>{
     const label=btn.querySelector('span'), icon=btn.querySelector('use');
@@ -1974,16 +1988,29 @@ function _wireCopy(btn, getText){
       // The label is hidden on the icon-only toolbar, so the icon answers too.
       if(icon) icon.setAttribute('href','#i-check');
       setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy');},1400);
-    }).catch(()=>{ label.textContent='Failed'; });
+    }).catch(()=>toast('This could not be copied. Select the text and press '+MOD_KEY+'+C.',true));
   };
 }
 function wireMsgActions(row, idx, rawText, displayText){
-  _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row.querySelector('.bubble').textContent||'');
+  // The words, not the bubble: that ended in the names of the files, stuck to the last word.
+  _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row._displayMessage||'');
   row.querySelector('[data-act="edit"]').onclick=()=>editMsg(idx,row,displayText??rawText);
+}
+// Edit and Regenerate wait for the reply that is running. They used to do nothing at all then.
+function waitForReply(){
+  if(state.busy) toast('Wait for the reply to finish, or stop it first.');
+  return state.busy;
+}
+// Everything after the message goes with its old answer, and nothing brings it back. With later
+// messages there, say so first.
+function confirmRewind(row,opts,go){
+  const rows=[...getThread().querySelectorAll('.msg-row.user')], later=rows.length-1-rows.indexOf(row);
+  if(later<1){ go(); return; }
+  showConfirm((later===1?'The message you sent after it, and its reply,':'The '+later+' messages you sent after it, and their replies,')+' will be removed from this chat.',go,opts);
 }
 // Regenerate: find the user turn this reply answered and re-run it.
 function regenerate(replyRow){
-  if(state.busy) return;
+  if(waitForReply()) return;
   const thread=getThread();
   const kids=[...thread.children];
   let userRow=null;
@@ -1994,7 +2021,20 @@ function regenerate(replyRow){
   const rows=[...thread.querySelectorAll('.msg-row.user')];
   const idx=rows.indexOf(userRow);
   const text=userRow._rawMessage||userRow.querySelector('.bubble').textContent||'';
-  streamEdit(idx,text);
+  confirmRewind(userRow,{title:'Regenerate this reply?',ok:'Regenerate'},()=>streamEdit(idx,text));
+}
+// Edit and Regenerate name a message by the id the gateway gave it. Its place on the page is not
+// its place in the saved chat once a long chat has been trimmed here or condensed there: sending
+// that replaced an older message and deleted everything after it. A turn stopped early can end
+// before the page heard the id, so ids are also read back from the saved chat, newest first.
+function adoptIds(cur){
+  if(cur.id!==state.currentId) return;
+  const rows=[...log.querySelectorAll('.msg-row.user')], saved=(cur.messages||[]).filter(m=>m.role==='user');
+  while(rows.length&&saved.length){
+    const row=rows.pop(), m=saved.pop();
+    if(String(m.content||'').trim()!==String(row._rawMessage||'').trim()) return;
+    row._id=m.id;
+  }
 }
 const UPLOAD_MARKER='.cagentic/uploads/';
 function _splitUserPayload(raw, explicitAttachments){
@@ -2022,20 +2062,37 @@ function _splitUserPayload(raw, explicitAttachments){
 function _userAttachmentsHTML(attachments){
   if(!attachments.length) return '';
   return '<div class="user-attachments" aria-label="Attachments">'+attachments.map(a=>
-    '<span class="user-attachment"><svg class="ico sm" aria-hidden="true"><use href="#i-attach"/></svg>'+
-    '<span class="user-attachment-name">'+esc(a.name)+'</span>'+
-    (a.size?'<span class="user-attachment-size">'+esc(fmtBytes(a.size))+'</span>':'')+'</span>'
+    '<span class="user-attachment"'+(/\.(png|jpe?g|gif|webp|bmp)$/i.test(a.path)?' data-picture="'+esc(a.path)+'"':'')+'>'+
+    '<svg class="ico sm" aria-hidden="true"><use href="#i-attach"/></svg>'+
+    '<span class="user-attachment-name">'+esc(a.name)+'</span></span>'
   ).join('')+'</div>';
+}
+// A picture that was sent is shown, not named. An <img src> can't carry the page's token, so the
+// bytes are fetched like everything else. One that is gone keeps its name.
+const _pictures=new Map();
+function showPictures(row){
+  row.querySelectorAll('[data-picture]').forEach(async el=>{
+    const path=el.dataset.picture;
+    try{
+      if(!_pictures.has(path)){
+        const r=await fetch('/api/upload?path='+encodeURIComponent(path)); if(!r.ok) return;
+        _pictures.set(path,URL.createObjectURL(await r.blob()));
+      }
+    }catch(e){ return; }
+    const img=document.createElement('img'); img.className='user-picture'; img.alt=img.title=el.textContent;
+    img.onload=()=>{ el.replaceWith(img); scrollDown(); };
+    img.src=_pictures.get(path);
+  });
 }
 function addUser(text,presentation={}){
   const parsed=_splitUserPayload(text,presentation.attachments);
   const displayText=presentation.displayText!==undefined?presentation.displayText:parsed.text;
   const idx=_userMsgIdx++;
   const r=document.createElement('div'); r.className='msg-row user'; r.dataset.idx=idx;
-  r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments;
+  r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
-  wireMsgActions(r,idx,text,displayText);
+  wireMsgActions(r,idx,text,displayText); showPictures(r);
   getThread().appendChild(r); foldLong(r); trimThread(); scrollDown(true); return r;
 }
 // A pasted log or file filled several screens before the answer. It folds, and opens on request.
@@ -2063,6 +2120,7 @@ function truncateAfter(row, includeSelf){
   // current zero-based position. Keep the next locally assigned index aligned
   // after truncating an earlier branch of the conversation.
   _userMsgIdx=thread.querySelectorAll('.msg-row.user').length;
+  return toRemove;
 }
 
 // Draws the chat again from what is saved, where a failed reply says why it failed. `message` is
@@ -2077,40 +2135,77 @@ async function reconcileCurrent(message){
     return true;
   }catch(e){
     setConnectionState('offline'); setBootReady(false);
-    addNote('The gateway could not confirm the saved conversation. Reload this page before continuing.',true);
+    addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
     return false;
   }
 }
-async function streamEdit(idx,text){
-  resetLive();
-  showThinking(); setBusy(true); compactOrb(true);
+// Regenerate used to throw the old reply away, and the new one is not always better. What Edit or
+// Regenerate replaced stays with the saved chat until the next message is sent; pressing this
+// again switches back.
+function offerOtherVersion(row){
+  getThread().querySelectorAll('[data-act="swap"]').forEach(b=>b.remove());
+  const replies=row&&row._replaced?[...getThread().querySelectorAll('.msg-row.assistant .msg-actions.reply')]:[];
+  const regen=replies.length&&replies[replies.length-1].querySelector('[data-act="regen"]');
+  if(!regen) return;
+  regen.insertAdjacentHTML('afterend',OTHER_VERSION_HTML);
+  regen.nextElementSibling.onclick=async()=>{
+    if(waitForReply()) return;
+    try{ setCurrent(await api('/api/chat/swap',{id:row._id})); getThread().querySelector('[data-act="swap"]')?.focus({preventScroll:true}); }
+    catch(e){ toast(e.status?e.message:'The other version could not be opened. Try again.',true); }
+  };
+}
+// Stopped or failed before a word was written, an edit is undone here as it is in the gateway.
+// Gives what is left to do once the turn is over, or null when the new reply stays.
+function undoEmptyEdit(){
+  const undo=live.undoEdit, thread=getThread(), kids=[...thread.children]; live.undoEdit=null;
+  if(!undo||kids.slice(kids.indexOf(live.userRow)+1).some(el=>el.querySelector('.tool-row')||[...el.querySelectorAll('.msg-body')].some(b=>b.textContent.trim()))) return null;
+  return undo();
+}
+// Resolves to false when the gateway refused and nothing was changed. `edit` is the editor the new
+// text came from: `cancel` puts the old text back, `reopen` offers the new one again.
+async function streamEdit(idx,text,edit){
+  const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
+  resetLive(); live.userRow=target;
+  showThinking(); setBusy(true); compactOrb(true); input.focus({preventScroll:true});
+  _abortCtrl=new AbortController();
   try{
-    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:idx,message:text})});
+    if(target&&!target._id) adoptIds(requireCurrent(await api('/api/bootstrap')));
+    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text}),signal:_abortCtrl.signal});
+    if(response.status===409){
+      const why=String((await response.json().catch(()=>({}))).error||'');
+      clearThinking(); finishTurn(false,false); addNote(why||'This message can\u2019t be sent again.',true); return false;
+    }
     if(!response.ok||!response.body) throw new Error('Edit request failed'+(response?' ('+response.status+')':'')+'.');
-    const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
     if(target){
       // The indicator was appended after the turn being regenerated, so the
       // history truncation removes it along with the stale reply. Reattach the
       // same live node (and its running timer) before consuming the new stream.
-      const thinking=live.thinking;
-      truncateAfter(target,false);
+      const thinking=live.thinking, was={id:target._id,replaced:target._replaced}, gone=truncateAfter(target,false).filter(el=>el!==thinking);
       if(thinking&&!thinking.isConnected){ getThread().appendChild(thinking); scrollDown(); }
+      live.undoEdit=()=>{
+        truncateAfter(target,false); getThread().append(...gone); _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
+        target._id=was.id; target._replaced=was.replaced; if(edit) edit.cancel();
+        return edit?edit.reopen:()=>{};
+      };
     }
     setConnectionState('online');
     const outcome=await readSSE(response,handle);
     clearThinking();
-    if(state.busy) finishTurn(!outcome.hadError,!outcome.refused);
+    const undone=outcome.hadError?undoEmptyEdit():null;
+    if(state.busy) finishTurn(!outcome.hadError,!undone&&!outcome.refused);
+    if(undone){ addNote('There is no new reply, so the old one is back. '+(outcome.errorText||''),true); undone(); return; }
     if(outcome.refused) await reconcileCurrent(outcome.errorText);
+    else if(target){ target._replaced=true; offerOtherVersion(target); }
   }catch(e){
-    if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false,false); return; }
+    if(e&&e.name==='AbortError') return;
     setConnectionState('offline'); clearThinking();
     if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The window lost touch with Cagentic, so this reply was stopped.');
+    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
   }
 }
 
 function editMsg(idx,row,origText){
-  if(state.busy) return;
+  if(waitForReply()) return;
   row.classList.add('editing');
   const bubble=row.querySelector('.bubble');
   const actions=row.querySelector('.msg-actions');
@@ -2125,30 +2220,42 @@ function editMsg(idx,row,origText){
   // The label says what the button does (it sends), and the pair is the app's
   // usual solid + ghost, not a green and a red outline.
   actions.innerHTML='<button class="msg-act-btn edit-cancel" type="button" title="Cancel (Esc)"><span>Cancel</span></button>'+
-    '<button class="msg-act-btn edit-save" type="button" title="Send (Enter)"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
+    '<button class="msg-act-btn edit-save" type="button" title="Send ('+(prefs.sendKey==='mod'?MOD_KEY+'+Enter':'Enter')+')"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
   const save=()=>{
-    const newText=ta.value.trim(); if(!newText){cancel();return;}
+    if(!ta.value.trim()){cancel();return;}
+    if(!waitForReply()) confirmRewind(row,{title:'Send the edited message?',ok:'Send'},resend);
+  };
+  const resend=async()=>{
+    const newText=ta.value.trim();
     row.classList.remove('editing');
-    const mentions=originalAttachments.filter(a=>a.path).map(a=>a.path.includes(' ')?'@"'+a.path+'"':'@'+a.path).join(' ');
-    const newRaw=mentions?newText+'\n\n'+mentions:newText;
+    const newRaw=withMentions(newText,originalAttachments.filter(a=>a.path));
     row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=originalAttachments;
     bubble.innerHTML='<div class="user-message-text">'+esc(newText)+'</div>'+_userAttachmentsHTML(originalAttachments);
-    actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText);
-    streamEdit(idx,newRaw);
+    actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText); showPictures(row);
+    const reopen=()=>{
+      row.querySelector('[data-act="edit"]').click();
+      const again=row.querySelector('.edit-area'); if(again){ again.value=newText; again.dispatchEvent(new Event('input')); }
+    };
+    // Refused: the message keeps its old text, and the new text is not lost.
+    if(await streamEdit(idx,newRaw,{cancel,reopen})===false){ cancel(); restoreComposerDraft(newRaw,{displayText:newText,attachments:originalAttachments}); input.focus(); }
   };
   const cancel=()=>{
     row.classList.remove('editing');
     bubble.innerHTML=originalBubble;
-    row._rawMessage=originalRaw; row._attachments=originalAttachments;
+    row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments;
     actions.innerHTML=MSG_ACTIONS_HTML;
     wireMsgActions(row,idx,originalRaw,origText);
     actions.querySelector('[data-act="edit"]').focus();
   };
-  actions.querySelector('.edit-save').onclick=save;
-  actions.querySelector('.edit-cancel').onclick=cancel;
+  // The second half of a double click on the pencil lands on whatever is there by now. It sent
+  // the message again before there was a chance to change it, or took the cursor out of the text.
+  addEventListener('mousedown',e=>{ if(e.detail>1) e.preventDefault(); },{once:true,capture:true});
+  actions.querySelector('.edit-save').onclick=e=>{ if(e.detail<2) save(); };
+  actions.querySelector('.edit-cancel').onclick=e=>{ if(e.detail<2) cancel(); };
   ta.addEventListener('keydown',e=>{
-    if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();save();}
-    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();cancel();}
+    if(sendsMessage(e)){e.preventDefault();save();}
+    // Only the editor closes: the same Esc went on and stopped the reply being written.
+    if(e.key==='Escape'&&!e.isComposing){e.preventDefault();e.stopPropagation();cancel();}
   });
 }
 /* A reply is one row, whatever it took: the mark, then the reasoning and the tools folded at the
@@ -2814,7 +2921,9 @@ function handle(ev){
   if(k==='context'&&state.busy&&!live.thinking&&live.row) showThinking(true);
   if(k!=='thinking'&&k!=='chat_titled') finishThinking();
   if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
-  if(k==='delta'){
+  if(k==='user'){
+    if(d.id&&live.userRow) live.userRow._id=d.id;
+  } else if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.raw+=d.text||'';
     live.tokensOut+=Math.round((d.text||'').length/4);
@@ -2845,6 +2954,8 @@ function handle(ev){
   } else if(k==='compact'){
     // `turn` counts the person's messages; null means the model reads the whole chat again.
     markSummary(d.turn==null?null:getThread().querySelector('.msg-row.user[data-idx="'+(+d.turn)+'"]'));
+  } else if(d.topic==='attached'){
+    // The message itself shows its files; the terminal has only this line.
   } else if(k==='info'||k==='warn'){
     // `restart`: this step is being asked again. What it wrote stays until the new answer
     // arrives; when that fails too, half an answer is better than none.
@@ -2883,17 +2994,19 @@ function handle(ev){
 // http on localhost, where navigator.clipboard is available in Chrome but not
 // everywhere) — falls back to a hidden textarea + execCommand.
 function copyText(text){
-  if(navigator.clipboard && window.isSecureContext){
-    return navigator.clipboard.writeText(text);
-  }
+  // Refused in some windows (no permission, or not in front), where the older way still works.
+  if(navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text).catch(()=>copyBySelection(text));
+  return copyBySelection(text);
+}
+function copyBySelection(text){
   return new Promise((resolve,reject)=>{
     try{
-      const ta=document.createElement('textarea');
+      const ta=document.createElement('textarea'), was=document.activeElement;
       ta.value=text; ta.setAttribute('readonly','');
       ta.style.cssText='position:fixed;top:-1000px;opacity:0';
       document.body.appendChild(ta); ta.select();
       const ok=document.execCommand('copy');
-      document.body.removeChild(ta);
+      document.body.removeChild(ta); if(was) was.focus({preventScroll:true});
       ok?resolve():reject(new Error('copy rejected'));
     }catch(err){ reject(err); }
   });
@@ -2977,22 +3090,31 @@ if(!SR){
   mic.title='Voice input isn\u2019t available in this window';
 }
 if(SR){
-  recog=new SR(); recog.lang='en-US'; recog.interimResults=true; recog.continuous=false;
+  recog=new SR(); recog.interimResults=true; recog.continuous=false;
   recog.onstart=()=>setVoiceInputState(true);
   recog.onend=()=>setVoiceInputState(false);
-  recog.onerror=e=>{ setVoiceInputState(false); announceVoiceError(e&&e.error==='not-allowed'?'Microphone access was denied.':'Voice input stopped. You can keep typing your draft.'); };
+  recog.onerror=e=>{
+    setVoiceInputState(false); if(e.error==='aborted') return;   // see dropDictation
+    announceVoiceError({'not-allowed':'Microphone access was denied.','audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
+      'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input could not reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing your draft.');
+  };
   recog.onresult=e=>{
     let txt=''; for(let i=0;i<e.results.length;i++) txt+=e.results[i][0].transcript;
     const left=_dictationBase.slice(0,_dictationStart), right=_dictationBase.slice(_dictationEnd);
     const before=left&&!/\s$/.test(left)?' ':''; const after=right&&!/^\s/.test(right)?' ':'';
-    input.value=left+before+txt.trim()+after+right; autoGrow(); syncComposerState();
+    input.value=left+before+txt.trim()+after+right; autoGrow(); syncComposerState(); scheduleDraftSave();
     if(e.results[e.results.length-1].isFinal) input.focus();
   };
 }
+// The words still being recognised belong to a message that has gone, or to the chat that was
+// left: they came back into the box after sending.
+function dropDictation(){ if(recognizing) recog.abort(); }
 function toggleMic(){
   if(!SR){ toast('Voice input isn\u2019t available in this window.',true); return; }
   if(recognizing){ recog.stop(); } else {
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
+    // It always listened for English, whatever the person speaks.
+    recog.lang=navigator.language||'en-US';
     try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input could not start. You can keep typing your draft.'); }
   }
 }
@@ -3010,7 +3132,7 @@ function showConfirm(msg,cb,opts={}){
   $('#confirmCancel').textContent=opts.cancel||'Cancel';
   openDialog('#confirmModal','#confirmCancel');
 }
-$('#confirmOk').onclick=()=>{ closeDialog('#confirmModal'); if(_confirmCb) _confirmCb(); _confirmCb=null; };
+$('#confirmOk').onclick=()=>{ const go=_confirmCb; _confirmCb=null; closeDialog('#confirmModal'); if(go) go(); };
 $('#confirmCancel').onclick=()=>{ closeDialog('#confirmModal'); _confirmCb=null; };
 $('#confirmClose').onclick=()=>{ closeDialog('#confirmModal'); _confirmCb=null; };
 $('#confirmModal').addEventListener('click',e=>{ if(e.target.id==='confirmModal'){ closeDialog('#confirmModal'); _confirmCb=null; } });
@@ -3428,11 +3550,25 @@ function _drafts(){ try{ return JSON.parse(localStorage.getItem(DRAFTS_KEY)||'{}
 function saveDraft(){
   clearTimeout(_draftTimer); _draftTimer=null;
   if(!_draftKey) return;
-  const all=_drafts(), text=input.value;
-  // A slash command is an action, not a thought to come back to.
-  if(text.trim()&&!text.startsWith('/')) all[_draftKey]=text; else delete all[_draftKey];
+  const all=_drafts(), files=list=>list.filter(a=>a.path&&!a.error).map(_draftFile);
+  const draft={
+    // A slash command is an action, not a thought to come back to.
+    text:commandIn(input.value)?'':input.value, files:files(_attachments),
+    // A message waiting for the reply to end has not been sent either: closing the window lost it.
+    queue:_queue.map(q=>({text:q.presentation.displayText||'',files:files(q.presentation.attachments)})),
+  };
+  if(draft.text.trim()||draft.files.length||draft.queue.length) all[_draftKey]=draft; else delete all[_draftKey];
   // Bounded: drafts for chats long gone must not pile up for ever.
   const keys=Object.keys(all); if(keys.length>40) keys.slice(0,keys.length-40).forEach(k=>delete all[k]);
+  try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
+}
+function _draftFile({name,path,size,kind,chars}){ return {name,path,size,kind,chars}; }
+// Up to 0.7.0 a draft was its text.
+function _draftOf(kept){ return {text:'',files:[],queue:[],...(typeof kept==='string'?{text:kept}:kept)}; }
+// A file that was still being added when its chat was left waits there.
+function addToDraft(key,entry){
+  const all=_drafts(), draft=_draftOf(all[key]);
+  draft.files.push(_draftFile(entry)); all[key]=draft;
   try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
 }
 function scheduleDraftSave(){ clearTimeout(_draftTimer); _draftTimer=setTimeout(saveDraft,300); }
@@ -3440,10 +3576,18 @@ function clearDrafts(){ try{ localStorage.removeItem(DRAFTS_KEY); }catch(e){} }
 function switchDraft(cur){
   const key=(cur.messages&&cur.messages.length)?cur.id:'new';
   if(key===_draftKey) return;
-  if(_draftKey){ stashQueue(); saveDraft(); }
+  dropDictation();
+  if(_draftKey) saveDraft();
   _draftKey=key;
-  input.value=_drafts()[key]||'';
-  autoGrow(); syncComposerState();
+  const draft=_draftOf(_drafts()[key]);
+  input.value=draft.text;
+  // Attached files and waiting messages stay with the chat they were meant for. They used to stay
+  // where they were, and went out in whichever chat was opened.
+  _attachments=draft.files.map(a=>({...a,pending:false,error:null,thumb:null}));
+  _queue=draft.queue.map(q=>({message:withMentions(q.text,q.files),presentation:{displayText:q.text,attachments:q.files}})); _queueAt=null;
+  renderAttachments(); renderQueue(); autoGrow();
+  // No reply left to wait for (the window was closed, or the chat was left): as after a stop.
+  if(!state.busy&&state.settings.model) unqueue(true);
 }
 window.addEventListener('pagehide',saveDraft);
 
@@ -3459,7 +3603,7 @@ function drawSaved(messages){
   try{ messages.forEach(m=>{
     if(m.role==='user'){
       endReply();
-      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row.style.setProperty('--i',Math.min(i++,5));
+      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._replaced=m.replaced; row.style.setProperty('--i',Math.min(i++,5));
       if(m.summary_above) markSummary(row);
       if(m.note) addNote(m.note,{once:true});
     } else {
@@ -3482,6 +3626,9 @@ function drawSaved(messages){
   endReply(); scrollDown();
 }
 function setCurrent(cur){
+  // Leaving a chat ends its reply on the page as well. It used to go on into the chat that was
+  // opened, and the message waiting for it was sent there.
+  if(state.busy&&cur.id!==state.currentId){ if(_abortCtrl) _abortCtrl.abort(); clearThinking(); finishTurn(false,false); }
   switchDraft(cur);
   state.currentId=cur.id;
   adoptModel(cur.model);
@@ -3495,6 +3642,7 @@ function setCurrent(cur){
   compactOrb(true);
   _stick=true;
   drawSaved(cur.messages);
+  offerOtherVersion([...getThread().querySelectorAll('.msg-row.user')].pop());
   scrollDown(true);
   refreshContextMeter();
 }
@@ -3735,6 +3883,9 @@ function focusChat(){ (matchMedia('(hover: hover)').matches?input:$('#mainConten
 async function loadChat(id){
   if(!state.bootReady) return;
   try{
+    // As for New chat: the gateway ends the running reply to switch, and a reply that ends sends
+    // the message waiting for it, which then went to the chat being opened.
+    if(state.busy) await abortGeneration({announce:false,refresh:false});
     const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(focusChat);
   }catch(e){ noteFailure('That chat could not be opened.',e); }
@@ -3742,6 +3893,7 @@ async function loadChat(id){
 async function deleteChat(id){
   if(!state.bootReady) return;
   try{
+    if(state.busy&&id===state.currentId) await abortGeneration({announce:false,refresh:false});
     const r=await api('/api/chats/delete',{id}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects; setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
   }catch(e){ noteFailure('The chat could not be deleted.',e); }
@@ -3752,7 +3904,7 @@ async function refreshChats(){
     const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
     adoptModel(b.model,since);
     renderSessions(); setConversationTitle(current.title); setOrbLabel(current.title||'New Chat');
-    setConnectionState('online');
+    adoptIds(current); setConnectionState('online');
   }catch(e){ setConnectionState('offline'); }
 }
 
@@ -4296,14 +4448,14 @@ function syncComposerState(){
   const typed=input.value.trim(), something=!!typed||ready;
   // The next message can be written, given files and sent while a reply is still coming; it waits its
   // turn above the box. Only a command can't wait, because it acts on the chat as it is now.
-  const next=state.busy&&something&&!typed.startsWith('/');
+  const next=state.busy&&something&&!commandIn(typed);
   input.disabled=!state.bootReady;
   $('#attachBtn').disabled=!state.bootReady;
   $('#micBtn').disabled=state.busy||!state.bootReady;
   sendBtn.classList.toggle('hidden',state.busy&&!next);
   $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
   sendBtn.disabled=!state.bootReady||uploading||!something;
-  sendBtn.title=uploading?'Waiting for the file to upload':state.busy?'Send when this reply is done (Enter)':'Send (Enter)';
+  sendBtn.title=uploading?'Your file is still being added':state.busy?'Send when this reply is done (Enter)':'Send (Enter)';
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
@@ -4331,48 +4483,69 @@ function finishTurn(announce=true, refresh=true){
   // `announce` is true only for a reply that completed normally.
   const next=unqueue(!announce);
   if(next&&announce){
-    // The first message of a chat gives it its id; file later drafts under it.
     setTimeout(()=>send(next.message,next.presentation),0);
     return;
   }
-  if(_draftKey==='new'&&state.currentId&&getThread().querySelector('.msg-row.user')) _draftKey=state.currentId;
   if(refresh) refreshChats();
 }
-let _abortCtrl=null;
+let _abortCtrl=null, _stopping=false;
 async function abortGeneration({announce=true,refresh=true}={}){
-  if(!state.busy) return;
-  try{ await fetch('/api/abort',{method:'POST'}); }catch(e){}
-  if(_abortCtrl) try{ _abortCtrl.abort(); }catch(e){}
+  if(!state.busy||_stopping) return;
+  _stopping=true;
+  // Let go of the stream before telling the gateway. The other way round, a reply that ended by
+  // itself in between sent the waiting message, and this Stop then cut off its answer.
+  const own=_abortCtrl; if(own) own.abort();
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
   clearThinking(); settleLiveBody(); settleStaleTurnUI();
-  if(announce) addEnding({how:'stopped',text:'This reply was stopped.'}); finishTurn(false,refresh);
+  try{ await fetch('/api/abort',{method:'POST'}); }catch(e){}
+  _stopping=false;
+  if(_abortCtrl!==own) return;   // another chat was opened while the gateway answered
+  const undone=undoEmptyEdit();
+  if(announce&&!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
+  finishTurn(false,refresh&&!undone);
+  if(announce&&undone){ undone(); toast('Stopped. The old reply is still here.'); }
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
-  if(!input.value) input.value=display||'';
+  // What was typed since stays, below it: one of the two used to be dropped without a word.
+  input.value=[display||'',input.value].filter(t=>t.trim()).join('\n\n');
   const returning=(presentation.attachments||[]).filter(a=>a.path).map(a=>({...a,pending:false,error:null}));
   const existing=new Set(_attachments.map(a=>a.path).filter(Boolean));
   _attachments=[...returning.filter(a=>!existing.has(a.path)),..._attachments];
-  renderAttachments(); autoGrow(); syncComposerState();
+  renderAttachments(); autoGrow(); syncComposerState(); saveDraft();
 }
 function removeOptimisticTurn(row){
   if(row&&row.isConnected) row.remove();
   _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
+  if(!_userMsgIdx) _draftKey='new';
+}
+// The command a message is, or ''. "/etc/hosts explained" and "/home is full" are messages; they
+// were answered with "Unknown command" and their text was gone. One unknown word on its own is
+// more likely a slip, and the gateway says so.
+function commandIn(text){
+  const m=/^\/([a-z?]+)(?=\s|$)/i.exec(text); if(!m) return '';
+  const name=m[1].toLowerCase();
+  return m[0]===text.trim()||name==='?'||(state.commands||[]).some(c=>c.name===name)?name:'';
 }
 async function send(text,presentation={}){
   if(state.busy||!state.bootReady) return;
   // Slash commands → /api/cmd instead of /api/chat
-  if(text.startsWith('/')){
+  const cmd=commandIn(text);
+  if(cmd==='clear'&&!presentation.sure&&getThread().querySelector('.msg-row')){
+    showConfirm('Every message in this chat will be removed.',()=>send(text,{...presentation,sure:true}),{title:'Clear this chat?',ok:'Clear'});
+    return;
+  }
+  if(cmd){
     const parts=text.split(/\s+/);
-    const cmd=parts[0].slice(1);
     // Without a name it printed the model's tag into the chat; the menu shows it and can change it.
     if(/^models?$/.test(cmd)&&!parts[1]){ toggleModelMenuSoon(); return; }
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
-    setBusy(true);
+    setBusy(true); _abortCtrl=new AbortController();
+    let done=false;
     try{
-      const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2})});
+      const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2}),signal:_abortCtrl.signal});
       const d=await r.json();
       if(!r.ok||d.error) throw new Error(d.error||('Command failed ('+r.status+').'));
       if(d.current){ if(d.current.error) throw new Error(d.current.error); setCurrent(d.current); }
@@ -4380,34 +4553,45 @@ async function send(text,presentation={}){
       if(d.ok && d.action && d.action.type==='retry'){
         clearThinking(); setBusy(false);
         const rows=[...getThread().querySelectorAll('.msg-row.user')];
-        const idx=Number(d.action.index), row=rows[idx];
-        if(!Number.isInteger(idx)||!row){ addNote('Nothing to retry in this chat.',true); return; }
+        const idx=rows.length-1, row=rows[idx];
+        if(!row){ addNote('Nothing to retry in this chat.',true); return; }
+        row._id=d.action.id||row._id;
         streamEdit(idx,String(d.action.message||''));
         return;
       }
-      addNote(d.text||'Done',!d.ok); refreshContextMeter();
-    }catch(e){ restoreComposerDraft(text,presentation); addNote('Command failed: '+(e.message||e),true); }
-    clearThinking(); setBusy(false);
+      // What a command changes (effort, the model, a name) also shows elsewhere on the page.
+      if(d.ok) mbRefreshSettings(); else restoreComposerDraft(text,presentation);
+      // Columns are lined up with spaces, for the terminal's fixed-width letters.
+      addNote(String(d.text||'Done').replace(/(\S) {2,}/g,'$1\t'),!d.ok); done=true;
+    }catch(e){
+      if(e&&e.name==='AbortError') return;   // stopped: the page has already moved on
+      restoreComposerDraft(text,presentation); addNote('Command failed: '+(e.message||e),true);
+    }
+    clearThinking(); finishTurn(done);
     return;
   }
   if(log.querySelector('.j-empty')) clearLog();
+  offerOtherVersion(null);
   const optimistic=addUser(text,presentation);
-  resetLive();
+  // The first message gives a chat its id. What is typed from here on is filed under it: under
+  // "new" it came back in the next new chat.
+  if(_draftKey==='new') _draftKey=state.currentId;
+  resetLive(); live.userRow=optimistic;
   showThinking(); setBusy(true); compactOrb(true);
   _abortCtrl=new AbortController();
   let res;
   try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text}),signal:_abortCtrl.signal}); }
   catch(e){
-    if(e.name==='AbortError'){if(state.busy)finishTurn(false);return;}
+    if(e.name==='AbortError') return;   // Stop and leaving the chat tidy up themselves
     setConnectionState('offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    addNote('The local gateway could not be reached. Your draft was restored.',true); finishTurn(false); return;
+    addNote('Cagentic isn\u2019t responding. Your draft was restored.',true); finishTurn(false); return;
   }
   if(!res||!res.ok||!res.body){
     let detail='';
     if(res&&!res.ok) try{ detail=String((await res.json()).error||''); }catch(e){}
     const conflict=!!res&&res.status===409;
     setConnectionState(conflict?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    addNote(conflict?(detail||'The previous response is still finishing.')+' Your message was not sent and your draft was restored.':'The request could not be completed'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
+    if(!res||res.status!==403) addNote(conflict?(detail||'The previous response is still finishing.')+' Your message was not sent and your draft was restored.':'Your message could not be sent'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
   }
   setConnectionState('online');
   try{
@@ -4421,10 +4605,10 @@ async function send(text,presentation={}){
     }
     if(state.busy) finishTurn(true);
   }catch(e){
-    if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false); return; }
+    if(e&&e.name==='AbortError') return;
     setConnectionState('offline'); settleLiveBody(); clearThinking();
     if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The window lost touch with Cagentic, so this reply was stopped.');
+    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
   }
 }
 
@@ -4453,12 +4637,12 @@ function renderAttachments(){
     chip.className='attach-chip'+(a.pending?' pending':'')+(a.error?' failed':'');
     const thumb=a.thumb?'<img class="ac-thumb" src="'+esc(a.thumb)+'" alt="">':_attachIcon(a.kind);
     chip.innerHTML=thumb+'<span class="ac-name">'+esc(a.name)+'</span>'+
-      '<span class="ac-meta">'+(a.error?esc(a.error):(a.pending?'uploading…':fmtBytes(a.size)))+'</span>'+
+      '<span class="ac-meta">'+(a.error?esc(a.error):(a.pending?'adding…':fmtBytes(a.size)))+'</span>'+
       '<button class="ac-x" title="Remove" aria-label="Remove attachment"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    chip.querySelector('.ac-x').onclick=()=>{ _attachments=_attachments.filter(x=>x!==a); renderAttachments(); };
+    chip.querySelector('.ac-x').onclick=()=>{ a.removed=true; _attachments=_attachments.filter(x=>x!==a); renderAttachments(); input.focus({preventScroll:true}); };
     bar.appendChild(chip);
   });
-  syncComposerState();
+  syncComposerState(); scheduleDraftSave();
 }
 function _readAsBase64(file){
   return new Promise((resolve,reject)=>{
@@ -4469,35 +4653,45 @@ function _readAsBase64(file){
   });
 }
 async function addFiles(files){
-  for(const file of Array.from(files||[])){
-    if(file.size>MAX_ATTACH_BYTES){
-      addNote(file.name+' is larger than '+fmtBytes(MAX_ATTACH_BYTES)+' — not attached.',true);
-      continue;
-    }
-    const entry={name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
-    if(/^image\//.test(file.type)){
+  // Every file at once: they appeared one by one, each after the one before it had been read.
+  const home=_draftKey, added=Array.from(files||[]).map(file=>{
+    const entry={file,name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
+    if(file.size>MAX_ATTACH_BYTES){ entry.pending=false; entry.error='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.'; }
+    else if(/^image\//.test(file.type)){
       entry.kind='image';
       try{ entry.thumb=URL.createObjectURL(file); }catch(e){}
     }
-    _attachments.push(entry); renderAttachments();
+    return entry;
+  });
+  _attachments.push(...added); renderAttachments();
+  for(const entry of added){
+    if(entry.error||entry.removed) continue;
     try{
-      const data=await _readAsBase64(file);
-      const r=await api('/api/upload',{name:file.name,data});
-      if(r&&r.ok){ entry.path=r.path; entry.kind=r.kind||entry.kind; entry.size=r.size; entry.pending=false; }
-      else { entry.pending=false; entry.error=(r&&r.error)||'upload failed'; }
-    }catch(e){ entry.pending=false; entry.error='upload failed'; }
+      const data=await _readAsBase64(entry.file);
+      const r=await api('/api/upload',{name:entry.name,data});
+      Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
+      if(_draftKey!==home){ if(!entry.removed) addToDraft(home,entry); continue; }
+      if(r.unseen&&_attachments.includes(entry)) toast('This model can\u2019t see pictures. Choose one with vision before you send it.',true);
+    }catch(e){
+      // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
+      entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'This file could not be added. Try again.';
+    }
     renderAttachments();
   }
 }
 // Turn ready attachments into @path mentions appended to the outgoing message.
 function consumeAttachments(text){
   const ready=_attachments.filter(a=>a.path&&!a.error);
-  if(!ready.length) return {message:text,attachments:[]};
-  // Quote paths containing spaces so the mention regex takes the whole path.
-  const mentions=ready.map(a=>a.path.includes(' ')?'@"'+a.path+'"':'@'+a.path).join(' ');
-  const attachments=ready.map(a=>({name:a.name,path:a.path,size:a.size,kind:a.kind}));
-  _attachments=[]; renderAttachments();
-  return {message:text?text+'\n\n'+mentions:mentions,attachments};
+  if(!ready.length&&!text) return {message:'',attachments:[]};
+  const attachments=ready.map(a=>({name:a.name,path:a.path,size:a.size,kind:a.kind,chars:a.chars}));
+  ready.forEach(a=>{ if(a.thumb) _pictures.set(a.path,a.thumb); });
+  if(_attachments.length){ _attachments=[]; renderAttachments(); }
+  return {message:withMentions(text,attachments),attachments};
+}
+function withMentions(text,attachments){
+  // Quoted unless it is plain, so the mention regex takes the whole path.
+  const mentions=attachments.map(a=>/^[~\w./\\-]+$/.test(a.path)?'@'+a.path:'@"'+a.path+'"').join(' ');
+  return [text,mentions].filter(Boolean).join('\n\n');
 }
 $('#attachBtn').onclick=()=>$('#fileInput').click();
 $('#fileInput').addEventListener('change',e=>{
@@ -4522,7 +4716,10 @@ window.addEventListener('dragleave',e=>{ if(--_dragDepth<=0){ _dragDepth=0; drop
 window.addEventListener('drop',e=>{
   if(!e.dataTransfer||!e.dataTransfer.files.length) return;
   e.preventDefault(); _dragDepth=0; dropOverlay.classList.add('hidden');
-  addFiles(e.dataTransfer.files);
+  // A folder looks like a file until it is read, and then it only says "failed".
+  const folders=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(x=>x&&x.isDirectory).map(x=>x.name);
+  if(folders.length) toast('Folders can\u2019t be added. Open \u201c'+folders[0]+'\u201d and add the files you need.',true);
+  addFiles([...e.dataTransfer.files].filter(f=>!folders.includes(f.name)));
 });
 
 // ---- CHAT SEARCH ------------------------------------------------------------
@@ -4644,44 +4841,47 @@ function renderQueue(){
   }).join('');
 }
 function fromComposer(){
-  const typed=input.value.trim(), outgoing=consumeAttachments(typed);
+  const typed=input.value.trim();
+  // Files wait for a message: a command has no use for them.
+  const outgoing=commandIn(typed)?{message:typed,attachments:[]}:consumeAttachments(typed);
   if(!outgoing.message) return null;
+  dropDictation();
   input.value=''; autoGrow(); syncComposerState(); saveDraft();
   return {message:outgoing.message,presentation:{displayText:typed,attachments:outgoing.attachments}};
 }
-function queueMessage(){
-  if(input.value.trim().startsWith('/')) return false;
-  const q=fromComposer(); if(!q) return false;
-  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null; renderQueue(); syncHint();
+function enqueue(q){
+  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null;
+  saveDraft(); renderQueue(); syncHint();
   const status=$('#responseStatus'); if(status) status.textContent='Message queued. '+$('#queueHead').textContent+'.';
+}
+function queueMessage(){
+  if(commandIn(input.value.trim())) return false;
+  const q=fromComposer(); if(!q) return false;
+  enqueue(q);
   return true;
 }
 // The next message to send or, after a stop or a failure (`restore`), the first one back in the box.
 function unqueue(restore){
   if(!_queue.length||(restore&&(input.value.trim()||_attachments.length))){ renderQueue(); return null; }
-  const q=_queue.shift(); if(_queueAt) _queueAt--; renderQueue(); syncHint();
-  if(restore){ restoreComposerDraft(q.message,q.presentation); saveDraft(); }
+  const q=_queue.shift(); if(_queueAt) _queueAt--;
+  if(restore) restoreComposerDraft(q.message,q.presentation); else saveDraft();
+  renderQueue(); syncHint();
   return q;
-}
-// Leaving a chat turns what was waiting into its draft: sending it later would send it to the chat
-// that is open by then.
-function stashQueue(){
-  if(!_queue.length) return;
-  const waiting=_queue.map(q=>q.presentation.displayText).filter(Boolean); _queue=[];
-  input.value=[...waiting,input.value.trim()].filter(Boolean).join('\n\n'); renderQueue();
 }
 $('#queueList').addEventListener('click',e=>{
   const edit=e.target.closest('[data-q-edit]'), drop=e.target.closest('[data-q-drop]'); if(!edit&&!drop) return;
   const i=+(edit||drop).dataset[edit?'qEdit':'qDrop'];
   if(drop){
-    const [q]=_queue.splice(i,1); renderQueue(); syncHint(); input.focus();
-    toast('Message removed',false,{label:'Undo',run:()=>{ _queue.splice(Math.min(i,_queue.length),0,q); renderQueue(); syncHint(); }});
+    const [q]=_queue.splice(i,1), changed=()=>{ saveDraft(); renderQueue(); syncHint(); };
+    changed(); input.focus();
+    const chat=_draftKey;
+    toast('Message removed',false,{label:'Undo',run:()=>{ if(_draftKey!==chat) return; _queue.splice(Math.min(i,_queue.length),0,q); changed(); }});
     return;
   }
   // Whatever is in the box takes the place of the one being edited, so neither is lost.
   const mine=fromComposer(), [q]=_queue.splice(i,1,...(mine?[mine]:[]));
   _queueAt=mine?null:i;
-  restoreComposerDraft(q.message,q.presentation); saveDraft(); renderQueue(); syncHint();
+  restoreComposerDraft(q.message,q.presentation); renderQueue(); syncHint();
   input.focus(); input.setSelectionRange(input.value.length,input.value.length);
 });
 // The one line under the composer: which key sends, or what Enter does right now.
@@ -4693,10 +4893,25 @@ function syncHint(){
   else if(document.activeElement===input&&!input.value) text=key+' to send \u00b7 '+other+' for a new line';
   el.textContent=text; el.classList.toggle('show',!!text);
 }
-function submit(){
+// A paste many times longer than the model can read went out without a word, and the answer was
+// about what was left of it. Four characters to a token is close enough to tell.
+async function tooLong(chars){
+  let d; try{ d=await api('/api/context'); }catch(e){ return ''; }
+  const parts=d.parts||{}, room=(d.limit||0)-(parts.instructions||0)-(parts.tools||0), size=Math.round(chars/4);
+  if(room<=0||size<room*.9) return '';
+  return 'It is about '+fmtTokens(size)+' tokens long and the model has room for '+fmtTokens(room)+', so it would miss part of it. Shorten it, or '+
+    (d.adjustable?'raise the context length in Settings > Tuning.':'choose a model with a longer context.');
+}
+function submit(checked){
   if(!state.bootReady) return;
-  // Enter went ahead without a file that was still uploading.
-  if(_attachments.some(a=>a.pending)){ toast('One moment, the file is still uploading'); return; }
+  if(_attachments.some(a=>a.pending)){ toast('Your file is still being added. Send again in a moment.'); return; }
+  const chars=input.value.length+_attachments.reduce((n,a)=>n+(a.chars||0),0);
+  if(checked!==true&&chars>8000){
+    tooLong(chars).then(why=>{
+      if(why) showConfirm(why,()=>submit(true),{title:'This is too long for the model',ok:'Send anyway',danger:false}); else submit(true);
+    });
+    return;
+  }
   if(state.busy){
     if(!queueMessage()){
       // Nothing to queue (empty, or a command that can't wait): draw the eye to
@@ -4705,7 +4920,7 @@ function submit(){
     }
     return;
   }
-  if(!state.settings.model&&!input.value.trim().startsWith('/')){
+  if(!state.settings.model&&!commandIn(input.value.trim())){
     // One is on its way: the message waits for it. Otherwise, the way to one.
     if(mb.pulls.some(p=>p.state==='running')){ queueMessage(); return; }
     const get=$('#firstModel button'); if(get) get.focus(); else toggleModelMenuSoon();
@@ -4716,12 +4931,12 @@ function submit(){
 input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); warmModel(); });
 input.addEventListener('focus',()=>syncHint());
 input.addEventListener('blur',()=>syncHint());
-input.addEventListener('keydown', e=>{
-  if(e.key!=='Enter'||e.isComposing) return;
-  // Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
-  const sends=prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey;
-  if(sends){ e.preventDefault(); submit(); }
-});
+// Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
+// Enter that picks a word in an input method (Japanese, Chinese, an accent) never sends.
+function sendsMessage(e){
+  return e.key==='Enter'&&!e.isComposing&&(prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey);
+}
+input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); submit(); } });
 // Up in an empty composer edits your last message, as in the other chat apps.
 input.addEventListener('keydown',e=>{
   if(e.key!=='ArrowUp'||input.value||state.busy||e.isComposing) return;
@@ -4734,8 +4949,10 @@ function copyLastReply(){
   const btn=last&&last.querySelector('.msg-actions.reply [data-act="copy"]');
   if(btn){ btn.click(); toast('Reply copied'); } else toast('There is no reply to copy yet.',true);
 }
-sendBtn.onclick=submit;
-$('#stopBtn').onclick=abortGeneration;
+// Back to the box: Send hides while a reply is written, and what was typed next went nowhere.
+sendBtn.onclick=()=>{ submit(); if(!_visibleDialog()) input.focus({preventScroll:true}); };
+// Stop takes the place of Send, so a double click on Send stopped the reply it had just asked for.
+$('#stopBtn').onclick=e=>{ if(e.detail<2) abortGeneration(); };
 $('#micBtn').onclick=toggleMic;
 $('#logsBtn').onclick=toggleSessions;
 $('#newMissionBtn').onclick=newChat;
@@ -4803,6 +5020,7 @@ $('#backdrop').onclick=()=>{closeSessions();};
 $('#closeSettings').onclick=closeSettings;
 $('#settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal')closeSettings();});
 document.addEventListener('keydown',e=>{
+  if(e.isComposing) return;   // Esc drops the word an input method is offering, not the reply
   // Dialogs own the keyboard while open; global chat shortcuts must not
   // create a conversation or open another surface behind the modal.
   if(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open')) return;

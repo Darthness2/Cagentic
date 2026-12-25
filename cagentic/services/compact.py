@@ -209,11 +209,14 @@ def view(messages: list[dict]) -> list[dict]:
 
 
 def is_turn_start(m: dict) -> bool:
-    """Whether a person wrote this message, rather than the app for the model."""
+    """Whether a person wrote this message, rather than the app for the model.
+
+    One with an `_id` was sent by a person, whatever it begins with.
+    """
     if m.get("role") != "user":
         return False
     content = str(m.get("content") or "").strip()
-    return bool(content) and not _APP_WRITTEN_RX.match(content)
+    return bool(content) and (bool(m.get("_id")) or not _APP_WRITTEN_RX.match(content))
 
 
 def summarised_turn(messages: list[dict]) -> int | None:

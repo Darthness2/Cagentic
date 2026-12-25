@@ -163,8 +163,9 @@ def test_a_stopped_reply_is_kept(gw) -> None:
 def test_the_chat_keeps_what_was_said_beside_a_reply_and_the_model_never_reads_it(gw) -> None:
     # A note was drawn from the stream and lived only in the open page, so a chat opened again
     # had lost it.
-    def fake_submit(message, display_prompt=None):
+    def fake_submit(message, display_prompt=None, page_context=""):
         gw.engine.messages.append({"role": "user", "content": message})
+        yield Message("info", {"text": "attached 1 file to this turn", "topic": "attached"})
         yield Message("delta", {"text": "Whole"})
         yield Message("warn", {"text": "said while the reply was arriving"})
         gw.engine.messages.append({"role": "assistant", "content": "Whole", "thinking_ms": 1200})
@@ -211,7 +212,7 @@ def test_a_reply_stopped_after_a_tool_ran_keeps_its_last_words(gw) -> None:
 def test_a_file_keeps_its_name_when_the_chat_is_opened_again(gw) -> None:
     # The name on disk is made safe: "Ödev taslağı.txt" came back as "_dev_tasla__.txt".
     saved, _status = gw.save_upload("Ödev taslağı.txt", "aGk=")
-    gw.engine.messages.append({"role": "user", "content": f"look @{saved['path']}"})
+    gw.engine.messages.append({"role": "user", "content": f'look @"{saved["path"]}"'})
     (shown,) = gw.render_messages(gw.engine.messages)
     assert [(a["name"], a["size"]) for a in shown["attachments"]] == [("Ödev taslağı.txt", 2)]
 
@@ -272,7 +273,7 @@ def test_stop_settles_the_live_reply_and_escape_closes_dialogs_first() -> None:
     assert "settleLiveBody();" in stop
     # The line is the one that is saved, so it reads the same after a reload.
     assert STOPPED["text"] in stop
-    keys = _JS[_JS.index("if(e.key==='Escape'){") :]
+    keys = _JS[_JS.index("// Whatever is open on top closes first.") :]
     keys = keys[: keys.index("// ---- SETTINGS")]
     # Stop is the last resort, after every dialog and menu has had its turn.
     assert keys.index("closeSettings()") < keys.index("abortGeneration()")

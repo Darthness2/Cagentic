@@ -72,7 +72,7 @@ def test_user_facing_messages_hide_internal_upload_paths() -> None:
     assert "user-attachment-name" in _JS
     assert "displayText" in _JS
     assert "r._attachments=parsed.attachments" in _JS
-    assert "newRaw=mentions?newText" in _JS
+    assert "newRaw=withMentions(newText," in _JS
 
 
 def test_streams_require_a_terminal_event_and_keep_handler_failures_visible() -> None:

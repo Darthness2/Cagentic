@@ -406,7 +406,8 @@ def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) ->
 _BOX = r"""
 let _queue=[], _queueAt=null, _attachments=[];
 const state={busy:true}, input={value:''};
-const $=()=>null, renderQueue=()=>{}, syncHint=()=>{}, saveDraft=()=>{}, autoGrow=()=>{}, syncComposerState=()=>{};
+const $=id=>id==='#queueHead'?{textContent:''}:null, renderQueue=()=>{}, syncHint=()=>{}, saveDraft=()=>{}, autoGrow=()=>{};
+const syncComposerState=()=>{}, dropDictation=()=>{};
 const consumeAttachments=text=>({message:text,attachments:[]});
 const restoreComposerDraft=(text,p)=>{ input.value=p.displayText; };
 const type=text=>{ input.value=text; return queueMessage(); };
@@ -419,8 +420,9 @@ def _box(expr: str):
         f"(()=>{{ {expr} }})()",
         "fromComposer",
         "queueMessage",
+        "enqueue",
+        "commandIn",
         "unqueue",
-        "stashQueue",
         before=_BOX,
     )
 
@@ -453,13 +455,6 @@ def test_a_waiting_message_is_never_lost() -> None:
     ) == [
         "half",
         ["one"],
-    ]
-    # Leaving the chat keeps them as its draft; sent later they would land in another chat.
-    assert _box(
-        "type('one'); type('two'); input.value='half'; stashQueue(); return [input.value, waiting()]"
-    ) == [
-        "one\n\ntwo\n\nhalf",
-        [],
     ]
 
 
