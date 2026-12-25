@@ -2761,7 +2761,7 @@ def _run_runtime(args: RuntimeOptions) -> int:
             return
         _remember_tools_unsupported(cfg, _a.state.active_model_spec or _a.model)
         try:
-            config.save(cfg)
+            _save_settings(cfg, "models")
         except (OSError, TypeError, ValueError) as exc:
             ui.warn(f"could not save model capability: {exc}")
 
