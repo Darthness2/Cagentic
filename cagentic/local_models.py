@@ -403,6 +403,20 @@ class Downloads(model_hub.PullManager):
         if state != "error" or not self._hand_to_ollama(run):
             super()._end(run, state, problem, detail)
 
+    def recall(self) -> None:
+        super().recall()
+        noted = magnitude.engine.unfinished()
+        with self._lock:
+            for entry in self._pulls.values():
+                if entry["interrupted"] and bare(entry["model"]) in noted:
+                    entry["error"] += " What had arrived is being removed."
+
+    def clear_interrupted(self) -> int:
+        gone = magnitude.engine.clean_up()
+        for model in gone:
+            self._cleared(model_hub.pull_key(PREFIX + model), True)
+        return len(gone)
+
     def _hand_to_ollama(self, run: model_hub._Run) -> bool:
         label = self._look_up(run).get("label")
         if run.model not in self.refused or run.cancel.is_set() or self._fallback is None:

@@ -43,6 +43,14 @@ def _folder(repo: str) -> str:
     return f"models--{repo.replace('/', '--')}".lower()
 
 
+def is_here(hub: Path, model: str) -> bool:
+    """Whether *model* is installed. It gets its name in `snapshots` once every file is here."""
+    repo = repository(model)
+    name = model.removeprefix(f"hf:{repo}/")
+    folders = [f for f in hub.glob("models--*") if f.name.lower() == _folder(repo)]
+    return bool(repo) and any((s / name).is_file() for f in folders for s in f.glob("snapshots/*"))
+
+
 def _leftovers(folder: Path, since: float) -> list[Path]:
     """The files of a repository that no installed model is made of."""
     blobs = [b for b in (folder / "blobs").glob("*") if _BLOB.fullmatch(b.name)]

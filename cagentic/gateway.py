@@ -809,9 +809,6 @@ class Gateway:
         self._thread.start()
         self.proactive_monitor.start()
         self._start_backups()
-        threading.Thread(
-            target=magnitude.engine.clean_up, name="cagentic-magnitude", daemon=True
-        ).start()
         self._start_advertising()
         return True
 
@@ -2655,10 +2652,11 @@ class Gateway:
         def run() -> None:
             while not stop.is_set():
                 _storage.maybe_backup()
-                try:
-                    self.pulls.clear_interrupted()
-                except Exception:
-                    _log.warning("clearing unfinished downloads failed", exc_info=True)
+                for pulls in (self.pulls, self.big_pulls):
+                    try:
+                        pulls.clear_interrupted()
+                    except Exception:
+                        _log.warning("clearing unfinished downloads failed", exc_info=True)
                 stop.wait(self.BACKUP_CHECK_SECONDS)
 
         threading.Thread(target=run, name="cagentic-backup", daemon=True).start()

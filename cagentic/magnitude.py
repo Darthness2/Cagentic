@@ -121,6 +121,11 @@ def _home() -> Path:
     return Path.home() / ".magnitude"
 
 
+def _hub() -> Path:
+    """Its folder of models from Hugging Face. There is no setting for another one."""
+    return _home() / "models" / "hub"
+
+
 def base_url() -> str:
     """Where Magnitude answers, read the way Magnitude itself decides its port."""
     port: Any = os.environ.get("MAGNITUDE_PORT")
@@ -616,7 +621,7 @@ class Engine:
 
     # -- stopped downloads ----------------------------------------------------
 
-    def _unfinished(self) -> dict[str, float]:
+    def unfinished(self) -> dict[str, float]:
         """The downloads of ours that aren't known to be over, and when each began."""
         saved = storage.get(_NAMESPACE, "unfinished") or {}
         return saved if isinstance(saved, dict) else {str(m): 0.0 for m in saved}
@@ -625,7 +630,7 @@ class Engine:
         """A download of ours begins. Written down until it is over, however it ends."""
         with self._lock:
             self._live.add(model)
-            noted = self._unfinished()
+            noted = self.unfinished()
             if model not in noted:
                 storage.put(_NAMESPACE, "unfinished", {**noted, model: time.time()})
 
@@ -633,7 +638,7 @@ class Engine:
         """It is over: installed, or deleted without a trace."""
         with self._lock:
             self._live.discard(model)
-            noted = self._unfinished()
+            noted = self.unfinished()
             if noted.pop(model, None) is not None:
                 storage.put(_NAMESPACE, "unfinished", noted)
 
@@ -676,8 +681,7 @@ class Engine:
         return gone
 
     def _clear(self, model: str, busy: Collection[str]) -> bool:
-        since = self._unfinished().get(model) or 0.0
-        return magnitude_files.clear(_home() / "models" / "hub", model, busy, since)
+        return magnitude_files.clear(_hub(), model, busy, self.unfinished().get(model) or 0.0)
 
     def _settled(self) -> list[dict]:
         """Its models, once it has read what it was downloading: that takes a moment at a start."""
@@ -688,28 +692,37 @@ class Engine:
             time.sleep(0.5)
         return [simplify(m) for m in listed.get("models") or []]
 
-    def _discard_cut_off(self, but: str = "") -> None:
+    def _discard_cut_off(self, but: str = "") -> list[str]:
         """Downloads that a quit, a crash or a power loss cut off: Magnitude, which has just
-        started, is going on with them now. Those of this process are none of them."""
-        for model in self._unfinished():
+        started, is going on with them now. Those of this process are none of them. Returns those
+        that are gone."""
+        gone = []
+        for model in self.unfinished():
             if model not in self._live and model != but:
                 try:
-                    self._discard(model)
+                    if self._discard(model) and not magnitude_files.is_here(_hub(), model):
+                        gone.append(model)
                 except MagnitudeError:
                     _log.warning("could not clean up the download of %s", model, exc_info=True)
+        return gone
 
-    def clean_up(self) -> None:
+    def clean_up(self) -> list[str]:
         """When the app opens: delete what downloads cut off by a crash or a power loss left.
+        Returns those that are gone.
 
         Magnitude isn't started for it. It keeps a list of what it was asked for, so they stay
         noted until it runs again (`_discard_cut_off`).
         """
         if alive(base_url()):
-            self._discard_cut_off()
-            return
+            return self._discard_cut_off()
+        gone = []
         busy = {magnitude_files.repository(m) for m in self._live}
-        for model in set(self._unfinished()) - self._live:
-            self._clear(model, busy)
+        for model in set(self.unfinished()) - self._live:
+            if magnitude_files.is_here(_hub(), model):
+                self.forget(model)  # it was through, and only that wasn't written down any more
+            elif self._clear(model, busy):
+                gone.append(model)
+        return gone
 
     def follow(self, model: str) -> dict | None:
         """One look at a download of ours; None once Magnitude no longer lists it.
@@ -786,7 +799,7 @@ class Engine:
         if listed.get("initializing") is not True:
             self._remember(rows)
         # A finished download is no longer one to clean up, whoever was watching it.
-        for model in {m["id"] for m in rows if m["state"] in HAVE}.intersection(self._unfinished()):
+        for model in {m["id"] for m in rows if m["state"] in HAVE}.intersection(self.unfinished()):
             self.forget(model)
         return rows
 

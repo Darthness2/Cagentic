@@ -81,6 +81,13 @@ class Engine:
     def note(self, model):
         self.noted.add(model)
 
+    def unfinished(self):
+        return {model: 0.0 for model in self.noted}
+
+    def clean_up(self):
+        self.thrown_away += self.noted
+        return list(self.noted)
+
     def finished(self, model):
         self.noted.discard(model)
 
@@ -504,7 +511,26 @@ def test_quitting_ends_a_big_download_and_the_next_start_says_so(gateway, engine
     later.recall()
     (left,) = later.list()
     assert (left["model"], left["label"], left["state"]) == (BIG, "Qwen4", "error")
-    assert left["interrupted"] and left["error"].startswith("This download didn't finish, because")
+    assert left["interrupted"] and left["error"] == (
+        "This download didn't finish, because Cagentic was closed. What had arrived was removed, "
+        "so a retry starts over."
+    )
+
+
+def test_after_a_crash_the_row_says_when_the_half_model_is_gone(engine):
+    records = pull_records.Records("Cagentic", table="magnitude_downloads")
+    records.begin(model_hub.pull_key(BIG), BIG, "Qwen4")
+    engine.note(BIG_ID)
+    for sign in pull_records._signs.values():
+        sign.close()
+    pull_records._signs.clear()
+    later = local_models.Downloads(closes="Cagentic")
+    later.recall()
+    assert later.list()[0]["error"].endswith("What had arrived is being removed.")
+    later.clear_interrupted()
+    assert later.list()[0]["error"].endswith(
+        "What had arrived was removed, so a retry starts over."
+    )
 
 
 def test_a_model_magnitude_refuses_goes_to_ollama_if_it_can_run_there(gateway, engine, monkeypatch):
