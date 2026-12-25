@@ -59,7 +59,6 @@ from . import (
 )
 from . import config as _config
 from . import learn as _learn
-from .engine import process_user_input
 from .ollama_client import can_chat
 from .providers import (
     MissingKeyError,
@@ -303,7 +302,7 @@ class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
 
-from .engine import _PLAN_RX, _extract_plan, normalize_messages_for_api
+from .engine import _calls_of, _extract_plan, normalize_messages_for_api, without_plans
 
 _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 
@@ -372,53 +371,12 @@ def _exported(message: dict) -> str:
     if message.get("role") == "user":
         return str(message.get("content") or "")
     if message.get("role") == "assistant":
-        return reasoning.answer_of(str(message.get("content") or ""))
+        return reasoning.answer_of(str(message.get("_shown", message.get("content")) or ""))
     return ""
 
 
-class _PartialReply:
-    """What has reached the screen of a reply that the engine has not recorded yet.
-
-    The engine appends a reply only once its stream completes, so a stopped turn left the user's
-    message with nothing after it: the half-written answer vanished on reload, and the next
-    message sat directly after the first, where context collapse merged the two into one bubble.
-    """
-
-    def __init__(self) -> None:
-        self._forget()
-
-    def _forget(self) -> None:
-        self._thinking = self._answer = ""
-        self._clock = reasoning.Clock()
-
-    def note(self, event) -> None:
-        text = str(event.data.get("text") or "")
-        if event.kind == "delta":
-            self._answer += text
-            self._clock.note(reasoning.TEXT)
-        elif event.kind == "thinking" and event.data.get("delta"):
-            self._thinking += text
-            if event.data.get("reclaim"):
-                self._answer = ""
-            self._clock.note(reasoning.RECLAIM if event.data.get("reclaim") else reasoning.THINKING)
-        elif event.kind in ("assistant", "tool_call", "context", "done"):
-            self._forget()  # the engine has recorded it itself, or starts the next step
-
-    def keep(self, messages: list[dict]) -> None:
-        """Add it to a stopped chat. Only when the user's message is still the last one: a turn
-        stopped between a tool call and its result must keep the engine's own pairing."""
-        thinking, answer = self._thinking.strip(), self._answer.strip()
-        if not (thinking or answer) or not messages or messages[-1].get("role") != "user":
-            return
-        message: dict[str, Any] = {"role": "assistant", "content": answer}
-        if thinking:
-            message["thinking"] = thinking
-            message["thinking_ms"] = max(1, self._clock.stop())
-        messages.append(message)
-
-
 def _clean(text: str) -> str:
-    text = _PLAN_RX.sub("", reasoning.answer_of(text))
+    text = without_plans(reasoning.answer_of(text))
     text = _STEP_RX.sub("", text)
     return text.strip()
 
@@ -1263,6 +1221,7 @@ class Gateway:
         # Unblock a pending permission wait too, or the lock acquisition
         # below would time out against its 300s wait.
         self.deliver_permission("no")
+        self.deliver_answer("ERROR: not answered, because the reply was stopped.")
         got = self._turn_lock.acquire(timeout=timeout)
         if got:
             # We own the lock now, so the turn is finished; clear the flag so
@@ -1363,12 +1322,12 @@ class Gateway:
                 if i in visible_users:
                     out.append({"role": "user", "content": _display_user_content(m)})
             elif role == "assistant":
-                tool_calls = m.get("tool_calls") or []
+                tool_calls = _calls_of(m)
                 tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]
                 thinking, content = reasoning.split(content, m.get("thinking") or "")
                 plan, _without_plan = _extract_plan(content)
-                cleaned = _clean(content)
-                if cleaned or tools or thinking or plan:
+                cleaned = _clean(str(m.get("_shown", content)))
+                if cleaned or tools or thinking or plan or m.get("ending"):
                     msg = {
                         "role": "assistant",
                         "content": cleaned,
@@ -1382,6 +1341,9 @@ class Gateway:
                         msg["plan"] = plan
                     if m.get("stats"):
                         msg["stats"] = m["stats"]
+                    if m.get("ending"):
+                        # Why it ends there: stopped, failed or cut off (see `engine.STOPPED`).
+                        msg["ending"] = m["ending"]
                     if tool_calls:
                         # Rich per-call info (args summary + outcome) so
                         # clients can re-render tool chips after a reload.
@@ -2764,6 +2726,7 @@ class Gateway:
         # A turn blocked in a permission wait holds the turn lock for up to
         # 300s — answer "no" so it wakes up and winds down immediately.
         self.deliver_permission("no")
+        self.deliver_answer("ERROR: not answered, because the reply was stopped.")
 
     def update_settings(self, data: dict) -> dict:
         cfg = self.config
@@ -3789,10 +3752,8 @@ class Gateway:
         """One message and its reply, the same whichever way it was sent.
 
         *shown* is what the person typed; *message* can carry more, for the model. However this
-        ends, the message and what was written of the reply stay in the chat.
+        ends, the engine leaves the message and what was written of the reply in the chat.
         """
-        taken = completed = False
-        partial = _PartialReply()
         with self._stoppable(engine) as call:
             try:
                 if engine is self.engine:
@@ -3805,22 +3766,10 @@ class Gateway:
                     if nameless and not self._title_before_reply(
                         engine, session, shown, emit, call
                     ):
+                        engine.stopped_unanswered(message, shown)
                         return
                     for ev in engine.submit_message(message, display_prompt=shown):
-                        # The first event comes just before the message is in the chat.
-                        taken = taken or ev.kind != "user"
-                        if call.ended:
-                            # The engine clears its flag as it starts, which loses a Stop from
-                            # right before. And whatever it complains about now is only the
-                            # request we hung up on.
-                            engine._abort_turn = True
-                            if ev.kind in ("warn", "error", "assistant"):
-                                continue
-                        if ev.kind == "done":
-                            completed = True
-                        partial.note(ev)
                         emit(ev.kind, ev.data)
-                    taken = True
             except _ClientGone:
                 raise
             except Exception as e:
@@ -3829,25 +3778,7 @@ class Gateway:
                 # failure into an "error" event once hid a broken submit_message call
                 # signature behind a test that failed on a missing chat title instead.
                 _log.warning("gateway turn failed", exc_info=True)
-                emit("error", {"text": f"{type(e).__name__}: {e}"})
-            finally:
-                if not taken:
-                    self._keep_question(engine, message, shown)
-                if not completed:
-                    partial.keep(engine.messages)
-
-    @staticmethod
-    def _keep_question(engine, message: str, shown: str) -> None:
-        """Put the message in the chat when the turn ended before the engine did.
-
-        A Stop while the model is loading comes that early. What was typed is there after a reload
-        then, and can be edited and sent again like any other.
-        """
-        asked = process_user_input(message, engine.state.workspace, engine.state.home)
-        asked.pop("_attachment_count", None)
-        if str(asked.get("content") or "") != shown:
-            asked["_display_content"] = shown
-        engine.messages.append(asked)
+                emit("error", {"text": f"{type(e).__name__}: {e}", "code": "other"})
 
     def _session_actor(self, session_id: str) -> dict | None:
         """Build an isolated engine/runtime for a saved-session API actor."""

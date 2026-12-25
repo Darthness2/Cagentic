@@ -7,22 +7,22 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import re
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal
+from typing import Any, Callable, Generator, Iterator, Literal
 
-from . import hooks, reasoning, tuning, ui
+from . import hang_up, hooks, reasoning, tuning, ui
 from .background import BackgroundExecutor
 from .config import set_model_capability
 from .learn import Learner
 from .learn import enabled as learn_enabled
 from .ollama_client import (
-    ModelCrashError,
-    ModelLoadError,
     OllamaClient,
     OllamaError,
     ToolsUnsupportedError,
@@ -48,7 +48,7 @@ from .services.transcript import record as record_transcript
 from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import label_pair
-from .tools import ToolContext, all_tool_schemas, dispatch
+from .tools import TOOL_ALIASES, ToolContext, _all_tools, all_tool_schemas, dispatch
 
 _log = logging.getLogger(__name__)
 
@@ -156,10 +156,85 @@ _ANSWER_NUDGE = "You stopped before writing a reply. Write your reply to me now.
 _PLAN_NUDGE = "You wrote the plan and stopped. Carry it out now."
 NO_ANSWER = "The model stopped without writing an answer. Try again, or pick another model."
 
+_REPEATING = "the model keeps repeating the same step; asking it to try another way."
+
+# Why a reply ends where it does, when it didn't come to its own end. Saved on its last message
+# as `ending` and shown under it, so a stopped or failed reply looks the same in front of the
+# person and after they come back to it. Never sent to the model.
+STOPPED = {"how": "stopped", "text": "This reply was stopped."}
+CUT_OFF = {
+    "how": "cut",
+    "text": 'The connection closed before the reply was finished. Say "continue" to get the rest.',
+}
+
+
+def _failed(text: str, code: str = "other") -> dict:
+    return {"how": "failed", "text": text, "code": code}
+
+
+class _Stopped(Exception):
+    """The turn was asked to stop while it waited for the model."""
+
+
+@dataclass
+class _Reply:
+    """What one request to the model came to."""
+
+    message: dict
+    usage: dict
+    on_screen: bool = False  # shown piece by piece, so it isn't said again
+    thought_ms: int = 0
+    end: str = ""  # "length" when it ran into a limit, "cut" when the connection closed early
+
+
+def _reply_end(stop_reason: Any, truncated: Any) -> str:
+    if stop_reason in ("length", "max_tokens"):
+        return "length"
+    return "cut" if truncated else ""
+
+
+class _PartialReply:
+    """What has reached the screen of a reply that is not in the chat yet.
+
+    A reply is added to the chat once it is complete, so a stopped one left the user's message
+    with nothing after it: the half-written answer vanished on reload, and the next message sat
+    directly after the first, where context collapse merged the two into one bubble.
+    """
+
+    def __init__(self) -> None:
+        self.forget()
+
+    def forget(self) -> None:
+        self._thinking = self.answer = ""
+        self._clock = reasoning.Clock()
+
+    def note(self, event: Message) -> None:
+        text = str(event.data.get("text") or "")
+        if event.kind == "delta":
+            self.answer += text
+            self._clock.note(reasoning.TEXT)
+        elif event.kind == "plan":
+            # Shown as a plan, kept the way the model writes one.
+            self.answer += "<plan>" + "\n".join(event.data["steps"]) + "</plan>\n"
+        elif event.kind == "thinking":
+            self._thinking += text
+            if event.data.get("reclaim"):
+                self.answer = ""
+            self._clock.note(reasoning.RECLAIM if event.data.get("reclaim") else reasoning.THINKING)
+
+    def message(self) -> dict:
+        kept: dict[str, Any] = {"role": "assistant", "content": self.answer.strip()}
+        if self._thinking.strip():
+            kept["thinking"] = self._thinking.strip()
+            kept["thinking_ms"] = max(1, self._clock.stop())
+        return kept
+
+
 # Tools that only make sense when something renders their output.
 _PANEL_TOOLS = frozenset({"show_widget"})
 
-_TOOL_TAG_RX = re.compile(r"<tool>\s*(\{.*?\})\s*</tool>", re.DOTALL)
+# <tool_call> is what Qwen and Hermes models were trained to write.
+_TOOL_TAG_RX = re.compile(r"<(tool|tool_call)>\s*(\{.*?\})\s*</\1>", re.DOTALL)
 _PLAN_RX = re.compile(r"<plan>(.*?)</plan>", re.DOTALL | re.IGNORECASE)
 _FENCE_RX = re.compile(r"```(?:json|JSON)?\s*\n?(.*?)\n?\s*```", re.DOTALL)
 _DS_BAR = r"[｜|]"
@@ -171,6 +246,7 @@ _DEEPSEEK_CALL_RX = re.compile(
     rf".*?<{_DS_BAR}tool▁call▁end{_DS_BAR}>",
     re.DOTALL,
 )
+_DEEPSEEK_WRAP_RX = re.compile(rf"<{_DS_BAR}tool▁calls▁(?:begin|end){_DS_BAR}>")
 _DEEPSEEK_OUTPUTS_BLOCK_RX = re.compile(
     rf"<{_DS_BAR}tool▁outputs?▁begin{_DS_BAR}>.*?<{_DS_BAR}tool▁outputs?▁end{_DS_BAR}>",
     re.DOTALL,
@@ -192,70 +268,194 @@ def _looks_like_call(obj):
     return name, args
 
 
-def _try_bare_json(text: str):
+def _is_tool(name: str) -> bool:
+    return name in (known := _all_tools()) or TOOL_ALIASES.get(name.lower()) in known
+
+
+def _json_calls(content: str) -> Iterator[tuple[str, dict, int, int]]:
+    """Every JSON object in an answer, fenced ones first, that calls one of our tools by name.
+
+    An object with a name is not a call: {"name": "Ada", "age": 36} was run, and the person who
+    had asked for an example got "unknown tool 'Ada'" instead.
+    """
     decoder = json.JSONDecoder()
-    for i, ch in enumerate(text):
-        if ch != "{":
-            continue
+    fenced = [(m.start(1), m.end(1), m.start(), m.end()) for m in _FENCE_RX.finditer(content)]
+    bare = ((m.start(), 0, m.start(), 0) for m in re.finditer("{", content))
+    for at, limit, start, end in (*fenced, *bare):
         try:
-            obj, end = decoder.raw_decode(text[i:])
-        except (json.JSONDecodeError, ValueError):
-            continue
-        call = _looks_like_call(obj)
-        if not call:
-            continue
-        name, args = call
-        return name, args, i, i + end
-    return None
-
-
-def _extract_tool_call(content: str):
-    m = _TOOL_TAG_RX.search(content)
-    if m:
-        try:
-            payload = json.loads(m.group(1))
-            call = _looks_like_call(payload)
-            if call:
-                return call[0], call[1], m.start(), m.end()
-        except json.JSONDecodeError:
-            pass
-    m = _DEEPSEEK_CALL_RX.search(content)
-    if m:
-        try:
-            args = json.loads(m.group(2))
-            if isinstance(args, dict):
-                return m.group(1), args, m.start(), m.end()
-        except json.JSONDecodeError:
-            pass
-    for m in _FENCE_RX.finditer(content):
-        try:
-            obj = json.loads(m.group(1))
-        except json.JSONDecodeError:
+            obj, stop = decoder.raw_decode(content, at)
+        except ValueError:
             continue
         call = _looks_like_call(obj)
-        if call:
-            return call[0], call[1], m.start(), m.end()
-    bare = _try_bare_json(content)
-    if bare:
-        return bare
-    return None
+        if call is None or not _is_tool(call[0]) or content[stop:limit].strip():
+            continue
+        if not {"arguments", "args", "parameters"} & set(obj) and len(obj) > 1:
+            continue
+        yield call[0], call[1], start, end or stop
+
+
+def _text_calls(content: str, native: bool) -> tuple[list[tuple[str, dict]], str]:
+    """The calls a model wrote into its answer, and the answer without them.
+
+    Our own tags always mean a call. Plain JSON does for a model that has no other way (`native`
+    is False: the system prompt tells it to). One that can call tools properly only means it when
+    the JSON is all it wrote, which is how some builds (qwen2.5-coder) call; with words around it,
+    it is an example the person asked for, and it used to be run.
+    """
+    calls: list[tuple[str, dict]] = []
+    kept: list[str] = []
+    at = 0
+    for rx, name_group, body_group in ((_TOOL_TAG_RX, 0, 2), (_DEEPSEEK_CALL_RX, 1, 2)):
+        for m in rx.finditer(content):
+            if native and _in_code(content, m.start()):
+                continue
+            try:
+                body = json.loads(m.group(body_group))
+            except ValueError:
+                continue
+            call = (m.group(1), body) if name_group else _looks_like_call(body)
+            if call and isinstance(call[1], dict):
+                calls.append(call)
+                kept.append(content[at : m.start()])
+                at = m.end()
+        if calls:
+            return calls, _DEEPSEEK_WRAP_RX.sub("", "".join([*kept, content[at:]])).strip()
+    if not native or content.lstrip()[:1] in ("{", "`"):
+        for name, args, start, end in _json_calls(content):
+            rest = (content[:start] + content[end:]).strip()
+            if not native or not rest:
+                return [(name, args)], rest
+    return [], content
+
+
+def _in_code(text: str, at: int) -> bool:
+    """Whether this place in an answer is inside a code block or behind a backtick: markup
+    there is being talked about."""
+    return text.count("```", 0, at) % 2 == 1 or text[at - 1 : at] == "`"
+
+
+def without_plans(text: str) -> str:
+    return _PLAN_RX.sub(lambda m: m[0] if _in_code(text, m.start()) else "", text)
+
+
+def _plan_steps(body: str) -> list[str]:
+    steps = (re.sub(r"^(?:[-*•]|\d+[.)])\s*", "", line.strip()) for line in body.splitlines())
+    return [step for step in steps if step]
 
 
 def _extract_plan(text: str) -> tuple[list[str], str]:
-    m = _PLAN_RX.search(text)
-    if not m:
-        return [], text
-    body = m.group(1).strip()
-    steps: list[str] = []
-    for raw in body.splitlines():
-        s = raw.strip()
-        if not s:
-            continue
-        s = re.sub(r"^(?:[-*•]|\d+[.)])\s*", "", s)
-        if s:
-            steps.append(s)
-    cleaned = (text[: m.start()] + text[m.end() :]).strip()
-    return steps, cleaned
+    for m in _PLAN_RX.finditer(text):
+        if not _in_code(text, m.start()):
+            return _plan_steps(m.group(1)), without_plans(text).strip()
+    return [], text
+
+
+# A chat template's own markers. The engine stops at them; a model file with a broken template
+# writes them out as text and goes on to play the next speaker, for as long as it is let.
+_TURN_MARKS = (
+    "<|im_end|>",
+    "<|im_start|>",
+    "<|eot_id|>",
+    "<|eom_id|>",
+    "<|end_of_text|>",
+    "<|endoftext|>",
+    "<|end_of_turn|>",
+    "<|start_header_id|>",
+    "<|end|>",
+    "<end_of_turn>",
+    "<start_of_turn>",
+)
+# Only with nothing behind it on the line: "the <|im_end|> token means…" is an answer about it.
+_TURN_MARK_RX = re.compile("(?:" + "|".join(map(re.escape, _TURN_MARKS)) + r")(?=[ \t]*(?:\n|<|$))")
+_BLOCKS = {
+    "<plan>": "</plan>",
+    "<tool>": "</tool>",
+    "<tool_call>": "</tool_call>",
+    "<|tool▁calls▁begin|>": "<|tool▁calls▁end|>",
+    "<|tool▁call▁begin|>": "<|tool▁call▁end|>",
+    "<｜tool▁calls▁begin｜>": "<｜tool▁calls▁end｜>",
+    "<｜tool▁call▁begin｜>": "<｜tool▁call▁end｜>",
+}
+_MARKUP_RX = re.compile("|".join(map(re.escape, (*_BLOCKS, *_TURN_MARKS))), re.IGNORECASE)
+_LONGEST_MARK = max(map(len, (*_BLOCKS, *_TURN_MARKS)))
+
+
+def _until_turn_mark(text: str) -> str:
+    for m in _TURN_MARK_RX.finditer(text):
+        if not _in_code(text, m.start()):
+            return text[: m.start()].rstrip()
+    return text
+
+
+class _Markup:
+    """Keeps a reply's machinery off the screen while it streams.
+
+    A plan or a tool call written as text was shown raw, "<plan>Look at the folder…", until the
+    reply was done, and then again as the plan and the tool it is.
+    """
+
+    def __init__(self, native: bool) -> None:
+        self.text = ""  # the answer so far
+        self.over = False  # the model wrote the mark that ends its turn
+        self._native = native
+        self._at = 0  # how much of it has been shown or put away
+        self._looked = 0  # how far the end of an open block has been looked for
+
+    def feed(self, piece: str, final: bool = False) -> list[tuple[str, Any]]:
+        self.text += piece
+        text = self.text
+        out: list[tuple[str, Any]] = []
+
+        def show(end: int) -> None:
+            if end > self._at:
+                out.append(("delta", text[self._at : end]))
+                self._at = end
+
+        search = self._at
+        while not self.over:
+            mark = _MARKUP_RX.search(text, search)
+            if mark is None:
+                show(len(text) - (0 if final else _begun_mark(text, self._at)))
+                break
+            kind, start = mark[0].lower(), mark.start()
+            if _in_code(text, start) and (self._native or kind not in _BLOCKS or kind == "<plan>"):
+                search = mark.end()
+                continue
+            if kind not in _BLOCKS:
+                if not final and not text[mark.end() :].strip(" \t"):
+                    show(start)  # what follows it decides
+                    break
+                if _TURN_MARK_RX.match(text, start):
+                    show(start)
+                    self.over = True
+                search = mark.end()
+                continue
+            show(start)
+            closing = _BLOCKS[kind]
+            found = re.compile(re.escape(closing), re.IGNORECASE).search(
+                text, max(mark.end(), self._looked)
+            )
+            if found is None:
+                self._looked = len(text) - len(closing)
+                if final:
+                    show(len(text))
+                break
+            end = found.end()
+            if kind == "<plan>":
+                out.append(("plan", _plan_steps(text[mark.end() : found.start()])))
+                self._at = end
+            elif _text_calls(text[start:end], native=False)[0]:
+                self._at = end
+            search = end
+        return out
+
+
+def _begun_mark(text: str, start: int) -> int:
+    """How much of the end of `text` could still turn into one of our marks."""
+    at = text.rfind("<", max(start, len(text) - _LONGEST_MARK))
+    tail = text[at:].lower()
+    marks = (*_BLOCKS, *_TURN_MARKS)
+    return len(text) - at if at >= 0 and any(m.startswith(tail) for m in marks) else 0
 
 
 def _strip_fakes(text: str) -> tuple[bool, str]:
@@ -265,7 +465,56 @@ def _strip_fakes(text: str) -> tuple[bool, str]:
     return had, out
 
 
+class _Unreadable(dict):
+    """The arguments of a call that didn't come as an object: it is answered, never run."""
+
+
+def _call_arguments(raw: Any) -> dict:
+    """What a model sent as a tool's arguments, as the object every tool takes.
+
+    Nothing at all ("" or null) is how some models call a tool that needs none. Anything else
+    that isn't an object used to go on as it was: a list of paths ended the turn, was saved
+    with the chat, and then neither that chat nor the app would open again.
+    """
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            return _Unreadable()
+    if raw is None or raw == []:
+        return {}
+    return raw if isinstance(raw, dict) else _Unreadable()
+
+
+def _tidy_calls(message: dict) -> dict:
+    """The message with every tool call in the one shape the rest of the program reads."""
+    calls = []
+    for call in message.get("tool_calls") or []:
+        call = call if isinstance(call, dict) else {}
+        function = call.get("function")
+        function = function if isinstance(function, dict) else {}
+        # Some builds of gpt-oss leave their template's marker on the name:
+        # "read_file<|channel|>commentary".
+        name = str(function.get("name") or "").split("<|")[0].strip()
+        arguments = _call_arguments(function.get("arguments"))
+        calls.append({**call, "function": {**function, "name": name, "arguments": arguments}})
+    return {**message, "tool_calls": calls} if calls else message
+
+
+def _cannot_run(name: str, args: dict) -> str:
+    """Why this call can't be run whatever the permissions say, or ""."""
+    if not _is_tool(name):
+        # Said as what it is. It used to come back as "permission denied", which reads as if
+        # the person had refused a tool that doesn't exist.
+        return dispatch(name, {}, None)  # type: ignore[arg-type]
+    if isinstance(args, _Unreadable):
+        return "ERROR: the arguments have to be one JSON object. Nothing was run; call it again."
+    return ""
+
+
 def _summarize_args(name: str, args: dict) -> str:
+    if not isinstance(args, dict):
+        return ""  # a chat saved before arguments were checked
     if name in ("read_file", "write_file", "edit_file"):
         return str(args.get("path", ""))
     if name == "list_dir":
@@ -840,6 +1089,7 @@ def normalize_messages_for_api(messages: list[dict]) -> list[dict]:
     # provider has no field for it leaves it out.
     request = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
     out: list[dict] = []
+    unanswered = False
     for i, m in enumerate(messages):
         cleaned = {k: v for k, v in m.items() if k in keep_keys}
         if cleaned.get("role") == "system" and BOUNDARY_MARKER in (cleaned.get("content") or ""):
@@ -850,7 +1100,16 @@ def normalize_messages_for_api(messages: list[dict]) -> list[dict]:
             elif not str(m.get("content") or "").strip() and not m.get("tool_calls"):
                 # Only reasoning, or nothing at all. It is kept for the person to read, but
                 # Anthropic refuses an empty message.
+                unanswered = True
                 continue
+        if unanswered and cleaned.get("role") == "user" and out and out[-1].get("role") == "user":
+            # A stopped reply, then the next message. Some chat templates refuse two of the
+            # user's messages in a row.
+            before = out.pop()
+            cleaned["content"] = f"{before.get('content') or ''}\n\n{cleaned.get('content') or ''}"
+            if before.get("images"):
+                cleaned["images"] = [*before["images"], *(cleaned.get("images") or [])]
+        unanswered = False
         out.append(cleaned)
     return out
 
@@ -894,6 +1153,17 @@ def _call_is_concurrent_safe(call, messages: list | None = None) -> bool:
             # reason to guess here. Serial is the safe answer either way.
             return False
     return False
+
+
+# Reading changes nothing, so a stopped turn doesn't wait for it: a web page that never answers
+# held up the next message for half a minute. Everything else is let finish. A tool that speaks to
+# the person stays on the turn's own thread: that is how the app knows which chat it is for, and
+# how the terminal hears Ctrl-C.
+_CAN_BE_LEFT = (CONCURRENT_SAFE | FETCH_TOOLS) - {
+    "agent_call",
+    "ask_user_question",
+    "show_widget",
+}
 
 
 class StreamingToolExecutor:
@@ -975,6 +1245,28 @@ class StreamingToolExecutor:
             task_id=tid,
         )
 
+        def failed(err: str) -> Message:
+            return Message(
+                "tool_result",
+                {
+                    "id": tid,
+                    "name": name,
+                    "label": _labels[0],
+                    "label_plural": _labels[1],
+                    "result": err,
+                    "ok": False,
+                    "first_line": err.splitlines()[0],
+                    "role": role,
+                },
+                task_id=tid,
+            )
+
+        # Before the hook and the approval prompt: nobody should be asked about a call that
+        # can't run whatever the answer is.
+        if problem := _cannot_run(name, args):
+            yield failed(problem)
+            return
+
         cfg = getattr(self.engine, "config", None)
         payload = {
             "event": "PreToolUse",
@@ -987,22 +1279,8 @@ class StreamingToolExecutor:
             # Checked before can_use_tool on purpose: a hook that blocks a
             # command should not first make the user answer an approval prompt
             # for something that was never going to run.
-            err = f"ERROR: blocked by hook ({note})"
             yield Message("tool_denied", {"id": tid, "name": name, "reason": note}, task_id=tid)
-            yield Message(
-                "tool_result",
-                {
-                    "id": tid,
-                    "name": name,
-                    "label": _labels[0],
-                    "label_plural": _labels[1],
-                    "result": err,
-                    "ok": False,
-                    "first_line": err,
-                    "role": role,
-                },
-                task_id=tid,
-            )
+            yield failed(f"ERROR: blocked by hook ({note})")
             return
 
         allowed, reason = can_use_tool(
@@ -1013,22 +1291,8 @@ class StreamingToolExecutor:
             messages=getattr(self.engine, "messages", None),
         )
         if not allowed:
-            err = f"ERROR: permission denied ({reason})"
             yield Message("tool_denied", {"id": tid, "name": name, "reason": reason}, task_id=tid)
-            yield Message(
-                "tool_result",
-                {
-                    "id": tid,
-                    "name": name,
-                    "label": _labels[0],
-                    "label_plural": _labels[1],
-                    "result": err,
-                    "ok": False,
-                    "first_line": err,
-                    "role": role,
-                },
-                task_id=tid,
-            )
+            yield failed(f"ERROR: permission denied ({reason})")
             return
 
         ctx = ToolContext(
@@ -1043,10 +1307,18 @@ class StreamingToolExecutor:
             ask_user=self.ask_user,
         )
 
+        def run() -> Iterator[str]:
+            yield dispatch(name, args, ctx)
+
         spin_label = f"{name}  {summary[:60]}" if summary else name
         with ui.Spinner(spin_label):
             try:
-                result = dispatch(name, args, ctx)
+                if name in _CAN_BE_LEFT and isinstance(self.engine, QueryEngine):
+                    (result,) = self.engine._until_stopped(run())
+                else:
+                    (result,) = run()
+            except _Stopped:
+                raise
             except Exception as e:
                 result = f"ERROR: {type(e).__name__}: {e}"
 
@@ -1172,9 +1444,18 @@ class QueryEngine:
         # in _execute_and_record.
         self._counted_results_this_turn: set[tuple[str, str]] = set()
         self._abort_turn = False
+        # The model repeated itself until the loop guard ended the turn.
+        self._stuck = False
+        # What the loop guard has to say to the model once the step's results are in.
+        self._steering: list[dict] = []
+        # Another way to be told to stop, asked while the model is silent: Ctrl-C in the terminal,
+        # and for a sub-agent the turn that is waiting for it.
+        self.stop_asked: Callable[[], bool] | None = None
+        # What this turn's requests go over, so that a stop ends the one that is open.
+        self._call = hang_up.Call()
+        self._partial = _PartialReply()
+        self._turn_open = False
         self._plan_shown_this_turn = False
-        # Why the last non-streaming retry failed, so the chat can say so.
-        self._last_retry_error = ""
         self._nudge = ""
         self._usage = dict(_NO_USAGE)
         self._usage_at_turn_start: dict = dict(self._usage)
@@ -1405,7 +1686,7 @@ class QueryEngine:
         ):
             messages = [{"role": "system", "content": self._system_content()}] + list(messages)
         self.maybe_learn(ending=True)
-        self.messages = [_separate_reasoning(m) for m in messages]
+        self.messages = [_tidy_calls(_separate_reasoning(m)) for m in messages]
         # What was already said in a loaded chat was learned from (or not) when
         # it happened; only what comes next is new.
         self.learner.restart(self.messages)
@@ -1440,20 +1721,94 @@ class QueryEngine:
         next to each `done` yield would have missed two of them.
         """
         start = len(self.messages)
+        turn = self._submit_message(prompt, display_prompt=display_prompt)
+        ending: dict | None = STOPPED
+        self._turn_open = False
         try:
-            yield from self._submit_message(prompt, display_prompt=display_prompt)
+            for event in turn:
+                if event.kind == "done":
+                    ending = None
+                elif event.kind == "error":
+                    event.data.setdefault("code", "other")
+                    ending = _failed(event.data["text"], event.data["code"])
+                yield event
+        except Exception as exc:
+            _log.warning("a turn failed", exc_info=True)
+            text = (
+                f"Something went wrong in Cagentic ({type(exc).__name__}: {exc}). Send your "
+                "message again; if it keeps happening, start a new chat."
+            )
+            ending = _failed(text)
+            yield Message("error", {"text": text, "code": "other"})
         finally:
+            turn.close()
+            if ending is not None and self._turn_open:
+                self._settle(ending)
+            _poke_browser(self.state, activity="idle")
             hooks.emit("Stop", self._hook_payload(event="Stop"), self.config)
             tool_calls = sum(1 for m in self.messages[start:] if m.get("role") == "tool")
             self.learner.note_turn(tool_calls)
             self.maybe_learn()
+
+    def stopped_unanswered(self, prompt: str, display_prompt: str | None = None) -> None:
+        """Keep a message whose turn was stopped before the model was asked anything."""
+        if self.messages[-1].get("role") != "user":
+            message = {"role": "user", "content": prompt}
+            if display_prompt not in (None, prompt):
+                message["_display_content"] = str(display_prompt)
+            self.messages.append(message)
+        self._partial.forget()
+        self._settle(STOPPED)
+
+    def _settle(self, ending: dict) -> None:
+        """Leave the chat in order after a turn that did not reach its end.
+
+        Every tool call gets its one result, what was on screen is kept, and the last message
+        says why the reply ends there. There is always one, even with nothing in it: the next
+        message must not sit right behind the unanswered one (see `_PartialReply`).
+        """
+        self._answer_open_calls()
+        kept = self._partial.message()
+        self._partial.forget()
+        last = self.messages[-1]
+        if last.get("role") == "assistant" and not _calls_of(last):
+            if str(last.get("content") or "").strip():
+                # The reply itself is whole, and only the end of the turn was missed.
+                if ending["how"] == "failed":
+                    last["ending"] = dict(ending)
+                return
+            # It had thought and said nothing, and was being asked once more: one reply, not two.
+            self.messages.pop()
+            if last.get("thinking"):
+                kept["thinking"] = "\n\n".join(
+                    t for t in (last["thinking"], kept.get("thinking")) if t
+                )
+                kept["thinking_ms"] = last.get("thinking_ms", 1) + kept.get("thinking_ms", 0)
+        self.messages.append({**kept, "ending": dict(ending)})
+
+    def _answer_open_calls(self) -> None:
+        """A result for every call of the last step that has none (see `_record_unrun_call`)."""
+        at = max(
+            (i for i, m in enumerate(self.messages) if m.get("role") == "assistant"), default=0
+        )
+        message = self.messages[at]
+        role = "tool" if message.get("tool_calls") else "user"
+        answered = sum(
+            1
+            for m in self.messages[at + 1 :]
+            if m.get("role") == "tool" or str(m.get("content") or "").startswith("Tool result for ")
+        )
+        for call in _calls_of(message)[answered:]:
+            self._record_unrun_call(
+                call["function"]["name"], role, "not finished, because the reply was stopped."
+            )
 
     def _submit_message(
         self,
         prompt: str,
         *,
         display_prompt: str | None = None,
-    ) -> Iterator[Message]:
+    ) -> Generator[Message, None, None]:
         """Run one user turn.
 
         ``prompt`` is the model-facing text and may contain expanded file or
@@ -1470,7 +1825,11 @@ class QueryEngine:
         self._plan_shown_this_turn = False
         self._recent_calls = []
         self._recent_results = []
-        self._abort_turn = False
+        self._abort_turn = self._stuck = False
+        self._call = hang_up.current() or hang_up.Call()
+        session = getattr(self.client, "_session", None)
+        if session is not None:
+            hang_up.listen(session)
         self._read_cache = {}
         resets: dict[str, object] = {}
         if self.state.edit_fails:
@@ -1519,6 +1878,8 @@ class QueryEngine:
 
         self._record_transcript("user", visible_prompt)
         self.messages.append(user_msg)
+        self._partial.forget()
+        self._turn_open = True
         # Stamp edits made from here on with this turn's number, so /rewind can
         # restore "everything since turn N" as one unit.
         self.state.update(turn_index=int(getattr(self.state, "turn_index", 0)) + 1)
@@ -1604,7 +1965,7 @@ class QueryEngine:
 
         max_steps = tuning.read(self.config, "max_steps")
         self._nudge = ""
-        nudged = False
+        nudged = corrected = condensed = False
         for _ in range(max_steps):
             for note in self.background.drain_notifications():
                 inject = (
@@ -1629,164 +1990,19 @@ class QueryEngine:
                     "tools": len(self._tool_schemas()) if self.state.tools_enabled else 0,
                 },
             )
-            # Whether the screen has the reply already, piece by piece.
-            streamed = False
-            thought_ms = 0
             try:
-                msg, usage = self._chat_once(yield_deltas=self.stream)
-                if isinstance(msg, _StreamGen):
-                    final_msg = None
-                    spinner = ui.Spinner(
-                        "thinking",
-                        escalations=[
-                            (10.0, "thinking · prompt-eval"),
-                            (30.0, "still thinking · check VRAM in /diag"),
-                            (60.0, "still thinking · Ctrl+C to abort"),
-                        ],
-                    )
-                    spinner.start()
-                    watchdog = ui.SilenceWatchdog()
-                    got_first = False
-                    first_at = 0.0
-                    splitter = reasoning.Splitter()
-                    clock = reasoning.Clock()
-                    try:
-                        stream_iter = msg.iter()
-                        for kind, payload in stream_iter:
-                            if self._abort_turn:
-                                # Opening another chat, deleting this one or editing a message
-                                # asks the turn to stop and then waits for it. The flag was only
-                                # read between tool calls, so a long answer streamed on to its
-                                # end while the app sat frozen on the old chat for up to 15s.
-                                # Closing the generator closes the connection, which is how the
-                                # provider is told to stop; the gateway keeps what arrived.
-                                close = getattr(stream_iter, "close", None)
-                                if close is not None:
-                                    close()
-                                return
-                            if kind in ("delta", "thinking"):
-                                if not got_first:
-                                    spinner.stop()
-                                    watchdog.start()
-                                    got_first = True
-                                    first_at = time.monotonic()
-                                else:
-                                    watchdog.ping()
-                                yield from _reply_events(
-                                    splitter.reasoned(payload)
-                                    if kind == "thinking"
-                                    else splitter.feed(payload),
-                                    clock,
-                                )
-                            elif kind == "done":
-                                final_msg = payload
-                        yield from _reply_events(splitter.close(), clock)
-                    except (ModelLoadError, ModelCrashError) as e:
-                        # Not a broken connection: Ollama can't start this model, or its runner
-                        # crashed on the graphics card. A non-streaming retry loads the same
-                        # file with the same context size and fails the same way, a minute
-                        # later, with no reason given (Mete, Dec 2026, CUDA illegal memory access).
-                        spinner.stop()
-                        watchdog.stop()
-                        yield Message("error", {"text": str(e)})
-                        return
-                    except OllamaError as e:
-                        spinner.stop()
-                        watchdog.stop()
-                        overflow = _context_overflow(str(e))
-                        if overflow is None:
-                            yield Message(
-                                "warn",
-                                {
-                                    "text": f"the streamed reply failed ({e}); trying once more without streaming."
-                                },
-                            )
-                            msg = self._chat_nonstream()
-                        else:
-                            # Retrying an oversized prompt unchanged fails in exactly the same
-                            # way, and reports itself as a broken connection. Shrink it first,
-                            # trusting the provider's own token count over our estimate of it.
-                            prompt_tokens, limit = overflow
-                            yield Message(
-                                "warn",
-                                {
-                                    "text": (
-                                        f"the conversation needs ~{prompt_tokens:,} tokens but "
-                                        f"{self.model} allows {limit:,}; compacting and retrying."
-                                    )
-                                },
-                            )
-                            msg = (
-                                self._chat_nonstream()
-                                if self._compact_to_provider_limit(prompt_tokens, limit)
-                                else None
-                            )
-                        if msg is None:
-                            if overflow is None:
-                                # The retry's own reason, not just that it failed: the chat
-                                # used to end on "non-streaming retry also failed" and nothing else.
-                                why = self._last_retry_error or str(e)
-                                # Mid-sentence: "the retry failed too: the model crashed…"
-                                if why[:1].isupper() and why[1:2].islower():
-                                    why = why[0].lower() + why[1:]
-                                yield Message(
-                                    "error",
-                                    {"text": f"the retry failed too: {why}"},
-                                )
-                            else:
-                                yield Message(
-                                    "error",
-                                    {
-                                        "text": (
-                                            f"this conversation is too long for {self.model}: "
-                                            f"~{overflow[0]:,} tokens against a {overflow[1]:,}-"
-                                            "token limit, and compacting could not free enough. "
-                                            "Start a new chat, or raise the model's context size."
-                                        )
-                                    },
-                                )
-                            return
-                        # Pop rather than drop: the retry still reports tokens,
-                        # and taking it off the message keeps what lands in
-                        # self.messages a plain assistant message.
-                        usage = dict(msg.pop("usage", None) or {})
-                        final_msg = "RETRIED"
-                    finally:
-                        spinner.stop()
-                        watchdog.stop()
-                    if final_msg is None:
-                        yield Message("warn", {"text": "stream produced no chunks — try /retry"})
-                        return
-                    if final_msg != "RETRIED":
-                        if final_msg.get("truncated"):
-                            yield Message(
-                                "warn",
-                                {
-                                    "text": "response was truncated (stream closed early); using what arrived"
-                                },
-                            )
-                        msg = final_msg["message"]
-                        thought_ms = max(1, clock.stop())
-                        streamed = True
-                        usage = {
-                            "input": final_msg.get("prompt_eval_count", 0),
-                            "output": final_msg.get("eval_count", 0),
-                            "ms": final_msg.get("total_duration_ns", 0) // 1_000_000,
-                            "cache_read": final_msg.get("cache_read_count", 0),
-                            "cache_write": final_msg.get("cache_write_count", 0),
-                            "load_ms": final_msg.get("load_duration_ns", 0) // 1_000_000,
-                            # Time spent writing, without loading the model and reading the
-                            # chat. A 28 tokens/s model used to be shown as "3 tok/s" on its
-                            # first reply because the wait was counted as writing. Ollama
-                            # reports it; for the others it runs from the first piece to the last.
-                            "write_ms": final_msg.get("eval_duration_ns", 0) // 1_000_000
-                            or (int((time.monotonic() - first_at) * 1000) if first_at else 0),
-                        }
+                reply = yield from self._one_reply()
+            except _Stopped:
+                return
             except ToolsUnsupportedError:
                 yield Message(
                     "warn",
                     {
-                        "text": f"model '{self.model}' lacks native tool support — switching to text-protocol fallback."
+                        "text": (
+                            "this model can't use tools by itself, so Cagentic now describes them "
+                            "to it in words. It may use them less well than a model made for it."
+                        ),
+                        "restart": True,
                     },
                 )
                 self.state.update(tools_enabled=False)
@@ -1800,21 +2016,57 @@ class QueryEngine:
                     )
                 continue
             except OllamaError as e:
-                yield Message("error", {"text": str(e)})
+                overflow = _context_overflow(str(e))
+                if overflow is None:
+                    yield Message("error", {"text": str(e), "code": e.code})
+                    return
+                # Sending an oversized prompt again unchanged fails in exactly the same way.
+                # Shrink it first, trusting the provider's own token count over our estimate.
+                if not condensed and self._compact_to_provider_limit(*overflow):
+                    condensed = True
+                    yield Message(
+                        "warn",
+                        {
+                            "text": (
+                                "this chat no longer fits in what the model can read at once, so "
+                                "its oldest messages were condensed. Trying again."
+                            ),
+                            "restart": True,
+                        },
+                    )
+                    continue
+                yield Message(
+                    "error",
+                    {
+                        "text": (
+                            f"This chat is too long for the model: about {overflow[0]:,} tokens, "
+                            f"and it can read {overflow[1]:,} at once. Start a new chat, or raise "
+                            "the context length in Settings > Tuning."
+                        ),
+                        "code": "other",
+                    },
+                )
                 return
 
+            msg, usage = reply.message, reply.usage
+            on_screen = self._partial.answer.strip()
             self._nudge = ""
             for key in _NO_USAGE:
                 self._usage[key] += usage.get(key, 0)
 
             had_fakes, cleaned = _strip_fakes(msg.get("content") or "")
             thinking, cleaned = reasoning.split(cleaned, msg.pop("thinking", None) or "")
+            cleaned = _until_turn_mark(cleaned)
             msg["content"] = cleaned
             if thinking:
                 msg["thinking"] = thinking
-                if thought_ms:
-                    msg["thinking_ms"] = thought_ms
+                if reply.thought_ms:
+                    msg["thinking_ms"] = reply.thought_ms
+            msg = _tidy_calls(msg)
+            steps, content = _extract_plan(cleaned)
+            calls, narration = self._extract_calls(msg, content.strip())
             self.messages.append(msg)
+            self._partial.forget()
 
             self._record_transcript(
                 "assistant",
@@ -1822,10 +2074,12 @@ class QueryEngine:
                 tool_calls=msg.get("tool_calls") or [],
             )
 
-            if had_fakes:
+            # Once: a model that keeps making results up would be asked a thousand times.
+            if had_fakes and not corrected and not msg.get("tool_calls"):
+                corrected = True
                 yield Message(
                     "warn",
-                    {"text": "model fabricated tool outputs — asking it to retry."},
+                    {"text": "the model made up a tool's result; asking it to try again."},
                 )
                 self.messages.append(
                     {
@@ -1837,17 +2091,13 @@ class QueryEngine:
                 )
                 continue
 
-            if thinking and not streamed:
+            if thinking and not reply.on_screen:
                 yield Message("thinking", {"text": thinking})
-            steps, content = _extract_plan(cleaned)
-            content = content.strip()
             if steps and not self._plan_shown_this_turn:
                 yield Message("plan", {"steps": steps})
                 self._plan_shown_this_turn = True
 
-            calls, narration = self._extract_calls(msg, content)
-
-            if not calls and not narration and not nudged:
+            if not calls and not narration and not nudged and reply.end != "length":
                 # Small and heavily quantised models do this: a minute of reasoning, or a tool
                 # result, and then nothing. The user saw an empty reply and had to ask again.
                 nudged = True
@@ -1857,9 +2107,9 @@ class QueryEngine:
             if not calls:
                 if narration:
                     yield Message("assistant", {"text": narration})
-                else:
-                    yield Message("warn", {"text": NO_ANSWER})
-                _poke_browser(self.state, activity="idle")
+                ending = self._ending_of(reply, bool(narration))
+                if ending:
+                    msg["ending"] = ending
                 stats = msg["stats"] = self._reply_stats()
                 yield Message(
                     "done",
@@ -1870,38 +2120,222 @@ class QueryEngine:
                         "cost": stats["cost"],
                         "stats": stats,
                         "session_id": self.session_id,
+                        **({"ending": ending} if ending else {}),
                     },
                 )
                 return
 
             if narration and not self.stream:
                 yield Message("narration", {"text": narration})
-            elif narration and self.stream:
+            elif self.stream and (narration or on_screen):
+                # Also with nothing left to say: a call written as plain JSON was on screen.
                 yield Message("assistant", {"text": narration})
 
-            yield from self._execute_and_record(calls)
+            try:
+                yield from self._execute_and_record(calls)
+            except _Stopped:
+                return
 
-            if self._abort_turn:
-                salvaged = self._last_assistant_narration()
-                if salvaged:
-                    yield Message(
-                        "assistant",
-                        {"text": (salvaged + "\n\n_(I got stuck. Try /retry.)_")},
-                    )
-                _poke_browser(self.state, activity="idle")
+            if self._stuck:
                 yield Message(
-                    "done",
+                    "error",
                     {
-                        "text": "Stopped: stuck in a loop. Try /retry or /new for a fresh context.",
-                        "usage": dict(self._usage),
-                        "turn_usage": self.turn_usage(),
-                        "cost": self.cost_report(self.turn_usage()),
-                        "session_id": self.session_id,
+                        "text": (
+                            "The model kept repeating the same step, so Cagentic stopped it. Tell "
+                            "it what to do differently, or try another model."
+                        ),
+                        "code": "other",
                     },
                 )
                 return
+            if self.stopping():
+                return
 
-        yield Message("error", {"text": f"hit tool-call limit ({max_steps}); stopping."})
+        yield Message(
+            "error",
+            {
+                "text": (
+                    f"The model reached its limit ({max_steps}) of steps for one message. Say "
+                    '"continue" to let it go on, or raise the limit in Settings > Tuning.'
+                ),
+                "code": "other",
+            },
+        )
+
+    def _ending_of(self, reply: _Reply, answered: bool) -> dict | None:
+        """What to say under a reply that ended before the model was done. It just stopped, in
+        the middle of a sentence, and nothing said why or how to get the rest."""
+        if reply.end == "length":
+            if not answered:
+                # Only Ollama lets a reply run until its context is full.
+                capped = tuning.read(self.config, "num_predict") > 0
+                room = "context length" if hasattr(self.client, "num_ctx") and not capped else ""
+                return _failed(
+                    "The model ran out of room while it was still thinking, so there is no answer. "
+                    f"Turn thinking off, or raise the {room or 'longest reply'}, in Settings > "
+                    "Tuning."
+                )
+            return {
+                "how": "length",
+                "text": 'The reply reached its length limit. Say "continue" to get the rest.',
+            }
+        if not answered:
+            return _failed(NO_ANSWER)
+        return dict(CUT_OFF) if reply.end == "cut" else None
+
+    def _one_reply(self) -> Generator[Message, None, _Reply]:
+        """Ask the model once. The reply's pieces are yielded as they come."""
+        self._partial.forget()
+        answer, usage = self._chat_once(yield_deltas=self.stream)
+        if not isinstance(answer, _StreamGen):
+            return self._whole_reply(answer, usage)
+        try:
+            return (yield from self._stream_reply(answer))
+        except ToolsUnsupportedError:
+            raise
+        except OllamaError as e:
+            # What is on screen stays there. It used to be wiped, for a second try that said
+            # nothing for as long as the whole reply took and then said something else.
+            if not e.retry or self._partial.answer.strip() or _context_overflow(str(e)):
+                raise
+        self._partial.forget()
+        yield Message("warn", {"text": "no answer came back; trying once more.", "restart": True})
+        return self._whole_reply(*self._chat_once(yield_deltas=False))
+
+    @staticmethod
+    def _whole_reply(message: dict, usage: dict) -> _Reply:
+        end = _reply_end(message.pop("stop_reason", None), message.pop("truncated", None))
+        return _Reply(message, usage, end=end)
+
+    def _stream_reply(self, source: _StreamGen) -> Generator[Message, None, _Reply]:
+        final: dict | None = None
+        spinner = ui.Spinner(
+            "thinking",
+            escalations=[
+                (10.0, "thinking · prompt-eval"),
+                (30.0, "still thinking · check VRAM in /diag"),
+                (60.0, "still thinking · Ctrl+C to abort"),
+            ],
+        )
+        spinner.start()
+        watchdog = ui.SilenceWatchdog()
+        first_at = 0.0
+        raw = {"delta": "", "thinking": ""}
+        splitter = reasoning.Splitter()
+        clock = reasoning.Clock()
+        screen = _Screen(clock, native=self.state.tools_enabled)
+
+        def shown(pieces: list[reasoning.Event], last: bool = False) -> Iterator[Message]:
+            for event in screen.events(pieces, last):
+                if event.kind == "plan":
+                    if self._plan_shown_this_turn:
+                        continue
+                    self._plan_shown_this_turn = True
+                self._partial.note(event)
+                yield event
+
+        try:
+            for kind, payload in self._until_stopped(source.iter()):
+                if kind in raw:
+                    if not first_at:
+                        spinner.stop()
+                        watchdog.start()
+                        first_at = time.monotonic()
+                    else:
+                        watchdog.ping()
+                    raw[kind] += payload
+                    yield from shown(
+                        splitter.reasoned(payload) if kind == "thinking" else splitter.feed(payload)
+                    )
+                    if screen.over:
+                        # It wrote its end-of-turn mark as text and is about to answer itself.
+                        final = {"content": raw["delta"], "thinking": raw["thinking"]}
+                        final = {"message": {"role": "assistant", **final}}
+                        break
+                elif kind == "done":
+                    final = payload
+            yield from shown(splitter.close(), last=True)
+        finally:
+            spinner.stop()
+            watchdog.stop()
+        if final is None:
+            raise OllamaError(NO_ANSWER)
+        return _Reply(
+            final["message"],
+            {
+                "input": final.get("prompt_eval_count", 0),
+                "output": final.get("eval_count", 0),
+                "ms": final.get("total_duration_ns", 0) // 1_000_000,
+                "cache_read": final.get("cache_read_count", 0),
+                "cache_write": final.get("cache_write_count", 0),
+                "load_ms": final.get("load_duration_ns", 0) // 1_000_000,
+                # Time spent writing, without loading the model and reading the
+                # chat. A 28 tokens/s model used to be shown as "3 tok/s" on its
+                # first reply because the wait was counted as writing. Ollama
+                # reports it; for the others it runs from the first piece to the last.
+                "write_ms": final.get("eval_duration_ns", 0) // 1_000_000
+                or (int((time.monotonic() - first_at) * 1000) if first_at else 0),
+            },
+            on_screen=True,
+            thought_ms=max(1, clock.stop()),
+            end=_reply_end(final.get("stop_reason"), final.get("truncated")),
+        )
+
+    def stopping(self) -> bool:
+        """Whether this turn was asked to stop: by its own front end, or by whoever waits for it."""
+        if self._abort_turn or self._call.ended:
+            return True
+        return self.stop_asked is not None and self.stop_asked()
+
+    def _until_stopped(self, source: Iterator[Any]) -> Iterator[Any]:
+        """What `source` yields, until the turn is asked to stop: then `_Stopped`.
+
+        The model is read on a thread of its own. A request sits for minutes without a word while
+        a large model loads, and a stop was only noticed at the next word: the reply looked
+        stopped, and every message after it was refused with "still working on the previous
+        message". Stopping also hangs up on the request, so that the provider doesn't go on for
+        nobody.
+        """
+        pieces: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
+        gone = threading.Event()
+
+        def read() -> None:
+            try:
+                with hang_up.on(self._call):
+                    for piece in source:
+                        pieces.put(("piece", piece))
+                        if gone.is_set():
+                            break
+                pieces.put(("end", None))
+            except BaseException as exc:
+                pieces.put(("error", exc))
+            finally:
+                close = getattr(source, "close", None)
+                if close is not None:
+                    close()
+
+        reader = threading.Thread(target=read, name="cagentic-model", daemon=True)
+        reader.start()
+        try:
+            while True:
+                try:
+                    kind, value = pieces.get(timeout=0.1)
+                except queue.Empty:
+                    kind, value = "", None
+                # Before the piece is looked at: hanging up on a request makes it fail, and that
+                # error is not what happened.
+                if self.stopping():
+                    self._call.hang_up()
+                    raise _Stopped
+                if kind == "error":
+                    raise value
+                if kind == "end":
+                    return
+                if kind:
+                    yield value
+        finally:
+            gone.set()
+            reader.join(0.05)
 
     def _reply_options(self) -> dict:
         """Sampling for a reply. Read from the config each time, so a change in Settings
@@ -1928,34 +2362,21 @@ class QueryEngine:
             )
             return _StreamGen(gen), {}
 
-        with ui.Spinner("thinking"):
-            msg = self.client.chat(
+        def whole() -> Iterator[dict]:
+            yield self.client.chat(
                 model=self.model,
                 messages=api_messages,
                 tools=tools,
                 options=self._reply_options(),
             )
+
+        with ui.Spinner("thinking"):
+            (msg,) = self._until_stopped(whole())
         # Providers that report usage on the non-streaming path (Anthropic)
         # attach it to the message; the streaming path gets it from the 'done'
         # payload instead. Without this the non-stream route silently recorded
         # zero tokens, which made cache hits unmeasurable.
         return msg, dict(msg.pop("usage", None) or {})
-
-    def _chat_nonstream(self) -> dict | None:
-        api_messages = self._request_messages()
-        tools = self._tool_schemas() if self.state.tools_enabled else None
-        self._last_retry_error = ""
-        try:
-            with ui.Spinner("retrying (no stream)"):
-                return self.client.chat(
-                    model=self.model,
-                    messages=api_messages,
-                    tools=tools,
-                    options=self._reply_options(),
-                )
-        except OllamaError as e:
-            self._last_retry_error = str(e)
-            return None
 
     def _summarize_with_model(self, middle: list[dict]) -> str | None:
         if not middle:
@@ -1983,30 +2404,18 @@ class QueryEngine:
             return None
 
     def _extract_calls(self, msg: dict, content: str):
-        native = msg.get("tool_calls") or []
+        native = [call["function"] for call in msg.get("tool_calls") or []]
         if native:
-            calls: list[tuple[str, dict, str]] = []
-            for c in native:
-                fn = c.get("function", {}) or {}
-                name = fn.get("name", "")
-                raw = fn.get("arguments", {})
-                if isinstance(raw, str):
-                    try:
-                        args = json.loads(raw) if raw else {}
-                    except json.JSONDecodeError:
-                        args = {}
-                else:
-                    args = raw or {}
-                calls.append((name, args, "tool"))
-            return calls, content
-        if not content:
+            return [(fn["name"], fn["arguments"], "tool") for fn in native], content
+        found, rest = _text_calls(content, native=self.state.tools_enabled)
+        if not found:
             return [], content
-        ext = _extract_tool_call(content)
-        if not ext:
-            return [], content
-        name, args, start, end = ext
-        narration = (content[:start] + content[end:]).strip()
-        return [(name, args, "user")], narration
+        # The model has to see the calls the way it wrote them. A person never did, while it
+        # streamed, and after a reload the tool was gone and its markup was in the reply.
+        calls = [{"function": {"name": name, "arguments": args}} for name, args in found]
+        msg["_text_calls"] = _tidy_calls({"tool_calls": calls})["tool_calls"]
+        msg["_shown"] = rest
+        return [(name, args, "user") for name, args in found], rest
 
     def _check_loop(self, name: str, args: dict) -> bool:
         key = (name, json.dumps(args, sort_keys=True, default=str))
@@ -2028,7 +2437,7 @@ class QueryEngine:
         self._recent_calls = self._recent_calls[-12:]
         if run >= LOOP_THRESHOLD:
             self._recent_calls = []
-            self.messages.append(
+            self._steering.append(
                 {
                     "role": "user",
                     "content": (
@@ -2039,19 +2448,6 @@ class QueryEngine:
             )
             return True
         return False
-
-    def _last_assistant_narration(self) -> str:
-        for m in reversed(self.messages):
-            if m.get("role") != "assistant":
-                continue
-            content = (m.get("content") or "").strip()
-            content = _PLAN_RX.sub("", content).strip()
-            if not content:
-                continue
-            if content.startswith("{") and content.endswith("}"):
-                continue
-            return content
-        return ""
 
     # Tools whose repeat is normal usage, not a sign of being stuck:
     # waiting, status checks, listing what's currently open. The model
@@ -2111,6 +2507,11 @@ class QueryEngine:
             )
 
     def _execute_and_record(self, calls):
+        """Run the calls of one step and write down what came of each.
+
+        Asked to stop, it doesn't start the next one: the rest of a step (a file to write, say)
+        used to run after the person had pressed Stop. `_settle` answers what was left.
+        """
         # New assistant turn → reset the per-turn dedup sets so a repeated
         # signature is counted once for THIS turn (genuine same-turn fan-out of
         # identical calls is not a loop and isn't dropped), and the soft
@@ -2118,15 +2519,15 @@ class QueryEngine:
         self._counted_calls_this_turn = set()
         self._steered_result_keys = set()
         self._counted_results_this_turn = set()
+        self._steering = []
         cleaned_calls = []
         for name, args, role in calls:
             if self._check_loop(name, args):
-                yield Message("warn", {"text": f"loop detected on {name} — steered."})
+                yield Message("warn", {"text": _REPEATING})
                 self._record_unrun_call(
                     name,
                     role,
-                    "identical call repeated — suppressed by the loop guard. "
-                    "Try a different approach.",
+                    "skipped, because it was the same step again. Try a different approach.",
                 )
                 continue
             cleaned_calls.append((name, args, role))
@@ -2138,8 +2539,9 @@ class QueryEngine:
         for ev in self.executor.execute(cleaned_calls):
             if ev.kind == "tool_call":
                 _poke_browser(self.state, activity=f"running {ev.data.get('name', 'a tool')}")
-            yield ev
-            if ev.kind == "tool_result":
+            if ev.kind != "tool_result":
+                yield ev
+            else:
                 answered += 1
                 d = ev.data
                 name = d["name"]
@@ -2163,16 +2565,15 @@ class QueryEngine:
                     msg["images"] = images
                 self.messages.append(msg)
                 self._record_transcript("tool", result, name=name)
+                # Told after it is written down: whoever is listening may be gone, and the work of
+                # a tool that did run was lost with them.
+                yield ev
 
                 seen = self._result_loop_count(name, result)
                 steer_key = (name, (result or "")[:240])
                 if seen >= LOOP_THRESHOLD * 2:
                     # Hard abort takes precedence — the soft steer didn't work.
-                    yield Message(
-                        "warn",
-                        {"text": f"loop unbroken after {seen} identical results — ending turn"},
-                    )
-                    self._abort_turn = True
+                    self._abort_turn = self._stuck = True
                     # Abandoning the executor leaves the remaining calls of this
                     # batch unanswered; give each one a result so the message
                     # list stays well-formed for the cloud providers.
@@ -2180,7 +2581,7 @@ class QueryEngine:
                         self._record_unrun_call(
                             pending_name,
                             pending_role,
-                            "not run — the turn was ended after a repeated-result loop.",
+                            "not run, because the same step kept coming back.",
                         )
                     return
                 if seen >= LOOP_THRESHOLD and steer_key not in self._steered_result_keys:
@@ -2190,11 +2591,8 @@ class QueryEngine:
                     # repeated key per turn so we don't re-inject on every
                     # subsequent identical result.
                     self._steered_result_keys.add(steer_key)
-                    yield Message(
-                        "warn",
-                        {"text": f"loop: {name} returned the same result {seen}× — steering hard"},
-                    )
-                    self.messages.append(
+                    yield Message("warn", {"text": _REPEATING})
+                    self._steering.append(
                         {
                             "role": "system",
                             "content": (
@@ -2204,22 +2602,52 @@ class QueryEngine:
                             ),
                         }
                     )
+            if self.stopping():
+                return
+        # After the last result: a provider refuses a step whose results aren't together.
+        self.messages.extend(self._steering)
 
 
-def _reply_events(pieces: list[reasoning.Event], clock: reasoning.Clock) -> Iterator[Message]:
+def _calls_of(message: dict) -> list[dict]:
+    """The tools a reply called, whether it did so properly or by writing the call as text."""
+    return message.get("tool_calls") or message.get("_text_calls") or []
+
+
+class _Screen:
     """The pieces of a streamed reply, as events.
 
     `reclaim` on a `thinking` event says that what this message has shown as its answer so far
     was reasoning: `text` is that text, to be moved, not added to.
     """
-    for kind, text in pieces:
-        clock.note(kind)
-        if kind == reasoning.TEXT:
-            yield Message("delta", {"text": text})
-        elif kind == reasoning.RECLAIM:
-            yield Message("thinking", {"text": text, "delta": True, "reclaim": True})
-        else:
-            yield Message("thinking", {"text": text, "delta": True})
+
+    def __init__(self, clock: reasoning.Clock, native: bool) -> None:
+        self._clock = clock
+        self._native = native
+        self._markup = _Markup(native)
+
+    @property
+    def over(self) -> bool:
+        return self._markup.over
+
+    def events(self, pieces: list[reasoning.Event], last: bool = False) -> Iterator[Message]:
+        for kind, text in pieces:
+            self._clock.note(kind)
+            if kind == reasoning.TEXT:
+                yield from self._answer(text)
+            elif kind == reasoning.RECLAIM:
+                self._markup = _Markup(self._native)
+                yield Message("thinking", {"text": text, "delta": True, "reclaim": True})
+            else:
+                yield Message("thinking", {"text": text, "delta": True})
+        if last:
+            yield from self._answer("", final=True)
+
+    def _answer(self, text: str, final: bool = False) -> Iterator[Message]:
+        for kind, piece in self._markup.feed(text, final):
+            if kind == "plan":
+                yield Message("plan", {"steps": piece})
+            else:
+                yield Message("delta", {"text": piece})
 
 
 class _StreamGen:

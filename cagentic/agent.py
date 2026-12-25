@@ -151,6 +151,9 @@ class Agent:
         rs = _RenderState()
         gen = self.engine.submit_message(user_input)
         interrupt_check = active_ta.make_interrupt_check() if active_ta else None
+        # Asked between events below, and by the engine while the model is silent: Ctrl-C did
+        # nothing until the first word, minutes away for a large model that is still loading.
+        self.engine.stop_asked = interrupt_check
         try:
             for msg in gen:
                 if msg.kind == "delta" or msg.data.get("delta"):
@@ -167,14 +170,16 @@ class Agent:
                     close = getattr(gen, "close", None)
                     if callable(close):
                         close()
-                    ui.stop_all_spinners()
-                    # Say so. The Windows path below prints this; here the turn
-                    # simply stopped, so an interrupt with an empty type-ahead
-                    # buffer looked exactly like the model going quiet.
-                    print()
-                    ui.warn("turn interrupted — back to prompt")
-                    rs.failed = True
                     break
+            # The engine hears it too, and ends by itself while the model is still silent.
+            if interrupt_check is not None and interrupt_check() and not rs.completed:
+                ui.stop_all_spinners()
+                # Say so. The Windows path below prints this; here the turn
+                # simply stopped, so an interrupt with an empty type-ahead
+                # buffer looked exactly like the model going quiet.
+                print()
+                ui.warn("turn interrupted — back to prompt")
+                rs.failed = True
         except KeyboardInterrupt:
             # Windows path: Ctrl-C arrives here as a signal instead. Keep
             # whatever was typed so it isn't lost with the interrupted turn.
@@ -188,6 +193,7 @@ class Agent:
             ui.warn("turn interrupted — back to prompt")
             rs.failed = True
         finally:
+            self.engine.stop_asked = None
             if active_ta:
                 active_ta.stop()
                 # Ctrl-C text wins over an Enter-queued message: it's the more
@@ -476,3 +482,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
             from .fmt import fmt_usage_line
 
             ui.meta(fmt_usage_line(usage, d.get("cost")))
+        ending = d.get("ending")
+        if ending:
+            rs.failed = ending["how"] == "failed"
+            ui.warn(ending["text"])

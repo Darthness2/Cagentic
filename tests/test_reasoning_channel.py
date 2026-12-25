@@ -263,17 +263,11 @@ def test_the_time_spent_thinking_is_saved_with_the_reply(home, monkeypatch) -> N
     now = [100.0]
     monkeypatch.setattr("cagentic.reasoning.time.monotonic", lambda: now[0])
 
-    def reply(**_kwargs):
-        now[0] += 9  # reading the prompt is not thinking
-        yield "thinking", "hm"
-        now[0] += 51
-        yield "delta", "Hi!"
-        now[0] += 5
-        yield "done", {"message": {"role": "assistant", "content": "Hi!", "thinking": "hm"}}
-
-    engine = _engine(home)
-    engine.client.chat_stream_assembled = reply
-    list(engine.submit_message("hello"))
+    engine = _engine(home, [("thinking", "hm"), ("delta", "Hi!")])
+    # Seen from here, because the model is read on a thread of its own.
+    takes = {"context": 9, "thinking": 51, "delta": 5}  # reading the prompt is not thinking
+    for event in engine.submit_message("hello"):
+        now[0] += takes.get(event.kind, 0)
     assert engine.messages[-1]["thinking_ms"] == 51_000
 
 
@@ -293,10 +287,10 @@ def test_a_model_that_never_answers_is_reported_and_not_asked_forever(home) -> N
     engine = _engine(home, [("thinking", "hm")], [("thinking", "hm")])
     events = list(engine.submit_message("hello"))
     assert len(engine.client.requests) == 2
-    assert [(e.kind, e.data["text"]) for e in events[-2:]] == [
-        ("warn", engine_module.NO_ANSWER),
-        ("done", ""),
-    ]
+    assert (events[-1].kind, events[-1].data["text"]) == ("done", "")
+    # Saved with the reply, so it is still there when the chat is opened again.
+    assert events[-1].data["ending"]["text"] == engine_module.NO_ANSWER
+    assert engine.messages[-1]["ending"] == events[-1].data["ending"]
 
 
 # -- what is saved --------------------------------------------------------------------------------

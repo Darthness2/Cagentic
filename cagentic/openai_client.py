@@ -11,16 +11,102 @@ without modification.
 from __future__ import annotations
 
 import json
+import re
+import time
 import uuid
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 import requests
 
-from .ollama_client import OllamaError
+from .ollama_client import OllamaError, _reason
 
 
 class OpenAIError(OllamaError):
     """Raised on OpenAI / compatible-API errors."""
+
+
+# "This model's maximum context length is 8192 tokens. However, your messages resulted in 9001
+# tokens", and Anthropic's "prompt is too long: 208310 tokens > 200000 maximum".
+_TOO_LONG_RX = (
+    re.compile(r"maximum context length is (?P<limit>\d+) tokens\D+(?P<asked>\d+) tokens"),
+    re.compile(r"prompt is too long: (?P<asked>\d+) tokens > (?P<limit>\d+)"),
+)
+
+
+def explain_refusal(service: str, status: int, body: str, model: str = "") -> tuple[str, bool]:
+    """What a cloud service's error means, and whether asking again could help.
+
+    The chat used to show the library's own words: "OpenAI streaming error: 401 Client Error:
+    Unauthorized for url: https://api.openai.com/v1/chat/completions".
+    """
+    for rx in _TOO_LONG_RX:
+        if m := rx.search(body):
+            # In Ollama's wording, which is how the agent loop knows to shorten the chat and
+            # try again (`engine._context_overflow`).
+            return (
+                f"request ({m['asked']} tokens) exceeds the available context size "
+                f"({m['limit']} tokens)",
+                False,
+            )
+    reason = _reason(body)
+    if status == 401:
+        return f"{service} refused the API key. Check it in Settings > Models.", False
+    if status == 403:
+        return f"{service} doesn't let this key use {model or 'this model'} ({reason}).", False
+    if status == 404:
+        name = f'"{model}"' if model else "this model"
+        return f"{service} doesn't offer {name} to this key. Pick another model.", False
+    if status == 429 and ("quota" in body or "credit" in body or "billing" in body):
+        return (
+            f"Your {service} account has no credit left. Add some on their website, or pick "
+            "another model.",
+            False,
+        )
+    if status == 429:
+        return (
+            f"{service} is limiting how much you can send right now. Wait a minute, then send "
+            "your message again.",
+            False,
+        )
+    if status >= 500:
+        return f"{service} has a problem on its side ({reason}). Try again in a minute.", True
+    return f"{service} refused the request: {reason}. Try again, or pick another model.", False
+
+
+def explain_no_answer(service: str, exc: Exception, began: bool = False) -> tuple[str, bool]:
+    """The same for a request that got no answer, or lost the connection during one."""
+    if isinstance(exc, requests.Timeout) or "Read timed out" in str(exc):
+        return f"{service} took too long to answer. Try again in a minute.", False
+    if began:
+        return (
+            f"The connection to {service} was lost in the middle of the reply. Say "
+            '"continue" to go on, or send your message again.',
+            True,
+        )
+    if isinstance(exc, requests.exceptions.SSLError):
+        return f"The secure connection to {service} failed. Check your network, then try again.", (
+            False
+        )
+    if service.partition(":")[0] in ("localhost", "127.0.0.1", "::1"):
+        return (
+            f"Nothing answers at {service}. Start the program that runs there, or change the "
+            "address in Settings > Models.",
+            False,
+        )
+    return f"Cagentic can't reach {service}. Check your internet connection and try again.", False
+
+
+def read_usage(raw: Any) -> dict[str, int]:
+    """Token counts out of an OpenAI-style `usage` object."""
+    raw = raw if isinstance(raw, dict) else {}
+    cached = int((raw.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+    return {
+        "eval_count": int(raw.get("completion_tokens") or 0),
+        # Cagentic counts the uncached rest as input; see providers.estimate_cost.
+        "prompt_eval_count": max(0, int(raw.get("prompt_tokens") or 0) - cached),
+        "cache_read_count": cached,
+    }
 
 
 _BUILTIN_MODELS = [
@@ -64,6 +150,36 @@ class OpenAIClient:
                 "Content-Type": "application/json",
             }
         )
+        # Whether this service takes `stream_options`; a few refuse a field they don't know.
+        self._usage_option = True
+
+    @property
+    def _service(self) -> str:
+        """Who answers here, for a sentence a person reads."""
+        where = urlparse(self.base_url)
+        host = where.hostname or self.base_url
+        if host.endswith("openai.com"):
+            return "OpenAI"
+        return f"{host}:{where.port}" if where.port else host
+
+    def _send(self, body: dict, *, stream: bool = False) -> requests.Response:
+        """Post a chat request; the response is a good one, or an OpenAIError says why not."""
+        try:
+            r = self._session.post(
+                f"{self.base_url}/chat/completions", json=body, stream=stream, timeout=self.timeout
+            )
+            if r.ok:
+                return r
+            with r:
+                status, text = r.status_code, r.text[:2000]
+        except requests.RequestException as e:
+            words, retry = explain_no_answer(self._service, e)
+            raise OpenAIError(words, retry=retry) from e
+        if status in (400, 422) and "stream_options" in body and "stream_options" in text:
+            self._usage_option = False
+            return self._send({k: v for k, v in body.items() if k != "stream_options"}, stream=True)
+        words, retry = explain_refusal(self._service, status, text, str(body.get("model") or ""))
+        raise OpenAIError(words, retry=retry)
 
     # ------------------------------------------------------------------
     # Model listing
@@ -202,15 +318,11 @@ class OpenAIClient:
             body["temperature"] = options["temperature"]
 
         try:
-            r = self._session.post(
-                f"{self.base_url}/chat/completions",
-                json=body,
-                timeout=self.timeout,
-            )
-            r.raise_for_status()
-            data = r.json()
-        except requests.RequestException as e:
-            raise OpenAIError(f"OpenAI API error: {e}") from e
+            data = self._send(body).json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise OpenAIError(self._not_a_service(), retry=False)
 
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
@@ -221,19 +333,32 @@ class OpenAIClient:
             try:
                 args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
             except json.JSONDecodeError:
-                args = {}
+                args = args_raw  # not {}: the engine answers a call it can't read, unrun
             tcs.append(
                 {
                     "id": tc.get("id"),
                     "function": {"name": fn.get("name", ""), "arguments": args},
                 }
             )
+        usage = read_usage(data.get("usage"))
         return {
             "role": msg.get("role", "assistant"),
             "content": msg.get("content") or "",
             "thinking": _reasoning_in(msg),
             "tool_calls": tcs,
+            "usage": {
+                "input": usage["prompt_eval_count"],
+                "output": usage["eval_count"],
+                "cache_read": usage["cache_read_count"],
+            },
+            **({"stop_reason": "length"} if choice.get("finish_reason") == "length" else {}),
         }
+
+    def _not_a_service(self) -> str:
+        return (
+            f"What answered at {self.base_url} isn't an OpenAI-style service. Check the address in "
+            "Settings > Models."
+        )
 
     # ------------------------------------------------------------------
     # Streaming chat
@@ -257,75 +382,84 @@ class OpenAIClient:
         if options and "temperature" in options:
             body["temperature"] = options["temperature"]
 
-        try:
-            r = self._session.post(
-                f"{self.base_url}/chat/completions",
-                json=body,
-                stream=True,
-                timeout=self.timeout,
-            )
-            r.raise_for_status()
-        except requests.RequestException as e:
-            # r may exist (non-2xx response) but never get consumed below; close
-            # it so the underlying socket returns to the pool instead of leaking.
-            try:
-                if "r" in locals():
-                    r.close()
-            except Exception:
-                pass
-            raise OpenAIError(f"OpenAI streaming error: {e}") from e
+        if self._usage_option:
+            body["stream_options"] = {"include_usage": True}
 
+        started = time.monotonic()
         full = thinking = ""
-        tc_acc: dict[int, dict] = {}  # index -> partial call
+        tc_acc: list[dict] = []  # the calls so far, each still arriving in pieces
+        by_index: dict[Any, dict] = {}
+        usage: Any = None
+        finish = ""
+        understood = done = False
 
-        # `with r` guarantees the streaming response (and its socket) is closed
+        # `with` guarantees the streaming response (and its socket) is closed
         # even when the consumer stops iterating early or the stream errors,
         # so connections return to the urllib3 pool rather than leaking.
-        with r:
-            for raw_line in r.iter_lines():
-                if not raw_line:
-                    continue
-                line = raw_line.decode() if isinstance(raw_line, bytes) else raw_line
-                if not line.startswith("data: "):
-                    continue
-                payload = line[6:]
-                if payload.strip() == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(payload)
-                except json.JSONDecodeError:
-                    continue
+        with self._send(body, stream=True) as r:
+            try:
+                for raw_line in r.iter_lines():
+                    line = (
+                        raw_line.decode("utf-8", "replace")
+                        if isinstance(raw_line, bytes)
+                        else raw_line
+                    )
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        done = True
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    understood = True
+                    # The status is spent once a reply has begun, so a failure arrives as a line
+                    # of the stream. It was skipped, and the reply just stopped.
+                    if chunk.get("error"):
+                        raise self._stream_error(chunk["error"], model)
+                    usage = chunk.get("usage") or usage
+                    choice = (chunk.get("choices") or [{}])[0]
+                    finish = choice.get("finish_reason") or finish
+                    delta = choice.get("delta") or {}
+                    thought = _reasoning_in(delta)
+                    if thought:
+                        thinking += thought
+                        yield ("thinking", thought)
+                    text = delta.get("content") or ""
+                    if text:
+                        full += text
+                        yield ("delta", text)
 
-                delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
-                thought = _reasoning_in(delta)
-                if thought:
-                    thinking += thought
-                    yield ("thinking", thought)
-                text = delta.get("content") or ""
-                if text:
-                    full += text
-                    yield ("delta", text)
-
-                for tc_delta in delta.get("tool_calls") or []:
-                    idx = tc_delta.get("index", 0)
-                    if idx not in tc_acc:
-                        tc_acc[idx] = {"id": "", "function": {"name": "", "arguments": ""}}
-                    if tc_delta.get("id"):
-                        tc_acc[idx]["id"] = tc_delta["id"]
-                    fn_d = tc_delta.get("function") or {}
-                    if fn_d.get("name"):
-                        tc_acc[idx]["function"]["name"] += fn_d["name"]
-                    if fn_d.get("arguments"):
-                        tc_acc[idx]["function"]["arguments"] += fn_d["arguments"]
+                    for tc_delta in delta.get("tool_calls") or []:
+                        idx, cid = tc_delta.get("index", 0), tc_delta.get("id") or ""
+                        call = by_index.get(idx)
+                        # Some services number every call 0. A new id is a new call: added to the
+                        # one before it, both had arguments that couldn't be read.
+                        if call is None or (cid and call["id"] and cid != call["id"]):
+                            call = {"id": "", "function": {"name": "", "arguments": ""}}
+                            by_index[idx] = call
+                            tc_acc.append(call)
+                        call["id"] = cid or call["id"]
+                        fn_d = tc_delta.get("function") or {}
+                        call["function"]["name"] += fn_d.get("name") or ""
+                        call["function"]["arguments"] += fn_d.get("arguments") or ""
+            except requests.RequestException as e:
+                words, retry = explain_no_answer(self._service, e, began=True)
+                raise OpenAIError(words, retry=retry) from e
+        if not understood and not done:
+            raise OpenAIError(self._not_a_service(), retry=False)
 
         tcs = []
-        for idx in sorted(tc_acc):
-            tc = tc_acc[idx]
+        for tc in tc_acc:
             args_str = tc["function"]["arguments"]
             try:
                 args = json.loads(args_str) if args_str else {}
             except json.JSONDecodeError:
-                args = {}
+                args = args_str  # not {}: the engine answers a call it can't read, unrun
             tcs.append(
                 {
                     "id": tc.get("id") or _make_call_id(),
@@ -342,11 +476,19 @@ class OpenAIClient:
                     "thinking": thinking,
                     "tool_calls": tcs,
                 },
-                "eval_count": 0,
-                "prompt_eval_count": 0,
-                "total_duration_ns": 0,
+                **read_usage(usage),
+                "total_duration_ns": int((time.monotonic() - started) * 1e9),
+                "stop_reason": finish,
+                **({} if finish or done else {"truncated": True}),
             },
         )
+
+    def _stream_error(self, error: Any, model: str) -> OpenAIError:
+        error = error if isinstance(error, dict) else {"message": str(error)}
+        code = error.get("status") or error.get("code")
+        status = code if isinstance(code, int) else 500
+        words, retry = explain_refusal(self._service, status, json.dumps(error), model)
+        return OpenAIError(words, retry=retry)
 
     def unload(self, model: str) -> None:
         """No-op — cloud providers manage their own resources."""

@@ -370,7 +370,8 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     assert replies == []
     # What was typed is still there, in a chat named after it.
     kept = sessions.load(old_id)
-    assert kept["messages"] == [{"role": "user", "content": "First message"}]
+    said = kept["messages"]
+    assert (said[0]["content"], said[-1]["ending"]["how"]) == ("First message", "stopped")
     assert kept["title"] == "First message"
     release_title.set()
 

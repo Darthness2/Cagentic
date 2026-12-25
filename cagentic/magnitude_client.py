@@ -26,7 +26,7 @@ from typing import Any
 import requests
 
 from .ollama_client import OllamaError, OllamaUnreachableError
-from .openai_client import OpenAIClient, OpenAIError, _make_call_id
+from .openai_client import OpenAIClient, OpenAIError, _make_call_id, read_usage
 
 PREFIX = "magnitude:"
 # Magnitude never serves a model with less than this, except when a person forces it.
@@ -188,10 +188,9 @@ class MagnitudeClient(OpenAIClient):
         for tc in raw:
             fn = tc.get("function") or {}
             args = fn.get("arguments") or "{}"
-            try:
+            # What can't be read stays as it came: the engine answers such a call without running it.
+            with contextlib.suppress(json.JSONDecodeError):
                 args = json.loads(args) if isinstance(args, str) else args
-            except json.JSONDecodeError:
-                args = {}
             calls.append(
                 {
                     "id": tc.get("id") or _make_call_id(),
@@ -213,7 +212,7 @@ class MagnitudeClient(OpenAIClient):
             message = data["choices"][0]["message"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise OpenAIError("Magnitude sent an answer that couldn't be read.") from exc
-        usage = _usage(data.get("usage"))
+        usage = read_usage(data.get("usage"))
         return {
             "role": "assistant",
             "content": message.get("content") or "",
@@ -291,19 +290,8 @@ class MagnitudeClient(OpenAIClient):
                     if finished
                     else [],
                 },
-                **_usage(usage),
+                **read_usage(usage),
                 "total_duration_ns": int((time.monotonic() - started) * 1e9),
                 **({} if finished else {"truncated": True}),
             },
         )
-
-
-def _usage(raw: Any) -> dict[str, int]:
-    raw = raw if isinstance(raw, dict) else {}
-    cached = int((raw.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
-    return {
-        "eval_count": int(raw.get("completion_tokens") or 0),
-        # Cagentic counts the uncached rest as input; see providers.estimate_cost.
-        "prompt_eval_count": max(0, int(raw.get("prompt_tokens") or 0) - cached),
-        "cache_read_count": cached,
-    }

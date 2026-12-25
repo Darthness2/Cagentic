@@ -130,6 +130,7 @@ def _is_load_failure(body: str) -> bool:
 
 def _is_out_of_memory(body: str) -> bool:
     """The model didn't fit, which says something about this moment and nothing about its file."""
+    # A whole word: a bare "oom" also matched "boom" and "room".
     return bool(
         re.search(
             r"out of memory|\boom\b|(?:unable|failed) to allocate|signal: killed|"
@@ -189,17 +190,67 @@ def _explain_crash(body: str, num_ctx: int | None = None) -> str:
     return text + " Then send your message again."
 
 
-def _http_error(status: int, body: str, num_ctx: int | None = None) -> OllamaError:
-    """The exception for a failed chat request: a load failure and a crash are their own types."""
-    if status == 500 and _is_load_failure(body):
-        return ModelLoadError(_explain_http_error(status, body))
-    if status >= 500 and _is_runtime_crash(body):
+def _http_error(
+    status: int,
+    body: str,
+    num_ctx: int | None = None,
+    model: str = "",
+    answering: bool = False,
+) -> OllamaError:
+    """The exception for a failed chat request, typed by what the person can do about it.
+
+    `answering`: the reply had begun, so the model did load, and a runner that "has terminated"
+    crashed. It read as a file Ollama can't open.
+    """
+    text = _explain_http_error(status, body)
+    if status >= 500 and text.startswith(CANT_RUN):
+        return ModelLoadError(text)
+    # Before the crash and the load failure: a full graphics card announces itself as a
+    # "CUDA error", and a runner killed for memory as one that "has terminated".
+    if status >= 500 and _is_out_of_memory(body):
+        return ModelMemoryError(_explain_no_memory(body))
+    if status == 500 and _is_load_failure(body) and not answering:
+        return ModelLoadError(text)
+    if status >= 500 and (_is_runtime_crash(body) or _is_load_failure(body)):
         return ModelCrashError(_explain_crash(body, num_ctx))
-    return OllamaError(_explain_http_error(status, body))
+    if status == 404 and "model" in body.lower():
+        return ModelMissingError(_explain_missing(model))
+    # Refused as it stands (4xx): the same request again is refused again.
+    return OllamaError(text, retry=status >= 500)
+
+
+def _explain_no_memory(body: str) -> str:
+    need = re.search(r"\(([\d.]+) GiB\).*?\(([\d.]+) GiB\)", body)
+    amounts = f": it needs {need[1]} GB and {need[2]} GB is free" if need else ""
+    return (
+        f"This model ran out of memory{amounts}. Unload other models, lower the context length in "
+        "Settings > Tuning, or use a smaller model."
+    )
+
+
+def _explain_missing(model: str = "") -> str:
+    name = f'"{model}"' if model else "That model"
+    return (
+        f"{name} isn't installed. Download it under Models, or in a terminal with: "
+        f"ollama pull {model or '<model>'}"
+    )
 
 
 def _explain_http_error(status: int, body: str) -> str:
-    """Translate raw Ollama HTTP errors into something actionable.
+    """What to tell the person about a request that Ollama answered with an error."""
+    known = _explain_known_error(status, body)
+    if known:
+        return known
+    if status < 500:
+        return f"Ollama refused the request: {_reason(body)}. Try again, or pick another model."
+    return (
+        f"Ollama ran into a problem ({_reason(body)}). Send your message again; if it keeps "
+        "happening, restart Ollama or pick another model."
+    )
+
+
+def _explain_known_error(status: int, body: str) -> str:
+    """Translate raw Ollama HTTP errors into something actionable; "" for one we don't know.
 
     Some Ollama-internal failures (Go XML parser, template render errors)
     bubble up as ugly 500s. Recognize the common ones and give the user a
@@ -230,16 +281,10 @@ def _explain_http_error(status: int, body: str) -> str:
     if status == 500 and architecture:
         return explain_unknown_architecture(architecture.group(1))
     # Before the other load failures: a runner killed for memory also "has terminated", and
-    # was blamed on the file. Whole word: a bare "oom" also matched "boom" and "room", and
-    # "metal" alone is no sign of it, since every load log on a Mac mentions Metal.
-    no_memory = "out of memory" in b or re.search(
-        r"\boom\b|(?:unable|failed) to allocate|signal: killed|requires more system memory", b
-    )
-    if status == 500 and (no_memory or ("metal" in b and not _is_load_failure(b))):
-        return (
-            "This model ran out of memory. Unload other models, lower the context length in "
-            "Settings > Tuning, or use a smaller model."
-        )
+    # was blamed on the file. "metal" alone is no sign of it, since every load log on a Mac
+    # mentions Metal.
+    if status == 500 and (_is_out_of_memory(body) or ("metal" in b and not _is_load_failure(b))):
+        return _explain_no_memory(body)
     # A GGUF that Ollama's bundled llama.cpp can't read, such as extra tensors (multi-token
     # prediction heads) it doesn't expect. Seen on a Mac in Dec 2026 with a qwen35 Hugging
     # Face upload: "error loading model: done_getting_tensors: wrong number of tensors".
@@ -249,17 +294,18 @@ def _explain_http_error(status: int, body: str) -> str:
             "newer Ollama. Update Ollama, or try another download of this model."
         )
     if status == 404 and "model" in b:
-        return (
-            "That model isn't installed. Download it under Models, or in a terminal with: "
-            "ollama pull <model>"
-        )
+        return _explain_missing()
     if status == 400 and "max_tokens" in b and ("positive" in b or "-1" in b):
         return (
             "This cloud model needs a limit on how long a reply can be. Set one, for example "
             "with  /set ollama.num_predict 4096"
         )
-    # Ollama wraps its message in {"error": "…"}; the braces and escapes helped nobody.
-    return f"chat HTTP {status}: {_error_text(body)}"
+    if status == 401:
+        return (
+            f"Ollama refused the request ({reason}). A model that runs in Ollama's cloud needs you "
+            'to sign in first: run "ollama signin" in a terminal, then send your message again.'
+        )
+    return ""
 
 
 def explain_unknown_architecture(architecture: str) -> str:
@@ -297,6 +343,48 @@ def _explain_connection_error(host: str, exc: Exception) -> str:
     return f"could not reach Ollama at {host}: {exc}"
 
 
+def _chat_connection_error(host: str, exc: Exception, began: bool = False) -> OllamaError:
+    """A chat request that got no answer, or lost the connection while it was coming in.
+
+    `_explain_connection_error` said "nothing is listening" for every one of these, so a reply
+    cut off halfway through read as Ollama not running at all.
+    """
+    if isinstance(exc, requests.exceptions.SSLError):
+        return OllamaError(
+            f"The secure connection to Ollama at {host} failed. Check the address in "
+            "Settings > Models.",
+            retry=False,
+        )
+    if isinstance(exc, requests.ReadTimeout) or "Read timed out" in str(exc):
+        # Not tried again by itself: that is the same long wait once more.
+        return OllamaError(
+            "The model gave no sign of life for so long that Cagentic stopped waiting. Try again, "
+            'use a smaller model, or raise "Give up after" in Settings > Tuning.',
+            retry=False,
+        )
+    if began:
+        return OllamaError(
+            "The connection to Ollama was lost in the middle of the reply. Say "
+            '"continue" to go on, or send your message again.'
+        )
+    if isinstance(exc, requests.ConnectionError):
+        from urllib.parse import urlparse
+
+        if urlparse(host).hostname in ("localhost", "127.0.0.1", "::1"):
+            return OllamaUnreachableError(
+                "Ollama isn't running, so the model can't answer. Start Ollama, then send your "
+                "message again."
+            )
+        return OllamaUnreachableError(
+            f"Nothing answers at {host}. Check that Ollama is running there, or change the "
+            "address in Settings > Models."
+        )
+    return OllamaError(
+        f"Ollama can't be reached at {host}. Check the address in Settings > Models.",
+        retry=False,
+    )
+
+
 def _error_text(body: str) -> str:
     """The message inside an Ollama error body, or the body itself. Never raw JSON.
 
@@ -318,6 +406,10 @@ def _error_text(body: str) -> str:
         if not inner:
             break
         text = (inner if isinstance(inner, str) else json.dumps(inner)).strip()
+    if text.startswith("<"):
+        # A proxy or a web server answered instead, with a page: its title is the message.
+        title = re.search(r"<title>\s*(.*?)\s*</title>", text, re.IGNORECASE | re.DOTALL)
+        text = title[1] if title else re.sub(r"<[^>]*>", " ", text).strip()
     return text[:500]
 
 
@@ -376,8 +468,23 @@ def _looks_like_tools_error(body: str) -> bool:
     )
 
 
+# What went wrong, for the button a screen can put under the sentence. Every `error` event of a
+# chat carries one of these and nothing else; the exception that knows the cause names it.
+ERROR_CODES = ("no_memory", "not_running", "not_installed", "cant_run", "crashed", "other")
+
+
 class OllamaError(RuntimeError):
-    pass
+    """A model could not answer. The text is shown to the person as it is."""
+
+    code = "other"
+    # Whether the same request could go better a moment later. The engine asks once more by
+    # itself only then.
+    retry = True
+
+    def __init__(self, *args: object, retry: bool | None = None) -> None:
+        super().__init__(*args)
+        if retry is not None:
+            self.retry = retry
 
 
 class OllamaUnreachableError(OllamaError):
@@ -386,6 +493,27 @@ class OllamaUnreachableError(OllamaError):
     Its own type because a download can do something about it (start Ollama and
     try again), where a refused model name or a full disk can't be retried away.
     """
+
+    code = "not_running"
+    retry = False
+
+
+class ModelMissingError(OllamaError):
+    """Ollama doesn't have the model: it was removed, or never downloaded."""
+
+    code = "not_installed"
+    retry = False
+
+
+class ModelMemoryError(OllamaError):
+    """The model didn't fit, when it was loaded or while it answered.
+
+    Trying again by itself loaded a model that doesn't fit a second time, minutes for a
+    large one, to say the same thing.
+    """
+
+    code = "no_memory"
+    retry = False
 
 
 class ModelLoadError(OllamaError):
@@ -396,6 +524,9 @@ class ModelLoadError(OllamaError):
     "streaming connection broke … retrying without streaming" for it).
     """
 
+    code = "cant_run"
+    retry = False
+
 
 class ModelCrashError(OllamaError):
     """The model loaded, then its runner crashed mid-reply (a CUDA fault, say).
@@ -405,6 +536,9 @@ class ModelCrashError(OllamaError):
     the same way, after another minute of "Thinking", and then said only
     "non-streaming retry also failed".
     """
+
+    code = "crashed"
+    retry = False
 
 
 class ToolsUnsupportedError(OllamaError):
@@ -763,9 +897,8 @@ class OllamaClient:
             if r is None or r.status_code != 500 or _is_out_of_memory(body):
                 return None
         _log.warning("%s was downloaded but doesn't load: %s", model, body)
-        text = _explain_http_error(500, body)
-        if not text.startswith("chat HTTP"):
-            return text
+        if known := _explain_known_error(500, body):
+            return known
         # Ollama's words name the file by its path before they say what is wrong with it.
         reason = re.sub(r'^.*"[^"]*sha256-[^"]*":\s*', "", " ".join(_error_text(body).split()))
         return (
@@ -1008,7 +1141,7 @@ class OllamaClient:
                 timeout=(self.connect_timeout, self.nonstream_read_timeout),
             )
         except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
+            raise _chat_connection_error(self.host, e) from e
         if r.status_code != 200:
             body = r.text[:500]
             if r.status_code == 400 and tools and _looks_like_tools_error(body):
@@ -1018,14 +1151,25 @@ class OllamaClient:
                 # Remembered, or a saved "thinking off" would be added right back.
                 self._no_thinking.add(model)
                 return self.chat(model, messages, tools, options)
-            raise _http_error(r.status_code, body, self.num_ctx)
+            raise _http_error(r.status_code, body, self.num_ctx, model)
         try:
             data = r.json()
-        except json.JSONDecodeError as e:
-            raise OllamaError(f"invalid JSON from Ollama: {e}") from e
-        if "message" not in data:
-            raise OllamaError(f"unexpected response: {data}")
-        return data["message"]
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
+            raise OllamaError(
+                f"What answered at {self.host} doesn't seem to be Ollama. Check the address in "
+                "Settings > Models."
+            )
+        message = data["message"]
+        message["usage"] = {
+            "input": int(data.get("prompt_eval_count") or 0),
+            "output": int(data.get("eval_count") or 0),
+            "ms": int(data.get("total_duration") or 0) // 1_000_000,
+        }
+        if data.get("done_reason") == "length":
+            message["stop_reason"] = "length"
+        return message
 
     def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
         """A few words for the app itself, such as a chat's name; "" when there are none to have.
@@ -1087,6 +1231,7 @@ class OllamaClient:
         if wants_thinking:
             payload["think"] = self.think is not False
         self._apply_keep_alive(payload)
+        began = answering = False
         try:
             with hang_up.post(
                 f"{self.host}/api/chat",
@@ -1105,24 +1250,33 @@ class OllamaClient:
                         # Remember, then let the caller retry without it.
                         self._no_thinking.add(model)
                         raise _ThinkingUnsupported(body)
-                    raise _http_error(r.status_code, body, self.num_ctx)
-                for line in r.iter_lines(decode_unicode=True):
+                    raise _http_error(r.status_code, body, self.num_ctx, model)
+                began = True
+                for raw in r.iter_lines():
+                    # Ollama's stream names no charset, so requests hands over bytes whatever it
+                    # is asked. The error below was cut out of the line as text: a model that
+                    # crashed in the middle of a reply was reported as "TypeError: a bytes-like
+                    # object is required, not 'str'".
+                    line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
                     if not line:
                         continue
                     try:
                         chunk = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(chunk, dict):
+                        continue
                     # A runner that dies after the reply started can't change the status
                     # code any more, so Ollama sends the error as a line of the stream. It
                     # used to be skipped, and the reply ended as if it had merely been cut.
-                    if isinstance(chunk, dict) and chunk.get("error") and not chunk.get("message"):
-                        raise _http_error(500, line[:500], self.num_ctx)
+                    if chunk.get("error") and not chunk.get("message"):
+                        raise _http_error(500, line[:500], self.num_ctx, model, answering)
+                    answering = True
                     yield chunk
         except requests.RequestException as e:
             if hang_up.stopped():
                 return  # Stop: nothing broke, the reply just ends here
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
+            raise _chat_connection_error(self.host, e, began) from e
 
     def chat_stream_assembled(
         self,
@@ -1143,6 +1297,8 @@ class OllamaClient:
                 'total_duration_ns': int,
                 'load_duration_ns': int,   # putting the model into memory first
                 'eval_duration_ns': int,   # writing, which is what "tokens per second" is about
+                'stop_reason': 'length' when the reply was cut at a limit,
+                'truncated': True when the connection closed before the reply was finished,
             }
         """
         full = thinking = ""
@@ -1191,6 +1347,8 @@ class OllamaClient:
                         "total_duration_ns": int(chunk.get("total_duration") or 0),
                         "load_duration_ns": int(chunk.get("load_duration") or 0),
                         "eval_duration_ns": int(chunk.get("eval_duration") or 0),
+                        # "stop", or "length" when the reply ran into a limit
+                        "stop_reason": chunk.get("done_reason"),
                     },
                 )
                 return
