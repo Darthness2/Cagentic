@@ -4591,6 +4591,16 @@ function toggleModelMenu(open){
 // From inside a click: the same click, on its way up, would close the menu again.
 // *then* runs once a model has been chosen in it ("Try another model" under a failed reply).
 function toggleModelMenuSoon(ms=0,then=null){ setTimeout(()=>{ toggleModelMenu(true); mm.then=then; },ms); }
+// "/model qwen3": the one that is meant is chosen as if it had been clicked. With several, or none,
+// the menu opens on what was typed. (It was looked up in a list of its own, with models that can't
+// chat, and "llama" fitted every model of Ollama.)
+async function findInModelMenu(words){
+  if(words&&!mm.catalog) await loadModelCatalog();
+  const key=mbKey(words.replace(/^ollama:/,'')), found=words?modelMenuFilter(mm.catalog||fallbackCatalog(),words).flatMap(g=>g.models):[];
+  const m=found.find(m=>mbKey(m.spec.replace(/^ollama:/,''))===key)||(found.length===1?found[0]:null);
+  if(m&&!m.missing){ switchModel(m.spec); return; }
+  toggleModelMenu(true); $('#mmSearch').value=words; renderModelMenu();
+}
 function modelMenuOpen(){ return !$('#modelMenu').classList.contains('hidden'); }
 function closeModelMenu(){
   mm.then=null;
@@ -4857,8 +4867,8 @@ async function send(text,presentation={}){
   }
   if(cmd){
     const parts=text.split(/\s+/);
-    // Without a name it printed the model's tag into the chat; the menu shows it and can change it.
-    if(/^models?$/.test(cmd)&&!parts[1]){ toggleModelMenuSoon(); return; }
+    // It printed the model's tag into the chat; the menu shows it and can change it.
+    if(/^models?$/.test(cmd)){ findInModelMenu(parts.slice(1).join(' ')); return; }
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
     setBusy(true); _abortCtrl=new AbortController();

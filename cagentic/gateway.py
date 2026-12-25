@@ -94,7 +94,6 @@ from .providers import (
 from .providers import (
     parse_model as _parse_model,
 )
-from .providers import resolve_model_selector as _resolve_model_selector
 from .providers import (
     sent_to as _sent_to,
 )
@@ -5279,6 +5278,49 @@ class Gateway:
             _log.warning("gateway slash command failed: /%s", cmd, exc_info=True)
             return {"ok": False, "text": f"command failed: {type(exc).__name__}: {exc}"}
 
+    def _model_command(self, typed: str | None) -> dict:
+        """`/models` (None) and `/model <number or words>`, about the models of the menu.
+
+        They had a list of their own: only the current provider's, with models that can't chat.
+        """
+        from .model_choice import Model, find
+
+        groups = self.model_catalog()["groups"]
+        rows = [Model(m["spec"], m["name"], m["owner"]) for g in groups for m in g["models"]]
+        if typed == "":
+            return {"ok": True, "text": f"This chat is with {self._model_spec or 'no model yet'}."}
+
+        def lines(shown: list[Model]) -> list[str]:
+            return [
+                f"  {rows.index(m) + 1}. {m.spec}" + ("  (active)" if m.spec == current else "")
+                for m in shown
+            ]
+
+        current = self._as_listed(self._model_spec)
+        if typed is None:
+            text = "\n".join(["available models:", *lines(rows)]) if rows else "no models yet"
+            return {"ok": True, "text": text, "models": [m.spec for m in rows]}
+        number = typed.removeprefix("#")
+        if number.isdecimal():
+            found = rows[int(number) - 1 : int(number)] if int(number) else []
+            if not found:
+                return {"ok": False, "text": f"There is no model {number}. /models lists them."}
+        else:
+            found = find(typed, rows)
+        if len(found) > 1:
+            some = [*lines(found[:8]), *([f"  and {len(found) - 8} more"] if found[8:] else [])]
+            text = "\n".join([f"{len(found)} models fit that. Type more of the name:", *some])
+            return {"ok": False, "text": text, "models": [m.spec for m in found]}
+        spec = found[0].spec if found else typed
+        if not found and not _sent_to(spec) and not self._why_not(spec):
+            # Its engine is off, so nobody can say. The list is what it had last.
+            return {"ok": False, "text": f"No model here is called {typed}. /models lists them."}
+        result = self.set_model(spec)
+        if "error" in result:
+            return {"ok": False, "text": result["error"]}
+        name = model_display_name(result["model"])[0]
+        return {"ok": True, "text": f"{name} answers from here on.", "model": result["model"]}
+
     def _handle_cmd(self, cmd: str, arg1: str = "", arg2: str = "") -> dict:
         """Execute a slash command from the web UI and return a result dict.
 
@@ -5331,59 +5373,8 @@ class Gateway:
             finally:
                 self._turn_lock.release()
 
-        if cmd == "model":
-            if not full_arg:
-                return {
-                    "ok": True,
-                    "text": (
-                        f"current model: {self._model_spec or 'none'}\n"
-                        "use /models, then /model <number|unique words>"
-                    ),
-                }
-            try:
-                available_models = agent.client.list_models()
-            except Exception:
-                available_models = []
-            resolved, matches = _resolve_model_selector(full_arg, available_models)
-            if resolved is None and matches:
-                lines = [f"'{full_arg}' matches more than one model:"]
-                for index, model_name in enumerate(available_models, 1):
-                    if model_name in matches:
-                        lines.append(f"  {index}. {model_name}")
-                lines.append("add another word, or use /model <number>")
-                return {"ok": False, "text": "\n".join(lines), "models": matches}
-            if resolved is None and available_models and _parse_model(full_arg)[0] == "ollama":
-                return {
-                    "ok": False,
-                    "text": f"no installed model matches '{full_arg}' — use /models",
-                }
-            selected_model = resolved or full_arg
-            result = self.set_model(selected_model)
-            if "error" in result:
-                return {"ok": False, "text": result["error"]}
-            return {
-                "ok": True,
-                "text": f"model → {result['model']}",
-                "model": result["model"],
-            }
-
-        if cmd == "models":
-            try:
-                models = agent.client.list_models()
-            except Exception as e:
-                return {"ok": False, "text": f"could not list models: {e}"}
-            if not models:
-                return {
-                    "ok": True,
-                    "text": "no models reported by the current provider",
-                    "models": [],
-                }
-            lines = ["available models:"]
-            for index, model in enumerate(models, 1):
-                _, bare_name = _parse_model(model)
-                active = model == self._model_spec or bare_name == self.engine.model
-                lines.append(f"  {index}. {model}{'  (active)' if active else ''}")
-            return {"ok": True, "text": "\n".join(lines), "models": models}
+        if cmd in ("model", "models"):
+            return self._model_command(full_arg if cmd == "model" else None)
 
         if cmd == "diag":
             groups = (

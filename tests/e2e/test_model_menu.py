@@ -454,6 +454,31 @@ def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw
     assert gw._model_spec == GEMMA
 
 
+def test_a_model_typed_as_a_command_is_looked_up_in_the_menu(gw, pg, ollama) -> None:
+    # "/model" had a list of its own, answered with tags ("model → hf.co/unsloth/…") and left the
+    # model it chose to be loaded by the first message.
+    ollama.names = [QWEN, LLAMA, "llama3.2:1b", GEMMA]
+    pg.reload()
+    box, menu = pg.locator("#input"), pg.locator("#modelMenu")
+    box.fill("/model gemma")
+    box.press("Enter")
+    expect(pg.locator("#msName")).to_have_text("Gemma 3 4B")
+    expect(menu).to_be_hidden()
+    deadline = time.monotonic() + 5
+    while GEMMA not in ollama.inside:  # like a click: it doesn't wait for the first message
+        assert time.monotonic() < deadline
+        pg.wait_for_timeout(50)
+
+    box.fill("/model llama")
+    box.press("Enter")
+    expect(pg.locator("#mmSearch")).to_have_value("llama")
+    expect(pg.locator(".mm-item")).to_have_count(2)
+    pg.locator("#mmSearch").press("Enter")
+    expect(pg.locator("#msName")).to_contain_text("Llama 3.2")
+    assert gw._model_spec in (LLAMA, "llama3.2:1b")
+    expect(pg.locator(".j-thread")).not_to_contain_text("model →")
+
+
 def test_a_model_that_runs_on_ollamas_servers_is_not_on_this_computer(gw, pg, ollama) -> None:
     """Ollama lists its cloud models with the downloaded ones, so the menu did too, and its button
     said that it "isn't in memory yet"."""

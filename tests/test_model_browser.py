@@ -2614,6 +2614,40 @@ def test_a_model_removed_in_a_terminal_leaves_every_list(gateway, installed):
     assert settings["providers"]["ollama"]["models"] == 2
 
 
+def test_the_model_command_knows_the_models_of_the_menu(gateway, installed, monkeypatch):
+    from cagentic import gateway as gateway_module
+
+    # It had a list of its own, with models that can't chat. In it "llama" fitted every model,
+    # because "ollama" contains it, and "qwen3" was a question though Ollama means qwen3:latest.
+    installed.names = ["llama3.2:3b", "qwen3:latest", "qwen3:8b", "nomic-embed-text:latest"]
+    monkeypatch.setattr(gateway_module, "can_chat", lambda m: "embed" not in m["name"])
+    assert gateway.handle_cmd("models")["models"] == list(_offered(gateway)) != installed.names
+
+    def chosen(typed: str) -> str:
+        return gateway.handle_cmd("model", *typed.split(" ", 1)).get("model", "")
+
+    assert chosen("llama") == "llama3.2:3b"
+    assert chosen("qwen3") == "qwen3:latest"
+    assert chosen("qwen 8b") == "qwen3:8b"
+    assert chosen("1") == "llama3.2:3b" == gateway._model_spec
+
+    several = gateway.handle_cmd("model", "qwen")
+    assert not several["ok"] and several["models"] == ["qwen3:latest", "qwen3:8b"]
+    assert "Type more of the name" in several["text"] and "3. qwen3:8b" in several["text"]
+    assert "isn't on this computer" in gateway.handle_cmd("model", "mistral")["text"]
+    assert "no model 9" in gateway.handle_cmd("model", "9")["text"]
+    assert gateway._model_spec == "llama3.2:3b"
+
+    # Nobody can say with Ollama off, and a slip of the finger became the model of every new chat.
+    def down(_self):
+        raise OllamaError("Ollama isn't running")
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", down)
+    assert "No model here is called qwne3" in gateway.handle_cmd("model", "qwne3")["text"]
+    assert gateway._model_spec == "llama3.2:3b"
+    assert chosen("qwen3") == "qwen3:latest"
+
+
 def test_what_ollama_last_said_stands_in_while_it_is_off(gateway, installed, monkeypatch):
     before = _offered(gateway)
     assert before["qwen3:8b"]["size"] == 1
