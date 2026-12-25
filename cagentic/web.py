@@ -33,6 +33,7 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
+from urllib.request import url2pathname
 
 import requests
 import urllib3
@@ -164,6 +165,15 @@ _LINK_RX = re.compile(r"\[[^\]]*\]\(\s*<?([^\s>)]+)[^)]*\)")
 _LOCAL_RX = re.compile(r"file:|[a-z]:[\\/]|[\\/~](?!/)", re.IGNORECASE)
 
 
+def _file_path(url: str) -> str:
+    if url[:5].lower() != "file:":
+        return url
+    parts = urlsplit(url)
+    # "file://C:/notes.txt" is one slash short, and often written.
+    drive = f"/{parts.netloc}" if parts.netloc.endswith(":") else ""
+    return url2pathname(drive + parts.path)
+
+
 def address(typed: str) -> str:
     """The address that is meant by what a model or a person wrote: "example.com" and
     "<https://example.com>" were refused, and a small model then gave up on the page."""
@@ -172,7 +182,9 @@ def address(typed: str) -> str:
         url = link.group(1)
     url = url.strip("<>\"'` \t\r\n")
     if _LOCAL_RX.match(url):
-        raise WebError(f"{url} is a file on this computer.", "read_file reads those.")
+        raise WebError(
+            f"{url} is a file on this computer.", f"read_file opens it: path={_file_path(url)}"
+        )
     if url.startswith("//"):
         url = "https:" + url
     if not re.match(r"[a-z][a-z0-9+.-]*://", url, re.IGNORECASE):

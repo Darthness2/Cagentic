@@ -367,7 +367,7 @@ def test_an_address_is_understood_the_way_people_write_it(site, ctx, typed):
 @pytest.mark.parametrize(
     ("url", "says"),
     [
-        ("file:///C:/notes.txt", "read_file"),
+        ("file:///srv/my%20notes.txt", f"read_file opens it: path={Path('/srv/my notes.txt')}"),
         ("C:\\Users\\me\\page.html", "read_file"),
         ("mailto:someone@news.test", "web pages only"),
         ("the lion of Lindau", "web_search"),
