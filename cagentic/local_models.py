@@ -32,7 +32,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import hardware, magnitude, model_hub
@@ -112,37 +112,44 @@ def route_quants(
     return {**info, "quants": quants, "recommended": swapped.get(recommended, recommended)}
 
 
-# Shown until Magnitude has measured this computer and has something of its own to suggest. Its own catalog
-# names all of them, and the sizes are Hugging Face's (Dec 2026). Largest last.
+# Shown until Magnitude has measured this computer and has something of its own to suggest. Its own
+# catalog names all of them, and the sizes are Hugging Face's (Dec 2026). The most capable first.
 _BIG: tuple[dict[str, Any], ...] = (
+    {
+        "id": "hf:unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/"
+        "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+        "name": "Mistral 5 Nano 95B",
+        "size": 53_382_844_864,
+        "desc": "Mistral's 95B model. Only 7B of it works at a time.",
+    },
     {
         "id": "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/"
         "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
         "name": "Nemotron 3.5 Bolt 74B",
-        "size": int(20.5 * _GB),
-        "desc": "NVIDIA's 74B model, packed small. Only 9B of it works at a time.",
+        "size": 22_018_326_528,
+        "desc": "NVIDIA's 74B model, trained to be packed this small. Only 9B of it works at a time.",
     },
     {
         "id": "hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
         "name": "Qwen4 35B A3B",
-        "size": int(32.8 * _GB),
+        "size": 35_184_587_040,
         "desc": "Quick for its size, because only 3B of it works at a time.",
-    },
-    {
-        "id": "hf:unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF/UD-Q2_K_XL/"
-        "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-UD-Q2_K_XL-00001-of-00003.gguf",
-        "name": "Nemotron 3.5 Super 120B",
-        "size": int(53.8 * _GB),
-        "desc": "A very large model for a home computer. Slower, and it needs a lot of memory.",
     },
 )
 
 
 def big_picks(
-    hw: hardware.Hardware, limit: int = 2, context: int = hardware.DEFAULT_CONTEXT
+    hw: hardware.Hardware,
+    limit: int = 2,
+    context: int = hardware.DEFAULT_CONTEXT,
+    known: Iterable[str] = (),
 ) -> list[dict]:
-    """Models larger than the graphics card that run here all the same, beside Ollama's picks."""
-    picks = []
+    """Models larger than the graphics card that run well here all the same, beside Ollama's picks.
+
+    *known* are names of models that are here or suggested already.
+    """
+    seen = {model_hub.identity(name) for name in known}
+    picks: list[dict] = []
     for rows in (magnitude.engine.picks(), _BIG):
         for m in rows:
             # Magnitude suggests nothing but mixtures of experts, whatever they are called.
@@ -150,17 +157,19 @@ def big_picks(
             verdict = hardware.verdict(hw, m["size"], **model)
             # What fits the card is left out, as Ollama's own picks cover that, and so is what only
             # runs off the SSD: Magnitude's one idea for a 64 GB computer was a 240 GB download.
-            if verdict["fit"] not in ("good", "slow"):
+            if verdict["fit"] != "good" or hardware.in_graphics_memory(hw, m["size"], **model):
                 continue
-            if hardware.in_graphics_memory(hw, m["size"], **model):
+            names = {model_hub.identity(m["name"]), model_hub.identity(PREFIX + m["id"])}
+            if names & seen:
                 continue
+            seen |= names
             picks.append(
                 {
                     "model": PREFIX + m["id"],
                     "title": m["name"],
                     "family": "",
                     "role": "big",
-                    "why": "",
+                    "why": hardware.patience(hw),
                     "desc": m["desc"],
                     "caps": ["tools"] if m.get("tools", True) else [],
                     "size": m["size"],

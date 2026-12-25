@@ -477,7 +477,7 @@ def _why_quick(hw: Hardware, partly: bool, whole: bool) -> str:
 
 def patience(hw: Hardware) -> str:
     """What to expect of a model that takes up most of this computer."""
-    loading = "Loading it takes a minute or more."
+    loading = "Loading it can take a minute or more."
     if hw.vram >= _MIN_DEDICATED:
         cards = f"graphics card{'s' if hw.cards > 1 else ''}"
         return f"Larger than your {cards}, so it uses this computer's memory as well. {loading}"

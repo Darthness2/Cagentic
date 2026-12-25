@@ -29,6 +29,7 @@ import threading
 import time
 from bisect import bisect_left
 from collections import Counter
+from collections.abc import Iterable
 from functools import cache
 from itertools import islice
 from typing import Any, Callable
@@ -1192,12 +1193,69 @@ def _maker(name: str) -> str:
     return match.group(0) if match else name
 
 
+# Words in a model's name about who made it, which build it is or how it was packed.
+_ASIDE = frozenset(
+    {"gguf", "it", "instruct", "chat", "latest", "preview", "imatrix", "i1", "ud", "mtp", "qat"}
+    | {"qad", "gsq", "rco", "nvidia", "meta", "google", "microsoft", "openai", "mistralai", "ibm"}
+)
+# How much of it works at a time ("A3B"), when it came out ("2512"), what it is made for ("24GB").
+_ASIDE_RX = re.compile(r"a\d+(?:\.\d+)?b|\d{4}|\d+gb")
+
+
+def identity(name: str) -> tuple[str, str]:
+    """A model's family and size, whoever packed it and whichever engine has it.
+
+    ("qwen4", "35b") is Ollama's "qwen4:35b-a3b", "hf.co/unsloth/Qwen4-35B-A3B-GGUF:Q8_0" and
+    Magnitude's "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/….gguf". The size is "" where the name
+    doesn't tell it. A changed model ("…-abliterated") is a family of its own.
+    """
+    name = name.lower().removeprefix("magnitude:")
+    from_hub = re.match(r"(?:hf:|hf\.co/|huggingface\.co/)[^/]+/([^/:]+)", name)
+    if from_hub:
+        name = re.sub(r"^[a-z0-9.-]+_(?=[a-z])", "", from_hub[1])  # "google_gemma-4-31B-it-GGUF"
+    elif name.startswith("local:"):
+        name = name.split(":")[1]
+    else:
+        name = name.rsplit("/", 1)[-1]
+    family = size = ""
+    for word in re.split(r"[-:\s]+", name):
+        if not size and re.fullmatch(r"e?\d+(?:\.\d+)?[bm]", word):
+            size = word
+        elif (
+            word not in _ASIDE and not _ASIDE_RX.fullmatch(word) and not _QUANT_TOKEN_RX.match(word)
+        ):
+            family += re.sub(r"[^a-z0-9]", "", word)
+    return family, size
+
+
+def _installed(entry: dict, size: str, have: Iterable[dict]) -> str:
+    """What a size of a library family is called on this computer; "" if it isn't here."""
+    family, wanted = identity(_library_name(entry, size))
+    for model in have:
+        name = str(model["name"])
+        found, its_size = identity(name)
+        if found != family:
+            continue
+        if not its_size:  # "gemma4:latest" is the one it is as large as
+            bytes_ = int(model.get("size") or 0)
+            same = size == min(entry["sizes"], key=lambda s: abs(_about(entry, s) - bytes_))
+        else:
+            same = its_size == wanted
+        if same:
+            return name
+    return ""
+
+
 # With nothing read from the machine, suggest what an 8 GB laptop without a graphics card
 # could load. It is labelled "unknown" rather than "runs well".
 _REFERENCE = hardware.Hardware(ram=8 * hardware.GB)
 
 
-def recommend(hw: hardware.Hardware, context: int = hardware.DEFAULT_CONTEXT) -> list[dict]:
+def recommend(
+    hw: hardware.Hardware,
+    context: int = hardware.DEFAULT_CONTEXT,
+    have: Iterable[dict] = (),
+) -> list[dict]:
     """A handful of library models picked for this machine, the main suggestion first.
 
     Roles: `best` (the most capable general model that runs well), `alt` (the next one from another
@@ -1205,11 +1263,18 @@ def recommend(hw: hardware.Hardware, context: int = hardware.DEFAULT_CONTEXT) ->
     quicker), `code`, `vision` when the main pick can't read images, and `big`, a better one than
     the main pick for who has the memory and the patience. Every pick is a tag from
     `OLLAMA_LIBRARY`, judged by `hardware.verdict`, so nothing is suggested that the same page
-    would then mark as too big.
+    would then mark as too big. Of the ones among *have*, the models on this computer, `have` in
+    the pick is the name there: they are nothing to suggest any more, but no lesser model takes
+    their place, or the third best would be "the most capable".
     """
     known = hw.ram > 0 and not hw.elsewhere
     machine = hw if known else _REFERENCE
     entries = {_library_name(e, size): (e, size) for e in OLLAMA_LIBRARY for size in e["sizes"]}
+
+    have = list(have)
+
+    def here(model: str) -> str:
+        return _installed(*entries[model], have)
 
     def runs_well(model: str) -> bool:
         return library_verdict(*entries[model], machine, context)["fit"] == "good"
@@ -1244,7 +1309,8 @@ def recommend(hw: hardware.Hardware, context: int = hardware.DEFAULT_CONTEXT) ->
         return "vision" in entries[model][0]["caps"]
 
     fast = next(filter(quicker, others), "")
-    alt = next((m for m in others if m != fast and _maker(m) != _maker(best)), "")
+    second = [m for m in others if m != fast and _maker(m) != _maker(best)]
+    alt = next((m for m in second if not here(m)), "")
     code = next((m for m in _CODE if m not in (best, alt, fast) and runs_well(m)), "")
     vision = "" if sees(best) or sees(alt or best) else next(filter(sees, others), "")
     big = general[0] if general[0] != best else ""
@@ -1277,6 +1343,7 @@ def recommend(hw: hardware.Hardware, context: int = hardware.DEFAULT_CONTEXT) ->
                 "desc": entry["desc"],
                 "caps": list(entry["caps"]),
                 "size": about(model),
+                "have": here(model),
                 **library_verdict(entry, size, hw, context),
             }
         )

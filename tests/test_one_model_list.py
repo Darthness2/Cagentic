@@ -197,20 +197,60 @@ def test_a_model_completed_with_a_shared_part_stays_with_ollama(gateway, monkeyp
     assert [q["model"] for q in quants] == [q["model"] for q in info["quants"]]
 
 
-def test_bigger_models_are_suggested_beside_the_rest(gateway, engine):
+@pytest.fixture()
+def roomy(monkeypatch):
+    """The owner's computer: a mixture of experts of 50 GB runs well, and fits no card."""
+    owner = hardware.Hardware(ram=63 * GB, gpu="Card", vram=16 * GB)
+    monkeypatch.setattr(hardware, "detect", lambda refresh=False: owner)
+
+
+def test_bigger_models_are_suggested_beside_the_rest(gateway, engine, roomy):
     picks = gateway.model_recommendations()["picks"]
     assert picks[0]["role"] == "best"
     big = [p for p in picks if p["role"] == "big"]
     assert big and all(p["model"].startswith("magnitude:hf:") for p in big)
-    assert all(p["fit"] in ("good", "slow") and p["fit_note"] for p in picks)
+    assert all(p["fit"] == "good" and p["fit_note"] and p["why"] for p in picks)
+    # What the person gets and waits for.
+    assert all("Larger than your graphics card" in p["why"] for p in big)
     # Its own suggestions win once it has some, without the ones that fit the card anyway.
     engine.suggested = [
         {"id": "hf:a/b/small.gguf", "name": "Small", "size": 2 * GB, "desc": "", "speed": 90.0},
         {"id": "hf:a/b/large.gguf", "name": "Large", "size": 36 * GB, "desc": "", "speed": 12.0},
+        {"id": "hf:a/b/slow.gguf", "name": "Slow", "size": 60 * GB, "desc": "", "speed": 4.0},
         {"id": "hf:a/b/huge.gguf", "name": "Huge", "size": 240 * GB, "desc": "", "speed": 2.0},
     ]
     big = [p for p in gateway.model_recommendations()["picks"] if p["role"] == "big"]
     assert [(p["title"], p["speed"]) for p in big] == [("Large", 12.0)]
+
+
+def test_no_model_is_suggested_twice_or_when_it_is_here(gateway, engine, roomy):
+    # Qwen 4 led the list for Ollama, stood in it once more for Magnitude, and was installed.
+    def suggested():
+        answer = gateway.model_recommendations()
+        names = [model_hub.identity(p.get("title") or p["model"]) for p in answer["picks"]]
+        assert len(set(names)) == len(names)
+        assert len([p for p in answer["picks"] if p["role"] == "big"]) <= 2
+        return names, answer["best_installed"]
+
+    names, best = suggested()
+    assert ("qwen4", "35b") in names and best == ""
+    engine.shown = [row()]
+    names, best = suggested()
+    assert names and ("qwen4", "35b") not in names and best == BIG
+    engine.shown = [row("hf:a/Mistral-5-Nano-95B-A7B-GGUF/x-Q4_K_M.gguf")]
+    names, _ = suggested()
+    assert ("qwen4", "35b") in names and ("mistral5nano", "95b") not in names
+
+
+def test_a_slow_ollama_does_not_hold_up_the_suggestions(gateway, engine, monkeypatch):
+    asked = threading.Event()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: asked.wait(20) and [])
+    try:
+        started = time.monotonic()
+        assert gateway.model_recommendations()["picks"]
+        assert time.monotonic() - started < 5
+    finally:
+        asked.set()
 
 
 def test_a_small_computer_is_not_offered_what_it_cannot_run(engine):

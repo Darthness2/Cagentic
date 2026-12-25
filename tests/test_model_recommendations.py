@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import itertools
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -373,8 +374,8 @@ BIG_CARD = Hardware(ram=64 * GB, gpu="NVIDIA GeForce RTX 4090", vram=24 * GB)
 MAC_128 = Hardware(ram=128 * GB, gpu="Apple M4 Max", unified=True)
 
 
-def _picks(hw: Hardware) -> dict[str, dict]:
-    picks = model_hub.recommend(hw)
+def _picks(hw: Hardware, have: Iterable[dict] = ()) -> dict[str, dict]:
+    picks = model_hub.recommend(hw, have=have)
     assert len({p["role"] for p in picks}) == len({p["model"] for p in picks}) == len(picks)
     return {p["role"]: p for p in picks}
 
@@ -418,7 +419,7 @@ def test_a_better_model_that_takes_patience_is_not_the_first_suggestion() -> Non
     picks = _picks(BIG_CARD)
     # 58 GB, of which two thirds are read from memory: worth offering, not worth starting with.
     assert picks["best"]["size"] < 24e9 < 40e9 < picks["big"]["size"]
-    assert "Loading it takes a minute or more" in picks["big"]["why"]
+    assert "Loading it can take a minute or more" in picks["big"]["why"]
     # With 128 GB for models it is the best one and nothing special.
     apple = _picks(MAC_128)
     assert apple["best"]["model"] == picks["big"]["model"] and "big" not in apple
@@ -428,6 +429,65 @@ def test_a_model_for_code_is_offered_where_there_is_a_good_one() -> None:
     assert _picks(OWNER)["code"]["desc"] and _picks(BIG_CARD)["code"]["desc"]
     # The coding models for an 8 GB laptop are from 2024, and today's general ones beat them.
     assert "code" not in _picks(OFFICE_LAPTOP)
+
+
+@pytest.mark.parametrize(
+    ("name", "model"),
+    [
+        ("qwen4:35b-a3b", ("qwen4", "35b")),
+        ("qwen4:35b-a3b-q4_K_M", ("qwen4", "35b")),
+        ("hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", ("qwen4", "35b")),
+        ("magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Q4/Qwen4-35B-A3B-Q4_K_M.gguf", ("qwen4", "35b")),
+        ("magnitude:local:Qwen4-35B-A3B-UD-Q4_K_M:ab12", ("qwen4", "35b")),
+        ("Qwen4 35B A3B", ("qwen4", "35b")),
+        ("hf.co/bartowski/google_gemma-4-31B-it-GGUF:Q4_K_M", ("gemma4", "31b")),
+        ("gemma4:31b-it-qat", ("gemma4", "31b")),
+        ("gemma4:latest", ("gemma4", "")),
+        ("nemotron-3.5-bolt:74b-a9b-iq2", ("nemotron35bolt", "74b")),
+        (
+            "magnitude:hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/x.gguf",
+            ("nemotron35bolt", "74b"),
+        ),
+        ("hf.co/unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF:Q4_K_M", ("devstralsmall2", "24b")),
+        # Another model, though it began as this one.
+        ("huihui_ai/qwen3.5-abliterated:9b", ("qwen35abliterated", "9b")),
+        ("gpt-oss:20b-cloud", ("gptosscloud", "20b")),
+        ("", ("", "")),
+    ],
+)
+def test_one_model_is_known_under_all_its_names(name: str, model: tuple[str, str]) -> None:
+    assert model_hub.identity(name) == model
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "qwen4:35b-a3b",
+        "qwen4:latest",
+        "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+        "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf",
+    ],
+)
+def test_a_model_that_is_here_already_is_not_suggested(name: str) -> None:
+    # The first tab offered the owner the 35 GB file he was chatting with, because the other
+    # engine would have run it as well.
+    assert _picks(OWNER)["best"]["family"] == "qwen4" and not _picks(OWNER)["best"]["have"]
+    picks = _picks(OWNER, [{"name": name, "size": 36_000_000_000}])
+    assert picks["best"]["have"] == name
+    assert not any(p["have"] for role, p in picks.items() if role != "best")
+
+
+def test_the_second_opinion_is_one_you_do_not_have() -> None:
+    first = _picks(OWNER)["alt"]["model"]
+    second = _picks(OWNER, [{"name": first}])["alt"]
+    assert second["model"] != first and not second["have"]
+
+
+def test_a_changed_model_does_not_stand_in_for_the_real_one() -> None:
+    picks = _picks(OWNER, [{"name": "someone/qwen4-abliterated:35b", "size": 36 * GB}])
+    assert not any(p["have"] for p in picks.values())
+    # Nor does another size of the same family.
+    assert not _picks(OWNER, [{"name": "qwen3.5:4b", "size": 3 * GB}])["fast"]["have"]
 
 
 def test_an_unreadable_machine_still_gets_a_safe_start() -> None:

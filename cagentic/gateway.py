@@ -2273,8 +2273,35 @@ class Gateway:
     def model_recommendations(self) -> dict:
         """This machine and the library models picked for it, for the browser's first tab."""
         hw, context = self._computer()
-        picks = [*model_hub.recommend(hw, context), *local_models.big_picks(hw, context=context)]
-        return {"hardware": hardware.describe(hw, context), "picks": picks}
+        here = self._models_here()
+        found = model_hub.recommend(hw, context, here)
+        picks = [p for p in found if not p["have"]]
+        # The bigger ones of both engines are two at most, and none that is on the page already.
+        limit = 2 - sum(p["role"] == "big" for p in picks)
+        known = [str(m["name"]) for m in (*here, *({"name": p["model"]} for p in found))]
+        picks += local_models.big_picks(hw, limit, context, known)
+        return {
+            "hardware": hardware.describe(hw, context),
+            "picks": picks,
+            # The best one for this computer, when it needs no suggesting any more.
+            "best_installed": next((p["have"] for p in found if p["role"] == "best"), ""),
+        }
+
+    def _models_here(self) -> list[dict]:
+        """The installed models of both engines, as far as they say so at once.
+
+        For a page that only marks what is here: it isn't worth waiting for an engine that is slow.
+        """
+        found: list[dict] = []
+
+        def ask() -> None:
+            here = _on_this_computer(self.config, hurry=True)
+            found.extend([*here.ollama, *here.magnitude])
+
+        asking = threading.Thread(target=ask, name="cagentic-models-here", daemon=True)
+        asking.start()
+        asking.join(1.5)
+        return list(found)
 
     def hub_search(self, query: str, sort: str) -> dict:
         try:
