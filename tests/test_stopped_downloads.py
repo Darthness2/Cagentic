@@ -313,8 +313,9 @@ def test_what_is_free_for_a_download_is_what_the_running_ones_leave(blobs, monke
     manager.start("qwen3:8b")
     if sparse:
         _until(lambda: manager._pulls["qwen3:8b"]["state"] == "error")
+        drive = f"drive {blobs.drive}" if blobs.drive else "the drive Ollama saves models on"
         assert manager._pulls["qwen3:8b"]["error"] == (
-            "This download needs 20.0 GB of disk space, and the drive Ollama saves models on has "
+            f"This download needs 20.0 GB of disk space, and {drive} has "
             "50.0 GB free, but 36.0 GB of that is for downloads already running. Free some space "
             "or delete a model you no longer use, then try again."
         )
