@@ -755,7 +755,12 @@ class Gateway:
         ports = [self.requested_port]
         if auto_port:
             ports.extend(range(self.requested_port + 1, min(65535, self.requested_port + 20) + 1))
+            # Then the usual ones, then whatever is free. The port is a setting inside the app, so
+            # one that can't be used must never be what keeps the app from opening.
+            ports.extend(port for port in range(8700, 8721) if port not in ports)
+            ports.append(0)
         server = None
+        refused = False
         last_error: OSError | None = None
         for candidate in ports:
             try:
@@ -764,7 +769,11 @@ class Gateway:
                 break
             except OSError as e:
                 last_error = e
-                if e.errno not in (errno.EADDRINUSE, 48, 98, 10048):
+                # Windows sets whole ranges aside for Hyper-V and WSL, other ones after a restart,
+                # and a low port can need an administrator. Both say "access denied", not "in use".
+                denied = e.errno in (errno.EACCES, 10013)
+                refused = refused or (denied and candidate == self.requested_port)
+                if not denied and e.errno not in (errno.EADDRINUSE, 48, 98, 10048):
                     break
         if server is None:
             detail = last_error or "no available port"
@@ -773,9 +782,8 @@ class Gateway:
         self.error = None
         self.port_fallback = self.port != self.requested_port
         if self.port_fallback:
-            self.start_notice = (
-                f"port {self.requested_port} was already in use; started on {self.port} instead"
-            )
+            why = "can't be used on this computer" if refused else "was already in use"
+            self.start_notice = f"port {self.requested_port} {why}; started on {self.port} instead"
         else:
             self.start_notice = None
         server.gateway = self  # type: ignore[attr-defined]
@@ -1973,6 +1981,8 @@ class Gateway:
             "stream": self.engine.stream,
             "yolo": self._approval_flags()["yolo"],
             "gateway_port": gateway_port,
+            # Where it listens now: another one after a change, or when that port was taken.
+            "gateway_port_active": self.port,
             "gateway_auto_start": command_utils.boolean_value(gw_cfg.get("auto_start", True), True),
             "panels": self.panels_enabled,
             # The Windows AppContainer is opt-in (appcontainer.py says why); the

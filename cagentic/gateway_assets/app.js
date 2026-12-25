@@ -4435,6 +4435,8 @@ function stFill(){
   $('#setDesktopNotifications').disabled=s.proactive_enabled===false;  // nothing looks, so nothing is sent
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
+  const portNow=s.gateway_port_active, portMoved=portNow&&portNow!==(s.gateway_port||8700);
+  $('#stPortHint').textContent='Applies the next time Cagentic starts.'+(portMoved?' It is using '+portNow+' now.':'');
   set('setSysPrompt',_stPromptUnsaved===null?s.system_prompt||'':_stPromptUnsaved); stPromptCount();
   check('setLan',s.lan);
   document.querySelectorAll('#settingsModal [role="radiogroup"][data-setting]').forEach(g=>stSetRadio(g,s[g.dataset.setting]||'default'));
