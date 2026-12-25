@@ -324,8 +324,10 @@ def _build_pt_session(
 ):
     try:
         from prompt_toolkit import PromptSession
+        from prompt_toolkit.application.current import get_app
         from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
         from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.filters import Condition
         from prompt_toolkit.history import FileHistory, InMemoryHistory
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.shortcuts import CompleteStyle
@@ -464,6 +466,13 @@ def _build_pt_session(
             columns = shutil.get_terminal_size((80, 24)).columns
             return _toolbar_text(context, columns)
 
+        @Condition
+        def _writes_a_message() -> bool:
+            """Neither a command nor an @path: here the up key looks for how a line began."""
+            text = get_app().current_buffer.document.text_before_cursor
+            command = text.startswith("/") and " " not in text
+            return not command and _attachment_fragment(text) is None
+
         session: Any = PromptSession(
             completer=InputCompleter(),
             complete_while_typing=True,
@@ -472,7 +481,9 @@ def _build_pt_session(
             reserve_space_for_menu=10,
             history=history,
             auto_suggest=AutoSuggestFromHistory(),
-            enable_history_search=True,
+            # prompt_toolkit opens no menu while typing as long as this is on. It was on always,
+            # so "/ commands" in the toolbar was a promise that only Tab kept.
+            enable_history_search=_writes_a_message,
             search_ignore_case=True,
             key_bindings=bindings,
             bottom_toolbar=_bottom_toolbar,
