@@ -2379,6 +2379,7 @@ def _revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
     that it reverted nothing, and with some files already put back the next try
     found those "changed after Cagentic's edit", so it could never succeed.
     """
+    from .text_files import _put
     from .tools import _read_text_robust, _write_text_raw
 
     problems: list[str] = []
@@ -2402,9 +2403,12 @@ def _revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
         return 0, list(dict.fromkeys(problems))
 
     reverted = 0
+    held: dict[Path, bytes | None] = {}
     for entry in entries:
         path = Path(entry["path"])
         try:
+            if path not in held:
+                held[path] = path.read_bytes() if path.exists() else None
             if entry.get("op", "edit") == "create":
                 path.unlink(missing_ok=True)
             else:
@@ -2414,7 +2418,15 @@ def _revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
                 _write_text_raw(path, entry.get("before", ""), entry.get("encoding"))
             reverted += 1
         except OSError as exc:
+            # A file that another program holds open on Windows: the ones before it go back too.
             problems.append(f"{path}: {exc}")
+            for done, data in held.items():
+                try:
+                    if data is not None:
+                        _put(done, data, done.exists())
+                except OSError as again:
+                    problems.append(f"{done}: {again}")
+            return 0, list(dict.fromkeys(problems))
     return reverted, problems
 
 
