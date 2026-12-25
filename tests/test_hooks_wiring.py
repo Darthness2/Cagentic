@@ -233,3 +233,73 @@ def test_describe_counts_handlers_per_event(tmp_path):
     counts = dict(hooks.describe(cfg))
     assert counts["PreToolUse"] == 2
     assert counts["Stop"] == 0
+
+
+# --------------------------------------------------- what a refused call says --
+
+
+def _asking(tmp_path: Path, answer: str, **state_kw) -> tuple[StreamingToolExecutor, list]:
+    asked: list = []
+
+    def resolver(name, args, _state):
+        asked.append((name, args))
+        return answer
+
+    state = AppState(workspace=tmp_path, home=tmp_path, **state_kw)
+    return StreamingToolExecutor(state=state, resolver=resolver, engine=_Engine({})), asked
+
+
+def test_a_no_tells_the_model_to_stop_trying(tmp_path: Path) -> None:
+    """ "permission denied (user denied)" read like a glitch: small models made the
+    same call again, and the person got the same card again."""
+    ex, asked = _asking(tmp_path, "no")
+    call = ("run_bash", {"command": "ls"}, "tool")
+    first = results(run(ex, call))[0].data
+    assert first["first_line"] == "ERROR: denied by the user"
+    assert "Do not try this again" in first["result"]
+    second = results(run(ex, call))[0].data
+    assert len(asked) == 1, "the same call was asked about twice"
+    assert second["first_line"] == "ERROR: denied by the user a moment ago"
+    # A new message is a new request: it may well be wanted now.
+    ex.state.update(turn_index=ex.state.turn_index + 1)
+    run(ex, call)
+    assert len(asked) == 2
+
+
+def test_an_unanswered_prompt_is_not_reported_as_a_no(tmp_path: Path) -> None:
+    ex, _asked = _asking(tmp_path, "unanswered")
+    text = results(run(ex, ("run_bash", {"command": "ls"}, "tool")))[0].data["result"]
+    assert "nobody answered" in text and "denied by the user" not in text
+
+
+def test_plan_mode_says_how_to_go_on(tmp_path: Path) -> None:
+    ex, _asked = _asking(tmp_path, "yes", plan_mode=True)
+    text = results(run(ex, ("run_bash", {"command": "ls"}, "tool")))[0].data["result"]
+    assert "exit_plan_mode" in text
+
+
+def test_a_hook_hears_the_real_name_of_an_aliased_tool(tmp_path: Path) -> None:
+    """A hook that blocks run_bash was told "bash", and let it through."""
+    body = "import json, sys\nsys.exit(2 if json.load(sys.stdin)['tool'] == 'run_bash' else 0)"
+    cfg = {"hooks": {"PreToolUse": [{"command": script(tmp_path, "block", body)}]}}
+    ex = executor(tmp_path, cfg)
+    assert not results(run(ex, ("bash", {"command": "ls"}, "tool")))[0].data["ok"]
+
+
+def test_calls_that_will_ask_are_asked_one_at_a_time(tmp_path: Path) -> None:
+    """From a pool thread the app couldn't tell which chat was asking, and refused the
+    call without showing anything."""
+    import threading
+
+    (tmp_path / "a.txt").write_text("a")
+    threads: set = set()
+
+    def resolver(_name, _args, _state):
+        threads.add(threading.get_ident())
+        return "yes"
+
+    state = AppState(workspace=tmp_path, home=tmp_path, ask_all=True)
+    ex = StreamingToolExecutor(state=state, resolver=resolver, engine=_Engine({}))
+    calls = [("read_file", {"path": "a.txt"}, "tool"), ("list_dir", {"path": "."}, "tool")]
+    assert all(e.data["ok"] for e in results(ex.execute(calls)))
+    assert threads == {threading.get_ident()}
