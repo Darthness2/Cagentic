@@ -969,6 +969,17 @@ def test_the_start_does_not_wait_for_a_page_that_never_loads(tmp_path):
     assert not show.is_alive()
 
 
+def test_the_start_screen_has_a_way_past_a_missing_ollama():
+    page = (Path(desktop.__file__).parent / "desktop_assets" / "splash.html").read_text(
+        encoding="utf-8"
+    )
+    for name in ("ollama", "error"):
+        screen = page.split(f'data-view="{name}"', 1)[1].split("</section>", 1)[0]
+        actions = [part.split('"', 1)[0] for part in screen.split('data-action="')[1:]]
+        assert actions and all(hasattr(desktop.DesktopApi, action) for action in actions), actions
+        assert ("skip_setup" in actions) == (name == "ollama")
+
+
 def test_the_first_run_screen_puts_back_its_own_words():
     """A state without a title kept the one of the screen before it."""
     page = (Path(desktop.__file__).parent / "desktop_assets" / "splash.html").read_text(
