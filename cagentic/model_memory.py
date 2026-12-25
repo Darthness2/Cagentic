@@ -201,7 +201,9 @@ class ModelMemory:
             if op["call"].ended:
                 return
             op.update(waits_for="", file_size=self._size_on_disk(op["model"]))
-            op["asked"] = time.monotonic()
+            # Only to tell which came first. Python 3.12's monotonic clock moves in steps of 16 ms
+            # on Windows, so two loads could have been asked for at the same time.
+            op["asked"] = time.perf_counter()
             try:
                 self._client().load(op["model"], op["call"])
                 return
