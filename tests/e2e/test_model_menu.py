@@ -42,6 +42,7 @@ class Ollama:
         self.up = True
         self.loading = 0.0  # seconds a load takes
         self.refuses = ""  # why a load fails
+        self.script = ScriptedClient()  # what it answers in a chat
 
     def _answers(self) -> None:
         if not self.up:
@@ -90,7 +91,7 @@ def ollama(monkeypatch) -> Ollama:
     )
     monkeypatch.setattr(OllamaClient, "model_limits", lambda _s, _m: {})
     monkeypatch.setattr(OllamaClient, "model_vram_status", lambda _s, m: pretend.inside.get(m))
-    script = ScriptedClient()
+    script = pretend.script
     for name in ("chat", "chat_stream", "chat_stream_assembled"):
         monkeypatch.setattr(
             OllamaClient, name, lambda _s, *a, _n=name, **k: getattr(script, _n)(*a, **k)
@@ -144,6 +145,12 @@ def ticked(pg) -> list[str]:
 
 def marked(pg) -> str:
     return pg.evaluate("document.querySelector('#mmList .mm-item.is-marked').dataset.m")
+
+
+def double_click(pg, selector: str) -> None:
+    """With the mouse, where the thing is. A locator would scroll the page to it first."""
+    box = pg.locator(selector).bounding_box()
+    pg.mouse.dblclick(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, delay=20)
 
 
 def until(pg, condition: str, seconds: float = 5.0) -> None:
@@ -336,3 +343,63 @@ def test_the_list_arriving_late_leaves_the_marked_row_alone(gw, pg, ollama) -> N
     pg.keyboard.press("Enter")
     until(pg, "!mm.switching && document.querySelector('#modelMenu').classList.contains('hidden')")
     assert gw._model_spec == before
+
+
+def test_a_double_click_does_only_what_one_click_does(gw, pg, ollama) -> None:
+    # On Load the second click hit "Cancel", the button's next word: loading stopped again at once.
+    ollama.loading = 0.4
+    pg.click("#modelSwitch")
+    button = pg.locator(f'#mmList [data-mem="{LLAMA}"]')
+    double_click(pg, f'#mmList [data-mem="{LLAMA}"]')
+    expect(button).to_have_text("Unload")
+    assert list(ollama.inside) == [LLAMA]
+    # Later clicks count, also quick ones by keyboard.
+    button.press("Enter")
+    expect(button).to_have_text("Load")
+
+    # On a model the menu was gone after the first click, and the second one pressed what lay
+    # under it: "Try asking: Review this workspace" wrote itself into the message box.
+    box = pg.locator(f'#mmList [data-m="{GEMMA}"]').bounding_box()
+    pg.evaluate(
+        """box => { const b = document.createElement('button'); b.id = 'under'; b.textContent = 'x';
+        b.style.cssText = `position:fixed;left:${box.x}px;top:${box.y}px;width:${box.width}px;height:${box.height}px`;
+        b.onclick = () => { b.textContent = 'pressed'; }; document.body.appendChild(b); }""",
+        box,
+    )
+    double_click(pg, f'#mmList [data-m="{GEMMA}"]')
+    expect(pg.locator("#msName")).to_have_text("gemma3:4b")
+    assert pg.inner_text("#under") == "x"
+    assert pg.evaluate("document.activeElement.id") == "input"
+    pg.wait_for_timeout(600)
+    pg.click("#under")
+    assert pg.inner_text("#under") == "pressed"
+
+
+def test_the_menu_closes_when_the_focus_goes_elsewhere(gw, pg) -> None:
+    # Tab past its last button, or Ctrl+Shift+O for a new chat, and it stayed open over the page.
+    pg.click("#modelSwitch")
+    pg.focus("#mmProviders")
+    expect(pg.locator("#modelMenu")).to_be_visible()
+    pg.keyboard.press("Tab")
+    expect(pg.locator("#modelMenu")).to_be_hidden()
+
+    pg.click("#modelSwitch")
+    pg.wait_for_timeout(100)
+    pg.keyboard.press("Control+Shift+O")
+    expect(pg.locator("#modelMenu")).to_be_hidden()
+
+
+def test_a_reply_that_ends_leaves_the_open_menu_alone(gw, pg, ollama) -> None:
+    # It put the cursor in the message box, so what was meant for the search went into a message.
+    ollama.script.reply_delay = 0.6
+    pg.fill("#input", "hi there")
+    pg.press("#input", "Enter")
+    pg.click("#modelSwitch")
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+    pg.wait_for_selector("#stopBtn", state="hidden")
+    pg.wait_for_timeout(150)
+
+    pg.keyboard.type("gemma")
+
+    expect(pg.locator("#mmSearch")).to_have_value("gemma")
+    assert pg.input_value("#input") == ""

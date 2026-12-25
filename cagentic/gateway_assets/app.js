@@ -3299,7 +3299,7 @@ async function refreshChats(){
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,seq:0,at:0,rows:[],changes:0,switching:false,wish:''};
+const mm={catalog:null,seq:0,at:0,rows:[],changes:0,switching:false,wish:'',chosenAt:-1e9};
 const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -3333,7 +3333,7 @@ function isBig(name){ return /^magnitude:/.test(name||''); }
 function memCan(name){ return isBig(name)?mem.big:mem.available; }
 function memPending(){ return [...mem.rows.values()].some(r=>r.state==='loading'||r.state==='unloading'); }
 function memWatched(){
-  return !$('#modelMenu').classList.contains('hidden')||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed');
+  return modelMenuOpen()||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed');
 }
 function memLabel(name){ return modelShortName(String(name).replace(/^ollama:/,'')); }
 function memApply(r){
@@ -3401,6 +3401,8 @@ async function memAct(path,body){
 // One listener for every Load and Unload button, in the menu and in the Models dialog.
 document.addEventListener('click',e=>{
   const b=e.target.closest&&e.target.closest('[data-mem],[data-mem-all]'); if(!b) return;
+  // The rest of a double click: by now the button says Cancel, which nobody meant to press.
+  if(e.detail>1) return;
   if(b.hasAttribute('data-mem-all')){ memAct('/api/models/unload',{all:true}); return; }
   if(b.getAttribute('aria-disabled')==='true') return;
   const row=memRow(b.dataset.mem), inside=!!row&&(row.state==='loaded'||row.state==='loading');
@@ -3468,7 +3470,7 @@ function modelMenuMark(i,scroll){
 }
 // Draws the list again while somebody may be in it: the row they had moved to stays marked.
 function refreshModelMenu(){
-  if($('#modelMenu').classList.contains('hidden')) return;
+  if(!modelMenuOpen()) return;
   const at=mm.rows[mm.at], kept=at&&at.getAttribute('aria-selected')!=='true'?at.dataset.m:'', top=$('#mmList').scrollTop;
   renderModelMenu();
   const row=kept?mm.rows.findIndex(it=>it.dataset.m===kept):-1;
@@ -3494,7 +3496,7 @@ async function chooseModel(spec){
 }
 async function switchModel(m){
   if(!state.bootReady) return;
-  closeModelMenu(); input.focus();
+  closeModelMenu(); input.focus(); mm.chosenAt=performance.now();
   if(m===state.settings.model&&!mm.switching) return;
   const r=await chooseModel(m); if(!r) return;
   if(r.error) toast(r.error.message||'The model could not be switched.',true);
@@ -3519,10 +3521,20 @@ function toggleModelMenu(){
   loadModelCatalog(); memPoll();
   requestAnimationFrame(()=>$('#mmSearch').focus());
 }
+function modelMenuOpen(){ return !$('#modelMenu').classList.contains('hidden'); }
 function closeModelMenu(){
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
 }
+// A model is chosen with the first click of a double click and the menu is gone. The second one
+// would press what lay under it, such as a suggestion that writes itself into the message box.
+for(const type of ['mousedown','mouseup','click','dblclick']) document.addEventListener(type,e=>{
+  if(e.detail>1&&performance.now()-mm.chosenAt<600){ e.preventDefault(); e.stopPropagation(); }
+},true);
+// The menu belongs to whoever is in it: Tab past its end, or a shortcut leading elsewhere, closes it.
+document.addEventListener('focusin',e=>{
+  if(modelMenuOpen()&&!e.target.closest('#modelMenu,#modelSwitch')) closeModelMenu();
+});
 $('#modelSwitch').onclick=e=>{ e.stopPropagation(); toggleModelMenu(); };
 $('#modelSwitch').addEventListener('keydown',e=>{
   if(e.target!==e.currentTarget) return;
@@ -3717,7 +3729,7 @@ function finishTurn(announce=true, refresh=true){
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
-  if(!(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))&&!_visibleDialog()) input.focus();
+  if(!(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))&&!_visibleDialog()&&!modelMenuOpen()) input.focus();
   _abortCtrl=null;
   // `announce` is true only for a reply that completed normally.
   const next=unqueue(!announce);
