@@ -192,3 +192,74 @@ def test_a_reminder_rings_to_the_second_even_while_a_calendar_hangs(monkeypatch)
         let_go.set()
         monitor.stop()
     assert not monitor.running
+
+
+def test_a_second_reminder_does_not_wait_while_the_first_is_shown(monkeypatch):
+    """It fell due while the message for the first was on its way out, and then came with the next
+    look, half a minute later."""
+    shown: list[tuple[float, str]] = []
+
+    def slow(item: dict) -> None:
+        shown.append((time.time(), item["title"]))
+        time.sleep(0.6)
+
+    monkeypatch.setattr(proactive, "_desktop_notify", slow)
+    now = time.time()
+    reminders.add("first", due_at=now - 1)
+    second = reminders.add("second", due_at=now + 0.4)
+    monitor = proactive.ProactiveMonitor({})
+    monitor.start()
+    try:
+        end = time.monotonic() + 5
+        while len(shown) < 2 and time.monotonic() < end:
+            time.sleep(0.05)
+    finally:
+        monitor.stop()
+    assert [title for _, title in shown] == ["first", "second"]
+    assert shown[1][0] - second.due_at < 1.5
+
+
+def test_the_buttons_of_a_notice():
+    due = time.time() - 60
+    for text in ("ticked off", "put off", "hidden"):
+        reminders.add(text, due_at=due)
+    proactive.scan()
+    by_title = {n["title"]: n["id"] for n in proactive.board()["items"]}
+    assert proactive.board()["unread"] == 3
+    assert proactive.answer(by_title["ticked off"], "done") == "Done."
+    assert "rings again tomorrow at 09:00" in proactive.answer(
+        by_title["put off"], "later", "tomorrow at 9:00"
+    )
+    assert proactive.answer(by_title["hidden"], "dismiss") == ""
+    assert proactive.board()["items"] == []
+    # Hiding the notice is not ticking off the reminder.
+    assert {r.text: r.status for r in reminders.list_all(include_done=True)} == {
+        "ticked off": "done",
+        "put off": "snoozed",
+        "hidden": "pending",
+    }
+    for bad in (("nothing", "done"), (by_title["hidden"], "explode")):
+        with pytest.raises(ValueError):
+            proactive.answer(*bad)
+
+
+def test_a_notice_does_not_outlive_what_it_says():
+    start = time.time() + 600
+    first = personal_os.create_event("Team meeting", start_at=start - 300, end_at=start + 3600)
+    second = personal_os.create_event("Dentist", start_at=start, end_at=start + 3600)
+    proactive.scan()
+    titles = {n["title"] for n in proactive.board()["items"]}
+    assert titles == {"Team meeting", "Dentist", "Two events at the same time"}
+    # Moved to another day, there is nothing to announce and no clash.
+    personal_os.update_event(second["id"], start_at=start + 86400, end_at=start + 90000)
+    assert [n["title"] for n in proactive.board()["items"]] == ["Team meeting"]
+    personal_os.delete_event(first["id"])
+    assert proactive.board()["items"] == []
+
+
+def test_a_message_of_the_system_shows_no_formatting():
+    text = (
+        "## Today\n\n- **Call** the [dentist](https://x.example/1)\n- `git push`\n\n```\ncode\n```"
+    )
+    assert proactive.plain(text) == "Today\n• Call the dentist\n• git push"
+    assert proactive.plain("2 * 3 * 4 and snake_case_name") == "2 * 3 * 4 and snake_case_name"

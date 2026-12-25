@@ -89,6 +89,11 @@ def _until(
     last = read_time(end_at, "end")
     if last and last.kind != "day":
         last = read_time(end_at, "end", first.at)  # "16:00" and "in an hour" count from the start
+    if last and last.kind == "clock":
+        if last.at - first.at > 23 * 3600 and when.clock(last.at) == when.clock(first.at):
+            last = None  # a small model repeats the start: 15:00 to 15:00 is not a whole day
+        elif last.at - first.at > 18 * 3600:
+            raise ValueError("event end time must be after its start time")
     if last is None and length not in (None, ""):
         count = str(length).strip()
         if count.replace(".", "", 1).isdigit():
@@ -244,6 +249,10 @@ def list_goals(*, include_completed: bool = True) -> list[dict]:
         )
     )
     return goals
+
+
+def get_goal(goal_id: str) -> dict | None:
+    return _match("os_goals", goal_id)
 
 
 def update_goal(goal_id: str, **changes: Any) -> dict | None:

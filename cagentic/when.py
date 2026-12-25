@@ -269,13 +269,13 @@ def _at(day: date, minutes: int) -> datetime:
 
 
 def _next(minutes: int, twice: bool, base: datetime) -> datetime:
-    """The next time a clock shows this. "At 5" is five in the afternoon, unless that is over."""
+    """The next time a clock shows this. "At 5" is five in the afternoon, never in the morning."""
     for days in (0, 1):
         for hours in (0, 12) if twice else (0,):
             moment = _at(base.date() + timedelta(days=days), minutes + hours * 60)
-            if moment > base and not (twice and moment.hour < 5):
+            if moment > base and not (twice and moment.hour < 6):
                 return moment
-    return _at(base.date() + timedelta(days=1), minutes)
+    return _at(base.date() + timedelta(days=1), minutes + (12 * 60 if twice else 0))
 
 
 def _day_only(day: date, base: datetime) -> Moment:
@@ -588,6 +588,10 @@ def say_repeat(days, clock: str) -> str:
         names = [_DAY_NAMES[day] for day in days]
         named = " and ".join([", ".join(names[:-1]), names[-1]] if names[1:] else names)
     return f"every {named} at {clock}"
+
+
+def clock(at: float) -> str:
+    return f"{datetime.fromtimestamp(at):%H:%M}"
 
 
 def say_now() -> str:

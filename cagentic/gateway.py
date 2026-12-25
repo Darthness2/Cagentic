@@ -2394,6 +2394,26 @@ class Gateway:
         finally:
             self._routine_lock.release()
 
+    def notices(self) -> dict:
+        """What waits for the person: a reminder that is due, an event, a routine's result."""
+        monitor = self.proactive_monitor
+        return {
+            **proactive.board(),
+            # Whether the system showed them too. If not, the page says it when one comes.
+            "announced": monitor.enabled and monitor.desktop_notifications,
+        }
+
+    def answer_notice(self, data: dict) -> dict:
+        action = str(data.get("action") or "")
+        try:
+            if action == "read_all":
+                proactive.mark_all_read()
+                return self.notices()
+            said = proactive.answer(str(data.get("id") or ""), action, str(data.get("until") or ""))
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return {**self.notices(), "said": said}
+
     # -- settings -----------------------------------------------------------
 
     def get_settings(self) -> dict:
@@ -5176,6 +5196,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().list_devices())
         elif path == "/api/memory":
             self._json(self._gw().memory_overview())
+        elif path == "/api/notices":
+            self._json(self._gw().notices())
         elif path == "/api/export/everything":
             self._json(self._gw().export_everything())
         elif path == "/api/chats/export":
@@ -5495,12 +5517,14 @@ class _Handler(BaseHTTPRequestHandler):
             "/api/memory/restore",
             "/api/memory/update",
             "/api/skills/delete",
+            "/api/notices",
         ):
             handler = {
                 "/api/memory/forget": gw.memory_forget,
                 "/api/memory/restore": gw.memory_restore,
                 "/api/memory/update": gw.memory_update,
                 "/api/skills/delete": gw.skill_delete,
+                "/api/notices": gw.answer_notice,
             }[path]
             result = handler(self._body())
             self._json(result, status=400 if result.get("error") else 200)

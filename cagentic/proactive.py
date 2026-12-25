@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -108,20 +109,65 @@ def create_notification(
     return item if is_new[0] else None
 
 
-def _still_current(item: dict, now: float, waiting: dict[str, float]) -> bool:
+def _clash_text(first: dict, second: dict, now: float) -> str:
+    start = when.say(float(second["start_at"]), now)
+    return f"{first['title']} and {second['title']} overlap {start}."
+
+
+def _goal_text(goal: dict, now: float) -> str:
+    due = when.say(float(goal["target_at"]), now, timed=False)
+    return f"This goal is at {goal.get('progress', 0)}% and due {due}."
+
+
+def _event_text(event: dict, now: float) -> str:
+    said = personal_os.say_span(event, now)
+    place = f" · {event['location']}" if event.get("location") else ""
+    return f"{said[0].upper()}{said[1:]}{place}"
+
+
+def _still_true(item: dict, now: float) -> str | None:
+    """What the notice says today, or None when it has been dealt with.
+
+    "Tomorrow at 15:30" is wrong the next morning, and a clash is none any more once one of the two
+    events was moved.
+    """
     expires = item.get("expires_at")
     if item.get("dismissed") or (expires is not None and float(expires) < now):
-        return False
-    return item.get("kind") != "reminder" or waiting.get(str(item.get("ref"))) == item.get("at")
+        return None
+    kind, ref, at = item.get("kind"), str(item.get("ref") or ""), item.get("at")
+    if kind == "reminder":
+        r = reminders.get(ref)
+        if r is None or r.status not in reminders.OPEN or r.due_at != at:
+            return None
+        rhythm = r.rhythm()
+        often = f" · {when.say_repeat(rhythm.days, rhythm.clock)}" if rhythm else ""
+        return f"Due {when.say(r.due_at or now, now)}{often}"
+    if kind in ("event", "conflict"):
+        events = [personal_os.get_event(part) for part in ref.split("+")]
+        real = [e for e in events if e and e.get("status") != "cancelled"]
+        if len(real) < len(events) or float(real[-1]["start_at"]) != at:
+            return None
+        if kind == "event":
+            return _event_text(real[0], now)
+        return _clash_text(*real, now) if float(real[0].get("end_at") or 0) > at else None
+    if kind == "goal":
+        goal = personal_os.get_goal(ref)
+        open_ = goal and goal.get("status") == "active" and int(goal.get("progress") or 0) < 80
+        return _goal_text(goal, now) if goal and open_ and goal.get("target_at") == at else None
+    return str(item.get("body") or "")
 
 
 def list_notifications(*, include_dismissed: bool = False, limit: int = 50) -> list[dict]:
+    now = time.time()
     items = [item for item in storage.list_values(_NS) if isinstance(item, dict)]
-    if not include_dismissed:
-        waiting = {r.id: r.due_at for r in reminders.list_all() if r.due_at}
-        items = [item for item in items if _still_current(item, time.time(), waiting)]
     items.sort(key=lambda item: float(item.get("created_at") or 0), reverse=True)
-    return items[: max(1, min(200, int(limit)))]
+    if include_dismissed:
+        return items[: max(1, min(200, int(limit)))]
+    current = []
+    for item in items:
+        if len(current) < limit and (said := _still_true(item, now)) is not None:
+            current.append({**item, "body": said})
+    return current
 
 
 def unread_count() -> int:
@@ -136,6 +182,72 @@ def mark_read(notification_id: str, *, read: bool = True) -> dict | None:
     item["updated_at"] = time.time()
     storage.put(_NS, str(item["id"]), item, float(item["updated_at"]))
     return item
+
+
+def answer(notification_id: str, action: str, until: str = "") -> str:
+    """What the buttons of a notice do, and what to say about it. ValueError when it can't be."""
+    item = _match(notification_id)
+    if item is None:
+        raise ValueError("That notice is gone.")
+    if action == "dismiss":
+        dismiss(notification_id)
+        return ""
+    if item.get("kind") != "reminder" or action not in ("done", "later"):
+        raise ValueError("That can't be done with this notice.")
+    ref = str(item.get("ref") or "")
+    if action == "done":
+        found = reminders.done(ref)
+        said = (
+            f"Done. It comes back {when.say(found.due_at)}." if found and found.repeat else "Done."
+        )
+    else:
+        moment = when.parse(until or "in 1 hour")
+        if moment is None or moment.at <= time.time():
+            raise ValueError("That time isn't clear, or it is over.")
+        found = reminders.snooze(ref, moment.at)
+        said = f"It rings again {when.say(moment.at)}."
+    dismiss(notification_id)
+    if found is None:
+        raise ValueError("That reminder is gone.")
+    return said
+
+
+_FORMATTING = (
+    (re.compile(r"```.*?(?:```|\Z)", re.S), " "),
+    (re.compile(r"!?\[([^\]]*)\]\([^)]*\)"), r"\1"),
+    (re.compile(r"^[ \t]{0,3}(?:#{1,6}|>)[ \t]*", re.M), ""),
+    (re.compile(r"^[ \t]*[-*+][ \t]+", re.M), "• "),
+    (re.compile(r"\*\*|__|~~|`"), ""),
+    (re.compile(r"(?<!\w)[*_](?=\S)|(?<=\S)[*_](?!\w)"), ""),
+    (re.compile(r"\n\s*\n+"), "\n"),
+)
+
+
+def plain(markdown: str) -> str:
+    """The words of a model's answer, for a message of the system, which shows no formatting."""
+    for pattern, instead in _FORMATTING:
+        markdown = pattern.sub(instead, markdown)
+    return markdown.strip()
+
+
+def board() -> dict:
+    """What the bell in the app shows, and in how many seconds that may change."""
+    now = time.time()
+    items = [
+        {
+            "id": item["id"],
+            "kind": item.get("kind") or "",
+            "title": item["title"],
+            "detail": plain(item["body"])[:300],
+            "unread": not item.get("read"),
+        }
+        for item in list_notifications()
+    ]
+    return {
+        "items": items,
+        "unread": sum(item["unread"] for item in items),
+        "next": round(next_moment(now) - now, 1),
+    }
 
 
 def mark_all_read() -> int:
@@ -196,14 +308,12 @@ def _starting_events(events: list[dict], now: float) -> Iterator[dict]:
         else:
             told, over = start - EVENT_LEAD, max(start + 60, min(end, start + 1800))
         if told <= now < over:
-            said = personal_os.say_span(event, now)
-            place = f" · {event['location']}" if event.get("location") else ""
             yield {
                 "kind": "event",
                 "ref": event["id"],
                 "at": start,
                 "title": event["title"],
-                "body": f"{said[0].upper()}{said[1:]}{place}",
+                "body": _event_text(event, now),
                 "expires_at": max(end, over),
             }
 
@@ -221,7 +331,7 @@ def _clashes(events: list[dict], now: float) -> Iterator[dict]:
                     "ref": f"{first['id']}+{second['id']}",
                     "at": start,
                     "title": "Two events at the same time",
-                    "body": f"{first['title']} and {second['title']} overlap {when.say(start, now)}.",
+                    "body": _clash_text(first, second, now),
                     "expires_at": start,
                     "action_prompt": "Help me sort out two events that overlap.",
                 }
@@ -239,7 +349,7 @@ def _goals_at_risk(now: float) -> Iterator[dict]:
                     "ref": goal["id"],
                     "at": target,
                     "title": goal["title"],
-                    "body": f"This goal is at {progress}% and due {when.say(target, now, timed=False)}.",
+                    "body": _goal_text(goal, now),
                     "expires_at": target + 86400,
                     "action_prompt": f"Make a practical plan for my goal: {goal['title']}.",
                 }
@@ -271,7 +381,7 @@ def scan(
     return created
 
 
-def _next_moment(now: float) -> float:
+def next_moment(now: float) -> float:
     """When there is something to say again: a reminder for 9:00 came up to a minute later."""
     moments = [r.due_at for r in reminders.list_all() if r.due_at and r.due_at > now]
     events = personal_os.list_events(start_at=now, end_at=now + 3600)
@@ -330,7 +440,7 @@ def _windows_toast_command() -> list[str]:
 
 def _desktop_notify(item: dict) -> None:
     title = str(item.get("title") or "Cagentic")[:120]
-    body = str(item.get("body") or "")[:500]
+    body = plain(str(item.get("body") or ""))[:500]
     try:
         if sys.platform == "darwin":
             # It comes from "Script Editor", so the name of the app has to be in the text.
@@ -509,11 +619,11 @@ class ProactiveMonitor:
             reminders.changed.clear()
             if stop.is_set():
                 return
-            pause = 60.0
+            pause, seen = 60.0, time.time()
             try:
                 self.look()
-                now = time.time()
-                pause = max(0.5, min(60.0, self.interval, _next_moment(now) - now))
+                # From before that: one that fell due while the last was being shown would wait.
+                pause = max(0.2, min(60.0, self.interval, next_moment(seen) - time.time()))
             except Exception:
                 _log.warning("looking for what is due failed", exc_info=True)
             reminders.changed.wait(pause)

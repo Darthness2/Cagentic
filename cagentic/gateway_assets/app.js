@@ -3968,7 +3968,7 @@ async function boot(){
     stNoteFileProblem(b.settings.file_problem);
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.
-    memPoll(); loadModelCatalog();
+    memPoll(); loadModelCatalog(); lookAtNotices();
     // Ready to type on launch, like every chat app; the skip link stays first in
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
@@ -4531,6 +4531,71 @@ $('#headerMenu').addEventListener('keydown',e=>{
 document.addEventListener('click',e=>{
   if(!e.target.closest('.header-actions')) closeHeaderMenu();
 });
+
+// ---- NOTICES ----------------------------------------------------------------
+// A reminder that is due, an event about to start, a routine's result. They were a message of the
+// system and nothing else: gone after five seconds, with nothing to press and nowhere to find them.
+const notices={timer:0,seq:0,seen:null};
+async function lookAtNotices(){
+  clearTimeout(notices.timer); const seq=++notices.seq; let next=30;
+  try{ const r=await api('/api/notices'); if(seq!==notices.seq) return; paintNotices(r); next=r.next+1; }
+  catch(e){ if(seq!==notices.seq) return; }  // no answer: the bell stays as it is
+  notices.timer=setTimeout(lookAtNotices,1000*Math.max(1,Math.min(next,document.hidden?300:30)));
+}
+function noticeRow(n){
+  const act=(name,label,until)=>'<button class="st-btn'+(name==='done'?'':' quiet')+'" type="button" data-act="'+name+'"'+(until?' data-until="'+until+'"':'')+'>'+label+'</button>';
+  return '<li class="notice" data-id="'+esc(n.id)+'"><div class="notice-text"><strong>'+esc(n.title)+'</strong>'+(n.detail?'<small>'+esc(n.detail)+'</small>':'')+'</div>'+
+    '<button class="icon-btn sm" type="button" data-act="dismiss" title="Hide" aria-label="Hide: '+esc(n.title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>'+
+    (n.kind==='reminder'?'<div class="notice-acts">'+act('done','Done')+act('later','In 1 hour','in 1 hour')+act('later','Tomorrow','tomorrow at 9:00')+'</div>':'')+'</li>';
+}
+function paintNotices(r){
+  const list=$('#noticeList'), html=r.items.map(noticeRow).join('');
+  const inside=$('#noticePanel').contains(document.activeElement);
+  const fresh=notices.seen?r.items.filter(n=>n.unread&&!notices.seen.has(n.id)):[];
+  notices.seen=new Set(r.items.map(n=>n.id));
+  if(!r.items.length) closeNotices();
+  $('#noticeWrap').hidden=!r.items.length;
+  $('#noticeCount').textContent=r.unread>9?'9+':r.unread||'';
+  $('#noticeBtn').setAttribute('aria-label',r.unread?'Notifications, '+r.unread+' new':'Notifications');
+  if(notices.html!==html){
+    // Not on every look: the button under the pointer would be a new one each time.
+    notices.html=list.innerHTML=html;
+    if(inside) (r.items.length?$('#noticePanel'):input).focus();
+  }
+  if(!$('#noticePanel').classList.contains('hidden')&&r.unread) noticeAct({action:'read_all'});
+  if(!fresh.length) return;
+  const what=fresh.length>1?fresh.length+' new notifications':fresh[0].title;
+  // The system has shown it already, unless that is switched off.
+  if(r.announced) $('#noticeStatus').textContent=what;
+  else toast(what,false,{label:'Show',run:openNotices});
+}
+async function noticeAct(body){
+  const seq=++notices.seq;
+  try{ const r=await api('/api/notices',body); if(seq===notices.seq) paintNotices(r); if(r.said) toast(r.said); }
+  catch(e){ toast(e.message||'That didn\u2019t work. Try again.',true); }
+  if(seq===notices.seq) lookAtNotices();
+}
+function openNotices(){
+  if($('#noticeWrap').hidden) return;
+  closeModelMenu(); closeHeaderMenu();
+  $('#noticePanel').classList.remove('hidden'); $('#noticeBtn').setAttribute('aria-expanded','true');
+  $('#noticePanel').focus();
+  noticeAct({action:'read_all'});
+}
+function closeNotices(restoreFocus=false){
+  const panel=$('#noticePanel'); if(panel.classList.contains('hidden')) return;
+  const inside=panel.contains(document.activeElement);
+  panel.classList.add('hidden'); $('#noticeBtn').setAttribute('aria-expanded','false');
+  if(inside&&restoreFocus) $('#noticeBtn').focus();
+}
+$('#noticeBtn').addEventListener('click',()=>{ $('#noticePanel').classList.contains('hidden')?openNotices():closeNotices(true); });
+$('#noticeList').addEventListener('click',e=>{
+  // The second half of a double click lands on the notice that moved up.
+  const b=e.target.closest('[data-act]'); if(!b||e.detail===2) return;
+  noticeAct({id:b.closest('.notice').dataset.id,action:b.dataset.act,until:b.dataset.until||''});
+});
+document.addEventListener('click',e=>{ if(!e.target.closest('#noticeWrap,#appToast')) closeNotices(); });
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bootReady) lookAtNotices(); });
 
 // ---- DRAWER / MODAL ---------------------------------------------------------
 const SIDEBAR_MEDIA=window.matchMedia('(min-width: 901px)');
@@ -5198,6 +5263,7 @@ document.addEventListener('keydown',e=>{
     else if(!$('#settingsModal').classList.contains('hidden')) closeSettings();
     else if(!$('#modelsModal').classList.contains('hidden')) mbEsc();
     else if(!$('#headerMenu').classList.contains('hidden')) closeHeaderMenu(true);
+    else if(!$('#noticePanel').classList.contains('hidden')) closeNotices(true);
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();

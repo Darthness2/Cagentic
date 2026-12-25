@@ -57,6 +57,7 @@ def _read(text: str) -> str:
         ("in 1h30m", "2026-12-25 18:57"),
         ("in 2 weeks", "2027-01-08 17:27"),
         ("at 9", "2026-12-25 21:00"),
+        ("at 5", "2026-12-26 17:00"),
         ("at 09:00", "2026-12-26 09:00"),
         ("5pm", "2026-12-26 17:00"),
         ("half past 6", "2026-12-25 18:30"),
@@ -261,6 +262,8 @@ def test_an_event_lasts_as_long_as_it_was_said_to():
         ({"start": "2027-01-04 15:00"}, ("15:00", "16:00", False)),
         ({"start": "2027-01-04 15:00", "end": "16:30"}, ("15:00", "16:30", False)),
         ({"start": "2027-01-04 15:00", "end": "2027-01-04 15:00"}, ("15:00", "16:00", False)),
+        ({"start": "2027-01-04 15:00", "end": "15:00"}, ("15:00", "16:00", False)),
+        ({"start": "2027-01-04 22:00", "end": "6:00"}, ("22:00", "06:00", False)),
         ({"start": "2027-01-04 15:00", "duration": 45}, ("15:00", "15:45", False)),
         ({"start": "2027-01-04 15:00", "duration": "2 hours"}, ("15:00", "17:00", False)),
         ({"start": "2027-01-04"}, ("00:00", "00:00", True)),
@@ -271,6 +274,12 @@ def test_an_event_lasts_as_long_as_it_was_said_to():
         found = (_clock(event["start_at"]), _clock(event["end_at"]), event["all_day"])
         assert found == span, args
         personal_os.delete_event(event["id"])
+
+
+def test_an_event_does_not_end_before_it_starts():
+    for end in ("14:00", "2027-01-04 14:00", "2027-01-03"):
+        answer = _call("calendar_event_add", title="Meeting", start="2027-01-04 15:00", end=end)
+        assert answer.startswith("ERROR") and "after its start" in answer, end
 
 
 def test_an_event_without_a_readable_start_is_refused_with_the_reason():
