@@ -209,6 +209,28 @@ def model_display_name(spec: str) -> tuple[str, str]:
     return name, ""
 
 
+def ollama_address(typed: str) -> str:
+    """The address an Ollama is reached at, from what somebody typed or pasted.
+
+    Raises ValueError for one nothing can connect to, such as a port above 65535. Ollama's own
+    pages (".../api/tags", ".../v1") stand for the server they are on. Any other path stays,
+    because a proxy may serve Ollama under one.
+    """
+    from .ollama_client import OllamaClient
+
+    text = typed.strip().strip("\"'").strip()
+    if not text:
+        return "http://localhost:11434"
+    parts = urlparse(text if "://" in text else f"http://{text}")
+    if parts.scheme not in ("http", "https") or not parts.hostname or re.search(r"\s", text):
+        raise ValueError(text)
+    netloc = parts.netloc.rstrip(":")
+    path = re.sub(r"/(?:api|v1)(?:/.*)?$", "", parts.path).rstrip("/")
+    if parts.scheme == "https" and parts.port is None and not path:
+        netloc += ":443"  # The client would add Ollama's 11434, where no https is served.
+    return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
+
+
 RESPONSE_STYLES = ("default", "concise", "detailed")
 _RESPONSE_STYLE_PROMPTS = {
     "concise": (
@@ -2924,22 +2946,18 @@ class Gateway:
         """Point Cagentic at another Ollama. Applies to the running client when one is in use."""
         from .ollama_client import OllamaClient
 
-        host = str(raw or "").strip() or "http://localhost:11434"
-        if "://" not in host:
-            host = "http://" + host
-        parsed = urlparse(host)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return "The Ollama address must look like http://localhost:11434"
         if os.environ.get("OLLAMA_HOST"):
             return "OLLAMA_HOST is set in the environment and overrides this setting."
-        self.config["host"] = host.rstrip("/")
+        try:
+            host = ollama_address(str(raw or ""))
+        except ValueError:
+            # Found out before it is kept: no client can be built from a config.json with such
+            # an address in it, and then the app doesn't start any more.
+            return "That address can't be used. It should look like http://localhost:11434"
+        self.config["host"] = host
         for client in {id(c): c for c in (self.agent.client, self.engine.client)}.values():
             if isinstance(client, OllamaClient):
-                try:
-                    client.host = host
-                    self.config["host"] = client.host
-                except Exception as exc:
-                    return f"That address couldn't be used: {exc}"
+                client.host = host
         return None
 
     def delete_all_chats(self) -> dict:

@@ -14,11 +14,13 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import config as _config
 from cagentic import gateway as gateway_module
 from cagentic import sessions
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
+from cagentic.providers import build_client
 
 _ROOT = Path(__file__).resolve().parents[1]
 _ASSETS = _ROOT / "cagentic" / "gateway_assets"
@@ -169,6 +171,50 @@ def test_the_ollama_address_is_validated_and_applied_to_the_live_client(gw) -> N
     assert gw.agent.client.host == "http://localhost:11500"
     assert gw.config["host"] == "http://localhost:11500"
     assert "error" in gw.update_settings({"ollama_host": "ftp://nope"})
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["http://localhost:99999", "http://[::1", "http://", "my computer", "http://localhost:abc"],
+)
+def test_an_ollama_address_that_cant_be_used_is_never_kept(gw, address) -> None:
+    # It said "couldn't be used" and wrote it to config.json all the same. No client could be
+    # built from that file any more, so the app didn't start again, and Settings was out of reach.
+    gw.update_settings({"ollama_host": "http://localhost:11500"})
+
+    result = gw.update_settings({"ollama_host": address})
+
+    assert "http://localhost:11434" in result["error"]  # what one looks like
+    assert result["providers"]["ollama"]["host"] == "http://localhost:11500"
+    assert gw.agent.client.host == "http://localhost:11500"
+    saved = _config.load()
+    assert saved["host"] == "http://localhost:11500"
+    build_client(saved, "ollama")
+
+
+@pytest.mark.parametrize(
+    ("typed", "kept"),
+    [
+        (" http://localhost:11434/ ", "http://localhost:11434"),
+        ('"http://192.168.1.20:11434"', "http://192.168.1.20:11434"),
+        ("192.168.1.20", "http://192.168.1.20:11434"),
+        # Ollama's own pages, copied from its documentation or another program's settings.
+        ("http://localhost:11434/api", "http://localhost:11434"),
+        ("localhost:11434/api/tags", "http://localhost:11434"),
+        ("http://localhost:11434/v1", "http://localhost:11434"),
+        ("http://localhost:11434/v1/chat/completions?x=1#y", "http://localhost:11434"),
+        # A proxy may have a path of its own, and https means its usual port.
+        ("https://box.example/ollama/", "https://box.example/ollama"),
+        ("https://box.example/ollama/api/tags", "https://box.example/ollama"),
+        ("https://box.example", "https://box.example:443"),
+        ("", "http://localhost:11434"),
+    ],
+)
+def test_an_ollama_address_is_kept_as_the_server_it_names(gw, typed, kept) -> None:
+    result = gw.update_settings({"ollama_host": typed})
+
+    assert "error" not in result
+    assert (gw.config["host"], gw.agent.client.host) == (kept, kept)
 
 
 def test_the_environment_wins_over_a_saved_ollama_address(gw, monkeypatch) -> None:
