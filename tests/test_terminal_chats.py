@@ -1,0 +1,198 @@
+"""Chats in the terminal: taking one up again, undoing turns, deleting.
+
+The app goes back to a chat's folder, its model and what was said. In the terminal `--continue`
+did none of the three: the next "make the header blue" was done in whatever folder the terminal
+was opened in, by whatever model is the default.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from cagentic import cli, sessions
+from cagentic import gateway as gateway_module
+from cagentic.agent import Agent
+
+
+class _Client:
+    """Answers every message."""
+
+    host = "http://127.0.0.1:1"
+
+    def list_models(self) -> list[str]:
+        return ["test-model"]
+
+    def chat_stream_assembled(self, *_args, **_kwargs):
+        yield "delta", "sure"
+        yield "done", {"message": {"role": "assistant", "content": "sure"}}
+
+
+class _Typed:
+    """The prompt, with a person who types these lines."""
+
+    status_note = None
+
+    def __init__(self, *lines: str) -> None:
+        self.lines = iter(lines)
+
+    def ask(self, _prefix: str, default: str = "") -> str:
+        return next(self.lines)
+
+
+@pytest.fixture
+def folders(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(cli, "_build_client", lambda *_a, **_k: _Client())
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    return one, two
+
+
+def _talk(agent: Agent, monkeypatch, *lines: str, **kwargs) -> Agent:
+    monkeypatch.setattr(cli, "Prompt", lambda: _Typed(*lines, "/quit"))
+    assert cli.repl(agent, {}, **kwargs) == 0
+    return agent
+
+
+def _agent(folder, model="test-model") -> Agent:
+    return Agent(_Client(), model, folder, config={})
+
+
+def _questions(chat_id: str) -> list[str]:
+    return [m["content"] for m in sessions.load(chat_id)["messages"] if m["role"] == "user"]
+
+
+def _again(**options) -> cli.RuntimeOptions:
+    return cli.RuntimeOptions(mode="chat", continue_last=True, **options)
+
+
+def test_a_chat_goes_on_in_the_folder_it_was_held_in(folders, monkeypatch, capsys):
+    one, two = folders
+    _talk(_agent(one), monkeypatch, "hello")
+
+    agent = _agent(two)
+    assert cli._resume_session(agent, _again()) is not None
+    assert agent.state.workspace == one
+
+    # `-C` says where to work, so there it only says that the chat was somewhere else.
+    agent = _agent(two)
+    cli._resume_session(agent, _again(cwd=two))
+    assert agent.state.workspace == two
+    assert "this chat worked in" in capsys.readouterr().out
+
+    one.rmdir()
+    agent = _agent(two)
+    cli._resume_session(agent, _again())
+    assert agent.state.workspace == two
+    assert "not there any more" in " ".join(capsys.readouterr().out.split())
+
+
+def test_resume_goes_back_to_the_folder_too(folders, monkeypatch, capsys):
+    one, two = folders
+    _talk(_agent(one), monkeypatch, "hello")
+    chat = sessions.list_all()[0]["id"]
+    agent = _talk(_agent(two), monkeypatch, f"/resume {chat}", "and on")
+    assert agent.state.workspace == one
+    assert _questions(chat) == ["hello", "and on"]
+
+
+def test_looking_at_a_chat_of_the_app_does_not_move_it(folders, monkeypatch):
+    """One without a folder is in the app's usual one, and stays there until it is gone on with."""
+    chat = sessions.make("test-model")
+    chat["messages"] = [{"role": "user", "content": "from the app", "_id": "a"}]
+    sessions.save(chat)
+    _talk(_agent(folders[1]), monkeypatch, f"/resume {chat['id']}")
+    assert not sessions.load(chat["id"]).get("workspace")
+
+
+def test_the_app_opens_a_chat_of_the_terminal_in_its_folder(folders, monkeypatch):
+    one, two = folders
+    _talk(_agent(one), monkeypatch, "hello")
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    app = gateway_module.Gateway(_agent(two), {}, port=0)
+    app.load_chat(sessions.list_all()[0]["id"])
+    assert app.agent.state.workspace == one
+
+
+def test_a_chat_goes_on_with_its_own_model(folders, monkeypatch, capsys):
+    one, _two = folders
+    _talk(_agent(one, "the-big-one"), monkeypatch, "hello")
+
+    agent = _agent(one)
+    cli._resume_session(agent, _again())
+    assert agent.model == "the-big-one"
+
+    agent = _agent(one)
+    cli._resume_session(agent, _again(model="test-model"))  # -m says otherwise
+    assert agent.model == "test-model"
+
+    def no_key(*_a, **_k):
+        raise RuntimeError("add a key first")
+
+    monkeypatch.setattr(cli, "_build_client", no_key)
+    agent = _agent(one)
+    assert cli._resume_session(agent, _again()) is not None, "it has to open all the same"
+    assert agent.model == "test-model"
+    assert "add a key first" in " ".join(capsys.readouterr().out.split())
+
+
+def test_a_chat_that_goes_on_is_shown_and_can_be_retried(folders, monkeypatch, capsys):
+    one, _two = folders
+    _talk(_agent(one), monkeypatch, "first", "second question")
+    capsys.readouterr()
+    agent = _agent(one)
+    chat = cli._resume_session(agent, _again())
+    _talk(agent, monkeypatch, "/retry", resumed=chat)
+    out = capsys.readouterr().out
+    assert "second question" in out and "sure" in out
+    assert "Tell me what you need" not in out, "that is for a new chat"
+    assert "retrying: second question" in out
+    assert _questions(chat["id"]) == ["first", "second question"]
+
+
+def test_an_unknown_chat_ends_instead_of_starting_an_empty_one(folders, monkeypatch, capsys):
+    one, _two = folders
+    _talk(_agent(one), monkeypatch, "hello")
+    capsys.readouterr()
+    assert cli.main(["-C", str(one), "-m", "test-model", "--resume", "nope", "-p", "go on"]) == 1
+    said = capsys.readouterr()
+    assert "no session matching 'nope'" in said.err and "sure" not in said.out
+
+
+def test_what_is_said_with_p_in_a_chat_is_part_of_it(folders, monkeypatch):
+    one, _two = folders
+    _talk(_agent(one), monkeypatch, "hello")
+    chat = sessions.list_all()[0]["id"]
+    assert cli.main(["-m", "test-model", "--resume", chat, "-p", "and this"]) == 0
+    assert _questions(chat) == ["hello", "and this"]
+    assert cli.main(["-C", str(one), "-m", "test-model", "-p", "on its own"]) == 0
+    assert len(sessions.list_all()) == 1, "without a chat to go on with nothing is stored"
+
+
+def test_a_chat_is_shown_again_as_it_looked(capsys):
+    """The raw names of the tools, a pasted text run together, and nothing about a stopped reply."""
+    call = {"id": "1", "function": {"name": "run_bash", "arguments": {"command": "echo hi"}}}
+    cli._replay_conversation(
+        [
+            {"role": "user", "content": "line one\nline two"},
+            {"role": "assistant", "content": "I look.", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "1", "content": "PASS (exit code 0)\nhi"},
+            {
+                "role": "assistant",
+                "content": "It s",
+                "ending": {"how": "stopped", "text": "Ended."},
+            },
+        ]
+    )
+    out = capsys.readouterr().out
+    assert "› line one\n    line two\n" in out
+    assert "→ Ran command  echo hi  ✓ PASS (exit code 0)" in out
+    assert "run_bash" not in out
+    assert "! Ended." in out
+
+
+def test_a_long_paste_is_shown_shortened(capsys):
+    cli._replay_conversation([{"role": "user", "content": "\n".join(map(str, range(200)))}])
+    out = capsys.readouterr().out
+    assert "11\n" in out and "… 188 more lines" in out and "150" not in out

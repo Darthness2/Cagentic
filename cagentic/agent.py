@@ -368,7 +368,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
 
     # Any event that prints something else closes the in-place tool run —
     # the next same-name tool can no longer reach the line above with \r↑.
-    if k not in ("tool_call", "tool_result"):
+    if k not in ("tool_call", "tool_result", "user", "context"):  # these print nothing
         rs.run = None
 
     if streams:

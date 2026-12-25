@@ -658,6 +658,14 @@ def _retry_snapshot(agent: Agent) -> list[dict]:
     return copy.deepcopy(messages[start:])
 
 
+def _last_question(agent: Agent) -> tuple[str, list[dict] | None]:
+    """What was asked last in this chat, and the chat before it: /retry after /resume."""
+    asked = _user_message_indices(agent.messages)
+    if not asked:
+        return "", None
+    return _typed(agent.messages[asked[-1]]), copy.deepcopy(agent.messages[: asked[-1]])
+
+
 def _apply_to_agent(agent: Agent, cfg: dict) -> None:
     # Go through state.update() so subscribers (autosave, tool-support
     # detection) actually see the change — direct assignment skips them.
@@ -681,6 +689,57 @@ def _activate_model(agent: Agent, cfg: dict, model_spec: str) -> None:
     agent.state.update(active_model_spec=model_spec if provider != "ollama" else model_name)
 
 
+def _change_folder(agent: Agent, cfg: dict, folder: Path) -> None:
+    """Work in *folder* from now on, with the instructions and settings kept in it."""
+    from .project_scope import apply_project_settings
+
+    agent.state.update(workspace=folder)
+    # A project can carry its own tool groups and model. Say what it
+    # changed — a directory that quietly reconfigures the agent is
+    # worse than one that cannot.
+    applied = apply_project_settings(agent.state, cfg)
+    agent.engine.refresh_system_prompt()
+    ui.info(f"workspace → {folder}")
+    if instructions := agent.engine.instruction_labels():
+        ui.meta(f"  instructions · {', '.join(instructions)}")
+    for line in applied:
+        ui.meta(f"  project settings · {line}")
+
+
+def _chat_folder(agent: Agent, session: dict, *, stay: bool = False) -> Path | None:
+    """The folder a chat opened again should work in, or None to go on in this one.
+
+    The app goes back to a chat's folder. Here the next "make the header blue" was done in
+    whatever folder the terminal happened to be in. With `stay` (`-C` was given) it is only said."""
+    project = session.get("project")
+    pinned = project if isinstance(project, dict) else {}
+    if pinned.get("kind") == "gatewayFolder":
+        left = str(pinned.get("value") or "")
+    else:
+        left = str(session.get("workspace") or "")
+    here = agent.state.workspace
+    if not left or Path(left) == here:
+        return None
+    if stay or not os.path.isdir(left):
+        gone = "" if stay else ", which is not there any more"
+        was, now = ui._short_path(left), ui._short_path(str(here))
+        ui.warn(f"this chat worked in {was}{gone}; it goes on in {now}")
+        return None
+    return Path(left)
+
+
+def _use_model_of(agent: Agent, cfg: dict, session: dict) -> None:
+    """Answer with the model a chat opened again was held with, if it can be had."""
+    spec, now = str(session.get("model") or ""), agent.state.active_model_spec or agent.model
+    if not spec or spec == now:
+        return
+    try:
+        _activate_model(agent, cfg, spec)
+    except (RuntimeError, ValueError) as exc:
+        ui.warn(f"this chat was held with {spec}, which can't be used now: {exc}")
+        ui.meta(f"{now} answers instead · /model chooses another")
+
+
 def _autosave(session: dict, agent: Agent) -> None:
     messages = [
         m
@@ -691,6 +750,9 @@ def _autosave(session: dict, agent: Agent) -> None:
     talked = messages != session.get("messages")
     session["model"] = agent.state.active_model_spec or agent.model
     session["messages"] = messages
+    if talked:
+        # The app opens a chat in the folder it was held in, and so does /resume.
+        session["workspace"] = str(agent.state.workspace)
     sessions.save(session, touch=talked)
     if session["messages"] is not messages:
         agent.load_messages(session["messages"])  # the app had added to this chat
@@ -769,7 +831,11 @@ def _typed(message: dict) -> str:
 
 
 def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
+    """Show a saved chat the way it looked while it was held."""
+    from .agent import _RenderState, render_event
+    from .engine import Message, _summarize_args, _tidy_calls
     from .services.compact import is_turn_start
+    from .tool_labels import label_pair
 
     convo = [m for m in messages if m.get("role") != "system"]
     if not convo:
@@ -781,34 +847,62 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
         start = user_idxs[-max_turns]
         ui.info(f"… {user_idxs.index(user_idxs[-max_turns])} earlier turn(s) hidden")
     ui.hr()
+    shown = _RenderState()
+    calls: list[dict] = []  # what has no result yet, oldest first
     for m in convo[start:]:
         role = m.get("role")
         content = (m.get("content") or "").strip()
-        if role == "user":
-            if not is_turn_start(m):
-                continue
-            prefix = ui.color("  › ", ui.GLOW)
-            content = ui.sanitize(_typed(m))
-            for index, line in enumerate(
-                textwrap.wrap(content, width=max(1, ui.width() - 4)) or [""]
-            ):
-                print((prefix if index == 0 else "    ") + ui.color(line, ui.SURFACE))
+        if role == "user" and is_turn_start(m):
+            shown, calls = _RenderState(), []
+            _show_question(_typed(m))
         elif role == "assistant":
             if content:
+                shown.run = None
                 ui.assistant(content)
-            for tc in m.get("tool_calls") or []:
-                fn = tc.get("function", {}) or {}
-                ui.tool_call(fn.get("name", "?"), "")
-        elif role == "tool":
-            first = content.splitlines()[0][:120] if content else ""
-            ui.tool_result(first, ok=not first.startswith("ERROR"))
+            for tc in _tidy_calls(m).get("tool_calls") or []:
+                name, args = tc["function"]["name"] or "?", tc["function"]["arguments"]
+                label, plural = label_pair(name)
+                call = {
+                    "id": str(tc.get("id") or f"{name} {len(calls)}"),
+                    "name": name,
+                    "summary": _summarize_args(name, args),
+                    "label": label,
+                    "label_plural": plural,
+                }
+                calls.append(call)
+                render_event(Message("tool_call", call), shown)
+            ending = m.get("ending")
+            if isinstance(ending, dict) and ending.get("text"):
+                ui.warn(str(ending["text"]))
+        elif role == "tool" and calls:
+            answered = next((c for c in calls if c["id"] == m.get("tool_call_id")), calls[0])
+            calls.remove(answered)
+            result = {
+                **answered,
+                "result": content,
+                "first_line": content.split("\n", 1)[0],
+                "ok": not content.startswith("ERROR"),
+            }
+            render_event(Message("tool_result", result), shown)
     ui.hr()
 
 
-def _settle_in(agent: Agent) -> None:
+def _show_question(text: str, most: int = 12) -> None:
+    """What the person wrote, line by line; a long paste is cut, as it is only a reminder."""
+    print()
+    lines = ui._wrap_visible(ui.sanitize(text), max(1, ui.width() - 4)) or [""]
+    left_out = len(lines) - most if len(lines) > most + 1 else 0
+    for index, line in enumerate(lines[: len(lines) - left_out]):
+        print((ui.color("  › ", ui.GLOW) if index == 0 else "    ") + ui.color(line, ui.SURFACE))
+    if left_out:
+        ui.meta(f"  … {left_out} more lines")
+
+
+def _settle_in(agent: Agent, greet: bool = True) -> None:
     """First thing Cagentic says — a short, warm orientation rather than a
     log dump. Mentions overdue reminders and how much it remembers, so the
-    user knows it's picked up where they left off."""
+    user knows it's picked up where they left off. In a chat that goes on, only
+    what can't wait."""
     from .tools import active_groups
 
     name, groups = agent.state.user_name, active_groups(agent.state.tool_groups)
@@ -831,7 +925,9 @@ def _settle_in(agent: Agent) -> None:
         bits.append(f"{len(rems)} reminder{'s' if len(rems) != 1 else ''} on your list")
     if notes_n:
         bits.append(f"{notes_n} note{'s' if notes_n != 1 else ''}")
-    if bits:
+    if not greet:
+        pass
+    elif bits:
         ui.info("I've got " + " and ".join(bits) + ".")
         # The tools for them can be switched off, and those for notes are at first. Someone who
         # has some saved came here for them, so say plainly that the model can't reach them yet:
@@ -845,7 +941,7 @@ def _settle_in(agent: Agent) -> None:
         opener = f"I'm here, {name}." if name else "I'm here."
         offer = " — or ask me to remember something" if "memory" in groups and not known_n else ""
         ui.info(f"{opener} Tell me what you need{offer}.")
-    if known_n and "memory" in groups:
+    if greet and known_n and "memory" in groups:
         ui.meta(f"I know {known_n} thing{'s' if known_n != 1 else ''} about you  (/memory)")
 
     if overdue:
@@ -930,8 +1026,11 @@ def repl(
     agent.on_turn_complete = _on_turn
     agent.engine.session_id = session["id"]
 
+    if resumed:
+        ui.info(f"resumed {resumed['id']} — {resumed.get('title', '')}")
+        _replay_conversation(resumed.get("messages") or [])
     if not agent.state.dry_run:
-        _settle_in(agent)
+        _settle_in(agent, **({"greet": False} if resumed else {}))
 
     prompt = Prompt(persist_history=False) if agent.state.dry_run else Prompt()
     set_workspace_provider = getattr(prompt, "set_workspace_provider", None)
@@ -1234,21 +1333,7 @@ def repl(
                 if not workspace_target.is_dir():
                     ui.error(f"not a directory: {workspace_target}")
                     continue
-                agent.state.update(workspace=workspace_target)
-                # A project can carry its own tool groups and model. Say what it
-                # changed — a directory that quietly reconfigures the agent is
-                # worse than one that cannot.
-                from .project_scope import apply_project_settings
-
-                project_applied = apply_project_settings(agent.state, cfg)
-                _refresh_live_prompts()
-                ui.info(f"workspace → {workspace_target}")
-                if instructions := agent.engine.instruction_labels():
-                    ui.meta(f"  instructions · {', '.join(instructions)}")
-                for line in project_applied:
-                    ui.meta(f"  project settings · {line}")
-                if project_applied:
-                    agent.engine.refresh_system_prompt()
+                _change_folder(agent, cfg, workspace_target)
                 continue
 
             # ---- notes ----
@@ -2184,11 +2269,7 @@ def repl(
                 if len(agent.messages) > 1:
                     if not _persist_session():
                         continue
-                try:
-                    _activate_live_model(data.get("model") or agent.model)
-                except RuntimeError as e:
-                    ui.error(f"could not activate session model: {e}")
-                    continue
+                _use_model_of(agent, cfg, data)
                 session.clear()
                 session.update(data)
                 saved_messages = data.get("messages", [])
@@ -2199,6 +2280,8 @@ def repl(
                 last_user_input = ""
                 retry_messages = None
                 ui.info(f"resumed {session['id']} — {session.get('title', '')}")
+                if folder := _chat_folder(agent, session):
+                    _change_folder(agent, cfg, folder)
                 _replay_conversation(saved_messages)
                 continue
             if cmd == "sessions":
@@ -2372,6 +2455,8 @@ def repl(
                 ui.info(f"yolo: {'ON' if yolo_enabled else 'OFF'} (saved)")
                 continue
             if cmd == "retry":
+                if not last_user_input or retry_messages is None:
+                    last_user_input, retry_messages = _last_question(agent)
                 if not last_user_input or retry_messages is None:
                     ui.warn("nothing to retry yet")
                     continue
@@ -2658,16 +2743,19 @@ def _resume_session(agent: Agent, args: RuntimeOptions) -> dict | None:
         target = _resolve_session_arg(args.resume_id or "", listed)
     if target is None:
         ui.error(_session_miss(args.resume_id or "", listed))
+        ui.meta("`cagentic --sessions` lists them")
         return None
     loaded = sessions.load(target["id"])
     if loaded is None:
         ui.error(f"could not load session {target['id']}")
         return None
+    if not args.model:
+        _use_model_of(agent, agent.engine.config or {}, loaded)
     agent.load_messages(loaded.get("messages", []))
     agent.engine.session_id = loaded["id"]
-    ui.info(
-        f"resumed {loaded.get('title') or loaded['id']} ({len(loaded.get('messages', []))} messages)"
-    )
+    if folder := _chat_folder(agent, loaded, stay=args.cwd is not None):
+        agent.state.update(workspace=folder)
+        agent.engine.refresh_system_prompt()
     return loaded
 
 
@@ -2990,6 +3078,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     )
     _apply_automation_options(agent, args)
     resumed_session = _resume_session(agent, args)
+    if args.resume_id and resumed_session is None:
+        return 1  # it used to answer in an empty chat instead
 
     from . import hooks as _hooks
 
@@ -3137,6 +3227,11 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
             pass
         return 0
 
+    def _keep(a: Agent) -> None:
+        """What is said with -p in a chat that is continued belongs into that chat."""
+        if resumed_session is not None and not args.dry_run:
+            _autosave(resumed_session, a)
+
     if args.prompt is not None and args.stream_json:
         # One JSON object per engine event, newline-delimited — what lets
         # another program consume the run as it happens. `event_payload` is
@@ -3153,9 +3248,12 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         except (OllamaError, OSError) as exc:
             print(json.dumps({"kind": "error", "text": str(exc)}), file=sink, flush=True)
             return 1
+        finally:
+            _keep(agent)
         return 1 if failed else 0
 
     if args.prompt is not None:
+        agent.on_turn_complete = _keep
         response = agent.turn(args.prompt)
         if args.result is not None:
             args.result.update(
