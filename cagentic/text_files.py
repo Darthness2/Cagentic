@@ -156,16 +156,25 @@ def save(path: Path, text: str, encoding: Encoding | None = None) -> str:
                 f"The file is now UTF-8: it was {encoding.codec}, which has no way to write "
                 "one of the new characters."
             )
-    # Written into the file itself, not into a new one that takes its place: that keeps links,
-    # permissions and what an editor has open.
     try:
-        with open(path, "wb") as f:
-            f.write(data)
+        _put(path, data, old is not None)
     except OSError:
         if old:  # a full disk: the old text fitted, so put that back
             try:
-                path.write_bytes(old)
+                _put(path, old, True)
             except OSError:
                 pass
         raise
     return note
+
+
+def _put(path: Path, data: bytes, exists: bool) -> None:
+    """Write into the file itself, not into a new one that takes its place: that keeps links,
+    permissions and what an editor has open.
+
+    Windows refuses "wb" for a hidden file, and on a drive shared by a NAS or a Linux server every
+    file whose name starts with a dot (.env, .gitignore) is hidden.
+    """
+    with open(path, "r+b" if exists else "wb") as f:
+        f.write(data)
+        f.truncate()

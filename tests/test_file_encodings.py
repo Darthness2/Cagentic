@@ -121,32 +121,56 @@ def test_a_write_that_fails_leaves_the_file_as_it_was(ctx, monkeypatch):
     path = ctx.root / "notes.txt"
     path.write_bytes(b"one\n")
     t_read_file({"path": "notes.txt"}, ctx)
-    real = open
+    really = text_files._put
 
-    class Full:
-        """A disk with no room left: the file is emptied, then the text doesn't fit."""
-
-        def __init__(self, *args):
-            self.file = real(*args)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            self.file.close()
-
-        def write(self, _data):
+    def full_disk(path, data, exists):
+        """Room for what was there, not for more."""
+        really(path, data[:2], exists)
+        if data != b"one\n":
             raise OSError(28, "No space left on device")
+        really(path, data, exists)
 
-    monkeypatch.setattr(
-        text_files,
-        "open",
-        lambda p, mode="r", **kw: Full(p, mode) if "w" in mode else real(p, mode, **kw),
-        raising=False,
-    )
+    monkeypatch.setattr(text_files, "_put", full_disk)
     out = t_edit_file({"path": "notes.txt", "old_string": "one", "new_string": "two"}, ctx)
     assert "No space left" in out
     assert path.read_bytes() == b"one\n"
+
+
+def test_a_hidden_file_can_be_changed_on_windows(ctx, monkeypatch):
+    """Windows says "permission denied" when a hidden file is opened for overwriting."""
+    path = ctx.root / ".env"
+    path.write_bytes(b"MODE=one\n")
+    t_read_file({"path": ".env"}, ctx)
+    really = open
+
+    def windows(file, mode="r", *args, **kwargs):
+        if "w" in mode and str(file).endswith(".env") and path.exists():
+            raise PermissionError(13, "Permission denied", str(file))
+        return really(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", windows)
+    monkeypatch.setattr("io.open", windows)
+    out = t_edit_file({"path": ".env", "old_string": "one", "new_string": "two"}, ctx)
+    monkeypatch.undo()
+    assert out.startswith("OK"), out
+    assert path.read_bytes() == b"MODE=two\n"
+
+
+def test_a_file_is_changed_in_place(ctx, tmp_path):
+    """A shorter text leaves nothing of the longer one, and a link stays a link."""
+    path = ctx.root / "real.txt"
+    path.write_bytes(b"a long line\n")
+    path.chmod(0o640)
+    try:
+        (ctx.root / "link.txt").symlink_to(path)
+    except OSError:
+        pytest.skip("no links here")
+    mode = path.stat().st_mode
+    t_read_file({"path": "link.txt"}, ctx)
+    out = t_edit_file({"path": "link.txt", "old_string": "a long line", "new_string": "x"}, ctx)
+    assert out.startswith("OK"), out
+    assert path.read_bytes() == b"x\n"
+    assert (ctx.root / "link.txt").is_symlink() and path.stat().st_mode == mode
 
 
 def test_an_attached_file_is_read_in_its_own_encoding_too(ctx):
