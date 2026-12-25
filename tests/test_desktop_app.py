@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -872,6 +873,51 @@ def test_closing_to_the_tray_asks_nothing_as_the_download_goes_on(tmp_path, monk
     app = downloading_app(tmp_path, monkeypatch, answers=[])
     assert app.on_closing() is False
     assert app.window.hidden.wait(2) and not app.window.questions
+
+
+def test_windows_can_shut_down_with_cagentic_in_the_tray(tmp_path, monkeypatch):
+    """Windows asks every window whether it may end. "No, hidden instead" stopped the shutdown,
+    with "This app is preventing you from shutting down" on the screen."""
+    app = downloading_app(tmp_path, monkeypatch, answers=[])
+
+    class Closing:
+        """`Form.FormClosing`: every handler in turn, on the same arguments."""
+
+        def __init__(self) -> None:
+            self.handlers: list = []
+
+        def __iadd__(self, handler):
+            self.handlers.append(handler)
+            return self
+
+        def fire(self, reason: str):
+            args = SimpleNamespace(CloseReason=reason, Cancel=False)
+            for handler in self.handlers:
+                handler(None, args)
+            return args
+
+    form = SimpleNamespace(FormClosing=Closing())
+
+    def pywebviews_own(sender, args) -> None:
+        if app.on_closing() is False:
+            args.Cancel = True
+
+    form.FormClosing += pywebviews_own
+    app.window.native = form
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    monkeypatch.setattr(desktop, "apply_windows_chrome", lambda *a: None)
+    app.on_shown()
+    assert form.FormClosing.fire("UserClosing").Cancel is True, "the close button only hides"
+    assert form.FormClosing.fire("WindowsShutDown").Cancel is False
+    assert form.FormClosing.fire("WindowsShutDown").Cancel is False, "it is asked twice"
+    assert not app.window.questions
+
+
+def test_a_shutdown_of_windows_is_seen_before_anything_is_hidden(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=[])
+    monkeypatch.setattr(desktop, "windows_is_ending", lambda: True)
+    assert app.on_closing() is True
+    assert not app.window.hidden.is_set() and not app.tray.notes
 
 
 def test_a_sign_in_launch_never_pops_up_a_question(tmp_path, monkeypatch):

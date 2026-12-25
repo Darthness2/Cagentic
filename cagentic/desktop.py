@@ -391,6 +391,18 @@ def apply_windows_chrome(hwnd: int, dark: bool) -> None:
 ASK_AGAIN = 2.0
 
 
+def windows_is_ending() -> bool:
+    """Whether Windows is shutting down, restarting or signing the person out right now."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.user32.GetSystemMetrics(0x2000))  # SM_SHUTTINGDOWN
+    except Exception:
+        return False
+
+
 RUNNING_MUTEX = "CagenticDesktopRunning"
 # Seconds a quit waits for the runtime's clean-up before the process ends regardless. The clean-up
 # has a limit of its own (`cli.SHUTDOWN_PATIENCE`), so this is for one that never came to it.
@@ -762,6 +774,26 @@ class DesktopApp:
 
     def on_shown(self) -> None:
         self._apply_chrome()
+        if sys.platform == "win32":
+            self._let_windows_end()
+
+    def _let_windows_end(self) -> None:
+        """Don't hold up a shutdown, a restart or a sign-out of Windows, or a setup program.
+
+        Windows asks every window whether it may end, and pywebview passes that on as one more
+        click on the close button. "No, hidden instead" stopped the shutdown, with "This app is
+        preventing you from shutting down" on the screen. This runs after pywebview's own handler.
+        """
+
+        def on_form_closing(sender: Any, args: Any) -> None:
+            if str(args.CloseReason) == "WindowsShutDown":
+                self._quitting = True
+                args.Cancel = False
+
+        try:
+            self.window.native.FormClosing += on_form_closing
+        except Exception:
+            _log.warning("Cagentic may hold up a shutdown of Windows", exc_info=True)
 
     def on_loaded(self) -> None:
         self._loaded.set()
@@ -842,7 +874,7 @@ class DesktopApp:
         Returning False cancels the close. The hide itself runs on another thread because
         this handler runs inside WinForms' own closing event.
         """
-        if self._quitting:
+        if self._quitting or windows_is_ending():
             return True
         if self.tray is None or not self.tray.running:
             if not self._lost_by_quitting():
@@ -951,6 +983,15 @@ class DesktopApp:
         except Exception:
             _log.debug("window already gone", exc_info=True)
             self.on_closed()
+
+    def end_with_the_session(self) -> None:
+        """macOS ends the process as soon as this returns. Nobody can be asked any more, so what a
+        download had is removed at the next start, which says that it didn't finish."""
+        self._quitting = True
+        self._remember_geometry()
+        self._end()
+        if self._runtime is not None:
+            self._runtime.join(5)  # a logout waits for this
 
     def _remember_geometry(self) -> None:
         if self._geometry:
@@ -1438,7 +1479,9 @@ def main(argv: list[str] | None = None) -> int:
         from . import desktop_macos
 
         # Cmd+Q quits (rather than hiding like the close button) and a Dock click reopens.
-        desktop_macos.install_app_hooks(on_quit=app.quit, on_reopen=app.bring_forward)
+        desktop_macos.install_app_hooks(
+            on_quit=app.quit, on_reopen=app.bring_forward, on_session_end=app.end_with_the_session
+        )
         if app._window_hidden:
             desktop_macos.set_dock_visible(False)
 
