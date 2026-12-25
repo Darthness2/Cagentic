@@ -440,6 +440,9 @@ _KEEP = 8
 _KEEP_SECONDS = 900.0
 
 
+_LEFT_OUT = 'Menus, comments and link addresses are left out; view="everything" has them.'
+
+
 def fetch(
     url: str,
     *,
@@ -464,6 +467,26 @@ def fetch(
         return _shown(read, part, room)
     except WebError as exc:
         return f"ERROR: {exc}"
+
+
+def in_the_browser(page: dict, *, view: str, part: int, room: int) -> str:
+    """The same for a page that is open in the person's browser, as extension/page.js took it."""
+    everything = view == "everything"
+    url = str(page.get("url") or "")
+    read = web_text.read(str(page.get("html") or ""), url, everything=everything)
+    text = read.text
+    for frame in page.get("frames") or ():
+        where = str(frame.get("url") or "")
+        inside = web_text.read(str(frame.get("html") or ""), where, everything=everything).text
+        if inside:
+            text = f"{text}\n\n[In a frame of the page, {where}]\n{inside}".strip()
+    if not text:
+        raise WebError(f"there is no text on this page ({url}). It may still be loading.")
+    head = f"{_one_line(read.title) or _host(url)}\n{url}"
+    if read.published:
+        head += f"\nPublished {read.published}"
+    notes = () if read.whole else (_LEFT_OUT,)
+    return _shown(_Read(head, text, notes, time.monotonic()), part, room)
 
 
 def _open(url: str, view: str, verify: bool, browser: bool, plain: bool) -> _Read:
@@ -498,7 +521,7 @@ def _open(url: str, view: str, verify: bool, browser: bool, plain: bool) -> _Rea
     if page.empty == "script":
         notes.append(f"The page needs JavaScript to show the rest. {_elsewhere(browser)}")
     if not page.whole:
-        notes.append('Menus, comments and link addresses are left out; view="everything" has them.')
+        notes.append(_LEFT_OUT)
     title = _one_line(page.title) or _host(got.url)
     head = f"{title}\n{got.url}" + (f"\nPublished {page.published}" if page.published else "")
     return _Read(head, page.text, tuple(notes), time.monotonic())

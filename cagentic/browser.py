@@ -23,8 +23,8 @@ the user visits can issue requests to localhost and any other local process can
 talk to it. So the bridge is *not* trusted to its bind address alone:
 
   * A shared secret token is generated on start() and written to
-    ~/.config/cagentic/browser_token (0600). The user copies it into the
-    extension popup, and the extension sends it (X-Cagentic-Token header, or a
+    ~/.config/cagentic/browser_token (0600), and into the folder Chrome loads
+    the extension from. The extension sends it (X-Cagentic-Token header, or a
     ?token= query param for GETs) on every request. Everything but /ping
     requires a valid token; mismatches get 403.
   * The Host header must be localhost / 127.0.0.1 (anti DNS-rebinding — stops a
@@ -50,6 +50,7 @@ import threading
 import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from . import hang_up
 from .config import config_dir
@@ -70,6 +71,10 @@ _LARGEST_RESULT = 48 * 1024 * 1024
 _LARGEST_OTHER = 64 * 1024
 
 NOT_CONNECTED = "Chrome isn't connected to Cagentic"
+OUTDATED = (
+    "the Cagentic extension in Chrome is from an older version. Loading it anew helps: open "
+    "chrome://extensions and press the round arrow on Cagentic"
+)
 _SERVICE = "cagentic-browser-bridge"
 # Shortest gap between two "invalid token" warnings. A client presenting a bad
 # token gets a 403 immediately — it never reaches the long poll — so an
@@ -81,9 +86,40 @@ _AUTH_WARN_INTERVAL = 60.0
 _ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "::1"})
 
 
+# The extension's files, beside the package: in the source tree, and in the installed app as well.
+_SHIPPED = Path(__file__).resolve().parent.parent / "extension"
+
+
 def _token_path() -> str:
     """Path to the persisted shared-secret token file."""
     return str(config_dir() / "browser_token")
+
+
+def extension_folder() -> Path:
+    """Where Chrome loads the extension from (see `BrowserBridge.place_extension`)."""
+    return config_dir() / "extension"
+
+
+def _shipped_version() -> str:
+    """The version of the extension that belongs to this Cagentic, or "" when it came without."""
+    try:
+        return str(json.loads((_SHIPPED / "manifest.json").read_text("utf-8"))["version"])
+    except (OSError, ValueError, KeyError):
+        return ""
+
+
+def _write_private(path: str | Path, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # Create with 0600 from the start (umask-safe via O_CREAT|0o600).
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        _log.warning("could not chmod %s", path, exc_info=True)
 
 
 def _version() -> str:
@@ -214,6 +250,8 @@ class BrowserBridge:
         self._polls: dict[str, int] = {}
         self._seen: dict[str, float] = {}
         self._browser = ""  # the one that commands go to
+        # The tab the assistant used last, and the reply it did that for.
+        self.last_tab: tuple[object, int | None] = (None, None)
         # Token rejections are throttled — see note_auth_failure().
         self._auth_warn_at = 0.0
         self._auth_warn_suppressed = 0
@@ -259,6 +297,8 @@ class BrowserBridge:
         self._started = time.monotonic()
         self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
+        if extension_folder().is_dir():
+            self.place_extension()  # Cagentic may be newer than it, or have another port
         return True
 
     def stop(self) -> None:
@@ -295,22 +335,40 @@ class BrowserBridge:
 
         token = secrets.token_urlsafe(32)
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            # Create with 0600 from the start (umask-safe via O_CREAT|0o600).
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.write(fd, token.encode("utf-8"))
-            finally:
-                os.close(fd)
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                _log.warning("could not chmod browser token file", exc_info=True)
+            _write_private(path, token)
         except OSError:
             # Couldn't persist; still enforce auth this session with an
             # in-memory token (the user just won't be able to read it from disk).
             _log.warning("could not persist browser token file", exc_info=True)
         return token
+
+    def place_extension(self) -> Path | None:
+        """Put the extension's files where Chrome can load them from, with the key they need.
+
+        A folder among the settings, because the one inside the app is replaced by an update, and
+        in a signed Mac app nothing may be added to it. The port and the key go into a file beside
+        them, so that nobody has to find the key and paste it. Returns the folder, or None when
+        there is nothing to put there or it can't be written.
+        """
+        if not self.token or not _shipped_version():
+            return None
+        folder, key = extension_folder(), Path("connection.json")
+        shipped = {p.relative_to(_SHIPPED): p for p in _SHIPPED.rglob("*") if p.is_file()}
+        shipped.pop(key, None)
+        try:
+            for name, path in shipped.items():
+                target, data = folder / name, path.read_bytes()
+                if not target.is_file() or target.read_bytes() != data:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+            for old in [p for p in folder.rglob("*") if p.is_file()]:
+                if old.relative_to(folder) not in {*shipped, key}:
+                    old.unlink()
+            _write_private(folder / key, json.dumps({"port": self.port, "token": self.token}))
+        except OSError:
+            _log.warning("could not put the browser extension into %s", folder, exc_info=True)
+            return None
+        return folder
 
     def note_auth_failure(self) -> None:
         """Log a token rejection, at most once per `_AUTH_WARN_INTERVAL`.
@@ -369,6 +427,12 @@ class BrowserBridge:
         if self._polls.get(browser):
             return True
         return time.monotonic() - self._seen.get(browser, float("-inf")) < _JUST_SEEN
+
+    def outdated(self) -> bool:
+        """Whether the extension is one that doesn't give the browser a name yet, and doesn't load
+        itself anew when Cagentic was updated. It answers in ways that nothing here reads."""
+        with self._lock:
+            return self.running and self._around("") and self._serves("")
 
     def _may_come(self) -> bool:
         """Whether a browser that isn't there is likely to be in a moment: Cagentic has only just
@@ -464,6 +528,8 @@ class BrowserBridge:
         summary = _command_summary(action, params)
         if self._server is None:
             return {"ok": False, "error": self.error or "browser bridge is not running"}
+        if self.outdated():
+            return {"ok": False, "error": OUTDATED}
         if action in URL_ACTIONS:
             ok, why = host_allowed(str(params.get("url") or ""), self.site_rules)
             if not ok:
@@ -700,7 +766,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(bridge.status(self._browser()))
             return
         command = bridge._take_command(self._browser(), self._hung_up)
-        if not self._send_json({"command": command}) and command:
+        # The version lets an extension that is older than this Cagentic load itself anew.
+        answer = {"command": command, "extension": _shipped_version()}
+        if not self._send_json(answer) and command:
             bridge._give_back(command)
 
     def do_POST(self) -> None:  # noqa: N802

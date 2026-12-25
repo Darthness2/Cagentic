@@ -16,7 +16,12 @@ import time
 import pytest
 
 from cagentic import hang_up
-from cagentic.browser import NOT_CONNECTED, BrowserBridge
+from cagentic.browser import (
+    NOT_CONNECTED,
+    OUTDATED,
+    BrowserBridge,
+    extension_folder,
+)
 
 
 def _free_port() -> int:
@@ -26,7 +31,8 @@ def _free_port() -> int:
 
 
 @pytest.fixture
-def bridge():
+def bridge(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     bridge = BrowserBridge(port=_free_port())
     assert bridge.start(), bridge.error
     # As it is a minute after the start: nobody is waited for.
@@ -192,8 +198,9 @@ def test_two_browsers_do_not_share_the_work(bridge):
     chrome.close()
 
 
-def test_a_stopped_bridge_lets_go_of_the_extension():
+def test_a_stopped_bridge_lets_go_of_the_extension(tmp_path, monkeypatch):
     """The extension's next poll went over the old connection, to a bridge that was no more."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     first = BrowserBridge(port=_free_port())
     assert first.start()
     chrome = _Chrome(first)
@@ -215,3 +222,41 @@ def test_the_second_cagentic_says_who_has_the_browser(bridge):
     second = BrowserBridge(port=bridge.port)
     assert second.start() is False
     assert "another Cagentic that is running" in second.error
+
+
+def test_an_extension_from_before_an_update_is_told_apart(bridge):
+    """It takes the commands and answers them in the old way, and pages came out empty."""
+    chrome = _Chrome(bridge, "")
+    assert bridge.send("read") == {"ok": False, "error": OUTDATED}
+    assert chrome.ids == []
+    chrome.close()
+
+
+def test_the_extension_is_put_in_place_with_its_key(bridge):
+    """The key had to be found in a hidden file and pasted into the popup."""
+    folder = bridge.place_extension()
+    assert folder == extension_folder()
+    assert json.loads((folder / "connection.json").read_text()) == {
+        "port": bridge.port,
+        "token": bridge.token,
+    }
+    manifest = json.loads((folder / "manifest.json").read_text("utf-8"))
+    for name in ("background.js", "connection.js", "page.js", manifest["action"]["default_popup"]):
+        assert (folder / name).is_file()
+
+    # After an update: another port, a changed file, and one that is no longer part of it.
+    (folder / "page.js").write_text("old")
+    (folder / "gone.js").write_text("old")
+    bridge.stop()
+    later = BrowserBridge(port=_free_port())
+    assert later.start(), later.error
+    try:
+        assert json.loads((folder / "connection.json").read_text())["port"] == later.port
+        assert (folder / "page.js").read_text("utf-8") != "old"
+        assert not (folder / "gone.js").exists()
+    finally:
+        later.stop()
+
+
+def test_nobody_gets_the_extension_who_did_not_ask_for_it(bridge):
+    assert not extension_folder().exists()

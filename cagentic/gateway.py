@@ -3763,6 +3763,8 @@ class Gateway:
         "skills",
         "transcripts",
         "backups",
+        "screenshots",  # of pages in their browser
+        "downloads",
     )
     _ERASE_FILES = ("reminders.json", "history")
 

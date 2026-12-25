@@ -135,9 +135,12 @@ def test_erase_removes_every_kind_of_data_but_keeps_settings(tmp_path, monkeypat
     personal_os.create_goal("learn the cello")
     token, _device = paired_devices.pair("phone")
     storage.backup_now()
+    (root / "screenshots").mkdir()
+    (root / "screenshots" / "shot-1.png").write_bytes(b"a page in their browser")
 
     result = gw.erase_all_data()
     assert "error" not in result and result["left_behind"] == []
+    assert not (root / "screenshots").exists()
 
     assert memory.list_memories(everything=True) == []
     assert not (root / "notes").exists() or not any((root / "notes").iterdir())

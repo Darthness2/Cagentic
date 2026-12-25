@@ -5,36 +5,25 @@
 // channel is localhost-only; Cagentic gates every mutating action behind an
 // approval prompt before it ever reaches here.
 
-const DEFAULT_PORT = 8765;
-// The brand hue, kept in step with --accent in gateway_assets/app.css.
-const CAG_ACCENT = "#ededed";   // the gateway's dark-theme accent, for injected dark-page chrome
+importScripts("connection.js");
+
+const VERSION = chrome.runtime.getManifest().version;
 let looping = false;
-let authFailing = false;        // bridge is rejecting our token (403)
-let cagGroupId = null;          // id of the "Cagentic" tab group
+let busy = 0;                   // commands that are being carried out
 const glowTimers = new Map();   // tabId -> timeoutHandle for hide-soon
 
-// MV3 re-entrancy guard. The `looping` flag alone is not enough: when the
-// service worker is killed and respawned (which Chrome does aggressively) a
-// command that was mid-flight can be re-delivered or replayed. We dedupe by
-// command id so a given command is dispatched at most once per SW lifetime.
+// A command is carried out once, also when it is offered again: the worker can be ended and
+// started again between taking one and answering it.
 const seenCommandIds = new Set();
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-async function getPort() {
-  const { port } = await chrome.storage.local.get("port");
-  return port || DEFAULT_PORT;
-}
-
-// The shared secret printed by Cagentic and pasted into the popup. The bridge
-// requires it on /next, /result and /status and replies 403 otherwise, so the
-// command channel is locked to whoever holds this token (not just localhost).
-async function getToken() {
-  const { token } = await chrome.storage.local.get("token");
-  return token || "";
-}
+// A pause of the loop, which a new key ends: whoever pastes one looks at the popup and waits.
+let wake = () => {};
+const nap = (ms) => new Promise((done) => {
+  const timer = setTimeout(done, ms);
+  wake = () => { clearTimeout(timer); done(); };
+});
 
 // ---- the poll loop --------------------------------------------------------
 
@@ -43,69 +32,35 @@ async function pollLoop() {
   looping = true;
   try {
     while (true) {
-      const port = await getPort();
-      const token = await getToken();
-      if (!token) {
-        // Not paired yet: nothing we send would be accepted (403). Wait for the
-        // user to paste the token into the popup rather than hammering /next.
-        await sleep(3000);
-        continue;
-      }
-      let command = null;
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/next`, {
-          method: "GET",
-          headers: { "X-Cagentic-Token": token },
-        });
-        if (res.ok) {
-          command = (await res.json()).command;
-          authFailing = false;
-        } else {
-          // An authenticated /next is held open by the bridge for ~25s, and
-          // that is the ONLY thing pacing this loop. A rejected one returns
-          // immediately, so without a backoff we spin as fast as fetch allows
-          // and the bridge logs a rejection for every attempt — a stale token
-          // turns into an endless "rejected bridge request" stream in the
-          // user's terminal. 403 needs the user to re-paste the token (the
-          // popup says so), so warn once rather than on every retry; the wait
-          // stays short enough that re-pairing takes effect promptly.
-          if (res.status === 403 && !authFailing) {
-            authFailing = true;
-            console.warn(
-              "Cagentic: bridge rejected our token (403) — re-pair in the popup."
-            );
-          }
-          await sleep(res.status === 403 ? 10000 : 3000);
-          continue;
-        }
-      } catch (e) {
-        console.warn("Cagentic: /next poll failed", e);
-        await sleep(3000);
-        continue;
-      }
-      if (command) {
-        // Dedupe: a command id is only ever dispatched once, even if the SW
-        // restarts and the bridge re-offers it (MV3 re-entrancy protection).
-        if (command.id != null && seenCommandIds.has(command.id)) {
-          continue;
-        }
-        if (command.id != null) {
-          seenCommandIds.add(command.id);
-          // Keep the set from growing unbounded over a long-lived SW.
-          if (seenCommandIds.size > 500) {
-            const first = seenCommandIds.values().next().value;
-            seenCommandIds.delete(first);
-          }
-        }
-        let ok = true;
-        let result;
+      const to = await connection();
+      let answer = null;
+      if (to.token) {
         try {
-          result = await dispatch(command.action, command.params || {}, command.sites);
+          const res = await ask(to, "/next");
+          // A wrong key is answered at once, and only the wait here keeps the loop from asking
+          // as fast as the computer can. That is what filled the terminal with warnings.
+          if (res.status === 403) {
+            await nap(10000);
+            continue;
+          }
+          if (res.ok) answer = await res.json();
         } catch (e) {
-          ok = false;
-          result = String((e && e.message) || e);
+          // Cagentic isn't running. Not worth a warning: Chrome counts those as errors of the
+          // extension and shows a red button for them.
         }
-        await postResult(port, token, command.id, ok, result);
+      }
+      if (!answer) {
+        await nap(3000);
+        continue;
+      }
+      if (answer.extension && answer.extension !== VERSION && !busy) await renew(answer.extension);
+      const { command } = answer;
+      if (command && !seenCommandIds.has(command.id)) {
+        seenCommandIds.add(command.id);
+        if (seenCommandIds.size > 500) seenCommandIds.delete(seenCommandIds.values().next().value);
+        // Not waited for. The next poll goes out meanwhile, and tells Cagentic that the browser
+        // is still there while a slow page loads.
+        carryOut(to, command);
       }
     }
   } finally {
@@ -113,29 +68,53 @@ async function pollLoop() {
   }
 }
 
-async function postResult(port, token, id, ok, result) {
+// An update of Cagentic has put newer files into this folder. Chrome reads them when the
+// extension is loaded anew, which otherwise happens with its next start. Tried once a version, in
+// case Chrome has the extension from another folder.
+async function renew(version) {
+  const { renewed } = await chrome.storage.local.get("renewed");
+  if (renewed === version) return;
+  await chrome.storage.local.set({ renewed: version });
+  chrome.runtime.reload();
+}
+
+async function carryOut(to, command) {
+  let ok = true;
+  let result;
+  busy += 1;
   try {
-    await fetch(`http://127.0.0.1:${port}/result`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Cagentic-Token": token,
-      },
-      body: JSON.stringify({ id, ok, result }),
-    });
+    result = await dispatch(command.action, command.params || {}, command.sites);
   } catch (e) {
-    // The agent will time out gracefully, but surface it so failures aren't
-    // silently swallowed during debugging.
-    console.warn("Cagentic: failed to POST /result", e);
+    ok = false;
+    result = inPlainWords(String((e && e.message) || e));
+  }
+  busy -= 1;
+  try {
+    await ask(to, "/result", { id: command.id, ok, result });
+  } catch (e) {
+    console.debug("Cagentic: nobody took the result", e);
   }
 }
 
-// ---- command dispatch -----------------------------------------------------
+// What Chrome says when it refuses, as something the assistant can act on.
+function inPlainWords(message) {
+  if (/error page/i.test(message)) {
+    return "the page didn't open: the address may be wrong, or the site can't be reached";
+  }
+  if (/cannot access|cannot be scripted|must request permission|activeTab/i.test(message)) {
+    return "the browser lets no extension into this page. That goes for its own pages, the " +
+      "extension store and files on the computer. Open a web page instead";
+  }
+  if (/no tab with id/i.test(message)) {
+    return "this tab is closed. browser_tabs lists the ones that are open";
+  }
+  if (/frame .*removed|context was destroyed|frame with id/i.test(message)) {
+    return "the page changed just then. Try again";
+  }
+  return message;
+}
 
-const PER_TAB_ACTIONS = new Set([
-  "read", "navigate", "click", "fill", "scroll", "eval", "close",
-  "screenshot", "click_at", "links",
-]);
+// ---- command dispatch -----------------------------------------------------
 
 // SSRF guard for the `download` action. Returns a reason string if the URL must
 // NOT be fetched (private/loopback/link-local/reserved host, non-http(s)
@@ -150,8 +129,9 @@ function isBlockedDownloadUrl(rawUrl) {
   if (u.protocol !== "http:" && u.protocol !== "https:") {
     return `blocked scheme: ${u.protocol}`;
   }
-  // hostname has surrounding brackets stripped for IPv6 by the URL parser.
-  const host = (u.hostname || "").toLowerCase();
+  // The brackets of an IPv6 address are part of the hostname here. They were taken to be gone,
+  // so none of the checks below ever matched one.
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (!host) return "missing host";
 
   // Named loopback.
@@ -159,16 +139,16 @@ function isBlockedDownloadUrl(rawUrl) {
     return "blocked host: localhost";
   }
 
-  // IPv6 (including IPv4-mapped) — block loopback, link-local and ULA.
+  // IPv6 — block loopback, link-local and ULA.
   if (host.includes(":")) {
     if (host === "::1" || host === "::") return "blocked IPv6 loopback";
-    if (host.startsWith("fe80")) return "blocked IPv6 link-local";       // fe80::/10
-    if (host.startsWith("fc") || host.startsWith("fd")) return "blocked IPv6 ULA"; // fc00::/7
-    // IPv4-mapped (::ffff:a.b.c.d) — extract and fall through to IPv4 checks.
-    const mapped = host.match(/(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-    if (mapped) {
-      const mr = blockedIPv4(mapped[1]);
-      if (mr) return mr;
+    if (/^fe[89ab]/.test(host)) return "blocked IPv6 link-local";       // fe80::/10
+    if (/^f[cd]/.test(host)) return "blocked IPv6 ULA"; // fc00::/7
+    // An IPv4 address in IPv6 clothes, which is always spelled in hex here (::ffff:7f00:1).
+    const inside = host.match(/^(?:::ffff:|::|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (inside) {
+      const [high, low] = [parseInt(inside[1], 16), parseInt(inside[2], 16)];
+      return blockedIPv4([high >> 8, high & 255, low >> 8, low & 255].join("."));
     }
     return null;
   }
@@ -233,241 +213,422 @@ function hostAllowed(url, rules) {
   return null;
 }
 
+// What is done in a tab: the one named, or else the one the person is looking at.
+const IN_A_TAB = {
+  navigate, close, read, click, fill, scroll, screenshot, links,
+  eval: evaluate,
+  click_at: clickAt,
+};
+const WITHOUT_A_TAB = { tabs: listTabs, open, download };
+
 async function dispatch(action, p, sites) {
-  // Resolve the target tab up-front so we can apply the accent glow and the
-  // "Cagentic" tab group around the actual work.
-  let tabId = null;
-  if (PER_TAB_ACTIONS.has(action)) {
-    tabId = await resolveTab(p.tab_id);
-    // Check BEFORE the glow/group side effects, so a blocked action leaves no
-    // trace on a page the assistant was never allowed to touch.
-    if (action !== "navigate") {
-      const tab = await chrome.tabs.get(tabId);
-      const why = hostAllowed(tab.url || "", sites);
-      if (why) return { ok: false, error: "blocked: " + why };
-    }
+  if (WITHOUT_A_TAB[action]) return WITHOUT_A_TAB[action](p);
+  if (!IN_A_TAB[action]) throw new Error("unknown action: " + action);
+  let tab = await resolveTab(p);
+  // Check BEFORE the glow side effect, so a blocked action leaves no
+  // trace on a page the assistant was never allowed to touch.
+  if (action !== "navigate") {
+    const why = hostAllowed(tab.url || "", sites);
+    if (why) throw new Error("blocked: " + why);
+    // Asked for right after a page was opened, it gave the page before that one.
+    if (action !== "close") tab = await loaded(tab.id);
+    glowOn(tab.id);
   }
-
-  if (tabId != null) {
-    ensureGroup(tabId).catch((e) => console.debug("Cagentic: ensureGroup", e));
-    glowOn(tabId).catch((e) => console.debug("Cagentic: glowOn", e));
-  }
-
   try {
-    switch (action) {
-      case "tabs": {
-        const tabs = await chrome.tabs.query({});
-        return tabs.map((t) => ({
-          id: t.id, title: t.title, url: t.url, active: t.active,
-        }));
-      }
-      case "open": {
-        const tab = await chrome.tabs.create({
-          url: p.url, active: p.active !== false,
-        });
-        ensureGroup(tab.id).catch((e) => console.debug("Cagentic: ensureGroup", e));
-        // Give the new tab a moment to load before we paint on it.
-        setTimeout(() => {
-          glowOn(tab.id).catch((e) => console.debug("Cagentic: glowOn", e));
-          glowOffSoon(tab.id);
-        }, 350);
-        return { id: tab.id, url: tab.url };
-      }
-      case "navigate": {
-        const tab = await chrome.tabs.update(tabId, { url: p.url });
-        // Wait for the page to start, then re-glow (the previous DOM is gone).
-        setTimeout(() => {
-          glowOn(tabId).catch((e) => console.debug("Cagentic: glowOn", e));
-          glowOffSoon(tabId);
-        }, 600);
-        return { id: tab.id, url: p.url };
-      }
-      case "close": {
-        await chrome.tabs.remove(tabId);
-        return { closed: tabId };
-      }
-      case "read": {
-        const [{ result }] = await chrome.scripting.executeScript({
-          target: { tabId },
-          func: () => ({
-            title: document.title,
-            url: location.href,
-            text: document.body ? document.body.innerText : "",
-          }),
-        });
-        return result;
-      }
-      case "click": {
-        const [{ result }] = await chrome.scripting.executeScript({
-          target: { tabId },
-          func: clickInPage,
-          args: [p.selector || null, p.text || null],
-        });
-        return result;
-      }
-      case "fill": {
-        const [{ result }] = await chrome.scripting.executeScript({
-          target: { tabId },
-          func: fillInPage,
-          args: [p.selector, p.value == null ? "" : String(p.value)],
-        });
-        return result;
-      }
-      case "eval": {
-        // Trust model: this runs ARBITRARY JavaScript in the page's MAIN world.
-        // It is only reachable for commands handed back by /next, which the
-        // bridge serves only to clients presenting the valid shared token (see
-        // getToken / X-Cagentic-Token). An unauthenticated/cross-origin caller
-        // cannot reach this path. The MAIN world is used so the PAGE's CSP
-        // applies (most pages allow eval) rather than the extension's strict
-        // no-unsafe-eval CSP.
-        const [{ result }] = await chrome.scripting.executeScript({
-          target: { tabId },
-          world: "MAIN",
-          func: (code) => {
-            try {
-              // eslint-disable-next-line no-eval
-              return { ok: true, value: String(eval(code)) };
-            } catch (e) {
-              return { ok: false, error: String((e && e.message) || e) };
-            }
-          },
-          args: [p.code],
-        });
-        return result;
-      }
-      case "scroll": {
-        const [{ result }] = await chrome.scripting.executeScript({
-          target: { tabId },
-          func: scrollInPage,
-          args: [p.to || null,
-                 p.y == null ? null : Number(p.y),
-                 p.selector || null],
-        });
-        return result;
-      }
-      case "screenshot": {
-        // captureVisibleTab grabs the active tab in the focused window —
-        // good enough since the model just told us which tab to act on.
-        const dataUrl = await chrome.tabs.captureVisibleTab(null, {
-          format: "png",
-        });
-        // Strip "data:image/png;base64," prefix → raw base64 for Ollama.
-        const base64 = dataUrl.replace(/^data:image\/[a-z]+;base64,/, "");
-        // Also report the viewport size so the model knows the coord space.
-        const [{ result: size }] = await chrome.scripting.executeScript({
-          target: { tabId },
-          func: () => ({ w: window.innerWidth, h: window.innerHeight }),
-        });
-        return { format: "png", data: base64, width: size.w, height: size.h };
-      }
-      case "click_at": {
-        const [{ result }] = await chrome.scripting.executeScript({
-          target: { tabId },
-          func: clickAtPoint,
-          args: [Number(p.x), Number(p.y)],
-        });
-        return result;
-      }
-      case "links": {
-        const [{ result }] = await chrome.scripting.executeScript({
-          target: { tabId },
-          func: harvestLinks,
-        });
-        return result;
-      }
-      case "download": {
-        // Fetch a URL and return its bytes. This is a powerful primitive, so it
-        // is hardened against being turned into a credentialed SSRF /
-        // exfiltration tool:
-        //   * The target host is checked against private/loopback/link-local/
-        //     reserved ranges BEFORE any network request is made.
-        //   * Cookies are NOT sent by default (credentials:"omit"). Sending the
-        //     user's session cookies is opt-in via p.credentials === true, and
-        //     even then only to public hosts that passed the block-list.
-        // The existing 25 MB size cap is preserved.
-        try {
-          const blocked = isBlockedDownloadUrl(p.url);
-          if (blocked) return { ok: false, error: blocked };
-
-          // Default to omitting cookies; only include when explicitly requested.
-          const credentials = p.credentials === true ? "include" : "omit";
-          const r = await fetch(p.url, {
-            credentials,
-            redirect: "follow",
-          });
-          // A redirect could land us on a private host; re-check the final URL.
-          const finalBlocked = isBlockedDownloadUrl(r.url);
-          if (finalBlocked) {
-            return { ok: false, error: `redirected to ${finalBlocked}` };
-          }
-          if (!r.ok) return { ok: false, error: `HTTP ${r.status}` };
-          const buf = await r.arrayBuffer();
-          const MAX = 25 * 1024 * 1024;     // 25 MB
-          if (buf.byteLength > MAX) {
-            return { ok: false, error:
-              `file is ${(buf.byteLength/1e6).toFixed(1)} MB — too large (cap ${MAX/1e6} MB)` };
-          }
-          const bytes = new Uint8Array(buf);
-          let s = "";
-          const CHUNK = 0x8000;
-          for (let i = 0; i < bytes.length; i += CHUNK) {
-            s += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-          }
-          return {
-            ok: true,
-            url: r.url,
-            contentType: r.headers.get("content-type") || "",
-            size: bytes.length,
-            data: btoa(s),
-          };
-        } catch (e) {
-          console.warn("Cagentic: download failed", e);
-          return { ok: false, error: String((e && e.message) || e) };
-        }
-      }
-      default:
-        throw new Error("unknown action: " + action);
-    }
+    const result = await IN_A_TAB[action](tab, p);
+    return { tab: tab.id, ...result };
   } finally {
-    if (tabId != null) glowOffSoon(tabId);
+    glowOffSoon(tab.id);
   }
 }
 
-async function resolveTab(tabId) {
-  if (tabId) return tabId;
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab) throw new Error("no active tab");
-  return tab.id;
+// ---- tabs -----------------------------------------------------------------
+
+// Cagentic itself, open in a tab. "This page" is never that one.
+const isOwn = (tab) =>
+  /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(tab.url || "") &&
+  /(^|· )Cagentic$/.test(tab.title || "");
+
+async function lookedAt() {
+  const tabs = (await chrome.tabs.query({ windowType: "normal" })).filter((tab) => !isOwn(tab));
+  if (!tabs.length) throw new Error("no page is open in the browser. browser_open opens one");
+  const here = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null);
+  return (
+    tabs.find((tab) => tab.active && here && tab.windowId === here.id) ||
+    tabs.reduce((a, b) => ((b.lastAccessed || 0) > (a.lastAccessed || 0) ? b : a))
+  );
 }
 
-// ---- "Cagentic" tab group -------------------------------------------------
+async function resolveTab(p) {
+  if (p.tab_id != null) return chrome.tabs.get(Number(p.tab_id));
+  // Where the assistant was a moment ago: somebody who looks at another page while it works
+  // had its next click land there.
+  if (p.last_tab != null) {
+    const last = await chrome.tabs.get(p.last_tab).catch(() => null);
+    if (last) return last;
+  }
+  return lookedAt();
+}
 
-async function ensureGroup(tabId) {
+// The tab once its page is there. After 15 seconds as it is: one stuck picture must not keep the
+// text from being read.
+async function loaded(tabId) {
+  const until = Date.now() + 15000;
+  let tab = await chrome.tabs.get(tabId);
+  if (tab.discarded) {
+    await chrome.tabs.reload(tabId); // put to sleep to save memory
+    tab = await chrome.tabs.get(tabId);
+  }
+  while ((tab.status !== "complete" || tab.pendingUrl) && Date.now() < until) {
+    await sleep(100);
+    tab = await chrome.tabs.get(tabId);
+  }
+  return tab;
+}
+
+async function opened(tabId) {
+  const tab = await loaded(tabId);
+  try {
+    await inPage(tabId, () => true);
+  } catch (e) {
+    if (/error page/i.test(e.message)) throw e;
+    // A page that lets nobody in is open all the same.
+  }
+  return { tab: tab.id, url: tab.url, title: tab.title };
+}
+
+async function listTabs() {
+  const here = await lookedAt().catch(() => null);
+  const tabs = await chrome.tabs.query({});
+  return tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, active: !!here && t.id === here.id }));
+}
+
+async function open(p) {
+  const here = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null);
+  // Chrome can run without a window, waiting in the tray.
+  const tab = here
+    ? await chrome.tabs.create({ url: p.url, active: p.active !== false, windowId: here.id })
+    : (await chrome.windows.create({ url: p.url })).tabs[0];
+  ensureGroup(tab);
+  const result = await opened(tab.id);
+  glowOn(tab.id);
+  glowOffSoon(tab.id);
+  return result;
+}
+
+async function navigate(tab, p) {
+  await chrome.tabs.update(tab.id, { url: p.url });
+  await sleep(50);
+  const result = await opened(tab.id);
+  glowOn(tab.id);
+  return result;
+}
+
+async function close(tab) {
+  await chrome.tabs.remove(tab.id);
+  return { closed: tab.id, title: tab.title };
+}
+
+// Only what Cagentic opened goes into the "Cagentic" group. Every tab it read used to be moved
+// there, away from where its owner had it, and into another window if the group was in one.
+async function ensureGroup(tab) {
   if (!chrome.tabGroups) return;       // older Chrome, incognito, etc.
   try {
-    // Verify the saved group still exists; Chrome forgets it across restarts.
-    if (cagGroupId != null) {
-      try { await chrome.tabGroups.get(cagGroupId); }
-      catch (e) { console.debug("Cagentic: cached tab group gone", e); cagGroupId = null; }
-    }
-    if (cagGroupId == null) {
-      cagGroupId = await chrome.tabs.group({ tabIds: [tabId] });
-      await chrome.tabGroups.update(cagGroupId, {
-        title: "Cagentic", color: "grey",
-      });
-      return;
-    }
-    // Add the tab only if it isn't already in the group — avoids fighting
-    // a user who has moved it out.
-    const t = await chrome.tabs.get(tabId);
-    if (t.groupId !== cagGroupId) {
-      await chrome.tabs.group({ tabIds: [tabId], groupId: cagGroupId });
-    }
+    const { windowId } = tab;
+    const [group] = await chrome.tabGroups.query({ title: "Cagentic", windowId });
+    const groupId = await chrome.tabs.group({
+      tabIds: [tab.id],
+      ...(group ? { groupId: group.id } : { createProperties: { windowId } }),
+    });
+    if (!group) await chrome.tabGroups.update(groupId, { title: "Cagentic", color: "grey" });
   } catch (e) {
-    // tabGroups not allowed on this tab (chrome://, devtools, incognito).
     console.debug("Cagentic: ensureGroup skipped", e);
   }
+}
+
+// ---- in the page ----------------------------------------------------------
+
+// Runs `work` in the page, or in its frames as well, with page.js loaded first. Returns
+// [{ frameId, result }]. It doesn't wait for the page to be complete: `loaded` did.
+async function run(target, work, args = []) {
+  await chrome.scripting.executeScript({ target, files: ["page.js"], injectImmediately: true });
+  return chrome.scripting.executeScript({
+    target, func: work, injectImmediately: true, args: args.map((arg) => arg ?? null),
+  });
+}
+
+// A page that shows a message box, or is caught in a loop of its own, never answers.
+async function within(limit, answer) {
+  let timer;
+  const late = new Promise((_, fail) => {
+    const message = "the page doesn't answer. It may show a message box, which only the user can close";
+    timer = setTimeout(() => fail(new Error(message)), limit);
+  });
+  try {
+    return await Promise.race([answer, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function inPage(tabId, work, args, frameId = 0) {
+  const [first] = await within(10000, run({ tabId, frameIds: [frameId] }, work, args));
+  return first && first.result;
+}
+
+async function inFrames(tabId, work, args) {
+  const frames = await within(10000, run({ tabId, allFrames: true }, work, args));
+  return frames.filter((frame) => frame.result);
+}
+
+async function read(tab) {
+  const frames = await inFrames(tab.id, () => cagentic.read());
+  const page = (frames.find((frame) => frame.frameId === 0) || frames[0] || {}).result;
+  if (!page) throw new Error("there is nothing to read in this tab");
+  // What fills a good part of the window belongs to the page: a mail, a course, an embedded
+  // document. The small ones are advertisements.
+  const inside = frames
+    .map((frame) => frame.result)
+    .filter((result) => result !== page && result.area > page.area / 4)
+    .map(({ url, html }) => ({ url, html }));
+  return { title: page.title, url: page.url, kind: page.kind, html: page.html, frames: inside.slice(0, 5) };
+}
+
+// Asks every frame, and returns the one that has it. What the page itself has comes first.
+async function find(tab, work, args, missing) {
+  const frames = await inFrames(tab.id, work, args);
+  frames.sort((a, b) => b.result.score - a.result.score || a.frameId - b.frameId);
+  if (frames.length && frames[0].result.score) return frames[0];
+  const there = [...new Set(frames.flatMap((frame) => frame.result.there || []))].slice(0, 30);
+  throw new Error(`${missing}. ${there.length ? "What there is: " + there.join(" · ") : "There is nothing of the kind"}`);
+}
+
+// A click may load another page, or open one in a new tab. Waits for it, and says where one is.
+// `act` returns what it did and in which frame.
+async function andThen(tab, act) {
+  const made = [];
+  const note = (fresh) => { if (fresh.openerTabId === tab.id) made.push(fresh.id); };
+  chrome.tabs.onCreated.addListener(note);
+  try {
+    const { frame, ...done } = await act();
+    if (done.ok === false) return done;
+    await sleep(500);
+    if (!made.length) {
+      const url = await within(1000, inPage(tab.id, () => cagentic.newTab(), [], frame)).catch(() => "");
+      if (url) made.push((await chrome.tabs.create({ url, openerTabId: tab.id })).id);
+    }
+    try {
+      const now = await loaded(made[0] ?? tab.id);
+      return { ...done, tab: now.id, url: now.url, title: now.title, new_tab: made.length > 0 };
+    } catch (e) {
+      return { ...done, tab: null }; // it was the button that closes the window
+    }
+  } finally {
+    chrome.tabs.onCreated.removeListener(note);
+  }
+}
+
+async function click(tab, p) {
+  const { frameId, result } = await find(
+    tab, (selector, text) => cagentic.findToClick(selector, text), [p.selector, p.text],
+    p.selector ? `nothing on this page matches ${p.selector}` : `there is no "${p.text}" to click on this page`
+  );
+  return andThen(tab, async () => {
+    const done = await inPage(tab.id, () => cagentic.click(), [], frameId);
+    return { ...done, same: result.same, frame: frameId };
+  });
+}
+
+async function clickAt(tab, p) {
+  return andThen(tab, async () => {
+    let [x, y, frame] = [Number(p.x), Number(p.y), 0];
+    for (let depth = 0; depth < 5; depth++) {
+      const done = await inPage(tab.id, (a, b) => cagentic.clickAt(a, b), [x, y], frame);
+      if (!done.inside) return { ...done, frame };
+      frame = await frameLike(tab, done.inside, frame);
+      if (!frame) break;
+      ({ x, y } = done); // counted from that frame's own corner
+    }
+    return { ok: false, error: "that place is in a frame that can't be reached" };
+  });
+}
+
+// The frame an element shows. Chrome doesn't say which one it is, so it goes by size and address.
+async function frameLike(tab, { src, width, height }, outer) {
+  const frames = await inFrames(tab.id, () => ({ url: location.href, ...cagentic.size() }));
+  const alike = frames.filter(({ frameId, result }) =>
+    frameId && frameId !== outer &&
+    Math.abs(result.width - width) < 3 && Math.abs(result.height - height) < 3
+  );
+  return (alike.find(({ result }) => result.url === src) || alike[0] || {}).frameId;
+}
+
+async function fill(tab, p) {
+  const { frameId } = await find(
+    tab, (which) => cagentic.findToFill(which), [p.selector], `there is no field "${p.selector}" on this page`
+  );
+  const type = async () => ({
+    ...(await inPage(
+      tab.id, (value, submit) => cagentic.fill(value, submit), [String(p.value ?? ""), !!p.submit], frameId
+    )),
+    frame: frameId,
+  });
+  return p.submit ? andThen(tab, type) : type();
+}
+
+function scroll(tab, p) {
+  return inPage(tab.id, (to, y, selector) => cagentic.scroll(to, y, selector), [p.to, p.y, p.selector]);
+}
+
+async function links(tab, p) {
+  const frames = await inFrames(tab.id, (contains) => cagentic.things(contains), [p.contains]);
+  return {
+    links: frames.flatMap((frame) => frame.result.links),
+    more: frames.reduce((sum, frame) => sum + frame.result.more, 0),
+  };
+}
+
+async function evaluate(tab, p) {
+  // Trust model: this runs ARBITRARY JavaScript in the page's MAIN world.
+  // It is only reachable for commands handed back by /next, which the
+  // bridge serves only to clients presenting the valid shared token (see
+  // connection.js). An unauthenticated/cross-origin caller
+  // cannot reach this path. The MAIN world is used so the PAGE's CSP
+  // applies (most pages allow eval) rather than the extension's strict
+  // no-unsafe-eval CSP.
+  const [{ result }] = await within(20000, chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    world: "MAIN",
+    injectImmediately: true,
+    func: async (code) => {
+      const show = (value) => {
+        if (value instanceof Element) return value.outerHTML;
+        if (typeof value !== "object" || value === null) return String(value);
+        try {
+          return JSON.stringify(value, null, 1);
+        } catch (e) {
+          return String(value);
+        }
+      };
+      try {
+        let value;
+        try {
+          value = (0, eval)(code);
+        } catch (e) {
+          if (!(e instanceof SyntaxError)) throw e;
+          // "await" and "return" are only allowed in a function.
+          const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+          try {
+            value = AsyncFunction(`return (${code}\n)`)();
+          } catch (e) {
+            value = AsyncFunction(code)();
+          }
+        }
+        return { ok: true, value: show(await value).slice(0, 200000) };
+      } catch (e) {
+        return { ok: false, error: String((e && e.message) || e) };
+      }
+    },
+    args: [p.code],
+  }));
+  return result;
+}
+
+async function screenshot(tab) {
+  const [before] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+  if (before.id !== tab.id) {
+    // Chrome only takes pictures of what is in front, and gave the page there under the name of
+    // the one that was asked for.
+    await chrome.tabs.update(tab.id, { active: true });
+    await sleep(300);
+  }
+  try {
+    let size;
+    try {
+      size = await inPage(tab.id, () => { cagentic.glow(false); return cagentic.size(); });
+      await sleep(80);
+    } catch (e) {
+      const zoom = await chrome.tabs.getZoom(tab.id);
+      size = { width: Math.round(tab.width / zoom), height: Math.round(tab.height / zoom) };
+    }
+    return { format: "png", data: await smaller(await capture(tab.windowId), size), ...size };
+  } finally {
+    if (before.id !== tab.id) await chrome.tabs.update(before.id, { active: true }).catch(() => {});
+  }
+}
+
+async function capture(windowId) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
+    } catch (e) {
+      // Chrome allows two a second.
+      if (attempt < 2 && /MAX_CAPTURE/.test(e.message)) await sleep(700);
+      else if (/readback|image/i.test(e.message)) throw new Error("the browser window is minimised, so there is nothing to take a picture of");
+      else throw e;
+    }
+  }
+}
+
+// In the page's own measure. A display set to 150 % gives a picture one and a half times as large
+// as the page thinks it is, and the places the assistant read off it were beside the target.
+async function smaller(picture, { width, height }) {
+  const bitmap = await createImageBitmap(await (await fetch(picture)).blob(), {
+    resizeWidth: width, resizeHeight: height, resizeQuality: "high",
+  });
+  const canvas = new OffscreenCanvas(width, height);
+  canvas.getContext("2d").drawImage(bitmap, 0, 0);
+  return base64(new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer()));
+}
+
+function base64(bytes) {
+  let s = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(s);
+}
+
+async function download(p) {
+  // Fetch a URL and return its bytes. This is a powerful primitive, so it
+  // is hardened against being turned into a credentialed SSRF /
+  // exfiltration tool:
+  //   * The target host is checked against private/loopback/link-local/
+  //     reserved ranges BEFORE any network request is made.
+  //   * Cookies are only sent when p.credentials === true, and
+  //     even then only to public hosts that passed the block-list.
+  // The 25 MB size cap is what the bridge accepts.
+  const MAX = 25 * 1024 * 1024;     // 25 MB
+  const tooLarge = (size) => new Error(
+    `this file has ${(size / 1024 / 1024).toFixed(0)} MB, and 25 MB is the most that fits. ` +
+    "The user can download it in the browser"
+  );
+  const blocked = isBlockedDownloadUrl(p.url);
+  if (blocked) throw new Error(blocked);
+
+  const credentials = p.credentials === true ? "include" : "omit";
+  let r;
+  try {
+    r = await fetch(p.url, { credentials, redirect: "follow" });
+  } catch (e) {
+    throw new Error("the site can't be reached, or it broke off the download");
+  }
+  // A redirect could land us on a private host; re-check the final URL.
+  const finalBlocked = isBlockedDownloadUrl(r.url);
+  if (finalBlocked) throw new Error(`redirected to ${finalBlocked}`);
+  if (!r.ok) throw new Error(`the site refused the download (HTTP ${r.status})`);
+  const said = Number(r.headers.get("content-length"));
+  if (said > MAX) throw tooLarge(said);
+  const bytes = new Uint8Array(await r.arrayBuffer());
+  if (bytes.length > MAX) throw tooLarge(bytes.length);
+  return {
+    url: r.url,
+    contentType: r.headers.get("content-type") || "",
+    disposition: r.headers.get("content-disposition") || "",
+    size: bytes.length,
+    data: base64(bytes),
+  };
 }
 
 // ---- accent "AI is working" glow -----------------------------------------
@@ -476,331 +637,25 @@ async function glowOn(tabId) {
   // Cancel any pending hide so a fresh action keeps the glow continuous.
   const prev = glowTimers.get(tabId);
   if (prev) { clearTimeout(prev); glowTimers.delete(tabId); }
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: showCagGlow,
-      args: [CAG_ACCENT],
-    });
-  } catch (e) {
-    // chrome:// page, detached, or restricted — glow is cosmetic only.
-    console.debug("Cagentic: glowOn skipped", e);
-  }
+  // chrome:// page, detached, or restricted — glow is cosmetic only.
+  await inPage(tabId, () => { cagentic.glow(true); }).catch(() => {});
 }
 
 function glowOffSoon(tabId) {
-  const prev = glowTimers.get(tabId);
-  if (prev) clearTimeout(prev);
-  const t = setTimeout(async () => {
+  clearTimeout(glowTimers.get(tabId));
+  glowTimers.set(tabId, setTimeout(() => {
     glowTimers.delete(tabId);
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        func: hideCagGlow,
-      });
-    } catch (e) {
-      // tab gone or restricted — glow is cosmetic only.
-      console.debug("Cagentic: glowOff skipped", e);
-    }
-  }, 900);
-  glowTimers.set(tabId, t);
-}
-
-// ---- injected page functions (must be self-contained) ---------------------
-
-function showCagGlow(accent) {
-  if (document.getElementById("__cag-glow")) return;
-  const style = document.createElement("style");
-  style.id = "__cag-glow-style";
-  style.textContent = `
-    @keyframes __cagGlowPulse {
-      0%, 100% { box-shadow: inset 0 0 0 3px ${accent}cc,
-                             inset 0 0 36px 4px ${accent}55; }
-      50%      { box-shadow: inset 0 0 0 3px ${accent},
-                             inset 0 0 56px 9px ${accent}88; }
-    }
-    #__cag-glow {
-      position: fixed; inset: 0; pointer-events: none;
-      z-index: 2147483647;
-      animation: __cagGlowPulse 1.6s ease-in-out infinite;
-    }
-    @media (prefers-reduced-motion: reduce) {
-      #__cag-glow { animation: none; box-shadow: inset 0 0 0 3px ${accent}cc; }
-    }
-  `;
-  document.head.appendChild(style);
-  const div = document.createElement("div");
-  div.id = "__cag-glow";
-  document.documentElement.appendChild(div);
-}
-
-function hideCagGlow() {
-  const a = document.getElementById("__cag-glow");
-  const b = document.getElementById("__cag-glow-style");
-  if (a) a.remove();
-  if (b) b.remove();
-}
-
-// Cursor helpers are inlined inside each action below — Chrome serializes
-// the `func` source, so anything the action references has to be defined
-// in the same function body.
-
-async function clickInPage(selector, text) {
-  // Cursor helpers — inlined so the serialized function is self-contained.
-  function ensureCagCursor() {
-    if (document.getElementById("__cag-cursor")) return;
-    const s = document.createElement("style");
-    s.id = "__cag-cursor-style";
-    s.textContent =
-      "#__cag-cursor{position:fixed;width:26px;height:26px;pointer-events:none;" +
-      "z-index:2147483647;background:radial-gradient(circle,rgba(199,155,216,1) 0 30%," +
-      "rgba(199,155,216,.45) 55%,transparent 72%);border-radius:50%;opacity:0;" +
-      "left:50vw;top:50vh;transform:translate(-50%,-50%);" +
-      "transition:left .36s cubic-bezier(.4,0,.2,1),top .36s cubic-bezier(.4,0,.2,1)," +
-      "opacity .2s,transform .18s}" +
-      "#__cag-cursor.on{opacity:1}" +
-      "#__cag-cursor.click{transform:translate(-50%,-50%) scale(1.65);" +
-      "background:radial-gradient(circle,rgba(226,193,237,1) 0 38%," +
-      "rgba(199,155,216,.55) 60%,transparent 75%)}" +
-      "@media(prefers-reduced-motion:reduce){#__cag-cursor{transition:opacity .12s!important}}";
-    document.head.appendChild(s);
-    const c = document.createElement("div");
-    c.id = "__cag-cursor";
-    document.documentElement.appendChild(c);
-  }
-  function cagCursorTo(x, y) {
-    ensureCagCursor();
-    const c = document.getElementById("__cag-cursor");
-    c.style.left = x + "px";
-    c.style.top = y + "px";
-    c.classList.add("on");
-    return new Promise((r) => setTimeout(r, 380));
-  }
-  function cagCursorClick() {
-    const c = document.getElementById("__cag-cursor");
-    if (!c) return;
-    c.classList.add("click");
-    setTimeout(() => c.classList.remove("click"), 280);
-  }
-
-  let el = null;
-  if (selector) el = document.querySelector(selector);
-  if (!el && text) {
-    const want = text.toLowerCase();
-    const candidates = Array.from(document.querySelectorAll(
-      "a, button, input[type=submit], input[type=button], [role=button], [onclick]"
-    ));
-    el = candidates.find((e) =>
-      ((e.innerText || e.value || "").toLowerCase()).includes(want));
-  }
-  if (!el) return { ok: false, error: "no matching element" };
-
-  el.scrollIntoView({ block: "center" });
-  await new Promise((r) => setTimeout(r, 90));
-  const r = el.getBoundingClientRect();
-  await cagCursorTo(r.left + r.width / 2, r.top + r.height / 2);
-  cagCursorClick();
-  await new Promise((r) => setTimeout(r, 170));
-  el.click();
-  return {
-    ok: true,
-    clicked: el.tagName.toLowerCase() + (el.id ? "#" + el.id : ""),
-  };
-}
-
-async function fillInPage(selector, value) {
-  function ensureCagCursor() {
-    if (document.getElementById("__cag-cursor")) return;
-    const s = document.createElement("style");
-    s.id = "__cag-cursor-style";
-    s.textContent =
-      "#__cag-cursor{position:fixed;width:26px;height:26px;pointer-events:none;" +
-      "z-index:2147483647;background:radial-gradient(circle,rgba(199,155,216,1) 0 30%," +
-      "rgba(199,155,216,.45) 55%,transparent 72%);border-radius:50%;opacity:0;" +
-      "left:50vw;top:50vh;transform:translate(-50%,-50%);" +
-      "transition:left .36s cubic-bezier(.4,0,.2,1),top .36s cubic-bezier(.4,0,.2,1)," +
-      "opacity .2s,transform .18s}" +
-      "#__cag-cursor.on{opacity:1}" +
-      "@media(prefers-reduced-motion:reduce){#__cag-cursor{transition:opacity .12s!important}}";
-    document.head.appendChild(s);
-    const c = document.createElement("div");
-    c.id = "__cag-cursor";
-    document.documentElement.appendChild(c);
-  }
-  function cagCursorTo(x, y) {
-    ensureCagCursor();
-    const c = document.getElementById("__cag-cursor");
-    c.style.left = x + "px";
-    c.style.top = y + "px";
-    c.classList.add("on");
-    return new Promise((r) => setTimeout(r, 380));
-  }
-
-  const el = document.querySelector(selector);
-  if (!el) return { ok: false, error: "no field matching: " + selector };
-
-  // Never type into a credential or payment field. The assistant has no
-  // business filling these even when asked: if the value came from the model
-  // it is fabricated, and if it came from the page it is being exfiltrated.
-  // Refuse at the point of contact rather than trusting every caller upstream.
-  const type = String(el.type || "").toLowerCase();
-  const auto = String(el.getAttribute("autocomplete") || "").toLowerCase();
-  const name = (String(el.name || "") + " " + String(el.id || "")).toLowerCase();
-  const SENSITIVE_AUTOCOMPLETE = [
-    "current-password", "new-password", "one-time-code",
-    "cc-number", "cc-csc", "cc-exp", "cc-name",
-  ];
-  const SENSITIVE_NAME = /pass(word|wd)|passcode|\bpin\b|\botp\b|\bcvv\b|\bcvc\b|card.?number|ssn|social.?security|secret|api.?key|token/;
-  if (
-    type === "password" ||
-    SENSITIVE_AUTOCOMPLETE.includes(auto) ||
-    SENSITIVE_NAME.test(name)
-  ) {
-    return {
-      ok: false,
-      error:
-        "refused: '" + selector + "' looks like a password, one-time code or " +
-        "payment field. Cagentic never fills credentials — ask the user to type it.",
-    };
-  }
-
-  el.scrollIntoView({ block: "center" });
-  await new Promise((r) => setTimeout(r, 90));
-  const r = el.getBoundingClientRect();
-  await cagCursorTo(r.left + r.width / 2, r.top + r.height / 2);
-  el.focus();
-  if ("value" in el) el.value = value;
-  else el.textContent = value;
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  el.dispatchEvent(new Event("change", { bubbles: true }));
-  return { ok: true, filled: selector };
-}
-
-async function clickAtPoint(x, y) {
-  // Inline cursor helpers (Chrome serializes func source).
-  function ensureCagCursor() {
-    if (document.getElementById("__cag-cursor")) return;
-    const s = document.createElement("style");
-    s.id = "__cag-cursor-style";
-    s.textContent =
-      "#__cag-cursor{position:fixed;width:26px;height:26px;pointer-events:none;" +
-      "z-index:2147483647;background:radial-gradient(circle,rgba(199,155,216,1) 0 30%," +
-      "rgba(199,155,216,.45) 55%,transparent 72%);border-radius:50%;opacity:0;" +
-      "left:50vw;top:50vh;transform:translate(-50%,-50%);" +
-      "transition:left .36s cubic-bezier(.4,0,.2,1),top .36s cubic-bezier(.4,0,.2,1)," +
-      "opacity .2s,transform .18s}" +
-      "#__cag-cursor.on{opacity:1}" +
-      "#__cag-cursor.click{transform:translate(-50%,-50%) scale(1.65);" +
-      "background:radial-gradient(circle,rgba(226,193,237,1) 0 38%," +
-      "rgba(199,155,216,.55) 60%,transparent 75%)}" +
-      "@media(prefers-reduced-motion:reduce){#__cag-cursor{transition:opacity .12s!important}}";
-    document.head.appendChild(s);
-    const c = document.createElement("div");
-    c.id = "__cag-cursor";
-    document.documentElement.appendChild(c);
-  }
-  function cagCursorTo(cx, cy) {
-    ensureCagCursor();
-    const c = document.getElementById("__cag-cursor");
-    c.style.left = cx + "px";
-    c.style.top = cy + "px";
-    c.classList.add("on");
-    return new Promise((r) => setTimeout(r, 380));
-  }
-  function cagCursorClick() {
-    const c = document.getElementById("__cag-cursor");
-    if (!c) return;
-    c.classList.add("click");
-    setTimeout(() => c.classList.remove("click"), 280);
-  }
-
-  const el = document.elementFromPoint(x, y);
-  if (!el) return { ok: false, error: `no element at (${x}, ${y})` };
-
-  await cagCursorTo(x, y);
-  cagCursorClick();
-  await new Promise((r) => setTimeout(r, 170));
-
-  // Full mouse-event sequence so frameworks (React, Vue) react properly,
-  // not just the bare .click() — some apps only listen for mousedown/up.
-  const opts = {
-    bubbles: true, cancelable: true, composed: true,
-    clientX: x, clientY: y, button: 0, view: window,
-  };
-  el.dispatchEvent(new MouseEvent("mousedown", opts));
-  el.dispatchEvent(new MouseEvent("mouseup", opts));
-  el.dispatchEvent(new MouseEvent("click", opts));
-
-  return {
-    ok: true,
-    clicked: el.tagName.toLowerCase() + (el.id ? "#" + el.id : ""),
-    at: { x, y },
-  };
-}
-
-function harvestLinks() {
-  // Pull every clickable thing on the page with the bits a model needs to
-  // pick the right one — text, href, aria-label, role — without ever
-  // touching eval. Works on strict-CSP pages and on the page-internal
-  // links that browser_read's innerText doesn't surface (Drive's file
-  // list, classroom tiles, etc.).
-  const out = [];
-  const seen = new Set();
-  const sel = 'a[href], [role="link"], [role="button"], button';
-  const nodes = document.querySelectorAll(sel);
-  for (let i = 0; i < nodes.length && out.length < 250; i++) {
-    const el = nodes[i];
-    // Skip hidden things.
-    const rect = el.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) continue;
-    const text = (el.innerText || el.textContent || "").trim().slice(0, 160);
-    const href = el.href ||
-                 el.getAttribute("data-href") ||
-                 el.getAttribute("href") || "";
-    const aria = el.getAttribute("aria-label") || "";
-    const key = href || (text + "\x00" + aria);
-    if (!key || seen.has(key)) continue;
-    if (!text && !href && !aria) continue;
-    seen.add(key);
-    out.push({ text, href, aria });
-  }
-  return { ok: true, count: out.length, links: out };
-}
-
-function scrollInPage(to, y, selector) {
-  try {
-    if (selector) {
-      const el = document.querySelector(selector);
-      if (!el) return { ok: false, error: "no element matching: " + selector };
-      el.scrollIntoView({ block: "center", behavior: "instant" });
-      return { ok: true, scrolled: "into-view", selector };
-    }
-    if (typeof y === "number") {
-      window.scrollTo({ left: 0, top: y, behavior: "instant" });
-      return { ok: true, scrolled: y };
-    }
-    if (to === "top") {
-      window.scrollTo({ left: 0, top: 0, behavior: "instant" });
-      return { ok: true, scrolled: "top" };
-    }
-    if (to === "bottom" || to == null) {
-      const h = Math.max(
-        document.body ? document.body.scrollHeight : 0,
-        document.documentElement ? document.documentElement.scrollHeight : 0
-      );
-      window.scrollTo({ left: 0, top: h, behavior: "instant" });
-      return { ok: true, scrolled: "bottom" };
-    }
-    return { ok: false, error: "unknown scroll target: " + to };
-  } catch (e) {
-    return { ok: false, error: String((e && e.message) || e) };
-  }
+    inPage(tabId, () => { cagentic.glow(false); }).catch(() => {});
+  }, 900));
 }
 
 // ---- keep the loop alive --------------------------------------------------
 
 chrome.runtime.onInstalled.addListener(() => pollLoop());
 chrome.runtime.onStartup.addListener(() => pollLoop());
-chrome.alarms.create("cagentic-keepalive", { periodInMinutes: 1 });
+chrome.alarms.create("cagentic-keepalive", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(() => pollLoop());
+// The popup is open, so somebody waits for the connection.
+chrome.runtime.onMessage.addListener((message) => { if (message === "wake") { wake(); pollLoop(); } });
+chrome.storage.onChanged.addListener((changes) => { if (changes.token || changes.port) wake(); });
 pollLoop();
