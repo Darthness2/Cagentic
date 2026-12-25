@@ -11,6 +11,8 @@ import json
 import os
 import time
 
+import pytest
+
 from cagentic import config, memory, notes, paired_devices, personal_os, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
@@ -159,3 +161,102 @@ def test_erase_needs_explicit_confirmation_over_http(tmp_path, monkeypatch):
         assert status == 400
     finally:
         gw.stop()
+
+
+def test_erased_text_is_not_left_readable_in_any_file(tmp_path, monkeypatch):
+    # Rows were deleted, but SQLite keeps their text in freed pages and in the log beside the file.
+    gw = _gateway(tmp_path, monkeypatch)
+    for n in range(30):
+        memory.remember(f"Pangolin number {n} lives in lighthouse {n * 7}")
+    session = sessions.make("test")
+    session["messages"] = [{"role": "user", "content": "pangolin plans " * 400}]
+    sessions.save(session)
+    storage.backup_now()
+
+    assert gw.erase_all_data()["left_behind"] == []
+
+    for path in config.config_dir().rglob("*"):
+        if path.is_file():
+            assert b"angolin" not in path.read_bytes(), path.name
+
+
+@pytest.mark.parametrize("wipe", ["erase_all_data", "delete_all_chats"])
+def test_a_wipe_takes_the_attachments_of_every_chat(tmp_path, monkeypatch, wipe):
+    # They sit in the workspace, not in the data folder, so nothing removed them.
+    import base64
+
+    folder = tmp_path / "thesis"
+    folder.mkdir()
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", os.pathsep.join([str(tmp_path), str(folder)]))
+    gw = _gateway(tmp_path, monkeypatch)
+    (tmp_path / ".cagentic").mkdir()
+    (tmp_path / ".cagentic" / "settings.json").write_text("{}")
+    assert gw.save_upload("passport.txt", base64.b64encode(b"number 123").decode())[1] == 200
+    pinned = sessions.make("test")
+    pinned["project"] = {"kind": "gatewayFolder", "value": str(folder)}
+    sessions.save(pinned)
+    kept = folder / ".cagentic" / "uploads" / pinned["id"]
+    kept.mkdir(parents=True)
+    (kept / "draft.txt").write_text("chapter one")
+
+    assert not getattr(gw, wipe)().get("left_behind")
+
+    assert not (tmp_path / ".cagentic" / "uploads").exists()
+    assert not (folder / ".cagentic" / "uploads").exists()
+    assert (tmp_path / ".cagentic" / "settings.json").exists(), "the folder's own settings stay"
+
+
+class _Slow(_NullClient):
+    """Answers the learning pass only once the test says so."""
+
+    def __init__(self):
+        import threading
+
+        self.go = threading.Event()
+        self.asked = 0
+
+    def chat(self, model=None, messages=(), **_kwargs):
+        self.asked += 1
+        self.go.wait(5)
+        return {
+            "content": '{"memories": [{"text": "Mete has a cat named Miso"}], "forget": [], "skill": null}'
+        }
+
+
+def _talk(gw):
+    for said in ("my cat is called Miso", "she likes boxes"):
+        gw.engine.messages.append({"role": "user", "content": said})
+        gw.engine.learner.note_turn(0)
+
+
+def test_nothing_erased_is_learned_back(tmp_path, monkeypatch):
+    # A chat that ends gets one last learning pass. So did a chat being erased: a few seconds
+    # after "Erase all data", Cagentic knew the person's cat again.
+    for wipe in (
+        lambda gw: gw.erase_all_data(),
+        lambda gw: gw.delete_all_chats(),
+        lambda gw: gw.delete_chat(gw.session["id"]),
+        lambda gw: gw.memory_forget({"all": True}),
+    ):
+        gw = _gateway(tmp_path, monkeypatch)
+        client = gw.engine.client = _Slow()
+
+        # A pass already waiting for the model when the person erases...
+        _talk(gw)
+        assert gw.engine.maybe_learn(ending=True)
+        running = gw.engine.learner.thread
+        # ...and more that was said after it.
+        _talk(gw)
+        assert "error" not in wipe(gw)
+        client.go.set()
+        running.join(5)
+        assert gw.engine.learner.thread is running, "the wipe started a pass of its own"
+        assert client.asked == 1
+        assert memory.list_memories(everything=True) == []
+
+        # Learning itself still works in what is said next.
+        _talk(gw)
+        assert gw.engine.maybe_learn(ending=True)
+        gw.engine.learner.thread.join(5)
+        assert [m.text for m in memory.list_memories()] == ["Mete has a cat named Miso"]
+        memory.forget_all()

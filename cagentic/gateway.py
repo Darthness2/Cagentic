@@ -30,6 +30,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 from collections.abc import Callable
@@ -1260,8 +1261,16 @@ class Gateway:
         `_save_current` skips a chat with no messages, so emptying the engine is what makes
         those flushes no-ops.
         """
+        self.engine.learner.drop(self.engine.messages)  # nor remember what it said
         self.engine.reset()
         self.session["messages"] = []
+
+    def _drop_learning(self) -> None:
+        """What was just deleted must not come back as something Cagentic "noticed"."""
+        engines = [self.engine, self.agent.engine]
+        engines += [actor["engine"] for actor in self._actors.values()]
+        for engine in engines:
+            engine.learner.drop(engine.messages)
 
     def _interrupt_turn(self, timeout: float = 15.0) -> bool:
         """Abort any in-flight turn and wait for it to finish saving into the
@@ -2959,6 +2968,9 @@ class Gateway:
         from . import memory as _memory
 
         if data.get("all") is True:
+            # First, or a pass that is waiting for the model writes some of them back.
+            with self._actors_lock:
+                self._drop_learning()
             count = _memory.forget_all()
             self._refresh_shared_prompts()
             return {"ok": True, "forgotten": count, **self.memory_overview()}
@@ -3062,10 +3074,12 @@ class Gateway:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": "a chat is busy in another request"}
+                self._drop_learning()
                 self._actors.clear()
             # Detach the chat on screen first, or the save that precedes opening a
             # new one would write it straight back (the same trap delete_chat avoids).
             self._detach_current_session()
+            self._remove_attachments()
             removed = 0
             for entry in sessions.list_all():
                 chat_id = entry["id"]
@@ -3157,6 +3171,27 @@ class Gateway:
             "settings": _config.redact_secrets(self.config),
         }
 
+    def _upload_folders(self) -> list[Path]:
+        """Where chats kept their attachments: in the workspace and in each project's folder."""
+        folders = {self._default_workspace}
+        for entry in sessions.list_all():
+            project = entry.get("project") or {}
+            if project.get("kind") == "gatewayFolder":
+                with contextlib.suppress(WorkspaceError):
+                    folders.add(self.workspace_policy.validate(project.get("value")))
+        return [folder / UPLOAD_DIR for folder in sorted(folders)]
+
+    def _remove_attachments(self) -> bool:
+        """Delete the files attached to every chat, while the chats still say where they are.
+
+        They are copies kept beside the workspace's own files, so without this "Delete all
+        chats" left each one behind where nobody would think to look. False if some stayed.
+        """
+        folders = self._upload_folders()
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
+        return not any(folder.exists() for folder in folders)
+
     # Folders and files under the config folder that hold the person's data.
     # Settings (config.json), the browser bridge key and the desktop app's own
     # state are kept, so the app still opens set up; the page says so.
@@ -3173,14 +3208,12 @@ class Gateway:
     _ERASE_FILES = ("reminders.json", "history")
 
     def erase_all_data(self) -> dict:
-        """Delete every chat, memory, note, skill, task, goal, event, inbox item,
-        routine, paired device and backup on this computer (audit gap 8).
+        """Delete every chat with its attachments, memory, note, skill, task, goal, event,
+        inbox item, routine, paired device and backup on this computer (audit gap 8).
 
         "Delete all chats" removed chats only, and the uninstaller leaves the
         folder behind, so there was no one place to start over from.
         """
-        import shutil
-
         from . import storage as _storage
 
         locked = self._interrupt_turn()
@@ -3190,10 +3223,15 @@ class Gateway:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": "a chat is busy in another request"}
+                self._drop_learning()
                 self._actors.clear()
             self._detach_current_session()
+            with self._context_lock:
+                self._pending_context.clear()
             root = _config.config_dir()
             failed: list[str] = []
+            if not self._remove_attachments():
+                failed.append("attachments")
             # Files first: the JSON mirrors would otherwise be migrated straight
             # back into the database the next time something lists them.
             for name in self._ERASE_DIRS:
