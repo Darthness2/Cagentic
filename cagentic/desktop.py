@@ -178,6 +178,11 @@ def _cant_run(client: Any, model: dict) -> str:
 
 # Seconds between two looks for an Ollama that wasn't there.
 OLLAMA_POLL = 3.0
+# The same while it is being started.
+OLLAMA_LOOK = 0.25
+# How long Ollama may take to come up. A Windows computer that was just switched on needs 20 s and
+# more for it. Nobody waits in front of this: the app is open meanwhile.
+OLLAMA_PATIENCE = 90.0
 
 
 def _is_local_host(host: str) -> bool:
@@ -192,27 +197,40 @@ def ollama_launch_command() -> list[str] | None:
 
     The desktop app is preferred over a bare `ollama serve` where there is one: it is what the
     person installed, it puts Ollama in the tray where they expect it, and it keeps running
-    after Cagentic closes the way it would have if they had started it themselves.
+    after Cagentic closes the way it would have if they had started it themselves. It is told to
+    stay hidden and to skip its own updates, as Ollama's own command line does when it starts it:
+    otherwise it opens a chat window of its own, on top of ours or out of nowhere at sign-in.
     """
     if sys.platform == "win32":
         local = os.environ.get("LOCALAPPDATA", "")
         app = Path(local) / "Programs" / "Ollama" / "ollama app.exe"
         if local and app.is_file():
-            return [str(app)]
+            return [str(app), "hidden", "--fast-startup"]
     elif sys.platform == "darwin":
         if Path("/Applications/Ollama.app").is_dir():
-            return ["open", "-g", "-a", "Ollama"]
+            return ["open", "-g", "-j", "-a", "Ollama", "--args", "--fast-startup"]
     binary = shutil.which("ollama")
     return [binary, "serve"] if binary else None
 
 
-def start_ollama(command: list[str]) -> bool:
-    """Start Ollama detached from this process, so closing Cagentic leaves it running."""
+def start_ollama(command: list[str], host: str = "") -> Any:
+    """Start Ollama detached from this process, so closing Cagentic leaves it running.
+
+    Returns its process, or None when there was nothing to start. *host* is where Cagentic looks
+    for it: on another port than its usual one it has to be told, or the wait would be in vain.
+    """
+    from urllib.parse import urlparse
+
+    env = dict(os.environ)
+    at = urlparse(host)
+    if at.port not in (None, 11434) and not env.get("OLLAMA_HOST"):
+        env["OLLAMA_HOST"] = at.netloc
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
+        "env": env,
     }
     if sys.platform == "win32":
         flags = 0
@@ -222,11 +240,103 @@ def start_ollama(command: list[str]) -> bool:
     else:
         kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(command, **kwargs)  # noqa: S603 - a fixed, located binary
-        return True
+        return subprocess.Popen(command, **kwargs)  # noqa: S603 - a fixed, located binary
     except OSError:
         _log.warning("could not start Ollama with %s", command, exc_info=True)
-        return False
+        return None
+
+
+class _Start:
+    """One start of an Ollama, for everybody who waits for it."""
+
+    def __init__(self) -> None:
+        self.over = threading.Event()
+        self.problem = ""
+
+
+_starts: dict[str, _Start] = {}  # the newest of each address
+_starts_lock = threading.Lock()
+
+
+def ollama_is_starting(host: str) -> bool:
+    """Whether Cagentic is starting the Ollama at *host* at this moment."""
+    with _starts_lock:
+        start = _starts.get(host)
+    return start is not None and not start.over.is_set()
+
+
+def wake_ollama(client: Any, patience: float | None = None) -> str:
+    """Start an installed Ollama that isn't running, and wait until it answers.
+
+    Returns "" once it does, otherwise why it doesn't, as a sentence for a person. The start of
+    the app, a message, a download and a button on the page can all find it missing in the same
+    second. Each used to start one of its own; now the first does and the others wait with it.
+    """
+    with _starts_lock:
+        start = _starts.get(client.host)
+        if start is None or start.over.is_set():
+            start = _starts[client.host] = _Start()
+            threading.Thread(
+                target=_wake, args=(client, start), name="cagentic-ollama-start", daemon=True
+            ).start()
+    # A little longer than the start itself, which says better what is wrong.
+    if not start.over.wait(OLLAMA_PATIENCE + 10 if patience is None else patience):
+        return "Ollama is taking long to start."
+    return start.problem
+
+
+def _wake(client: Any, start: _Start) -> None:
+    try:
+        start.problem = _bring_up(client)
+    except Exception:
+        _log.exception("starting Ollama failed")
+        start.problem = "Ollama couldn't be started. Open it yourself, then try again."
+    finally:
+        start.over.set()
+
+
+def _bring_up(client: Any) -> str:
+    from .model_memory import _not_running
+
+    state = ollama_state(client)
+    if state == "running":
+        return ""
+    if not _is_local_host(client.host):
+        return _not_running(client.host)
+    process = None
+    if state == "stopped":
+        command = ollama_launch_command()
+        if command is None:
+            return "Ollama isn't installed on this computer."
+        process = start_ollama(command, client.host)
+        if process is None:
+            return "Ollama couldn't be started. Open it yourself, then try again."
+        _log.info("starting Ollama")
+    deadline = time.monotonic() + OLLAMA_PATIENCE
+    while time.monotonic() < deadline:
+        time.sleep(OLLAMA_LOOK)
+        # Asked before the look: one that lost its port to another Ollama has ended, too.
+        ended = getattr(process, "poll", lambda: None)()
+        state = ollama_state(client)
+        if state == "running":
+            return ""
+        if ended and state == "stopped":
+            return "Ollama was started but stopped again. Open it yourself to see what it says."
+    did = "was started, but it" if process else "is running, but it"
+    return f"Ollama {did} doesn't answer. Restart it, then try again."
+
+
+def ollama_state(client: Any, timeout: float = 2.0) -> str:
+    """ "running", "slow" when it is there but doesn't answer in time, or "stopped"."""
+    from .ollama_client import OllamaError, OllamaUnreachableError
+
+    try:
+        client.loaded_models(strict=True, timeout=timeout)
+        return "running"
+    except OllamaUnreachableError:
+        return "stopped"
+    except OllamaError:
+        return "slow"
 
 
 class PullCancelled(Exception):

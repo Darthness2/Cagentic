@@ -187,6 +187,128 @@ def test_an_installed_but_idle_ollama_is_started(tmp_path, monkeypatch):
     assert calls["started"] == ["ollama", "serve"]
 
 
+class Ollama:
+    """An Ollama that is off until something starts it, for whoever asks how it is."""
+
+    def __init__(self, monkeypatch, *, installed: bool = True, comes_up: bool = True) -> None:
+        self.up = threading.Event()
+        self.starts: list[list[str]] = []
+        self.host = "http://127.0.0.1:11434"
+        self._comes_up = comes_up
+        monkeypatch.setattr(desktop, "_starts", {})
+        monkeypatch.setattr(desktop, "OLLAMA_LOOK", 0.01)
+        monkeypatch.setattr(
+            desktop, "ollama_launch_command", lambda: ["ollama", "serve"] if installed else None
+        )
+        monkeypatch.setattr(desktop, "start_ollama", self._start)
+
+    def _start(self, command, host=""):
+        self.starts.append(command)
+        if self._comes_up:
+            threading.Timer(0.1, self.up.set).start()
+        return True
+
+    def loaded_models(self, strict=False, timeout=5):
+        from cagentic.ollama_client import OllamaUnreachableError
+
+        if not self.up.is_set():
+            raise OllamaUnreachableError("nothing is listening")
+        return []
+
+
+def test_ollama_is_started_once_however_many_ask_for_it(monkeypatch):
+    """The start of the app, a message and a download each started an Ollama of their own when
+    they found it missing in the same second, and each gave up on its own after 25 seconds."""
+    ollama = Ollama(monkeypatch)
+    answers: list[str] = []
+    asking = [
+        threading.Thread(target=lambda: answers.append(desktop.wake_ollama(ollama)))
+        for _ in range(5)
+    ]
+    for thread in asking:
+        thread.start()
+    assert desktop.ollama_is_starting(ollama.host)
+    for thread in asking:
+        thread.join(5)
+    assert answers == [""] * 5
+    assert ollama.starts == [["ollama", "serve"]]
+    assert not desktop.ollama_is_starting(ollama.host)
+
+    assert desktop.wake_ollama(ollama) == "" and len(ollama.starts) == 1, "it is running already"
+    ollama.up.clear()  # it quit meanwhile, and is needed again
+    assert desktop.wake_ollama(ollama) == "" and len(ollama.starts) == 2
+
+
+def test_an_ollama_that_is_only_slow_is_not_started_again(monkeypatch):
+    # It has its port but no answer yet: just started, or out of breath. A second one was started
+    # beside it, which on a port of its own would even have gone on running.
+    from cagentic.ollama_client import OllamaError
+
+    ollama = Ollama(monkeypatch)
+    looks = iter([OllamaError("Ollama stopped responding mid-request."), None])
+
+    def look(strict=False, timeout=5):
+        if (answer := next(looks)) is not None:
+            raise answer
+        return []
+
+    ollama.loaded_models = look
+    assert desktop.wake_ollama(ollama) == ""
+    assert not ollama.starts
+
+
+def test_the_reason_why_ollama_cannot_be_started_is_a_sentence(monkeypatch):
+    missing = Ollama(monkeypatch, installed=False)
+    assert desktop.wake_ollama(missing) == "Ollama isn't installed on this computer."
+
+    elsewhere = Ollama(monkeypatch)
+    elsewhere.host = "http://192.168.1.20:11434"
+    problem = desktop.wake_ollama(elsewhere)
+    assert "http://192.168.1.20:11434" in problem and not elsewhere.starts
+
+    monkeypatch.setattr(desktop, "OLLAMA_PATIENCE", 0.05)
+    hangs = Ollama(monkeypatch, comes_up=False)
+    assert "doesn't answer" in desktop.wake_ollama(hangs)
+    assert not desktop.ollama_is_starting(hangs.host)
+
+
+def test_a_start_that_fails_at_once_is_not_waited_for(monkeypatch):
+    class Ended:
+        def poll(self):
+            return 1
+
+    ollama = Ollama(monkeypatch)
+    monkeypatch.setattr(desktop, "start_ollama", lambda command, host="": Ended())
+    assert "stopped again" in desktop.wake_ollama(ollama)
+
+
+def test_starting_ollama_does_not_open_its_window(monkeypatch, tmp_path):
+    """Ollama's own app opens a chat window unless it is told to start hidden: it covered
+    Cagentic at every start, and came up by itself at sign-in."""
+    app = tmp_path / "Programs" / "Ollama" / "ollama app.exe"
+    app.parent.mkdir(parents=True)
+    app.write_bytes(b"")
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    command = desktop.ollama_launch_command()
+    assert command[0] == str(app) and "hidden" in command[1:]
+
+
+def test_ollama_is_started_where_cagentic_looks_for_it(monkeypatch):
+    # Settings can name another port. Ollama came up on its usual one, and the wait was in vain.
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        desktop.subprocess, "Popen", lambda command, **kw: seen.append(kw["env"]) or object()
+    )
+    desktop.start_ollama(["ollama", "serve"], "http://127.0.0.1:11500")
+    desktop.start_ollama(["ollama", "serve"], "http://localhost:11434")
+    assert seen[0]["OLLAMA_HOST"] == "127.0.0.1:11500"
+    assert "OLLAMA_HOST" not in seen[1]
+    monkeypatch.setenv("OLLAMA_HOST", "0.0.0.0:11500")
+    desktop.start_ollama(["ollama", "serve"], "http://127.0.0.1:11500")
+    assert seen[2]["OLLAMA_HOST"] == "0.0.0.0:11500", "the person's own setting stands"
+
+
 def test_trying_again_leaves_one_watcher_and_the_old_ones_keep_quiet(tmp_path, monkeypatch):
     """Each press left one more thread watching for Ollama. When it appeared they all moved the
     screen on, one after the other, throwing away a chosen model and covering a running download."""

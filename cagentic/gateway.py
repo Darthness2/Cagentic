@@ -2087,29 +2087,12 @@ class Gateway:
     def _ensure_ollama_running(self) -> bool:
         """Start a local, installed Ollama that isn't answering, and wait for it.
 
-        A download is the one place where nothing answering has an obvious fix:
-        Ollama's tray app quits, or restarts to update itself, mid-download. The
-        desktop app already starts Ollama the same way at launch.
+        A download or a load is where nothing answering has an obvious fix: Ollama's tray app
+        quits, or restarts to update itself, in the middle of it.
         """
         from . import desktop
-        from .ollama_client import OllamaError
 
-        client = _build_client(self.config, "ollama")
-        host = str(getattr(client, "host", ""))
-        if not host or not desktop._is_local_host(host):
-            return False
-        command = desktop.ollama_launch_command()
-        if not command or not desktop.start_ollama(command):
-            return False
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            time.sleep(1.0)
-            try:
-                client.list_models()
-                return True
-            except OllamaError:
-                continue
-        return False
+        return desktop.wake_ollama(_build_client(self.config, "ollama")) == ""
 
     def _refresh_model_list(self) -> None:
         """Re-ask every provider for its models, so a fresh download shows up."""
@@ -2553,14 +2536,21 @@ class Gateway:
         return next((m for m in models if self._model_id(m) != deleted), "")
 
     def _select_no_model(self) -> None:
-        """The last model is gone. An empty choice also lets the app's first-run screen offer
-        a model at the next start, where the deleted one's name would only fail."""
+        """The last model is gone. An empty choice is one the app opens with, where the deleted
+        one's name would only fail."""
         with self._model_lock:
             self._model_spec = self.agent.model = ""
             if self._active_emit is None:
                 self._use_chosen_model()
         self.config["model"] = ""
         self._persist_command_config()
+
+    def choose_first_model(self, spec: str) -> bool:
+        """Choose *spec* if there is no model yet. Whoever asked for one meanwhile was first."""
+        with self._model_lock:
+            if self._model_spec or not spec:
+                return False
+            return not self.set_model(spec).get("error")
 
     def _model_for_chat(self, spec: str) -> str:
         """A saved chat's own model, or the selected one if its model has been deleted."""
