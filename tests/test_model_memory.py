@@ -994,6 +994,12 @@ _REFUSALS = [
         "no_memory",
         "This model ran out of memory: it needs 62.1 GB and 31.9 GB is free. ",
     ),
+    (  # a whole number of GB has no ".0"
+        500,
+        "model requires more system memory (41.0 GiB) than is available (12.0 GiB)",
+        "no_memory",
+        "This model ran out of memory: it needs 41 GB and 12 GB is free. ",
+    ),
     (
         500,
         "llama-server process has terminated: exit status 1: ggml_aligned_malloc: insufficient "

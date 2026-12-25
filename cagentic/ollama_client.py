@@ -307,7 +307,8 @@ def _explain_no_memory(body: str, others: bool | None = None) -> str:
     )
     context = re.search(r"attempted to allocate ([\d.]+) MB.*kv cache", body, re.DOTALL)
     if need:
-        short = f": it needs {need[1]} GB and {need[2]} GB is free"
+        needs, free = (float(gb) for gb in need.groups())
+        short = f": it needs {needs:g} GB and {free:g} GB is free"
     elif context:
         size = float(context[1]) / 1024
         short = f": its context length alone needs {size:.1f} GB, and that much isn't free"
