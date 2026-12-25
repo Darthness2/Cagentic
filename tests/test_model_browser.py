@@ -1505,6 +1505,7 @@ def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, ins
     assert gateway._model_spec == gateway.config["model"] == ""
     # The app has to keep working around the gap.
     assert gateway.bootstrap()["settings"]["model"] == ""
+    assert "" not in gateway.bootstrap()["settings"]["models"]  # it read "1 model is ready"
     assert gateway.model_catalog()["active"] == ""
     assert gateway.tuning_status()["local"] is False
     assert "error" not in gateway.new_chat()

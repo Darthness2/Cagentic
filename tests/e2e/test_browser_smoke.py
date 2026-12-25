@@ -294,6 +294,77 @@ def test_tuning_saves_each_dial_and_refuses_a_bad_one(page, app):
     assert errors == []
 
 
+def test_the_tuning_page_names_the_model_and_who_runs_it(page):
+    # A model that Magnitude runs on this computer was called a cloud model there.
+    pg, errors = page
+    pg.evaluate("openSettings('tuning')")
+    big = "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf"
+    shown = pg.evaluate(
+        """specs => specs.map(spec => { state.settings.model=spec;
+          _tuneStatus={local:false, model:spec}; tnFill();
+          return [$('#tnModel').textContent, $('#tnLoaded').textContent]; })""",
+        [big, "openai:gpt-5.5", ""],
+    )
+    names = [name for name, _says in shown]
+    assert names == ["Qwen4 35B A3B", "GPT-5.5", "Local model"]
+    for (_name, says), start in zip(
+        shown, ("Magnitude runs this", "This is a cloud", "No model is")
+    ):
+        assert says.startswith(start)
+    assert errors == []
+
+
+def test_every_settings_section_is_in_reach_in_a_small_window(page):
+    # At the app's smallest window the sections became one row that was cut off after "Tools".
+    pg, errors = page
+    pg.evaluate("openSettings('general')")
+    unseen = """() => { const box=document.querySelector('#settingsModal .st-card').getBoundingClientRect();
+      return [...document.querySelectorAll('.st-tab')].filter(t => { const r=t.getBoundingClientRect();
+        return r.right>box.right || r.bottom>box.bottom; }).map(t => t.dataset.pane) }"""
+    for width, height in ((1280, 840), (760, 520)):
+        pg.set_viewport_size({"width": width, "height": height})
+        assert pg.evaluate(unseen) == [], (width, height)
+    # On a phone it is a row you swipe, which follows the section that is open.
+    pg.set_viewport_size({"width": 390, "height": 740})
+    pg.evaluate("stSelectPane('about')")
+    pg.wait_for_function(
+        """() => { const r=document.querySelector('.st-tab.active').getBoundingClientRect();
+          return r.left>=0 && r.right<=innerWidth }"""
+    )
+    assert errors == []
+
+
+def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, monkeypatch):
+    # A refused key said "Check the…" in small gray letters, cut off, and after a good one the
+    # person was left in Settings with no model chosen.
+    from cagentic import providers
+
+    pg, errors = page
+    gw, _workspace = app
+    gw._select_no_model()
+    listed: list[str] = []
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_cloud_models", lambda _cfg, _provider: list(listed))
+    monkeypatch.setattr(providers, "on_this_computer", lambda _cfg, **_k: {})
+    pg.reload()
+    pg.click(".qcard:has-text('Use ChatGPT or Claude')")
+    pg.wait_for_selector("#setOpenaiKey:focus")
+    pg.keyboard.type("sk-half-a-k")
+    pg.keyboard.press("Enter")
+    pg.wait_for_selector("[data-provider=openai] .st-problem:has-text('copied all of it')")
+    assert pg.evaluate("document.activeElement.id") == "setOpenaiKey"
+
+    listed.append("openai:gpt-5.5")
+    pg.keyboard.type("sk-the-whole-key")
+    pg.keyboard.press("Enter")
+    pg.wait_for_selector("#settingsModal", state="hidden")
+    pg.click("#modelMenu:not(.hidden) [role=option]:has-text('GPT-5.5')")
+    pg.wait_for_selector("#msName:has-text('GPT-5.5')")
+    assert gw.get_settings()["model"] == "openai:gpt-5.5"
+    pg.wait_for_selector(".j-empty-title:has-text('What should we work on')")
+    assert errors == []
+
+
 def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     # It showed only while a reply streamed, then turned into "↓5 ↑5" and vanished.
     pg, errors = page
@@ -303,6 +374,15 @@ def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
     pg.wait_for_selector("#stopBtn", state="hidden")
     pg.wait_for_selector("#tokenStats:has-text('Context')")
+    # "Context 23%" after one short question read like a warning: a ring until half is used.
+    pg.evaluate("showContextMeter({..._ctxUsage, used: 23, limit: 100})")
+    assert not pg.is_visible("#ctxText")
+    pg.hover("#tokenStats")
+    assert pg.is_visible("#ctxText")
+    pg.mouse.move(0, 0)
+    pg.evaluate("showContextMeter({..._ctxUsage, used: 60, limit: 100})")
+    assert pg.is_visible("#ctxText")
+    pg.evaluate("refreshContextMeter()")
 
     pg.click("#tokenStats")
     rows = pg.inner_text("#ctxRows")
@@ -318,6 +398,28 @@ def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     pg.wait_for_selector("#tokenStats", state="hidden")
     pg.evaluate("id => loadChat(id)", first)
     pg.wait_for_selector("#tokenStats:has-text('Context')")
+    assert errors == []
+
+
+def test_the_chat_lines_up_with_the_box_it_is_typed_in(page):
+    # The chat was narrower than the box in a big window and wider in a small one, and the box
+    # moved up when the first reply had ended.
+    pg, errors = page
+    edges = """s => { const r=document.querySelector(s).getBoundingClientRect();
+      return [r.left, r.right, r.top].map(Math.round) }"""
+    pg.emulate_media(reduced_motion="reduce")  # the sidebar slides otherwise
+    pg.set_viewport_size({"width": 760, "height": 520})
+    send(pg, "hello")
+    pg.wait_for_selector(".msg-row.user")
+    before = pg.evaluate(edges, ".cmd-box")
+    pg.wait_for_selector("#stopBtn", state="hidden")
+    pg.wait_for_selector("#tokenStats:not(.hidden)")
+    assert pg.evaluate(edges, ".cmd-box") == before
+    for width, height in ((1280, 840), (760, 520), (390, 740)):
+        pg.set_viewport_size({"width": width, "height": height})
+        left, right, _top = pg.evaluate(edges, ".cmd-box")
+        assert pg.evaluate(edges, ".msg-row.user .bubble")[1] == right, width
+        assert pg.evaluate(edges, ".msg-row.assistant")[0] == left, width
     assert errors == []
 
 
@@ -560,10 +662,12 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
     pg.click("#modelsModal [id$=Close]")
     pg.fill("#input", "hello")
     pg.keyboard.press("Enter")
-    # Sending without a model opens the model menu, and the message waits in the box.
-    pg.wait_for_selector("#modelMenu:not(.hidden) >> text=No models yet")
+    # Sending without a model leads to the one suggested above, and the message stays in the box.
+    pg.wait_for_selector("#firstModel [data-pull]:focus")
     assert pg.input_value("#input") == "hello"
     _shot(pg, "no-model")
+    pg.click("#modelSwitch")
+    pg.wait_for_selector("#modelMenu:not(.hidden) >> text=No models yet")
     assert errors == []
 
 

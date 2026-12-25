@@ -37,6 +37,7 @@ RECOMMENDED = "/api/models/recommended"
 PULLS = "/api/models/pulls"
 PULL = "/api/models/pull"
 USE = "/api/model"
+CATALOG = "/api/models/catalog"
 
 
 class _Client:
@@ -762,3 +763,176 @@ def test_a_switch_that_fails_leaves_the_dialog_open_and_the_button_usable(dialog
     button = dialog.page.locator("#mbList [data-use]")
     assert button.inner_text() == "Use"
     assert button.get_attribute("aria-disabled") is None
+
+
+# -- the window itself ----------------------------------------------------------------
+
+
+def test_a_search_comes_back_as_it_was_left(dialog: Dialog) -> None:
+    """A look at another tab, or closing the window, threw away the search, what it had found and
+    the model that was open."""
+    dialog.open("Hf")
+    dialog.page.fill("#mbSearch", "tiny")
+    dialog.until(lambda: (SEARCH, {"q": "tiny", "sort": "trending"}) in dialog.asked, "the search")
+    dialog.page.click("#mbList .mb-row >> nth=1")
+    dialog.page.wait_for_selector("#mbDetail h3:has-text('Big')")
+    asked = len([1 for path, _ in dialog.asked if path == SEARCH])
+
+    dialog.page.click("#mbTabLib")
+    dialog.until(lambda: "Gemma 3" in dialog.rows(), "the library")
+    dialog.page.keyboard.press("Escape")
+    dialog.open("Hf")
+    dialog.until(lambda: "Tiny" in dialog.rows(), "the same results")
+    assert dialog.page.input_value("#mbSearch") == "tiny"
+    assert dialog.page.is_visible("#mbDetail h3:has-text('Big')")
+    assert len([1 for path, _ in dialog.asked if path == SEARCH]) == asked
+
+
+def test_stopping_a_download_that_has_come_far_asks_first(dialog: Dialog) -> None:
+    """Cancel sat beside Delete and threw away twenty minutes of downloading without a word."""
+    far = pull("qwen3:8b", total=5 * GB, completed=3 * GB, status="Downloading…")
+    dialog.says[PULLS] = {"pulls": [far]}
+    stop = "/api/models/pull/cancel"
+    dialog.says[stop] = {"pulls": [{**far, "state": "cancelled"}]}
+    dialog.open()
+    dialog.page.click("#mbDownloads [data-cancel]")
+    assert "3 GB has arrived" in dialog.page.inner_text("#confirmModal")
+    dialog.page.click("#confirmCancel")
+    assert dialog.page.inner_text("#confirmCancel") == "Keep downloading"
+    assert (stop, {"model": "qwen3:8b"}) not in dialog.asked
+
+    dialog.page.click("#mbDownloads [data-cancel]")
+    dialog.page.click("#confirmOk")
+    dialog.wait_for_request(stop)
+    dialog.says[PULLS] = {"pulls": []}
+    dialog.page.wait_for_selector("#mbDownloads .mb-dl", state="detached")
+
+
+def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -> None:
+    """Closing the window left nothing to see of a download that goes on for half an hour."""
+    row = pull("qwen3:8b", total=8 * GB, completed=2 * GB, status="Downloading…")
+    dialog.says[PULLS] = {"pulls": [{**row, "rate": 90_000_000, "eta": 67}]}
+    dialog.open()
+    dialog.page.wait_for_selector("#mbDownloads .mb-dl")
+    assert "2 of 8 GB · 90 MB/s · about 1 min left" in dialog.page.inner_text("#mbDownloads")
+    dialog.page.keyboard.press("Escape")
+    assert dialog.page.inner_text("#sidebarPullBadge") == "25%"
+    dialog.page.click("#modelSwitch")
+    dialog.page.click("#mmPulls:has-text('Downloading Qwen3 8B · 25%')")
+    dialog.page.wait_for_selector("#mbDownloads .mb-dl")
+
+
+def test_the_keyboard_stays_where_it_was_when_a_list_is_drawn_again(dialog: Dialog) -> None:
+    """Any news about any download redraws the open tab, and whoever used it by keyboard was sent
+    back to the top of the page."""
+    dialog.open("Installed")
+    dialog.page.focus("#mbList [data-dots]")
+    dialog.says[PULLS] = {"pulls": [pull("gemma3:4b")]}
+    dialog.page.wait_for_selector("#mbDownloads .mb-dl", timeout=8000)
+    assert dialog.page.evaluate("document.activeElement.hasAttribute('data-dots')")
+    # The three dots are a switch: the second press closes what the first one opened.
+    dialog.page.keyboard.press("Enter")
+    dialog.page.wait_for_selector("#ctxMenu:not(.hidden)")
+    dialog.page.keyboard.press("Escape")
+    dialog.page.wait_for_selector("#ctxMenu", state="hidden")
+    assert dialog.page.is_visible("#mbPanel")
+
+
+def test_the_sizes_that_do_not_suit_this_computer_are_folded_away(dialog: Dialog) -> None:
+    """A repository opened on two dozen names like Q5_K_S, the worst of them on top."""
+    labels = ["Q2_K", "Q3_K_M", "Q4_K_S", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
+    dialog.says[FILES] = lambda q: {
+        "quants": [file(q["repo"], label) for label in labels],
+        "recommended": f"hf.co/{q['repo']}:Q4_K_M",
+    }
+    dialog.open("Hf")
+    dialog.page.click("#mbList .mb-row")
+    dialog.page.wait_for_selector("#mbQuants .mb-quant.lead")
+    seen = "#mbQuants .mb-quant:visible code"
+    assert dialog.page.locator(seen).all_inner_texts() == ["Q4_K_M"]
+    dialog.page.click("#mbQuants [data-fold]:has-text('6 other sizes')")
+    assert len(dialog.page.locator(seen).all_inner_texts()) == 7
+
+
+# -- before there is a model ------------------------------------------------------------
+
+
+def _without_a_model(dialog: Dialog) -> None:
+    """The first screen of somebody who has no model yet."""
+
+    def bootstrap(route: Any) -> None:
+        body, now = route.fetch().json(), dialog.says[CATALOG]["active"]
+        body["settings"].update(model=now, models=[now] if now else [])
+        body["current"].update(model=now, messages=[])
+        route.fulfill(json={**body, "model": now})
+
+    def settings(route: Any) -> None:
+        now = dialog.says[CATALOG]["active"]
+        route.fulfill(json={**route.fetch().json(), "model": now, "models": [now] if now else []})
+
+    dialog.says[CATALOG] = {"active": "", "groups": [], "local_available": True, "effort": ""}
+    dialog.page.route("**/api/bootstrap", bootstrap)
+    dialog.page.route("**/api/settings", settings)
+    dialog.says[INSTALLED] = {"available": True, "reason": "", "models": []}
+    dialog.says[RECOMMENDED]["picks"] = [
+        {"model": "qwen3:30b", "role": "best", "caps": [], "fit": "good", "size": 19 * GB},
+        {"model": "qwen3:4b", "role": "fast", "caps": [], "fit": "good", "size": 3 * GB},
+    ]
+    dialog.page.reload()
+    dialog.page.wait_for_selector("#firstModel [data-pull]")
+
+
+def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
+    dialog: Dialog,
+) -> None:
+    """The first screen sent people without a model to a window with four tabs, and the box they
+    were to write in did nothing until the download was over and the model chosen by hand."""
+    _without_a_model(dialog)
+    page = dialog.page
+    assert "Qwen3 30B" in page.inner_text("#firstModel")
+    assert "Start with a smaller one" in page.inner_text("#starterPromptList")
+
+    row = pull("qwen3:30b", total=19 * GB, completed=2 * GB, status="Downloading…")
+    dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [row]}
+    page.click("#firstModel [data-pull]")
+    page.wait_for_selector("#firstModel .mb-bar")
+    assert (
+        PULL,
+        {"model": "qwen3:30b", "label": "Qwen3 30B", "anyway": False, "setup": False},
+    ) in (dialog.asked)
+    # The next thing to do is to write, so that is where the keyboard is.
+    page.keyboard.type("Hello there")
+    page.keyboard.press("Enter")
+    assert "Sent when Qwen3 30B is ready" in page.inner_text("#queueBox")
+
+    sent: list[str] = []
+
+    def chat(route: Any) -> None:
+        sent.append(route.request.post_data_json["message"])
+        route.fulfill(
+            body='data: {"kind":"done"}\n\n', headers={"content-type": "text/event-stream"}
+        )
+
+    page.route("**/api/chat", chat)
+    dialog.says[USE] = lambda asked: {"model": asked["model"]}
+    dialog.says[LOAD] = {"models": []}
+    dialog.says[CATALOG] = {**dialog.says[CATALOG], "active": "qwen3:30b"}
+    dialog.says[INSTALLED] = {"available": True, "reason": "", "models": [model("qwen3:30b")]}
+    dialog.says[PULLS] = {"pulls": [{**row, "state": "done", "status": "Ready"}]}
+    dialog.until(lambda: sent == ["Hello there"], "the message that waited")
+    assert page.inner_text("#msName") == "Qwen3 30B"
+
+
+def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Dialog) -> None:
+    _without_a_model(dialog)
+    page = dialog.page
+    row = pull("qwen3:30b", "error", error="The disk is full. Free about 15 GB, then try again.")
+    dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [row]}
+    page.click("#firstModel [data-pull]")
+    page.wait_for_selector("#firstModel .mb-dl-error")
+    assert "The disk is full" in page.inner_text("#firstModel")
+    assert "Start with a smaller one" in page.inner_text("#starterPromptList")
+    assert page.is_visible("#firstModel [data-pull]:has-text('Try again')")
+    dialog.says["/api/models/pull/dismiss"] = dialog.says[PULLS] = {"pulls": []}
+    page.click("#firstModel [data-dismiss]")
+    page.wait_for_selector("#firstModel .first-card [data-pull]")
