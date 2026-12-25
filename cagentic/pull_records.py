@@ -32,7 +32,6 @@ from .config import config_dir
 
 _log = logging.getLogger(__name__)
 
-_NAMESPACE = "downloads"
 _FAILED = "failed"
 _lock = threading.Lock()
 _signs: dict[Path, IO[bytes]] = {}  # one per process, but tests change the folder
@@ -85,10 +84,10 @@ def _lives(sign: str) -> bool:
 
 class Records:
     """This process's downloads. *closes* is what a person closes to end them all, and what the
-    next start blames. Without it nothing is recorded."""
+    next start blames. Without it nothing is recorded. *table* keeps those of two engines apart."""
 
-    def __init__(self, closes: str = "") -> None:
-        self._closes = closes
+    def __init__(self, closes: str = "", table: str = "downloads") -> None:
+        self._closes, self._table = closes, table
         self._writing = threading.Lock()  # a record that has ended must not be written again
 
     @contextlib.contextmanager
@@ -103,7 +102,7 @@ class Records:
         if not self._closes:
             return
         with self._harmless(f"note the download of {model}"):
-            storage.delete(_NAMESPACE, f"{key} {_FAILED}")
+            storage.delete(self._table, f"{key} {_FAILED}")
             sign = _sign()
             name = f"{key} {sign}"
             record = {
@@ -114,7 +113,7 @@ class Records:
                 "closes": self._closes,
                 "sign": sign,
             }
-            storage.put(_NAMESPACE, name, record)
+            storage.put(self._table, name, record)
 
     def add(self, key: str, **facts: Any) -> None:
         """Something the next start should know: an update (`had`), nothing left (`removed`)."""
@@ -122,17 +121,17 @@ class Records:
             return
         with self._harmless(f"add to the record of {key}"):
             name = f"{key} {_sign()}"
-            record = storage.get(_NAMESPACE, name)
+            record = storage.get(self._table, name)
             if isinstance(record, dict):
-                storage.put(_NAMESPACE, name, {**record, **facts})
+                storage.put(self._table, name, {**record, **facts})
 
     def end(self, key: str) -> None:
         """It is ready, was cancelled, or its failure has been read."""
         if not self._closes:
             return
         with self._harmless(f"clear the record of {key}"):
-            storage.delete(_NAMESPACE, f"{key} {_sign()}")
-            storage.delete(_NAMESPACE, f"{key} {_FAILED}")
+            storage.delete(self._table, f"{key} {_sign()}")
+            storage.delete(self._table, f"{key} {_FAILED}")
 
     def failed(self, key: str, row: dict) -> None:
         """Keep a row that ended badly for the next start."""
@@ -140,8 +139,8 @@ class Records:
             return
         with self._harmless(f"keep the failure of {key}"):
             name = f"{key} {_FAILED}"
-            storage.put(_NAMESPACE, name, {"id": name, "model": row["model"], "row": row})
-            storage.delete(_NAMESPACE, f"{key} {_sign()}")
+            storage.put(self._table, name, {"id": name, "model": row["model"], "row": row})
+            storage.delete(self._table, f"{key} {_sign()}")
 
     def left(self) -> list[dict]:
         """What earlier runs left: failed rows (with `row`), and downloads that were cut off."""
@@ -149,13 +148,13 @@ class Records:
         if not self._closes:
             return found
         with self._harmless("read the records of downloads"):
-            for record in storage.list_values(_NAMESPACE):
+            for record in storage.list_values(self._table):
                 if not isinstance(record, dict) or not record.get("model"):
                     continue
                 if not record.get("row"):
                     if _lives(str(record.get("sign") or "")):
                         continue  # another window's, and still at it
-                    storage.delete(_NAMESPACE, str(record.get("id")))
+                    storage.delete(self._table, str(record.get("id")))
                 found.append(record)
             for path in config_dir().glob("downloading-*.lock"):
                 _lives(path.name)
@@ -167,7 +166,7 @@ class Records:
             return False
         with self._harmless(f"look who downloads {key}"):
             mine = _signs.get(config_dir())
-            for record in storage.list_values(_NAMESPACE):
+            for record in storage.list_values(self._table):
                 if not isinstance(record, dict) or not record.get("sign"):
                     continue
                 name = str(record["sign"])
