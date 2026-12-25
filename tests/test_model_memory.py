@@ -29,6 +29,8 @@ def _in(seconds: float) -> str:
 
 
 class FakeOllama:
+    host = "http://localhost:11434"
+
     def __init__(self) -> None:
         self.inside: dict[str, dict] = {}
         self.gate = threading.Event()
@@ -38,6 +40,7 @@ class FakeOllama:
         self.awake = threading.Event()  # cleared: the program is there, but answers nothing
         self.awake.set()
         self.replying = False
+        self.cuts = 0  # so many loads lose their connection
         self.asked: list[str] = []
         self.unloads: list[str] = []
 
@@ -46,6 +49,11 @@ class FakeOllama:
         while not self.gate.wait(0.01):
             if call is not None and call.ended:
                 raise OllamaError("hung up")
+        if not self.up:
+            raise OllamaUnreachableError("nothing is listening")
+        if self.cuts:
+            self.cuts -= 1
+            raise OllamaUnreachableError("closed without a response")
         if self.load_error:
             raise self.load_error
         self.inside[model] = {"name": model, "size": 100, "size_vram": 75}
@@ -167,14 +175,70 @@ def test_hanging_up_ends_a_request_on_both_sides() -> None:
 
 def test_a_failed_load_says_why_and_can_be_retried() -> None:
     fake = FakeOllama()
-    fake.load_error = OllamaUnreachableError("nothing is listening")
+    fake.load_error = OllamaError("Not enough free memory.")
     memory = ModelMemory(lambda: fake)
     memory.load("m")
     _until(lambda: _states(memory) == {"m": "error"})
-    assert memory.status()["models"][0]["error"].startswith("Ollama isn't running")
+    # Minutes into a load nobody is looking any more: the reason used to be gone after one.
+    memory._ops["m"]["since"] -= 1200
+    row = memory.status()["models"][0]
+    assert row["error"] == "Not enough free memory." and row["since"] == 1200
+    memory._ops["m"]["since"] -= 1200
+    assert _states(memory) == {}
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
     fake.load_error = None
     memory.load("m")
     _until(lambda: _states(memory) == {"m": "loaded"})
+
+
+def test_a_load_starts_an_ollama_that_went_away() -> None:
+    # Its tray app quits, or restarts to update itself. Downloads already brought it back.
+    fake, starts = FakeOllama(), []
+
+    def start() -> bool:
+        starts.append(memory.status()["models"][0]["waits_for"])
+        fake.up = True
+        return True
+
+    memory = ModelMemory(lambda: fake, start_ollama=start)
+    fake.up = False
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "loaded"})
+    assert starts == ["engine"]
+
+
+def test_no_ollama_is_only_said_while_there_is_none() -> None:
+    fake = FakeOllama()
+    fake.up = False
+    memory = ModelMemory(lambda: fake, start_ollama=lambda: False)
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
+    row = memory.status()["models"][0]
+    assert row["error"].startswith("Ollama isn't running") and row["waits_for"] == ""
+    fake.up = True
+    assert _states(memory) == {}
+    fake.up, fake.host = False, "http://192.168.1.5:11434"
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
+    assert "can't be reached at http://192.168.1.5" in memory.status()["models"][0]["error"]
+
+
+def test_a_connection_cut_during_a_load_is_not_ollama_being_off() -> None:
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake, start_ollama=lambda: pytest.fail("it is running"))
+    fake.cuts = 1
+    memory.load("m")  # Ollama restarted: the load is simply begun again
+    _until(lambda: _states(memory) == {"m": "loaded"})
+    memory.unload("m")
+    _until(lambda: _states(memory) == {})
+    fake.asked.clear()
+    fake.cuts = 9
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
+    error = memory.status()["models"][0]["error"]
+    assert "closed the connection" in error and "isn't running" not in error
+    assert fake.asked == ["m", "m"]
 
 
 def test_unload_during_a_reply_happens_when_the_reply_is_over() -> None:

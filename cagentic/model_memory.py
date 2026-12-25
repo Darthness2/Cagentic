@@ -10,8 +10,7 @@ A load can take minutes, so it runs on a daemon thread and the page polls
 outlives the menu that started it. What is in memory is always Ollama's own
 answer (`/api/ps`), never a guess kept here, because Ollama evicts models by
 itself. Only the in-between states live in this file: `loading`, `unloading`,
-and an `error` kept briefly so that every client polling gets to see it. The
-threads begin and end them, each only once Ollama's answer shows the result;
+and the `error` a load ended in. The threads begin and end them, each only once Ollama's answer shows the result;
 `status()` just puts them on top of that answer.
 """
 
@@ -33,7 +32,9 @@ _log = logging.getLogger(__name__)
 
 # How long a delete waits for its model to leave memory.
 UNLOAD_GRACE = 20.0
-ERROR_TTL = 60.0
+# A big model takes minutes to fail, and by then nobody is looking at the screen. The reason
+# stays until something is done about that model, or this long.
+ERROR_TTL = 30 * 60.0
 # How long a look or a click waits for an engine that is slow to answer.
 PATIENCE = 1.0
 # keep_alive -1 comes back as an expiry centuries away: that is "stays loaded".
@@ -125,17 +126,20 @@ class ModelMemory:
     """Loads, unloads and reports on Ollama's models. *client* is asked for on every
     use, so a changed address or context length applies to the next load. *make_room* runs
     before each load, to free what the other local engine holds. *answering* tells whether
-    a reply of ours is being written by a model."""
+    a reply of ours is being written by a model. *start_ollama* brings an Ollama back that
+    isn't running, and says whether it did."""
 
     def __init__(
         self,
         client: Callable[[], Any],
         make_room: Callable[[], None] | None = None,
         answering: Callable[[str], bool] = lambda model: False,
+        start_ollama: Callable[[], bool] = lambda: False,
     ):
         self._client = client
         self._make_room = make_room
         self._answering = answering
+        self._start_ollama = start_ollama
         self._lock = threading.Lock()
         self._ops: dict[str, dict] = {}
         self._ollama = Latest(self._ask)
@@ -166,11 +170,12 @@ class ModelMemory:
         try:
             if self._make_room is not None:
                 self._make_room()
+            self._bring_in(op)
             if not op["call"].ended:
-                self._client().load(op["model"], op["call"])
                 self._ollama.look(10, after=self._ollama.mark())
         except OllamaUnreachableError:
-            error = "Ollama isn't running. Start it, then try again."
+            error = _not_running(getattr(self._client(), "host", ""))
+            op["until_running"] = True
         except (OllamaError, RuntimeError, OSError) as exc:
             error = str(exc)
         except Exception:
@@ -180,7 +185,7 @@ class ModelMemory:
             current = self._ops.get(key)
             if current is op:
                 if error:
-                    op.update(state="error", error=error, since=time.monotonic())
+                    op.update(state="error", error=error, since=time.monotonic(), waits_for="")
                 else:
                     del self._ops[key]
                 return
@@ -190,6 +195,35 @@ class ModelMemory:
                 self._client().unload(op["model"])
             except (OllamaError, RuntimeError, OSError):
                 _log.warning("unloading after a cancelled load failed", exc_info=True)
+
+    def _bring_in(self, op: dict) -> None:
+        """Load the model, and once more if Ollama went away under it: its tray app quits, or
+        restarts to update itself, and the person asked for a model, not for advice."""
+        for again in (False, True):
+            if op["call"].ended:
+                return
+            try:
+                self._client().load(op["model"], op["call"])
+                return
+            except OllamaUnreachableError as exc:
+                if op["call"].ended:
+                    return
+                answer = self._ollama.look(10, after=self._ollama.mark())
+                if answer.late or answer.error is not None:
+                    raise OllamaError(
+                        "Ollama isn't answering. Restart it, then try again."
+                    ) from exc
+                if answer.value[1] is not None:  # it is there: the connection broke, no more
+                    if again:
+                        raise OllamaError(
+                            "Ollama closed the connection while it was loading this model. Try "
+                            "again, and restart Ollama if it keeps happening."
+                        ) from exc
+                    continue
+                op["waits_for"] = "engine"
+                if again or not self._start_ollama():
+                    raise
+                op["waits_for"] = ""
 
     def unload(self, model: str) -> None:
         """Free *model*, or stop loading it. Raises OllamaError when Ollama refused at once."""
@@ -301,23 +335,32 @@ class ModelMemory:
         with self._lock:
             # Taken under the lock: a load that ended just now left its row to this answer.
             answer = self._ollama.last()
+            host, listed = answer.value or ("", None)
+            available = listed is not None and host == getattr(self._client(), "host", "")
+            slow = late or answer.error is not None
             rows = {key: _loaded_row(m) for key, m in self._listed(answer).items()}
             now = time.monotonic()
             for key, op in list(self._ops.items()):
                 age = now - op["since"]
-                if op["state"] == "error" and (key in rows or age > ERROR_TTL):
+                if op["state"] == "error" and (
+                    key in rows
+                    or age > ERROR_TTL
+                    or (op.get("until_running") and available and not slow)
+                ):
                     del self._ops[key]
                     continue
                 inside = key in rows
                 row = rows.setdefault(key, blank_row(op["model"]))
-                row["state"], row["error"] = op["state"], op.get("error", "")
+                row.update(
+                    state=op["state"],
+                    since=round(age),
+                    waits_for=op.get("waits_for", ""),
+                    error=op.get("error", ""),
+                )
                 if op["state"] == "unloading" and inside:
                     # It is all Ollama waits for too, when another program uses the model.
                     if age > 3 or self._answering(op["model"]):
                         row["waits_for"] = "reply"
-        host, listed = answer.value or ("", None)
-        available = listed is not None and host == getattr(self._client(), "host", "")
-        slow = late or answer.error is not None
         return {
             "available": available,
             "ollama": "slow" if slow else "running" if available else "stopped",
@@ -328,12 +371,22 @@ class ModelMemory:
         }
 
 
+def _not_running(host: str) -> str:
+    from .desktop import _is_local_host
+
+    if _is_local_host(host):
+        return "Ollama isn't running. Start it, then try again."
+    return f"Ollama can't be reached at {host}. Check that it is running there, then try again."
+
+
 def blank_row(name: str) -> dict:
     """What the page is told about a model, whichever engine runs it."""
     return {
         "name": name,
         "state": "loaded",
-        # What an in-between state is held up by: "reply", the answer being written.
+        "since": None,  # how many seconds that has been so; None for a model that is simply there
+        # What an in-between state is held up by: "reply", the answer being written, or
+        # "engine", the program that runs the model starting.
         "waits_for": "",
         "size": 0,
         "vram": 0,

@@ -591,6 +591,7 @@ class Gateway:
             self._ollama_client,
             make_room=lambda: self._make_room("ollama"),
             answering=self._answering_with,
+            start_ollama=self._ensure_ollama_running,
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
         self.big_pulls = local_models.Downloads(
