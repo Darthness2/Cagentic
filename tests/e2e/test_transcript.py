@@ -18,6 +18,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic import memory, skills  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.ollama_client import OllamaError  # noqa: E402
@@ -38,7 +39,7 @@ DUMP = r"""() => {
 }"""
 
 
-def call(name: str, **args) -> dict:
+def call(name: str, /, **args) -> dict:
     return {"function": {"name": name, "arguments": args}}
 
 
@@ -86,6 +87,38 @@ CASES: dict[str, list[tuple]] = {
             'Pick.\n\n```hud\n{"panel":"choices","title":"Colour","options":["Red","Blue"]}\n```',
             [],
         )
+    ],
+    # Years, amounts and lists where the panels expect words, and JSON with a comma too many.
+    "panels": [
+        (
+            "",
+            "The years.\n\n"
+            '```hud\n{"panel":"table","title":"Sales","columns":["Shop",2026],"rows":[["Izmir",14]]}\n```\n'
+            '```hud\n{"panel":"bar","title":"Won","labels":[2025,2026],"values":["1,200","42%"]}\n```\n'
+            '```hud\n{"panel":"choices","title":"Which year?","options":[2025,2026]}\n```\n'
+            '```hud\n{"panel":"list","title":"Lost","items":["two",]}\n```\n\nPick one.',
+            [],
+        )
+    ],
+    "remember": [
+        ("", "", [READ, call("memory", op="remember", text="Sam prefers tabs", kind="work")]),
+        ("", "Noted.", []),
+    ],
+    "learn": [
+        (
+            "",
+            "",
+            [
+                call(
+                    "skill_save",
+                    name="weekly review",
+                    description="Prepare the weekly review. Use when asked how the week went.",
+                    instructions="1. Read notes.txt.\n2. List what was done and what is open.\n"
+                    "3. Keep it to five lines, and ask what matters most next week.",
+                )
+            ],
+        ),
+        ("", "Saved.", []),
     ],
     "fails": [("", "", [READ]), ("Now the answer.", "Half an ans", OllamaError("it stopped"))],
     "long": [
@@ -235,7 +268,29 @@ def test_every_call_of_one_message_gets_its_own_result(page) -> None:
         (False, False),
         (True, False),
     ]
-    assert page.inner_text(".tool-summary") == "Used 3 tools, 1 failed"
+    assert page.inner_text(".tool-summary") == "Read a file, 1 failed"
+
+
+@pytest.mark.parametrize(
+    "case, said, kept",
+    [
+        ("remember", "Memory updated Sam prefers tabs", memory.list_memories),
+        ("learn", "Skill saved weekly-review: Prepare the weekly review.", skills.learned_skills),
+    ],
+)
+def test_what_was_remembered_is_said_and_can_be_taken_back(page, case, said, kept) -> None:
+    """It was folded away under "Used 2 tools", without a way back."""
+    say(page, case)
+    finish(page)
+    row = page.wait_for_selector(".memory-row")
+    assert " ".join(row.inner_text().split()).startswith(said)
+    assert page.evaluate("document.querySelector('.memory-row').closest('details')") is None
+    assert len(kept()) == 1
+    page.click(".memory-row >> text=Undo")
+    page.wait_for_selector(".memory-row.past")
+    assert kept() == []
+    live = page.evaluate(DUMP)
+    assert "Undo" not in live and reloaded(page) == live
 
 
 def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> None:
@@ -247,7 +302,7 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     assert page.inner_text(".note-row") == "This reply was stopped."
     until(lambda: not app[0].is_busy())
     after = reloaded(page)
-    assert "Reading" in after and "This reply was stopped." in after and "Listed directory" in after
+    assert "Reading" in after and "This reply was stopped." in after and "Listed folder" in after
 
 
 @pytest.mark.parametrize("case", ["approve", "alias"])
@@ -257,7 +312,8 @@ def test_stop_closes_an_open_approval(app, page, case) -> None:
     page.click("#stopBtn")
     page.wait_for_selector(".note-row")
     assert page.query_selector(".perm-box") is None
-    assert page.inner_text(".tool-summary") == "Used 1 tool, 1 not run"
+    what = "Write a file" if case == "approve" else "Run a command"
+    assert page.inner_text(".tool-summary") == f"{what}: stopped"
     assert page.text_content(".tool-row .tres") == "Stopped"
 
 
@@ -357,3 +413,94 @@ def test_a_long_chat_opens_whole(page) -> None:
     assert page.evaluate("getThread().children.length") == 400
     assert page.query_selector(".thread-trimmed") is None
     assert view(page)["below"] <= 1
+
+
+def test_a_panel_shows_what_the_model_put_in_it(page) -> None:
+    # A year as the head of a column ended the reply with "Cagentic isn't responding", and the
+    # chat, and with it the whole page, could not be opened again.
+    say(page, "panels")
+    finish(page)
+    for _ in ("live", "opened again"):
+        table, chart = page.eval_on_selector_all(
+            ".hud-win-body", "all => all.map(e => e.innerText)"
+        )
+        assert table.split() == ["Shop", "2026", "Izmir", "14"]
+        assert {"1200", "42"} <= set(chart.split()) and "NaN" not in chart
+        assert page.eval_on_selector_all(".ix-choice", "all => all.map(e => e.innerText)") == [
+            "2025",
+            "2026",
+        ]
+        # What can't be drawn is there as it was written.
+        assert page.inner_text(".msg-row.assistant pre") == (
+            '{"panel":"list","title":"Lost","items":["two",]}'
+        )
+        assert page.query_selector(".note-row") is None
+        reloaded(page)
+
+
+def test_a_chart_never_makes_up_a_number(page) -> None:
+    # "n/a" in the second place was drawn as 1, its place in the list.
+    values = [5, "n/a", 7]
+    for panel in (
+        {"panel": "bar", "values": values},
+        {"panel": "pie", "values": values},
+        {"panel": "line", "datasets": [{"values": values}]},
+    ):
+        page.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", panel)
+    assert page.locator(".hud-window").count() == 0
+    written = page.eval_on_selector_all(".j-thread pre", "all => all.map(e => e.innerText)")
+    assert len(written) == 3 and all('"n/a"' in text for text in written)
+
+
+HOSTILE = [
+    {
+        "panel": "stats",
+        "items": [{"label": "a", "value": 1, "accent": '"><img src=//evil.example/1>'}],
+    },
+    {"panel": "alert", "level": '"><img src=//evil.example/2>', "text": "x"},
+    {"panel": "bar", "values": [1, 2], "color": "url(https://evil.example/3)"},
+    {"panel": "line", "datasets": [{"values": [1, 2], "color": "url(https://evil.example/4)"}]},
+    {
+        "panel": "sports",
+        "games": [{"home": "A", "home_color": "red;background:url(//evil.example/5);"}],
+    },
+    {
+        "panel": "calendar",
+        "events": [{"title": "A", "all_day": True, "color": "red;position:fixed"}],
+    },
+    {
+        "panel": "calendar",
+        "events": [{"start": "9:00", "color": "0;background:url(//evil.example/6)"}],
+    },
+    {"panel": "image", "url": "https://evil.example/7"},
+]
+
+
+def test_a_panel_loads_nothing_and_stays_in_its_place(page) -> None:
+    # The address can hold what the model has just read, and nobody pressed anything.
+    asked: list[str] = []
+    page.route(
+        "**/*evil.example/**", lambda route: (asked.append(route.request.url), route.abort())
+    )
+    for panel in HOSTILE:
+        page.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", panel)
+    assert page.locator(".hud-window").count() == len(HOSTILE)
+    assert page.locator(".hud-window img").count() == 0
+    assert page.locator(".img-gate").count() == 1  # the picture waits for a click
+    fixed = "all => all.filter(e => getComputedStyle(e).position === 'fixed').length"
+    assert page.eval_on_selector_all(".hud-win-body *", fixed) == 0
+    page.wait_for_timeout(200)
+    assert asked == []
+
+
+def test_one_message_that_can_not_be_drawn_does_not_keep_the_chat_shut(page) -> None:
+    chat = [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "first", "stats": {"seconds": {}}, "tool_details": [None]},
+        {"role": "user", "content": "two"},
+        {"role": "assistant", "content": "second"},
+    ]
+    page.evaluate("chat => { clearLog(); drawSaved(chat); }", chat)
+    shown = page.inner_text(".j-thread")
+    assert "first" in shown and "second" in shown
+    assert "Part of this chat can\u2019t be shown." in shown

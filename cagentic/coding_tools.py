@@ -1134,7 +1134,7 @@ CODING_TOOL_SCHEMAS = [
                     "prompt": {"type": "string"},
                     "model": {
                         "type": "string",
-                        "description": "Override model for this sub-agent. Default: same as parent.",
+                        "description": "Only when the user names one. Default: same as parent.",
                     },
                     "title": {"type": "string"},
                     "tools": {

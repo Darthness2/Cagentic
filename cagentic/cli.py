@@ -11,8 +11,11 @@ import os
 import secrets
 import sys
 import textwrap
+import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, cast
 
@@ -26,10 +29,13 @@ from . import (
     config,
     model_choice,
     sessions,
+    storage,
     ui,
 )
 from . import diff as _diff
+from . import learn as _learn
 from . import logs as _logs
+from . import memory as _memory
 from . import (
     notes as _notes,
 )
@@ -320,19 +326,17 @@ def print_help(workspace: Path | None = None) -> None:
 
     groups = list(COMMAND_GROUPS)
     if workspace is not None:
-        from .project_scope import command_summary, discover_commands
+        from .project_scope import command_summaries
 
-        found = discover_commands(workspace)
-        if found:
-            groups.append(
-                (
-                    "this project",
-                    [
-                        (f"/{name}", "[args]", command_summary(body))
-                        for name, body in sorted(found.items())
-                    ],
-                )
-            )
+        taken = "not available: Cagentic has a command of that name. Rename the file"
+        own = [
+            (f"/{name}", "", taken)
+            if name in _BUILTIN_COMMAND_NAMES
+            else (f"/{name}", "[args]", summary)
+            for name, summary in sorted(command_summaries(workspace).items())
+        ]
+        if own:
+            groups.append(("this project", own))
 
     usage = {
         name: (f"{name} {args}" if args else name)
@@ -757,6 +761,12 @@ def _session_miss(arg: str, listed: list[dict]) -> str:
     return f"no session matching '{arg}'"
 
 
+def _typed(message: dict) -> str:
+    """What the user wrote, without the text of the files, pages or command that went with it."""
+    shown = message.get("_display_content")
+    return (shown if isinstance(shown, str) else str(message.get("content") or "")).strip()
+
+
 def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     from .services.compact import is_turn_start
 
@@ -777,7 +787,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
             if not is_turn_start(m):
                 continue
             prefix = ui.color("  › ", ui.GLOW)
-            content = ui.sanitize(content)
+            content = ui.sanitize(_typed(m))
             for index, line in enumerate(
                 textwrap.wrap(content, width=max(1, ui.width() - 4)) or [""]
             ):
@@ -798,36 +808,44 @@ def _settle_in(agent: Agent) -> None:
     """First thing Cagentic says — a short, warm orientation rather than a
     log dump. Mentions overdue reminders and how much it remembers, so the
     user knows it's picked up where they left off."""
-    name = agent.state.user_name
+    from .tools import active_groups
+
+    name, groups = agent.state.user_name, active_groups(agent.state.tool_groups)
     try:
         rems = _reminders.list_all()
         notes_n = len(_notes.list_all())
+        known_n = len(_memory.list_memories(agent.state.workspace))
     except Exception:
-        rems, notes_n = [], 0
+        rems, notes_n, known_n = [], 0, 0
     import time as _t
 
-    overdue = [r for r in rems if r.due_at and r.due_at < _t.time() and r.status == "pending"]
+    # Not one that comes back every day: nobody ticks off each time it rang.
+    overdue = [r for r in rems if r.due_at and r.due_at < _t.time() and not r.repeat]
+
+    if trouble := storage.problem():  # damaged and repaired, or nothing can be saved
+        ui.warn(trouble)
 
     bits = []
     if rems:
         bits.append(f"{len(rems)} reminder{'s' if len(rems) != 1 else ''} on your list")
     if notes_n:
-        bits.append(f"{notes_n} note{'s' if notes_n != 1 else ''} I remember")
+        bits.append(f"{notes_n} note{'s' if notes_n != 1 else ''}")
     if bits:
         ui.info("I've got " + " and ".join(bits) + ".")
-        # The assistant tool groups are off by default because their schemas cost
-        # roughly three quarters of the context floor. Someone who already has
-        # notes and reminders saved came here for them, so say plainly that the
-        # data is still there but the model cannot reach it yet — otherwise this
-        # line reads as a promise the next turn quietly fails to keep.
-        from .tools import ASSISTANT_GROUPS, active_groups
-
-        missing = sorted(ASSISTANT_GROUPS - active_groups(agent.state.tool_groups))
+        # The tools for them can be switched off, and those for notes are at first. Someone who
+        # has some saved came here for them, so say plainly that the model can't reach them yet:
+        # otherwise this line reads as a promise the next turn quietly fails to keep.
+        saved = {"reminders"} if rems else set()
+        saved |= {"notes"} if notes_n else set()
+        missing = sorted(saved - groups)
         if missing:
             ui.meta(f"ask me to use them with /groups enable {' '.join(missing)}")
     else:
         opener = f"I'm here, {name}." if name else "I'm here."
-        ui.info(opener + " Tell me what you need — or ask me to remember something.")
+        offer = " — or ask me to remember something" if "memory" in groups and not known_n else ""
+        ui.info(f"{opener} Tell me what you need{offer}.")
+    if known_n and "memory" in groups:
+        ui.meta(f"I know {known_n} thing{'s' if known_n != 1 else ''} about you  (/memory)")
 
     if overdue:
         print()
@@ -953,6 +971,7 @@ def repl(
     shown_models: list[str] | None = None
     # Type-ahead: lets the user compose while the model streams. Constructed
     # once and reused; a no-op when the terminal can't support it.
+    from .project_scope import command_in, render_command
     from .typeahead import TypeAhead
 
     typeahead = TypeAhead()
@@ -964,6 +983,7 @@ def repl(
     # When the last unconfirmed Ctrl-C arrived at the prompt, so a second press
     # within the window exits and a stray one does not.
     interrupted_at: float = 0.0
+    told_until = time.time()
     while True:
         if queued is not None:
             # Submitted mid-turn via type-ahead — run it straight away rather
@@ -976,6 +996,11 @@ def repl(
             print(ui.prompt_prefix() + line)
         else:
             ui.prepare_for_input()
+            if news := _learn.noticed_since(told_until):
+                # Kept while nobody was here, so nobody saw it happen. The app says it too.
+                told_until = time.time()
+                what = f"{len(news)} things" if len(news) > 1 else news[0]
+                ui.meta(f"noticed in your chats: {what}  (/memory, /skills)")
             print()
             try:
                 line = prompt.ask(ui.prompt_prefix(), default=carried).strip()
@@ -1001,42 +1026,29 @@ def repl(
             if not line:
                 continue
 
-        if line.startswith("/"):
+        # A project command (.cagentic/commands/*.md) runs as an ordinary turn, and the engine
+        # fills it in. Looked up every time, so that a file counts as soon as it is there; the
+        # built-ins come first, so that a project can't shadow /quit or /yolo.
+        project_command = None
+        if line.startswith("/") and line.split()[0][1:].lower() not in _BUILTIN_COMMAND_NAMES:
+            project_command = command_in(agent.state.workspace, line)
+        if project_command is not None:
+            name, template, arguments = project_command
+            if not render_command(template, arguments):
+                ui.warn(f"/{name} is empty — nothing to run")
+                continue
+            ui.meta(f"running project command /{name}")
+        elif line.startswith("/"):
             parts = line.split(maxsplit=2)
             cmd = parts[0][1:].lower()
             arg1 = parts[1] if len(parts) > 1 else ""
             arg2 = parts[2] if len(parts) > 2 else ""
             full_arg = command_utils.full_argument(arg1, arg2)
 
-            # Project commands (.cagentic/commands/*.md) expand into a prompt
-            # and run as an ordinary turn. Looked up per invocation rather than
-            # cached at start-up so adding a command file takes effect
-            # immediately, and checked AFTER the built-ins so a project can't
-            # shadow /quit or /yolo.
-            if cmd not in _BUILTIN_COMMAND_NAMES:
-                from .project_scope import discover_commands, render_command
-
-                project_commands = discover_commands(agent.state.workspace)
-                if cmd in project_commands:
-                    rendered = render_command(project_commands[cmd], full_arg)
-                    if not rendered:
-                        ui.warn(f"/{cmd} is empty — nothing to run")
-                        continue
-                    ui.meta(f"running project command /{cmd}")
-                    line = rendered
-                    # Fall through to the normal turn path below.
-                    if not (line.startswith("/") and line.split(maxsplit=1)[0].lower() == "/retry"):
-                        _catch_up(session, agent)
-                        retry_messages = _retry_snapshot(agent)
-                    last_user_input = line
-                    try:
-                        agent.turn(line, typeahead=typeahead)
-                    except KeyboardInterrupt:
-                        ui.warn("interrupted")
-                        continue
-                    queued = agent.pending_input
-                    carried = agent.pending_partial or carried
-                    continue
+            if cmd == "learn":
+                # "Did you mean /clear?" is what it said, and that empties the chat.
+                cmd, arg1, arg2 = "memory", "learn", full_arg
+                full_arg = f"learn {full_arg}".strip()
 
             no_argument_commands = {
                 "browser",
@@ -1097,6 +1109,7 @@ def repl(
                     and arg1.lower() in {"add", "done", "delete", "clear"}
                 )
                 or (cmd in {"effort", "host", "model", "name", "stream"} and bool(full_arg))
+                or (cmd == "memory" and arg1.lower() not in {"", "all"} and full_arg != "learn")
             )
             if agent.state.dry_run and dry_run_mutation:
                 ui.warn(f"dry run: would execute {line!r} · no changes made")
@@ -1105,17 +1118,20 @@ def repl(
             if cmd == "quit":
                 return 0
             if cmd == "init":
-                from .project_scope import PROJECT_DIR
+                from .project_scope import PROJECT_DIR, instruction_files
+                from .tools import apply_change
 
                 workspace = agent.state.workspace
-                target = workspace / "AGENTS.md"
-                if target.exists() and arg1.lower() != "force":
-                    ui.warn(f"{target} already exists — /init force overwrites it")
-                    ui.meta("it's already loaded into every turn; edit it directly instead")
+                there = instruction_files(workspace, workspace)
+                if there and arg1.lower() != "force":
+                    ui.warn(f"{there[0]} already exists, and every chat in this folder gets it")
+                    ui.meta("edit it directly, or let /init force write a new AGENTS.md")
                     continue
                 if agent.state.dry_run:
                     ui.warn("dry run is ON — /init would write but is blocked")
                     continue
+                target = workspace / "AGENTS.md"
+                before = target.read_bytes() if target.is_file() else b""
                 facts = _project_facts(workspace)
                 ui.info("asking the model to describe this project…")
                 # The model writes it, because a template full of blanks is
@@ -1132,21 +1148,24 @@ def repl(
                     f"What's on disk:\n{facts}",
                     typeahead=typeahead,
                 )
-                body = (draft or "").strip()
-                if body.startswith("```"):
-                    body = body.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-                if not body:
-                    ui.error("the model returned nothing; AGENTS.md was not written")
+                queued = agent.pending_input
+                carried = agent.pending_partial or carried
+                body = _document_in(draft or "")
+                # Many models use their tool for it, whatever they are asked for. Their closing
+                # sentence ("I have written AGENTS.md.") then took the place of the file.
+                if target.is_file() and target.read_bytes() != before:
+                    ui.info(f"the model wrote {target} itself")
+                elif agent.last_turn_failed or len(body.splitlines()) < 3:
+                    ui.error("the reply holds no AGENTS.md, so nothing was written")
                     continue
-                try:
-                    from .tools import _write_text_raw
-
-                    _write_text_raw(target, body + "\n")
-                except OSError as exc:
-                    ui.error(f"could not write {target}: {exc}")
-                    continue
-                ui.info(f"wrote {target} ({len(body)} chars)")
-                ui.meta("it is read back into every turn — edit it freely")
+                else:
+                    file = {"path": target.name, "content": body + "\n"}
+                    done = apply_change("write_file", file, agent.ctx)
+                    if done.startswith("ERROR"):
+                        ui.error(done.removeprefix("ERROR: "))
+                        continue
+                    ui.info(f"wrote {target} ({len(body)} chars)")
+                ui.meta("every chat in this folder gets it from now on  (/undo takes it back)")
                 ui.meta(f"project settings/commands/skills live in {workspace / PROJECT_DIR}/")
                 continue
             if cmd == "help":
@@ -1217,6 +1236,8 @@ def repl(
                 project_applied = apply_project_settings(agent.state, cfg)
                 _refresh_live_prompts()
                 ui.info(f"workspace → {workspace_target}")
+                if instructions := agent.engine.instruction_labels():
+                    ui.meta(f"  instructions · {', '.join(instructions)}")
                 for line in project_applied:
                     ui.meta(f"  project settings · {line}")
                 if project_applied:
@@ -1225,9 +1246,11 @@ def repl(
 
             # ---- notes ----
             if cmd == "notes":
+                from .tools import active_groups
+
                 items = _notes.list_all()
                 if not items:
-                    ui.info("(no notes yet — ask Cagentic to remember something)")
+                    ui.info("no notes yet. Ask Cagentic to write something down for you.")
                 else:
                     print()
                     ui.heading("Notes")
@@ -1236,10 +1259,12 @@ def repl(
                         ui.list_item(note.short())
                     if len(items) > 40:
                         ui.meta(f"{len(items) - 40} more notes")
+                    ui.meta(f"/note <name> shows one  ·  they are files in {_notes.notes_dir()}")
+                if "notes" not in active_groups(agent.state.tool_groups):
+                    ui.meta("notes are switched off  (/groups enable notes)")
                 continue
             if cmd == "memory":
-                from . import learn as _learn
-                from . import memory as _memory
+                from .tools import active_groups
 
                 mem_action, _, mem_rest = full_arg.partition(" ")
                 mem_action = mem_action.lower()
@@ -1250,10 +1275,35 @@ def repl(
                         continue
                     gone = _memory.forget(mem_rest)
                     if gone is None:
-                        ui.warn(f"no memory '{mem_rest}'")
+                        ui.warn(f"no memory has the id '{mem_rest}'  (/memory shows them)")
                     else:
                         ui.info(f"forgot: {gone.text}")
                         agent.engine.refresh_system_prompt()
+                    continue
+                if mem_action in {"edit", "update", "fix"}:
+                    mem_id, _, mem_text = mem_rest.partition(" ")
+                    if not mem_text.strip():
+                        ui.warn("usage: /memory edit <id> <what it should say>")
+                        continue
+                    try:
+                        fixed = _memory.update(mem_id, mem_text, source="told")
+                    except _memory.MemoryRefused as exc:
+                        ui.warn(str(exc))
+                        continue
+                    ui.info(f"now: {fixed.text}")
+                    agent.engine.refresh_system_prompt()
+                    continue
+                if mem_action == "undo":
+                    try:
+                        taken_back = _learn.undo_last(agent.messages)
+                    except ValueError as exc:  # MemoryRefused, SkillRefused
+                        ui.warn(str(exc))
+                        continue
+                    if not taken_back:
+                        ui.warn("this chat has changed no memory or skill that can be taken back")
+                        continue
+                    ui.info(taken_back)
+                    agent.engine.refresh_system_prompt()
                     continue
                 if mem_action == "clear":
                     total = len(_memory.list_memories(everything=True))
@@ -1270,15 +1320,21 @@ def repl(
                         ui.info(f"learning from chats is {state_word}  (/memory learn on|off)")
                         continue
                     config.set_value(cfg, "memory.learn", mem_rest.lower() == "on")
+                    if not _learn.enabled(cfg):
+                        _learn.passes.drop()
                     if not _persist_config("memory.learn"):
                         continue
                     ui.info(f"learning from chats {mem_rest.lower()}")
                     continue
                 if mem_action not in {"", "all"}:
                     ui.warn(
-                        "usage: /memory [all]  |  /memory forget <id>  |  /memory learn on|off  |  /memory clear"
+                        "usage: /memory [all]  |  /memory edit <id> <text>  |  /memory forget <id>"
+                        "  |  /memory undo  |  /memory learn on|off  |  /memory clear"
                     )
                     continue
+                if "memory" not in active_groups(agent.state.tool_groups):
+                    ui.warn("memory is switched off: nothing is saved, and no chat gets what is")
+                    ui.meta("saved already  (/groups enable memory)")
                 remembered = _memory.list_memories(
                     agent.state.workspace, everything=mem_action == "all"
                 )
@@ -1298,6 +1354,7 @@ def repl(
                         where = "  (this folder)" if mem.scope else ""
                         noticed = "  · noticed" if mem.source == "noticed" else ""
                         ui.list_item(f"{mem.id}  {mem.text}{where}{noticed}")
+                ui.meta("/memory edit <id> <text> corrects one, /memory forget <id> removes one")
                 if not _learn.enabled(cfg):
                     ui.meta("learning from chats is off  (/memory learn on)")
                 continue
@@ -1318,32 +1375,27 @@ def repl(
                 reminder_action = arg1.lower()
                 if reminder_action == "add":
                     if not arg2:
-                        ui.warn(
-                            "usage: /remind add <text>  (or include time: 'call mom @ tomorrow')"
-                        )
+                        ui.warn("usage: /remind add <text>  (like: call mom tomorrow at 9)")
                         continue
-                    # Crude '@ when' splitter
-                    text, when = arg2, None
-                    if " @ " in arg2:
-                        text, when = arg2.rsplit(" @ ", 1)
+                    # "@" still works, for a time that isn't at the end of the sentence.
+                    text, _, said = arg2.rpartition(" @ ") if " @ " in arg2 else (arg2, "", "")
                     if not text.strip():
                         ui.warn("reminder text cannot be empty")
                         continue
-                    due = _reminders.parse_when(when) if when else None
-                    if when and due is None:
-                        ui.warn(
-                            f"couldn't understand due time {when!r}; "
-                            "nothing was saved — try 'tomorrow', 'in 2h', or YYYY-MM-DD"
-                        )
+                    try:
+                        added_reminder = _reminders.add_said(text.strip(), said.strip())
+                    except ValueError as e:
+                        ui.warn(f"{e}. Nothing was saved.")
                         continue
-                    added_reminder = _reminders.add(text.strip(), due_at=due)
                     ui.info(f"added: {added_reminder.short().strip()}")
+                    if not added_reminder.due_at:
+                        ui.meta("no time given, so it will not ring")
                     continue
                 if reminder_action == "done":
                     if not arg2:
                         ui.warn("usage: /remind done <id>")
                         continue
-                    updated_reminder = _reminders.update(arg2, status="done")
+                    updated_reminder = _reminders.done(arg2)
                     if updated_reminder:
                         ui.info(f"marked done: {updated_reminder.short().strip()}")
                     else:
@@ -1617,7 +1669,7 @@ def repl(
                     continue
                 ui.warn("usage: /todo  |  /todo add <text>  |  /todo done <n>  |  /todo clear")
                 continue
-            if cmd == "skill":
+            if cmd in ("skill", "skills"):
                 from .config import config_dir
                 from .project_scope import describe_skills, project_dir
 
@@ -1638,8 +1690,6 @@ def repl(
                             origin = "learned"
                         ui.field(f"{skill_name} ({origin})", summary or "—")
                     continue
-                # Loading one is the model's job — the tool appends it to the
-                # system prompt and the engine owns that.
                 from .tools import ToolContext, dispatch
 
                 tool_ctx = ToolContext(
@@ -1648,7 +1698,13 @@ def repl(
                     engine=agent.engine,
                 )
                 out = dispatch("skill", {"op": "use", "name": full_arg}, tool_ctx)
-                (ui.warn if out.startswith("ERROR") else ui.info)(out)
+                if out.startswith("ERROR"):
+                    ui.warn(out.removeprefix("ERROR: "))
+                    continue
+                # What the model reads before the next message, the way it reads a finished
+                # background job.
+                agent.engine.messages.append({"role": "user", "content": f"[skill] {out[4:]}"})
+                ui.info(f"loaded '{full_arg}'. Now say what you want done with it.")
                 continue
             if cmd == "hooks":
                 from . import hooks as _hooks
@@ -1669,6 +1725,7 @@ def repl(
                     ui.meta("exit 0 allow · 1 allow with a note · 2 block")
                 continue
             if cmd == "diag":
+                from .diagnostics import about
                 from .tools import DEFAULT_GROUPS
 
                 groups = (
@@ -1683,9 +1740,12 @@ def repl(
                 print()
                 ui.heading("Diagnostics")
                 print()
+                _row("version", about())
                 _row("model", agent.model)
                 _row("name", agent.state.user_name or "(not set — /name <your name>)")
                 _row("workspace", str(agent.state.workspace))
+                files = ", ".join(agent.engine.instruction_labels())
+                _row("instructions", files or "no AGENTS.md or CLAUDE.md here")
                 _row("home", str(Path.home()))
                 _row("tools", "native" if agent.tools_enabled else "text-protocol fallback")
                 _row("groups", ", ".join(sorted(groups)))
@@ -1726,7 +1786,8 @@ def repl(
                 _row("mcp", f"{len(mcp_servers)} configured ({', '.join(mcp_servers) or 'none'})")
                 notes_n = len(_notes.list_all())
                 rems_n = len(_reminders.list_all())
-                _row("data", f"{notes_n} notes · {rems_n} active reminders")
+                known_n = len(_memory.list_memories(everything=True))
+                _row("data", f"{known_n} memories · {notes_n} notes · {rems_n} active reminders")
                 _row("github", "logged in" if agent.state.github_token else "no token")
                 from . import sandbox as _sandbox
 
@@ -2143,6 +2204,8 @@ def repl(
                     f"files and tool results {parts['results']:,} · "
                     f"conversation {parts['conversation']:,}"
                 )
+                if usage["files"]:
+                    ui.meta(f"the instructions include {', '.join(usage['files'])}")
                 if usage["shorten_at"]:
                     ui.meta(
                         f"older messages are summed up for the model from "
@@ -2313,9 +2376,22 @@ def repl(
         carried = agent.pending_partial or carried
 
 
-# Built-in slash commands, derived from the one catalog so a project command
-# can never shadow /quit or /yolo — and so this can't drift as commands are
-# added. `reminders` is the documented alias the catalog carries separately.
+def _document_in(reply: str) -> str:
+    """The document in a reply that was asked to be nothing else. Models put it in a code block
+    all the same, often with a sentence before it, and all of that ended up in the file."""
+    lines = reply.strip().splitlines()
+    fences = [i for i, line in enumerate(lines) if line.lstrip().startswith("```")]
+    if len(fences) > 1:
+        first, last = fences[0], fences[-1]
+        inside = "\n".join(lines[first + 1 : last]).strip()
+        around = "\n".join(lines[:first] + lines[last + 1 :])
+        language = lines[first].strip().strip("`").strip().lower()
+        # Not a document that only has some commands in a code block.
+        if language in ("", "md", "markdown") and "#" not in around and len(around) < len(inside):
+            return inside
+    return "\n".join(lines)
+
+
 def _project_facts(workspace: Path, limit: int = 60) -> str:
     """A short, factual sketch of the repo for /init to write against.
 
@@ -2370,6 +2446,9 @@ def _project_facts(workspace: Path, limit: int = 60) -> str:
     return "\n".join(lines) or "(empty workspace)"
 
 
+# Built-in slash commands, derived from the one catalog so a project command
+# can never shadow /quit or /yolo — and so this can't drift as commands are
+# added. `reminders` is the documented alias the catalog carries separately.
 _BUILTIN_COMMAND_NAMES = frozenset(name.lstrip("/") for name in ALL_COMMANDS)
 
 
@@ -2468,10 +2547,7 @@ def _turn_summary(agent: Agent, history: list[dict]) -> list[tuple[int, str, int
         edits_per_turn[turn] = edits_per_turn.get(turn, 0) + 1
     out: list[tuple[int, str, int]] = []
     for number, index in enumerate(_user_message_indices(agent.messages), start=1):
-        text = str(agent.messages[index].get("content") or "").strip()
-        # Attachments are appended after a blank line; the first line is what
-        # the user actually typed.
-        preview = ui.single_line(text.split("\n\n")[0])
+        preview = ui.single_line(_typed(agent.messages[index]).split("\n\n")[0])
         out.append((number, ui.truncate(preview, 60), edits_per_turn.get(number, 0)))
     return out
 
@@ -2598,14 +2674,111 @@ def _list_models_with_retry(client, attempts: int = 5, delay: float = 2.0):
     raise last_err
 
 
+def _settings_put_right(cfg: dict, *, damaged: bool) -> list[str]:
+    """Replace what the app can't use in its settings, and say what that was, in sentences.
+
+    What had to be replaced is saved at once, so it is said at one start and not at every one.
+    """
+    from .ollama_client import _normalize_host
+
+    said = []
+    if wrong := command_utils.put_right(cfg):
+        names = ", ".join(wrong[:3]) + (f" and {len(wrong) - 3} more" if len(wrong) > 3 else "")
+        said.append(
+            f"A setting couldn't be used and is back to its standard value: {names}."
+            if len(wrong) == 1
+            else f"Some settings couldn't be used and are back to their standard values: {names}."
+        )
+    if damaged or wrong:
+        try:
+            config.save(cfg)
+        except (OSError, TypeError, ValueError):
+            logger.warning("could not save the repaired settings", exc_info=True)
+    from_environment = os.environ.get("OLLAMA_HOST")
+    address = from_environment or cfg.get("host") or ""
+    try:
+        _normalize_host(address)
+    except ValueError:
+        said.append(
+            f"OLLAMA_HOST is set to {address}, which isn't an address Cagentic can use. It looks "
+            "for Ollama on this computer."
+            if from_environment
+            else f"The address {address} for Ollama can't be used, so Cagentic looks for it on "
+            "this computer. Correct it in Settings > Models."
+        )
+    return said
+
+
+# How long the end of a run may take, all of it together. Every part has a shorter limit of its own;
+# this is for one that hangs all the same, like an MCP server that doesn't listen. With what comes
+# after it, it has to stay below the 15 s an update's installer waits for the app to be gone.
+SHUTDOWN_PATIENCE = 9.0
+
+
+def _side_by_side(steps: Mapping[str, Callable[[], Any]], patience: float) -> None:
+    """Do all of *steps* at the same time, and wait for them no longer than *patience*.
+
+    One after the other, a frozen Ollama kept the clean-up of a download waiting, and the window's
+    process lived on for as long as its slowest part. What isn't done by then ends with it.
+    """
+
+    def run(name: str, step: Callable[[], Any]) -> None:
+        try:
+            step()
+        except Exception:
+            logger.warning("shutdown: %s failed", name, exc_info=True)
+
+    end = time.monotonic() + patience
+    threads = {
+        name: threading.Thread(target=run, args=(name, step), name=f"end-{name}", daemon=True)
+        for name, step in steps.items()
+    }
+    for thread in threads.values():
+        thread.start()
+    with contextlib.suppress(KeyboardInterrupt):  # a second Ctrl-C: they don't want to wait
+        for thread in threads.values():
+            thread.join(max(0.0, end - time.monotonic()))
+    if late := [name for name, thread in threads.items() if thread.is_alive()]:
+        logger.warning("shutdown: not waiting any longer for: %s", ", ".join(late))
+
+
+def _free_used_models(patience: float = 4.0) -> None:
+    """Free the memory of every model this run had Ollama load, and of no other one.
+
+    It used to be the chosen model, asked of the client the run had begun with. The one used before
+    a switch stayed in memory for half an hour then, and a model this run had only chosen was taken
+    from under another program that was working with it.
+    """
+    from .ollama_client import models_asked_for
+
+    # Half of it for the connection, half for the answer.
+    free = {
+        f"{name} on {host}": partial(OllamaClient(host).unload, name, patience / 2)
+        for host, name in models_asked_for()
+    }
+    _side_by_side(free, patience)
+
+
 def _run_runtime(args: RuntimeOptions) -> int:
     """Run chat, one-shot, or the desktop app's backend after Click has validated syntax."""
+    clean_up: list[Callable[[], None]] = []
+    try:
+        return _run_until_over(args, clean_up)
+    finally:
+        # Not through `atexit`: no thread can be started any more by then (Python 3.12 and later).
+        for step in clean_up:
+            step()
+
+
+def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) -> int:
     # "desktop" is reached only from desktop.py, never from the command line:
     # the gateway lives in the desktop app (window or tray), not as its own mode.
     desktop_mode = args.mode == "desktop"
     if desktop_mode and args.on_gateway is None:
         raise ValueError("desktop mode needs the window that hosts it (on_gateway)")
     cfg = config.load()
+    damage = config.file_problem()
+    problems = [damage] if damage else []  # what the app says about its settings once it is open
 
     # Runtime overrides are ephemeral. Persistent identity/model changes belong
     # to the explicit `setup` command. Set for this run only: `-m` "for this session"
@@ -2616,8 +2789,10 @@ def _run_runtime(args: RuntimeOptions) -> int:
         config.set_for_this_run(cfg, "model", args.model)
     if args.name:
         config.set_value(cfg, "user_name", args.name)
-    if config.file_problem():
-        ui.warn(config.file_problem())
+    if damage:
+        ui.warn(damage)
+    if desktop_mode:
+        problems += _settings_put_right(cfg, damaged=bool(damage))
 
     raw_workspace = args.cwd or Path(".")
     root = raw_workspace.expanduser().resolve()
@@ -2652,16 +2827,26 @@ def _run_runtime(args: RuntimeOptions) -> int:
     # Build initial client (Ollama by default; cloud if model has prefix).
     try:
         client = _build_client(cfg, provider)
-    except RuntimeError as e:
-        ui.error(str(e))
-        return 1
-    except ValueError as exc:
-        ui.error(f"invalid provider configuration: {exc}")
-        ui.warn("Pass a valid --host URL or correct the saved host setting, then retry.")
-        return 1
+    except (RuntimeError, ValueError) as exc:
+        if not desktop_mode:
+            if isinstance(exc, RuntimeError):
+                ui.error(str(exc))
+            else:
+                ui.error(f"invalid provider configuration: {exc}")
+                ui.warn("Pass a valid --host URL or correct the saved host setting, then retry.")
+            return 1
+        # In the app a key is added and an address corrected in Settings, so it has to open. The
+        # choice stays as it is saved: with the key the model is there again.
+        from .gateway import client_problem
 
-    # Normalize the Ollama host so /config shows the routable address.
-    if isinstance(client, OllamaClient):
+        problems.append(client_problem(provider, exc))
+        ui.warn(f"starting without {model_raw}: {problems[-1]}")
+        model_raw, provider = None, "ollama"
+        client = _build_client(cfg, provider)
+
+    # Normalize the Ollama host so /config shows the routable address. The app leaves it as it is
+    # saved: Settings has to show what there is to correct.
+    if isinstance(client, OllamaClient) and not desktop_mode:
         raw_host = (
             args.host or os.environ.get("OLLAMA_HOST") or cfg.get("host", "http://localhost:11434")
         )
@@ -2674,8 +2859,9 @@ def _run_runtime(args: RuntimeOptions) -> int:
                 f"connecting to {client.host} instead."
             )
 
-    model = model_raw
-    if not model:
+    # The app opens without a model, too: the first one is chosen in there.
+    model = model_raw or ""
+    if not model and not desktop_mode:
         if args.mode != "chat":
             ui.error("no model configured; pass --model MODEL or run `cagentic --setup`")
             return 1
@@ -2695,20 +2881,18 @@ def _run_runtime(args: RuntimeOptions) -> int:
                 return 1
             ui.info(f"saved model '{model}' to {config.config_path()}")
 
+    models: list[str] = []
     try:
-        with ui.Spinner("checking available models"):
-            models = _list_models_with_retry(client)
+        # Not in the app, which asks for its lists once the page is there. An Ollama that is
+        # still coming up, or a Magnitude that isn't running yet, held its window back for 8 s.
+        if not desktop_mode:
+            with ui.Spinner("checking available models"):
+                models = _list_models_with_retry(client)
     except OllamaError as e:
-        if desktop_mode:
-            # The app (or its start-at-sign-in launch) may come up before
-            # Ollama does — open anyway; chats error until it is reachable.
-            ui.warn(f"model list unavailable at startup: {e}")
-            models = []
-        else:
-            ui.error(str(e))
-            if isinstance(client, OllamaClient):
-                ui.warn("Is `ollama serve` running?")
-            return 1
+        ui.error(str(e))
+        if isinstance(client, OllamaClient):
+            ui.warn("Is `ollama serve` running?")
+        return 1
     available_names = {_parse_model_provider(item)[1] for item in models}
     if model not in available_names and models:
         if isinstance(client, OllamaClient):
@@ -2751,7 +2935,7 @@ def _run_runtime(args: RuntimeOptions) -> int:
             return
         _remember_tools_unsupported(cfg, _a.state.active_model_spec or _a.model)
         try:
-            config.save(cfg)
+            _save_settings(cfg, "models")
         except (OSError, TypeError, ValueError) as exc:
             ui.warn(f"could not save model capability: {exc}")
 
@@ -2783,16 +2967,22 @@ def _run_runtime(args: RuntimeOptions) -> int:
 
     from . import hooks as _hooks
 
-    _hooks.emit(
-        "SessionStart",
-        {
-            "event": "SessionStart",
-            "model": active_model_spec,
-            "workspace": str(agent.state.workspace),
-            "resumed": bool(resumed_session),
-        },
-        cfg,
-    )
+    started = {
+        "event": "SessionStart",
+        "model": active_model_spec,
+        "workspace": str(agent.state.workspace),
+        "resumed": bool(resumed_session),
+    }
+    if desktop_mode:
+        # Each handler may take its ten seconds, and nobody sees why the window is empty.
+        threading.Thread(
+            target=_hooks.emit,
+            args=("SessionStart", started, cfg),
+            name="cagentic-session-start",
+            daemon=True,
+        ).start()
+    else:
+        _hooks.emit("SessionStart", started, cfg)
 
     saved_groups = config.get_value(cfg, "tool_groups", None)
     if isinstance(saved_groups, list):
@@ -2841,43 +3031,31 @@ def _run_runtime(args: RuntimeOptions) -> int:
     # The gateway, when this run is the desktop app (it is the gateway).
     gateway_holder: dict = {"server": None}
 
-    # Shutdown handlers: unload model + shut down MCP / browser / gateway.
-    import atexit
     import signal
 
     _shutdown_done = {"flag": False}
 
     def _shutdown(*_):
+        """Free the used models, let the replies be saved, stop the servers this run started."""
         if _shutdown_done["flag"]:
             return
         _shutdown_done["flag"] = True
-        if not args.dry_run:
-            try:
-                client.unload(agent.model)
-            except Exception:
-                logger.warning("shutdown: client.unload failed", exc_info=True)
-        try:
-            if agent.state.mcp is not None:
-                shutdown_mcp = getattr(agent.state.mcp, "shutdown", None)
-                if callable(shutdown_mcp):
-                    shutdown_mcp()
-        except Exception:
-            logger.warning("shutdown: MCP shutdown failed", exc_info=True)
-        try:
-            if agent.state.browser is not None:
-                stop_browser = getattr(agent.state.browser, "stop", None)
-                if callable(stop_browser):
-                    stop_browser()
-        except Exception:
-            logger.warning("shutdown: browser stop failed", exc_info=True)
-        try:
-            if gateway_holder["server"] is not None:
-                gateway_holder["server"].stop()
-        except Exception:
-            logger.warning("shutdown: gateway stop failed", exc_info=True)
+        from . import magnitude
 
-    atexit.register(_shutdown)
-    import threading
+        gateway = gateway_holder["server"]
+        steps: dict[str, Callable[[], Any] | None] = {
+            "models": None if args.dry_run else _free_used_models,
+            "replies": getattr(gateway, "end_replies", None),
+            "gateway": getattr(gateway, "stop", None),  # it ends our Magnitude, too
+            "Magnitude": None if gateway else magnitude.engine.stop,
+            "MCP servers": getattr(agent.state.mcp, "shutdown", None),
+            "browser bridge": getattr(agent.state.browser, "stop", None),
+        }
+        _side_by_side({k: v for k, v in steps.items() if callable(v)}, SHUTDOWN_PATIENCE)
+        if not args.dry_run:
+            _free_used_models(2.0)  # what a reply or a chat's title asked for on its way out
+
+    clean_up.append(_shutdown)
 
     # signal.signal() only works on the main thread. The desktop app runs this
     # whole function on a worker so its GUI can own the main thread, and every
@@ -2896,8 +3074,11 @@ def _run_runtime(args: RuntimeOptions) -> int:
         from .gateway import Gateway
 
         gw = Gateway(agent, cfg, port=_configured_port(cfg, "gateway", 8700))
+        gw.start_problem = " ".join(problems)
         if not gw.start():
             ui.error(f"the gateway couldn't start: {gw.error}")
+            if args.result is not None:
+                args.result["error"] = gw.error
             return 1
         gateway_holder["server"] = gw
         if gw.start_notice:
@@ -2913,7 +3094,6 @@ def _run_runtime(args: RuntimeOptions) -> int:
                 pass
         except KeyboardInterrupt:
             pass
-        _shutdown()
         return 0
 
     if args.prompt is not None and args.stream_json:
@@ -4081,6 +4261,12 @@ def main(argv: list[str] | None = None) -> int:
             _json_error("interrupted", 1)
             return 1
         ui.error("interrupted")
+        return 1
+    except storage.InUse as exc:  # says what to do, and there is nothing in it to debug
+        if json_output:
+            _json_error(str(exc), 1)
+            return 1
+        ui.error(str(exc))
         return 1
     except Exception as exc:
         if _DEBUG_ACTIVE:

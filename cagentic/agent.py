@@ -7,6 +7,7 @@ just inlined here.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Optional
@@ -414,6 +415,13 @@ def render_event(event: Message, rs: _RenderState) -> None:
             # The result carries the labels too, but the call event is where
             # they were first seen; prefer it so both halves agree.
             labels = pending_labels or labels
+
+        if ok and d.get("undo"):
+            # A line for each memory or skill. A second one took the place of the first, like
+            # the second of two files that were read, so nobody saw what else had been kept.
+            ui.tool_result(re.sub(r"^OK: | \[\w+\]", "", first_line) + "  (/memory undo)")
+            rs.run = None
+            return
 
         # Special case: write_file / edit_file keeps the diff-style line.
         if ok and name in ("write_file", "edit_file"):

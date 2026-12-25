@@ -134,37 +134,37 @@ def test_a_malformed_hook_timeout_cannot_kill_the_turn(timeout):
 # ------------------------------------------- a skill must survive a refresh --
 
 
-def test_an_attached_skill_survives_a_prompt_rebuild(tmp_path, monkeypatch):
+def test_a_loaded_skill_survives_a_prompt_rebuild(tmp_path, monkeypatch):
     """refresh_system_prompt replaces messages[0] wholesale, and it is called
     from ~20 places including enter_plan_mode, /effort and switching model. The
-    skill used to be concatenated into that string, so it vanished silently."""
+    skill used to be concatenated into that string, so it vanished silently.
+    Now its steps are the result of the call and stay in the chat."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     skills = tmp_path / ".cagentic" / "skills"
     skills.mkdir(parents=True)
     (skills / "review.md").write_text("description: the checklist\n\nStep one.\n")
 
     from cagentic.engine import QueryEngine
-    from cagentic.tools import ToolContext, dispatch
 
-    class NullClient:
-        def chat(self, *_a, **_k):
-            raise AssertionError("no network in tests")
+    class Client:
+        def chat(self, model, messages, **_kw):
+            if messages[-1]["role"] == "tool":
+                return {"role": "assistant", "content": "Done."}
+            call = {"function": {"name": "skill", "arguments": {"op": "use", "name": "review"}}}
+            return {"role": "assistant", "content": "", "tool_calls": [call]}
 
     state = AppState(workspace=tmp_path, home=tmp_path)
-    engine = QueryEngine(client=NullClient(), state=state, model="test", config={})
-    ctx = ToolContext(root=tmp_path, state=state, engine=engine)
+    engine = QueryEngine(client=Client(), state=state, model="test", stream=False, config={})
+    prompt = engine.messages[0]["content"]
+    list(engine.submit_message("review this"))
 
-    assert dispatch("skill", {"op": "use", "name": "review"}, ctx).startswith("OK:")
+    def loaded() -> bool:
+        return any("Step one." in m["content"] for m in engine.messages if m["role"] == "tool")
 
-    def attached() -> bool:
-        return "=== SKILL: review ===" in engine.messages[0]["content"]
-
-    assert attached()
+    assert loaded()
+    assert engine.messages[0]["content"] == prompt, "loading it made the model read it all again"
     engine.refresh_system_prompt()
-    assert attached(), "a prompt rebuild dropped the skill"
-    dispatch("enter_plan_mode", {}, ctx)
-    assert attached(), "entering plan mode dropped the skill"
-    assert engine.messages[0]["content"].count("=== SKILL: review ===") == 1
+    assert loaded(), "a prompt rebuild dropped the skill"
 
 
 # --------------------------------------- every write path, notebooks included --

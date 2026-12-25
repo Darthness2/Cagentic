@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import collections
 import json
+import sys
 import threading
+import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -9,11 +13,13 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import gateway as gateway_module
 from cagentic import sessions
 from cagentic.agent import Agent
 from cagentic.engine import Message
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
+from cagentic.workspaces import WorkspaceError
 
 
 def make_gateway(tmp_path: Path, monkeypatch, port: int) -> Gateway:
@@ -249,18 +255,67 @@ def test_project_change_returns_http_409(tmp_path, monkeypatch):
         gw.stop()
 
 
-def test_missing_folder_project_load_does_not_switch_session(tmp_path, monkeypatch):
+def _said(gw: Gateway) -> None:
+    gw.engine.messages.extend(
+        [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    )
+
+
+def test_a_chat_whose_folder_is_gone_opens_and_says_so(tmp_path, monkeypatch):
+    # It was refused: nothing in that chat could be read until the folder was back.
     gw = make_gateway(tmp_path, monkeypatch, 18999)
-    folder = tmp_path / "root" / "temporary"
+    root = (tmp_path / "root").resolve()
+    folder = root / "temporary"
     folder.mkdir()
-    folder_id = gw.new_chat(gw.validate_project({"kind": "gatewayFolder", "value": str(folder)}))[
-        "id"
-    ]
-    current_id = gw.new_chat()["id"]
+    project = {"kind": "gatewayFolder", "value": str(folder)}
+    chat = gw.new_chat(gw.validate_project(project))["id"]
+    _said(gw)
+    gw.new_chat()
     folder.rmdir()
-    result = gw.load_chat(folder_id)
-    assert "folder" in result["error"] and str(folder) in result["error"]
-    assert gw.session["id"] == current_id
+
+    opened = gw.load_chat(chat)
+    assert opened["id"] == gw.session["id"] == chat
+    (note,) = opened["messages"][-1]["notes"]
+    assert str(folder) in note["text"] and str(root) in note["text"]
+    assert (gw.agent.state.workspace, gw.agent.state.workspace_boundary) == (root, None)
+    assert "working directory" not in gw.engine.project_context
+    # A client that names the folder doesn't get another one in its place.
+    with pytest.raises(WorkspaceError):
+        gw.begin_collama_turn(None)
+    # Nothing was given up: with the folder back, the chat is where it belongs.
+    folder.mkdir()
+    gw.new_chat()
+    assert "notes" not in gw.load_chat(chat)["messages"][-1]
+    assert gw.agent.state.workspace == gw.agent.state.workspace_boundary == folder
+
+
+def test_a_chat_comes_back_in_the_folder_it_was_moved_to(tmp_path, monkeypatch):
+    # "Use my site folder" held until another chat was opened. Back in the first one, "make the
+    # header blue" looked for the file in the usual folder.
+    gw = make_gateway(tmp_path, monkeypatch, 18999)
+    root, site = (tmp_path / "root").resolve(), (tmp_path / "site").resolve()
+    site.mkdir()
+    chat = gw.session["id"]
+    picture, _ = gw.save_upload("a.png", "aGk=")
+    _said(gw)
+    gw.agent.state.update(workspace=site)  # what set_workspace does
+    _said(gw)
+
+    gw.new_chat()
+    assert gw.agent.state.workspace == root
+    assert "notes" not in gw.load_chat(chat)["messages"][-1]
+    assert (gw.agent.state.workspace, gw.agent.state.workspace_boundary) == (site, None)
+    assert gw.read_picture(picture["path"]) == (b"hi", "image/png")  # sent before the move
+    assert site / gateway_module.UPLOAD_DIR in gw._upload_folders()
+
+    gw.new_chat()
+    site.rename(tmp_path / "elsewhere")
+    assert str(site) in gw.load_chat(chat)["messages"][-1]["notes"][0]["text"]
+    assert gw.agent.state.workspace == root
+    # Looking at it is not a move: the folder may be on a drive that isn't plugged in.
+    _said(gw)
+    gw.new_chat()
+    assert sessions.load(chat)["workspace"] == str(site)
 
 
 def test_gateway_model_switch_changes_provider_and_persists_full_spec(tmp_path, monkeypatch):
@@ -301,6 +356,7 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
     def fake_turn(message, **_kwargs):
         gw.engine.messages.append({"role": "user", "content": message, "_id": message})
         yield Message("user", {"text": message, "id": message})
+        gw.engine.get_ready()
         order.append("reply")
         gw.engine.messages.append({"role": "assistant", "content": "Done."})
         yield Message("assistant", {"text": "Done."})
@@ -308,6 +364,7 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
 
     monkeypatch.setattr(gw.engine.client, "short_answer", fake_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
 
     titled = []
 
@@ -335,6 +392,86 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
     assert len(title_requests) == 1
 
 
+def _watch(thread, done, seconds):
+    """Wait for *done*, and say what *thread* was doing all that time, for the failure message."""
+    seen = collections.Counter()
+    until = time.monotonic() + seconds
+    while not done.wait(0.02) and time.monotonic() < until:
+        frame = sys._current_frames().get(thread.ident)
+        own = [f for f in traceback.extract_stack(frame) if "cagentic" in f.filename.lower()]
+        seen[" > ".join(f"{f.name}:{f.lineno}" for f in own[-4:])] += 1
+    return seen.most_common(8)
+
+
+def test_a_chat_that_begins_with_hi_is_named_when_it_is_about_something(tmp_path, monkeypatch):
+    """It was called "Greeting" for good, after a request the first reply had to wait for. With a
+    small model it was called "3-6 plain words", because that is what it had been asked for."""
+    gw = make_gateway(tmp_path, monkeypatch, 19013)
+    asked, titled = [], []
+    answers = iter(["3-6 plain words", "Loud laptop fan"])
+
+    def short_answer(_model, prompt):
+        asked.append(prompt)
+        return next(answers)
+
+    def reply(**_kwargs):
+        yield ("done", {"message": {"role": "assistant", "content": "Hello there."}})
+
+    def say(message):
+        gw.run_turn(
+            message, lambda kind, d: titled.append(d["title"]) if kind == "chat_titled" else None
+        )
+
+    monkeypatch.setattr(gw.engine.client, "short_answer", short_answer)
+    monkeypatch.setattr(gw.engine.client, "chat_stream_assembled", reply)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
+    say("hi")
+    say("you there?")
+    assert not asked and titled == ["hi"] and gw.session["title"] == "hi"
+    say("my laptop fan is loud since yesterday, what can I do?")
+    # "3-6 plain words" isn't a name, so it keeps the first words of what it is about.
+    words = "my laptop fan is loud since yesterday, what can I do?"
+    assert "laptop fan" in asked[0] and titled == ["hi", words]
+    say("it got louder since I opened this window")
+    assert len(asked) == 1  # one try, so no reply after this one waits for a name
+
+    gw.new_chat()
+    say("hello")
+    say("my laptop fan is loud since yesterday, what can I do?")
+    assert titled == ["hi", words, "hello", words, "Loud laptop fan"]
+    assert sessions.load(gw.session["id"])["title"] == "Loud laptop fan"
+
+    gw.new_chat()
+    say("hey")
+    gw.rename_chat(gw.session["id"], "Mine")
+    say("how do heat pumps work when it is cold outside?")
+    assert len(asked) == 2 and gw.session["title"] == "Mine"
+
+
+def test_a_chat_that_begins_with_a_file_is_not_called_by_its_path(tmp_path, monkeypatch):
+    """The path the app keeps the file under was in the sidebar: ".cagentic/uploads/3f2a..."."""
+    gw = make_gateway(tmp_path, monkeypatch, 19014)
+    asked = []
+
+    def reply(**_kwargs):
+        yield ("done", {"message": {"role": "assistant", "content": "It is a lease."}})
+
+    monkeypatch.setattr(
+        gw.engine.client, "short_answer", lambda _m, prompt: asked.append(prompt) or "Lease terms"
+    )
+    monkeypatch.setattr(gw.engine.client, "chat_stream_assembled", reply)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
+    (tmp_path / ".cagentic" / "uploads" / "abc").mkdir(parents=True)
+    file = tmp_path / ".cagentic" / "uploads" / "abc" / "my lease.txt"
+    file.write_text("The deposit is 900.", encoding="utf-8")
+    gw.run_turn('@".cagentic/uploads/abc/my lease.txt"', lambda *_event: None)
+    # Nothing was asked yet, so there is nothing to name it after but the file.
+    assert gw.session["title"] == "my lease.txt" and not asked
+    gw.run_turn("How long before the end do I have to cancel it?", lambda *_event: None)
+    assert gw.session["title"] == "Lease terms"
+    assert "my lease.txt" in asked[0] and "uploads" not in asked[0]
+
+
 def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch, 19011)
     title_started = threading.Event()
@@ -353,9 +490,13 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     old_id = gw.session["id"]
     monkeypatch.setattr(gw.engine.client, "short_answer", slow_title)
     monkeypatch.setattr(gw.engine.client, "chat_stream_assembled", reply)
-    turn = threading.Thread(target=gw.run_turn, args=("First message", lambda *_args: None))
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
+    turn = threading.Thread(
+        target=gw.run_turn, args=("First message of this chat", lambda *_args: None)
+    )
     turn.start()
-    assert title_started.wait(1)
+    busy_with = _watch(turn, title_started, 1)
+    assert title_started.is_set(), busy_with
 
     # New chat stops the waiting turn rather than queueing behind the model call.
     current = gw.new_chat()
@@ -367,8 +508,11 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     # What was typed is still there, in a chat named after it.
     kept = sessions.load(old_id)
     said = kept["messages"]
-    assert (said[0]["content"], said[-1]["ending"]["how"]) == ("First message", "stopped")
-    assert kept["title"] == "First message"
+    assert (said[0]["content"], said[-1]["ending"]["how"]) == (
+        "First message of this chat",
+        "stopped",
+    )
+    assert kept["title"] == "First message of this chat"
     release_title.set()
 
     # And the stop does not carry over into the next turn.
@@ -395,13 +539,13 @@ def test_the_title_asks_ollama_not_to_reason_and_survives_a_refusal(monkeypatch)
         sent.append(dict(json))
         if "think" in json:
             return Reply(400, {"error": "registry.ollama.ai/x does not support thinking"})
-        return Reply(200, {"message": {"role": "assistant", "content": "Short Title"}})
+        return Reply(200, {"message": {"role": "assistant", "content": "Heat pump basics"}})
 
     monkeypatch.setattr(ollama_client.requests, "post", fake_post)
     title = Gateway._ask_title(
         OllamaClient("http://127.0.0.1:1"), "x", [{"role": "user", "content": "hi"}]
     )
-    assert title == "Short Title"
+    assert title == "Heat pump basics"
     assert sent[0]["think"] is False
     assert sent[0]["options"]["num_predict"] == 32
     assert "think" not in sent[1]
@@ -495,9 +639,9 @@ def test_context_compact_http_contract(tmp_path, monkeypatch):
         gw.stop()
 
 
-def test_a_body_that_is_not_a_json_object_is_treated_as_empty(tmp_path, monkeypatch):
-    # Handlers read fields with .get(); a JSON list, or bytes that aren't UTF-8, raised
-    # inside the handler instead of being answered like any other malformed request.
+def test_a_body_that_is_not_a_json_object_makes_no_project(tmp_path, monkeypatch):
+    # Handlers read fields with .get(). A JSON list, or bytes that aren't UTF-8, counted as a
+    # request without any fields, which made an "Untitled Project".
     gw = make_gateway(tmp_path, monkeypatch, 19008)
     assert gw.start()
     try:
@@ -507,8 +651,9 @@ def test_a_body_that_is_not_a_json_object_is_treated_as_empty(tmp_path, monkeypa
                 data=raw,
                 headers={"X-Cagentic-Token": gw.token, "Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(req) as response:
-                assert response.status == 200
-                assert json.loads(response.read())["project"]["name"] == "Untitled Project"
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(req)
+            assert refused.value.code == 400
+        assert request(gw, "/api/projects") == (200, [])
     finally:
         gw.stop()

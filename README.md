@@ -124,9 +124,10 @@ the Chrome extension's side panel, a browser tab at `http://localhost:8700`, and
   `pip install "cagentic[desktop]"` and then `cagentic-desktop`.
 
 On first launch it finds Ollama for you: it starts Ollama if it is installed but
-not running, links to the download if it isn't, and offers to fetch a starter
-model if you have none, with a progress bar. After that it opens straight into
-your chats. Launching it again brings the open window forward.
+not running, and links to the download if it isn't. The app also opens without
+Ollama and without a model. Get your first one from the models picked for your
+computer, or use your own OpenAI or Anthropic key. Launching it again brings the
+open window forward.
 
 Closing the window doesn't quit Cagentic: it keeps running in the system tray,
 so routines fire and the Chrome extension stays connected. Open it again from
@@ -211,8 +212,10 @@ Persistent reminders work the same way but live in `~/.config/cagentic/reminders
 ```
 › remind me to renew my passport in 2 weeks
   → Added reminder  renew my passport @ in 2 weeks
-    ✓ added: [ ] r1a2b3c4d  renew my passport  (in 14d)
+    ✓ the reminder is set: renew my passport (on Friday 8 January at 17:27)
 ```
+
+Times are read the way people say them, in English, German and Turkish: "tomorrow at 9", "every weekday at 8:30", "morgen um 9", "yarın 9'da". What isn't clear is asked back, never guessed. Reminders ring while the desktop app is running, also in the tray, and one that was missed comes when the app is back, with the time it was due.
 
 When you launch Cagentic, overdue reminders are surfaced in the greeting so they don't get lost.
 
@@ -264,6 +267,12 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 ### Personal
 | | |
 |---|---|
+| `/memory` | what Cagentic knows about you (`/memory all`: in every folder) |
+| `/memory edit <id> <text>` | correct one memory |
+| `/memory forget <id>` | remove one |
+| `/memory undo` | take back the last thing this chat did to a memory or skill |
+| `/memory learn on\|off` | whether it learns from your chats while you are away |
+| `/memory clear` | forget everything (asks first) |
 | `/notes` | list saved notes |
 | `/note <name>` | show one note |
 | `/remind` | list active reminders |
@@ -309,7 +318,7 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | | |
 |---|---|
 | `/tools` | list every tool the model can call |
-| `/groups [enable\|disable <name>]` | manage which tool groups are sent (default: files, web, mcp, shell, tasks, interaction, planning, system, coding, workspace, git, subagent, widgets; opt-in: life, browser, notes, reminders, teams, github) |
+| `/groups [enable\|disable <name>]` | manage which tool groups are sent (default: files, web, mcp, shell, tasks, interaction, planning, system, coding, workspace, git, subagent, memory, reminders, widgets; opt-in: life, browser, notes, teams, github) |
 | `/plan on\|off` | read-only mode |
 | `/effort low\|medium\|high` | how hard the model works per turn |
 | `/todo [add <text>\|done <n>\|clear]` | manage the per-session todo list |
@@ -382,7 +391,8 @@ menu to have it there from login.
 It runs its own conversation (separate from the terminal session) but shares
 your notes, reminders, and connected services. The port is `gateway.port` in
 config (default `8700`), loopback only unless LAN mode is on. If that port is
-busy it tries the next 20; set `gateway.auto_port` to `false` to fail instead.
+busy it tries the next 20, then any free one; set `gateway.auto_port` to `false`
+to fail instead.
 
 Type `/help` in its composer for its focused command list. Chat saving is
 automatic, and the message **resend**, **edit**, and **delete** controls
@@ -427,13 +437,17 @@ Drop a `.cagentic/` directory in a repo and check it in:
     skills/*.md           project skills, which beat your global ones
 ```
 
-A command file becomes a slash command named after the file, with `$ARGUMENTS`
-substituted (and appended if the template doesn't mention it). It shows up in
-`/help` under "this project". Built-in commands always win, so a repo can't
-redefine `/quit`.
+A command file becomes a slash command named after the file, in the app and in the
+terminal: `Release notes.md` is `/release-notes`. What you type after the name takes the
+place of `$ARGUMENTS`, or goes at the end if the file doesn't mention it. `/` lists the
+folder's commands with Cagentic's own, and so does `/help`. Built-in commands always win,
+so a repo can't redefine `/quit`.
 
-`/init` writes an `AGENTS.md` describing the project — it's read back into
-every future session.
+`/init` writes an `AGENTS.md` describing the project, and every chat in the folder
+gets it. So does a `CAGENTIC.md`, and a `CLAUDE.md` where there is neither, in the
+folder itself or in one above it up to your home. An edit counts from your next
+message on. `/context`, `/diag` and the context ring in the app name the files that
+apply, and how much of a long one the model has room for.
 
 ### Undoing work
 
@@ -459,15 +473,18 @@ Calendars can synchronize directly:
 
 - **iCalendar feeds** (`https://…/*.ics` or `webcal://…`) import events from Google Calendar, Outlook, Apple Calendar, and other products that expose a subscription URL.
 - **CalDAV** connects to standards-compatible providers for import-only, publish-only, or two-way event sync.
-- **Export .ics** in Planner exports the local Cagentic calendar for transfer or subscription elsewhere.
 
 Calendar connections can refresh automatically in the background. Connector credentials are stored only in the local SQLite database, whose files are restricted to the current OS user, and credential fields are never returned by gateway APIs.
 
 The unified inbox combines manual capture with standards-based IMAP ingestion. Email sync imports unread message headers—sender, subject, date, message ID, and size metadata—without downloading message bodies or attachments. Read, done, archived, priority, and snooze state remain local and survive provider refreshes.
 
-Proactive routines put useful work on a local schedule: daily planning, inbox triage, weekly review, or a custom prompt. A routine runs through the same agent loop as chat, unattended, so it can act as well as summarize — but with a fixed toolset chosen for nobody watching: it reads your local goals, calendar, inbox, reminders, notes and chats, and may only make *additive* local changes (save or append a note, add a reminder, block calendar time, capture an inbox item). No deletes or overwrites, no shell, files, browser, MCP, web, or routine edits, and your yolo and approval settings are not inherited — synced email is other people's text, and a fetch is an exfiltration channel once it is in the context. Every change a routine makes is listed in its notification. To give routines more, list extra tool names under `proactive.routine_tools` in `config.json`; those run without asking. A routine scheduled while you are mid-chat waits for the turn to finish, and if the model is unavailable it falls back to a deterministic local briefing. Results go to the notification center.
+Routines do something by themselves at set times. Ask for one in a chat: "every weekday at 8, plan my day", "every Monday at 9, give me the news about space". The result comes as a notification and is kept in a chat of the routine's own, so you can answer it. Making them is part of "Goals and calendar" in **Settings > Tools**, which is off until you turn it on. **Settings > Notifications** lists them, with when each runs next, how the last run went, and buttons to run it now, stop it, switch it off or delete it.
 
-The proactive monitor also watches for overdue deadlines, events starting soon, schedule conflicts, and goals at risk. Alerts are durable and deduplicated, and can optionally be delivered as native desktop notifications (macOS, Linux via `notify-send`, and Windows toasts through the built-in Windows PowerShell, shown under its name). Both monitoring and desktop delivery can be disabled in Settings.
+- A routine runs unattended, so it has a fixed set of tools: it reads your goals, calendar, inbox, reminders, notes and chats, and may only *add* (save or append a note, add a reminder, block calendar time, capture an inbox item). No deletes or overwrites, no shell, files, browser, MCP or routine edits, and your yolo and approval settings are not inherited. What it changed is listed in the result. To give routines more, list extra tool names under `proactive.routine_tools` in `config.json`; those run without asking.
+- One that needs the internet gets web search and web pages *instead of* all that. It is shown nothing of yours, because a page it reads could tell it to send that somewhere. Creating one always asks you first.
+- On a local model it waits until nothing was said for three minutes, and a message you send while it runs goes first. If it can't run (Ollama isn't up yet), it is tried again for twenty minutes, and then you are told why. One that was missed because Cagentic was closed runs once when it is back, as long as that is nearer than its next time.
+
+Cagentic also tells you about reminders when they are due, events 15 minutes before they start, events that overlap, and goals in the last week before their date. Each comes once: as a notification of your system (macOS, Linux via `notify-send`, and Windows toasts through the built-in Windows PowerShell, shown under its name), and at the bell in the window, which is there as long as something waits. Both the watching and the system notifications can be switched off in **Settings > Notifications**.
 
 The frontend is shipped as package assets rather than embedded in Python. API chat requests may include a saved session `id`; those sessions run through isolated actors with separate engines, message buffers, workspace boundaries, repository defaults, and locks.
 
@@ -551,7 +568,7 @@ without cursor-control escapes.
 
 Cagentic ships with its own character: warm, attentive, unflappable — the friend who keeps your calendar straight and remembers the small things, with a light dry humor and no lecturing. It takes action instead of narrating.
 
-You can amend it for a given workspace by dropping a `CAGENTIC.md` or `AGENTS.md` in any parent directory, or attach a skill from `~/.config/cagentic/skills/`. Tell it your name with `/name` (or `cagentic --name Alex`) and it'll use it naturally.
+You can amend it for a given workspace by dropping a `CAGENTIC.md` or `AGENTS.md` in it or in a folder above it, or attach a skill from `~/.config/cagentic/skills/`. Tell it your name with `/name` (or `cagentic --name Alex`) and it'll use it naturally.
 
 ## Cloud providers (OpenAI & Anthropic)
 

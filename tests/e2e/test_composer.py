@@ -486,6 +486,21 @@ def test_a_command_that_fails_can_be_corrected_and_one_that_works_shows_everywhe
     assert listed.bounding_box()["height"] > 200
 
 
+def test_a_folders_own_command_is_offered_and_sent_as_typed(page, app):
+    # Only the terminal knew them: here "/summary" was an unknown command.
+    own = app[1] / ".cagentic" / "commands"
+    own.mkdir(parents=True)
+    (own / "summary.md").write_text("Sum up $ARGUMENTS now", encoding="utf-8")
+    page.click("#input")
+    page.keyboard.type("/summ")
+    page.wait_for_selector(".slash-item:has-text('/summary')")
+    page.keyboard.press("Enter")
+    assert page.input_value("#input") == "/summary "
+    page.keyboard.type("notes.txt")
+    page.keyboard.press("Enter")
+    assert until(lambda: rows(page) == ["/summary notes.txt", "re: Sum up notes.txt now"])
+
+
 def test_clear_asks_before_it_empties_the_chat(page, app):
     gw, _workspace = app
     say(page, "keep me")

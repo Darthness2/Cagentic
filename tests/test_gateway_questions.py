@@ -94,7 +94,7 @@ def test_the_tool_uses_the_asker_when_there_is_no_terminal():
 
     # An engine whose resolver is not the terminal one — i.e. anything but the REPL.
     class _Engine:
-        permission_resolver = object()
+        permission_resolver = _Turn()
 
     ctx = ToolContext(root=Path.cwd(), engine=_Engine(), ask_user=asker)
     result = t_ask_user_question({"question": "Which one?", "options": ["Red", "Blue"]}, ctx)
@@ -105,7 +105,7 @@ def test_the_tool_uses_the_asker_when_there_is_no_terminal():
 
 def test_without_an_asker_the_tool_still_explains_itself():
     class _Engine:
-        permission_resolver = object()
+        permission_resolver = _Turn()
 
     ctx = ToolContext(root=Path.cwd(), engine=_Engine())
     result = t_ask_user_question({"question": "Which one?", "options": ["Red"]}, ctx)
@@ -140,6 +140,13 @@ class _Page:
         raise AssertionError("nothing was asked")
 
 
+class _Turn:
+    """The engine of another chat, which nobody has stopped."""
+
+    def stopping(self) -> bool:
+        return False
+
+
 def _ask(gw: Gateway, page: _Page, engine: object, call) -> tuple[threading.Thread, list]:
     """Run `call` the way a turn of `engine`, watched by `page`, would."""
     out: list = []
@@ -164,7 +171,7 @@ def test_stopping_one_chat_leaves_another_chats_card_alone(tmp_path, monkeypatch
     gw = make_gateway(tmp_path, monkeypatch)
     here, there = _Page(), _Page()
     mine, mine_out = _ask(gw, here, gw.engine, _approve(gw))
-    theirs, theirs_out = _ask(gw, there, object(), _approve(gw, "git status"))
+    theirs, theirs_out = _ask(gw, there, _Turn(), _approve(gw, "git status"))
 
     gw.abort_generation()
     mine.join(timeout=5)

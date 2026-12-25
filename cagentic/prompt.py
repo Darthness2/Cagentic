@@ -47,7 +47,11 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     (
         "what I remember",
         [
-            ("/memory", "[all|forget <id>|learn on|off|clear]", "what I've learned about you"),
+            (
+                "/memory",
+                "[all|edit <id> <text>|forget <id>|undo|learn on|off|clear]",
+                "what I've learned about you",
+            ),
             ("/notes", "", "list saved notes (my knowledge base)"),
             ("/note", "<name>", "show a single note"),
             ("/remind", "[all|add|done|delete|clear]", "manage persistent reminders"),
@@ -113,7 +117,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
 ]
 
 # Every command name the REPL knows, for the "did you mean" hint.
-ALL_COMMANDS: list[str] = [name for name, _ in SLASH_COMMANDS] + ["/reminders"]
+ALL_COMMANDS: list[str] = [name for name, _ in SLASH_COMMANDS] + ["/reminders", "/skills", "/learn"]
 
 
 def _toolbar_clean(value: object) -> str:

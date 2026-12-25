@@ -151,6 +151,15 @@
       <h1 id="conversationTitle" title="Rename this chat">New chat</h1>
     </div>
     <div class="hdr-right">
+      <div class="notice-wrap" id="noticeWrap" hidden>
+        <button class="icon-btn hdr-icon" id="noticeBtn" type="button" title="Notifications" aria-label="Notifications" aria-haspopup="dialog" aria-controls="noticePanel" aria-expanded="false">
+          <svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg><span id="noticeCount" class="notice-count" aria-hidden="true"></span>
+        </button>
+        <div class="notice-panel hidden" id="noticePanel" role="dialog" aria-label="Notifications" tabindex="-1">
+          <ul class="notice-list" id="noticeList"></ul>
+        </div>
+      </div>
+      <span id="noticeStatus" class="sr-only" role="status" aria-live="polite"></span>
       <button class="icon-btn hdr-icon" id="newMissionBtn" type="button" title="New chat (Ctrl+Shift+O)" aria-label="New chat">
         <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
       </button>
@@ -428,7 +437,7 @@
               <label class="toggle"><input id="setMemory" type="checkbox" data-setting="memory_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>Every few messages, Cagentic looks back for anything worth keeping, and writes down how it did a job worth repeating as a skill.</small></div>
+              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>When you have been away for a while, Cagentic looks back for anything worth keeping, and writes down how it did a job worth repeating as a skill.</small></div>
               <label class="toggle"><input id="setMemoryLearn" type="checkbox" data-setting="memory_learn" /><span></span></label>
             </div>
           </div>
@@ -692,11 +701,15 @@
               <label class="toggle"><input id="setProactive" type="checkbox" data-setting="proactive_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show a system notification when something needs you. With this off, reminders stay silent.</small></div>
+              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show a system notification when something needs you. With this off, you only see it at the bell in this window.</small></div>
               <label class="toggle"><input id="setDesktopNotifications" type="checkbox" data-setting="desktop_notifications" /><span></span></label>
             </div>
           </div>
-          <p class="st-note" id="stNotifyNote" hidden>Cagentic can't set reminders or deadlines for you while "Reminders" and "Goals and calendar" are off under Tools.</p>
+          <div class="st-section-head"><h4 id="stRemindersTitle">Reminders</h4></div>
+          <div class="st-group st-mem" id="stReminders" aria-labelledby="stRemindersTitle"></div>
+          <div class="st-section-head"><h4 id="stRoutinesTitle">Routines</h4></div>
+          <div class="st-group st-mem" id="stRoutines" aria-labelledby="stRoutinesTitle"></div>
+          <p class="st-note">A routine does something by itself at set times. It waits while you are chatting, so that it never slows down your own chat.</p>
         </section>
 
         <section class="st-pane" id="stPane-devices" role="tabpanel" aria-labelledby="stTab-devices" data-pane="devices" hidden>
@@ -745,6 +758,11 @@
           <div class="st-group" id="stFileProblem" hidden>
             <div class="st-row">
               <div class="st-label"><span>Settings file</span><small class="pending" id="stFileProblemText"></small></div>
+            </div>
+          </div>
+          <div class="st-group" id="stDataProblem" hidden>
+            <div class="st-row">
+              <div class="st-label"><span>Saved data</span><small class="pending" id="stDataProblemText"></small></div>
             </div>
           </div>
           <div class="st-group">

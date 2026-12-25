@@ -10,12 +10,15 @@ re-upload is folded under one row without becoming unreachable.
 
 from __future__ import annotations
 
+import itertools
+import re
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
 
 from cagentic import gateway as gateway_module
-from cagentic import hardware, model_hub
+from cagentic import hardware, model_hub, tuning
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hardware import Hardware
@@ -44,11 +47,38 @@ def test_linux_memory_is_read_from_meminfo() -> None:
     assert hardware.parse_meminfo("nonsense") == 0
 
 
-def test_the_largest_nvidia_card_is_the_one_reported() -> None:
+def test_every_nvidia_card_counts() -> None:
+    # Ollama spreads a model over all of them; only the largest used to be read.
     text = "NVIDIA GeForce GTX 1650, 4096\nNVIDIA GeForce RTX 4090, 24564\n"
-    assert hardware.parse_nvidia_smi(text) == ("NVIDIA GeForce RTX 4090", 24564 * 1024**2)
-    assert hardware.parse_nvidia_smi("command not found") == ("", 0)
-    assert hardware.parse_nvidia_smi("") == ("", 0)
+    assert hardware.parse_nvidia_smi(text) == [
+        ("NVIDIA GeForce GTX 1650", 4096 * 1024**2),
+        ("NVIDIA GeForce RTX 4090", 24564 * 1024**2),
+    ]
+    assert hardware.parse_nvidia_smi("command not found") == []
+    assert hardware.parse_nvidia_smi("") == []
+    # What it prints where the memory can't be asked for.
+    assert hardware.parse_nvidia_smi("NVIDIA GB10, [N/A]\n") == [("NVIDIA GB10", 0)]
+
+
+@pytest.mark.parametrize(
+    ("cards", "expected"),
+    [
+        ([("A", 24 * GB)], Hardware(gpu="A", vram=24 * GB)),
+        ([("A", 24 * GB)] * 2, Hardware(gpu="2 × A", vram=48 * GB, cards=2)),
+        (
+            [("GTX 1650", 4 * GB), ("RTX 4090", 24 * GB)],
+            Hardware(gpu="RTX 4090 and GTX 1650", vram=28 * GB, cards=2),
+        ),
+        # A second card too small to help is not worth a word, or the room it would cost.
+        ([("RTX 4090", 24 * GB), ("GT 710", 1 * GB)], Hardware(gpu="RTX 4090", vram=24 * GB)),
+        # NVIDIA's own chips for small computers share the memory, as Apple's do.
+        ([("NVIDIA GB10", 0)], Hardware(gpu="NVIDIA GB10", unified=True)),
+        ([("NVIDIA RTX 4000", 0)], Hardware(gpu="NVIDIA RTX 4000", unread=True)),
+        ([], Hardware()),
+    ],
+)
+def test_several_cards_are_one_pool(cards, expected) -> None:
+    assert hardware.pool(cards) == expected
 
 
 def test_a_windows_adapter_is_chosen_by_dedicated_memory() -> None:
@@ -67,6 +97,43 @@ def test_a_windows_adapter_is_chosen_by_dedicated_memory() -> None:
     assert hardware.pick_adapter([]) == ("", 0)
 
 
+@pytest.mark.parametrize(
+    ("name", "gigabytes", "expected"),
+    [
+        # Ollama leaves graphics inside the processor alone, however much memory the firmware
+        # reserved for them (0.40: "dropping integrated GPU").
+        ("AMD Radeon(TM) Graphics", 4, Hardware(gpu="AMD Radeon(TM) Graphics")),
+        ("AMD Radeon 780M Graphics", 8, Hardware(gpu="AMD Radeon 780M Graphics")),
+        ("AMD Radeon(TM) RX Vega 11 Graphics", 2, None),
+        ("AMD Radeon(TM) R7 Graphics", 2, None),
+        ("Intel(R) Arc(TM) Graphics", 0, None),
+        ("Intel(R) Arc(TM) 140V GPU (16GB)", 8, None),
+        ("Intel(R) Arc(TM) B390 GPU", 8, None),
+        ("Qualcomm(R) Adreno(TM) X1-85 GPU", 0, None),
+        # Except this one, which is the fast part of its computer.
+        ("AMD Radeon(TM) 8060S Graphics", 96, True),
+        ("Intel(R) Arc(TM) B580 Graphics", 12, True),
+        ("Intel(R) Arc(TM) A770 Graphics", 16, True),
+        ("AMD Radeon RX Vega 64", 8, True),
+        ("AMD Radeon (TM) R9 390 Series", 8, True),
+        ("AMD Radeon RX 7600M XT", 8, True),
+        # A card whose driver didn't write its memory down isn't "no card".
+        ("AMD Radeon RX 7800 XT", 0, Hardware(gpu="AMD Radeon RX 7800 XT", unread=True)),
+        (
+            "Radeon (TM) RX 480 Graphics",
+            0,
+            Hardware(gpu="Radeon (TM) RX 480 Graphics", unread=True),
+        ),
+        ("NVIDIA GeForce RTX 4070", 0, Hardware(gpu="NVIDIA GeForce RTX 4070", unread=True)),
+    ],
+)
+def test_graphics_inside_the_processor_are_not_a_card(name, gigabytes, expected) -> None:
+    if expected is True:
+        expected = Hardware(gpu=name, vram=gigabytes * GB)
+    expected = expected or Hardware(gpu=name)
+    assert hardware.adapters([(name, gigabytes * GB)]) == expected
+
+
 def test_detection_never_raises(monkeypatch) -> None:
     def boom(*args, **kwargs):
         raise OSError("no such thing")
@@ -80,28 +147,181 @@ def test_detection_never_raises(monkeypatch) -> None:
 
 # -- will it run --------------------------------------------------------------------------------
 
+OWNER = Hardware(ram=63 * GB, gpu="NVIDIA GeForce RTX 5080", vram=int(15.9 * GB))
+LAPTOP_16 = Hardware(ram=int(15.7 * GB), gpu="Intel(R) Iris(R) Xe Graphics")
+AMD_PC = Hardware(ram=32 * GB, gpu="AMD Radeon RX 7800 XT", vram=16 * GB)
+MAC_64 = Hardware(ram=64 * GB, gpu="Apple M4 Max", unified=True)
+TWO_CARDS = Hardware(ram=64 * GB, gpu="2 × NVIDIA GeForce RTX 3090", vram=48 * GB, cards=2)
+UNREAD = Hardware(ram=32 * GB, gpu="AMD Radeon RX 7800 XT", unread=True)
 
-def test_a_graphics_card_decides_what_runs_well() -> None:
-    assert hardware.fit(GAMING_PC, int(5.2 * GB)) == "good"  # an 8B model on 12 GB
-    assert hardware.fit(GAMING_PC, 14 * GB) == "slow"  # spills into the 32 GB of system memory
-    assert hardware.fit(GAMING_PC, 40 * GB) == "no"
+COMPUTERS = {
+    "owner": OWNER,
+    "gaming": GAMING_PC,
+    "laptop16": LAPTOP_16,
+    "laptop8": OFFICE_LAPTOP,
+    "mac16": MACBOOK,
+    "mac64": MAC_64,
+    "two cards": TWO_CARDS,
+    "amd": AMD_PC,
+    "unread": UNREAD,
+    "unknown": UNKNOWN,
+}
+
+# The kinds of model there are, by what Hugging Face or Ollama says about them.
+QWEN4 = {"name": "unsloth/Qwen4-35B-A3B-GGUF", "architecture": "qwen4exp"}
+GEMMA_31B = {"name": "unsloth/gemma-4-31B-it-GGUF", "architecture": "gemma4"}
+QWEN3 = {"name": "Qwen/Qwen3-14B-GGUF", "architecture": "qwen3"}
+QWEN35 = {"name": "qwen3.5:9b", "architecture": "qwen35"}
+LLAMA = {"name": "bartowski/Llama-3.3-70B-Instruct-GGUF", "architecture": "llama"}
+GPT_OSS = {"name": "gpt-oss:20b", "architecture": "gptoss"}
+DEEPSEEK = {"name": "unsloth/DeepSeek-V4.1-Flash-GGUF", "architecture": "deepseek41"}
+KINDS = (QWEN4, GEMMA_31B, QWEN3, QWEN35, LLAMA, GPT_OSS, DEEPSEEK, {})
 
 
-def test_without_a_graphics_card_only_small_models_run_well() -> None:
-    assert hardware.fit(OFFICE_LAPTOP, 1 * GB) == "good"
-    assert hardware.fit(OFFICE_LAPTOP, int(2.5 * GB)) == "slow"
-    assert hardware.fit(OFFICE_LAPTOP, int(5.2 * GB)) == "no"
+def _gb(size: float) -> int:
+    return int(size * 1e9)  # as file sizes are counted
 
 
-def test_apple_silicon_shares_its_memory_with_the_model() -> None:
-    assert hardware.fit(MACBOOK, int(5.2 * GB)) == "good"
-    assert hardware.fit(MACBOOK, 20 * GB) == "no"
+@pytest.mark.parametrize(
+    ("computer", "model", "size", "expected"),
+    [
+        # Mete's PC. The labels of one repository contradicted each other (M5): 26.8 to 48.6 GB
+        # "Runs slowly", 55.9 GB "Should run", 105 GB "Might run".
+        ("owner", QWEN4, 26.8, "good"),
+        ("owner", QWEN4, 48.6, "good"),
+        ("owner", QWEN4, 55.9, "slow"),
+        ("owner", QWEN4, 105, "no"),
+        ("owner", DEEPSEEK, 217, "no"),
+        # "Runs well" for 20 GB that all have to work for every word, on a 16 GB card (M6).
+        ("owner", GEMMA_31B, 20.2, "slow"),
+        ("owner", QWEN3, 9.3, "good"),
+        ("owner", LLAMA, 42.5, "slow"),
+        ("owner", LLAMA, 75, "no"),
+        ("owner", GPT_OSS, 13.8, "good"),
+        ("gaming", QWEN35, 6.6, "good"),
+        ("gaming", QWEN3, 9.3, "slow"),
+        ("gaming", GPT_OSS, 13.8, "good"),
+        ("amd", QWEN3, 9.3, "good"),
+        ("amd", GEMMA_31B, 20.2, "slow"),
+        # No card: only what is small, or uses a small part of itself, answers quickly.
+        ("laptop16", QWEN35, 3.4, "good"),
+        ("laptop16", QWEN35, 6.6, "slow"),
+        ("laptop16", QWEN3, 5.2, "slow"),
+        ("laptop16", GPT_OSS, 13.8, "no"),
+        ("laptop8", QWEN35, 2.7, "good"),
+        ("laptop8", QWEN35, 3.4, "slow"),
+        ("laptop8", QWEN35, 6.6, "no"),
+        # Apple silicon shares its memory with the graphics.
+        ("mac16", QWEN35, 6.6, "good"),
+        ("mac16", GPT_OSS, 13.8, "no"),
+        ("mac64", QWEN4, 36, "good"),
+        ("mac64", LLAMA, 42.5, "slow"),
+        # Ollama spreads a model over all cards.
+        ("two cards", QWEN3, 20, "good"),
+        ("two cards", LLAMA, 75, "slow"),
+        # A card is there, but its memory couldn't be read: only what doesn't depend on it is said.
+        ("unread", QWEN35, 3.4, "good"),
+        ("unread", QWEN3, 9.3, "unknown"),
+        ("unread", LLAMA, 75, "no"),
+        ("unknown", QWEN35, 3.4, "unknown"),
+        ("unknown", LLAMA, 400, "unknown"),
+    ],
+)
+def test_the_label_is_true_for_this_kind_of_model(computer, model, size, expected) -> None:
+    verdict = hardware.verdict(COMPUTERS[computer], _gb(size), **model)
+    assert verdict["fit"] == expected, verdict["fit_note"]
+    # One plain sentence says why, and it isn't about a card nobody has.
+    assert len(verdict["fit_note"]) > 20 and not verdict["fit_note"].endswith(".")
+    if not COMPUTERS[computer].vram and computer != "unread":
+        assert "your graphics card" not in verdict["fit_note"]
+
+
+def test_a_bigger_file_never_has_the_better_label() -> None:
+    order = {"good": 0, "slow": 1, "unknown": 1.5, "no": 2}
+    for (label, hw), model in itertools.product(COMPUTERS.items(), KINDS):
+        for context in (2048, 32768, 262144):
+            sizes = [int(0.05e9 * 1.07**n) for n in range(140)]
+            fits = [hardware.fit(hw, s, context=context, **model) for s in sizes]
+            assert fits == sorted(fits, key=order.__getitem__), (label, model, context)
+
+
+def test_more_memory_or_a_card_never_makes_a_computer_look_worse() -> None:
+    order = {"good": 0, "slow": 1, "no": 2}
+    for model, tenths in itertools.product(KINDS, range(3, 1200, 7)):
+        size = _gb(tenths / 10)
+        for ram in (8, 16, 32, 64):
+            seen = [
+                hardware.fit(Hardware(ram=ram * GB, vram=vram * GB, cards=cards), size, **model)
+                for vram, cards in ((0, 1), (2, 1), (4, 1), (8, 1), (16, 1), (24, 2), (48, 2))
+            ]
+            assert seen == sorted(seen, key=order.__getitem__, reverse=True), (model, size, ram)
+            more = hardware.fit(Hardware(ram=2 * ram * GB), size, **model)
+            assert order[more] <= order[seen[0]]
+
+
+def test_the_conversation_counts_at_the_size_the_app_asks_for() -> None:
+    # Ollama sets the whole context aside when it loads a model: Qwen3 0.6B, a file of 0.4 GB,
+    # takes 0.7 GB with 2K tokens and 4.3 GB with 32K (0.40.25).
+    small = {"name": "Qwen/Qwen3-0.6B-GGUF", "architecture": "qwen3"}
+    assert hardware.needed(_gb(0.4), context=2048, **small) < _gb(1.1)
+    assert _gb(3.8) < hardware.needed(_gb(0.4), context=32768, **small) < _gb(4.8)
+    llama = {"name": "llama3.2:3b", "architecture": "llama"}
+    assert hardware.fit(OFFICE_LAPTOP, _gb(2.0), context=8192, **llama) == "good"
+    verdict = hardware.verdict(OFFICE_LAPTOP, _gb(2.0), context=32768, **llama)
+    # A 2 GB file on 8 GB: "too big" alone would be a riddle.
+    assert verdict["fit"] == "no" and "context length of 32K" in verdict["fit_note"]
+    card = hardware.verdict(Hardware(ram=32 * GB, gpu="Card", vram=8 * GB), _gb(5.2), **QWEN3)
+    assert card["fit"] == "slow" and "context length of 32K" in card["fit_note"]
+    # A model that can't take that much doesn't get it.
+    assert hardware.fit(OFFICE_LAPTOP, _gb(2.0), context=32768, longest=8192, **llama) == "good"
+    assert hardware.DEFAULT_CONTEXT == tuning.AUTO_CONTEXT
+
+
+def test_the_note_says_why() -> None:
+    def note(hw, size, model):
+        return hardware.verdict(hw, _gb(size), **model)["fit_note"]
+
+    assert note(OWNER, 9.3, QWEN3) == "Fits your graphics card"
+    assert note(TWO_CARDS, 9.3, QWEN3) == "Fits your graphics cards"
+    assert note(MACBOOK, 4.9, QWEN35) == "Fits this computer's memory"
+    assert "only a small part of it works at a time" in note(OWNER, 36, QWEN4)
+    assert note(OWNER, 20.2, GEMMA_31B) == (
+        "Bigger than your graphics card, so part of it runs from memory and replies are slow"
+    )
+    assert note(OWNER, 217, DEEPSEEK).startswith("Needs about 2")
+    assert "63 GB of memory and 16 GB on the graphics card" in note(OWNER, 217, DEEPSEEK)
+    assert "8 GB of memory" in note(OFFICE_LAPTOP, 20, QWEN35)
+    assert "couldn't be read" in note(UNREAD, 9.3, QWEN3)
+    assert "couldn't be read" in note(UNKNOWN, 9.3, QWEN3)
+    assert note(OWNER, 0, QWEN3) == "Its size isn't known, so whether it fits isn't known"
+    # 6.6 GB is less than 8, so "bigger than your graphics card" would read as a mistake.
+    card = Hardware(ram=16 * GB, gpu="NVIDIA GeForce RTX 4060", vram=8 * GB)
+    assert note(card, 6.6, QWEN35).startswith("With a context length of 32K it needs about 8 GB")
+    assert note(card, 9.3, QWEN3).startswith("Bigger than your graphics card")
+
+
+def test_the_same_model_has_one_label_however_it_is_named() -> None:
+    # Ollama's lists have a name and a family, Hugging Face a repository and an architecture.
+    for hw, size in itertools.product(COMPUTERS.values(), (17, 24, 36, 50, 60)):
+        for names in (
+            (("qwen3.5:35b", "qwen35moe"), ("unsloth/Qwen3.5-35B-A3B-GGUF", "")),
+            (("gemma4:26b", "gemma4"), ("unsloth/gemma-4-26B-A4B-it-GGUF", "gemma4")),
+            (("gpt-oss:120b", "gptoss"), ("unsloth/gpt-oss-120b-GGUF", "gpt-oss")),
+            (("mixtral:8x7b", "llama"), ("TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF", "")),
+        ):
+            labels = {
+                hardware.fit(hw, _gb(size), name=name, architecture=arch) for name, arch in names
+            }
+            assert len(labels) == 1, (names, size, hw)
 
 
 def test_an_unreadable_machine_is_not_guessed_at() -> None:
     assert hardware.fit(UNKNOWN, 5 * GB) == "unknown"
     assert hardware.fit(GAMING_PC, 0) == "unknown"
     assert hardware.describe(UNKNOWN)["known"] is False
+    # What fits the card is known to run well, whatever else there is.
+    assert hardware.fit(Hardware(vram=16 * GB, gpu="Card"), 5 * GB) == "good"
+    assert hardware.fit(Hardware(vram=16 * GB, gpu="Card"), 40 * GB) == "unknown"
 
 
 def test_the_summary_says_what_was_found() -> None:
@@ -115,42 +335,159 @@ def test_the_summary_says_what_was_found() -> None:
     assert hardware.describe(OFFICE_LAPTOP)["facts"] == ["8 GB memory", "Intel(R) UHD Graphics"]
     # 15.7 GB of usable memory is a "16 GB" machine to the person who bought it.
     assert hardware.describe(Hardware(ram=int(15.7 * GB)))["facts"] == ["16 GB memory"]
+    assert hardware.describe(UNREAD)["facts"] == [
+        "32 GB memory",
+        "AMD Radeon RX 7800 XT",
+        "graphics memory unknown",
+    ]
+
+
+def test_the_sentence_on_the_first_tab_is_true_by_the_same_rule() -> None:
+    # "Models up to about 26.1 GB run well here" was half of the system memory, beside a card of 16.
+    for hw, context in itertools.product(COMPUTERS.values(), (8192, 32768)):
+        told = hardware.describe(hw, context)
+        for key, kind in (
+            ("comfortable", {}),
+            ("comfortable_mixture", {"name": "x-30B-A3B"}),
+        ):
+            size = told[key]
+            if size:
+                assert hardware.fit(hw, size, context=context, **kind) == "good"
+                assert hardware.fit(hw, int(size * 1.02), context=context, **kind) != "good"
+    assert _gb(8) < hardware.describe(OWNER)["comfortable"] < _gb(11)
+    assert _gb(45) < hardware.describe(OWNER)["comfortable_mixture"] < _gb(60)
+    assert "about 9" in hardware.describe(OWNER)["summary"]
+    assert hardware.describe(UNKNOWN)["summary"] == "This computer's memory couldn't be read"
+
+
+def test_models_on_another_computer_are_not_judged_by_this_one() -> None:
+    there = Hardware(elsewhere=True)
+    verdict = hardware.verdict(there, 5 * GB)
+    assert verdict["fit"] == "unknown" and "another computer" in verdict["fit_note"]
+    assert "another computer" in hardware.describe(there)["summary"]
 
 
 # -- what to recommend --------------------------------------------------------------------------
 
 
+BIG_CARD = Hardware(ram=64 * GB, gpu="NVIDIA GeForce RTX 4090", vram=24 * GB)
+MAC_128 = Hardware(ram=128 * GB, gpu="Apple M4 Max", unified=True)
+
+
+def _picks(hw: Hardware, have: Iterable[dict] = ()) -> dict[str, dict]:
+    picks = model_hub.recommend(hw, have=have)
+    assert len({p["role"] for p in picks}) == len({p["model"] for p in picks}) == len(picks)
+    return {p["role"]: p for p in picks}
+
+
+@pytest.mark.parametrize("hw", [h for h in COMPUTERS.values() if h.ram] + [BIG_CARD, MAC_128])
+def test_picks_are_models_this_machine_runs_well(hw: Hardware) -> None:
+    picks = _picks(hw)
+    assert next(iter(picks)) == "best"
+    assert all(p["fit"] == "good" and p["fit_note"] and p["why"] for p in picks.values())
+    # Nothing that can't hold a conversation or use the assistant's tools.
+    assert all("tools" in p["caps"] for p in picks.values())
+    if "alt" in picks:
+        # Another size of the same family is no second opinion.
+        maker, other = (re.match("[a-z]+", picks[r]["model"])[0] for r in ("best", "alt"))
+        assert maker != other
+
+
+def test_a_computer_too_small_for_any_model_is_offered_none() -> None:
+    assert model_hub.recommend(Hardware(ram=4 * GB)) == []
+
+
+def test_a_better_computer_is_offered_a_more_capable_model() -> None:
+    # It went by the number of parameters, and led with a dense 31B that ran at 3 words a second.
+    order = [model_hub._BEST.index(_picks(hw)["best"]["model"]) for hw in (OWNER, MACBOOK)]
+    assert order == sorted(order) and len(set(order)) == 2
+    assert _picks(OFFICE_LAPTOP)["best"]["size"] < 3e9
+
+
+def test_the_quicker_pick_is_quicker_than_the_best_one() -> None:
+    # The owner's best one works from memory as well, so what fits the graphics card is quicker.
+    best, fast = (_picks(OWNER)[role] for role in ("best", "fast"))
+    assert best["size"] > OWNER.vram > fast["size"]
+    assert fast["fit_note"] == "Fits your graphics card"
+    # Where the best one fits the card as well, only one that has much less to do is quicker.
+    best, fast = (_picks(BIG_CARD)[role] for role in ("best", "fast"))
+    assert best["fit_note"] == fast["fit_note"] == "Fits your graphics card"
+    assert "mixture" not in best["desc"] and "mixture" in fast["desc"]
+
+
+def test_a_better_model_that_takes_patience_is_not_the_first_suggestion() -> None:
+    picks = _picks(BIG_CARD)
+    # 58 GB, of which two thirds are read from memory: worth offering, not worth starting with.
+    assert picks["best"]["size"] < 24e9 < 40e9 < picks["big"]["size"]
+    assert "Loading it can take a minute or more" in picks["big"]["why"]
+    # With 128 GB for models it is the best one and nothing special.
+    apple = _picks(MAC_128)
+    assert apple["best"]["model"] == picks["big"]["model"] and "big" not in apple
+
+
+def test_a_model_for_code_is_offered_where_there_is_a_good_one() -> None:
+    assert _picks(OWNER)["code"]["desc"] and _picks(BIG_CARD)["code"]["desc"]
+    # The coding models for an 8 GB laptop are from 2024, and today's general ones beat them.
+    assert "code" not in _picks(OFFICE_LAPTOP)
+
+
 @pytest.mark.parametrize(
-    ("tag", "billions"),
-    [("8b", 8.0), ("270m", 0.27), ("1.7b", 1.7), ("e4b", 4.0), ("", 0.0), ("latest", 0.0)],
+    ("name", "model"),
+    [
+        ("qwen4:35b-a3b", ("qwen4", "35b")),
+        ("qwen4:35b-a3b-q4_K_M", ("qwen4", "35b")),
+        ("hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", ("qwen4", "35b")),
+        ("magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Q4/Qwen4-35B-A3B-Q4_K_M.gguf", ("qwen4", "35b")),
+        ("magnitude:local:Qwen4-35B-A3B-UD-Q4_K_M:ab12", ("qwen4", "35b")),
+        ("Qwen4 35B A3B", ("qwen4", "35b")),
+        ("hf.co/bartowski/google_gemma-4-31B-it-GGUF:Q4_K_M", ("gemma4", "31b")),
+        ("gemma4:31b-it-qat", ("gemma4", "31b")),
+        ("gemma4:latest", ("gemma4", "")),
+        ("nemotron-3.5-bolt:74b-a9b-iq2", ("nemotron35bolt", "74b")),
+        (
+            "magnitude:hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/x.gguf",
+            ("nemotron35bolt", "74b"),
+        ),
+        ("hf.co/unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF:Q4_K_M", ("devstralsmall2", "24b")),
+        # Another model, though it began as this one.
+        ("huihui_ai/qwen3.5-abliterated:9b", ("qwen35abliterated", "9b")),
+        ("gpt-oss:20b-cloud", ("gptosscloud", "20b")),
+        ("", ("", "")),
+    ],
 )
-def test_a_size_tag_is_read_as_a_parameter_count(tag: str, billions: float) -> None:
-    assert model_hub.tag_params(tag) == pytest.approx(billions * 1e9)
+def test_one_model_is_known_under_all_its_names(name: str, model: tuple[str, str]) -> None:
+    assert model_hub.identity(name) == model
 
 
-def test_picks_are_models_this_machine_runs_well() -> None:
-    picks = model_hub.recommend(GAMING_PC)
-    assert picks and picks[0]["role"] == "best"
-    assert all(p["fit"] == "good" for p in picks)
-    assert all(hardware.fit(GAMING_PC, p["size"]) == "good" for p in picks)
-    assert len({p["model"] for p in picks}) == len(picks)
-    # Nothing that can't hold a conversation.
-    assert not any("embed" in p["model"] for p in picks)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "qwen4:35b-a3b",
+        "qwen4:latest",
+        "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+        "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf",
+    ],
+)
+def test_a_model_that_is_here_already_is_not_suggested(name: str) -> None:
+    # The first tab offered the owner the 35 GB file he was chatting with, because the other
+    # engine would have run it as well.
+    assert _picks(OWNER)["best"]["family"] == "qwen4" and not _picks(OWNER)["best"]["have"]
+    picks = _picks(OWNER, [{"name": name, "size": 36_000_000_000}])
+    assert picks["best"]["have"] == name
+    assert not any(p["have"] for role, p in picks.items() if role != "best")
 
 
-def test_a_bigger_machine_is_offered_a_bigger_model() -> None:
-    small = model_hub.recommend(OFFICE_LAPTOP)[0]
-    large = model_hub.recommend(GAMING_PC)[0]
-    assert large["size"] > small["size"]
+def test_the_second_opinion_is_one_you_do_not_have() -> None:
+    first = _picks(OWNER)["alt"]["model"]
+    second = _picks(OWNER, [{"name": first}])["alt"]
+    assert second["model"] != first and not second["have"]
 
 
-def test_the_picks_cover_a_lighter_option_and_code() -> None:
-    roles = [p["role"] for p in model_hub.recommend(GAMING_PC)]
-    assert "fast" in roles and "code" in roles
-    best, fast = (
-        next(p for p in model_hub.recommend(GAMING_PC) if p["role"] == r) for r in ("best", "fast")
-    )
-    assert fast["size"] < best["size"]
+def test_a_changed_model_does_not_stand_in_for_the_real_one() -> None:
+    picks = _picks(OWNER, [{"name": "someone/qwen4-abliterated:35b", "size": 36 * GB}])
+    assert not any(p["have"] for p in picks.values())
+    # Nor does another size of the same family.
+    assert not _picks(OWNER, [{"name": "qwen3.5:4b", "size": 3 * GB}])["fast"]["have"]
 
 
 def test_an_unreadable_machine_still_gets_a_safe_start() -> None:
@@ -175,15 +512,68 @@ def test_the_quant_recommended_is_the_best_one_that_fits() -> None:
         {"quant": "Q8_0", "size": 8 * GB, "model": "hf.co/a/b:Q8_0"},
     ]
     info = {"repo": "a/b", "quants": quants, "recommended": "hf.co/a/b:Q4_K_M"}
-    on_gaming = model_hub.fit_quants(info, GAMING_PC)
+    on_gaming = model_hub.fit_quants(info, GAMING_PC, architecture="qwen35")
     assert on_gaming["recommended"] == "hf.co/a/b:Q4_K_M"
     assert [q["fit"] for q in on_gaming["quants"]] == ["good", "good", "good"]
-    on_laptop = model_hub.fit_quants(info, OFFICE_LAPTOP)
+    assert all(q["fit_note"] == "Fits your graphics card" for q in on_gaming["quants"])
+    on_laptop = model_hub.fit_quants(info, OFFICE_LAPTOP, architecture="qwen35")
     # Q4_K_M would not load in 8 GB without a graphics card, so the default moves down.
     assert on_laptop["recommended"] == "hf.co/a/b:Q2_K"
     assert [q["fit"] for q in on_laptop["quants"]] == ["good", "no", "no"]
     # The cached listing is shared between requests and must not be written to.
     assert "fit" not in quants[0] and info["recommended"] == "hf.co/a/b:Q4_K_M"
+
+
+def _recommended(hw: Hardware, sizes: dict[str, float], **model) -> str:
+    """The label of the file recommended among *sizes*, in GB."""
+    quants = [
+        {"quant": q, "label": q, "size": int(gb * 1e9), "model": f"hf.co/a/b:{q}"}
+        for q, gb in sizes.items()
+    ]
+    info = {"repo": "a/b", "quants": quants, "recommended": ""}
+    return model_hub.fit_quants(info, hw, **model)["recommended"].partition(":")[2]
+
+
+def test_nothing_is_recommended_when_nothing_fits() -> None:
+    # DeepSeek R1 on a laptop: the smallest file, 140 GB, had the "Recommended" on it.
+    sizes = {"UD-IQ1_S": 140, "Q4_K_M": 404}
+    for hw in (OWNER, OFFICE_LAPTOP, MACBOOK):
+        assert _recommended(hw, sizes, architecture="deepseek2") == ""
+    # Unknown stays unknown, and then the usual choice is as good as any.
+    assert _recommended(UNKNOWN, sizes, architecture="deepseek2") == "Q4_K_M"
+
+
+def test_two_bits_are_the_last_resort() -> None:
+    # Muse Glimmer 30B on the owner's 16 GB card: the 2-bit file led because it "runs well".
+    muse = {"UD-Q2_K_XL": 12.0, "UD-IQ3_XXS": 11.5, "UD-IQ3_S": 12.5, "UD-Q4_K_XL": 15.7}
+    assert _recommended(OWNER, muse, architecture="museglimmer") == "UD-IQ3_S"
+    # Nothing between: better a good answer that takes its time.
+    del muse["UD-IQ3_XXS"], muse["UD-IQ3_S"]
+    assert _recommended(OWNER, muse, architecture="museglimmer") == "UD-Q4_K_XL"
+    # And where only that fits, it is what this computer can do.
+    assert _recommended(OWNER, {"IQ2_XXS": 51, "Q4_K_M": 87}, architecture="moe") == "IQ2_XXS"
+    # Unless it is slow on top of it.
+    assert _recommended(OWNER, {"IQ2_XXS": 24, "Q4_K_M": 87}, architecture="llama") == ""
+
+
+@pytest.mark.parametrize(
+    ("sizes", "expected"),
+    [
+        # Four bits by any name before eight: twice the size, half the speed, hardly better.
+        ({"IQ4_NL": 5, "Q8_0": 9, "F16": 12}, "IQ4_NL"),
+        ({"MXFP4": 5, "Q8_0": 9}, "MXFP4"),
+        ({"Q8_0": 1, "F16": 2, "F32": 4}, "Q8_0"),
+        ({"Q3_K_M": 4, "Q5_K_M": 6}, "Q5_K_M"),
+        # Trained in one or two bits: the 16-bit file is the same model, unpacked.
+        ({"Q1_0": 1.2, "F16": 9}, "Q1_0"),
+        # The plain one, and not the build for one maker's cards, though that is larger.
+        ({"Q4_K_M-hip-optimized": 0.3, "Q4_K_M": 0.25}, "Q4_K_M"),
+        # And one that everything can read before one that only some programs can.
+        ({"NVFP4": 16.1, "IQ4_NL": 15.2, "Q8_0": 28}, "IQ4_NL"),
+    ],
+)
+def test_the_usual_file_is_the_recommended_one(sizes: dict[str, float], expected: str) -> None:
+    assert _recommended(TWO_CARDS, sizes, architecture="qwen35") == expected
 
 
 def test_a_quant_that_cannot_be_downloaded_is_never_the_recommendation() -> None:
@@ -201,7 +591,11 @@ def test_a_quant_that_cannot_be_downloaded_is_never_the_recommendation() -> None
     assert model_hub.fit_quants(info, MAC_32)["recommended"] == "hf.co/a/b:Q4_K_M"
     quants[1]["downloadable"] = False
     only_that = {"repo": "a/b", "quants": quants[1:], "recommended": "hf.co/a/b:Q4_K_M"}
-    assert model_hub.fit_quants(only_that, MAC_32)["recommended"] == ""
+    alone = model_hub.fit_quants(only_that, MAC_32)
+    assert alone["recommended"] == ""
+    # It said "Runs well" next to "Can't download".
+    assert alone["quants"][0]["fit"] == "unknown"
+    assert "Parts of it are missing" in alone["quants"][0]["fit_note"]
 
 
 def test_a_quant_that_cannot_be_downloaded_offers_no_button() -> None:
@@ -340,6 +734,46 @@ def test_library_sizes_say_whether_they_fit(gw) -> None:
     family = next(r for r in gw.library_search("llama3.1")["results"] if r["name"] == "llama3.1")
     assert family["fits"] == {"8b": "good", "70b": "no", "405b": "no"}
     assert family["best"] == "8b"
+    assert "32 GB of memory" in family["fit_notes"]["70b"]
+
+
+def test_every_page_gives_a_model_the_same_label(gw, monkeypatch) -> None:
+    for hw in COMPUTERS.values():
+        monkeypatch.setattr(hardware, "detect", lambda refresh=False, hw=hw: hw)
+        library = {
+            f"{family['name']}:{size}": (family["fits"][size], family["fit_notes"][size])
+            for family in gw.library_search("")["results"]
+            for size in family["sizes"]
+        }
+        for pick in gw.model_recommendations()["picks"]:
+            if pick["role"] != "big":
+                assert (pick["fit"], pick["fit_note"]) == library[pick["model"]]
+
+
+def test_a_shorter_context_lets_more_models_run_well(gw) -> None:
+    def best() -> str:
+        return next(r["best"] for r in gw.library_search("")["results"] if r["name"] == "qwen3")
+
+    gw.config["ollama"] = {"num_ctx": 32768}
+    long = best()
+    gw.config["ollama"] = {"num_ctx": 4096}
+    assert (long, best()) == ("30b", "30b")
+    fits = next(r["fits"] for r in gw.library_search("")["results"] if r["name"] == "qwen3")
+    assert fits["14b"] == "good"
+    gw.config["ollama"] = {"num_ctx": 32768}
+    fits = next(r["fits"] for r in gw.library_search("")["results"] if r["name"] == "qwen3")
+    assert fits["14b"] == "slow"
+
+
+def test_an_ollama_on_another_computer_is_not_judged_by_this_one(gw, monkeypatch) -> None:
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    gw.config["host"] = "http://192.168.1.20:11434"
+    monkeypatch.setattr(gw, "_models_here", lambda: [])
+    family = next(r for r in gw.library_search("llama3.1")["results"] if r["name"] == "llama3.1")
+    assert set(family["fits"].values()) == {"unknown"} and family["best"] == ""
+    told = gw.model_recommendations()
+    assert "another computer" in told["hardware"]["summary"]
+    assert {p["fit"] for p in told["picks"]} == {"unknown"}
 
 
 def test_the_browser_opens_on_recommendations() -> None:

@@ -79,7 +79,7 @@ def test_settings_apply_as_they_change_with_no_save_button() -> None:
 
 
 def test_appearance_is_kept_on_the_device_and_drives_tokens() -> None:
-    assert "localStorage.setItem('cagentic_prefs'" in _JS
+    assert "keepLook('cagentic_prefs'" in _JS
     for attribute in ("data-text", "data-width", "data-density", "data-codewrap", "data-motion"):
         assert f":root[{attribute}=" in _CSS
     assert ':root[data-width="wide"] { --content-w:' in _CSS
@@ -409,10 +409,11 @@ def test_every_tool_off_means_none_not_the_defaults(gw) -> None:
     assert not any(group["enabled"] for group in result["tool_groups"])
     prompt = gw.engine.messages[0]["content"]
     assert "**Files**" not in prompt and "WHAT YOU REMEMBER" not in prompt
-    assert "Tools you have" not in prompt and "Switched off right now: looking things up" in prompt
+    assert "Tools you have" not in prompt
+    assert "looking things up" in prompt.partition("Switched off right now:")[2]
     allowed, reason = can_use_tool("read_file", {"path": "a.txt"}, gw.agent.state)
     assert not allowed and "not in an enabled tool group" in reason
-    assert not gw.engine._learning_allowed()
+    assert not gw.engine.learning_allowed()
 
     chat = _save_chat("own engine")
     assert gw._session_actor(chat)["engine"].state.tool_groups == set()

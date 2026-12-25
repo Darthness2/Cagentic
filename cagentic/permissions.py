@@ -78,6 +78,8 @@ READ_ONLY: set[str] = {
     "note_get",
     "note_list",
     "note_search",
+    # Hands out the steps of a skill, a file read_file may read as well.
+    "skill",
     "reminder_list",
     "goal_list",
     "calendar_event_list",
@@ -732,6 +734,10 @@ def asks_every_time(name: str, args: dict, state: AppState) -> bool:
         return True
     if name == "config_set":
         return str(args.get("key") or "").strip() == "yolo"
+    if name in ("routine_create", "routine_update") and (args.get("web") or args.get("prompt")):
+        # What it does later, on the web, with nobody there. "Always allow" was given for another
+        # one, and an address written into the task would count as shown by the user.
+        return name == "routine_update" or bool(args.get("web"))
     path = args.get("path")
     if name in READ_ONLY or not isinstance(path, str) or not path:
         return False
@@ -1048,6 +1054,17 @@ _SECRET_ARG = re.compile(r"password|passwd|secret|token|api_?key", re.IGNORECASE
 _INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 
 
+def _in_words(name: str, args: dict) -> dict:
+    """The arguments the way a person can check them: "id: rc3e8f7b5" deletes which reminder?"""
+    from .tools import times_and_names
+
+    try:
+        return times_and_names(name, args)
+    except Exception:  # a store that can't be read must not keep the prompt from being asked
+        _log.debug("could not look up what %s is about", name, exc_info=True)
+        return args
+
+
 def describe_request(name: str, args: dict) -> str:
     """Everything the call would do, in full, for an approval prompt.
 
@@ -1061,7 +1078,7 @@ def describe_request(name: str, args: dict) -> str:
         text = str(args.get("plan") or "")
     else:
         lines = []
-        for key, value in args.items():
+        for key, value in _in_words(name, args).items():
             if value in (None, "", [], {}):
                 continue
             if _SECRET_ARG.search(str(key)):

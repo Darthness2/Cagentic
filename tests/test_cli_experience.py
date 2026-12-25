@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -172,6 +173,134 @@ def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, caps
     assert activated == ["qwen3.8:27b"]
     output = capsys.readouterr().out
     assert "switched to qwen3.8:27b" in output
+
+
+def test_the_terminal_can_correct_a_memory(tmp_path, monkeypatch, capsys):
+    """It could only forget one, or ask the model to put it right."""
+    from cagentic import memory
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    kept, _ = memory.remember("Sam lives in Izmir", source="noticed")
+    agent = Agent(_ModelClient(), "llama3.2:3b", tmp_path, stream=False)
+    monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
+    lines = (
+        f"/memory edit {kept.id} Sam lives in Berlin",
+        f"/memory edit {kept.id}",
+        f"/memory edit {kept.id} the password is kedi",
+        "/groups disable memory",
+        "/memory",
+        "/quit",
+    )
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
+
+    assert cli.repl(agent, {}) == 0
+    (fixed,) = memory.list_memories()
+    assert (fixed.id, fixed.text, fixed.source) == (kept.id, "Sam lives in Berlin", "told")
+    said = capsys.readouterr().out
+    assert "now: Sam lives in Berlin" in said and "/memory edit <id>" in said
+    assert "looks like a password" in said and "memory is switched off" in said
+
+
+def test_the_terminal_says_what_was_noticed_and_takes_back_what_was_kept(
+    tmp_path, monkeypatch, capsys
+):
+    """The app has a line with Undo and a notice; the terminal had neither."""
+    from cagentic import memory
+    from cagentic.tools import dispatch
+
+    agent = _agent(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
+    for text in ("Sam likes tea", "Sam likes black tea", "Sam lives in Izmir"):
+        ctx = agent.ctx
+        said = dispatch("memory", {"op": "remember", "text": text}, ctx)
+        agent.messages.append({"role": "tool", "content": said, "_undo": ctx.undo})
+
+    class _Away(_ScriptedPrompt):
+        def ask(self, prefix: str, default: str = "") -> str:
+            line = super().ask(prefix, default)
+            if line == "/cost":
+                memory.remember("Sam studies physics", source="noticed")  # nobody is typing
+            return line
+
+    lines = ("/cost", "/memory undo", "/memory undo", "/memory undo", "/memory undo", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _Away(*lines))
+    assert cli.repl(agent, {}) == 0
+    out = capsys.readouterr().out
+    assert out.count("noticed in your chats: Sam studies physics") == 1
+    steps = ["forgot: Sam lives in Izmir", "back to: Sam likes tea", "forgot: Sam likes tea"]
+    assert [out.index(step) for step in steps] == sorted(out.index(step) for step in steps)
+    assert "changed no memory or skill that can be taken back" in out
+    assert [m.text for m in memory.list_memories()] == ["Sam studies physics"]
+
+
+def test_memory_commands_change_nothing_in_a_dry_run(tmp_path, monkeypatch, capsys):
+    """`/memory forget` and `/memory clear` really deleted, whatever the start screen said."""
+    from cagentic import learn, memory
+
+    agent = _agent(tmp_path, monkeypatch)
+    kept, _ = memory.remember("Sam lives in Izmir")
+    agent.state.update(dry_run=True)
+    changes = (
+        f"/memory forget {kept.id}",
+        f"/memory edit {kept.id} Sam lives in Berlin",
+        "/memory clear --yes",
+        "/memory undo",
+        "/memory learn off",
+        "/learn off",
+    )
+    cfg: dict = {}
+    lines = (*changes, "/memory", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda **_: _ScriptedPrompt(*lines))
+    assert cli.repl(agent, cfg) == 0
+    out = capsys.readouterr().out
+    assert out.count("dry run: would execute") == len(changes)
+    assert f"{kept.id}  Sam lives in Izmir" in out  # looking is fine
+    assert [m.text for m in memory.list_memories()] == ["Sam lives in Izmir"] and learn.enabled(cfg)
+
+
+def test_the_terminal_offers_to_remember_only_when_it_can(tmp_path, monkeypatch, capsys):
+    from cagentic import memory
+    from cagentic.tools import active_groups
+
+    agent = _agent(tmp_path, monkeypatch)
+    cli._settle_in(agent)
+    assert "ask me to remember something" in capsys.readouterr().out
+    memory.remember("Sam lives in Izmir")
+    cli._settle_in(agent)
+    assert "I know 1 thing about you  (/memory)" in capsys.readouterr().out
+    agent.state.update(tool_groups=active_groups(None) - {"memory"})
+    cli._settle_in(agent)
+    out = capsys.readouterr().out
+    assert "remember" not in out and "I know" not in out
+
+
+def test_a_skill_loaded_by_hand_reaches_the_model(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    folder = tmp_path / ".cagentic" / "skills"
+    folder.mkdir(parents=True)
+    (folder / "review.md").write_text("description: how we review\n\nRead the tests first.\n")
+    agent = Agent(_ModelClient(), "llama3.2:3b", tmp_path, stream=False)
+    sent: list[list[dict]] = []
+
+    def chat(model, messages, **_kw):
+        sent.append(messages)
+        return {"role": "assistant", "content": "ok"}
+
+    monkeypatch.setattr(agent.engine.client, "chat", chat, raising=False)
+    saved: list[dict] = []
+    monkeypatch.setattr(cli.sessions, "save", lambda session, **_: saved.append(session))
+    monkeypatch.setattr(
+        cli, "Prompt", lambda: _ScriptedPrompt("/skill Review", "look at my change", "/quit")
+    )
+
+    assert cli.repl(agent, {}) == 0
+    assert "Read the tests first." in str(sent[0])
+    assert "Read the tests first." not in str(sent[0][0])  # not in the system prompt
+    assert "loaded 'Review'" in capsys.readouterr().out
+    # The chat is called after the question and shows only that.
+    messages = agent.engine.messages
+    assert cli.sessions.derive_title(messages) == "look at my change"
+    assert cli.sessions.spoken(messages) == [("user", "look at my change"), ("assistant", "ok")]
 
 
 def test_gateway_model_commands_use_the_same_numbered_selector(tmp_path, monkeypatch):
@@ -885,7 +1014,7 @@ def test_invalid_local_server_ports_return_clean_errors():
     gateway._server = None
     gateway.requested_port = 70000
     assert gateway.start() is False
-    assert gateway.error == "invalid gateway port 70000; expected 1-65535"
+    assert "70000" in gateway.error and "1 to 65535" in gateway.error
 
     browser = BrowserBridge(port=-1)
     assert browser.start() is False
@@ -924,7 +1053,7 @@ def test_malformed_nested_config_does_not_break_command_surfaces(tmp_path, monke
     }
     client = build_client(cfg, "ollama")
     assert client.host == "http://localhost:11434"
-    assert client.num_ctx == 8192
+    assert client.num_ctx == 32768  # automatic, as in a new install
     gateway = _gateway(tmp_path, monkeypatch, client=_CommandClient(), cfg=cfg)
     assert gateway.handle_cmd("diag")["ok"] is True
     assert gateway.handle_cmd("mcp") == {"ok": True, "text": "no MCP servers configured"}
@@ -1280,6 +1409,75 @@ def test_rules_are_saved_and_removed_from_the_terminal(tmp_path, monkeypatch, ca
     assert "usage:" not in capsys.readouterr().out
 
 
+_AGENTS_MD = "# Demo\n\nRun the tests:\n\n```\npytest -q\n```\n\nKeep functions short."
+
+
+@pytest.mark.parametrize(
+    "reply, written",
+    [
+        (_AGENTS_MD, _AGENTS_MD),
+        (f"Here is the file:\n\n```markdown\n{_AGENTS_MD}\n```\n\nAnything else?", _AGENTS_MD),
+        ("I can't see a project here.", None),
+    ],
+)
+def test_init_writes_the_document_and_nothing_else(tmp_path, monkeypatch, reply, written):
+    agent = _agent(tmp_path, monkeypatch)
+    monkeypatch.setattr(agent, "turn", lambda _line, typeahead=None: reply)
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/init", "/quit"))
+    assert cli.repl(agent, {}) == 0
+    target = tmp_path / "AGENTS.md"
+    assert (target.read_text(encoding="utf-8") if target.exists() else None) == (
+        written and written + "\n"
+    )
+
+
+def test_init_keeps_the_file_the_model_wrote_itself(tmp_path, monkeypatch, capsys):
+    # Asked for the contents, many models write the file with their tool and answer "Done.",
+    # and that sentence replaced what they had written.
+    agent = _agent(tmp_path, monkeypatch)
+    target = tmp_path / "AGENTS.md"
+
+    def turn(_line, typeahead=None):
+        target.write_text(_AGENTS_MD, encoding="utf-8")
+        return "I looked at the project.\nI wrote AGENTS.md.\nIt says how to run the tests."
+
+    monkeypatch.setattr(agent, "turn", turn)
+    lines = ("/init", "/init", "/diag", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
+    assert cli.repl(agent, {}) == 0
+    assert target.read_text(encoding="utf-8") == _AGENTS_MD
+    out = capsys.readouterr().out
+    assert "already exists" in out  # the second time
+    assert "instructions" in out and "AGENTS.md" in out.split("Diagnostics", 1)[1]
+
+
+def test_a_project_command_runs_as_what_was_typed(tmp_path, monkeypatch, capsys):
+    cmds = tmp_path / ".cagentic" / "commands"
+    cmds.mkdir(parents=True)
+    (cmds / "review.md").write_text("Review $ARGUMENTS.", encoding="utf-8")
+    (cmds / "later.md").write_text("description: not written yet\n", encoding="utf-8")
+    (cmds / "quit.md").write_text("Never mind.", encoding="utf-8")
+    agent = _agent(tmp_path, monkeypatch)
+    said = []
+    monkeypatch.setattr(agent, "turn", lambda line, typeahead=None: said.append(line) or "")
+    lines = ("/review src/x.py", "/later", "/retry", "/help", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
+    assert cli.repl(agent, {}) == 0
+    # The engine fills it in; /retry says the same again.
+    assert said == ["/review src/x.py", "/review src/x.py"]
+    out = capsys.readouterr().out
+    assert "/later is empty" in out
+    # It was listed as if it could be used, and /quit quit.
+    assert re.search(r"/quit +not available", out)
+
+
+def test_an_opened_chat_shows_what_was_typed_and_not_what_went_with_it(capsys):
+    page = {"role": "user", "content": "A web page.\n\nSum it up", "_display_content": "Sum it up"}
+    cli._replay_conversation([page, {"role": "assistant", "content": "It is short."}])
+    out = capsys.readouterr().out
+    assert "Sum it up" in out and "A web page." not in out
+
+
 def test_invalid_set_value_does_not_mutate_or_save_config(tmp_path, monkeypatch):
     agent = _agent(tmp_path, monkeypatch)
     cfg = {"temperature": 0.4}
@@ -1414,12 +1612,16 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         assert cli.repl(agent, {}) == 0, name
 
 
-def test_terminal_command_aliases_have_safe_smoke_paths(tmp_path, monkeypatch):
+def test_terminal_command_aliases_have_safe_smoke_paths(tmp_path, monkeypatch, capsys):
     agent = _agent(tmp_path, monkeypatch)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli._reminders, "list_all", lambda **_kwargs: [])
-    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/reminders", "/quit"))
+    lines = ("/reminders", "/skills", "/learn", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
     assert cli.repl(agent, {}) == 0
+    # "Did you mean /clear?" was the answer to /learn, and that empties the chat.
+    out = capsys.readouterr().out
+    assert "learning from chats is on" in out and "unknown command" not in out
 
 
 def test_exit_command_is_removed_and_quit_is_the_only_leave_command(tmp_path, monkeypatch, capsys):

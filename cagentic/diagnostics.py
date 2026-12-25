@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
+import sqlite3
 from pathlib import Path
 
-from . import command_utils, config, sessions
+from . import __version__, command_utils, config, sessions, storage
 from .providers import build_client, context_window_for, parse_model
-from .storage import database_path
 
 # How much of the window the uncompactable floor may take before this is a finding rather than a
 # note. The chat still works above it (the engine always leaves it a fifth of the window), but with
 # less than half left its older messages are summarised all the time.
 _FLOOR_LIMIT = 0.5
+
+
+def about() -> str:
+    """What a report of a problem has to say first."""
+    system = platform.platform(aliased=True, terse=True)
+    return f"{__version__} on {system}, Python {platform.python_version()}"
 
 
 def run(cfg: dict) -> dict:
@@ -22,6 +29,7 @@ def run(cfg: dict) -> dict:
     def add(name: str, ok: bool, detail: str) -> None:
         checks.append({"name": name, "ok": ok, "detail": detail})
 
+    add("version", True, about())
     cfg_dir = config.config_dir()
     try:
         cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -91,8 +99,15 @@ def run(cfg: dict) -> dict:
 
     roots = os.environ.get("CAGENTIC_WORKSPACE_ROOTS") or str(Path.cwd())
     add("workspace_roots", True, roots)
-    add("sqlite", True, str(database_path()))
-    add("sessions", True, f"{len(sessions.list_all())} saved")
+    try:
+        saved = len(sessions.list_all())
+        # Asked after the reading, which is what finds the damage. It said all was well while the
+        # database was being put together again from a backup.
+        trouble = storage.problem()
+        add("sqlite", not trouble, trouble or str(storage.database_path()))
+        add("sessions", True, f"{saved} saved")
+    except (OSError, sqlite3.Error) as exc:
+        add("sqlite", False, str(exc))
     add("git", shutil.which("git") is not None, shutil.which("git") or "not installed")
     raw_browser = cfg.get("browser")
     browser = raw_browser if isinstance(raw_browser, dict) else {}
