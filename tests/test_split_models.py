@@ -416,7 +416,7 @@ def test_two_cagentics_do_not_write_the_same_file(hub, monkeypatch, tmp_path):
     ollama = _Ollama()
     manager = _manager(ollama)
     elsewhere = [True]
-    monkeypatch.setattr(manager._records, "elsewhere", lambda _key: bool(elsewhere))
+    monkeypatch.setattr(manager._records, "elsewhere", lambda _key, **_kw: bool(elsewhere))
     manager.start(MODEL)
     _until(lambda: "Another Cagentic" in manager.list()[0]["status"])
     assert manager.list()[0]["waiting"] and not hub.ranges and not _waiting(tmp_path)

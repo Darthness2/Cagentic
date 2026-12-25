@@ -12,7 +12,8 @@ Ollama has no call for this, so the files are deleted from its folder directly, 
     a download cut off by quitting or a power cut is cleared at the next start. Files that
     were complete before it began were someone else's and are never touched.
   * **Only while nobody is writing them.** The same model may be downloading from a terminal
-    too; Ollama then shares one set of files, and they keep changing.
+    too; Ollama then shares one set of files, and they keep changing. (Another Cagentic's
+    download may be waiting for the internet, so nothing moves. `pull_records` tells.)
   * **Never a file an installed model uses.** Models share files.
 
 Only for an Ollama on this computer. Files that can't be deleted yet (Windows refuses while
@@ -158,8 +159,9 @@ class Unfinished:
     def remove(self, in_use: Callable[[str], bool] = lambda digest: False) -> bool:
         """Delete what the download brought in; whether nothing of it is left.
 
-        Files that changed since `settle` are left. *in_use* says whether another running
-        download needs a file.
+        If a file has changed since `settle`, somebody goes on with it, such as `ollama pull` in a
+        terminal, and the finished ones are left as well: they aren't fetched again. *in_use* says
+        whether another running download needs a file.
         """
         from . import split_models
 
@@ -169,6 +171,9 @@ class Unfinished:
         mine = {d for d in self.ours if not in_use(d)}
         for folder in self.folders if mine else ():
             if not folder.is_dir():  # its drive may only be unplugged
+                gone = False
+                continue
+            if any(self._quiet.get(path) != t for path, t in _stamps(folder, mine).items()):
                 gone = False
                 continue
             for digest in mine:

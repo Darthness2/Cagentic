@@ -160,17 +160,29 @@ class Records:
                 _lives(path.name)
         return found
 
-    def elsewhere(self, key: str) -> bool:
-        """Whether another process that is still running is downloading the model."""
+    def elsewhere(self, key: str, sooner: bool = False) -> bool:
+        """Whether another process that is still running is downloading the model.
+
+        With *sooner* only one that began before this one counts: of two that would be in each
+        other's way, the later one waits.
+        """
         if not self._closes:
             return False
         with self._harmless(f"look who downloads {key}"):
             mine = _signs.get(config_dir())
+            own = Path(mine.name).name if mine is not None else ""
+            began: tuple[float, str] | None = None
+            others = []
             for record in storage.list_values(self._table):
                 if not isinstance(record, dict) or not record.get("sign"):
                     continue
-                name = str(record["sign"])
-                if str(record.get("id")) == f"{key} {name}" and _lives(name):
-                    if mine is None or Path(mine.name).name != name:
-                        return True
+                sign = str(record["sign"])
+                if record.get("id") != f"{key} {sign}":
+                    continue
+                since = (float(record.get("started") or 0), sign)
+                if sign == own:
+                    began = since
+                elif _lives(sign):
+                    others.append(since)
+            return any(not sooner or began is None or since < began for since in others)
         return False

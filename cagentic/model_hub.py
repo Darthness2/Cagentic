@@ -1264,6 +1264,7 @@ class _Run:
         self.removed = False  # something of it had arrived, and was deleted again
         self.cut_off = False  # nobody stopped it: Cagentic is closing
         self.resumed = False  # and this one sees it through after the next start
+        self.shared = False  # another Cagentic was seen downloading it too
         self.up_to_date = False  # it is installed, and nothing has to be fetched
         self.over = False
         self.thread: threading.Thread | None = None
@@ -1826,6 +1827,9 @@ class PullManager:
         elif run.had is False and self._was_installed(self._client_factory(), run.model):
             # The last byte and the Cancel crossed, and Ollama went on to install it.
             self._take_back(run)
+        elif self._records.elsewhere(run.key):
+            other = "Another Cagentic, such as one in a terminal, is still downloading it."
+            self._say(run, f"Cancelled here. {other}")
         else:
             self._say(run, "Cancelled. Nothing was kept." if gone else "Cancelled")
 
@@ -1835,8 +1839,9 @@ class PullManager:
             with self._files:  # held, so that a new download of it waits and starts clean
                 if not self._owns(run):
                     return  # wanted again
-                if run.had is not False:
+                if run.had is not False or run.shared or self._records.elsewhere(run.key):
                     # An update of a model that was here before: that one isn't half of anything.
+                    # And one that another Cagentic was asked for as well isn't ours to delete.
                     self._forget(run)
                     said = "Ready to use. It had already finished when you cancelled."
                     self._say(run, said, state="done")
@@ -1891,6 +1896,12 @@ class PullManager:
         tracked = self._tracked.get(run.key)
         if tracked is None or not self._owns(run):
             return None  # nothing noted, or a newer download of it took the files over
+        if self._records.elsewhere(run.key):
+            # Ollama has one set of files for both, so they and their notes are that one's now.
+            with self._files:
+                if self._owns(run):
+                    self._tracked.pop(run.key, None)
+            return None
         tracked.settle()  # takes seconds, so nobody else is made to wait for it
         with self._files:
             if not self._owns(run):
@@ -1957,7 +1968,7 @@ class PullManager:
                 )
                 if record.get("removed"):
                     entry["error"] += " What had arrived was removed, so a retry starts over."
-                elif pull_cleanup.is_noted(model):
+                elif pull_cleanup.is_noted(model) and not self._records.elsewhere(run.key):
                     entry["error"] += " What had arrived is being removed."
             with self._lock:
                 if run.key in self._pulls:
@@ -2113,7 +2124,8 @@ class PullManager:
             if run.had:
                 self._records.add(run.key, had=True)
         parts, stream = self._in_parts(run), None
-        if parts is not None and self._records.elsewhere(run.key):
+        run.shared = run.shared or self._records.elsewhere(run.key)
+        if parts is not None and self._records.elsewhere(run.key, sooner=True):
             # Ollama lets two of its clients share a download. Two of us would write one file.
             raise _Elsewhere("another Cagentic is downloading it")
         if parts is None:
