@@ -3165,7 +3165,9 @@ async function api(path,body){
   let r;
   try{
     r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
-  }catch(error){
+  }catch(e){
+    // The browser's own words are "Failed to fetch".
+    const error=new Error('Cagentic isn\u2019t answering. If the app was closed, open it again.');
     error.isNetworkError=true;
     throw error;
   }
@@ -3178,6 +3180,13 @@ async function api(path,body){
     error.status=r.status; throw error;
   }
   return data;
+}
+// For what the person asked for and didn't get. A request the gateway turned down proves that it is
+// there, so only one without any answer makes it "unavailable".
+function noteFailure(what,e){
+  setConnectionState(e&&e.isNetworkError?'offline':'online');
+  const why=String((e&&e.message)||'Try again.').trim();
+  addNote(what+' '+why.charAt(0).toUpperCase()+why.slice(1)+(/[.!?]$/.test(why)?'':'.'),true);
 }
 function requireCurrent(result){
   const current=result&&result.current;
@@ -3268,14 +3277,14 @@ async function loadChat(id){
   try{
     const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
-  }catch(e){ setConnectionState('offline'); addNote('That chat could not be opened. Try again.',true); }
+  }catch(e){ noteFailure('That chat could not be opened.',e); }
 }
 async function deleteChat(id){
   if(!state.bootReady) return;
   try{
     const r=await api('/api/chats/delete',{id}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects; setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
-  }catch(e){ setConnectionState('offline'); addNote('The chat could not be deleted. Try again.',true); }
+  }catch(e){ noteFailure('The chat could not be deleted.',e); }
 }
 async function refreshChats(){
   const since=mm.changes;

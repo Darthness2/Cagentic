@@ -231,6 +231,9 @@ def ollama_address(typed: str) -> str:
     return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
 
 
+_CHAT_BUSY = (
+    "It is still being answered in another window. Stop it there, or wait until it is done."
+)
 RESPONSE_STYLES = ("default", "concise", "detailed")
 _RESPONSE_STYLE_PROMPTS = {
     "concise": (
@@ -1510,10 +1513,10 @@ class Gateway:
         with self._actors_lock:
             actor = self._actors.get(chat_id)
             if actor is not None and actor["lock"].locked():
-                return {"error": "chat is busy in another request"}
+                return {"error": _CHAT_BUSY}
         data = sessions.load(chat_id)
         if not data:
-            return {"error": f"chat {chat_id} not found"}
+            return {"error": "It isn't there any more. Was it deleted in another window?"}
         if data.get("project") is not None:
             try:
                 data["project"] = self.validate_project(data["project"])
@@ -1550,7 +1553,7 @@ class Gateway:
             with self._actors_lock:
                 actor = self._actors.get(chat_id)
                 if actor is not None and actor["lock"].locked():
-                    return {"error": "chat is busy in another request"}
+                    return {"error": _CHAT_BUSY}
                 self._actors.pop(chat_id, None)
             sessions.delete(chat_id)
             # Remove from any project

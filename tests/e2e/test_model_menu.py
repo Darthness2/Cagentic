@@ -297,6 +297,23 @@ def test_the_settings_choose_a_model_like_the_menu_does(gw, pg, monkeypatch) -> 
     expect(pg.locator("#msName")).to_have_text("llama3.2:3b")
 
 
+def test_a_chat_that_cant_be_opened_says_why(gw, pg, monkeypatch) -> None:
+    # Any reason ended in "Gateway unavailable", a red dot and "Try again", also where the
+    # gateway had just answered and trying again couldn't help.
+    monkeypatch.setattr(gw, "load_chat", lambda _id: {"error": "Add an OpenAI key first."})
+    pg.evaluate("loadChat('abc')")
+    expect(pg.locator("#log")).to_contain_text("could not be opened. Add an OpenAI key first.")
+    expect(pg.locator("#gatewayStatusText")).to_have_text("Local gateway ready")
+
+    pg.route("**/api/chats/**", lambda route: route.abort())
+    for action in ("loadChat('abc')", "deleteChat('abc')"):
+        pg.evaluate(action)
+        expect(pg.locator("#gatewayStatusText")).to_have_text("Gateway unavailable")
+        assert "Failed to fetch" not in pg.inner_text("#log")
+        pg.evaluate("refreshChats()")
+        expect(pg.locator("#gatewayStatusText")).to_have_text("Local gateway ready")
+
+
 # -- the menu stays put under somebody's hands -------------------------------------------------
 
 
