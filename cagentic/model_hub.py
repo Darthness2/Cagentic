@@ -23,9 +23,12 @@ it must find the progress where it was.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
+from collections import Counter
+from functools import cache
 from typing import Any, Callable
 
 import requests
@@ -346,19 +349,6 @@ def _quant_rank(quant: str) -> int:
         return len(_PREFERRED_QUANTS)
 
 
-def _bits(quant: str) -> float:
-    """Rough bits per weight, only used to order the list small → large."""
-    q = quant.replace("UD-", "")
-    if q in ("F32",):
-        return 32
-    if q in ("F16", "BF16", "FP16"):
-        return 16
-    if q.startswith("MXFP4"):
-        return 4.25
-    m = re.match(r"I?Q(\d)", q) or re.match(r"TQ(\d)", q)
-    return float(m.group(1)) if m else 99
-
-
 # Files a repo ships beside the model that are not a model to chat with: draft heads
 # for speculative decoding (unsloth's MTP/ folder, `mtp-…`, `dflash-…`, `draft-…`).
 # unsloth/Qwen4-35B-A3B-GGUF (Dec 2026) had a 240 MB `MTP/dflash-…-Q4_K_M.gguf`
@@ -372,19 +362,36 @@ def _is_helper_file(path: str) -> bool:
     return any(d in _HELPER_DIRS for d in parts[:-1]) or parts[-1].startswith(_HELPER_PREFIXES)
 
 
-def _hf_tag(repo: str, group: dict) -> str:
-    """The Ollama name that pulls this group's file ('' when none can)."""
-    quant = group["quant"]
-    if quant and (quant in _HF_TAG_QUANTS or quant.startswith("UD-")):
-        return f"hf.co/{repo}:{quant}"
-    path = group["files"][0]
-    # One file at the top of the repo: its filename is a tag Hugging Face resolves exactly.
-    if not group["split"] and "/" not in path and _OLLAMA_TAG_RX.match(path):
-        return f"hf.co/{repo}:{path}"
-    # Several files are registered by Cagentic itself, so any name Ollama accepts will do.
-    if group["split"] and not quant and _OLLAMA_TAG_RX.match(group["label"]):
-        return f"hf.co/{repo}:{group['label']}"
-    return f"hf.co/{repo}:{quant}" if quant else ""
+def _stem(path: str) -> str:
+    """A file's name without its folder, its part number and `.gguf`."""
+    name = _SHARD_RX.sub("", path.rsplit("/", 1)[-1])
+    return re.sub(r"\.gguf$", "", name, flags=re.IGNORECASE)
+
+
+def _is_mtp(path: str) -> bool:
+    return "mtp" in re.split(r"[^a-z0-9]+", _stem(path).lower())
+
+
+def _tag_target(tag: str, paths: list[str]) -> str:
+    """Which of a repository's *paths* Hugging Face hands to Ollama for a quantization tag.
+
+    Asked of the real endpoint for every file of 124 repositories (Dec 2026): it takes the
+    first file, in path order, whose name *ends* in the tag, whatever its folder or case. So
+    "F16" gets a BF16 file where there are both. If the first one is a part of a split model it
+    refuses, though the same model may be there whole. Names with "mtp" in them are only
+    considered when there is nothing else.
+    """
+    paths = [p for p in paths if not _is_mtp(p)] or paths
+    ending = [p for p in sorted(paths) if _stem(p).lower().endswith(tag.lower())]
+    return ending[0] if ending and not _SHARD_RX.search(ending[0]) else ""
+
+
+def _hf_tag(quant: str, path: str, target: Callable[[str], str]) -> str:
+    """The tag that makes Ollama download *path*; "" if none does. *target* is `_tag_target`."""
+    if (quant in _HF_TAG_QUANTS or quant.startswith("UD-")) and target(quant) == path:
+        return quant
+    # At the top of a repository the whole filename is a tag too, and always that file's.
+    return path if "/" not in path and _OLLAMA_TAG_RX.match(path) else ""
 
 
 def architecture(model: str) -> str:
@@ -417,6 +424,78 @@ def _is_complete_set(paths: list[str]) -> bool:
     )
 
 
+def _models(files: list[dict]) -> list[dict]:
+    """One entry per model among a repository's *files*, the parts of a split one together.
+
+    The quantization alone doesn't say which files belong together: a repository can hold two
+    builds of one size, several models, or the same model both whole and in parts.
+    """
+    whole: dict[str, dict] = {}
+    split: dict[str, dict[str, dict]] = {}
+    for f in files:
+        shard = _SHARD_RX.search(f["path"])
+        name = _SHARD_RX.sub("", f["path"]).lower()
+        sets = split.setdefault(name, {}) if shard else whole
+        entry = sets.setdefault(
+            shard[2] if shard else name,
+            {"quant": quant_of(f["path"]), "size": 0, "files": []},
+        )
+        entry["size"] += f["size"]
+        entry["files"].append(f["path"])
+    for name, sets in split.items():
+        # The same model in one file is simpler to fetch. And of two sets with one name, the
+        # other is what a broken upload left behind ("…-00001-of-00006" beside seven parts).
+        if name not in whole:
+            whole[name] = max(
+                sets.values(), key=lambda s: (_is_complete_set(s["files"]), s["size"])
+            )
+    return list(whole.values())
+
+
+def _shared_start(names: list[str]) -> str:
+    """What all *names* begin with, up to the end of a word."""
+    start = os.path.commonprefix(names)
+    if all(n == start or n[len(start)] in "-_. " for n in names):
+        return start
+    return start[: max(start.rfind(c) for c in "-_ ") + 1]
+
+
+def _label(models: list[dict]) -> None:
+    """Give each of a repository's *models* a `label` that no other has.
+
+    Usually that is the quantization. Files that differ in more than that get the words that
+    tell them apart as well: "Q4_0" and "QAD-Q4_0", or "earth-Q4_K_M" and "fire-Q4_K_M".
+    """
+    names = []
+    for model in models:
+        stem, quant = _stem(model["files"][0]), model["quant"]
+        at = stem.upper().rfind(quant) if quant else -1
+        rest = stem if at < 0 else stem[:at].rstrip("-_. ") + stem[at + len(quant) :]
+        names.append((stem, at if at >= 0 else len(stem), rest.lower()))
+    rests = [rest for _, _, rest in names]
+    usual, count = Counter(rests).most_common(1)[0] if rests else ("", 0)
+    # One file with a name of its own doesn't make the others' labels longer.
+    if count * 4 < len(rests) * 3:
+        usual = _shared_start(rests)
+    for model, (stem, at, rest) in zip(models, names):
+        words = stem[min(at, len(_shared_start([rest, usual]))) :].lstrip("-_. ")
+        file = _SHARD_RX.sub("", model["files"][0].rsplit("/", 1)[-1])
+        model["label"] = (model["quant"] if rest == usual else words) or file
+    # The same words in two folders: the folder tells them apart, and if not, the whole path.
+    for widen in (_in_folder, lambda path, _: re.sub(r"\.gguf$", "", path, flags=re.IGNORECASE)):
+        taken = Counter(m["label"].lower() for m in models)
+        for model in models:
+            if taken[model["label"].lower()] > 1:
+                model["label"] = widen(_SHARD_RX.sub("", model["files"][0]), model["label"])
+
+
+def _in_folder(path: str, label: str) -> str:
+    folder = path.rpartition("/")[0].rpartition("/")[2]
+    if not folder or folder.lower().endswith(label.lower()):
+        return folder or label
+    return f"{folder}/{label}"
+
+
 def _pick_projector(files: list[dict]) -> dict | None:
     """The vision part to go with a model: F16 where there is a choice, as Ollama's own is."""
     order = ["F16", "BF16", "F32"]
@@ -442,7 +521,7 @@ def split_files(model: str) -> dict | None:
     repo = match[1]
     wanted = f"hf.co/{repo}:{match[2]}".lower()
     for group in hf_files(repo)["quants"]:
-        if group["model"].lower() == wanted and group["split"] and group["downloadable"]:
+        if group["model"].lower() == wanted and not group["direct"] and group["downloadable"]:
             break
     else:
         return None
@@ -480,7 +559,7 @@ def hf_files(repo: str) -> dict:
         tree = _hf_get(f"/models/{repo}/tree/main", {"recursive": "true"})
         if not isinstance(tree, list):
             raise HubError("Hugging Face returned an unexpected file list.")
-        groups: dict[str, dict] = {}
+        files: list[dict] = []
         projector = False
         for entry in tree:
             if not isinstance(entry, dict) or entry.get("type") != "file":
@@ -497,30 +576,32 @@ def hf_files(repo: str) -> dict:
                 continue
             raw_lfs = entry.get("lfs")
             lfs: dict = raw_lfs if isinstance(raw_lfs, dict) else {}
-            size = int(entry.get("size") or lfs.get("size") or 0)
-            quant = quant_of(path)
-            key = quant or _SHARD_RX.sub("", path.rsplit("/", 1)[-1])
-            group = groups.setdefault(
-                key, {"quant": quant, "label": quant or key, "size": 0, "files": []}
+            files.append({"path": path, "size": int(entry.get("size") or lfs.get("size") or 0)})
+        models = _models(files)
+        _label(models)
+        paths = [f["path"] for f in files]
+        target = cache(lambda tag: _tag_target(tag, paths))
+        for model in models:
+            first = model["files"][0]
+            # Whether Ollama fetches it by itself. It can't when the model comes in parts: those
+            # Cagentic fetches and registers, so any name Ollama accepts will do.
+            model["direct"] = not _SHARD_RX.search(first)
+            model["split"] = len(model["files"]) > 1
+            model["downloadable"] = model["direct"] or _is_complete_set(model["files"])
+            tag = (
+                _hf_tag(model["quant"], first, target)
+                if model["direct"]
+                else re.sub(r"[^A-Za-z0-9_.-]+", "-", model["label"])
             )
-            group["size"] += size
-            group["files"].append(path)
-        quants = []
-        for group in groups.values():
-            group["split"] = len(group["files"]) > 1
-            # Two different models can share a label; only the parts of one belong together.
-            group["downloadable"] = not group["split"] or _is_complete_set(group["files"])
-            group["model"] = _hf_tag(repo, group)
-            quants.append(group)
+            model["model"] = f"hf.co/{repo}:{tag}" if _OLLAMA_TAG_RX.match(tag) else ""
         # A file whose name can't be a tag can only be pulled untagged, which
         # Ollama resolves itself — offer that only when it's unambiguous.
-        if len(quants) == 1 and not quants[0]["model"]:
-            quants[0]["model"] = f"hf.co/{repo}"
-        quants = [q for q in quants if q["model"]]
-        quants.sort(key=lambda q: (_bits(q["quant"]), q["size"]))
+        if len(models) == 1 and not models[0]["model"]:
+            models[0]["model"] = f"hf.co/{repo}"
+        quants = sorted((m for m in models if m["model"]), key=lambda m: (m["size"], m["label"]))
         recommended = min(
             (q for q in quants if q["downloadable"]),
-            key=lambda q: (_quant_rank(q["quant"]), q["size"]),
+            key=lambda q: (_quant_rank(q["quant"]), len(q["label"]), q["size"]),
             default=None,
         )
         return {

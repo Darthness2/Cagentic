@@ -129,6 +129,141 @@ def test_a_quant_name_hugging_face_refuses_is_pulled_by_its_filename(monkeypatch
     assert all(model_hub.valid_model_name(m) for m in models.values())
 
 
+def _rows(monkeypatch, repo, *entries):
+    """What the page lists for a repository with these files, by label."""
+    tree = _tree(*entries)
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+    model_hub.clear_cache()
+    info = model_hub.hf_files(repo)
+    rows = {q["label"]: q for q in info["quants"]}
+    assert len(rows) == len(info["quants"])  # no two rows read the same
+    assert len({q["model"].lower() for q in info["quants"]}) == len(info["quants"])
+    return rows, info["recommended"]
+
+
+def test_two_files_with_one_quant_are_two_models_not_a_broken_one(monkeypatch):
+    # LiquidAI's two repositories (Dec 2026): the files that share "Q4_K_M" and "Q4_0" were
+    # added up into one row that said "Can't download", and so were 1,784 others in 421 of
+    # the 3,210 most used GGUF repositories. The recommendation then fell to something worse.
+    repo = "LiquidAI/LFM2-350M-GGUF"
+    rows, recommended = _rows(
+        monkeypatch,
+        repo,
+        ("LFM2-350M-Q4_0.gguf", 219),
+        ("LFM2-350M-Q4_K_M-hip-optimized.gguf", 254),
+        ("LFM2-350M-Q4_K_M.gguf", 229),
+        ("LFM2-350M-Q8_0.gguf", 379),
+    )
+    assert {label: q["model"] for label, q in rows.items()} == {
+        "Q4_0": f"hf.co/{repo}:Q4_0",
+        "Q4_K_M": f"hf.co/{repo}:Q4_K_M",
+        "Q4_K_M-hip-optimized": f"hf.co/{repo}:LFM2-350M-Q4_K_M-hip-optimized.gguf",
+        "Q8_0": f"hf.co/{repo}:Q8_0",
+    }
+    assert all(q["downloadable"] and len(q["files"]) == 1 for q in rows.values())
+    assert rows["Q4_K_M"]["size"] == 229
+    assert recommended == f"hf.co/{repo}:Q4_K_M"
+
+    repo = "LiquidAI/LFM2.5-350M-GGUF"
+    rows, recommended = _rows(
+        monkeypatch,
+        repo,
+        ("LFM2.5-350M-Q4_0.gguf", 219),
+        ("LFM2.5-350M-Q8_0.gguf", 379),
+        ("LFM2.5-350M-QAD-Q4_0.gguf", 220),
+    )
+    # The endpoint gives ":Q4_0" to the first file by name that ends that way.
+    assert rows["Q4_0"]["model"] == f"hf.co/{repo}:Q4_0"
+    assert rows["QAD-Q4_0"]["model"] == f"hf.co/{repo}:LFM2.5-350M-QAD-Q4_0.gguf"
+    assert recommended == f"hf.co/{repo}:Q4_0"
+
+
+def test_a_model_kept_whole_and_in_parts_is_listed_once(monkeypatch):
+    # Qwen/Qwen2.5-Coder-7B-Instruct-GGUF, a million downloads: each size is there as one
+    # file and again in two. The three files together were "Can't download".
+    repo = "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF"
+    name = "qwen2.5-coder-7b-instruct"
+    rows, _ = _rows(
+        monkeypatch,
+        repo,
+        (f"{name}-q2_k.gguf", 3_000),
+        (f"{name}-q4_k_m-00001-of-00002.gguf", 4_000),
+        (f"{name}-q4_k_m-00002-of-00002.gguf", 700),
+        (f"{name}-q4_k_m.gguf", 4_700),
+        (f"{name}-q5_0-00001-of-00002.gguf", 4_000),
+        (f"{name}-q5_0-00002-of-00002.gguf", 1_300),
+    )
+    assert list(rows) == ["Q2_K", "Q4_K_M", "Q5_0"]
+    assert rows["Q4_K_M"]["files"] == [f"{name}-q4_k_m.gguf"]
+    assert rows["Q4_K_M"]["size"] == 4_700 and rows["Q4_K_M"]["split"] is False
+    # ":Q4_K_M" would be answered with the parts, which the endpoint refuses to serve.
+    assert rows["Q4_K_M"]["model"] == f"hf.co/{repo}:{name}-q4_k_m.gguf"
+    assert rows["Q5_0"]["split"] is True and rows["Q5_0"]["downloadable"] is True
+
+
+def test_a_download_name_means_the_file_it_is_shown_for(monkeypatch):
+    # Hugging Face gives a tag to the first file whose name ends that way, so ":F16" fetched
+    # the BF16 file wherever a repository has both (unsloth/Llama-3.2-3B-Instruct-GGUF and
+    # eight others of the 124 that were tried).
+    repo = "unsloth/Llama-3.2-3B-Instruct-GGUF"
+    name = "Llama-3.2-3B-Instruct"
+    rows, _ = _rows(
+        monkeypatch,
+        repo,
+        (f"{name}-BF16.gguf", 6_430),
+        (f"{name}-F16.gguf", 6_430),
+        (f"{name}-Q4_K_M.gguf", 2_020),
+        (f"{name}-MTP-Q4_K_M.gguf", 2_100),
+    )
+    assert rows["BF16"]["model"] == f"hf.co/{repo}:BF16"
+    assert rows["F16"]["model"] == f"hf.co/{repo}:{name}-F16.gguf"
+    assert rows["Q4_K_M"]["model"] == f"hf.co/{repo}:Q4_K_M"
+    assert rows["MTP-Q4_K_M"]["model"] == f"hf.co/{repo}:{name}-MTP-Q4_K_M.gguf"
+
+
+def test_what_a_broken_upload_left_behind_is_not_added_to_the_model(monkeypatch):
+    # MaziyarPanahi/Mixtral-8x22B-Instruct-v0.1-GGUF: a first part of six and of eight beside
+    # the seven that are the model.
+    parts = [(f"M.fp16-{n:05d}-of-00007.gguf", 40) for n in range(1, 8)]
+    rows, _ = _rows(
+        monkeypatch,
+        "a/M-GGUF",
+        ("M.fp16-00001-of-00006.gguf", 40),
+        *parts,
+        ("M.fp16-00001-of-00008.gguf", 40),
+    )
+    assert rows["FP16"]["files"] == [path for path, _ in parts]
+    assert rows["FP16"]["downloadable"] is True
+
+
+def test_several_models_in_one_repository_are_told_apart(monkeypatch):
+    rows, _ = _rows(
+        monkeypatch,
+        "CohereLabs/tiny-aya-GGUF",
+        ("tiny-aya-earth-Q4_K_M.gguf", 2_100),
+        ("tiny-aya-fire-Q4_K_M.gguf", 2_100),
+        ("tiny-aya-fire-Q8_0.gguf", 3_600),
+    )
+    assert list(rows) == ["earth-Q4_K_M", "fire-Q4_K_M", "fire-Q8_0"]
+    assert rows["fire-Q4_K_M"]["files"] == ["tiny-aya-fire-Q4_K_M.gguf"]
+
+
+def test_only_a_set_with_a_missing_part_cannot_be_downloaded(monkeypatch):
+    rows, recommended = _rows(
+        monkeypatch,
+        "a/b-GGUF",
+        ("b-Q4_K_M-00001-of-00003.gguf", 10),
+        ("b-Q4_K_M-00003-of-00003.gguf", 10),
+        ("b-v2-Q4_K_M-00001-of-00002.gguf", 10),
+        ("b-v2-Q4_K_M-00002-of-00002.gguf", 10),
+    )
+    assert {label: q["downloadable"] for label, q in rows.items()} == {
+        "Q4_K_M": False,
+        "v2-Q4_K_M": True,
+    }
+    assert recommended == rows["v2-Q4_K_M"]["model"]
+
+
 @pytest.mark.parametrize("repo", ["", "nouser", "a/b/c", "../etc", "a/..", "a/b c", "a/b?x=1"])
 def test_invalid_repo_ids_never_reach_the_network(monkeypatch, repo):
     def boom(*_a, **_k):
