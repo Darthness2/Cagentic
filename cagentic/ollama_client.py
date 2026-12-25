@@ -583,7 +583,7 @@ class OllamaClient:
         The read timeout is a gap between lines, not a cap on the download.
         """
         try:
-            r = requests.post(
+            r = hang_up.post(
                 f"{self.host}/api/pull",
                 json={"model": model, "stream": True},
                 stream=True,

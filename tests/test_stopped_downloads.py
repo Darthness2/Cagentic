@@ -6,12 +6,14 @@ stopped the half model doesnt stay on the pc".
 
 import json
 import os
+import socket
 import threading
 import time
 
 import pytest
 
 from cagentic import model_hub, pull_cleanup, pull_repair, storage
+from cagentic.ollama_client import OllamaClient
 
 NEW, OLD, OTHER = "a" * 64, "b" * 64, "c" * 64
 MODEL = "hf.co/a/b:Q4"
@@ -126,6 +128,73 @@ def _until(check):
     while not check() and time.time() < deadline:
         time.sleep(0.01)
     assert check()
+
+
+class _Mute:
+    """A server that takes a request and never says a word."""
+
+    def __init__(self):
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.host = f"http://127.0.0.1:{self.server.getsockname()[1]}"
+
+    def asked(self):
+        conn, _ = self.server.accept()
+        conn.settimeout(5)
+        assert conn.recv(4096)
+        return conn
+
+    @staticmethod
+    def hung_up(conn):
+        """Reads to the end of what was sent; there is one only once the other side is gone."""
+        while conn.recv(4096):
+            pass
+        conn.close()
+        return True
+
+
+@pytest.mark.parametrize("who", ["registry", "ollama"])
+def test_cancel_works_while_the_registry_says_nothing(blobs, monkeypatch, who):
+    # The flag was only looked at when a line arrived. Ollama sends none while it waits for the
+    # registry, so the download, and the clearing up after it, went on for ten minutes.
+    mute = _Mute()
+    ollama = _Silent(blobs)
+    if who == "ollama":
+        ollama.pull_stream = OllamaClient(mute.host).pull_stream
+    look = (lambda _name: pull_repair._get(mute.host, 9)) if who == "registry" else lambda _n: None
+    manager = _manager(ollama, plan=look)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("http_proxy", raising=False)
+    manager.start(MODEL)
+    conn = mute.asked()
+    worker = next(t for t in threading.enumerate() if t.name == "cagentic-pull")
+    manager.cancel(MODEL)
+    assert manager.list()[0]["state"] == "cancelled"
+    worker.join(3)
+    assert not worker.is_alive()
+    assert mute.hung_up(conn)  # which is what stops Ollama
+    mute.server.close()
+
+
+def test_a_registry_that_stays_silent_is_asked_again(blobs, monkeypatch):
+    # Ollama asks without a limit. After the computer slept, that can be on a line long dead.
+    mute = _Mute()
+    ollama = _Silent(blobs)
+    ollama.pull_stream = OllamaClient(mute.host).pull_stream
+    monkeypatch.setattr(model_hub.PullManager, "SILENCE", 0.2)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("http_proxy", raising=False)
+    manager = _manager(ollama)
+    manager._delays = (60.0,)
+    manager.start(MODEL)
+    conn = mute.asked()
+    _until(lambda: manager.list()[0]["waiting"])
+    row = manager.list()[0]
+    assert row["state"] == "running" and "isn't answering" in row["status"]
+    assert mute.hung_up(conn)
+    manager.start(MODEL)
+    mute.asked().close()  # asked anew
+    manager.cancel(MODEL)
+    mute.server.close()
 
 
 def test_cancelling_removes_the_half_model_and_says_so(blobs):
@@ -369,7 +438,7 @@ def test_an_ollama_on_another_computer_is_left_alone(blobs):
 def test_the_models_folder_is_known_before_the_first_model_is_installed(monkeypatch):
     # With a folder chosen in Ollama's settings, nothing was noted about somebody's very first
     # download, so stopping it left the half model for good.
-    from cagentic.ollama_client import PROBE_MODEL, OllamaClient
+    from cagentic.ollama_client import PROBE_MODEL
 
     folder = "D:\\AI\\models"
     here: list[str] = ["gpt-oss:120b-cloud"]  # runs in the cloud, so it says nothing about disks

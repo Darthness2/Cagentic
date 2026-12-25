@@ -40,6 +40,8 @@ from typing import Any, NamedTuple
 
 import requests
 
+from . import hang_up
+
 _log = logging.getLogger(__name__)
 
 _HF_MODEL_RX = re.compile(
@@ -60,19 +62,17 @@ _SMALL = 16 * 1024 * 1024
 def _get(url: str, limit: int, accept: str = "*/*") -> bytes:
     from . import __version__
 
-    with requests.get(
-        url,
-        timeout=_TIMEOUT,
-        stream=True,
-        headers={"User-Agent": f"cagentic/{__version__}", "Accept": accept},
-    ) as r:
-        r.raise_for_status()
-        body = bytearray()
-        for chunk in r.iter_content(65536):
-            body += chunk
-            if len(body) > limit:
-                raise ValueError(f"{url} is larger than its manifest said")
-        return bytes(body)
+    headers = {"User-Agent": f"cagentic/{__version__}", "Accept": accept}
+    with requests.Session() as session:
+        hang_up.listen(session)  # a cancel doesn't sit out a server that says nothing
+        with session.get(url, timeout=_TIMEOUT, stream=True, headers=headers) as r:
+            r.raise_for_status()
+            body = bytearray()
+            for chunk in r.iter_content(65536):
+                body += chunk
+                if len(body) > limit:
+                    raise ValueError(f"{url} is larger than its manifest said")
+            return bytes(body)
 
 
 class Plan(NamedTuple):

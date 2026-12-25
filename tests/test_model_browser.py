@@ -635,6 +635,13 @@ class _FakeClient:
             self.closed = True
 
 
+def _until(check, timeout=5.0):
+    deadline = time.time() + timeout
+    while not check() and time.time() < deadline:
+        time.sleep(0.005)
+    assert check()
+
+
 def _wait(manager, model, state, timeout=5.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -687,8 +694,9 @@ def test_the_bar_knows_the_whole_size_from_the_start():
     entry = manager.list()[0]
     assert (entry["completed"], entry["total"]) == (30, 200)
     gate.set()
-    entry = _wait(manager, "qwen3:8b", "error")
-    assert (entry["completed"], entry["total"]) == (190, 200)
+    _until(lambda: manager.list()[0]["completed"] == 190)
+    assert manager.list()[0]["total"] == 200
+    manager.cancel("qwen3:8b")
 
 
 def test_pull_error_lands_in_a_final_state_with_a_readable_message():
@@ -898,28 +906,136 @@ def test_a_permanent_error_is_not_retried():
     assert "412" in entry["detail"]  # Ollama's own words stay available
 
 
-def test_retries_give_up_in_the_end():
-    script = _Script(*[[{"error": "unexpected EOF"}]] * 10)
+ODD = {"error": "flux capacitor: 0x88 desynchronised"}  # words nobody has met
+
+
+def _some(completed, total=100):
+    return {"status": "pulling a", "digest": "a", "total": total, "completed": completed}
+
+
+def test_an_odd_error_is_given_up_on_while_there_is_nothing_to_lose():
+    script = _Script(*[[ODD]] * 10)
     manager = _manager(script)
     manager.start("phi4")
     entry = _wait(manager, "phi4", "error")
-    assert script.connections == 4  # the first try and three retries
-    assert "dropped" in entry["error"]
+    assert script.connections == 4  # the first try and three more
+    assert "doesn't know" in entry["error"] and "flux" in entry["detail"]
+    assert entry["can_retry"]
 
 
-def test_progress_refills_the_retry_budget():
-    drops = [
-        [
-            {"status": "pulling a", "digest": "a", "total": 100, "completed": n},
-            {"error": "unexpected EOF"},
-        ]
-        for n in (10, 20, 30, 40, 50, 60)
-    ]
-    script = _Script(*drops, [{"status": "success"}])
+@pytest.mark.parametrize(
+    "error, completed",
+    [
+        # Given up on after a minute offline, which deleted what a whole night had brought in.
+        ("max retries exceeded: unexpected EOF", 0),
+        ("dial tcp: lookup registry.ollama.ai: no such host", 0),
+        ("pull model manifest: 503: Service Unavailable", 0),
+        ("429 Too Many Requests", 0),
+        ("pull model manifest: invalid character '<' looking for beginning of value", 0),
+        # At the start these are for the person to settle. Half a model later it is a hotel's
+        # sign-in page, a VPN, or words nobody has met: no reason to delete that half.
+        ("tls: failed to verify certificate: x509: certificate signed by unknown authority", 40),
+        ("pull model manifest: 403: Forbidden", 40),
+        (ODD["error"], 40),
+    ],
+)
+def test_what_passes_is_waited_out_however_long_it_takes(error, completed):
+    fails = [[*([_some(completed)] if completed else []), {"error": error}]] * 25
+    script = _Script(*fails, [_some(100), {"status": "success"}])
     manager = _manager(script)
     manager.start("phi4")
+    assert _wait(manager, "phi4", "done")["detail"] == ""
+    assert script.connections == 26
+
+
+def test_a_file_that_keeps_arriving_damaged_is_not_fetched_for_ever():
+    # Every try moves the bar, so nothing that only counts standstills would ever end it.
+    damaged = [_some(0), _some(100), {"error": "digest mismatch, file must be downloaded again"}]
+    script = _Script(*[damaged] * 10)
+    manager = _manager(script)
+    manager.start("phi4")
+    assert "damaged" in _wait(manager, "phi4", "error")["error"]
+    assert script.connections == 3
+
+
+def test_a_waiting_download_says_what_for_and_goes_on_at_once_when_asked():
+    lost = {"error": "max retries exceeded: unexpected EOF"}
+    script = _Script([_some(40), lost], [_some(40), lost], [_some(90), {"status": "success"}])
+    manager = model_hub.PullManager(script, retry_delays=(60.0,))
+    manager.start("phi4")
+    _until(lambda: manager.list()[0]["waiting"])
+    row = manager.list()[0]
+    assert row["state"] == "running" and row["rate"] is None and row["eta"] is None
+    assert row["status"] == ("The connection to the download server dropped. Trying again in 60s…")
+    assert (row["completed"], row["total"]) == (40, 100)
+    manager.start("phi4")  # "Try now"
+    _until(lambda: script.connections == 2 and "is kept" in manager.list()[0]["status"])
+    assert "goes on as soon as it can" in manager.list()[0]["status"]  # no more counting down
+    manager.start("phi4")
     _wait(manager, "phi4", "done")
-    assert script.connections == 7
+
+
+def test_cancel_ends_a_wait_at_once():
+    script = _Script([{"error": "dial tcp: lookup registry.ollama.ai: no such host"}])
+    manager = model_hub.PullManager(script, retry_delays=(600.0,))
+    manager.start("phi4")
+    _until(lambda: manager.list()[0]["waiting"])
+    worker = next(t for t in threading.enumerate() if t.name == "cagentic-pull")
+    manager.cancel("phi4")
+    worker.join(5)
+    assert not worker.is_alive() and manager.list()[0]["state"] == "cancelled"
+    assert script.connections == 1
+
+
+def test_a_download_without_data_says_so(monkeypatch):
+    # "Downloading… · 4.8 MB of 18.2 MB" for as long as anyone looked, with nothing coming in.
+    gate = threading.Event()
+    monkeypatch.setattr(pull_progress, "_BREATH", 0.0)
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(
+        model_hub.pull_progress, "Meter", lambda real=pull_progress.Meter: real(lambda: clock.now)
+    )
+    client = _FakeClient([_some(40), {"status": "success"}], gate)
+    manager = model_hub.PullManager(lambda: client)
+    manager.start("phi4")
+    _until(lambda: manager.list()[0]["completed"] == 40)
+    assert manager.list()[0]["status"] == "Downloading…" and not manager.list()[0]["waiting"]
+    clock.now += 20
+    row = manager.list()[0]
+    assert row["stalled"] == 20 and row["waiting"]
+    assert row["status"] == "No data is coming in. Still trying…"
+    clock.now += 3600
+    assert "Check your internet connection" in manager.list()[0]["status"]
+    gate.set()
+    assert _wait(manager, "phi4", "done")["stalled"] == 0
+
+
+def test_the_last_byte_is_a_hundred_percent_and_what_follows_has_a_name():
+    # "99%" and "100 MB of 101 MB" for the half minute that Ollama checked the files.
+    gate = threading.Event()
+    checking = {"status": "verifying sha256 digest"}
+    client = _FakeClient([_some(99), checking, {"status": "success"}])
+    client.gate = None
+    manager = model_hub.PullManager(
+        lambda: client, load_check=lambda _name, _cancel: gate.wait(5) and None
+    )
+    real, seen = manager._update, []
+
+    def update(run, **changes):
+        real(run, **changes)
+        seen.append(manager.list()[0])
+
+    manager._update = update
+    manager.start("phi4")
+    _until(lambda: "Making sure" in manager.list()[0]["status"])
+    gate.set()
+    _wait(manager, "phi4", "done")
+    after = [r for r in seen if r["status"].startswith("Downloaded")]
+    assert {r["status"] for r in after} == {
+        "Downloaded. Checking the files…",
+        "Downloaded. Making sure it runs…",
+    }
+    assert {(r["completed"], r["total"], r["stalled"]) for r in after} == {(100, 100, 0)}
 
 
 def test_a_stream_that_ends_without_success_is_not_called_ready():
@@ -942,6 +1058,24 @@ def test_an_ollama_that_stopped_is_started_again():
     manager.start("llama3.2")
     _wait(manager, "llama3.2", "done")
     assert started == [1]
+
+
+def test_an_ollama_that_goes_away_mid_download_gets_the_time_to_come_back_by_itself(monkeypatch):
+    # It restarts for its own update, and the old one started into that is in the update's way.
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    gone = OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434")
+    monkeypatch.setattr(model_hub.PullManager, "_was_installed", lambda *_a: False)
+    started = []
+    script = _Script([_some(40)], gone, [_some(40)], gone, gone, gone, gone, gone)
+    manager = model_hub.PullManager(
+        script,
+        retry_delays=(0, 0, 0, 0),
+        ensure_ollama=lambda: started.append(script.connections) and False,
+    )
+    manager.start("llama3.2")
+    _wait(manager, "llama3.2", "done")
+    assert len(started) == 1  # not after the first, and not again and again
 
 
 def test_cancel_is_immediate_and_a_new_start_is_not_overwritten_by_the_old_worker():
@@ -1187,11 +1321,42 @@ def test_pull_errors_are_explained(message, words, retryable):
             True,
         ),
         ("open D:\\m\\blobs: The system cannot find the path specified.", "models folder", False),
+        (
+            "dial tcp 104.21.75.227:443: connect: permission denied",
+            "can't reach the download server",
+            True,
+        ),
     ],
 )
 def test_errors_that_used_to_be_shown_raw(message, words, retryable):
     text, can_retry = model_hub.explain_pull_error(message)
     assert words in text and can_retry is retryable
+
+
+@pytest.mark.parametrize(
+    "message, can_retry",
+    [
+        # Retry was offered for a name that doesn't exist, where it can only fail again.
+        ("pull model manifest: file does not exist", False),
+        ("invalid model name", False),
+        ('400: {"error":"The specified tag is not a valid quantization scheme."}', False),
+        ("HTTP 400: The specified repository contains sharded GGUF.", False),
+        ("split model is gated on huggingface", False),
+        ("this repository is not GGUF", False),
+        ("pull model manifest: 451: Unavailable For Legal Reasons", False),
+        # Here the person can change something first, or it passes by itself.
+        ("write sha256-1-partial: no space left on device", True),
+        ("pull model manifest: 412: requires a newer version of Ollama", True),
+        ('pull model manifest: 401: {"error":"Invalid username or password."}', True),
+        ("x509: certificate signed by unknown authority", True),
+        ("dial tcp: lookup registry.ollama.ai: no such host", True),
+        ("flux capacitor: 0x88 desynchronised", True),
+    ],
+)
+def test_retry_is_offered_only_where_it_can_help(message, can_retry):
+    problem = model_hub.pull_problem(message)
+    assert problem.can_retry is can_retry
+    assert can_retry or "try again" not in problem.text.lower()
 
 
 def test_an_error_nobody_has_met_is_retried_and_never_shown_raw():

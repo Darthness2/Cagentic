@@ -103,17 +103,22 @@ def hub(monkeypatch, tmp_path):
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
     monkeypatch.setattr(split_models.requests, "get", fake.get)
     monkeypatch.setattr(split_models, "_TICK", 0.01)
+    monkeypatch.setattr(pull_cleanup, "SETTLE", 0.02)
     yield fake
     model_hub.clear_cache()
 
 
-def _run(ollama, model=MODEL):
-    manager = model_hub.PullManager(
+def _manager(ollama):
+    return model_hub.PullManager(
         lambda: ollama,
         retry_delays=(0.0, 0.0),
         split=lambda name, cancel: split_models.pull(ollama, name, cancel),
         track=lambda name: pull_cleanup.Unfinished(ollama, name),
     )
+
+
+def _run(ollama, model=MODEL):
+    manager = _manager(ollama)
     manager.start(model)
     deadline = time.time() + 10
     # What had arrived is removed after the row says how it ended.
@@ -152,12 +157,19 @@ def test_a_dropped_connection_continues_where_it_stopped(hub):
     assert [start for path, start in hub.ranges if path == second] == [0, 1234]
 
 
-def test_a_failed_download_blames_the_right_server_and_leaves_no_parts(hub, tmp_path):
+def test_a_stopped_download_blames_the_right_server_and_leaves_no_parts(hub, tmp_path):
     hub.files[list(PARTS)[1]] = b""  # never sends anything
-    entry = _run(_Ollama())
-    assert entry["state"] == "error"
-    assert "Ollama isn't running" not in entry["error"]  # it is Hugging Face that dropped
-    assert "a retry starts over" in entry["error"]
+    manager = _manager(_Ollama())
+    manager.start(MODEL)
+    deadline = time.time() + 10
+    while "is kept" not in manager.list()[0]["status"] and time.time() < deadline:
+        time.sleep(0.01)
+    row = manager.list()[0]
+    assert row["waiting"] and "download server dropped" in row["status"]  # and not Ollama
+    assert _waiting(tmp_path)
+    manager.cancel(MODEL)
+    while "Nothing was kept" not in manager.list()[0]["status"] and time.time() < deadline:
+        time.sleep(0.01)
     assert _waiting(tmp_path) == [] and storage.list_values("split_downloads") == []
 
 
