@@ -440,14 +440,6 @@ def _client_provider(client) -> str:
     return "ollama"
 
 
-def _ollama_client(agent: Agent) -> Any:
-    """The client of the model in use when that is Ollama's, else None.
-
-    It knows the address `/host` or `--host` gave for this session, which a new one would not.
-    """
-    return agent.client if _client_provider(agent.client) == "ollama" else None
-
-
 def _set_live_provider_key(agent: Agent, service: str, secret: str | None) -> bool:
     """Update or clear credentials on the active cloud client immediately."""
     if _client_provider(agent.client) != service:
@@ -874,9 +866,8 @@ def repl(
     def _pick_model(typed: str) -> model_choice.Model | None:
         """The model `/model` asks for, its engine running. None after saying why there is none."""
         nonlocal shown_models
-        ollama = _ollama_client(agent)
         try:
-            return model_choice.resolve(typed, cfg, client=ollama, shown=shown_models)
+            return model_choice.resolve(typed, cfg, shown=shown_models)
         except model_choice.Unusable as exc:
             ui.warn(str(exc))
             if exc.choices:
@@ -884,17 +875,17 @@ def repl(
                 print()
                 ui.meta("pick one with /model <number>, or add another word")
             elif exc.missing:
-                return _download_for(exc.missing, ollama)
+                return _download_for(exc.missing)
             elif exc.in_chat:
                 ui.meta(exc.in_chat)
         except KeyboardInterrupt:
             print()
         return None
 
-    def _download_for(name: str, ollama: Any) -> model_choice.Model | None:
+    def _download_for(name: str) -> model_choice.Model | None:
         try:
             if terminal_models.offer_download(name, cfg):
-                return model_choice.resolve(name, cfg, client=ollama)
+                return model_choice.resolve(name, cfg)
         except model_choice.Unusable as exc:
             ui.warn(str(exc))
         except (EOFError, KeyboardInterrupt):
@@ -1828,10 +1819,11 @@ def repl(
                 ui.info(f"switched to {picked.spec} (saved){suffix}")
                 continue
             if cmd == "models":
-                ollama = _ollama_client(agent)
                 try:
                     # Somebody who talks to one of Ollama's models needs it running anyway.
-                    models, trouble = model_choice.local(cfg, ollama, wake=ollama is not None)
+                    models, trouble = model_choice.local(
+                        cfg, wake=_client_provider(agent.client) == "ollama"
+                    )
                     with ui.Spinner("looking for models"):
                         models += model_choice.cloud(cfg)
                 except KeyboardInterrupt:
@@ -1843,7 +1835,8 @@ def repl(
                 print()
                 if trouble:
                     ui.warn(str(trouble))
-                    ui.meta(trouble.in_chat)
+                    if trouble.in_chat:
+                        ui.meta(trouble.in_chat)
                 elif not any(model_choice.same(m.spec, _active_spec()) for m in models):
                     ui.warn(f"{_active_spec()}, the current model, isn't installed.")
                 if models:

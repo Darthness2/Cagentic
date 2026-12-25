@@ -9,20 +9,23 @@ showed what the app shows. These hold them to the one list in `model_choice`.
 from __future__ import annotations
 
 import pytest
+import requests
 
 from cagentic import (
     cli,
     config,
+    desktop,
     local_models,
     magnitude,
     model_choice,
     model_hub,
     ollama_support,
+    providers,
     terminal_models,
     ui,
 )
 from cagentic.agent import Agent
-from cagentic.ollama_client import OllamaClient, OllamaError
+from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 GB = 10**9
 QWEN = "hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M"
@@ -49,11 +52,18 @@ class Ollama:
     def __init__(self) -> None:
         self.models: list[dict] = []
         self.down: Exception | None = None
+        self.asked = 0  # how often its list was asked for
 
     def rows(self) -> list[dict]:
+        self.asked += 1
         if self.down:
             raise self.down
         return [dict(m) for m in self.models]
+
+    def loaded(self) -> list[dict]:
+        if self.down:
+            raise self.down
+        return []
 
 
 @pytest.fixture()
@@ -64,9 +74,14 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     fake = Ollama()
     monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: fake.rows())
     monkeypatch.setattr(OllamaClient, "list_models", lambda _self: [m["name"] for m in fake.rows()])
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_kw: fake.loaded())
     monkeypatch.setattr(OllamaClient, "unload", lambda _self, _model: True)
     monkeypatch.setattr(ollama_support, "installed_problem", lambda *_a: "")
     monkeypatch.setattr(magnitude, "executable", lambda: None)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    monkeypatch.setattr(desktop, "_starts", {})
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
     return fake
 
 
@@ -223,9 +238,9 @@ def test_a_cloud_model_without_a_key_says_how_to_add_one(chat, ollama) -> None:
 
 
 def test_ollama_being_down_is_said_in_words(chat, ollama) -> None:
-    ollama.down = OllamaError("nothing is listening at http://localhost:11434 …")
+    ollama.down = OllamaUnreachableError("nothing is listening at http://localhost:11434 …")
     said, _ = chat("/models")
-    assert "Ollama isn't running" in said
+    assert "Ollama isn't installed on this computer. · get it at https://ollama.com" in said
     assert "unexpected" not in said
 
 
@@ -273,6 +288,64 @@ def test_a_first_start_with_several_models_suggests_the_best_one(ollama, answers
     asked = answers("")
     assert model_choice.prepare({}, ask=True) == ("qwen3:8b", True)
     assert asked == [("Number or name", "2")]
+
+
+def silent() -> OllamaError:
+    """What a client says of an Ollama that takes the question and never answers."""
+    exc = OllamaError("Ollama at http://localhost:11434 is taking too long to answer.")
+    exc.__cause__ = requests.ReadTimeout()
+    return exc
+
+
+def test_an_ollama_that_does_not_answer_is_asked_once(ollama, capsys) -> None:
+    """The start stood still for 20 seconds and then said "Ollama didn't answer in time" twice:
+    once for the saved model, and once for the list to choose another from."""
+    ollama.down = silent()
+    with pytest.raises(model_choice.Unusable, match="taking too long to answer") as caught:
+        model_choice.prepare({"model": "qwen3:8b"}, ask=True)
+    assert "restart it" in caught.value.outside
+    assert ollama.asked == 1
+    assert capsys.readouterr().out == ""  # the caller says it
+
+
+def test_a_cloud_model_can_be_taken_while_ollama_is_silent(ollama, answers, capsys) -> None:
+    ollama.down = silent()
+    answers("1")
+    cfg = {"model": "qwen3:8b", "providers": {"anthropic": {"api_key": "sk-ant"}}}
+    assert model_choice.prepare(cfg, ask=True)[0].startswith("anthropic:claude")
+    assert "taking too long to answer" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("host", "hint"),
+    [
+        ("http://localhost:11434", "https://ollama.com/download"),
+        ("http://192.168.1.20:11434", "Is that address right"),
+        ("http://localhost:9999/ollama", "Is that address right"),
+    ],
+)
+def test_a_start_without_ollama_says_what_to_do(ollama, monkeypatch, capsys, host, hint) -> None:
+    if "ollama" in host:  # a proxy on this computer: Ollama is installed, and not started for it
+        monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
+    ollama.down = OllamaUnreachableError("connection refused")
+    config.save({**config.load(), "model": "qwen3:8b", "host": host})
+    assert cli._run_terminal(cli.RuntimeOptions(mode="print", prompt="hello")) == 1
+    said = " ".join("".join(capsys.readouterr()).split())
+    assert hint in said and "ollama serve" not in said
+
+
+def test_an_ollama_that_is_asleep_is_started_for_the_saved_model(ollama, monkeypatch) -> None:
+    ollama.models = [tag("qwen3:8b")]
+    ollama.down = OllamaUnreachableError("connection refused")
+
+    def start(_command, _host="") -> bool:
+        ollama.down = None
+        return True
+
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
+    monkeypatch.setattr(desktop, "start_ollama", start)
+    monkeypatch.setattr(desktop, "OLLAMA_LOOK", 0.001)
+    assert model_choice.prepare({"model": "qwen3:8b"}) == ("qwen3:8b", False)
 
 
 # -- downloading -----------------------------------------------------------------------------

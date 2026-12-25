@@ -156,7 +156,11 @@ def test_model_selector_refuses_to_guess_when_fragment_is_ambiguous():
 
 def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    agent = Agent(_ModelClient(), "llama3.2:3b", tmp_path, stream=True)
+    there = _ModelClient()
+    monkeypatch.setattr(
+        cli.OllamaClient, "list_models_detailed", lambda _self: there.list_models_detailed()
+    )
+    agent = Agent(there, "llama3.2:3b", tmp_path, stream=True)
     activated: list[str] = []
 
     def activate(target, _cfg, model):
