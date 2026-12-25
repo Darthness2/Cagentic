@@ -937,7 +937,9 @@ class DesktopApp:
             threading.Thread(target=self.quit, name="cagentic-quit", daemon=True).start()
             return False
         self._remember_geometry()
-        threading.Thread(target=self._hide, name="cagentic-hide", daemon=True).start()
+        threading.Thread(
+            target=self._hide, args=(self._asking.locked(),), name="cagentic-hide", daemon=True
+        ).start()
         if not self.prefs.get("tray_hint_shown"):
             # Once, the first time: a window that vanishes without a word reads as a crash.
             self.prefs["tray_hint_shown"] = True
@@ -949,12 +951,17 @@ class DesktopApp:
             )
         return False
 
-    def _hide(self) -> None:
+    def _hide(self, asked: bool = False) -> None:
         self._window_hidden = True
         try:
             self.window.hide()
         except Exception:
             _log.debug("could not hide the window", exc_info=True)
+        if asked:
+            # Closed on "Quit Cagentic?", which is no yes to it. Left open behind the hidden window
+            # it would have ended the app out of nowhere, when the download was through.
+            self.answer_quit(False)
+            self._ask_page(None)
         if sys.platform == "darwin":
             # Out of the Dock while hidden, as a tray app leaves the Windows taskbar.
             from . import desktop_macos

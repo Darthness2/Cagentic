@@ -1021,6 +1021,25 @@ def test_nothing_is_asked_when_nothing_is_lost(tmp_path, monkeypatch):
     assert app.window.destroyed and not app.window.scripts and not app.window.boxes
 
 
+def test_closing_the_window_on_the_question_is_no_yes_to_it(tmp_path, monkeypatch):
+    """The question stayed behind the hidden window, and an hour later, with the download through,
+    the app in the tray ended out of nowhere."""
+    app = downloading_app(tmp_path, monkeypatch, answers=[])
+    quitting = threading.Thread(target=app.quit)
+    quitting.start()
+    assert app.window.asked.wait(5)
+    assert app.on_closing() is False
+    quitting.join(5)
+    app.gateway.quit_warning = lambda: ""  # the download ends
+    assert not quitting.is_alive() and not app._stop.is_set() and app._window_hidden
+    for _ in range(100):
+        if app.window.scripts[-1].endswith("cagenticUpdate.ask(null) : false"):
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("the question is still on the page")
+
+
 def test_a_download_that_ends_meanwhile_ends_the_question(tmp_path, monkeypatch):
     app = downloading_app(tmp_path, monkeypatch, answers=[])
     sentences = [LOST, LOST.replace("43%", "99%")]
