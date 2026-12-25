@@ -334,6 +334,42 @@ def test_the_files_are_shown_when_nothing_else_is_known(gateway, monkeypatch):
     model_hub.clear_cache()
 
 
+def test_a_repository_is_opened_with_as_few_and_as_quick_questions_as_possible(monkeypatch):
+    both = threading.Barrier(2, timeout=20)
+    asked = []
+    about = {
+        "id": "a/Llama-3b-GGUF",
+        "pipeline_tag": "text-generation",
+        "gguf": {"architecture": "llama", "context_length": 8192},
+        "siblings": [{"rfilename": "Llama-3b-Q4_K_M.gguf"}],
+    }
+
+    def get(path, params=None):
+        asked.append(path)
+        if path == "/models":
+            return [about]
+        both.wait()  # raises unless the other question is asked before this one is answered
+        if path.endswith("/tree/main"):
+            return [{"type": "file", "path": "Llama-3b-Q4_K_M.gguf", "size": 2 * GB}]
+        return about
+
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+    model_hub.clear_cache()
+    info = model_hub.repository("a/Llama-3b-GGUF")
+    assert (info["architecture"], info["context_length"], len(info["quants"])) == ("llama", 8192, 1)
+    assert len(asked) == 2
+
+    # Opened from a list, the list has said what kind of model it is.
+    model_hub.clear_cache()
+    asked.clear()
+    both = threading.Barrier(1)
+    model_hub.find("llama 3b")
+    listed = len(asked)
+    assert model_hub.repository("a/Llama-3b-GGUF") == info
+    assert asked[listed:] == ["/models/a/Llama-3b-GGUF/tree/main"]
+    model_hub.clear_cache()
+
+
 def test_no_longer_a_conversation_is_counted_than_the_model_can_take(gateway, monkeypatch):
     # Phi 4 takes 16K at most, and Ollama gives it no more. With 32K counted, a file of 10 GB said
     # "it needs about 16 GB, more than your graphics card has room for".

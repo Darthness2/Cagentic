@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
+import requests
 
 from cagentic import hardware, model_hub, pull_progress, pull_repair
 from cagentic.hardware import Hardware
@@ -91,6 +92,31 @@ def test_files_are_grouped_by_quant_with_an_ollama_tag_each(monkeypatch):
     assert all("mmproj" not in f for q in info["quants"] for f in q["files"])
     assert f16["split"] is True and f16["size"] == 16_000 + 900
     assert info["quants"][0]["size"] == 2_000 + 900
+
+
+@pytest.mark.parametrize(
+    "headers, wait",
+    [
+        ({"RateLimit": '"api";r=0;t=174'}, "3 minutes"),  # as Hugging Face sends it, Dec 2026
+        ({"RateLimit": '"api";r=0;t=55'}, "a minute"),
+        ({"Retry-After": "90"}, "2 minutes"),
+        ({}, "5 minutes"),
+        ({"RateLimit": "soon", "Retry-After": "Fri, 25 Dec 2026 23:59:59 GMT"}, "5 minutes"),
+    ],
+)
+def test_hugging_faces_limit_says_how_long_it_lasts(monkeypatch, headers, wait):
+    # "Hugging Face is rate limiting requests. Try again in a minute." That was mostly too soon.
+    refusal = requests.Response()
+    refusal.status_code = 429
+    refusal.headers.update(headers)
+    monkeypatch.setattr(model_hub.requests, "get", lambda *a, **k: refusal)
+    model_hub.clear_cache()
+    with pytest.raises(model_hub.HubError) as told:
+        model_hub.find("qwen")
+    assert str(told.value) == (
+        "Hugging Face has had too many requests from your internet connection. "
+        f"Try again in {wait}."
+    )
 
 
 def test_a_file_is_as_large_as_what_its_download_fetches(monkeypatch):

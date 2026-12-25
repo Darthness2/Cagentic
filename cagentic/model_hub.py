@@ -257,6 +257,18 @@ def clear_cache() -> None:
         _cache.clear()
 
 
+def _until_it_answers(refusal: requests.Response) -> str:
+    """How long Hugging Face takes no more requests, by its own word: "3 minutes".
+
+    It counts 500 in five minutes for everybody behind one connection, so an office or a dormitory
+    can use them up together. "Try again in a minute" was mostly too soon.
+    """
+    told = re.search(r"(?:^|;)\s*t=(\d+)", refusal.headers.get("RateLimit", ""))
+    seconds = told[1] if told else refusal.headers.get("Retry-After", "")
+    minutes = -(-int(seconds) // 60) if seconds.isdecimal() else 5
+    return f"{minutes} minutes" if minutes > 1 else "a minute"
+
+
 def _hf_ask(url: str, params: Any = None) -> requests.Response:
     from . import __version__
 
@@ -274,7 +286,10 @@ def _hf_ask(url: str, params: Any = None) -> requests.Response:
     if r.status_code == 404:
         raise HubError("That repository was not found on Hugging Face.")
     if r.status_code == 429:
-        raise HubError("Hugging Face is rate limiting requests. Try again in a minute.")
+        raise HubError(
+            "Hugging Face has had too many requests from your internet connection. "
+            f"Try again in {_until_it_answers(r)}."
+        )
     if r.status_code in (401, 403):
         raise HubError("That repository is private or gated on Hugging Face.")
     if r.status_code != 200:
@@ -1513,6 +1528,22 @@ def _described(repo: str) -> dict:
     return found if isinstance(found, dict) else {}
 
 
+def _row_of(repo: str) -> dict:
+    """What is known of a repository, as a row of a search; {} if there is no such repository.
+
+    Most are opened from a list, and Hugging Face has said it all for that list.
+    """
+    now = time.monotonic()
+    with _cache_lock:
+        lists = [
+            rows
+            for key, (at, rows) in _cache.items()
+            if key.startswith("search\0") and now - at < _CACHE_TTL
+        ]
+    known = (row for rows in lists for row in rows if row["id"] == repo)
+    return next(known, None) or next(iter(_summary_of(repo)), {})
+
+
 def architecture(model: str) -> str:
     """The architecture of a Hugging Face model, by its Ollama name or repository; "" if unknown."""
     match = re.match(r"^(?:(?:hf\.co|huggingface\.co)/)?([^/:]+/[^/:]+)(?::.*)?$", model, re.I)
@@ -1521,8 +1552,7 @@ def architecture(model: str) -> str:
     repo = match[1]
 
     def fetch() -> str:
-        gguf = _described(repo).get("gguf")
-        reported = str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
+        reported = str(_row_of(repo).get("architecture") or "")
         if reported and not _is_helper_kind(reported):
             return reported
         listing = hf_files(repo)
@@ -1802,18 +1832,19 @@ def repository(repo: str) -> dict:
     Its `architecture`, the longest context it takes (`context_length`), and why one `cannot_chat`
     with it; "" or 0 where nothing is known.
     """
-    info = hf_files(repo)
-    try:
-        about = {**_described(repo), "id": repo}
-    except HubError as exc:
-        _log.info("could not read about %s: %s", repo, exc)
-        about = {"id": repo}
-    gguf = about.get("gguf")
+    # At the same time: from a slow line, one after the other took twice as long.
+    info, row = _side_by_side(partial(hf_files, repo), partial(_row_of, repo))
+    if isinstance(info, HubError):
+        raise info
+    unknown = isinstance(row, HubError)
+    if unknown:
+        _log.info("could not read about %s: %s", repo, row)
+        row = _repo_summary({"id": repo}) or {}
     return {
         **info,
-        "architecture": architecture(repo),
-        "context_length": int(gguf.get("context_length") or 0) if isinstance(gguf, dict) else 0,
-        "cannot_chat": cannot_chat(about, _gguf_names(about.get("siblings"), "rfilename")),
+        "architecture": "" if unknown else architecture(repo),
+        "context_length": row.get("context_length", 0),
+        "cannot_chat": row.get("cannot_chat", ""),
     }
 
 
