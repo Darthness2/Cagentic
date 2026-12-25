@@ -9,6 +9,7 @@ serve-mode hook it relies on in cli.py.
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 import sys
 import threading
@@ -67,9 +68,9 @@ def listed(*names: str, **facts) -> list[dict]:
 
 
 def ollama_lists(monkeypatch, models: list[dict]) -> None:
-    monkeypatch.setattr(
-        "cagentic.ollama_client.OllamaClient.list_models_detailed", lambda self: models
-    )
+    client = "cagentic.ollama_client.OllamaClient"
+    monkeypatch.setattr(f"{client}.list_models_detailed", lambda self: models)
+    monkeypatch.setattr(f"{client}.loaded_models", lambda self, *a, **k: [])
 
 
 # ---------------------------------------------------------------- choosing a model ----------
@@ -215,18 +216,37 @@ def test_an_installed_ollama_is_not_waited_for(tmp_path, monkeypatch):
     assert set(window.splash_views()) == {"starting"}
 
 
-def test_an_ollama_that_answers_slowly_does_not_hold_the_window_back(tmp_path, monkeypatch):
-    never = threading.Event()
-    monkeypatch.setattr(
-        "cagentic.ollama_client.OllamaClient.list_models_detailed", lambda self: never.wait(20)
-    )
+@pytest.mark.parametrize("model", ["", "qwen3:8b"])
+def test_an_ollama_that_answers_slowly_does_not_hold_the_window_back(tmp_path, monkeypatch, model):
+    """It is there, so the app can open: it stood on "Looking for Ollama…" for six seconds."""
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     app, window = make_app(tmp_path)
-    choose("qwen3:8b")
-    start = time.monotonic()
-    assert app._prepare() == "qwen3:8b"
-    assert time.monotonic() - start < 8
-    never.set()
+    with socket.create_server(("127.0.0.1", 0)) as busy:  # takes the call and says nothing
+        cfg = config.load()
+        cfg.update(model=model, host=f"http://127.0.0.1:{busy.getsockname()[1]}")
+        config.save(cfg)
+        start = time.monotonic()
+        assert app._prepare() == model
+        assert time.monotonic() - start < 3
+
+
+def test_a_computer_that_does_not_even_refuse_is_not_waited_for(tmp_path, monkeypatch):
+    """Windows needs seconds to find out that nobody listens, here or on a computer that is off."""
+    over = threading.Event()
+    monkeypatch.setattr(
+        "cagentic.ollama_client.OllamaClient.loaded_models", lambda self, *a, **k: over.wait(20)
+    )
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    monkeypatch.setattr(desktop.DesktopApp, "_watch_for_ollama", lambda self, client: None)
+    app, window = make_app(tmp_path)
+    for host, opens in (("http://localhost:11434", None), ("http://192.0.2.7:11434", "qwen3:8b")):
+        cfg = config.load()
+        cfg.update(model="qwen3:8b", host=host)
+        config.save(cfg)
+        start = time.monotonic()
+        assert app._prepare() == opens, "without an Ollama here either, the start screen says so"
+        assert time.monotonic() - start < 3
+    over.set()
 
 
 class Ollama:
@@ -389,12 +409,13 @@ def test_trying_again_leaves_one_watcher_and_the_old_ones_keep_quiet(tmp_path, m
 
     up = threading.Event()
 
-    def ask(self):
+    def ask(self, *a, **k):
         if not up.is_set():
             raise OllamaUnreachableError("connection refused")
         return []
 
-    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", ask)
+    for question in ("list_models_detailed", "loaded_models"):
+        monkeypatch.setattr(f"cagentic.ollama_client.OllamaClient.{question}", ask)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr(desktop, "OLLAMA_POLL", 0.01)
     app, window = make_app(tmp_path)
@@ -1177,12 +1198,13 @@ def test_quitting_during_the_start_ends_the_start(tmp_path, monkeypatch):
     invisible process that still started Ollama and opened the gateway, after the quit."""
     asked = []
 
-    def ask(self):
+    def ask(self, *a, **k):
         asked.append(1)
         app._stop.set()  # the window was closed meanwhile
         return listed("llama3.2:latest")
 
-    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", ask)
+    for question in ("list_models_detailed", "loaded_models"):
+        monkeypatch.setattr(f"cagentic.ollama_client.OllamaClient.{question}", ask)
     monkeypatch.setattr(cli, "_run_runtime", lambda options: pytest.fail("started after the quit"))
     app = desktop.DesktopApp(tmp_path / "desktop.log")
     app.window = DeafWindow()

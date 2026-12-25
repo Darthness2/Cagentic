@@ -121,7 +121,7 @@ def _cant_run(client: Any, model: dict) -> str:
 
 # Seconds between two looks for an Ollama that wasn't there.
 OLLAMA_POLL = 3.0
-# How long the start waits for Ollama's list of models, to open with one of them.
+# How long the start waits to hear whether Ollama is there, and which models it has.
 OLLAMA_GLANCE = 1.5
 # The same while it is being started.
 OLLAMA_LOOK = 0.25
@@ -284,8 +284,11 @@ def _bring_up(client: Any) -> str:
     return f"Ollama {did} doesn't answer. Restart it, then try again."
 
 
-def ollama_state(client: Any, timeout: float = 2.0) -> str:
-    """ "running", "slow" when it is there but doesn't answer in time, or "stopped"."""
+def ollama_state(client: Any, timeout: float | tuple[float, float] = 2.0) -> str:
+    """ "running", "slow" when it is there but doesn't answer in time, or "stopped".
+
+    *timeout* as `requests` takes it: one for both, or one to connect and one for the answer.
+    """
     import requests
 
     from .ollama_client import OllamaError, OllamaUnreachableError
@@ -1149,16 +1152,10 @@ class DesktopApp:
             return configured
 
         self.status("Looking for Ollama…")
-
-        def ask() -> str:
-            if configured:
-                client.list_models_detailed()
-            return configured or first_model(client)
-
-        # When it is up this takes milliseconds. Where the answer decides whether the app opens,
-        # it may take the seconds that Windows needs to find out that nobody is listening.
-        chosen, missing = self._glance(ask, 6.0 if can_ask else OLLAMA_GLANCE)
-        if missing and can_ask:
+        chosen, state = self._glance(client, configured)
+        # Nothing known yet: Windows takes seconds to say that nobody listens. With no Ollama
+        # installed here either that is as good as certain, and the watcher finds one that is.
+        if can_ask and (state == "stopped" or (not state and _is_local_host(client.host))):
             self._show_ollama_missing(client.host)
             self._watch_for_ollama(client)
             return None
@@ -1173,25 +1170,24 @@ class DesktopApp:
         _log.info("no model configured; using installed %s", chosen)
         return chosen
 
-    def _glance(self, ask: Callable[[], str], patience: float) -> tuple[str, bool]:
-        """What *ask* finds out from Ollama, "" if not in time; and whether nothing is there."""
-        from .ollama_client import OllamaError, OllamaUnreachableError
-
+    def _glance(self, client: Any, configured: str) -> tuple[str, str]:
+        """The model to open with and `ollama_state`, as far as a moment tells; "" for what it
+        doesn't. Whether an Ollama is there shows at once, however long it then takes to answer."""
         answered = threading.Event()
-        said: list[Any] = ["", False]
+        said = [configured, ""]
 
         def run() -> None:
             try:
-                said[0] = ask()
-            except OllamaError as exc:
-                said[1] = isinstance(exc, OllamaUnreachableError)
+                said[1] = ollama_state(client, timeout=(5.0, 0.3 if configured else 1.0))
+                if said[1] == "running" and not configured:
+                    said[0] = first_model(client)
             except Exception:
                 _log.exception("couldn't look for a model")
             finally:
                 answered.set()
 
         threading.Thread(target=run, name="cagentic-ollama-glance", daemon=True).start()
-        self._wait(answered, patience)
+        self._wait(answered, OLLAMA_GLANCE)
         return said[0], said[1]
 
     def _show_ollama_missing(self, host: str) -> None:
