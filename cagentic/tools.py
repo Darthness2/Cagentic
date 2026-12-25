@@ -2401,8 +2401,12 @@ def _browser_ready(ctx: ToolContext) -> bool:
 
 def _browser_help(bridge) -> str:
     """What the model tells somebody whose browser isn't connected."""
-    if bridge.auth_failing():
-        said = "Cagentic's extension is in Chrome, but it has an old key, so it can't connect."
+    from .browser import OLD_KEY, OUTDATED
+
+    if bridge.outdated():
+        said = OUTDATED
+    elif bridge.auth_failing():
+        said = OLD_KEY
     else:
         said = "Chrome isn't connected to Cagentic, so the browser tools can't do anything yet."
     return (
@@ -2424,7 +2428,7 @@ def _browser_tool(tool: Callable[[dict, ToolContext], str]) -> Callable[[dict, T
 
 def _in_browser(ctx: ToolContext, action: str, timeout: float = 30.0, **params: Any) -> dict:
     """Have the browser do something and return what came of it."""
-    from .browser import NOT_CONNECTED
+    from .browser import NOT_CONNECTED, OUTDATED
 
     bridge = _browser(ctx)
     if bridge is None:
@@ -2437,7 +2441,7 @@ def _in_browser(ctx: ToolContext, action: str, timeout: float = 30.0, **params: 
     answer = bridge.send(action, params, timeout=timeout)
     if not answer["ok"]:
         problem = answer["error"]
-        raise ToolError(_browser_help(bridge) if problem == NOT_CONNECTED else problem)
+        raise ToolError(_browser_help(bridge) if problem in (NOT_CONNECTED, OUTDATED) else problem)
     result = answer["result"]
     if not isinstance(result, dict):
         return {"result": result}
@@ -2459,16 +2463,14 @@ def _page_now(result: dict) -> str:
 
 @_browser_tool
 def t_browser_status(args: dict, ctx: ToolContext) -> str:
-    from .browser import OUTDATED
-
     bridge = _browser(ctx)
     if bridge is None:
         return "ERROR: the browser can't be used here"
     if bridge.error:
         return f"ERROR: {bridge.error}"
-    if not bridge.connect():
+    if not bridge.connect() or bridge.outdated():
         return _browser_help(bridge)
-    return f"ERROR: {OUTDATED}" if bridge.outdated() else "OK: Chrome is connected."
+    return "OK: Chrome is connected."
 
 
 @_browser_tool

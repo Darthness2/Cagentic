@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -309,3 +310,22 @@ def test_the_look_stays_when_the_app_comes_up_on_another_port(gw, pg):
     pg.evaluate("setPref('textSize','small')")
     come_up_on(PORT)
     assert pg.evaluate(look) == ["light", "small"]
+
+
+def test_the_browser_switch_shows_how_to_connect_chrome(gw, pg):
+    """The switch gave the model tools that could do nothing, and no word about the extension."""
+    pg.evaluate("openSettings('tools')")
+    pg.click("label.toggle:has(#tg-browser)")
+    box = pg.locator("#stBrowser")
+    sync_api.expect(box).to_contain_text("Not connected")
+    folder = pg.inner_text("#stBrowserFolder")
+    assert (Path(folder) / "connection.json").is_file(), "there is something to load"
+    bridge = gw.agent.state.browser
+    try:
+        bridge._polls["chrome"], bridge._seen["chrome"] = 1, time.monotonic()
+        sync_api.expect(box.locator(".st-provider-state")).to_have_text("Connected")
+        assert not pg.locator("#stBrowserSteps").is_visible()
+        pg.click("label.toggle:has(#tg-browser)")
+        sync_api.expect(box).to_be_hidden()
+    finally:
+        bridge.stop()

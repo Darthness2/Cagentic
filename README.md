@@ -366,20 +366,21 @@ Just point Cagentic at the file — *"summarize ~/Downloads/lease.pdf"* or *"wha
 
 ## Controlling your browser
 
-Cagentic ships with a companion Chrome extension (in the `extension/` folder). Once it's loaded, the assistant can see and act in your real browser — read the page you're on, open tabs, follow links, fill in forms.
+Cagentic comes with a companion extension for Chrome (Edge and other browsers built on Chromium take it as well). Once it's added, the assistant can see and act in your real browser, signed in as you are there: read the page you're on, open tabs, follow links, fill in forms.
 
-**How it works:** Cagentic runs a tiny HTTP server bound to `127.0.0.1`. The extension long-polls it for commands, runs them with Chrome's own APIs, and posts results back. Nothing is exposed beyond localhost, and every action that changes anything (open/navigate/click/fill/eval/close) asks for your approval first — only reads (`browser_read`, `browser_tabs`) go through unprompted.
-
-**Install the extension** (one time):
+**Connect Chrome** (one time): switch on **Browser** under Settings > Tools in the app, or run `/browser` in the terminal. Both show these steps with the folder to use, and tell you when it worked:
 
 1. Open `chrome://extensions`
-2. Turn on **Developer mode** (top-right)
-3. Click **Load unpacked** and select the `extension/` folder in this repo
-4. That's it — the extension connects automatically whenever Cagentic is running
+2. Switch on **Developer mode**, and leave it on
+3. Press **Load unpacked** and choose the folder that Cagentic shows
 
-Run `/browser` in the REPL any time to check the connection or get the exact folder path. Then just ask: *"what's on this page?"*, *"open my email"*, *"click the login button"*, *"fill the search box with "weekend trips" and submit"*.
+The folder is a copy of the extension in Cagentic's settings folder, with its key already in it. It connects by itself whenever Cagentic is running, and is updated along with Cagentic. In the terminal, `/groups enable browser` gives the model the browser tools, which are off at first.
 
-Browser tools include `browser_status`, `browser_tabs`, `browser_read`, `browser_open`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_links`, `browser_download`, `browser_eval`, and `browser_close`. The bridge port is configurable (`browser.port` in config, default `8765`); set the matching port in the extension's popup if you change it.
+Then just ask: *"what's on this page?"*, *"open my email"*, *"click the login button"*, *"fill the search box with "weekend trips" and submit"*. The extension's button in Chrome shows whether it is connected and what it did last, lets you block sites, and opens a **side panel** with your chat beside the page: **Add page** there puts the page, or what you selected on it, into your message.
+
+**How it works:** Cagentic runs a tiny HTTP server bound to `127.0.0.1`. The extension long-polls it for commands, runs them with Chrome's own APIs, and posts results back. Nothing is exposed beyond localhost, and every action that changes anything (open/navigate/click/fill/eval/close) asks for your approval first; only reads (`browser_read`, `browser_tabs`) go through unprompted. The app and any terminals you have open share one browser: it goes to whichever you asked last.
+
+Browser tools include `browser_status`, `browser_tabs`, `browser_read`, `browser_open`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_links`, `browser_download`, `browser_eval`, and `browser_close`. The bridge's port is `browser.port` in the config (default `8765`). When another program has it, Cagentic takes a free one, and the extension finds it by itself.
 
 ## The gateway — the desktop app
 

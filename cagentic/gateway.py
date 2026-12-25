@@ -71,7 +71,7 @@ from . import (
 )
 from . import config as _config
 from . import learn as _learn
-from .browser import extension_origin
+from .browser import bridge_of, extension_origin
 from .fmt import fmt_bytes
 from .ollama_client import OllamaError, can_chat
 from .project_scope import command_summaries
@@ -2980,7 +2980,7 @@ class Gateway:
         "notes": ("Notes", "Save and search notes and past chats"),
         "reminders": ("Reminders", "Set and manage reminders"),
         "life": ("Goals and calendar", "Goals, events, scheduled routines and your inbox"),
-        "browser": ("Browser", "See and act in Chrome through the extension"),
+        "browser": ("Browser", "See and act in your Chrome, signed in as you are there"),
         "mcp": ("MCP servers", "Tools from the MCP servers you configured"),
         "interaction": ("Questions", "Ask you a question when a choice is yours"),
         "widgets": ("Charts and tables", "Draw charts, tables and cards in replies"),
@@ -3006,6 +3006,10 @@ class Gateway:
                 }
             )
         return groups
+
+    def browser_status(self) -> dict:
+        """Whether Chrome is connected, and what there is to do if not, for Settings > Tools."""
+        return bridge_of(self.agent.state, self.config).how_to_connect()
 
     @staticmethod
     def _key_hint(key: object) -> str:
@@ -6074,6 +6078,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"error": "not found"}, status=404)
         elif path == "/api/settings":
             self._json(self._gw().get_settings())
+        elif path == "/api/browser":
+            self._json(self._gw().browser_status())
         elif path == "/api/tuning":
             self._json(self._gw().tuning_status())
         elif path == "/api/context":

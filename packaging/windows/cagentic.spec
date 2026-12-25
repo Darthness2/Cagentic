@@ -17,6 +17,8 @@ VERSION_FILE = ROOT / "build" / "version_info.txt"
 datas = [
     (str(ROOT / "cagentic" / "gateway_assets"), "cagentic/gateway_assets"),
     (str(ROOT / "cagentic" / "desktop_assets"), "cagentic/desktop_assets"),
+    # The Chrome extension. browser.py puts a copy, with its key, where Chrome can load it.
+    (str(ROOT / "extension"), "extension"),
 ]
 # The update key's public half, once one exists (packaging/release/make_update_key.py).
 if (ROOT / "cagentic" / "update_key.pub").is_file():

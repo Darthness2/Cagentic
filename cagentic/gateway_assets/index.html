@@ -665,6 +665,20 @@
           </div>
           <div class="st-section-head"><h4>What Cagentic can use</h4></div>
           <div class="st-group" id="stToolGroups"></div>
+          <!-- Stands below the Browser switch, while that is on (stBrowser). -->
+          <div class="st-provider" id="stBrowser" hidden>
+            <div class="st-provider-head">
+              <span class="st-dot" aria-hidden="true"></span>
+              <strong>Chrome</strong>
+              <span class="st-provider-state" role="status"></span>
+            </div>
+            <small class="st-note" id="stBrowserNote" hidden></small>
+            <ol class="st-steps" id="stBrowserSteps" hidden>
+              <li>Open <code>chrome://extensions</code> in Chrome, or <code>edge://extensions</code> in Edge. <button class="st-btn" type="button" data-copy="chrome://extensions">Copy address</button></li>
+              <li>Switch on <b>Developer mode</b>, and leave it on.</li>
+              <li>Press <b>Load unpacked</b>, <span id="stBrowserPaste">paste</span> this folder there, and choose it. <button class="st-btn" type="button" id="stBrowserFolderCopy">Copy path</button><code id="stBrowserFolder"></code></li>
+            </ol>
+          </div>
           <p class="st-note">Fewer tools leave more room for the conversation, which matters most on small local models.</p>
         </section>
 

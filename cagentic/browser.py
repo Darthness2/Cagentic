@@ -81,9 +81,9 @@ _LARGEST_RESULT = 48 * 1024 * 1024
 _LARGEST_OTHER = 64 * 1024
 
 NOT_CONNECTED = "Chrome isn't connected to Cagentic"
+# Neither is helped by the round arrow on chrome://extensions, unless its folder is the right one.
 OUTDATED = (
-    "The Cagentic extension in Chrome is from an older version. Open chrome://extensions and press "
-    "the round arrow on Cagentic, and it is up to date."
+    "The Cagentic extension in Chrome is from an older version. Remove it there, and add it again."
 )
 OLD_KEY = (
     "The Cagentic extension in Chrome has an old key and can't connect. Remove it there, and add "
@@ -505,9 +505,8 @@ class BrowserBridge:
         """What to tell somebody who asks about the browser: whether it is connected, a sentence
         if there is more to say, and the folder to load the extension from if that is to be done.
         """
-        if self.outdated():
-            return {"connected": False, "note": OUTDATED, "folder": ""}
-        if self.is_connected():
+        old = self.outdated()
+        if self.is_connected() and not old:
             return {"connected": True, "note": "", "folder": ""}
         if self.error:
             return {"connected": False, "note": self.error, "folder": ""}
@@ -516,7 +515,7 @@ class BrowserBridge:
         folder = self.place_extension()
         if folder is None:
             return {"connected": False, "note": MISSING, "folder": ""}
-        note = OLD_KEY if self.auth_failing() else ""
+        note = OUTDATED if old else OLD_KEY if self.auth_failing() else ""
         return {"connected": False, "note": note, "folder": str(folder)}
 
     def note_auth_failure(self) -> None:

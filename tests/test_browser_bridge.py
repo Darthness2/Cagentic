@@ -12,6 +12,7 @@ import json
 import socket
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -349,7 +350,7 @@ def test_somebody_who_asks_is_told_what_to_do(bridge):
     assert bridge.how_to_connect() == {"connected": True, "note": "", "folder": ""}
     chrome.close()
     old = _Chrome(bridge, "")
-    assert bridge.how_to_connect() == {"connected": False, "note": OUTDATED, "folder": ""}
+    assert bridge.how_to_connect() == {"connected": False, "note": OUTDATED, "folder": folder}
     old.close()
 
 
@@ -390,3 +391,10 @@ def test_the_extension_is_put_in_place_with_its_key(bridge):
 
 def test_nobody_gets_the_extension_who_did_not_ask_for_it(bridge):
     assert not extension_folder().exists()
+
+
+@pytest.mark.parametrize("system", ["windows", "macos"])
+def test_the_installed_app_has_the_extension(system):
+    """It came without, and nothing said where to get it."""
+    spec = Path(__file__).parent.parent / "packaging" / system / "cagentic.spec"
+    assert '(str(ROOT / "extension"), "extension")' in spec.read_text("utf-8")

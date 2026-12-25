@@ -5471,6 +5471,7 @@ function stSelectPane(name,{focus=false}={}){
   requestAnimationFrame(()=>$('.st-tab.active').scrollIntoView({block:'nearest',inline:'center'}));
   if(name==='tuning') tnLoadStatus();
   if(name==='notifications') stLoadPlanned();
+  if(name==='tools') stBrowser();
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
 }
 function stFieldError(field,message){
@@ -5619,7 +5620,7 @@ function stPromptCount(){
 }
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
-  document.querySelectorAll('.st-provider').forEach(card=>{
+  document.querySelectorAll('.st-provider[data-provider]').forEach(card=>{
     const name=card.dataset.provider, p=info[name]||{};
     const stateEl=card.querySelector('.st-provider-state'), dot=card.querySelector('.st-dot');
     const count=p.models?p.models+' model'+(p.models===1?'':'s'):'';
@@ -5657,7 +5658,7 @@ function stRenderToolGroups(){
   // focus from the switch that had just been used.
   if(host.dataset.names===names){
     groups.forEach(g=>{ const c=document.getElementById('tg-'+g.name); if(c) c.checked=!!g.enabled; });
-    return;
+    stBrowser(); return;
   }
   host.dataset.names=names;
   host.innerHTML=groups.map(g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+
@@ -5666,7 +5667,33 @@ function stRenderToolGroups(){
   host.querySelectorAll('input[data-group]').forEach(c=>{
     c.onchange=()=>saveSetting({tool_groups:{[c.dataset.group]:c.checked}});
   });
+  const row=document.getElementById('tg-browser'); if(row) row.closest('.st-row').after($('#stBrowser'));
+  stBrowser();
 }
+// Whether Chrome is connected, and how to get there. The switch alone gave the model fourteen tools
+// that could do nothing, and no word about an extension that has to be added to Chrome first.
+let _stBrowserTimer=0;
+async function stBrowser(){
+  clearTimeout(_stBrowserTimer);
+  const box=$('#stBrowser'), here=()=>_stPane==='tools'&&stToolsOn('browser');
+  if(!stToolsOn('browser')) box.hidden=true;
+  if(!here()) return;
+  const b=await api('/api/browser').catch(()=>null);
+  if(!here()) return;
+  if(b){
+    const text=(el,t)=>{ if(el.textContent!==t) el.textContent=t; };  // a new text would end a selection in it
+    box.querySelector('.st-dot').classList.toggle('on',b.connected);
+    text(box.querySelector('.st-provider-state'),b.connected?'Connected':'Not connected');
+    text($('#stBrowserNote'),b.note||(b.folder?'It takes an extension, which comes with Cagentic. Add it once, and it connects by itself:':'')); $('#stBrowserNote').hidden=!$('#stBrowserNote').textContent;
+    $('#stBrowserSteps').hidden=!b.folder; text($('#stBrowserFolder'),b.folder);
+    text($('#stBrowserPaste'),IS_MAC?'then \u2318 Shift G, and paste':'paste');
+    box.hidden=false;
+  }
+  _stBrowserTimer=setTimeout(()=>{ if(!$('#settingsModal').classList.contains('hidden')) stBrowser(); },2000);
+}
+function stCopies(btn,label,what){ copyText(what()).then(()=>flashBtn(btn,'Copied',label)).catch(()=>flashBtn(btn,'Failed',label)); }
+document.querySelectorAll('#stBrowser [data-copy]').forEach(btn=>{ btn.onclick=()=>stCopies(btn,'Copy address',()=>btn.dataset.copy); });
+$('#stBrowserFolderCopy').onclick=e=>stCopies(e.currentTarget,'Copy path',()=>$('#stBrowserFolder').textContent);
 const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
 const MOD_KEY=IS_MAC?'⌘':'Ctrl';
 document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
