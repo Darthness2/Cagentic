@@ -677,7 +677,8 @@ def _print_sessions(active_id: str | None = None) -> list[dict]:
         turns = int(s.get("turns") or 0)
         metadata = ui.sanitize(
             f"{s.get('id', '')} · {sessions.fmt_time(s.get('updated_at') or 0)} · "
-            f"{turns} {'turn' if turns == 1 else 'turns'} · {s.get('model', '?')}"
+            f"{turns} {'turn' if turns == 1 else 'turns'} · "
+            f"{terminal_models.display_name(str(s.get('model') or '?'))}"
         )
         for line in textwrap.wrap(
             metadata,
@@ -822,6 +823,9 @@ def repl(
     def _active_spec() -> str:
         return agent.state.active_model_spec or agent.model
 
+    def _active_name() -> str:
+        return terminal_models.display_name(_active_spec())
+
     def _pick_model(typed: str) -> model_choice.Model | None:
         """The model `/model` asks for, its engine running. None after saying why there is none."""
         nonlocal shown_models
@@ -860,7 +864,7 @@ def repl(
         elif _parse_model_provider(spec)[0] == "ollama" and not any(
             model_choice.same(m.spec, spec) for m in models
         ):
-            ui.warn(f"{terminal_models.display_name(spec)}, the current model, isn't there.")
+            ui.warn(f"{_active_name()}, the current model, isn't there.")
             ui.meta("/models shows what is")
 
     def _persist_config(*keys: str) -> bool:
@@ -889,7 +893,7 @@ def repl(
             return False
 
     ui.banner(
-        agent.model,
+        _active_name(),
         str(agent.state.workspace),
         tools_enabled=agent.tools_enabled,
         user_name=agent.state.user_name,
@@ -921,7 +925,7 @@ def repl(
     if callable(set_context_provider):
         set_context_provider(
             lambda: {
-                "model": agent.state.active_model_spec or agent.model,
+                "model": _active_name(),
                 "workspace": agent.state.workspace,
                 "mode": (
                     "dry run" if agent.state.dry_run else "plan" if agent.state.plan_mode else "act"
@@ -1770,7 +1774,7 @@ def repl(
                 continue
             if cmd == "model":
                 if not full_arg:
-                    ui.info(f"current model: {_active_spec()}")
+                    ui.info(f"current model: {_active_name()}")
                     ui.meta("use /models, then /model <number|unique words>")
                     continue
                 picked = _pick_model(full_arg)
@@ -1786,8 +1790,7 @@ def repl(
                     continue
                 agent.tools_enabled = bool(_tools_supported(cfg, _active_spec()))
                 _refresh_live_prompts()
-                suffix = f" · matched '{full_arg}'" if picked.spec != full_arg else ""
-                ui.info(f"switched to {picked.spec} (saved){suffix}")
+                ui.info(f"switched to {picked.name}, and saved")
                 continue
             if cmd == "models":
                 provider, _name = _parse_model_provider(_active_spec())
@@ -1807,7 +1810,7 @@ def repl(
                         ui.meta(trouble.in_chat)
                 here = provider in ("ollama", "magnitude") and not troubles
                 if here and not any(model_choice.same(m.spec, _active_spec()) for m in models):
-                    ui.warn(f"{_active_spec()}, the current model, isn't installed.")
+                    ui.warn(f"{_active_name()}, the current model, isn't installed.")
                 if models:
                     ui.meta("switch with /model <number or name>")
                 continue
@@ -2778,7 +2781,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     active_model_spec = f"{provider}:{model}" if provider != "ollama" else model
     tools_supported = _tools_supported(cfg, active_model_spec)
     if tools_supported is False:
-        ui.warn(f"note: '{model}' is known not to support tool calls — running tool-less.")
+        name = terminal_models.display_name(active_model_spec)
+        ui.warn(f"{name} can't use tools, so it only talks.")
 
     def _remember_no_tools(_a):
         # Persist under the agent's CURRENT model, not the startup `model` this

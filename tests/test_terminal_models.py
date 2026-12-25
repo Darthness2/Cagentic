@@ -15,6 +15,7 @@ from cagentic import (
     cli,
     config,
     desktop,
+    hardware,
     local_models,
     magnitude,
     model_choice,
@@ -25,7 +26,7 @@ from cagentic import (
     ui,
 )
 from cagentic.agent import Agent
-from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
+from cagentic.ollama_client import CANT_RUN, OllamaClient, OllamaError, OllamaUnreachableError
 
 GB = 10**9
 QWEN = "hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M"
@@ -51,6 +52,7 @@ class Ollama:
 
     def __init__(self) -> None:
         self.models: list[dict] = []
+        self.inside: list[str] = []  # the names of those in memory
         self.down: Exception | None = None
         self.asked = 0  # how often its list was asked for
         # What the cloud providers list; nothing for a key they refuse.
@@ -69,7 +71,7 @@ class Ollama:
     def loaded(self) -> list[dict]:
         if self.down:
             raise self.down
-        return []
+        return [{"name": name, "size": GB, "size_vram": GB} for name in self.inside]
 
 
 @pytest.fixture()
@@ -86,9 +88,13 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr(desktop, "_starts", {})
+    monkeypatch.setattr(
+        hardware, "detect", lambda *_a: hardware.Hardware(ram=32 * GB, vram=16 * GB)
+    )
     monkeypatch.setattr(model_choice, "_cloud_models", fake.cloud_models)
     monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(terminal_models, "_engines", None)
     return fake
 
 
@@ -166,6 +172,45 @@ def test_a_model_reads_as_it_does_in_the_app(ollama) -> None:
 def test_a_size_is_written_as_in_the_app(size: float, text: str) -> None:
     """One model had 36 GB in the menu, and 36.0 GB in the terminal and in every sentence."""
     assert terminal_models.size_text(size) == text
+
+
+def test_the_list_says_what_fits_and_what_is_in_memory(chat, ollama) -> None:
+    """The app says so in its menu and its Models window. Here a 42 GB model looked like any
+    other, and nothing told which one answers at once."""
+    ollama.models = [tag("qwen3:8b"), tag("qwen3:32b", 20), tag("llama3.3:70b", 42)]
+    ollama.inside = ["qwen3:8b"]
+    said, _ = chat("/models")
+    assert "● 1 qwen3:8b 8.2B · Q4_K_M · 5.2 GB · in memory · current" in said
+    assert "Q4_K_M · 20 GB · runs slowly" in said
+    assert "Q4_K_M · 42 GB · too big for this computer" in said
+
+    said, _ = chat("/host 10.0.0.2", "/models")  # which says nothing about that one's memory
+    assert "runs slowly" not in said and "too big" not in said
+
+
+def test_a_model_has_one_name_in_every_place(chat, ollama) -> None:
+    """The first line, the bar below the prompt and the switch all said
+    "hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M", cut off after "hf.co/unsloth/SmolLM2-1…"."""
+    ollama.models = [tag(QWEN, 0.397, "0.6B"), tag("qwen3:8b")]
+    said, _ = chat("/model qwen3:8b", "/model 0.6", "/model", model=QWEN)
+    assert "model: Qwen3-0.6B" in said
+    assert "switched to Qwen3-0.6B, and saved" in said
+    assert "hf.co" not in said
+    assert config.load()["model"] == QWEN
+
+
+def test_two_builds_of_one_model_are_told_apart(chat, ollama) -> None:
+    ollama.models = [tag(QWEN), tag(QWEN.replace("Q4_K_M", "Q8_0"), quant="Q8_0"), tag("qwen3:8b")]
+    said, _ = chat("/model qwen3-0.6b", "/model 2")
+    assert "1 Qwen3-0.6B (Q4_K_M)" in said and "2 Qwen3-0.6B (Q8_0)" in said
+    assert "switched to Qwen3-0.6B (Q8_0), and saved" in said
+
+
+def test_the_whole_name_that_is_shown_wins_over_parts_of_others(ollama) -> None:
+    """With gemma-3-4b and gemma-3-4b-it here, the first one's name "fits more than one model"."""
+    short, longer = "hf.co/a/gemma-3-4b-GGUF:Q4_K_M", "hf.co/a/gemma-3-4b-it-GGUF:Q4_K_M"
+    ollama.models = [tag(longer), tag(short)]
+    assert model_choice.resolve("gemma-3-4b", {}).spec == short
 
 
 def test_the_model_in_use_is_marked_however_it_is_spelled(chat, ollama) -> None:
@@ -581,15 +626,16 @@ def test_an_embedding_model_is_not_offered(chat, ollama, row) -> None:
 
 
 def test_a_model_this_ollama_cannot_run_is_not_offered(chat, ollama, monkeypatch) -> None:
-    ollama.models = [tag("hf.co/nvidia/Dory-GGUF:Q4_K_M"), tag(QWEN)]
+    ollama.models = [tag("hf.co/nvidia/Dory-GGUF:Q4_K_M", digest="dory"), tag(QWEN)]
     monkeypatch.setattr(
         ollama_support,
         "installed_problem",
-        lambda _client, name, _family: "Ollama can't run this model yet." if "Dory" in name else "",
+        # The digest tells a newer file under the same name from the one that failed.
+        lambda _client, _name, _family, digest: CANT_RUN if digest == "dory" else "",
     )
     said, agent = chat("/models", "/model dory", model=QWEN)
     assert "● 1 Qwen3-0.6B" in said
-    assert said.count("Ollama can't run this model yet") == 2
+    assert said.count(CANT_RUN) == 2
     assert agent.model == QWEN
 
 

@@ -21,19 +21,43 @@ import os
 import signal
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
-from . import local_models, model_hub, ui
+from . import local_models, magnitude, model_hub, model_memory, ui
 from .fmt import fmt_bytes
-from .providers import build_client
+from .providers import build_client, list_all_models
 
 
-def display_name(spec: str) -> str:
-    """What the app calls a model: "Qwen3-0.6B" for `hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M`."""
+def display_name(spec: str, others: Iterable[str] | None = None) -> str:
+    """What a model is called here: "Qwen3-0.6B" for `hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M`.
+
+    With another build of it among *others* it is "Qwen3-0.6B (Q4_K_M)", as in the app. Those are
+    the models that were last seen on this computer, unless somebody has a list at hand.
+    """
     from .gateway import model_display_name
 
-    return model_display_name(spec)[0]
+    if others is None:
+        others = [m for group in list_all_models({}, cached_only=True).values() for m in group]
+    name, owner = model_display_name(spec)
+    key = model_memory.model_key(spec)
+    twins = [
+        other
+        for other in others
+        if model_display_name(other)[0] == name and model_memory.model_key(other) != key
+    ]
+    if not twins:
+        return name
+    build = _build_of(spec)
+    apart = [build, owner if any(_build_of(other) == build for other in twins) else ""]
+    return f"{name} ({', '.join(filter(None, apart))})" if any(apart) else name
+
+
+def _build_of(spec: str) -> str:
+    """Which build of a model a name means: "Q4_K_M"."""
+    if local_models.is_big(spec):
+        return model_hub.quant_of(spec.rsplit("/", 1)[-1])
+    return spec.rpartition("/")[2].partition(":")[2]
 
 
 def size_text(size: float) -> str:
@@ -145,6 +169,8 @@ class Engines:
         self.cfg = cfg
         self.pulls = model_hub.ollama_downloads(self._ollama, ensure_ollama=self._wake_ollama)
         self.big_pulls = local_models.Downloads(closes="its terminal")
+        self.memory = model_memory.ModelMemory(self._ollama)
+        self.big_memory = local_models.Memory()
 
     def _ollama(self) -> Any:
         return build_client(self.cfg, "ollama")
@@ -153,6 +179,16 @@ class Engines:
         from .desktop import wake_ollama
 
         return wake_ollama(self._ollama()) == ""
+
+    def in_memory(self) -> dict[str, str]:
+        """What is in memory, or on its way in or out, by the model's key: "loaded", "loading"…
+
+        Waits a second for an engine that is slow to answer, and then goes by its last answer.
+        """
+        rows = self.memory.rows()
+        if magnitude.executable() is not None:
+            rows += self.big_memory.rows()
+        return {model_memory.model_key(row["name"]): row["state"] for row in rows}
 
     def _pulls_of(self, model: str) -> model_hub.PullManager:
         return self.big_pulls if local_models.is_big(model) else self.pulls

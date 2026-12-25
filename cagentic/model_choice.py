@@ -28,16 +28,31 @@ The trades made here:
 from __future__ import annotations
 
 import difflib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from . import hardware, local_models, magnitude, model_hub, ollama_support, terminal_models, ui
+from . import (
+    hardware,
+    local_models,
+    magnitude,
+    model_hub,
+    ollama_support,
+    terminal_models,
+    tuning,
+    ui,
+)
 from .model_hub import clean_model_name
 from .model_memory import model_key
 from .ollama_client import can_chat
-from .providers import _cloud_models, build_client, on_this_computer, parse_model
+from .providers import (
+    _cloud_models,
+    build_client,
+    ollama_host,
+    on_this_computer,
+    parse_model,
+)
 from .terminal_models import display_name, size_text
 
 _LIST = "/models shows what there is"
@@ -52,6 +67,8 @@ class Model:
     facts: str = ""  # "unsloth · 0.6B · Q4_K_M · 397 MB"
     group: str = LOCAL
     cant: str = ""  # why it can't be talked to, "" when it can
+    # What sets it apart: "in memory", "runs slowly", "too big for this computer".
+    notes: tuple[str, ...] = field(default=(), compare=False)
     row: dict = field(default_factory=dict, compare=False)  # what Ollama's own list says of it
 
 
@@ -91,6 +108,35 @@ def same(spec: str, other: str) -> bool:
 # ------------------------------------------------------------------------- the list ----
 
 
+class _Here:
+    """What the list says of a model beside its size, asked once for the whole list."""
+
+    MEMORY = {
+        "loaded": "in memory",
+        "loading": "loading",
+        "unloading": "being unloaded",
+        "error": "couldn't be loaded",
+    }
+    FIT = {"slow": "runs slowly", "no": "too big for this computer"}
+
+    def __init__(self, cfg: dict) -> None:
+        from .desktop import _is_local_host
+
+        self._inside = terminal_models.engines(cfg).in_memory()
+        self._context = int(tuning.read(cfg, "num_ctx") or hardware.DEFAULT_CONTEXT)
+        at_home = _is_local_host(ollama_host(cfg))
+        # With Ollama on another computer, this one's memory says nothing about what fits.
+        self._machine = hardware.detect() if at_home else hardware.Hardware(elsewhere=True)
+
+    def notes(self, spec: str, family: str = "", size: int = 0) -> tuple[str, ...]:
+        """*size* 0 is for one this computer doesn't size: a cloud model, or Magnitude's."""
+        fit = hardware.verdict(
+            self._machine, size, name=spec, architecture=family, context=self._context
+        )["fit"]
+        said = (self.FIT.get(fit), self.MEMORY.get(self._inside.get(model_key(spec), "")))
+        return tuple(filter(None, said))
+
+
 def _model(
     spec: str,
     params: str,
@@ -99,18 +145,26 @@ def _model(
     *,
     where: str = "",
     cant: str = "",
+    notes: tuple[str, ...] = (),
     row: dict | None = None,
 ) -> Model:
     from .gateway import model_display_name
 
     name, owner = model_display_name(spec)
-    facts = [owner, params, quant, size_text(size), where]
-    return Model(spec, name, " · ".join(fact for fact in facts if fact), cant=cant, row=row or {})
+    facts = " · ".join(filter(None, [owner, params, quant, size_text(size), where]))
+    return Model(spec, name, facts, cant=cant, notes=notes, row=row or {})
 
 
-def _magnitudes(ollama_names: set[str]) -> list[Model]:
+def _magnitudes(ollama_names: set[str], here: _Here) -> list[Model]:
     return [
-        _model(m["name"], m["params"], m["quant"], m["size"], cant=m["unsupported"])
+        _model(
+            m["name"],
+            m["params"],
+            m["quant"],
+            m["size"],
+            cant=m["unsupported"],
+            notes=here.notes(m["name"]),
+        )
         for m in local_models.installed(ollama_names)
     ]
 
@@ -135,10 +189,13 @@ def local(cfg: dict, *, wake: bool = False) -> tuple[list[Model], Unusable | Non
             if not problem:
                 here = on_this_computer(cfg)
                 problem, stopped = here.problem, False
+        about = _Here(cfg)
         models = [
-            *_magnitudes({str(row["name"]) for row in here.ollama}),
-            *_listed(client, here.ollama),
+            *_magnitudes({str(row["name"]) for row in here.ollama}, about),
+            *_ollamas(client, here.ollama, about),
         ]
+        specs = [m.spec for m in models]
+        models = [replace(m, name=display_name(m.spec, specs)) for m in models]
     return models, _trouble(client.host, problem, stopped) if problem else None
 
 
@@ -170,17 +227,19 @@ def _trouble(host: str, problem: str, stopped: bool) -> Unusable:
     )
 
 
-def _listed(client: Any, rows: list[dict]) -> list[Model]:
+def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
     models = []
     for row in rows:
         raw = row.get("details")
         details: dict = raw if isinstance(raw, dict) else {}
-        name = str(row["name"])
+        name, size = str(row["name"]), int(row.get("size") or 0)
+        family, away = str(details.get("family") or ""), bool(row.get("remote_host"))
         if not can_chat(row):
             cant = "It only makes embeddings, which are for searching, so it can't chat."
         elif name.startswith(("hf.co/", "huggingface.co/")):
             # Ollama's own library only has what Ollama runs, so that isn't asked.
-            cant = ollama_support.installed_problem(client, name, str(details.get("family") or ""))
+            digest = str(row.get("digest") or "")
+            cant = ollama_support.installed_problem(client, name, family, digest)
         else:
             cant = ""
         models.append(
@@ -188,9 +247,10 @@ def _listed(client: Any, rows: list[dict]) -> list[Model]:
                 name,
                 str(details.get("parameter_size") or ""),
                 str(details.get("quantization_level") or ""),
-                int(row.get("size") or 0),
-                where="runs on Ollama's servers" if row.get("remote_host") else "",
+                size,
+                where="runs on Ollama's servers" if away else "",
                 cant=cant,
+                notes=() if away else here.notes(name, family, size),
                 row=row,
             )
         )
@@ -240,26 +300,30 @@ def show(models: list[Model], current: str = "") -> list[str]:
     columns = ui.width()
     unfit = [m for m in models if m.cant]
     models = [m for m in models if not m.cant]
+    used = [bool(current) and same(m.spec, current) for m in models]
+    facts = [
+        " · ".join(filter(None, [m.facts, *m.notes, "current" if mine else ""]))
+        for m, mine in zip(models, used, strict=True)
+    ]
     # Facts sit beside the names while the longest name leaves them room, else below.
     longest = max((ui._vlen(m.name) for m in models), default=0)
-    room = max((ui._vlen(m.facts) for m in models), default=0) + 12
-    beside = longest + room + 9 <= columns
+    beside = longest + max(map(ui._vlen, facts), default=0) + 9 <= columns
     group = ""
     for number, model in enumerate(models, 1):
         if model.group != group:
             group = model.group
             print()
             print("  " + ui.color(group, ui.MUTED))
-        used = bool(current) and same(model.spec, current)
-        facts = " · ".join(filter(None, [model.facts, "current" if used else ""]))
-        lead = ui.color("●" if used else " ", ui.GLOW) + ui.color(f" {number:>2}  ", ui.DUSK)
+        lead = ui.color("●" if used[number - 1] else " ", ui.GLOW)
+        lead += ui.color(f" {number:>2}  ", ui.DUSK)
         name = ui.truncate(ui.single_line(model.name), max(1, columns - 9))
-        if beside and facts:
+        said = facts[number - 1]
+        if beside and said:
             name = ui._pad(name, longest)
-            print(f"  {lead}{ui.color(name, ui.SURFACE)}  {ui.color(facts, ui.MUTED)}")
+            print(f"  {lead}{ui.color(name, ui.SURFACE)}  {ui.color(said, ui.MUTED)}")
             continue
         print(f"  {lead}{ui.color(name, ui.SURFACE)}")
-        for line in ui._wrap_visible(facts, max(1, columns - 10)) if facts else []:
+        for line in ui._wrap_visible(said, max(1, columns - 10)) if said else []:
             print("        " + ui.color(line, ui.MUTED))
     if unfit:
         print()
@@ -293,6 +357,7 @@ def find(typed: str, models: list[Model]) -> list[Model]:
     if name != text:  # it said which provider
         models = [m for m in models if parse_model(m.spec)[0] == provider]
     whole = [m for m in models if model_key(parse_model(m.spec)[1]) == model_key(name)]
+    whole = whole or [m for m in models if m.name.casefold() == name.casefold()]
     if whole:
         return whole[:1]
     words = name.casefold().split()
@@ -334,7 +399,7 @@ def resolve(
             )
         # Ollama isn't asked: on Windows a refused connection to it takes seconds.
         with ui.Spinner("looking for the model"):
-            models, trouble = _magnitudes(set()), None
+            models, trouble = _magnitudes(set(), _Here(cfg)), None
     else:
         models, trouble = local(cfg, wake=wake)
     if number is not None:
@@ -454,7 +519,7 @@ def choose(
     refused: list[Unusable] = []
     if not among:
         if trouble:
-            models = _magnitudes(set())
+            models = _magnitudes(set(), _Here(cfg))
         else:
             models, trouble = local(cfg, wake=True)
         clouds, refused = cloud(cfg)
