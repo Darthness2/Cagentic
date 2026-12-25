@@ -118,6 +118,12 @@ class FakeOllama:
                     return self.answer({"models": rows})
                 return self.answer({"version": "0.40.25"})
 
+            def do_DELETE(self) -> None:  # noqa: N802
+                gone = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
+                fake.loaded.pop(gone, None)
+                known = fake.models.pop(gone, None)
+                return self.answer({}, 200 if known else 404)
+
             def do_POST(self) -> None:  # noqa: N802
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 model = body.get("model", "")
@@ -575,6 +581,25 @@ def test_a_model_chosen_during_the_load_answers_instead(gw, ollama) -> None:
     assert [c["model"] for c in ollama.chats()] == ["eyes"]
 
 
+def test_a_model_is_not_deleted_from_under_its_reply(gw, ollama) -> None:
+    # Only the chosen model was protected. With another one picked for the next message, the one
+    # still writing could be deleted: it was freed in the middle of a sentence.
+    assert Turn(gw).ends_within(5)
+    ollama.can_answer.clear()
+    turn = Turn(gw, "And now a long story")
+    _until(lambda: len(ollama.chats()) == 2)
+    assert gw.set_model("eyes") == {"model": "eyes", "after_reply": True}
+    for model in ("big", "eyes"):  # the second is what a message sent now would be answered by
+        said, status = gw.delete_local_model(model)
+        assert status == 409 and "message is being answered" in said["error"]
+    assert "big" in ollama.loaded and "big" in ollama.models
+    ollama.can_answer.set()
+    assert turn.ends_within(5)
+    assert turn.text("delta") == "Hello there."
+    assert gw.delete_local_model("big")[1] == 200
+    assert "big" not in ollama.models and gw._model_spec == "eyes"
+
+
 def test_a_server_that_does_not_say_what_is_loaded_is_simply_asked(gw, ollama, monkeypatch) -> None:
     # /host can point at something that only speaks Ollama's chat, such as a proxy.
     monkeypatch.setattr(ollama, "tells_loaded", False)
@@ -662,6 +687,23 @@ def test_memory_does_not_wait_for_it_either(gw, ollama, learning, need) -> None:
     need(gw)
     _until(lambda: "/api/chat" in ollama.hung_up and "big" not in ollama.loaded)
     assert time.monotonic() - began < 2
+
+
+def test_the_question_that_waited_is_learned_from_by_the_model_that_answers(gw, ollama) -> None:
+    # Tired of waiting for a local model, somebody picks a cloud one. What was said to the first
+    # is not the second one's to look through, but the question that waits is told to it anyway:
+    # it counted as read, so what the person said about themselves in it was never remembered.
+    gw.config["providers"] = {"openai": {"api_key": "k", "base_url": f"{ollama.url}/v1"}}
+    gw.engine.learning = True
+    assert Turn(gw, "I have a dog").ends_within(5)
+    ollama.loaded.clear()
+    ollama.can_load.clear()
+    turn = Turn(gw, "I moved to Lisbon")
+    _until(lambda: "model" in [k for k, _ in turn.events])
+    assert gw.set_model("openai:gpt-9") == {"model": "openai:gpt-9"}
+    assert turn.ends_within(5)
+    unread = gw.engine.messages[gw.engine.learner.mark :]
+    assert [m["content"] for m in unread if m["role"] == "user"] == ["I moved to Lisbon"]
 
 
 def test_unload_right_away_waits_for_it_and_does_not_load_twice(gw, ollama) -> None:

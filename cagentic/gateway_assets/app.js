@@ -3915,7 +3915,22 @@ function requireCurrent(result){
     if(current) error.status=409;   // it answered, and said why not
     throw error;
   }
+  setTimeout(noteStandIn,0,current);   // when it has been drawn
   return current;
+}
+// A chat whose own model is gone, or has no key any more, opened with another one without a word.
+function noteStandIn(current){
+  const own=current.stands_in_for, now=current.model;
+  if(!own||state.currentId!==current.id||state.busy) return;
+  const who={openai:'OpenAI',anthropic:'Anthropic'}, cloud=modelParts(own.model).provider;
+  const by=now&&isCloudModel(now)&&!cloud?who[modelParts(now).provider]||'Ollama’s cloud':'';
+  const why=own.why==='no_key'?'which needs a key from '+who[cloud]:own.why==='gone'?'which isn’t on this computer any more':'which can’t be used here';
+  addNote('This chat was with '+modelTitle(own.model)+', '+why+'. '+
+    (now?modelTitle(now)+' answers from here on'+(by?', so '+by+' will read this chat':'')+'.':'Choose another model to go on.'),
+    {once:true,actions:[
+      ...(own.why==='no_key'?[{label:'Add the key',keep:true,run:()=>openSettings('models',{focus:cloud==='anthropic'?'#setAnthropicKey':'#setOpenaiKey'})}]:[]),
+      ...(own.why==='gone'?[{label:'Download it',keep:true,run:()=>findModel(own.model,true)}]:[]),
+      {label:'Another model',keep:true,run:()=>toggleModelMenuSoon()}]});
 }
 function setBootReady(ready){
   state.bootReady=!!ready;
@@ -4052,7 +4067,7 @@ async function boot(){
     state.userName=b.user_name||''; state.commands=b.commands||[];
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true);
-    setCurrent(b.current); renderSessions(); setConnectionState('online');
+    setCurrent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
     stNoteFileProblem(b.settings.file_problem);
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.
@@ -4576,6 +4591,16 @@ function toggleModelMenu(open){
 // From inside a click: the same click, on its way up, would close the menu again.
 // *then* runs once a model has been chosen in it ("Try another model" under a failed reply).
 function toggleModelMenuSoon(ms=0,then=null){ setTimeout(()=>{ toggleModelMenu(true); mm.then=then; },ms); }
+// "/model qwen3": the one that is meant is chosen as if it had been clicked. With several, or none,
+// the menu opens on what was typed. (It was looked up in a list of its own, with models that can't
+// chat, and "llama" fitted every model of Ollama.)
+async function findInModelMenu(words){
+  if(words&&!mm.catalog) await loadModelCatalog();
+  const key=mbKey(words.replace(/^ollama:/,'')), found=words?modelMenuFilter(mm.catalog||fallbackCatalog(),words).flatMap(g=>g.models):[];
+  const m=found.find(m=>mbKey(m.spec.replace(/^ollama:/,''))===key)||(found.length===1?found[0]:null);
+  if(m&&!m.missing){ switchModel(m.spec); return; }
+  toggleModelMenu(true); $('#mmSearch').value=words; renderModelMenu();
+}
 function modelMenuOpen(){ return !$('#modelMenu').classList.contains('hidden'); }
 function closeModelMenu(){
   mm.then=null;
@@ -4849,8 +4874,8 @@ async function send(text,presentation={}){
   }
   if(cmd){
     const parts=text.split(/\s+/);
-    // Without a name it printed the model's tag into the chat; the menu shows it and can change it.
-    if(/^models?$/.test(cmd)&&!parts[1]){ toggleModelMenuSoon(); return; }
+    // It printed the model's tag into the chat; the menu shows it and can change it.
+    if(/^models?$/.test(cmd)){ findInModelMenu(parts.slice(1).join(' ')); return; }
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
     setBusy(true); _abortCtrl=new AbortController();
@@ -5384,6 +5409,7 @@ function stSelectPane(name,{focus=false}={}){
   // In the strip on a phone the chosen section could be out of sight.
   requestAnimationFrame(()=>$('.st-tab.active').scrollIntoView({block:'nearest',inline:'center'}));
   if(name==='tuning') tnLoadStatus();
+  if(name==='models') stCheckUnknown();
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
 }
 function stFieldError(field,message){
@@ -5533,6 +5559,10 @@ function stPromptCount(){
   const n=ta.value.length, full=n>=ta.maxLength;  // the box cuts a longer paste without a word
   out.textContent=n?n.toLocaleString(UI_LANG)+' / 8,000'+(full?'. Anything longer is cut off here.':''):'';
 }
+// What a provider's row says beside its name: only what is known about the key. "Connected, 7 models"
+// used to stand beside any made-up key without internet, from a list of names Cagentic knew.
+const ST_CLOUD={works:'Connected',listed:'Key not tried yet',refused:'Key refused',no_credit:'No credit',unreachable:'Can’t be reached',unsuitable:'Wrong address',unchecked:'Not checked yet'};
+const _stChecking=new Set();
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
   document.querySelectorAll('.st-provider').forEach(card=>{
@@ -5542,29 +5572,52 @@ function stRenderProviders(){
     let label, on, saved=false;
     if(name==='ollama'){
       const off=ollamaOff();
-      on=p.models>0&&!off; label=off?'Not running':on?count:'No models yet';
+      on=p.models>0&&!off; label=off?(/isn.t installed/.test(mem.problem)?'Not installed':'Not running'):on?count:'No models yet';
       const host=$('#setOllamaHost');
       if(host!==document.activeElement) host.value=p.host||'';
       host.disabled=!!p.host_from_env;
       card.querySelector('[data-act="save-host"]').disabled=!!p.host_from_env;
       if(p.host_from_env) label+=' · set by OLLAMA_HOST';
     } else {
-      // A saved key that lists no models is most often a wrong key, so it does not
-      // get the green dot a working one does.
-      saved=!!p.configured; on=saved&&p.models>0;
-      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count):'Not working';
-      const key=card.querySelector('input[type="password"]'), wrong=card.querySelector('.st-problem');
-      wrong.textContent=saved&&!on?'No models came back with this key. Check that you copied all of it.':'';
-      key.toggleAttribute('aria-invalid',saved&&!on);
+      saved=!!p.configured; on=saved&&p.status==='works';
+      const good=on||p.status==='listed', checking=saved&&_stChecking.has(name);
+      label=!saved?'Not connected':checking?'Checking…':[ST_CLOUD[p.status]||ST_CLOUD.unchecked,p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
+      const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
+      const wrong=card.querySelector('.st-problem'), at=p.problem_field==='address'&&base?base:key;
+      const says=saved&&!checking?p.problem||'':'';
+      let again=card.querySelector('[data-act="check"]');
+      if(!again){
+        const row=document.createElement('div'); row.className='st-provider-note';
+        again=document.createElement('button'); again.type='button'; again.className='st-btn'; again.dataset.act='check'; again.textContent='Check again';
+        row.appendChild(again); wrong.after(row);
+      }
+      if(wrong.previousElementSibling!==at.closest('.st-inline')) at.closest('.st-inline').after(wrong,again.parentElement); // under the box it is about
+      if(wrong.textContent!==says) wrong.textContent=says;
+      // Asking again says nothing new about credit: only an answered message does.
+      again.parentElement.hidden=!says||/^(works|no_credit)$/.test(p.status);
+      [key,base].forEach(box=>{ if(box) says&&box===at&&p.problem_field?box.setAttribute('aria-invalid','true'):box.removeAttribute('aria-invalid'); });
       key.placeholder=p.from_env?'Set by an environment variable':(saved?'Enter a new key to replace it':(name==='openai'?'sk-...':'sk-ant-...'));
       key.disabled=!!p.from_env;
       card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
       const remove=card.querySelector('[data-act="remove-key"]');
       remove.hidden=!saved||!!p.from_env;
-      if(name==='openai'){ const base=$('#setOpenaiBase'); if(base!==document.activeElement) base.value=p.base_url||''; }
+      if(base&&base!==document.activeElement) base.value=p.base_url||'';
     }
-    stateEl.textContent=label; dot.classList.toggle('on',!!on);
+    stateEl.textContent=label; stateEl.title=label; dot.classList.toggle('on',!!on);
   });
+}
+// Asks a provider whether the saved key works: when its row is first looked at, and by a click.
+async function stCheckProvider(name){
+  if(_stChecking.has(name)) return;
+  _stChecking.add(name); stRenderProviders();
+  const since=mm.changes;
+  try{ adoptSettings(await api('/api/providers/check',{provider:name}),since); loadModelCatalog(); }
+  catch(e){ stStatus(e.message||'It could not be checked. Try again.',true); }
+  _stChecking.delete(name); stRenderProviders();
+}
+function stCheckUnknown(){
+  const info=(state.settings&&state.settings.providers)||{};
+  for(const name of ['openai','anthropic']) if(info[name]&&info[name].configured&&/^(unchecked|unreachable)$/.test(info[name].status)) stCheckProvider(name);
 }
 function stRenderToolGroups(){
   const host=$('#stToolGroups'); if(!host) return;
@@ -5717,28 +5770,37 @@ $('#setSysPrompt').addEventListener('blur',e=>{
 $('#stProviders').addEventListener('click',async e=>{
   const btn=e.target.closest('button[data-act]'); if(!btn) return;
   const card=btn.closest('.st-provider'), provider=card.dataset.provider, act=btn.dataset.act;
-  const key=card.querySelector('input[type="password"]');
+  const key=card.querySelector('input[type="password"]'), base=provider==='openai'?$('#setOpenaiBase'):null;
+  const now=()=>(state.settings.providers||{})[provider]||{};
+  if(act==='check'){ stCheckProvider(provider); return; }
   let patch=null;
   if(act==='save-host') patch={ollama_host:$('#setOllamaHost').value.trim()};
-  else if(act==='save-base') patch={openai_base_url:$('#setOpenaiBase').value.trim()};
+  else if(act==='save-base') patch={openai_base_url:base.value.trim()};
   else if(act==='save-key'){
     if(!key.value.trim()){ key.focus(); stStatus('Paste the key first.',true); return; }
     patch={[provider+'_api_key']:key.value.trim()};
   } else if(act==='remove-key') patch={[provider+'_api_key']:''};
   if(!patch) return;
-  btn.disabled=true;
+  // A service of its own has an address and a key. Saved one after the other, the new key went to the
+  // old address first, or the old key to the new one: to another company, either way.
+  if(act==='save-base'&&key.value.trim()) patch.openai_api_key=key.value.trim();
+  if(act==='save-key'&&base&&base.value.trim()!==(now().base_url||'')) patch.openai_base_url=base.value.trim();
+  const asks=act!=='save-host'&&act!=='remove-key';
+  btn.disabled=true; if(asks){ _stChecking.add(provider); stRenderProviders(); }
   const ok=await saveSetting(patch);
-  btn.disabled=false;
+  btn.disabled=false; _stChecking.delete(provider);
   // Clear the field either way: a key is never left sitting in the page.
-  if(key&&(act==='save-key'||act==='remove-key')) key.value='';
-  const works=((state.settings.providers||{})[provider]||{}).models>0;
-  if(ok&&act==='save-key'&&!works){ stStatus(''); key.focus(); } // the line under it says what is wrong
+  if(key&&('openai_api_key' in patch||act==='save-key'||act==='remove-key')) key.value='';
+  if(ok&&base) base.value=now().base_url||'';  // as it was understood
+  stRenderProviders();
+  const works=now().models>0&&/^(works|listed)$/.test(now().status);
+  if(ok&&asks&&now().configured&&!works){ stStatus(''); (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
   else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
   // Somebody without a model came for this one's, so the next step is to choose it.
   if(ok&&act==='save-key'&&!state.settings.model&&works){
     await loadModelCatalog(); closeSettings();
     requestAnimationFrame(()=>toggleModelMenuSoon()); // after the closing window gave the focus back
-  }
+  } else if(ok) loadModelCatalog();
 });
 $('#stProviders').addEventListener('keydown',e=>{
   if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
@@ -6839,6 +6901,7 @@ function mbTakeInstalled(r){
   const had=mb.installed.filter(m=>!isBig(m.name)).map(m=>m.name);
   mb.asleep=r.available?[]:mb.known?had.concat(mb.asleep):(state.settings.models||[]).filter(n=>!isBig(n));
   mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
+  mb.after={active:r.active||'',next:r.after_delete||''};
   mb.known=true; mb.listError='';
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
   // Asked again and again while the dialog is open, so only a change may redraw it.
@@ -6958,13 +7021,14 @@ async function mbUse(model,button){
   if(mbIsOpen()) closeModels();
   input.focus();
 }
-// Deleting the selected model is allowed: the gateway goes on with another one on this computer, the
-// newest that the same engine runs, or with none when that was the last.
+// Deleting the selected model is allowed: the gateway goes on with another one on this computer, or
+// with none when that was the last. Which one is the gateway's to say, and is then kept to.
+function mbAfterDelete(spec){ return mb.after&&mbKey(mb.after.active)===mbKey(spec)?mb.after.next:null; }
 function mbDeleteNote(spec){
   if(mbKey(state.settings.model)!==mbKey(spec)) return '';
-  const others=mb.installed.filter(m=>mbKey(m.name)!==mbKey(spec)&&m.can_chat!==false&&!m.unsupported&&!m.remote);
-  const next=others.find(m=>isBig(m.name)===isBig(spec))||others[0];
-  return next?' It’s the selected model, so Cagentic goes on with '+modelTitle(next.name)+'.':' It’s the selected model and the only one here, so you’ll need another to keep chatting.';
+  const next=mbAfterDelete(spec);
+  if(next===null) return ' It’s the selected model, so Cagentic goes on with another one on this computer.';
+  return next?' It’s the selected model, so Cagentic goes on with '+modelTitle(next)+'.':' It’s the selected model and the only one here that can chat, so you’ll need another to keep chatting.';
 }
 async function mbSwitched(done,model){
   adoptModel(model); refreshContextMeter();
@@ -6974,18 +7038,20 @@ async function mbSwitched(done,model){
 }
 function mbDelete(model){
   model=mbOwnName(model);
-  const label=modelTitle(model), row=mbInstalledRow(model);
+  const label=modelTitle(model), row=mbInstalledRow(model), then=mbAfterDelete(model)||'';
   showConfirm((row&&row.size?'This frees '+fmtSize(row.size)+'.':'It is removed from this computer.')+' You can download it again later.'+mbDeleteNote(model),async()=>{
     const since=mm.changes, key=mbKey(model), redraw=()=>{ mbRerender(); mbRenderDownloads(); refreshModelMenu(); };
+    const forNew=mbKey(state.settings.default_model)===key;
     // A model has to leave the memory first, and its files are large: seconds in which the row stood
     // there with Load, Use and Delete, as if nothing had been pressed.
     mb.deleting.add(key); redraw();
     try{
-      const r=await api('/api/models/delete',{model});
+      const r=await api('/api/models/delete',{model,then});
       mb.deleting.delete(key);
       if(r.settings) adoptSettings(r.settings,since);
       mbTakeInstalled(r); redraw();
-      if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.');
+      const first=forNew&&r.settings&&r.settings.default_model;
+      if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.'+(first?' New chats begin with '+modelTitle(first)+' now.':''));
     }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'The model could not be deleted.',true); }
   },{title:'Delete '+label+'?',ok:'Delete'});
 }

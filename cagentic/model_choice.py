@@ -48,6 +48,7 @@ from .ollama_client import can_chat
 from .providers import (
     _cloud_models,
     build_client,
+    cloud_status,
     on_this_computer,
     parse_model,
 )
@@ -260,7 +261,11 @@ def cloud(cfg: dict) -> tuple[list[Model], list[Unusable]]:
             except RuntimeError:  # no key
                 continue
             models += [Model(spec, parse_model(spec)[1], group=label) for spec in listed]
-            if not listed:
+            known = cloud_status(cfg, provider)
+            if known.problem and known.status != "refused":
+                # Without internet, or with an address where something else answers.
+                refused.append(Unusable(known.problem))
+            elif not listed:
                 refused.append(
                     Unusable(
                         f"{label} doesn't accept the saved key.",

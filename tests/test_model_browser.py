@@ -7,6 +7,7 @@ under test.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import threading
@@ -2559,11 +2560,12 @@ def installed(monkeypatch):
 
     class Store:
         names = ["llama3.2:3b", "qwen3:8b"]
+        sizes: dict[str, int] = {}
         loaded: list[str] = []
         order: list[tuple[str, str]] = []
 
     store = Store()
-    store.names, store.loaded, store.order = list(Store.names), [], []
+    store.names, store.loaded, store.order, store.sizes = list(Store.names), [], [], {}
 
     def delete(_self, name):
         assert name not in store.loaded, "Windows keeps a file a running model has open"
@@ -2577,7 +2579,12 @@ def installed(monkeypatch):
 
     def detailed(_self):
         return [
-            {"name": n, "size": 1, "remote_host": "x" * n.endswith("cloud")} for n in store.names
+            {
+                "name": n,
+                "size": store.sizes.get(n, 1),
+                "remote_host": "x" * n.endswith("cloud"),
+            }
+            for n in store.names
         ]
 
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
@@ -2606,6 +2613,40 @@ def test_a_model_removed_in_a_terminal_leaves_every_list(gateway, installed):
     settings = gateway.get_settings()
     assert settings["models"] == gateway.presence()["models"] == ["llama3.2:3b", "brand-new:1b"]
     assert settings["providers"]["ollama"]["models"] == 2
+
+
+def test_the_model_command_knows_the_models_of_the_menu(gateway, installed, monkeypatch):
+    from cagentic import gateway as gateway_module
+
+    # It had a list of its own, with models that can't chat. In it "llama" fitted every model,
+    # because "ollama" contains it, and "qwen3" was a question though Ollama means qwen3:latest.
+    installed.names = ["llama3.2:3b", "qwen3:latest", "qwen3:8b", "nomic-embed-text:latest"]
+    monkeypatch.setattr(gateway_module, "can_chat", lambda m: "embed" not in m["name"])
+    assert gateway.handle_cmd("models")["models"] == list(_offered(gateway)) != installed.names
+
+    def chosen(typed: str) -> str:
+        return gateway.handle_cmd("model", *typed.split(" ", 1)).get("model", "")
+
+    assert chosen("llama") == "llama3.2:3b"
+    assert chosen("qwen3") == "qwen3:latest"
+    assert chosen("qwen 8b") == "qwen3:8b"
+    assert chosen("1") == "llama3.2:3b" == gateway._model_spec
+
+    several = gateway.handle_cmd("model", "qwen")
+    assert not several["ok"] and several["models"] == ["qwen3:latest", "qwen3:8b"]
+    assert "Type more of the name" in several["text"] and "3. qwen3:8b" in several["text"]
+    assert "isn't on this computer" in gateway.handle_cmd("model", "mistral")["text"]
+    assert "no model 9" in gateway.handle_cmd("model", "9")["text"]
+    assert gateway._model_spec == "llama3.2:3b"
+
+    # Nobody can say with Ollama off, and a slip of the finger became the model of every new chat.
+    def down(_self):
+        raise OllamaError("Ollama isn't running")
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", down)
+    assert "No model here is called qwne3" in gateway.handle_cmd("model", "qwne3")["text"]
+    assert gateway._model_spec == "llama3.2:3b"
+    assert chosen("qwen3") == "qwen3:latest"
 
 
 def test_what_ollama_last_said_stands_in_while_it_is_off(gateway, installed, monkeypatch):
@@ -2641,7 +2682,7 @@ def test_an_idle_selected_model_can_be_deleted(gateway, installed):
 def test_a_model_writing_a_reply_is_not_deleted(gateway, installed):
     with gateway._turn_lock:
         result, status = gateway.delete_local_model("ollama:llama3.2:3b")
-        assert status == 409 and "writing a reply" in result["error"]
+        assert status == 409 and "message is being answered" in result["error"]
         # Another model has nothing to do with that reply.
         result, status = gateway.delete_local_model("qwen3:8b")
     assert status == 200 and "switched" not in result
@@ -2657,6 +2698,55 @@ def test_a_failed_delete_changes_nothing(gateway, installed, monkeypatch):
     assert gateway._model_spec == "llama3.2:3b" and not gateway._turn_lock.locked()
 
 
+def test_a_delete_asks_no_cloud_provider_anything(gateway, installed, monkeypatch):
+    # Every provider was asked for its models after each delete, also after one that was refused,
+    # and the click waited for the slowest of them.
+    from cagentic import providers
+
+    monkeypatch.setattr(providers, "check_cloud", lambda *_a, **_k: pytest.fail("asked a cloud"))
+    gateway.config["providers"] = {"openai": {"api_key": "sk-x"}}
+    listed, status = gateway.delete_local_model("qwen3:8b")
+    assert status == 200 and [m["name"] for m in listed["models"]] == ["llama3.2:3b"]
+    assert listed["settings"]["models"] == ["llama3.2:3b"]
+
+
+def test_a_frozen_ollama_is_not_left_with_a_delete(gateway, monkeypatch):
+    # The page heard "failed" after 40 seconds, and the model was gone when Ollama came to.
+    import socket
+
+    monkeypatch.setattr(OllamaClient, "ANSWERS_WITHIN", 0.2)
+    with socket.create_server(("127.0.0.1", 0)) as frozen:
+        gateway.config["host"] = f"http://127.0.0.1:{frozen.getsockname()[1]}"
+        began = time.monotonic()
+        said, status = gateway.delete_local_model("qwen3:8b")
+        assert time.monotonic() - began < 2
+        assert status == 502
+        assert said["error"] == (
+            "Ollama isn't answering, so nothing was deleted. Try again in a moment."
+        )
+        frozen.settimeout(0.5)
+        asked = []
+        with contextlib.suppress(TimeoutError):
+            while True:
+                asked.append(frozen.accept()[0].recv(4096).split(b" HTTP")[0])
+        assert not [a for a in asked if a.startswith((b"DELETE", b"POST"))]
+
+
+def test_the_installed_list_does_not_wait_long_for_a_frozen_ollama(gateway, installed, monkeypatch):
+    before = gateway.installed_models()["models"]
+    comes_to = threading.Event()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: comes_to.wait(20) or [])
+    monkeypatch.setattr(type(gateway), "LIST_PATIENCE", 0.2)
+    began = time.monotonic()
+    try:
+        said = gateway.installed_models()
+        assert time.monotonic() - began < 1  # 16 seconds, one wait after the other
+    finally:
+        comes_to.set()
+    assert said["available"] and said["models"] == before
+    assert said["reason"] == "Ollama is taking long to answer."
+
+
 def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, installed):
     installed.names = ["llama3.2:3b", "glm-5:cloud", "nomic-embed-text:latest"]
     result, status = gateway.delete_local_model("llama3.2:3b")
@@ -2670,6 +2760,85 @@ def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, ins
     assert "error" not in gateway.new_chat()
     installed.names.append("qwen3:8b")
     assert "error" not in gateway.set_model("qwen3:8b")
+
+
+GB = hardware.GB
+
+
+def _said_with(model: str, updated: float) -> None:
+    """A saved chat in which *model* answered at *updated*."""
+    from cagentic import sessions, storage
+
+    chat = {**sessions.make(model), "messages": [{"role": "user", "content": "hi"}]}
+    storage.put("sessions", chat["id"], {**chat, "updated_at": updated}, updated)
+
+
+def test_after_a_delete_the_most_useful_model_answers(gateway, installed, monkeypatch):
+    # It was the newest of the list: with Qwen3 0.6B deleted, a 70B one, at a word per second.
+    pc = hardware.Hardware(ram=63 * GB, vram=16 * GB, gpu="RTX 5080")
+    monkeypatch.setattr(hardware, "detect", lambda refresh=False: pc)
+    sizes = {
+        "llama3.3:70b": 43 * GB,
+        "qwen3:8b": 5 * GB,
+        "gemma4:12b": 8 * GB,
+        "mistral-small:24b": 25 * GB,
+        "glm-5:cloud": 0,
+        "nomic-embed-text:latest": GB // 4,
+    }
+
+    def after(*names: str) -> str:
+        installed.names = ["llama3.2:3b", *names]
+        return gateway.installed_models()["after_delete"]
+
+    everything = list(sizes)
+    installed.sizes = {**sizes, "llama3.2:3b": 2 * GB}
+    # Nothing known but the sizes: the best that runs well, then the least slow, then none.
+    assert after(*everything) == "gemma4:12b"
+    assert after("llama3.3:70b", "mistral-small:24b") == "mistral-small:24b"
+    assert after("glm-5:cloud", "nomic-embed-text:latest") == ""
+    # One that has answered before is one they like, also when it is a slow one.
+    _said_with("qwen3:8b", 100.0)
+    _said_with("mistral-small:24b", 200.0)
+    _said_with("openai:gpt-5", 300.0)  # a delete never sends the next message off this computer
+    _said_with("llama3.2:3b", 400.0)  # and this is the one that goes
+    assert after(*everything) == "mistral-small:24b"
+    assert after("llama3.3:70b", "qwen3:8b", "gemma4:12b") == "qwen3:8b"
+    # One that is in memory answers at once.
+    installed.loaded = ["llama3.2:3b", "gemma4:12b"]
+    gateway.model_memory._ollama.look(1.0)
+    assert after(*everything) == "gemma4:12b"
+
+    result, status = gateway.delete_local_model("llama3.2:3b")
+    assert status == 200 and result["model"] == gateway.default_model == "gemma4:12b"
+
+
+def test_a_delete_keeps_to_the_model_the_question_named(gateway, installed):
+    installed.names = ["llama3.2:3b", "qwen3:8b", "gemma4:12b"]
+    named = gateway.installed_models()["after_delete"]
+    other = {"qwen3:8b": "gemma4:12b", "gemma4:12b": "qwen3:8b"}[named]
+    # What is in memory, and with it the best one to go on with, changed while the question stood.
+    installed.loaded = [other]
+    gateway.model_memory._ollama.look(1.0)
+    assert gateway.installed_models()["after_delete"] == other
+    result, _ = gateway.delete_local_model("llama3.2:3b", then=named)
+    assert result["model"] == named
+    # Unless that one is gone as well by now.
+    result, _ = gateway.delete_local_model(named, then="deleted-too:1b")
+    assert result["model"] == other
+
+
+def test_a_deleted_model_is_not_what_new_chats_begin_with(gateway, installed):
+    # An old chat was open, with a model of its own. Settings went on showing the deleted one as
+    # the default, and the next chat took the open chat's model, also one of a cloud provider.
+    gateway._refresh_model_list()
+    assert "error" not in gateway.set_model("qwen3:8b")
+    gateway._activate_model("llama3.2:3b")  # as opening a chat does
+    installed.names.append("gemma4:12b")
+    result, status = gateway.delete_local_model("qwen3:8b")
+    assert status == 200 and "switched" not in result and gateway.model == "llama3.2:3b"
+    assert gateway.default_model == result["settings"]["default_model"] != "qwen3:8b"
+    assert gateway.default_model in installed.names
+    assert gateway.new_chat()["model"] == gateway.default_model
 
 
 @pytest.fixture
@@ -2764,15 +2933,89 @@ def test_what_cannot_chat_here_is_never_chosen_by_itself(gateway, pulls, name):
     assert gateway._model_spec == gateway.config["model"] == ""
 
 
-def test_a_chat_whose_model_was_deleted_opens_with_the_selected_one(gateway, installed):
+def _saved_chat(model: str) -> str:
     from cagentic import sessions
 
-    for name in ("gone:1b", "qwen3:8b"):
-        chat = sessions.make(name)
-        chat["messages"] = [{"role": "user", "content": "hi"}]
-        sessions.save(chat)
-        opened = gateway.load_chat(chat["id"])
-        assert opened["model"] == ("llama3.2:3b" if name == "gone:1b" else name)
+    chat = sessions.make(model)
+    chat["messages"] = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    sessions.save(chat)
+    return chat["id"]
+
+
+def test_a_chat_whose_model_was_deleted_opens_with_the_selected_one(gateway, installed):
+    gone, here = _saved_chat("gone:1b"), _saved_chat("qwen3:8b")
+    opened = gateway.load_chat(gone)
+    # Another model answered from then on, and nothing said so.
+    assert opened["model"] == "llama3.2:3b"
+    assert opened["stands_in_for"] == {"model": "gone:1b", "why": "gone"}
+    opened = gateway.load_chat(here)
+    assert opened["model"] == "qwen3:8b" and "stands_in_for" not in opened
+    # It is still that chat's own, for when it is back.
+    installed.names.append("gone:1b")
+    opened = gateway.load_chat(gone)
+    assert opened["model"] == "gone:1b" and "stands_in_for" not in opened
+    # Also when it goes while its chat is open.
+    result, _status = gateway.delete_local_model("gone:1b")
+    assert result["model"] == gateway.model == gateway.current_chat()["model"] != "gone:1b"
+    assert gateway.current_chat()["stands_in_for"]["model"] == "gone:1b"
+    # Until somebody chooses another one for it.
+    gateway.set_model("qwen3:8b")
+    assert "stands_in_for" not in gateway.current_chat()
+
+
+def test_a_local_chat_is_not_handed_to_a_cloud_model_because_its_own_is_gone(
+    gateway, installed, monkeypatch
+):
+    from cagentic import providers
+
+    gone = _saved_chat("gone:1b")
+    monkeypatch.setitem(gateway.config, "providers", {"openai": {"api_key": "sk-0123456789"}})
+    monkeypatch.setattr(providers, "look_again", lambda _cfg: None)
+    assert "error" not in gateway.set_model("openai:gpt-5.6")
+    # What was said to a model on this computer went to OpenAI with the next message.
+    opened = gateway.load_chat(gone)
+    assert opened["model"] in installed.names
+    assert gateway.default_model == "openai:gpt-5.6"  # which is what new chats go on with
+    # With nothing else to answer it is said, before anything is sent.
+    installed.names.clear()
+    opened = gateway.load_chat(_saved_chat("gone:2b"))
+    assert opened["model"] == "openai:gpt-5.6" and opened["stands_in_for"]["why"] == "gone"
+
+
+def test_a_chat_goes_back_to_its_cloud_model_when_the_key_is_back(gateway, installed, monkeypatch):
+    from cagentic import providers
+
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    works = providers.Cloud("works", models=("openai:gpt-5.6",))
+    monkeypatch.setattr(providers, "_ask_cloud", lambda *_a: works)
+    chat = _saved_chat("openai:gpt-5.6")
+    gateway.update_settings({"openai_api_key": "sk-0123456789"})
+    assert gateway.load_chat(chat)["model"] == "openai:gpt-5.6"
+    gateway.update_settings({"openai_api_key": ""})
+    now = gateway.current_chat()
+    assert now["model"] in installed.names
+    assert now["stands_in_for"] == {"model": "openai:gpt-5.6", "why": "no_key"}
+    assert gateway.load_chat(chat)["stands_in_for"]["why"] == "no_key"
+    gateway.update_settings({"openai_api_key": "sk-9876543210"})
+    now = gateway.current_chat()
+    assert now["model"] == "openai:gpt-5.6" and "stands_in_for" not in now
+    assert gateway.engine.client.api_key == "sk-9876543210"
+
+
+def test_opening_a_chat_does_not_wait_for_a_frozen_ollama(gateway, installed, monkeypatch):
+    gateway._refresh_model_list()
+    chat = _saved_chat("gone:1b")
+    frozen = threading.Event()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: frozen.wait(20) and [])
+    monkeypatch.setattr(OllamaClient, "list_models", lambda _self: frozen.wait(20) and [])
+    began = time.monotonic()
+    # Nobody knows whether its model is there, so it stays.
+    assert gateway.load_chat(chat)["model"] == "gone:1b"
+    assert time.monotonic() - began < 3
+    frozen.set()
 
 
 class _Downloaded:

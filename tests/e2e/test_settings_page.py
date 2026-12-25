@@ -382,3 +382,76 @@ def test_ollamas_cloud_models_are_not_loaded_here(gw, pg):
     local.look()
     pg.evaluate("openSettings('tuning')")
     until(lambda: local.says().startswith("This is a cloud model."))
+
+
+def test_an_ollama_that_was_never_installed_is_not_called_stopped(gw, pg, monkeypatch):
+    # "Not running" sent people looking for a program that they don't have.
+    said = {"available": False, "ollama": "stopped", "models": []}
+    row = pg.locator('.st-provider[data-provider="ollama"] .st-provider-state')
+    for problem, state in (
+        ("Ollama isn't installed on this computer.", "Not installed"),
+        ("", "Not running"),
+    ):
+        monkeypatch.setattr(gw, "memory_status", lambda p=problem: {**said, "problem": p})
+        pg.evaluate("memPoll()")
+        pg.wait_for_function("p=>ollamaOff()&&mem.problem===p", arg=problem)
+        pg.evaluate("openSettings('models')")
+        sync_api.expect(row).to_have_text(state)
+        pg.evaluate("closeSettings()")
+
+
+def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
+    # "Connected, 7 models" stood beside any made-up key as soon as there was no internet.
+    from cagentic import providers
+
+    known: dict[str, providers.Cloud] = {}
+    asked: list[tuple[str, str]] = []
+
+    def ask(client, provider, base):
+        asked.append((client.api_key, base))
+        time.sleep(0.4)
+        return known.get(base) or known[client.api_key]
+
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(providers, "_ask_cloud", ask)
+    offline = providers._not_reached("OpenAI", providers.OPENAI_URL, Exception())
+    known["sk-mine-0123456789"] = offline
+    gw.update_settings({"openai_api_key": "sk-mine-0123456789"})
+    pg.reload()
+    until(lambda: pg.evaluate("state.bootReady"))
+    asked.clear()
+
+    # It couldn't be checked when it was saved, so that is made up for when the row is looked at.
+    row = pg.locator("[data-provider=openai]")
+    says, problem = row.locator(".st-provider-state"), row.locator(".st-problem")
+    pg.evaluate("openSettings('models')")
+    until(lambda: says.inner_text() == "Checking\u2026")
+    until(lambda: says.inner_text() == "Can\u2019t be reached \u00b7 key ending 6789")
+    assert asked == [("sk-mine-0123456789", providers.OPENAI_URL)]
+    assert "Check your internet connection" in problem.inner_text()
+    assert row.locator(".st-dot.on").count() == 0
+    known["sk-mine-0123456789"] = providers.Cloud("works", models=("openai:gpt-5.6",))
+    row.locator("[data-act=check]").click()
+    until(lambda: says.inner_text() == "Connected \u00b7 key ending 6789 \u00b7 1 model")
+    assert problem.inner_text() == "" and not row.locator("[data-act=check]").is_visible()
+    assert row.locator(".st-dot.on").count() == 1
+
+    # A service of its own: the address and its key are sent together, whichever Save is pressed,
+    # and what is wrong stands under the box it is about.
+    router = "https://router.example/v1"
+    asked.clear()
+    known[router] = providers.Cloud("unsuitable", *providers._wrong_address("router.example"))
+    pg.fill("#setOpenaiKey", "key-of-router-0123")
+    pg.fill("#setOpenaiBase", "router.example/v1/chat/completions")
+    row.locator("[data-act=save-key]").click()
+    until(lambda: says.inner_text() == "Wrong address \u00b7 key ending 0123")
+    assert asked == [("key-of-router-0123", router)]
+    assert pg.input_value("#setOpenaiBase") == router and pg.input_value("#setOpenaiKey") == ""
+    assert pg.evaluate("document.activeElement.id") == "setOpenaiBase"
+    assert pg.get_attribute("#setOpenaiBase", "aria-invalid") == "true"
+    assert pg.get_attribute("#setOpenaiKey", "aria-invalid") is None
+    boxes = [problem.bounding_box()["y"], pg.locator("#setOpenaiBase").bounding_box()["y"]]
+    assert boxes[0] > boxes[1]
+    row.locator("[data-act=remove-key]").click()
+    until(lambda: says.inner_text() == "Not connected")
+    assert problem.inner_text() == "" and not row.locator("[data-act=check]").is_visible()

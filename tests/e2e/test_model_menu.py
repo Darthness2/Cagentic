@@ -454,6 +454,31 @@ def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw
     assert gw._model_spec == GEMMA
 
 
+def test_a_model_typed_as_a_command_is_looked_up_in_the_menu(gw, pg, ollama) -> None:
+    # "/model" had a list of its own, answered with tags ("model → hf.co/unsloth/…") and left the
+    # model it chose to be loaded by the first message.
+    ollama.names = [QWEN, LLAMA, "llama3.2:1b", GEMMA]
+    pg.reload()
+    box, menu = pg.locator("#input"), pg.locator("#modelMenu")
+    box.fill("/model gemma")
+    box.press("Enter")
+    expect(pg.locator("#msName")).to_have_text("Gemma 3 4B")
+    expect(menu).to_be_hidden()
+    deadline = time.monotonic() + 5
+    while GEMMA not in ollama.inside:  # like a click: it doesn't wait for the first message
+        assert time.monotonic() < deadline
+        pg.wait_for_timeout(50)
+
+    box.fill("/model llama")
+    box.press("Enter")
+    expect(pg.locator("#mmSearch")).to_have_value("llama")
+    expect(pg.locator(".mm-item")).to_have_count(2)
+    pg.locator("#mmSearch").press("Enter")
+    expect(pg.locator("#msName")).to_contain_text("Llama 3.2")
+    assert gw._model_spec in (LLAMA, "llama3.2:1b")
+    expect(pg.locator(".j-thread")).not_to_contain_text("model →")
+
+
 def test_a_model_that_runs_on_ollamas_servers_is_not_on_this_computer(gw, pg, ollama) -> None:
     """Ollama lists its cloud models with the downloaded ones, so the menu did too, and its button
     said that it "isn't in memory yet"."""
@@ -487,6 +512,63 @@ def test_the_question_before_a_delete_names_the_model_that_answers_next(
         assert f"goes on with {now}." in asked
     else:
         assert "only one here" in asked
+
+
+def test_the_model_named_before_a_delete_is_the_one_that_answers(gw, pg, ollama) -> None:
+    """The page had a rule of its own for that name, and the gateway another one."""
+    ollama.load(GEMMA)  # in memory, so it goes on at once, where the list begins with Llama
+    pg.evaluate("openModels('installed')")
+    pg.click(f'#mbList [data-dots="{QWEN}"]')
+    pg.click("#ctxMenu [data-do=delete]")
+    expect(pg.locator("#confirmMsg")).to_contain_text("goes on with Gemma 3 4B.")
+    ollama.unload(GEMMA)
+    ollama.load(LLAMA)  # another window did that, while the question stood there
+    pg.click("#confirmOk")
+    until(pg, f"state.settings.model === '{GEMMA}'")
+    assert gw._model_spec == GEMMA
+
+    # What is deleted now is only what new chats would have begun with.
+    pg.keyboard.press("Escape")
+    gw._activate_model(LLAMA)  # an old chat is open
+    pg.reload()
+    pg.wait_for_selector("#modelSwitch:enabled")
+    pg.evaluate("openModels('installed')")
+    pg.click(f'#mbList [data-dots="{GEMMA}"]')
+    pg.click("#ctxMenu [data-do=delete]")
+    assert "selected" not in pg.inner_text("#confirmMsg")
+    pg.click("#confirmOk")
+    expect(pg.locator("#mbToast")).to_contain_text("New chats begin with Llama 3.2 3B now.")
+    assert gw.default_model == LLAMA
+
+
+def test_a_chat_with_a_model_that_is_gone_says_who_answers_instead(gw, pg, ollama) -> None:
+    """It opened with whatever was selected, and nothing in it said that its own model was gone."""
+    chats = {}
+    for model in ("gone:7b", "openai:gpt-5.6", LLAMA):
+        chat = {**sessions.make(model), "title": model}
+        chat["messages"] = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "yo"},
+        ]
+        sessions.save(chat)
+        chats[model] = chat["id"]
+    note = pg.locator(".note-row")
+    for model, says, ways in (
+        ("gone:7b", "Gone 7B, which isn\u2019t on this computer any more", "Download it"),
+        ("openai:gpt-5.6", "GPT-5.6, which needs a key from OpenAI", "Add the key"),
+    ):
+        pg.evaluate("id => loadChat(id)", chats[model])
+        expect(note).to_have_count(1)
+        expect(note).to_contain_text(f"This chat was with {says}. Qwen3 0.6B answers from here on.")
+        expect(note.locator("button")).to_have_text([ways, "Another model"])
+    pg.reload()  # it is the open chat, so it says so again
+    expect(note).to_have_count(1)
+    note.locator("button").first.click()
+    expect(pg.locator("#setOpenaiKey")).to_be_focused()
+    pg.keyboard.press("Escape")
+    pg.evaluate("id => loadChat(id)", chats[LLAMA])
+    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
+    expect(note).to_have_count(0)
 
 
 # -- when the app itself doesn't answer -------------------------------------------------------
