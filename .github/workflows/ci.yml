@@ -63,7 +63,7 @@ jobs:
   # regression hides.
   test:
     name: ${{ matrix.os }} · py${{ matrix.python }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner || matrix.os }}
     # The suite takes a few minutes; a job past this is hung, not slow.
     timeout-minutes: 30
     strategy:
@@ -77,6 +77,14 @@ jobs:
         include:
           - os: ubuntu-latest
             python: "3.10"
+          # Same job, on an Intel Mac. Every push asked for three Apple silicon Macs, the desktop
+          # build included, and GitHub had none left for this one on 8 of 10 commits on Dec 25,
+          # 2026: it cancels a job after 15 minutes without a machine, and a required check that
+          # never ran blocks the merge. It always had an Intel Mac. The name stays
+          # "macos-latest", because the branch rules ask for it by name.
+          - os: macos-latest
+            python: "3.13"
+            runner: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
