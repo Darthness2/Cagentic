@@ -50,7 +50,7 @@ import requests
 
 from . import magnitude_files, storage
 from .fmt import fmt_bytes
-from .magnitude_client import forget_context
+from .magnitude_client import note_model
 from .model_hub import DAMAGED, IN_THE_WAY, PERHAPS, STAYS, WAIT, PullProblem
 from .model_memory import Answer, Latest
 from .ollama_client import OllamaError
@@ -342,7 +342,9 @@ def simplify(model: dict) -> dict:
     tag = held.get("_tag") or "NotInstalled"
     memory = held.get("residencyState") or {}
     loaded = memory.get("_tag") or ""
-    held_in = (memory.get("allocation") or {}).get("memoryDomains") or []
+    allocation = memory.get("allocation") or {}
+    held_in = allocation.get("memoryDomains") or []
+    thoughts = (capabilities.get("reasoning") or {}).get("efforts") or []
 
     source = (model.get("origin") or {}).get("source") or {}
 
@@ -378,8 +380,14 @@ def simplify(model: dict) -> dict:
         "license": str(shown.get("license") or ""),
         "params": int(params.get("totalParameters") or 0),
         "active_params": int(params.get("activeParameters") or 0),
-        "context": int((assessment.get("served") or {}).get("contextLength") or 0),
+        # The longest chat it takes: as it is loaded, or would be now. 0 while that isn't known.
+        "context": int(
+            allocation.get("contextWindowTokens")
+            or (assessment.get("served") or {}).get("contextLength")
+            or 0
+        ),
         "tools": bool(capabilities.get("tools")),
+        "always_thinks": bool(thoughts) and "none" not in thoughts,
         "state": state,
         # Trying out what makes a new model quickest here. Nothing can use the model before that.
         "tuning": tag in ("Optimizing", "OptimizationPending"),
@@ -615,7 +623,8 @@ class Engine:
             chosen = (sizes.get("current") or {}).get("_tag")
             if chosen == "Auto" and int(sizes.get("autoRung") or 0) > MAX_CONTEXT:
                 self._run("models", "context", model, str(MAX_CONTEXT))
-                forget_context(model)
+                self._outdated = self._models.mark()
+                note_model(model, MAX_CONTEXT)
         except (MagnitudeError, TypeError, ValueError):
             _log.warning("could not limit the context of %s", model, exc_info=True)
             return
@@ -754,11 +763,12 @@ class Engine:
         return list(self._known)
 
     def _remember(self, rows: list[dict]) -> None:
+        keep = ("id", "name", "quant", "size", "params", "external", "found_in")
+        before = {m["id"]: m.get("context") for m in self.known_models()}
         known = [
-            {
-                key: m[key]
-                for key in ("id", "name", "quant", "size", "params", "external", "found_in")
-            }
+            # It says how long a chat a model takes only once it has tried it out here, and starts
+            # over with that whenever something changed.
+            {**{key: m[key] for key in keep}, "context": m["context"] or before.get(m["id"]) or 0}
             for m in rows
             if m["state"] in HAVE
         ]
@@ -797,6 +807,8 @@ class Engine:
             self.looked, self._took = time.monotonic(), time.monotonic() - began
         own_memory = self._card_has_memory()
         rows = [_place(simplify(m), own_memory) for m in listed.get("models") or []]
+        for m in rows:
+            note_model(m["id"], m["context"], m["always_thinks"])
         # A list read before its folders were looked through is short, not empty.
         if listed.get("initializing") is not True:
             self._remember(rows)

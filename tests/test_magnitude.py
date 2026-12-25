@@ -74,6 +74,8 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(magnitude, "_home", lambda: tmp_path / "home")
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(magnitude, "engine", magnitude.Engine())
+    monkeypatch.setattr(magnitude_client, "_contexts", {})
+    monkeypatch.setattr(magnitude_client, "_always_think", set())
 
 
 # -- the chat protocol ------------------------------------------------------
@@ -91,19 +93,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        data = [{"id": MODEL, "context_length": 131072}]
-        self._send(200, json.dumps({"object": "list", "data": data}).encode())
+        body = {"object": "list", "data": self.server.models}
+        self._send(200, json.dumps(body).encode())
 
     def do_POST(self):
         size = int(self.headers["Content-Length"])
-        self.server.bodies.append(json.loads(self.rfile.read(size)))
-        self._send(*self.server.reply)
+        body = json.loads(self.rfile.read(size))
+        self.server.bodies.append(body)
+        reply = self.server.reply
+        self._send(*(reply(body) if callable(reply) else reply))
 
 
 @pytest.fixture()
 def server():
     httpd = HTTPServer(("127.0.0.1", 0), _Handler)
     httpd.bodies = []
+    httpd.models = [{"id": MODEL, "context_length": 131072}]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield httpd
     httpd.shutdown()
@@ -194,11 +199,72 @@ def test_dials_are_sent_under_magnitudes_names(server):
     assert "num_ctx" not in body and "repeat_penalty" not in body
 
 
+def _always_thinks(body):
+    """LFM2.5: what 0.3.51 says to a request that wants its thoughts left out."""
+    if body.get("enable_thinking") is False:
+        why = "reasoning cannot be disabled for this model; supported values: high"
+        return 400, json.dumps({"error": {"message": why, "code": "invalid_request"}}).encode()
+    if body.get("stream"):
+        return _stream(_delta(reasoning_content="Hm."), _delta(content="Yellow", finish="stop"))
+    message = {"message": {"content": "Colour of lemons", "reasoning_content": "Hm."}}
+    return 200, json.dumps({"choices": [message]}).encode()
+
+
+def test_a_model_that_always_thinks_answers_with_thinking_switched_off(server):
+    # Every message ended in "reasoning cannot be disabled for this model; supported values: high",
+    # and no chat with such a model ever got a name.
+    server.reply = _always_thinks
+    client = _client(server, think=False)
+    for _ in range(2):
+        done = list(client.chat_stream_assembled(MODEL, ASK))[-1][1]
+        assert done["message"]["content"] == "Yellow"
+    assert len(server.bodies) == 3  # it isn't asked for the impossible twice
+    assert client.short_answer(MODEL, "Name this chat") == "Colour of lemons"
+    assert len(server.bodies) == 4
+    # Its thoughts come first, and 32 tokens were over before the name began.
+    assert server.bodies[-1]["max_tokens"] > 300
+    client.short_answer("hf:a/b/other.gguf", "Name this chat")
+    assert server.bodies[4]["enable_thinking"] is False and server.bodies[4]["max_tokens"] == 32
+
+
+def test_whether_a_model_always_thinks_is_known_from_its_listing(server):
+    server.models = [{"id": MODEL, "context_length": 131072, "reasoning": {"mandatory": True}}]
+    server.reply = _always_thinks
+    client = _client(server, think=False)
+    client.models()
+    client.chat(MODEL, ASK)
+    assert len(server.bodies) == 1 and "enable_thinking" not in server.bodies[0]
+
+
 def test_the_context_window_is_the_one_magnitude_serves(server):
     client = _client(server)
     assert client.list_models() == [f"magnitude:{MODEL}"]
     assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 131072
     assert providers.price_for(f"magnitude:{MODEL}", {}) == (0.0, 0.0)
+
+
+def test_a_window_that_shrank_is_known_from_the_next_reply_on(server):
+    # `magnitude memory set --ram-max` made 32,768 out of 128,000 in the middle of a chat, and the
+    # meter and the shortening of the chat went by 128,000 until the app was closed.
+    server.reply = 200, json.dumps({"choices": [{"message": {"content": "hi"}}]}).encode()
+    client = _client(server)
+    client.chat(MODEL, ASK)
+    server.models = [{"id": MODEL, "context_length": 32768}]
+    client.chat(MODEL, ASK)
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 32768
+
+
+def test_a_refusal_tells_the_window(server):
+    said = "the input requires 9000 tokens but the loaded context is 4096"
+    error = {"message": said, "code": "context_length_exceeded"}
+    server.reply = 400, json.dumps({"error": error}).encode()
+    with pytest.raises(OllamaError):
+        _client(server).chat(MODEL, ASK)
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 4096
+    server.reply = _stream(_delta(content="Ok"), {"error": {**error, "message": "9 of 8000"}})
+    with pytest.raises(OllamaError):
+        list(_client(server).chat_stream_assembled(MODEL, ASK))
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 8000
 
 
 def test_a_message_starts_the_engine_once_and_says_so_when_it_cannot():
@@ -349,6 +415,29 @@ def test_downloaded_models_are_remembered_for_when_it_is_not_running(cli, monkey
     assert later.known_models() == []
 
 
+def test_the_window_is_known_before_the_first_message_after_a_start(cli, monkeypatch):
+    # 32,768 stood in the meter until a reply had come, for a model that was loaded with 131,072.
+    spec = f"magnitude:{MODEL}"
+    assert providers.context_window_for(spec, {}) == 32768  # nothing is known of it yet
+    cli.models = [record(INSTALLED)]
+    magnitude.engine.rows()
+    assert providers.context_window_for(spec, {}) == 131072
+    # In its first minutes Magnitude tries its models out again and says nothing about them.
+    cli.models = [record(INSTALLED, servingState={"_tag": "Pending"})]
+    magnitude.engine.rows()
+    monkeypatch.setattr(magnitude_client, "_contexts", {})  # and then Cagentic is started again
+    monkeypatch.setattr(magnitude, "engine", magnitude.Engine())
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    assert providers.context_window_for(spec, {}) == 131072
+
+
+def test_a_loaded_model_takes_as_long_a_chat_as_it_was_loaded_for(cli):
+    loaded = {"_tag": "Ready", "allocation": {"contextWindowTokens": 65536}}
+    cli.models = [record({"_tag": "Installed", "residencyState": loaded})]
+    assert magnitude.engine.rows()[0]["context"] == 65536
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 65536
+
+
 def test_its_suggestions_are_remembered_for_when_it_is_not_running(cli, monkeypatch):
     cli.picks = [record(None, modelId="hf:a/b/c")]
     assert [p["id"] for p in magnitude.engine.picks()] == ["hf:a/b/c"]
@@ -391,7 +480,7 @@ def test_a_huge_automatic_context_is_limited_before_the_first_load(
     change = ["models", "context", MODEL, "131072", "--json"]
     assert asked == [["models", "context", MODEL, "--json"]] + [change] * limited
     assert cli.calls[-1][1] == "load"
-    assert (MODEL in magnitude_client._contexts) is not limited
+    assert magnitude_client.known_context(MODEL) == (131072 if limited else 786432)
 
 
 def test_a_model_still_loads_when_its_context_cannot_be_read(cli):
