@@ -350,6 +350,22 @@ def test_ollamas_cloud_models_are_not_loaded_here(gw, pg):
     until(lambda: local.says().startswith("This is a cloud model."))
 
 
+def test_an_ollama_that_was_never_installed_is_not_called_stopped(gw, pg, monkeypatch):
+    # "Not running" sent people looking for a program that they don't have.
+    said = {"available": False, "ollama": "stopped", "models": []}
+    row = pg.locator('.st-provider[data-provider="ollama"] .st-provider-state')
+    for problem, state in (
+        ("Ollama isn't installed on this computer.", "Not installed"),
+        ("", "Not running"),
+    ):
+        monkeypatch.setattr(gw, "memory_status", lambda p=problem: {**said, "problem": p})
+        pg.evaluate("memPoll()")
+        pg.wait_for_function("p=>ollamaOff()&&mem.problem===p", arg=problem)
+        pg.evaluate("openSettings('models')")
+        sync_api.expect(row).to_have_text(state)
+        pg.evaluate("closeSettings()")
+
+
 def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
     # "Connected, 7 models" stood beside any made-up key as soon as there was no internet.
     from cagentic import providers

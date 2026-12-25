@@ -5562,7 +5562,7 @@ function stRenderProviders(){
     let label, on, saved=false;
     if(name==='ollama'){
       const off=ollamaOff();
-      on=p.models>0&&!off; label=off?'Not running':on?count:'No models yet';
+      on=p.models>0&&!off; label=off?(/isn.t installed/.test(mem.problem)?'Not installed':'Not running'):on?count:'No models yet';
       const host=$('#setOllamaHost');
       if(host!==document.activeElement) host.value=p.host||'';
       host.disabled=!!p.host_from_env;
