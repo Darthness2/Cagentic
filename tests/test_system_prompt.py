@@ -92,3 +92,149 @@ def test_the_default_prompt_is_smaller_than_the_all_groups_one():
     lean = size(prompt_for(DEFAULT_GROUPS))
     full = size(prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS)))
     assert lean < full, "describing fewer tools should not cost more tokens"
+
+
+# -- what a person asks first ------------------------------------------------
+
+
+def engine_for(tmp_path, monkeypatch, *, num_ctx=32768, model="qwen3:8b", limits=0, groups=None):
+    from cagentic.engine import QueryEngine
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    class Client:
+        asked = 0
+
+        def model_limits(self, _model):
+            Client.asked += 1
+            return {"context": limits}
+
+        def chat(self, model=None, messages=(), tools=None, **_kwargs):
+            self.request = {"messages": list(messages), "tools": tools or []}
+            return {"role": "assistant", "content": "Fine."}
+
+    state = AppState(workspace=tmp_path, home=tmp_path, tool_groups=groups)
+    state.active_model_spec = model
+    engine = QueryEngine(
+        Client(), state, model, config={"ollama": {"num_ctx": num_ctx}}, stream=False
+    )
+    engine.learning = False
+    return engine
+
+
+def test_the_model_knows_the_date_and_not_the_time(tmp_path, monkeypatch):
+    # "What day is it?" and "remind me tomorrow" were answered with a guess. With the time in it,
+    # every request would start differently and a local model would read all of it again.
+    from cagentic import engine as engine_module
+
+    now = [1_798_200_000.0]
+    monkeypatch.setattr(engine_module.time, "localtime", lambda *_a: _gmtime(now[0]))
+    engine = engine_for(tmp_path, monkeypatch)
+    first = engine.messages[0]["content"]
+    assert "- Today is Friday, December 25, 2026 (2026-12-25)." in first
+    now[0] += 3600
+    list(engine.submit_message("hello"))
+    assert engine.messages[0]["content"] == first
+    # An app that stays open over midnight tells the next message the new date.
+    now[0] += 86400
+    list(engine.submit_message("and now?"))
+    assert "- Today is Saturday, December 26, 2026 (2026-12-26)." in engine.messages[0]["content"]
+
+
+def _gmtime(stamp):
+    import datetime
+
+    moment = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc)
+    return moment.timetuple()
+
+
+def test_only_a_local_model_is_told_that_nothing_leaves_the_computer(tmp_path, monkeypatch):
+    claim = "Nothing leaves it unless"
+    for model, name, local in (
+        ("qwen3:8b", "qwen3:8b", True),
+        ("magnitude:qwen4-35b", "qwen4-35b", True),
+        ("gpt-oss:120b-cloud", "gpt-oss:120b-cloud", False),
+        ("openai:gpt-4o", "gpt-4o", False),
+        ("anthropic:claude-opus-4-8", "claude-opus-4-8", False),
+    ):
+        text = engine_for(tmp_path, monkeypatch, model=model).messages[0]["content"]
+        assert (claim in text) is local, model
+        # "Which model are you?" is one of the first things people ask.
+        assert f"The model behind you is {name}." in text
+        assert "in a terminal" not in text and "via Ollama" not in text
+
+
+def test_what_is_switched_off_is_said_instead_of_promised():
+    text = prompt_for(DEFAULT_GROUPS)
+    assert "Switched off right now: keeping notes, setting reminders" in text
+    assert "Settings > Tools" in text and "Never say you did it" in text
+    everything = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
+    assert "Switched off right now" not in everything
+    assert "setting reminders" in everything
+
+
+# -- a model that reads little at once ---------------------------------------
+
+
+@pytest.mark.parametrize("limits", [0, 131072])
+def test_a_roomy_window_gets_every_chosen_tool(tmp_path, monkeypatch, limits):
+    engine = engine_for(tmp_path, monkeypatch, num_ctx=16384, limits=limits)
+    list(engine.submit_message("hello"))
+    names = {t["function"]["name"] for t in engine.client.request["tools"]}
+    assert {"git_status", "run_bash", "task_create"} <= names
+    assert not engine.context_usage()["fewer_tools"]
+
+
+def test_an_8k_model_keeps_the_main_tools_and_half_of_its_window(tmp_path, monkeypatch):
+    # The setting says 32K, but the model was made for 8K and Ollama quietly uses that. All tools
+    # and instructions together are 6,000 tokens: the chat had to fit in what was left.
+    engine = engine_for(
+        tmp_path, monkeypatch, limits=8192, groups=set(DEFAULT_GROUPS) | {"reminders"}
+    )
+    events = list(engine.submit_message("hello"))
+    names = {t["function"]["name"] for t in engine.client.request["tools"]}
+    assert {"read_file", "web_search", "run_bash", "reminder_add"} <= names
+    assert not names & {"git_status", "task_create", "mcp_call"}
+    usage = engine.context_usage()
+    assert usage["limit"] == 8192 and usage["fewer_tools"]
+    assert usage["parts"]["instructions"] + usage["parts"]["tools"] < 8192 / 2
+    prompt = engine.client.request["messages"][0]["content"]
+    assert "reads only 8,192 tokens" in prompt and "working with Git" in prompt
+    assert not [e for e in events if e.kind == "warn"]
+    assert engine.client.asked == 1
+
+
+def test_a_4k_model_can_still_hold_a_conversation(tmp_path, monkeypatch):
+    engine = engine_for(tmp_path, monkeypatch, num_ctx=4096)
+    list(engine.submit_message("hello"))
+    assert engine.client.request["tools"] == []
+    prompt = engine.client.request["messages"][0]["content"]
+    assert "Tools you have:" not in prompt and "TEXT TOOL PROTOCOL" not in prompt
+    usage = engine.context_usage()
+    assert usage["used"] < 4096 * 0.4
+    for i in range(12):
+        list(engine.submit_message(f"question {i} " + "please explain " * 40))
+        sent = engine.client.request["messages"]
+        assert sent[-1]["content"].startswith(f"question {i}")
+        assert engine.context_usage()["used"] <= 4096
+
+
+def test_a_helper_keeps_its_role_when_the_prompt_is_written_again(tmp_path, monkeypatch):
+    from cagentic.engine import QueryEngine
+    from cagentic.subagent import fork_subagent
+
+    seen = []
+
+    class Client:
+        def model_limits(self, _model):
+            return {"context": 8192}
+
+        def chat(self, model=None, messages=(), **_kwargs):
+            seen.append(messages[0]["content"])
+            return {"role": "assistant", "content": "Done."}
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    state = AppState(workspace=tmp_path, home=tmp_path)
+    parent = QueryEngine(Client(), state, "qwen3:8b", config={}, stream=False)
+    fork_subagent(parent, "Look around", role="You are the tester.")
+    assert "You are the tester." in seen[0]

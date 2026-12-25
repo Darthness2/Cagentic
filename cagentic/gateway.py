@@ -261,7 +261,7 @@ class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
 
-from .engine import _PLAN_RX, _extract_plan, normalize_messages_for_api
+from .engine import _PLAN_RX, SMALL_WINDOW, _extract_plan, normalize_messages_for_api
 
 _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 
@@ -1003,7 +1003,11 @@ class Gateway:
         return command_utils.boolean_value(gw_cfg.get("panels", True), True)
 
     def _composed_suffix(
-        self, *, system_prompt: str | None = None, panels: bool | None = None
+        self,
+        *,
+        system_prompt: str | None = None,
+        panels: bool | None = None,
+        engine=None,
     ) -> str:
         """Build the live gateway prompt without a per-turn device tail.
 
@@ -1019,12 +1023,14 @@ class Gateway:
         style = _RESPONSE_STYLE_PROMPTS.get(self._response_style)
         if style:
             parts.append(style)
-        if self.panels_enabled if panels is None else panels:
+        # A thousand tokens about panels are more than a small model has to spare for looks.
+        window = (engine or self.engine).context_window(ask=False)
+        if (self.panels_enabled if panels is None else panels) and not 0 < window < SMALL_WINDOW:
             parts.append(_HUD_INSTRUCTIONS)
         parts.append(personal_os.system_context())
         parts.append(inbox.system_context())
         parts.append(routines.system_context())
-        return "\n\n".join(parts)
+        return "\n\n".join(part for part in parts if part)
 
     @staticmethod
     def chat_config(session: dict | None) -> dict:
@@ -1082,9 +1088,13 @@ class Gateway:
         # produces charts for nobody.
         if panels is not None:
             state.update(panels_enabled=panels)
+        # Asks a model that is used for the first time how much it can read, before the prompt
+        # is written for it.
+        engine.context_window()
         engine.system_suffix = self._composed_suffix(
             system_prompt=profile["system_prompt"] or None,
             panels=panels,
+            engine=engine,
         )
         if profile["temperature"] is not None:
             engine.temperature = profile["temperature"]
@@ -3734,7 +3744,7 @@ class Gateway:
             )
             engine.executor.widget_action = self.engine.executor.widget_action
             engine.executor.ask_user = self.ask_user
-            engine.system_suffix = self._composed_suffix()
+            engine.system_suffix = self._composed_suffix(engine=engine)
             engine.project_context = context
             engine.load_messages(data.get("messages", []))
             engine.session_id = session_id

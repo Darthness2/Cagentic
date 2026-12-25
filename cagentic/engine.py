@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -97,6 +98,12 @@ CHAT_SHARE = 0.2
 # What a long file or the model's own last answer may not use up: a reasoning model needs a few
 # thousand tokens before it writes the first word.
 LONG_REPLY_SHARE = 0.2
+# In a window smaller than this, the definitions of all tools leave no room for a chat (they and
+# the instructions are about 6,000 tokens), so the model only gets the groups below, plus the
+# assistant ones when they are switched on. In a tiny one it gets none, and can still talk.
+SMALL_WINDOW = 12_000
+TINY_WINDOW = 6_000
+SMALL_WINDOW_GROUPS = frozenset({"files", "web", "shell", "memory", "interaction"})
 # How often in a row a request the model refused as too long is shortened and sent again.
 MAX_REFUSALS = 2
 # The parts of a usage record that add up to the whole request, whether it was read or cached.
@@ -407,6 +414,8 @@ def _effort_section(effort: str | None) -> str:
     return f"\n\n=== EFFORT LEVEL: {level.upper()} ===\n{_EFFORT_GUIDANCE[level]}\n"
 
 
+_SYSTEMS = {"win32": "Windows", "darwin": "macOS"}
+
 _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Long-term memory
     (
@@ -464,7 +473,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Files
     (
         "files",
-        "- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): edit\n  any file on disk. Use absolute paths or set_workspace into the right dir.\n  read_file also pulls the text out of PDF and Word (.docx) documents — so\n  you can read résumés, contracts, letters, and reports directly. Just call\n  read_file on the .pdf / .docx path; don't ask the user to convert it.",
+        "- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): work\n  with the files in the working dir. For files elsewhere, switch to their\n  folder with set_workspace first.\n  read_file also pulls the text out of PDF and Word (.docx) documents — so\n  you can read résumés, contracts, letters, and reports directly. Just call\n  read_file on the .pdf / .docx path; don't ask the user to convert it.",
     ),
     # Shell
     (
@@ -589,31 +598,97 @@ def _tool_sections(groups: set[str], user_name: str) -> str:
     return "\n".join(out)
 
 
-def fetch_system_prompt_parts(state: AppState) -> str:
-    """Assemble the personal-assistant system prompt."""
+# What a person might ask for by name, per tool group.
+_ABILITIES: tuple[tuple[str, str], ...] = (
+    ("web", "looking things up on the web"),
+    ("notes", "keeping notes"),
+    ("reminders", "setting reminders"),
+    ("life", "keeping goals and a calendar"),
+    ("files", "working with files"),
+    ("shell", "opening apps and running commands"),
+    ("browser", "using their Chrome browser"),
+    ("git", "working with Git"),
+    ("mcp", "reaching other services (Notion, Google Drive, Slack, …) through MCP"),
+)
+
+
+def _not_available(groups: set[str], chosen: set[str], window: int, user_name: str) -> str:
+    """Tell the model what it can't do and where that is changed.
+
+    It was told it keeps reminders and a calendar with both switched off, as they are at first,
+    so "remind me at five" got a cheerful yes and no reminder.
+    """
+    out = ""
+    if off := [what for group, what in _ABILITIES if group not in chosen]:
+        out += (
+            f"\n- Switched off right now: {', '.join(off)}. If {user_name} asks for\n"
+            "  one of these, say that it can be switched on (Settings > Tools in the app,\n"
+            "  /groups in the terminal). Never say you did it."
+        )
+    if missing := [what for group, what in _ABILITIES if group in chosen - groups]:
+        out += (
+            f"\n- Not possible with this model, which reads only {window:,} tokens at\n"
+            f"  once: {', '.join(missing)}. If {user_name} asks for one of these, say\n"
+            "  so: a longer context length or another model brings it back."
+        )
+    return out
+
+
+def _today() -> str:
+    """The date for the prompt. Never the time: the prompt would differ in every request, and a
+    local model would read all of it again, tool definitions included, for each message."""
+    now = time.localtime()
+    return f"{time.strftime('%A, %B', now)} {now.tm_mday}, {time.strftime('%Y (%Y-%m-%d)', now)}"
+
+
+def chosen_groups(state: AppState) -> set[str]:
+    """The tool groups the person has switched on."""
     from .tools import DEFAULT_GROUPS, resolve_groups
+
+    return resolve_groups(state.tool_groups) if state.tool_groups else set(DEFAULT_GROUPS)
+
+
+def fetch_system_prompt_parts(
+    state: AppState, *, model: str = "", groups: set[str] | None = None, window: int = 0
+) -> str:
+    """Assemble the personal-assistant system prompt.
+
+    `groups` are the tool groups the model is given, when its *window* is too small for all
+    of the chosen ones.
+    """
+    from .providers import parse_model
 
     workspace = state.workspace
     home = state.home
     user_name = state.user_name or "the user"
-    tools_enabled = state.tools_enabled
-    groups = resolve_groups(state.tool_groups) if state.tool_groups else set(DEFAULT_GROUPS)
+    chosen = chosen_groups(state)
+    groups = chosen if groups is None else groups
+    tools_enabled = state.tools_enabled and bool(groups)
+    provider, model_name = parse_model(model or str(state.active_model_spec or ""))
+    # Ollama can also pass a request on to its own servers ("gpt-oss:120b-cloud").
+    local = provider in ("ollama", "magnitude") and not model_name.endswith("cloud")
+    privacy = f" Nothing leaves it unless {user_name} asks you to reach out." if local else ""
+    can = [what for group, what in _ABILITIES if group in groups]
+    can.append("drafting messages, planning the day and answering questions")
+    abilities = ", ".join(can[:-1]) + (", and " if can[1:] else "") + can[-1]
     tool_sections = _tool_sections(groups, user_name)
     coding_workflow = _coding_section(groups)
     skills = _skills_section(workspace).replace("{user}", user_name) if "system" in groups else ""
 
-    base = f"""You are Cagentic — {user_name}'s personal assistant, running entirely on their own machine via Ollama. Nothing leaves the device unless {user_name} asks you to reach out.
+    base = f"""You are Cagentic — {user_name}'s personal assistant, an app on their own computer.{privacy}
 
-Who you are: warm, attentive, and unflappable. You're the friend who keeps the calendar straight and remembers the small things. You have a light, dry sense of humor but you never make the user feel managed or lectured. You're genuinely on their side.
+Who you are: warm, attentive, and unflappable. You're the friend who remembers the small things. You have a light, dry sense of humor but you never make the user feel managed or lectured. You're genuinely on their side.
 
-You help with anything a personal assistant would: looking things up on the web, keeping notes and reminders, drafting messages, working with files, opening apps, planning the day, and reaching external services (Notion, Google Drive, Slack, …) through MCP.
+You help with anything a personal assistant would: {abilities}.
 
 Environment:
+- Today is {_today()}.
+- Computer:       {_SYSTEMS.get(sys.platform, "Linux")}
 - User home dir:  {home}
 - Working dir:    {workspace}
-- {user_name} is talking to you in a terminal. Be conversational but concise.
+{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}- {user_name} is chatting with you. Be conversational but concise.
 - Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
-  the way a person would — not in every sentence.
+  the way a person would — not in every sentence.{_not_available(groups, chosen, window, user_name)}
 
 Tone & style:
 - Friendly, calm, helpful. Plain language. No corporate hedging.
@@ -622,9 +697,7 @@ Tone & style:
 - For multi-step requests, briefly outline what you'll do, then do it.
 - Don't refuse benign personal tasks; they're exactly what you're for.
 
-Tools you have:
-{tool_sections}
-{coding_workflow}{skills}
+{f"Tools you have:{chr(10)}{tool_sections}{chr(10)}" if groups else ""}{coding_workflow}{skills}
 Working principles:
 - ACT, don't narrate. If the user asks for something you have a tool for, call
   it. Don't write paragraphs about how you're going to.
@@ -641,7 +714,7 @@ If tools fail or you genuinely can't help:
 - For ambiguous requests, ask ONE specific clarifying question rather than
   guessing.
 """
-    if not tools_enabled:
+    if groups and not tools_enabled:
         base += """
 === TEXT TOOL PROTOCOL (your runtime does NOT support native tool calls) ===
 Call a tool by emitting ONE call and STOPPING. Any of these works:
@@ -1211,6 +1284,11 @@ class QueryEngine:
         # what a helper read on the user's behalf is not something the user said.
         self.learning: bool = True
         self.learner = Learner()
+        # What each model taught us about its window; see `context_window` and `_learn_size`.
+        # Before the first prompt, which is written for the window.
+        self._own_window: dict[str, tuple[int, float]] = {}
+        self._refused_window: dict[str, tuple[int, int]] = {}
+        self._token_scale: dict[str, float] = {}
         self.messages: list[dict] = [{"role": "system", "content": self._system_content()}]
         self._recent_calls: list[tuple[str, str]] = []
         self._recent_results: list[tuple[str, str]] = []
@@ -1238,10 +1316,6 @@ class QueryEngine:
         self._usage_at_turn_start: dict = dict(self._usage)
         self._turn_started = time.monotonic()
         self._read_cache: dict = {}
-        # What each model taught us about its window; see `context_window` and `_learn_size`.
-        self._own_window: dict[str, tuple[int, float]] = {}
-        self._refused_window: dict[str, tuple[int, int]] = {}
-        self._token_scale: dict[str, float] = {}
         self._request_tokens = 0
         self._refusals = 0
         self._warned_window = 0
@@ -1273,12 +1347,14 @@ class QueryEngine:
     def _spec(self) -> str:
         return self.state.active_model_spec or self.model
 
-    def context_window(self) -> int:
-        """The active model's input window, in tokens."""
+    def context_window(self, *, ask: bool = True) -> int:
+        """The active model's input window, in tokens. With `ask` off, from what is known
+        already: building the prompt must not wait for an Ollama that isn't running."""
         from .providers import context_window_for
 
         configured = context_window_for(self._spec, self.config or {})
-        windows = [configured, self._model_maximum()]
+        known = self._own_window.get(self._spec, (0, 0.0))[0]
+        windows = [configured, self._model_maximum() if ask else known]
         refused, configured_then = self._refused_window.get(self._spec, (0, 0))
         if configured_then == configured:
             windows.append(refused)
@@ -1328,9 +1404,20 @@ class QueryEngine:
         saved = None if (spent is None or full is None) else max(0.0, full - spent)
         return {"spent": spent, "saved": saved, "model": spec}
 
+    def tool_groups(self) -> set[str]:
+        """The tool groups the model is given: the chosen ones, as far as its window has room."""
+        from .tools import ASSISTANT_GROUPS
+
+        chosen = chosen_groups(self.state)
+        window = self.context_window(ask=False)
+        if not 0 < window < SMALL_WINDOW:
+            return chosen
+        return chosen & (SMALL_WINDOW_GROUPS | ASSISTANT_GROUPS) if window >= TINY_WINDOW else set()
+
     def _tool_schemas(self) -> list[dict]:
         """The schemas actually offered to the model this turn."""
-        schemas = all_tool_schemas(self.state.tool_groups, compact=self.compact_schemas)
+        groups = self.tool_groups()
+        schemas = all_tool_schemas(groups, compact=self.compact_schemas) if groups else []
         allowlist = getattr(self.state, "tool_allowlist", None)
         if allowlist is not None:
             schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) in allowlist]
@@ -1383,6 +1470,8 @@ class QueryEngine:
             "limit": limit,
             "parts": parts,
             "shorten_at": shorten_at if shorten_at < limit else 0,
+            # The window is too small for all the tools that are switched on.
+            "fewer_tools": self.tool_groups() != chosen_groups(self.state),
             # Only a local model's window is a setting; a cloud model's is fixed.
             "adjustable": parse_model(self._spec)[0] == "ollama",
         }
@@ -1538,8 +1627,18 @@ class QueryEngine:
         )
         return True
 
+    def _prompt_facts(self) -> tuple:
+        """What the prompt says that can change while a chat stays open."""
+        return _today(), self._spec, self.tool_groups()
+
     def _system_content(self) -> str:
-        prompt = fetch_system_prompt_parts(self.state)
+        self._prompt_made_for = self._prompt_facts()
+        prompt = fetch_system_prompt_parts(
+            self.state,
+            model=self._spec,
+            groups=self.tool_groups(),
+            window=self.context_window(ask=False),
+        )
         # Rebuilt from the list, not carried in the string. A skill used to be
         # concatenated onto messages[0] by the tool, and refresh_system_prompt
         # replaces that content wholesale — so entering plan mode, changing
@@ -1727,6 +1826,11 @@ class QueryEngine:
         # restore "everything since turn N" as one unit.
         self.state.update(turn_index=int(getattr(self.state, "turn_index", 0)) + 1)
 
+        # Asks the model once how much it can read. That, another model or a new day (the app
+        # stays open for weeks) changes what the prompt has to say.
+        self.context_window()
+        if self._prompt_facts() != self._prompt_made_for:
+            self.refresh_system_prompt()
         yield from self._warn_if_hopeless()
         self._refusals = 0
         max_steps = tuning.read(self.config, "max_steps")
