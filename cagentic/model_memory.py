@@ -220,7 +220,13 @@ class ModelMemory:
         for again in (False, True):
             if op["call"].ended:
                 return
-            op.update(waits_for="", file_size=self._size_on_disk(op["model"]))
+            op["waits_for"] = ""
+            if not again:
+                # Beside the load, not before it: with a busy disk the list takes seconds, and all
+                # it is asked for is the "(24 GB)" in "Loading…".
+                threading.Thread(
+                    target=self._weigh, args=(op,), name="cagentic-look", daemon=True
+                ).start()
             # Only to tell which came first. Python 3.12's monotonic clock moves in steps of 16 ms
             # on Windows, so two loads could have been asked for at the same time.
             op["asked"] = time.perf_counter()
@@ -247,14 +253,15 @@ class ModelMemory:
                 if problem:
                     raise OllamaUnreachableError(problem) from exc
 
-    def _size_on_disk(self, model: str) -> int:
-        """How much there is to load; 0 when Ollama doesn't say."""
+    def _weigh(self, op: dict) -> None:
+        """How much there is to load; nothing when Ollama doesn't say."""
         try:
             files = self._client().list_models_detailed()
         except (OllamaError, RuntimeError, OSError):
-            return 0
-        same = [m for m in files if model_key(str(m.get("name"))) == model_key(model)]
-        return int(same[0].get("size") or 0) if same else 0
+            return
+        for m in files:
+            if model_key(str(m.get("name"))) == model_key(op["model"]):
+                op["file_size"] = int(m.get("size") or 0)
 
     def reply_over(self) -> None:
         """Call this when a reply has ended, or is about to: with "Unload right away" its models

@@ -505,6 +505,20 @@ def test_one_question_at_a_time_however_many_ask() -> None:
     assert latest.look(5, after=before).number > before
 
 
+def test_a_load_does_not_wait_for_the_list_of_models() -> None:
+    # It was asked for the size first, only to show it, and with a slow disk that took seconds.
+    fake, listed = FakeOllama(), threading.Event()
+    fake.gate.clear()
+    fake.list_models_detailed = lambda: listed.wait(5) and [{"name": "big", "size": 24}]  # type: ignore[method-assign]
+    memory = ModelMemory(lambda: fake)
+    memory.load("big")
+    _until(lambda: fake.asked == ["big"])
+    assert memory.status()["models"][0]["file_size"] == 0
+    listed.set()
+    _until(lambda: memory.status()["models"][0]["file_size"] == 24)
+    memory.unload("big")
+
+
 def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
     # "Loading qwen3.5:35b (24 GB), 40 s so far" instead of "Loading into memory" for minutes.
     fake, room = FakeOllama(), threading.Event()
@@ -520,6 +534,7 @@ def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
     memory.load("next")
     _until(lambda: fake.asked == ["big", "next"])
     memory._ops["big"]["since"] -= 40
+    _until(lambda: all(m["file_size"] for m in memory.status()["models"]))
     rows = {m["name"]: m for m in memory.status()["models"]}
     assert (rows["big"]["file_size"], rows["big"]["since"], rows["big"]["waits_for"]) == (
         24,
