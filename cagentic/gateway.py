@@ -3851,14 +3851,14 @@ class Gateway:
             if wrote_it:
                 self._hand_over_memory(wrote_it)
 
-    def _in_memory(self, spec: str) -> tuple[dict | None, bool | None]:
-        """What the model menu says about a local model, and whether its engine tells at all:
-        None while it is only slow to say."""
+    def _in_memory(self, spec: str) -> tuple[dict, bool | None]:
+        """What the model menu says about a local model ({} when it isn't in memory), and whether
+        its engine tells at all: None while it is only slow to say."""
         big = local_models.is_big(spec)
         status = {} if big else self.model_memory.status()
         rows = self.big_memory.rows() if big else status["models"]
         key = self._model_id(spec)
-        row = next((r for r in rows if self._model_id(r["name"]) == key), None)
+        row = next((r for r in rows if self._model_id(r["name"]) == key), {})
         if big or status["ollama"] != "slow":
             return row, True
         return row, None if self.model_memory.still_asking() else False
@@ -3874,12 +3874,13 @@ class Gateway:
         `model` events. Raises _NoReply when no answer will come.
         """
         spec = waiting = began = ""
-        told: dict = {}
+        told: dict[str, Any] = {}
 
         def tell(state: str, waits_for: str = "", size: int = 0) -> None:
             nonlocal told
             name = model_display_name(spec)[0]
-            now = {"state": state, "waits_for": waits_for, "model": spec, "name": name}
+            now: dict[str, Any] = {"state": state, "waits_for": waits_for, "model": spec}
+            now["name"] = name
             now["size"] = size or (told.get("size", 0) if told.get("model") == spec else 0)
             if now != told:
                 told = now
@@ -3902,7 +3903,7 @@ class Gateway:
                     if not self._runs_here(engine):
                         break
                 row, known = self._in_memory(spec)
-                state = row["state"] if row else ""
+                state = row.get("state", "")
                 if state == "loaded" and (waiting or not row.get("reload")):
                     break
                 if known is False and not row:
