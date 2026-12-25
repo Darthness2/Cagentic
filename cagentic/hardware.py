@@ -509,6 +509,31 @@ def _largest(hw: Hardware, **model: Any) -> int:
     return low
 
 
+def longest_context(hw: Hardware, size: int, limit: int, **model: Any) -> dict[str, int | None]:
+    """How many tokens of context this computer can give a model, up to *limit*, by asking `verdict`:
+    the most with which it runs well (`good`), and with which it can be loaded at all (`slow`).
+
+    0 when that takes less than any context needs, None where it can't be told.
+    """
+
+    def most(*verdicts: str) -> int | None:
+        def at(thousands: int) -> str:
+            return fit(hw, size, context=thousands * 1024, **model)
+
+        low, high = 0, max(1, limit // 1024)
+        if at(high) in verdicts:
+            return limit
+        while high - low > 1:
+            middle = (low + high) // 2
+            if at(middle) in verdicts:
+                low = middle
+            else:
+                high = middle
+        return None if at(high) == "unknown" else low * 1024
+
+    return {"good": most("good"), "slow": most("good", "slow")}
+
+
 def _limits(hw: Hardware, any_kind: int, lean: int, mixture: int) -> str:
     """The sentence above the suggestions: what runs well here."""
     if hw.elsewhere:

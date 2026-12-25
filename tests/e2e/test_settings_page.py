@@ -303,6 +303,40 @@ def test_an_automatic_context_length_says_what_it_is(gw, pg):
     assert pg.get_attribute("#tnCtxRange", "aria-valuetext") == "Automatic, 8K tokens"
 
 
+def test_a_context_length_that_is_too_much_says_so_before_it_is_loaded(gw, pg):
+    # 256K on a model that hardly fits said only "Saved", and minutes later the load failed.
+    local = Local(pg)
+    limits = {"context": 262144, "parameters": {}}
+    local.tuning |= {"limits": limits, "longest": {"good": 40960, "slow": 131072}}
+    pg.evaluate("openSettings('tuning')")
+    hint = lambda: pg.inner_text("#tnCtxHint")  # noqa: E731
+    until(lambda: "supports up to 256K" in hint())
+    for typed, said in (
+        ("40960", "How much of the chat"),
+        ("65536", "runs well with up to about 40K. With more, its replies are slow."),
+        ("262144", "room for about 128K with this model. With more it probably won\u2019t load."),
+        ("999999", "room for about 128K"),
+    ):
+        pg.fill("#tn-num_ctx", typed)
+        pg.press("#tn-num_ctx", "Tab")
+        until(lambda s=said: s in hint())
+        warns = "pending" in (pg.get_attribute("#tnCtxHint", "class") or "")
+        assert warns is (typed != "40960")
+    # The slider says it while it is moved, before anything is saved.
+    pg.evaluate("const r=$('#tnCtxRange'); r.value=0; r.dispatchEvent(new Event('input'))")
+    assert "leaves little room" in hint()
+    pg.evaluate("const s=$('#tnCtxRange'); s.value=s.max; s.dispatchEvent(new Event('input'))")
+    assert "won\u2019t load" in hint()
+    # Unknown is not said, and neither is advice nobody can use.
+    for longest in ({"good": None, "slow": None}, {"good": 0, "slow": 262144}, None):
+        local.tuning["longest"] = longest
+        pg.evaluate("tnLoadStatus()")
+        until(lambda: "How much of the chat" in hint() or "only supports" in hint())
+    local.tuning["longest"] = {"good": 0, "slow": 0}
+    pg.evaluate("tnLoadStatus()")
+    until(lambda: "more memory than this computer has, however short" in hint())
+
+
 def test_tuning_says_how_the_model_is_loaded_now(gw, pg):
     # It was asked once, when the page opened: a model loaded, freed or chosen after that was still
     # described as before, and a new context length never said that the model has to load again.

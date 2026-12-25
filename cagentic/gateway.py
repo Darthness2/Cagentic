@@ -3850,7 +3850,23 @@ class Gateway:
             "limits": limits,
             # What an empty box for the context length gives this model.
             "auto_context": min(tuning.AUTO_CONTEXT, limits.get("context") or tuning.AUTO_CONTEXT),
+            "longest": self._longest_context(name, limits.get("context") or 0),
         }
+
+    def _longest_context(self, name: str, made_for: int) -> dict[str, int | None]:
+        """How long a context this computer has room for with an installed model."""
+        key = self._model_id(name)
+        m = next((m for m in self._models_here() if self._model_id(str(m["name"])) == key), {})
+        raw_details = m.get("details")
+        details: dict = raw_details if isinstance(raw_details, dict) else {}
+        hw, _ = self._computer()
+        return hardware.longest_context(
+            hw,
+            0 if m.get("remote_host") else int(m.get("size") or 0),
+            made_for or int(tuning.BY_NAME["num_ctx"].high),
+            name=name,
+            architecture=str(details.get("family") or ""),
+        )
 
     # ------------------------------------------------------------- memory ----
 

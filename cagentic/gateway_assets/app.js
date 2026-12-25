@@ -5850,7 +5850,13 @@ function tnAuto(){ return (_tuneStatus&&_tuneStatus.auto_context)||32768; }
 function tnCtxHint(value){
   const el=$('#tnCtxHint'), max=_tuneStatus&&_tuneStatus.limits&&_tuneStatus.limits.context;
   let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(value?'':' Automatic is '+tnK(tnAuto())+'.')+(max?' This model supports up to '+tnK(max)+'.':''), warn=true;
-  if(max&&value>max) text='This model only supports up to '+tnK(max)+'. Anything past that is lost.';
+  // What this computer has room for comes first: too much of it is a load that takes minutes and fails.
+  const room=(_tuneStatus&&_tuneStatus.longest)||{}, asked=Math.min(value||tnAuto(),max||Infinity);
+  if(room.slow===0) text='This model needs more memory than this computer has, however short the context.';
+  else if(room.slow&&asked>room.slow) text='This computer has room for about '+tnK(room.slow)+' with this model. With more it probably won\u2019t load.';
+  // Below 8K there is no room for a chat, so that is no advice.
+  else if(room.good>=8192&&asked>room.good) text='On this computer, this model runs well with up to about '+tnK(room.good)+'. With more, its replies are slow.';
+  else if(max&&value>max) text='This model only supports up to '+tnK(max)+'. Anything past that is lost.';
   else if(max&&max<16384&&!(value&&value<max)) text='This model supports no more than '+tnK(max)+'. Cagentic\u2019s own instructions and tools take much of that, so long chats don\u2019t fit.';
   else if((value||tnAuto())<16384) text='Cagentic\u2019s own instructions and tools can take around 10K, so this leaves little room for the chat.';
   else warn=false;
