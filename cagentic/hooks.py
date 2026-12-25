@@ -21,6 +21,8 @@ import logging
 import os
 import subprocess
 
+from . import processes
+
 logger = logging.getLogger(__name__)
 
 # Events whose handlers can gate execution via exit code 2.
@@ -59,15 +61,11 @@ def _run_command(command: str, payload: dict, timeout: object) -> dict:
         logger.warning("hook timeout %r is not a number; using 10s", timeout)
         seconds = 10.0
     try:
-        proc = subprocess.run(
-            command,
-            shell=True,
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            timeout=seconds,
-            env=dict(os.environ),
-        )
+        # Not subprocess.run: past its time limit that ended the shell and then, on
+        # Windows, waited for whatever the hook had started, so it was no limit at all.
+        proc = processes.Command(
+            command, shell=True, cwd=os.getcwd(), input=json.dumps(payload)
+        ).wait(seconds)
         return {
             "exit": proc.returncode,
             "stdout": proc.stdout,
@@ -75,16 +73,10 @@ def _run_command(command: str, payload: dict, timeout: object) -> dict:
             "timed_out": False,
         }
     except subprocess.TimeoutExpired as e:
-        stdout = (
-            e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else e.stdout or ""
-        )
-        stderr = (
-            e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else e.stderr or ""
-        )
         return {
             "exit": -1,
-            "stdout": stdout,
-            "stderr": stderr + f"\nhook timed out after {seconds}s",
+            "stdout": str(e.stdout or ""),
+            "stderr": str(e.stderr or "") + f"\nhook timed out after {seconds}s",
             "timed_out": True,
         }
     except Exception as e:  # never raise out of the agent loop

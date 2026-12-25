@@ -637,6 +637,10 @@ body {
   overflow: auto; font: var(--fs-sm)/1.6 var(--code); white-space: pre;
   background: var(--code-bg); border: 1px solid var(--border);
 }
+.perm-plan { margin: 0 0 10px; max-height: 360px; overflow: auto; }
+.perm-plan > :first-child { margin-top: 0; }
+/* A command or a list of settings, not a patch: it wraps, so its end is in view. */
+.perm-req { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; }
 .perm-diff .da { color: var(--ok); }
 .perm-diff .dd { color: var(--hot); }
 .perm-diff .dm { color: var(--accent); }
@@ -2921,6 +2925,8 @@ body {
 .st-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-5); min-height: 60px; padding: var(--s-3) var(--s-4); }
 .st-row[hidden] { display: none; }
 .st-row + .st-row, .st-row + .st-pair, .st-pair + .st-row, .st-provider + .st-provider { border-top: 1px solid var(--border); }
+.st-approvals, .st-approvals + .st-row { border-top: 1px solid var(--border); }
+.st-approvals code { font-family: var(--code); overflow-wrap: anywhere; }
 .st-label { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .st-label > label, .st-label > span { color: var(--text); font-size: var(--fs-sm); font-weight: 500; }
 .st-label > small { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; max-width: 46ch; }
@@ -3421,6 +3427,8 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .perm-box.decided .pq { margin-bottom: var(--s-1); }
 .perm-decided { display: flex; align-items: center; gap: var(--s-1); color: var(--ok); font-size: var(--fs-sm); }
 .perm-decided.denied { color: var(--hot); }
+.perm-undo { padding: 0 var(--s-1); border: 0; background: transparent; color: var(--text-2); font: inherit; text-decoration: underline; cursor: pointer; }
+.perm-undo:hover { color: var(--text); }
 .ask-box .perm-decided { color: var(--text-2); }
 
 /* -- Slash menu rows are <button>s, and a button does not inherit the page font:

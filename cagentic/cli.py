@@ -2212,11 +2212,9 @@ def repl(
                     ui.info("accept-edits: OFF — every change asks again")
                 continue
             if cmd == "rules":
-                from .permissions import effective_rules
+                from .permissions import effective_rules, session_rules
 
-                parts = arg1.split(maxsplit=1)
-                action = parts[0].lower() if parts else ""
-                rule = parts[1].strip() if len(parts) > 1 else ""
+                action, rule = arg1.lower(), arg2.strip()
                 cfg_rules = cfg.setdefault("permissions", {"allow": [], "deny": []})
                 if action in ("allow", "deny"):
                     if not rule:
@@ -2237,6 +2235,12 @@ def repl(
                         if rule in bucket:
                             bucket.remove(rule)
                             removed = True
+                    if rule in agent.state.permissions:
+                        kept = {k: v for k, v in agent.state.permissions.items() if k != rule}
+                        agent.state.update(permissions=kept)
+                        if not removed:
+                            ui.info(f"will ask again: {rule}")
+                            continue
                     if not removed:
                         ui.warn(f"no such rule: {rule}")
                         continue
@@ -2249,7 +2253,13 @@ def repl(
                     ui.warn("usage: /rules [allow|deny|remove <rule>]")
                     continue
                 in_force = effective_rules(agent.state)
-                if not in_force["allow"] and not in_force["deny"]:
+                # "always" and "rule" at a prompt: in force, and listed nowhere before.
+                for given in sorted(
+                    {k for k, v in agent.state.permissions.items() if v == "always"}
+                    | set(session_rules(agent.state))
+                ):
+                    ui.list_item(given, detail="allow, until you quit", marker="✓")
+                if not in_force["allow"] and not in_force["deny"] and not agent.state.permissions:
                     ui.info("no permission rules configured")
                     ui.meta("example: /rules allow run_bash(git status*)")
                     ui.meta("deny beats everything, including yolo")

@@ -48,10 +48,12 @@ StatusBar repaint can't slip between the write and its cursor restore.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import sys
 import threading
+from typing import Iterator
 
 from . import ui
 
@@ -77,6 +79,17 @@ def _visible_tail(text: str, width: int) -> str:
     while cut and ui._vlen(cut) > width - 1:
         cut = cut[1:]
     return "…" + cut
+
+
+# The reader of the turn that is running, if any. There is one keyboard, and a
+# prompt in the middle of the turn has to be able to take it over.
+_running: TypeAhead | None = None
+
+
+def keyboard_for_prompt() -> contextlib.AbstractContextManager[None]:
+    """Leave the keyboard to a prompt for as long as the `with` block lasts."""
+    reader = _running
+    return reader.paused() if reader is not None else contextlib.nullcontext()
 
 
 class TypeAhead:
@@ -178,12 +191,39 @@ class TypeAhead:
             self._consumed = False
         self._bar = bar
         self._active = True
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True, name="cagentic-typeahead")
-        self._thread.start()
+        global _running
+        _running = self
+        self._start_reader()
         # Show the input affordance immediately so the user knows they can type
         # while the model works.
         self._paint()
+
+    def _start_reader(self) -> None:
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="cagentic-typeahead")
+        self._thread.start()
+
+    @contextlib.contextmanager
+    def paused(self) -> Iterator[None]:
+        """Stop reading keys, and start again afterwards.
+
+        An approval or a question reads the same terminal. With both reading, each
+        key went to whichever got there first: a "y" could end up queued as the
+        next message while the prompt went on waiting.
+        """
+        reader = self._thread
+        if not self._active or reader is None:
+            yield
+            return
+        self._stop.set()
+        reader.join(timeout=2.0)
+        self._clear_row()
+        try:
+            yield
+        finally:
+            if self._active:
+                self._start_reader()
+                self._paint()
 
     def stop(self) -> None:
         """Stop the reader and clear the echo row. Called in ``Agent.turn``'s
@@ -196,6 +236,8 @@ class TypeAhead:
             self._thread.join(timeout=2.0)
             self._thread = None
         self._active = False
+        global _running
+        _running = None
         self._bar = None
         self._clear_row()
 

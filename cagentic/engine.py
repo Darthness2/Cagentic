@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, Literal
 
-from . import hang_up, hooks, reasoning, tuning, ui
+from . import hang_up, hooks, permissions, reasoning, tuning, ui
 from .background import BackgroundExecutor
 from .config import set_model_capability
 from .learn import Learner
@@ -59,7 +59,7 @@ from .services.transcript import record as record_transcript
 from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import label_pair
-from .tools import TOOL_ALIASES, ToolContext, _all_tools, all_tool_schemas, dispatch
+from .tools import ToolContext, _all_tools, all_tool_schemas, canonical_name, dispatch
 
 _log = logging.getLogger(__name__)
 
@@ -298,7 +298,7 @@ def _looks_like_call(obj):
 
 
 def _is_tool(name: str) -> bool:
-    return name in (known := _all_tools()) or TOOL_ALIASES.get(name.lower()) in known
+    return canonical_name(name) in _all_tools()
 
 
 def _json_calls(content: str) -> Iterator[tuple[str, dict, int, int]]:
@@ -679,8 +679,6 @@ def _effort_section(effort: str | None) -> str:
     return f"\n\n=== EFFORT LEVEL: {level.upper()} ===\n{_EFFORT_GUIDANCE[level]}\n"
 
 
-_SYSTEMS = {"win32": "Windows", "darwin": "macOS"}
-
 _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Long-term memory
     (
@@ -938,6 +936,7 @@ def _memories(workspace: Path) -> dict[str, str]:
 
 def fetch_system_prompt_parts(
     state: AppState,
+    config: dict | None = None,
     *,
     model: str = "",
     groups: set[str] | None = None,
@@ -951,6 +950,7 @@ def fetch_system_prompt_parts(
     written anew; see `QueryEngine._as_the_chat_began`.
     """
     from .providers import parse_model
+    from .tools import shell_description
 
     workspace = state.workspace
     home = state.home
@@ -981,7 +981,7 @@ You help with anything a personal assistant would: {abilities}.
 
 Environment:
 - Today is {_today()}.
-- Computer:       {_SYSTEMS.get(sys.platform, "Linux")}
+- Computer:       {shell_description(config, "shell" in groups)}
 - User home dir:  {home}
 - Working dir:    {workspace}
 {f"- The model behind you is {model_name}." + chr(10) if model_name else ""}- {user_name} is chatting with you. Be conversational but concise.
@@ -1302,7 +1302,9 @@ def _separate_reasoning(message: dict) -> dict:
     return {**message, "content": answer, "thinking": thinking}
 
 
-def _call_is_concurrent_safe(call, messages: list | None = None) -> bool:
+def _call_is_concurrent_safe(
+    call, messages: list | None = None, asks_everything: bool = False
+) -> bool:
     """Whether this specific call can share the pool with its neighbours.
 
     Usually a property of the tool name alone. `agent_call` is the exception:
@@ -1310,11 +1312,16 @@ def _call_is_concurrent_safe(call, messages: list | None = None) -> bool:
     makes fanning several out no riskier than several greps — while an
     unrestricted one inherits the parent's write access and must stay serial.
     """
-    name, args = call[0], call[1]
-    if name in FETCH_TOOLS and isinstance(args, dict) and fetch_is_novel(args, messages):
-        # This one is going to ask, and approval prompts are answered one at a
-        # time: the terminal has one stdin, and a prompt raised from a pool
-        # thread would race its neighbours for it.
+    name, args = canonical_name(call[0]), call[1]
+    if (
+        asks_everything
+        or name == "ask_user_question"
+        or (name in FETCH_TOOLS and isinstance(args, dict) and fetch_is_novel(args, messages))
+    ):
+        # This one is going to ask, and people answer one thing at a time: the
+        # terminal has one stdin, and a prompt raised from a pool thread would
+        # race its neighbours for it. In the app such a thread doesn't know
+        # which chat it is working for, so the call was refused unasked.
         return False
     if name in CONCURRENT_SAFE:
         return True
@@ -1364,6 +1371,10 @@ class StreamingToolExecutor:
         # Set by a front end that can put a question to somebody and wait for the answer. The
         # terminal does not need one — it owns stdin — so this stays None there.
         self.ask_user: Callable[[str, list[str]], str] | None = None
+        # Calls the person said no to since their last message. Models repeat a
+        # refused call word for word, and nobody should have to say no twice.
+        self._refused: set[tuple[str, str]] = set()
+        self._refused_turn = -1
 
     def execute(self, calls):
         if not calls:
@@ -1376,12 +1387,16 @@ class StreamingToolExecutor:
         # serially in place.
         i = 0
         n = len(calls)
+        stopping = getattr(self.engine, "stopping", None) or (lambda: False)
         while i < n:
+            if stopping():
+                return  # the rest of the batch was asked for, and is off
             history = getattr(self.engine, "messages", None)
-            if _call_is_concurrent_safe(calls[i], history):
+            ask_all = bool(getattr(self.state, "ask_all", False))
+            if _call_is_concurrent_safe(calls[i], history, ask_all):
                 # Gather the maximal adjacent run of concurrent-safe calls.
                 j = i
-                while j < n and _call_is_concurrent_safe(calls[j], history):
+                while j < n and _call_is_concurrent_safe(calls[j], history, ask_all):
                     j += 1
                 group = calls[i:j]
                 if len(group) > 1:
@@ -1401,9 +1416,13 @@ class StreamingToolExecutor:
 
     def _run_one(self, call):
         name, args, role = call
-        tid = new_id(TaskKind.BASH if name == "run_bash" else TaskKind.TOOL)
-        summary = _summarize_args(name, args)
-        _labels = label_pair(name)
+        # What `name` runs. Everything that judges or describes the call goes by
+        # this: a hook that blocks run_bash was never told about one called `bash`,
+        # and its approval prompt showed no command.
+        tool = canonical_name(name)
+        tid = new_id(TaskKind.BASH if tool == "run_bash" else TaskKind.TOOL)
+        summary = _summarize_args(tool, args)
+        _labels = label_pair(tool)
         yield Message(
             "tool_call",
             {
@@ -1446,7 +1465,7 @@ class StreamingToolExecutor:
         cfg = getattr(self.engine, "config", None)
         payload = {
             "event": "PreToolUse",
-            "tool": name,
+            "tool": tool,
             "args": args,
             "workspace": str(self.state.workspace),
         }
@@ -1455,20 +1474,30 @@ class StreamingToolExecutor:
             # Checked before can_use_tool on purpose: a hook that blocks a
             # command should not first make the user answer an approval prompt
             # for something that was never going to run.
+            # The hook's own words are for the model too, and can be several lines.
             yield Message("tool_denied", {"id": tid, "name": name, "reason": note}, task_id=tid)
             yield failed(f"ERROR: blocked by hook ({note})")
             return
 
-        allowed, reason = can_use_tool(
-            name,
-            args,
-            self.state,
-            self.resolver,
-            messages=getattr(self.engine, "messages", None),
-        )
+        # Asked and refused in this very turn: the answer still stands.
+        signature = (tool, json.dumps(args, sort_keys=True, default=str))
+        if self._refused_turn != self.state.turn_index:
+            self._refused_turn, self._refused = self.state.turn_index, set()
+        if signature in self._refused:
+            allowed, reason = False, permissions.ALREADY_DENIED
+        else:
+            allowed, reason = can_use_tool(
+                tool,
+                args,
+                self.state,
+                self.resolver,
+                messages=getattr(self.engine, "messages", None),
+            )
         if not allowed:
+            if reason == permissions.USER_DENIED:
+                self._refused.add(signature)
             yield Message("tool_denied", {"id": tid, "name": name, "reason": reason}, task_id=tid)
-            yield failed(f"ERROR: permission denied ({reason})")
+            yield failed(permissions.denial_text(reason, tool))
             return
 
         ctx = ToolContext(
@@ -1508,7 +1537,7 @@ class StreamingToolExecutor:
             "PostToolUse",
             {
                 "event": "PostToolUse",
-                "tool": name,
+                "tool": tool,
                 "args": args,
                 "result": result,
                 "workspace": str(self.state.workspace),
@@ -1964,6 +1993,7 @@ class QueryEngine:
         self._prompt_made_for = self._prompt_facts()
         prompt = fetch_system_prompt_parts(
             self.state,
+            self.config,
             model=self._spec,
             groups=self.tool_groups(),
             window=self.context_window(ask=False),
@@ -2246,7 +2276,7 @@ class QueryEngine:
         self._nudge = ""
         nudged = corrected = False
         for step in range(max_steps):
-            for note in self.background.drain_notifications():
+            for note in self.background.drain_notifications(self.session_id or ""):
                 inject = (
                     f"[background] {note['kind']} {note['id']} "
                     f"finished ({note['status']}): {note['label']}\n{note['result']}"
@@ -2905,7 +2935,8 @@ class QueryEngine:
             if self.stopping():
                 return
         # After the last result: a provider refuses a step whose results aren't together.
-        self.messages.extend(self._steering)
+        if not self.stopping():
+            self.messages.extend(self._steering)
 
 
 def _calls_of(message: dict) -> list[dict]:

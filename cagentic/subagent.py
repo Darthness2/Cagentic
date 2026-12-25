@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable
 
-from .permissions import auto_deny_resolver
+from .permissions import auto_deny_resolver, session_rules
 from .state import AppState
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -139,7 +139,16 @@ def fork_subagent(
         plan_mode=parent.state.plan_mode,
         approval_mode=parent.state.approval_mode,
         ask_all=parent.state.ask_all,
-        permission_rules=dict(parent.state.permission_rules),
+        permission_rules={
+            **parent.state.permission_rules,
+            # The narrow ones the person approved at a prompt ("git status …")
+            # hold for a helper too: it has nobody to ask, so without them it is
+            # refused what was already allowed.
+            "allow": [
+                *(parent.state.permission_rules.get("allow") or []),
+                *session_rules(parent.state),
+            ],
+        },
         tool_groups=(
             set(tool_groups)
             if tool_groups

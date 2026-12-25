@@ -624,53 +624,52 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
     if not pwsh:
         return "ERROR: PowerShell not installed (pwsh / powershell.exe not on PATH)"
     cmd = args["command"]
-    timeout = int(args.get("timeout", 60))
     if not ctx.confirm("PowerShell command", cmd):
         return "ERROR: user denied command"
     from pathlib import Path
 
+    from . import processes
     from . import sandbox as _sandbox
-    from .tools import shell_sandbox_settings
+    from .tools import (
+        command_result,
+        ended_result,
+        seconds_argument,
+        shell_sandbox_settings,
+        stop_requested,
+    )
 
+    timeout = seconds_argument(args, 120)
     cfg = getattr(getattr(ctx, "engine", None), "config", None)
     enabled, network = shell_sandbox_settings(ctx, args)
+    # UTF-8, or Turkish letters arrive in the console's old code page. No progress
+    # bars, because with nobody to draw them for they come out as pages of XML.
+    script = (
+        "try{[Console]::OutputEncoding=[Text.Encoding]::UTF8}catch{};"
+        f"$ProgressPreference='SilentlyContinue';{cmd}"
+    )
     try:
         # Confined like run_bash when the Windows sandbox is on; otherwise a
         # PowerShell call would be the way around it. Elsewhere PowerShell has
         # never been wrapped (a pwsh under Seatbelt/bubblewrap is untested), so
         # those platforms keep running it as before.
-        if enabled and _sandbox.backend(cfg) == "appcontainer":
-            proc, _note = _sandbox.run(
-                [pwsh, "-NoProfile", "-NonInteractive", "-Command", cmd],
-                False,
-                cwd=Path(ctx.root),
-                timeout=timeout,
-                network=network,
-                config=cfg,
-            )
-        else:
-            proc = subprocess.run(
-                [pwsh, "-NoProfile", "-NonInteractive", "-Command", cmd],
-                cwd=str(ctx.root),
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-            )
-    except subprocess.TimeoutExpired:
-        return f"ERROR: timed out after {timeout}s"
+        proc, _note = _sandbox.run(
+            [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+            False,
+            cwd=Path(ctx.root),
+            timeout=timeout,
+            network=network,
+            enabled=enabled and _sandbox.backend(cfg) == "appcontainer",
+            config=cfg,
+            stop=stop_requested(ctx),
+        )
+    except (subprocess.TimeoutExpired, processes.Stopped) as exc:
+        return ended_result(exc)
     except OSError as exc:
         return (
             f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
             '"Confine commands" in Settings > Tools to run commands unconfined.'
         )
-    status = "PASS" if proc.returncode == 0 else "FAIL"
-    parts = [f"{status} (exit code {proc.returncode})"]
-    if proc.stdout:
-        parts.append(f"--- stdout ---\n{proc.stdout}")
-    if proc.stderr:
-        parts.append(f"--- stderr ---\n{proc.stderr}")
-    return _truncate("\n".join(parts))
+    return command_result(proc.returncode, [("stdout", proc.stdout), ("stderr", proc.stderr)])
 
 
 # ============================================================================
@@ -770,7 +769,7 @@ def t_agent_call_async(args: dict, ctx: ToolContext) -> str:
     def _run(p):
         return fork_subagent(engine, p, model=model, tool_groups=groups)
 
-    job_id = bg.submit_dream(prompt, _run)
+    job_id = bg.submit_dream(prompt, _run, chat=getattr(engine, "session_id", None) or "")
     return f"OK: dream {job_id} dispatched (will surface on completion)"
 
 
@@ -817,15 +816,13 @@ def t_task_delete(args: dict, ctx: ToolContext) -> str:
 
 
 def t_task_stop(args: dict, ctx: ToolContext) -> str:
-    """Mark a task or background job cancelled. (Background threads can't be
-    killed cleanly in pure Python; we mark cancelled and ignore the result.)"""
+    """End a background job, or mark a task cancelled."""
     bg = getattr(ctx, "background", None)
     tid = args["id"]
-    if bg is not None:
-        job = bg.status(tid)
-        if job and job.status == "running":
-            job.status = "cancelled"
-            return f"OK: marked background job {tid} cancelled (the thread may still finish)"
+    if bg is not None and (job := bg.stop(tid)) is not None:
+        if job.status == "running":
+            return f"ERROR: {tid} is still running: it did not end when asked to"
+        return f"OK: {tid} is not running any more (it {job.status})\n{job.result}".rstrip()
     tg = _task_graph(ctx)
     if tg is not None:
         if tg.update(tid, status="cancelled"):
@@ -1273,7 +1270,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "task_stop",
-            "description": "Mark a task or background job cancelled.",
+            "description": "End a background job (a server, a watcher), or mark a task cancelled.",
             "parameters": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}},

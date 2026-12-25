@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -2738,7 +2739,7 @@ def windows_posix_shell() -> str | None:
 
 
 def _shell_run_invocation(cmd: str):
-    """Return (args, shell) for subprocess.run to execute `cmd` under a shell.
+    """Return (args, shell) for subprocess to execute `cmd` under a shell.
 
     On POSIX, shell=True uses /bin/sh. On Windows, shell=True uses cmd.exe,
     which rejects the Unix shell syntax the model often emits (&&, $VAR,
@@ -2755,8 +2756,50 @@ def _shell_run_invocation(cmd: str):
         posix_shell = windows_posix_shell()
         if posix_shell:
             return ([posix_shell, "-c", cmd], False)
-        return (["cmd", "/c", cmd], False)
+        return (_cmd_line(cmd), False)
     return (cmd, True)
+
+
+def _cmd_line(cmd: str) -> str:
+    """The command line that makes cmd.exe run `cmd` as it was written.
+
+    One string, not a list: subprocess escapes quotes in a list as \\", which cmd
+    doesn't know, so `type "My notes.txt"` looked for a file with the quotes in its
+    name. /s takes off the outer pair and leaves the rest alone. chcp makes cmd's
+    own output UTF-8, or ş and ğ in `dir` come in the console's old code page. And
+    cmd stops at the first line break, so further lines are chained to it.
+    """
+    lines = [line.strip() for line in cmd.splitlines() if line.strip()]
+    return f'cmd /d /s /c "chcp 65001 >nul 2>&1 & {" & ".join(lines)}"'
+
+
+def shell_description(config: object = None, commands: bool = True) -> str:
+    """The system and what run_bash really is on it, for the system prompt.
+
+    The tool's own description is the same everywhere and speaks of a sandbox and a
+    persistent shell. On Windows neither holds, and the model wasn't told it was on
+    Windows at all: it sent Unix commands to cmd.exe and lost every `cd`.
+    """
+    from . import sandbox
+
+    windows = os.name == "nt"
+    system = "Windows" if windows else "macOS" if sys.platform == "darwin" else "Linux"
+    if not commands:
+        return system
+    if not windows:
+        text = f"{system}. run_bash is sh."
+    elif windows_posix_shell():
+        text = "Windows. run_bash is Git Bash: Unix commands, paths like /c/Users."
+    else:
+        text = (
+            "Windows. run_bash is cmd.exe: dir, type and findstr, not ls, cat and grep. "
+            "For anything more, use the powershell tool."
+        )
+    if windows:
+        text += " Every command starts in the working dir, so write `cd folder && ...`."
+    if sandbox.backend(config or {}) == "none":
+        text += " Commands are not sandboxed here, and always have the network."
+    return text
 
 
 def shell_sandbox_settings(ctx: ToolContext, args: dict) -> tuple[bool, bool]:
@@ -2777,15 +2820,105 @@ def shell_sandbox_settings(ctx: ToolContext, args: dict) -> tuple[bool, bool]:
     return enabled, network
 
 
-def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: int) -> str | None:
-    """Run `cmd` in the workspace's persistent shell, or None to fall back.
+def stop_requested(ctx: ToolContext) -> Callable[[], bool]:
+    """Whether the person has pressed Stop, for a tool that is waiting on something."""
+    return getattr(getattr(ctx, "engine", None), "stopping", None) or (lambda: False)
 
-    Returning None (rather than an error) on every unhappy path is deliberate:
-    a session is an optimisation, and a user whose shell died should still get
-    their command run.
+
+def seconds_argument(args: dict, default: float, most: float = 3600.0) -> float:
+    """A tool call's `timeout` in seconds, whatever the model wrote there."""
+    try:
+        value = float(str(args.get("timeout")).lower().rstrip("s "))
+    except ValueError:
+        return default
+    if value > 3 * most:
+        value /= 1000  # milliseconds, which other agents count in
+    return min(value, most) if value > 0 else default
+
+
+# What a command prints when it asked something and got no answer.
+_WANTED_INPUT = re.compile(
+    r"EOFError|EOF when reading|not a (?:tty|terminal)|no tty present|terminal is required|"
+    r"stdin is not|could not read (?:Username|Password)|\[y/n\]|\(y(?:es)?/n(?:o)?\)",
+    re.IGNORECASE,
+)
+
+
+def command_result(
+    code: int,
+    streams: list[tuple[str, str]],
+    *,
+    ended: str = "",
+    network: bool = True,
+    notes: "list[str] | None" = None,
+) -> str:
+    """What the model, and the person who opens the row, reads about a command.
+
+    `ended` says why it was cut off, if it was. What it printed until then is kept:
+    "timed out after 60s" alone told nobody that the server had been up all along.
     """
     from . import sandbox as _sandbox
-    from .shell_session import POOL
+
+    printed = "\n".join(text for _name, text in streams)
+    if ended:
+        parts = [f"ERROR: {ended}"]
+    else:
+        parts = [f"{'PASS' if code == 0 else 'FAIL'} (exit code {code})"]
+    for name, text in streams:
+        if text.strip():
+            parts.append(f"--- {name}{' so far' if ended else ''} ---\n{text}")
+    if not printed.strip():
+        parts.append("(no output)")
+    if code != 0 and not ended:
+        if not network and _sandbox.looks_like_network_denial(printed):
+            # The most confusing sandbox failure by far: the command looks
+            # broken when it was only offline. Name the fix in the result the
+            # model reads, so it can re-request rather than flailing.
+            parts.append(
+                "NOTE: the shell sandbox denies network access by default. If this "
+                "command genuinely needs the network, call run_bash again with "
+                "network=true — the user will be shown that it wants network access."
+            )
+        if _WANTED_INPUT.search(printed):
+            parts.append(
+                "NOTE: nobody can type into a command here. Put the answer in the command "
+                "itself, for example with -y or `echo y | …`."
+            )
+        if "Python was not found" in printed:
+            parts.append(
+                "NOTE: Python isn't installed on this PC. This `python` is only Windows' link "
+                "to the Microsoft Store. Try `py`, or ask the user to install it from python.org."
+            )
+        hint = _analyze_failure(printed, "")
+        if hint:
+            parts.append(hint)
+    parts.extend(notes or [])
+    return _truncate_ends("\n".join(parts))
+
+
+TIMED_OUT_NOTE = (
+    "NOTE: it was ended, with everything it started. Pass a longer timeout if it needs one. "
+    "A server or a watcher never finishes: use bash_async for that. If it was waiting for "
+    "input, it can't get any here."
+)
+
+
+def _confinement_note(note: str) -> list[str]:
+    # Never let a missing sandbox be silent: the user's safety expectation
+    # depends on knowing whether one is actually in place.
+    return [f"NOTE: {note}"] if note.startswith("NOT sandboxed") else []
+
+
+def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> str | None:
+    """Run `cmd` in the workspace's persistent shell, or None to fall back.
+
+    None (rather than an error) whenever there is no shell to run it in: a session
+    is an optimisation, and a user whose shell can't start should still get their
+    command run. Once it has been handed the command there is no falling back,
+    because that would run it a second time.
+    """
+    from . import sandbox as _sandbox
+    from .shell_session import EXITED, NOT_RUNNING, POOL, STOPPED
 
     if not POOL.supported():
         return None
@@ -2798,7 +2931,9 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: int) -> str
     enabled, network = shell_sandbox_settings(ctx, args)
     # The sandbox profile is baked into the shell at launch, so a call whose
     # confinement differs from the session's cannot reuse it.
-    key = f"{Path(ctx.root).resolve()}|{enabled}|{network}"
+    # A chat has a shell of its own, or one chat's `cd` moved the next one's commands.
+    chat = getattr(engine, "session_id", "")
+    key = f"{Path(ctx.root).resolve()}|{enabled}|{network}|{chat}"
     argv, use_shell, note = _sandbox.wrap(
         ["/bin/sh"], False, workspace=Path(ctx.root), network=network, enabled=enabled
     )
@@ -2810,39 +2945,36 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: int) -> str
 
     with session.lock:
         with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            code, output, error = session.run(cmd, timeout=timeout)
-    if error:
-        # Died or timed out: the caller retries one-shot, which also reports
-        # the timeout in the shape the model already understands.
-        logger.info("shell session unusable (%s); falling back to one-shot", error)
+            code, output, error = session.run(cmd, timeout, stop_requested(ctx))
+    if error == NOT_RUNNING:
         return None
-
-    status = "PASS" if code == 0 else "FAIL"
-    parts = [f"{status} (exit code {code})"]
-    if output:
-        # Session mode merges stderr into stdout — one stream is what makes the
-        # single-reader design deadlock-free. Label it honestly.
-        parts.append(f"--- output ---\n{output}")
-    if code != 0:
-        if not network and _sandbox.looks_like_network_denial(output):
-            parts.append(
-                "NOTE: the shell sandbox denies network access by default. If this "
-                "command genuinely needs the network, call run_bash again with "
-                "network=true — the user will be shown that it wants network access."
-            )
-        hint = _analyze_failure(output, "")
-        if hint:
-            parts.append(hint)
-    if note.startswith("NOT sandboxed"):
-        parts.append(f"NOTE: {note}")
-    return _truncate_ends("\n".join(parts))
+    ended = ""
+    notes = []
+    if error and error != EXITED:
+        ended = error
+        if error != STOPPED:
+            notes.append(TIMED_OUT_NOTE)
+    if error:
+        notes.append(
+            "NOTE: the shell was started again, so any `cd` or variable is back to the start."
+        )
+    # Session mode merges stderr into stdout — one stream is what makes the
+    # single-reader design deadlock-free. Label it honestly.
+    return command_result(
+        code,
+        [("output", output)],
+        ended=ended,
+        network=network,
+        notes=[*notes, *_confinement_note(note)],
+    )
 
 
 def t_run_bash(args: dict, ctx: ToolContext) -> str:
+    from . import processes
     from . import sandbox as _sandbox
 
     cmd = args["command"]
-    timeout = int(args.get("timeout", 60))
+    timeout = seconds_argument(args, 120)
     if not ctx.confirm("shell command", cmd):
         return "ERROR: user denied command"
 
@@ -2859,9 +2991,7 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
     try:
         with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
             # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
-            # bubblewrap) or a launch inside the Windows AppContainer. Output is
-            # decoded with errors="replace" either way, so bytes the locale codec
-            # can't decode don't blow up the tool call.
+            # bubblewrap) or a launch inside the Windows AppContainer.
             proc, note = _sandbox.run(
                 run_cmd,
                 use_shell,
@@ -2870,9 +3000,10 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
                 network=network,
                 enabled=enabled,
                 config=getattr(getattr(ctx, "engine", None), "config", None),
+                stop=stop_requested(ctx),
             )
-    except subprocess.TimeoutExpired:
-        return f"ERROR: timed out after {timeout}s"
+    except (subprocess.TimeoutExpired, processes.Stopped) as exc:
+        return ended_result(exc)
     except FileNotFoundError as exc:
         # The sandbox binary vanished between the availability check and the
         # run. Say so rather than reporting it as the command's own failure.
@@ -2886,30 +3017,23 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
             f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
             '"Confine commands" in Settings > Tools to run commands unconfined.'
         )
-    status = "PASS" if proc.returncode == 0 else "FAIL"
-    parts = [f"{status} (exit code {proc.returncode})"]
-    if proc.stdout:
-        parts.append(f"--- stdout ---\n{proc.stdout}")
-    if proc.stderr:
-        parts.append(f"--- stderr ---\n{proc.stderr}")
-    if proc.returncode != 0:
-        if not network and _sandbox.looks_like_network_denial(proc.stderr or "", proc.stdout or ""):
-            # The most confusing sandbox failure by far: the command looks
-            # broken when it was only offline. Name the fix in the result the
-            # model reads, so it can re-request rather than flailing.
-            parts.append(
-                "NOTE: the shell sandbox denies network access by default. If this "
-                "command genuinely needs the network, call run_bash again with "
-                "network=true — the user will be shown that it wants network access."
-            )
-        hint = _analyze_failure(proc.stdout, proc.stderr)
-        if hint:
-            parts.append(hint)
-    if note.startswith("NOT sandboxed"):
-        # Never let a missing sandbox be silent: the user's safety expectation
-        # depends on knowing whether one is actually in place.
-        parts.append(f"NOTE: {note}")
-    return _truncate_ends("\n".join(parts))
+    return command_result(
+        proc.returncode,
+        [("stdout", proc.stdout), ("stderr", proc.stderr)],
+        network=network,
+        notes=_confinement_note(note),
+    )
+
+
+def ended_result(exc: Exception) -> str:
+    """The result of a command that ran out of time or was stopped."""
+    from . import processes
+
+    streams = [(name, str(getattr(exc, name, None) or "")) for name in ("stdout", "stderr")]
+    seconds = getattr(exc, "timeout", None)
+    if seconds is None:
+        return command_result(-1, streams, ended=str(exc))
+    return command_result(-1, streams, ended=processes.timed_out(seconds), notes=[TIMED_OUT_NOTE])
 
 
 def t_bash_async(args: dict, ctx: ToolContext) -> str:
@@ -2917,7 +3041,8 @@ def t_bash_async(args: dict, ctx: ToolContext) -> str:
     if bg is None:
         return "ERROR: background executor not available"
     cmd = args["command"]
-    timeout = int(args.get("timeout", 600))
+    # No limit unless asked: ten minutes ended every dev server in the middle of the work.
+    timeout = seconds_argument(args, float("inf"), most=86_400)
     if not ctx.confirm("background shell command", cmd):
         return "ERROR: user denied command"
     enabled, network = shell_sandbox_settings(ctx, args)
@@ -2928,8 +3053,9 @@ def t_bash_async(args: dict, ctx: ToolContext) -> str:
         sandbox=enabled,
         network=network,
         config=getattr(getattr(ctx, "engine", None), "config", None),
+        chat=getattr(getattr(ctx, "engine", None), "session_id", None) or "",
     )
-    return f"OK: queued {job_id}  (poll with task_status / task_wait)"
+    return f"OK: started {job_id}  (task_status shows its output, task_stop ends it)"
 
 
 # ============================================================================
@@ -2963,6 +3089,15 @@ def t_task_list(args: dict, ctx: ToolContext) -> str:
     return "\n".join(t.short() for t in tasks[:60])
 
 
+def _job_text(job) -> str:
+    """What a background job has printed, also while it is running."""
+    if job.command is not None:
+        # The last of it: that is where a server says it is ready, or why it isn't.
+        out = "\n".join(text.rstrip() for text in job.command.output() if text.strip())
+        return f"--- output so far ---\n{out[-4000:]}" if out else "(no output so far)"
+    return job.result
+
+
 def t_task_status(args: dict, ctx: ToolContext) -> str:
     bg = getattr(ctx, "background", None)
     if bg is None:
@@ -2970,21 +3105,21 @@ def t_task_status(args: dict, ctx: ToolContext) -> str:
     job = bg.status(args["task_id"])
     if not job:
         return f"ERROR: no background job {args['task_id']}"
-    summary = job.result.splitlines()[0][:160] if job.result else ""
-    return f"{job.id}  status={job.status}  kind={job.kind}  label={job.label[:80]}\n{summary}"
+    text = _job_text(job) if job.status == "running" else "\n".join(job.result.splitlines()[:1])
+    return f"{job.id}  status={job.status}  kind={job.kind}  label={job.label[:80]}\n{text}"
 
 
 def t_task_wait(args: dict, ctx: ToolContext) -> str:
     bg = getattr(ctx, "background", None)
     if bg is None:
         return "ERROR: background executor not available"
-    timeout = float(args.get("timeout", 60))
-    job = bg.wait(args["task_id"], timeout=timeout)
+    timeout = seconds_argument(args, 60)
+    job = bg.wait(args["task_id"], timeout=timeout, stop=stop_requested(ctx))
     if not job:
         return f"ERROR: no background job {args['task_id']}"
     if job.status == "running":
-        return f"still running after {timeout}s"
-    return _truncate(f"{job.id} finished {job.status}\n\n{job.result}")
+        return f"still running after {timeout:g}s\n{_job_text(job)}"
+    return _truncate_ends(f"{job.id} finished {job.status}\n\n{job.result}")
 
 
 def t_task_output(args: dict, ctx: ToolContext) -> str:
@@ -2994,7 +3129,7 @@ def t_task_output(args: dict, ctx: ToolContext) -> str:
     if bg is not None:
         job = bg.status(tid)
         if job:
-            return _truncate(f"[bg {job.id} status={job.status}]\n{job.result}")
+            return _truncate_ends(f"[bg {job.id} status={job.status}]\n{_job_text(job)}")
     if tasks is not None:
         t = tasks.get(tid)
         if t:
@@ -3218,7 +3353,9 @@ def t_sleep(args: dict, ctx: ToolContext) -> str:
 
     secs = float(args.get("seconds", 1))
     secs = max(0.0, min(60.0, secs))
-    _time.sleep(secs)
+    stop, until = stop_requested(ctx), _time.monotonic() + secs
+    while (left := until - _time.monotonic()) > 0 and not stop():
+        _time.sleep(min(left, 0.1))
     return f"OK: slept {secs}s"
 
 
@@ -4645,12 +4782,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_bash",
-            "description": "Run a shell command in the workspace. Requires user approval. Runs in a sandbox: it can read the system but can only write inside the workspace, and has NO network access unless you pass network=true. Commands share one persistent shell, so `cd` and exported variables persist between calls.",
+            "description": "Run a shell command in the workspace. Requires user approval. Runs in a sandbox: it can read the system but can only write inside the workspace, and has NO network access unless you pass network=true. Commands share one persistent shell, so `cd` and exported variables persist between calls. Nobody can type into it: pass -y and the like.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout": {"type": "integer"},
+                    "timeout": {"type": "integer", "description": "Seconds, 120 if left out."},
                     "network": {
                         "type": "boolean",
                         "description": "Request network access for this command (installs, downloads, git fetch/push). The user sees that it was requested when approving. Leave unset for anything that doesn't need the internet.",
@@ -4668,12 +4805,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "bash_async",
-            "description": "Run a shell command in the background. Returns a job id; poll with task_status / task_wait. Sandboxed exactly like run_bash — workspace-only writes, no network unless network=true.",
+            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id; task_status shows what it printed so far, task_wait waits for it. It ends when Cagentic closes. Sandboxed exactly like run_bash — workspace-only writes, no network unless network=true.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout": {"type": "integer"},
+                    "timeout": {"type": "integer", "description": "Seconds. Left out: no limit."},
                     "network": {
                         "type": "boolean",
                         "description": "Request network access for this command.",
@@ -5232,6 +5369,13 @@ TOOL_ALIASES: dict[str, str] = {
     # Collama-era name for the server listing.
     "mcp_servers": "mcp_list_servers",
 }
+
+
+def canonical_name(name: str) -> str:
+    """The tool a call by this name runs, found the way dispatch() finds it."""
+    if name in _all_tools():
+        return name
+    return TOOL_ALIASES.get(str(name).lower(), name)
 
 
 def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
