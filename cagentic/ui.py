@@ -1,6 +1,7 @@
 """Terminal UI primitives for a quiet, responsive Cagentic CLI.
 
-The module intentionally has no rendering dependency.  Every public helper
+The module intentionally has no rendering dependency (Markdown is drawn by
+terminal_markdown.py, which is ours).  Every public helper
 must remain useful in a narrow terminal, when color is disabled, and when its
 output is redirected to a file.
 """
@@ -13,7 +14,11 @@ import shutil
 import sys
 import threading
 import time
-import unicodedata
+from typing import Callable
+
+from . import terminal_markdown
+from .terminal_markdown import char_width as _char_width
+from .terminal_markdown import split_styled as _split_visible
 
 # ----- Windows ANSI passthrough --------------------------------------------
 # Older Windows shells don't process ANSI escape sequences by default; the
@@ -219,23 +224,20 @@ def _strip_ansi(s: str) -> str:
 
 def sanitize(text: object) -> str:
     """Remove terminal control sequences from untrusted display text."""
-    stripped = _strip_ansi(str(text)).expandtabs(4)
+    return _printable(str(text)).expandtabs(4)
+
+
+def _printable(text: str) -> str:
     return "".join(
-        char for char in stripped if char == "\n" or (ord(char) >= 32 and ord(char) != 127)
+        char
+        for char in _strip_ansi(text)
+        if char in "\n\t" or (ord(char) >= 32 and ord(char) != 127)
     )
 
 
 def single_line(text: object) -> str:
     """Sanitize and collapse a label or identifier onto one display line."""
     return " ".join(sanitize(text).split())
-
-
-def _char_width(char: str) -> int:
-    if not char or unicodedata.combining(char):
-        return 0
-    if unicodedata.category(char) in {"Cc", "Cf"}:
-        return 0
-    return 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
 
 
 def _vlen(s: str) -> int:
@@ -278,81 +280,30 @@ def truncate(text: str, max_width: int, suffix: str = "…") -> str:
     return "".join(out)
 
 
-def _split_visible(text: str, max_width: int) -> list[str]:
-    """Hard-wrap one unbroken token while retaining simple SGR styling."""
-    if max_width <= 0:
-        return [""]
-    pieces: list[str] = []
-    current: list[str] = []
-    current_width = 0
-    active_style = ""
-    pos = 0
-    while pos < len(text):
-        match = _ANSI_RX.match(text, pos)
-        if match:
-            sequence = match.group(0)
-            current.append(sequence)
-            if sequence.endswith("m"):
-                if sequence == RESET or re.search(r"(?:\[|;)0(?:;|m)", sequence):
-                    active_style = ""
-                else:
-                    active_style += sequence
-            pos = match.end()
-            continue
-        char = text[pos]
-        char_width = _char_width(char)
-        if current_width and current_width + char_width > max_width:
-            piece = "".join(current)
-            if active_style:
-                piece += RESET
-            pieces.append(piece)
-            current = [active_style] if active_style else []
-            current_width = 0
-        current.append(char)
-        current_width += char_width
-        pos += 1
-    if current or not pieces:
-        pieces.append("".join(current))
-    return pieces
-
-
 # ---------- markdown rendering ----------
 
-_MD_FENCE_RX = re.compile(r"```([A-Za-z0-9_+\-]*)\n(.*?)```", re.DOTALL)
-_MD_INLINE_CODE_RX = re.compile(r"`([^`\n]+)`")
-_MD_BOLD_RX = re.compile(r"\*\*([^*\n]+)\*\*")
-_MD_ITALIC_AST_RX = re.compile(r"(?<![*\w])\*([^*\n]+?)\*(?!\w)")
-_MD_ITALIC_UND_RX = re.compile(r"(?<!\w)_([^_\n]+?)_(?!\w)")
-_MD_HEADER_RX = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
-_MD_BULLET_RX = re.compile(r"^(\s*)[-*]\s+", re.MULTILINE)
-# Same two rules for text that CONTINUES a line already on screen: they must
-# still fire after an embedded newline, but never at offset 0. A streamed
-# fragment starting "* — I can look up…" (the tail of "**Watch something**")
-# is not a bullet, and rewriting it to "• — …" corrupts the line.
-_MD_HEADER_CONT_RX = re.compile(r"(?<=\n)(#{1,6})\s+(.*)$", re.MULTILINE)
-_MD_BULLET_CONT_RX = re.compile(r"(?<=\n)(\s*)[-*]\s+")
-# A line start that has not yet revealed whether it opens with a bullet or a
-# header — the marker and the whitespace that confirms it may straddle two
-# streamed chunks. Nothing may be emitted while this matches.
-_MD_PENDING_MARKER_RX = re.compile(r"^[ \t]*(?:[-*]|#{1,6})?[ \t]*$")
-# A heading's style covers its whole line, so the line has to be whole first: the
-# first few characters used to come out bold and the rest of the heading plain.
-_MD_HEADING_LINE_RX = re.compile(r"^[ \t]*#{1,6}[ \t]")
-# The complete leading marker, once it has arrived. It is one indivisible
-# token: '-' emitted without its trailing space is just a dash, and the rest
-# of the line then arrives as a continuation where the bullet rule no longer
-# applies, so the bullet is lost.
-_MD_MARKER_PREFIX_RX = re.compile(r"[ \t]*(?:[-*]|#{1,6})[ \t]+")
-# <step N> markers the model emits to signal progress through its plan —
-# rendered as a visible 'on step N' header so the user sees what's happening.
-_MD_STEP_RX = re.compile(r"<step\s+(\d+)(?:\s*/\s*(\d+))?\s*>", re.IGNORECASE)
-# Same pattern used by StatusBar to extract step markers from raw delta chunks.
-_BAR_STEP_RX = _MD_STEP_RX
-_MD_LINK_RX = re.compile(r"\[([^\]\n]+)\]\(([^)\s]+)\)")
-# An SGR colour sequence. Escapes injected by one rule must be hidden from the
-# next: every one of them contains '[' and ends in 'm', which the link pattern
-# and the italic lookbehinds would otherwise read as ordinary text.
-_SGR_RX = re.compile(r"\x1b\[[0-9;]*m")
+# What the parts of an answer look like. terminal_markdown.py says what each of them is.
+_MD_LOOKS = {
+    "h1": GLOW + BOLD,
+    "h2": DUSK + BOLD,
+    "h3": SURFACE + BOLD,
+    "bold": BOLD,
+    "italic": ITALIC,
+    "strike": "\033[9m",
+    "code": DUSK + BOLD,
+    "link": GLOW,
+    "url": SOFT,
+    "step": DUSK + BOLD,
+    "marker": DUSK,
+    "quote": MUTED,
+    "rail": PLUM,
+    "rule": PLUM,
+    "th": BOLD,
+    "code_rail": PLUM,
+    "code_line": SURFACE,
+    "plain": MUTED + ITALIC,
+}
+_BAR_STEP_RX = re.compile(r"<step\s+(\d+)(?:\s*/\s*(\d+))?\s*>", re.IGNORECASE)
 
 
 # Syntax highlighting is optional: pygments lives in the `.[code]` extra, the
@@ -398,417 +349,108 @@ def _highlight_code(body: str, lang: str) -> list[str] | None:
     return rendered.rstrip("\n").splitlines()
 
 
-def render_markdown(text: str, *, line_start: bool = True) -> str:
-    """Render a readable CommonMark subset with or without terminal color.
+def _md_paint() -> terminal_markdown.Paint:
+    if not _supports_color():
+        return lambda _style, text: text
 
-    Plain output is a real rendering path, not an early return.  This matters
-    for ``NO_COLOR``, logs, snapshots, and piped output: users should see clean
-    headings and code instead of raw formatting punctuation.
+    def paint(style: terminal_markdown.Style, text: str) -> str:
+        looks = "".join(_MD_LOOKS.get(name, "") for name in style)
+        return f"{looks}{text}{RESET}" if looks else text
 
-    ``line_start=False`` says `text` continues a line already on screen, so the
-    rules anchored to a line start (bullets, headers) must not fire at offset
-    0.  The streaming renderer hands over mid-line fragments, and column 0 of a
-    fragment is not column 0 of the terminal.
-    """
-    text = sanitize(text)
-    styled = _supports_color()
-
-    # Fenced code blocks first — pull them out and replace with placeholders
-    # so we don't rewrite their interior with bold/italic rules.
-    placeholders: list[str] = []
-
-    def _stash_block(m: re.Match) -> str:
-        lang = (m.group(1) or "").strip()
-        body = m.group(2)
-        highlighted = _highlight_code(body, lang)
-        rendered_lines: list[str] = []
-        raw_lines = body.splitlines()
-        for i, line in enumerate(raw_lines):
-            rail = color("│ ", PLUM) if styled else "│ "
-            if highlighted is not None and i < len(highlighted):
-                code = highlighted[i]
-            else:
-                code = color(line, SURFACE) if styled else line
-            rendered_lines.append(rail + code)
-        rendered = "\n".join(rendered_lines)
-        placeholders.append(rendered)
-        return f"\x00BLOCK{len(placeholders) - 1}\x00"
-
-    out = _MD_FENCE_RX.sub(_stash_block, text)
-
-    def _stash_inline(m: re.Match) -> str:
-        rendered = color(m.group(1), DUSK + BOLD) if styled else m.group(1)
-        placeholders.append(rendered)
-        return f"\x00INL{len(placeholders) - 1}\x00"
-
-    out = _MD_INLINE_CODE_RX.sub(_stash_inline, out)
-
-    # Inline links: [text](url) → text (url, dimmed). Stashed like code, and
-    # stashed HERE, before any rule injects an escape sequence: every SGR code
-    # is 'ESC [ …' and the link pattern's '[' would happily match the one
-    # inside it, swallowing a whole styled line into a bogus link label. It
-    # also keeps a URL's underscores away from the italic rule.
-    def _stash_link(m: re.Match) -> str:
-        label, url = m.group(1), m.group(2)
-        if label == url:
-            rendered = color(url, GLOW) if styled else url
-        elif styled:
-            rendered = color(label, GLOW) + color(f" ({url})", SOFT)
-        else:
-            rendered = f"{label} ({url})"
-        placeholders.append(rendered)
-        return f"\x00INL{len(placeholders) - 1}\x00"
-
-    out = _MD_LINK_RX.sub(_stash_link, out)
-
-    # Headers (one per line).
-    def _header(m: re.Match) -> str:
-        level = len(m.group(1))
-        body = m.group(2)
-        if not styled:
-            return body
-        if level == 1:
-            return color(body, GLOW + BOLD)
-        if level == 2:
-            return color(body, DUSK + BOLD)
-        return color(body, SURFACE + BOLD)
-
-    out = (_MD_HEADER_RX if line_start else _MD_HEADER_CONT_RX).sub(_header, out)
-
-    # Bullets.
-    bullet = color("• ", DUSK) if styled else "• "
-    out = (_MD_BULLET_RX if line_start else _MD_BULLET_CONT_RX).sub(
-        lambda m: m.group(1) + bullet, out
-    )
-
-    # Step markers: '<step 2>' becomes a styled '→ step 2', '<step 2/4>'
-    # becomes '→ step 2 of 4'. Wrapped in newlines so they always read as
-    # their own visible line even if the model puts them inline.
-    def _step(m: "re.Match[str]") -> str:
-        n, total = m.group(1), m.group(2)
-        label = f"Step {n} of {total}" if total else f"Step {n}"
-        rendered = color(label, DUSK + BOLD) if styled else label
-        return "\n" + rendered + "\n"
-
-    out = _MD_STEP_RX.sub(_step, out)
-
-    # Hide every escape injected above before running the inline rules. An SGR
-    # sequence ends in 'm' — a word character — so a bullet rendered right
-    # before '*italic*' makes the italic pattern's (?<![*\w]) fail and the
-    # asterisks show raw. Whether that happens depended on whether the bullet
-    # and the span landed in the same streamed fragment, which is exactly the
-    # "sometimes the markdown doesn't work" report.
-    def _stash_sgr(m: re.Match) -> str:
-        placeholders.append(m.group(0))
-        return f"\x00INL{len(placeholders) - 1}\x00"
-
-    out = _SGR_RX.sub(_stash_sgr, out)
-
-    # Bold and italic. (Order matters — bold first.)
-    out = _MD_BOLD_RX.sub(lambda m: color(m.group(1), BOLD) if styled else m.group(1), out)
-    out = _MD_ITALIC_AST_RX.sub(lambda m: color(m.group(1), ITALIC) if styled else m.group(1), out)
-    out = _MD_ITALIC_UND_RX.sub(lambda m: color(m.group(1), ITALIC) if styled else m.group(1), out)
-
-    # Restore stashed code and links.
-    def _restore(m: re.Match) -> str:
-        return placeholders[int(m.group(1))]
-
-    out = re.sub(r"\x00BLOCK(\d+)\x00", _restore, out)
-    out = re.sub(r"\x00INL(\d+)\x00", _restore, out)
-    return out
+    return paint
 
 
-# How much text may be held back waiting for an inline span to close. Past
-# this the span is implausible — an unmatched '`' or '**' must not stall the
-# stream for a whole paragraph — so we cut anyway and render it literally.
-_MAX_INLINE_HOLD = 200
+def _columns() -> int:
+    return shutil.get_terminal_size((80, 24)).columns
 
 
-def _span_end(s: str, i: int) -> int:
-    """End index of the inline span opening at `s[i]`, ``-1`` if it hasn't
-    closed yet, or ``0`` if nothing opens there."""
-    c = s[i]
-    if c == "`":
-        j = s.find("`", i + 1)
-        return j + 1 if j >= 0 else -1
-    if s.startswith("**", i):
-        j = s.find("**", i + 2)
-        return j + 2 if j >= 0 else -1
-    if c == "[":
-        label = s.find("](", i + 1)
-        if label < 0:
-            # Still a candidate while the '](' could yet arrive: that is either
-            # no ']' at all, or a ']' sitting at the very end of what we have.
-            end = s.find("]", i + 1)
-            return 0 if 0 <= end < len(s) - 1 else -1
-        j = s.find(")", label + 2)
-        return j + 1 if j >= 0 else -1
-    if c in "*_":
-        # Mirror the italic patterns' guards so arithmetic ('2 * 3'), globs and
-        # snake_case don't read as spans: an opener is preceded by a non-word
-        # and followed by a non-space.
-        if i and (s[i - 1].isalnum() or s[i - 1] in "*_"):
-            return 0
-        if i + 1 >= len(s) or s[i + 1].isspace():
-            return 0
-        j = s.find(c, i + 1)
-        while 0 <= j and s[j - 1].isspace():
-            j = s.find(c, j + 1)
-        return j + 1 if j >= 0 else -1
-    return 0
-
-
-def _safe_split(s: str, cut: int, *, line_start: bool) -> int:
-    """Largest index ``<= cut`` that does not fall inside a markdown token.
-
-    ``render_markdown`` renders exactly the string it is handed, so a streamed
-    fragment cut in the middle of ``**bold**`` shows the literal asterisks and
-    drops the other half into the next fragment — which is how a clean answer
-    reaches the terminal as ``**Watch something*• — …``.  Pulling the cut back
-    keeps every token whole; the tail waits for the next chunk, or for the
-    newline that flushes the line entire.
-
-    Three things are indivisible:
-
-    * the leading bullet/header marker, when `line_start` — a ``-`` emitted
-      without its trailing space is just a dash, and the remainder of the line
-      then arrives as a continuation where the rule no longer applies;
-    * an inline span — both while it is still open and, once closed, through
-      its middle;
-    * a word. Cutting mid-word would also fabricate a boundary that the
-      renderer's lookbehinds trust: ``some_function_name`` split after
-      ``some`` leaves a fragment starting ``_function_name``, whose ``_`` now
-      satisfies ``(?<!\\w)`` and renders as italics, eating the underscores.
-      Cutting only after whitespace makes those lookbehinds true by
-      construction.
-    """
-    if line_start:
-        marker = _MD_MARKER_PREFIX_RX.match(s)
-        if marker is not None and cut < marker.end():
-            return 0
-
-    # The two rules feed each other — backing out of a word can land inside a
-    # span, and backing out of a span can land mid-word — so run them to a
-    # fixed point. `safe` only ever decreases, so this terminates.
-    safe = cut
-    previous = -1
-    while safe != previous:
-        previous = safe
-        while safe > 0 and not s[safe - 1].isspace():
-            safe -= 1
-        i = 0
-        while i < min(len(s), safe):
-            end = _span_end(s, i)
-            if end == 0:
-                i += 1
-                continue
-            if end < 0 or end > safe:
-                safe = i
-                break
-            i = end
-
-    # An unmatched '`' or '**', or one implausibly long word, must not stall
-    # the stream for a whole paragraph. Past the cap, cut and render literally.
-    if len(s) - safe > _MAX_INLINE_HOLD:
-        return cut
-    return safe
+# A control sequence of which the end is still missing.
+_ESCAPE_BEGUN = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]{0,200}\x1b?|[()])?$")
 
 
 class StreamMarkdown:
-    """Render streamed tokens with markdown styling, line-by-line.
+    """The running reply: the answer as Markdown, and what the model thinks as plain text.
 
-    Two kinds of text are not the answer:
-      • a block in SUPPRESS_PAIRS (<plan>) is dropped — the engine
-        renders it as a panel later, showing both would duplicate.
-      • the model's reasoning, fed with dim=True, is kept but rendered dim
-        italic with a '·' prefix so it is visible LIVE, clearly distinguished
-        from the final answer (which uses '●'). Each line of it gets its own
-        visual line.
-    """
-
-    SUPPRESS_PAIRS = [
-        ("<plan>", "</plan>"),
-    ]
+    The two never share a row, and thinking is dim, with a "·" where the answer has a "●"."""
 
     def __init__(
         self,
-        emit,
+        emit: Callable[[str], object],
         first_prefix: str = "",
         cont_prefix: str = "",
         dim_first_prefix: str = "",
         dim_cont_prefix: str = "",
     ):
         self.emit = emit
-        self.first_prefix = first_prefix
-        self.cont_prefix = cont_prefix
-        self.dim_first_prefix = dim_first_prefix or first_prefix
-        self.dim_cont_prefix = dim_cont_prefix or cont_prefix
-        self.buf = ""
-        self.opened = False
-        self.mid_line = False
-        self.in_dim = False  # currently drawing reasoning
-        self.dim_opened = False  # have we emitted any dim line in current block?
-        self.suppress_until: str | None = None  # close marker if currently eliding
-        self._max_open = max(len(o) for o, _ in self.SUPPRESS_PAIRS)
-        # True iff we've emitted at least one non-dim, non-empty line.
-        # The renderer falls back to the static assistant panel when this
-        # stays False — covers the case where the model wraps its entire
-        # response in <plan> tags, or only thinks, and the stream looks empty.
-        self.visible_emitted = False
-
-    def _emit_line(self, line: str, terminator: str) -> None:
-        if not self.in_dim and line.strip():
-            self.visible_emitted = True
-        if self.in_dim:
-            # Dim block — italic gray, '◦' prefix for the first line of the
-            # block, indented continuation after.
-            if self.mid_line:
-                prefix = ""
-            elif not self.dim_opened:
-                prefix = self.dim_first_prefix
-                self.dim_opened = True
-            else:
-                prefix = self.dim_cont_prefix
-            # MUTED (246) is more legible than SOFT (240) on dark terminals;
-            # the model's reasoning is worth reading, not squinting at.
-            styled = color(line, MUTED + ITALIC) if line else ""
-            self.emit(prefix + styled + terminator)
-        else:
-            if self.mid_line:
-                prefix = ""
-            elif not self.opened:
-                prefix = self.first_prefix
-            else:
-                prefix = self.cont_prefix
-            self.opened = True
-            # mid_line means this fragment continues a line already painted,
-            # so its offset 0 is not a line start — see render_markdown.
-            self.emit(prefix + render_markdown(line, line_start=not self.mid_line) + terminator)
-        self.mid_line = terminator == ""
+        self.prefixes = {
+            False: (first_prefix, cont_prefix),
+            True: (dim_first_prefix or first_prefix, dim_cont_prefix or cont_prefix),
+        }
+        self.dim = False
+        self.part: terminal_markdown.Markdown | terminal_markdown.Plain | None = None
+        self.held = ""  # an escape sequence that is not complete yet
+        self.visible_emitted = False  # some of the answer is on the screen
+        self.at_start = True  # of a row: nothing has been written since the last newline
 
     def feed(self, text: str, *, dim: bool = False) -> None:
-        if not text:
-            return
-        if dim != self.in_dim:
-            self._switch(dim)
-        self.buf += text
-        self._drain(final=False)
+        if self.part is None or dim != self.dim:
+            self._end_part()
+            self.dim, self.part = dim, self._begin(dim)
+        text, self.held = self.held + text, ""
+        if begun := _ESCAPE_BEGUN.search(text):
+            text, self.held = text[: begun.start()], begun.group()
+        self._write(self.part.feed(_printable(text)))
+
+    def _begin(self, dim: bool) -> terminal_markdown.Markdown | terminal_markdown.Plain:
+        first, base = self.prefixes[dim]
+        live = supports_cursor_control()
+        columns = _columns if live else None
+        if dim:
+            return terminal_markdown.Plain(
+                _md_paint(), width, first=first, base=base, columns=columns
+            )
+        return terminal_markdown.Markdown(
+            _md_paint(),
+            width,
+            first=first,
+            base=base,
+            columns=columns,
+            # The status line and what is being typed take the last rows of the window.
+            height=max(0, shutil.get_terminal_size((80, 24)).lines - 4) if live else 0,
+            highlight=_highlight_code if _supports_color() else None,
+        )
+
+    def _write(self, text: str) -> None:
+        if text:
+            self.emit(text)
+            self.at_start = False
+            self.visible_emitted = self.visible_emitted or not self.dim
+
+    def _end_part(self) -> None:
+        self.flush()
+        if not self.at_start:
+            self.emit("\n")
+            self.at_start = True
 
     def end_reasoning(self) -> None:
         """Finish what is on the line, so something else can be printed below it."""
-        self._switch(False)
-        self.opened = False
-
-    def _switch(self, dim: bool) -> None:
-        """Reasoning and answer never share a line."""
-        self.flush()
-        if self.mid_line:
-            self.emit("\n")
-            self.mid_line = False
-        self.in_dim = dim
-        self.dim_opened = False
+        self._end_part()
 
     def flush(self) -> None:
-        self._drain(final=True)
-        if self.buf and not self.suppress_until:
-            self._emit_line(self.buf, "")
-        self.buf = ""
+        """The end of the text: whatever waited for more of it is written."""
+        part, self.part, self.held = self.part, None, ""
+        if part is not None:
+            self._write(part.close())
 
-    def _drain(self, *, final: bool) -> None:
-        # Loop until no more progress can be made on the buffer.
-        while True:
-            if self.in_dim:
-                # Nothing to look for in reasoning: every line as it comes.
-                *lines, self.buf = self.buf.split("\n")
-                for line in lines:
-                    self._emit_line(line, "\n")
-                if self.buf:
-                    self._emit_line(self.buf, "")
-                    self.buf = ""
-                return
 
-            if self.suppress_until:
-                # ELIDE mode: drop everything up to and including the close.
-                close = self.suppress_until
-                idx = self.buf.find(close)
-                if idx < 0:
-                    keep = len(close) - 1
-                    if final:
-                        self.buf = ""
-                        self.suppress_until = None
-                        return
-                    if len(self.buf) > keep:
-                        self.buf = self.buf[-keep:]
-                    return
-                self.buf = self.buf[idx + len(close) :]
-                self.suppress_until = None
-                continue
-
-            # Not suppressing — look for the earliest open marker in the buf.
-            earliest = -1
-            earliest_close: str | None = None
-            earliest_open_len = 0
-            for o, c in self.SUPPRESS_PAIRS:
-                i = self.buf.find(o)
-                if i >= 0 and (earliest < 0 or i < earliest):
-                    earliest = i
-                    earliest_close = c
-                    earliest_open_len = len(o)
-
-            if earliest >= 0:
-                # Emit text before the marker as normal lines.
-                before = self.buf[:earliest]
-                self.buf = self.buf[earliest + earliest_open_len :]
-                self.suppress_until = earliest_close
-                if before:
-                    parts = before.split("\n")
-                    for line in parts[:-1]:
-                        self._emit_line(line, "\n")
-                    if parts[-1]:
-                        self._emit_line(parts[-1], "")
-                continue
-
-            # No open marker; emit completed lines but hold a small tail to
-            # catch open markers split across feed() calls.
-            if "\n" in self.buf:
-                last_nl = self.buf.rfind("\n")
-                head = self.buf[: last_nl + 1]
-                self.buf = self.buf[last_nl + 1 :]
-                for line in head.split("\n")[:-1]:
-                    self._emit_line(line, "\n")
-                continue
-
-            # Single line, no newline. Hold back enough chars to detect a
-            # partial open marker. On final flush, emit everything.
-            if final:
-                if self.buf:
-                    self._emit_line(self.buf, "")
-                    self.buf = ""
-                return
-            if not self.mid_line and _MD_PENDING_MARKER_RX.match(self.buf):
-                # At a real line start whose leading token could still turn out
-                # to be a bullet or a header. Emitting the bare '-' now would
-                # split it from the space that makes it a bullet, and the rest
-                # of the line arrives as a continuation where the rule no
-                # longer applies — the marker is lost and '-' is printed raw.
-                return
-            if not self.mid_line and _MD_HEADING_LINE_RX.match(self.buf):
-                return
-            keep = self._max_open - 1
-            if len(self.buf) > keep:
-                # The prefix can't contain a complete open marker that hasn't
-                # been found above; safe to emit as a line continuation.
-                cut = len(self.buf) - keep
-                # …but never through the middle of an inline span, or the two
-                # halves of a '**bold**' land in different fragments and
-                # neither one renders.
-                cut = _safe_split(self.buf, cut, line_start=not self.mid_line)
-                if cut > 0:
-                    emit_now = self.buf[:cut]
-                    self.buf = self.buf[cut:]
-                    # Treat as a partial line (no newline yet).
-                    self._emit_line(emit_now, "")
-            return
+def render_markdown(text: str, columns: int = 0) -> str:
+    """A whole text of Markdown, as rows of the window or of so many columns."""
+    whole = terminal_markdown.Markdown(
+        _md_paint(),
+        (lambda: columns) if columns else width,
+        highlight=_highlight_code if _supports_color() else None,
+    )
+    return whole.feed(_printable(text)) + whole.close()
 
 
 def _wrap_visible(text: str, width: int) -> list[str]:
@@ -874,7 +516,7 @@ def panel(
 
     # body lines (allow either a string or a list of pre-formatted lines)
     if isinstance(body, str):
-        rendered = render_markdown(body) if markdown else sanitize(body)
+        rendered = render_markdown(body, inner) if markdown else sanitize(body)
         lines = _wrap_visible(rendered, inner)
     else:
         lines = []
@@ -1292,24 +934,31 @@ def error(msg: str) -> None:
 
 
 def assistant(msg: str) -> None:
-    """Print the assistant's answer as clean indented text — markdown-styled,
-    no box. (Streaming answers are already shown live; this is the
-    non-streaming render and the /resume replay.)"""
-    rendered = render_markdown(msg)
-    prefix = "  ● "
-    lines = _wrap_visible(rendered, max(1, width() - _vlen(prefix)))
-    for i, line in enumerate(lines or [""]):
-        lead = color(prefix, GLOW) if i == 0 else " " * _vlen(prefix)
-        print(lead + line)
+    """Print an answer that was not streamed, or an earlier one, the way it streams."""
+    _print_reply(msg, dim=False)
 
 
 def thinking(msg: str) -> None:
     """Print a model's reasoning as faint italic indented text — no box."""
-    prefix = "  · "
-    lines = _wrap_visible(sanitize(msg), max(1, width() - _vlen(prefix)))
-    for i, line in enumerate(lines or [""]):
-        lead = color(prefix, SOFT) if i == 0 else " " * _vlen(prefix)
-        print(lead + color(line, MUTED + ITALIC))
+    _print_reply(msg, dim=True)
+
+
+def reply_stream(emit: Callable[[str], object] = sync_write) -> StreamMarkdown:
+    return StreamMarkdown(
+        emit,
+        first_prefix=color("  ● ", GLOW),
+        cont_prefix="    ",
+        dim_first_prefix=color("  · ", SOFT),
+        dim_cont_prefix="    ",
+    )
+
+
+def _print_reply(text: str, *, dim: bool) -> None:
+    out: list[str] = []
+    whole = reply_stream(out.append)
+    whole.feed(text, dim=dim)
+    whole.flush()
+    print("".join(out))
 
 
 def plan(items: list[str]) -> None:

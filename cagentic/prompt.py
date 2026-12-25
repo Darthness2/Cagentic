@@ -107,7 +107,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ("/hooks", "", "lifecycle hooks configured for this install"),
             ("/diag", "", "model / workspace / tools / data status"),
             ("/help", "", "show this list"),
-            ("/quit", "", "leave Cagentic (so do /exit and Ctrl-D)"),
+            ("/quit", "", "leave Cagentic (or press Ctrl-D)"),
         ],
     ),
 ]

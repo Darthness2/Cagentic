@@ -842,7 +842,7 @@ def _typed(message: dict) -> str:
 def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     """Show a saved chat the way it looked while it was held."""
     from .agent import _RenderState, render_event
-    from .engine import Message, _summarize_args, _tidy_calls
+    from .engine import Message, _extract_plan, _summarize_args, _tidy_calls
     from .services.compact import is_turn_start
     from .tool_labels import label_pair
 
@@ -865,6 +865,10 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
             shown, calls = _RenderState(), []
             _show_question(_typed(m))
         elif role == "assistant":
+            steps, content = _extract_plan(content)
+            if steps:
+                shown.run = None
+                ui.plan(steps)
             if content:
                 shown.run = None
                 ui.assistant(content)

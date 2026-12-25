@@ -345,17 +345,11 @@ def _end_stream_line(rs: _RenderState) -> None:
     if rs.streaming:
         if rs.md is not None:
             rs.md.flush()
-            rs.streamed_visible = bool(getattr(rs.md, "visible_emitted", False))
-        ui.sync_write("\n")
+            rs.streamed_visible = rs.md.visible_emitted
+            if not rs.md.at_start:
+                ui.sync_write("\n")
         rs.streaming = False
         rs.md = None
-
-
-def _stream_emit(s: str) -> None:
-    # Share the paint lock with the status bar / spinner so a background
-    # paint frame can't slip between this write and its flush and clobber
-    # the cursor mid-token.
-    ui.sync_write(s)
 
 
 def render_event(event: Message, rs: _RenderState) -> None:
@@ -373,13 +367,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
 
     if streams:
         if not rs.streaming:
-            rs.md = ui.StreamMarkdown(
-                emit=_stream_emit,
-                first_prefix=ui.color("  ● ", ui.GLOW),
-                cont_prefix="    ",
-                dim_first_prefix=ui.color("  · ", ui.SOFT),
-                dim_cont_prefix=ui.color("    ", ui.SOFT),
-            )
+            rs.md = ui.reply_stream()
             rs.streaming = True
         if rs.md is not None:
             if d.get("reclaim"):
