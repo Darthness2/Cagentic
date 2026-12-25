@@ -218,7 +218,7 @@ def test_a_changed_copy_saves_its_change_and_the_original_does_not_undo_it():
     config.save(working)
     cfg["effort"] = "low"
     config.save(cfg)
-    assert on_disk()["github"]["token"] == "ghp_new"
+    assert config.load()["github"]["token"] == "ghp_new"  # the file itself has it sealed
 
 
 def test_a_change_made_while_saving_is_still_written_next_time(monkeypatch):

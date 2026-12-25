@@ -3046,11 +3046,14 @@ def _cmd_line(cmd: str) -> str:
     One string, not a list: subprocess escapes quotes in a list as \\", which cmd
     doesn't know, so `type "My notes.txt"` looked for a file with the quotes in its
     name. /s takes off the outer pair and leaves the rest alone. chcp makes cmd's
-    own output UTF-8, or ş and ğ in `dir` come in the console's old code page. And
-    cmd stops at the first line break, so further lines are chained to it.
+    own output UTF-8, or ş and ğ in `dir` come in the console's old code page. A cmd
+    keeps the code page it started with for that, so the command gets a second one:
+    each character that means something is escaped once, for the first. And cmd stops
+    at the first line break, so further lines are chained to it.
     """
-    lines = [line.strip() for line in cmd.splitlines() if line.strip()]
-    return f'cmd /d /s /c "chcp 65001 >nul 2>&1 & {" & ".join(lines)}"'
+    line = " & ".join(part.strip() for part in cmd.splitlines() if part.strip())
+    inner = re.sub(r'[()%!^"<>&|]', r"^\g<0>", f'"{line}"')
+    return f'cmd /d /s /c "chcp 65001 >nul 2>&1 & cmd /d /s /c {inner}"'
 
 
 def shell_description(config: object = None, commands: bool = True) -> str:

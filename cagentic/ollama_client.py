@@ -84,6 +84,11 @@ def _normalize_host(host: str) -> str:
 
 # Windows asks a closed port three times, half a second apart, before it says "refused".
 _REFUSES_SLOWLY = os.name == "nt"
+_THIS_COMPUTER = {
+    "localhost": ("127.0.0.1", "::1"),
+    "127.0.0.1": ("127.0.0.1",),
+    "::1": ("::1",),
+}
 
 
 def direct(url: str) -> str:
@@ -91,21 +96,23 @@ def direct(url: str) -> str:
 
     Windows takes "localhost" to be ::1 first. Ollama and most other local servers listen on
     127.0.0.1 only, so every request began with two seconds of finding out that nobody is at ::1,
-    and the first message of a chat makes three before its first word.
+    and the first message of a chat makes three before its first word. With Ollama off it was
+    twice that. What does listen on this computer answers at once, so half a second is plenty.
     """
     at = urlparse(url)
-    if not _REFUSES_SLOWLY or at.hostname != "localhost" or at.scheme != "http":
+    addresses = _THIS_COMPUTER.get(at.hostname or "", ())
+    if not _REFUSES_SLOWLY or not addresses or at.scheme != "http":
         return url
-    for address, written in (("127.0.0.1", "127.0.0.1"), ("::1", "[::1]")):
+    for address in addresses:
         try:
-            socket.create_connection((address, at.port or 80), timeout=0.3).close()
+            socket.create_connection((address, at.port or 80), timeout=0.5).close()
         except OSError:
             continue
-        break
-    else:
-        written = "127.0.0.1"  # nobody is there now, and one address is refused sooner than two
-    login, sign, host = at.netloc.rpartition("@")
-    return at._replace(netloc=login + sign + written + host[len("localhost") :]).geturl()
+        login, sign, _ = at.netloc.rpartition("@")
+        written = f"[{address}]" if ":" in address else address
+        port = f":{at.port}" if at.port else ""
+        return at._replace(netloc=f"{login}{sign}{written}{port}").geturl()
+    raise requests.ConnectionError(f"nothing listens at {url}")
 
 
 # How every "this Ollama is too old for this model" message starts; `ollama_support` reads it.
