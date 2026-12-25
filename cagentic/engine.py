@@ -564,14 +564,17 @@ def _tool_sections(groups: set[str], user_name: str) -> str:
 
 def fetch_system_prompt_parts(state: AppState) -> str:
     """Assemble the personal-assistant system prompt."""
-    from .tools import DEFAULT_GROUPS, resolve_groups
+    from .tools import active_groups
 
     workspace = state.workspace
     home = state.home
     user_name = state.user_name or "the user"
     tools_enabled = state.tools_enabled
-    groups = resolve_groups(state.tool_groups) if state.tool_groups else set(DEFAULT_GROUPS)
-    tool_sections = _tool_sections(groups, user_name)
+    groups = active_groups(state.tool_groups)
+    tool_sections = _tool_sections(groups, user_name) or (
+        f"- None. {user_name} switched every tool off in Settings, so answer from what you\n"
+        "  know, and say so when something would need one."
+    )
     coding_workflow = _coding_section(groups)
     skills = _skills_section(workspace).replace("{user}", user_name) if "system" in groups else ""
 
@@ -1327,13 +1330,12 @@ class QueryEngine:
         return prompt
 
     def _learning_allowed(self) -> bool:
-        from .tools import DEFAULT_GROUPS, resolve_groups
+        from .tools import active_groups
 
         state = self.state
         if not self.learning or state.dry_run or getattr(state, "tool_allowlist", None) is not None:
             return False
-        groups = resolve_groups(state.tool_groups) if state.tool_groups else set(DEFAULT_GROUPS)
-        return "memory" in groups and learn_enabled(self.config)
+        return "memory" in active_groups(state.tool_groups) and learn_enabled(self.config)
 
     def maybe_learn(self, *, ending: bool = False) -> bool:
         """Start a background learning pass if one is due. Returns whether it started.

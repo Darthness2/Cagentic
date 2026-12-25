@@ -482,10 +482,9 @@ def tool_is_enabled(name: str, state: AppState) -> bool:
 
     Aliases resolve first, or `bash` walks straight past a check on `run_bash`.
     """
-    from .tools import DEFAULT_GROUPS, TOOL_ALIASES, TOOL_GROUPS, resolve_groups
+    from .tools import TOOL_ALIASES, TOOL_GROUPS, active_groups
 
-    groups = state.tool_groups
-    groups = resolve_groups(groups) if groups else set(DEFAULT_GROUPS)
+    groups = active_groups(state.tool_groups)
     canonical = TOOL_ALIASES.get(name, name)
     allowlist = getattr(state, "tool_allowlist", None)
     if allowlist is not None and canonical not in allowlist:

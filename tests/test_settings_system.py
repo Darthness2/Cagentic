@@ -214,6 +214,26 @@ def test_tool_groups_switch_on_and_off(gw) -> None:
     assert "notes" in gw.config["tool_groups"]
 
 
+def test_every_tool_off_means_none_not_the_defaults(gw) -> None:
+    # Six places read an empty set as "nothing chosen": the prompt went on describing files, web
+    # and memory, and the gate let those tools run if the model named one anyway.
+    from cagentic.permissions import can_use_tool
+
+    names = [group["name"] for group in gw.get_settings()["tool_groups"]]
+    result = gw.update_settings({"tool_groups": dict.fromkeys(names, False)})
+
+    assert not any(group["enabled"] for group in result["tool_groups"])
+    prompt = gw.engine.messages[0]["content"]
+    assert "**Files**" not in prompt and "WHAT YOU REMEMBER" not in prompt
+    assert "switched every tool off in Settings" in prompt
+    allowed, reason = can_use_tool("read_file", {"path": "a.txt"}, gw.agent.state)
+    assert not allowed and "not in an enabled tool group" in reason
+    assert not gw.engine._learning_allowed()
+
+    chat = _save_chat("own engine")
+    assert gw._session_actor(chat)["engine"].state.tool_groups == set()
+
+
 def test_an_unknown_tool_group_changes_nothing(gw) -> None:
     before = set(gw.get_settings()["tool_groups"][0])
 

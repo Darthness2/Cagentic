@@ -783,10 +783,9 @@ def _settle_in(agent: Agent) -> None:
         # notes and reminders saved came here for them, so say plainly that the
         # data is still there but the model cannot reach it yet — otherwise this
         # line reads as a promise the next turn quietly fails to keep.
-        from .tools import ASSISTANT_GROUPS, DEFAULT_GROUPS
+        from .tools import ASSISTANT_GROUPS, active_groups
 
-        active = agent.state.tool_groups or DEFAULT_GROUPS
-        missing = sorted(ASSISTANT_GROUPS - set(active))
+        missing = sorted(ASSISTANT_GROUPS - active_groups(agent.state.tool_groups))
         if missing:
             ui.meta(f"ask me to use them with /groups enable {' '.join(missing)}")
     else:

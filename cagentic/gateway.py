@@ -3741,7 +3741,6 @@ class Gateway:
             except RuntimeError:
                 return None
             shared = self.agent.state
-            shared_groups = set(shared.tool_groups) if shared.tool_groups else set()
             state = AppState(
                 workspace=self._default_workspace,
                 home=shared.home,
@@ -3751,7 +3750,7 @@ class Gateway:
                 insecure_ssl=shared.insecure_ssl,
                 tools_enabled=shared.tools_enabled,
                 effort=shared.effort,
-                tool_groups=shared_groups or None,
+                tool_groups=None if shared.tool_groups is None else set(shared.tool_groups),
                 mcp=shared.mcp,
                 browser=shared.browser,
                 active_model_spec=model_spec,

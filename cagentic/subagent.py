@@ -140,7 +140,7 @@ def fork_subagent(
         tool_groups=(
             set(tool_groups)
             if tool_groups
-            else (set(parent.state.tool_groups) if parent.state.tool_groups else None)
+            else (None if parent.state.tool_groups is None else set(parent.state.tool_groups))
         ),
         tool_allowlist=parent.state.tool_allowlist,
         # Fresh permission cache — a black-box sub-agent must not inherit or
