@@ -3915,7 +3915,22 @@ function requireCurrent(result){
     if(current) error.status=409;   // it answered, and said why not
     throw error;
   }
+  setTimeout(noteStandIn,0,current);   // when it has been drawn
   return current;
+}
+// A chat whose own model is gone, or has no key any more, opened with another one without a word.
+function noteStandIn(current){
+  const own=current.stands_in_for, now=current.model;
+  if(!own||state.currentId!==current.id||state.busy) return;
+  const who={openai:'OpenAI',anthropic:'Anthropic'}, cloud=modelParts(own.model).provider;
+  const by=now&&isCloudModel(now)&&!cloud?who[modelParts(now).provider]||'Ollama’s cloud':'';
+  const why=own.why==='no_key'?'which needs a key from '+who[cloud]:own.why==='gone'?'which isn’t on this computer any more':'which can’t be used here';
+  addNote('This chat was with '+modelTitle(own.model)+', '+why+'. '+
+    (now?modelTitle(now)+' answers from here on'+(by?', so '+by+' will read this chat':'')+'.':'Choose another model to go on.'),
+    {once:true,actions:[
+      ...(own.why==='no_key'?[{label:'Add the key',keep:true,run:()=>openSettings('models',{focus:cloud==='anthropic'?'#setAnthropicKey':'#setOpenaiKey'})}]:[]),
+      ...(own.why==='gone'?[{label:'Download it',keep:true,run:()=>findModel(own.model,true)}]:[]),
+      {label:'Another model',keep:true,run:()=>toggleModelMenuSoon()}]});
 }
 function setBootReady(ready){
   state.bootReady=!!ready;
@@ -4052,7 +4067,7 @@ async function boot(){
     state.userName=b.user_name||''; state.commands=b.commands||[];
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true);
-    setCurrent(b.current); renderSessions(); setConnectionState('online');
+    setCurrent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
     stNoteFileProblem(b.settings.file_problem);
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.

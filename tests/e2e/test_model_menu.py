@@ -516,6 +516,36 @@ def test_the_model_named_before_a_delete_is_the_one_that_answers(gw, pg, ollama)
     assert gw.default_model == LLAMA
 
 
+def test_a_chat_with_a_model_that_is_gone_says_who_answers_instead(gw, pg, ollama) -> None:
+    """It opened with whatever was selected, and nothing in it said that its own model was gone."""
+    chats = {}
+    for model in ("gone:7b", "openai:gpt-5.6", LLAMA):
+        chat = {**sessions.make(model), "title": model}
+        chat["messages"] = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "yo"},
+        ]
+        sessions.save(chat)
+        chats[model] = chat["id"]
+    note = pg.locator(".note-row")
+    for model, says, ways in (
+        ("gone:7b", "Gone 7B, which isn\u2019t on this computer any more", "Download it"),
+        ("openai:gpt-5.6", "GPT-5.6, which needs a key from OpenAI", "Add the key"),
+    ):
+        pg.evaluate("id => loadChat(id)", chats[model])
+        expect(note).to_have_count(1)
+        expect(note).to_contain_text(f"This chat was with {says}. Qwen3 0.6B answers from here on.")
+        expect(note.locator("button")).to_have_text([ways, "Another model"])
+    pg.reload()  # it is the open chat, so it says so again
+    expect(note).to_have_count(1)
+    note.locator("button").first.click()
+    expect(pg.locator("#setOpenaiKey")).to_be_focused()
+    pg.keyboard.press("Escape")
+    pg.evaluate("id => loadChat(id)", chats[LLAMA])
+    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
+    expect(note).to_have_count(0)
+
+
 # -- when the app itself doesn't answer -------------------------------------------------------
 
 

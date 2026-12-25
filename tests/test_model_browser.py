@@ -2849,15 +2849,89 @@ def test_what_cannot_chat_here_is_never_chosen_by_itself(gateway, pulls, name):
     assert gateway._model_spec == gateway.config["model"] == ""
 
 
-def test_a_chat_whose_model_was_deleted_opens_with_the_selected_one(gateway, installed):
+def _saved_chat(model: str) -> str:
     from cagentic import sessions
 
-    for name in ("gone:1b", "qwen3:8b"):
-        chat = sessions.make(name)
-        chat["messages"] = [{"role": "user", "content": "hi"}]
-        sessions.save(chat)
-        opened = gateway.load_chat(chat["id"])
-        assert opened["model"] == ("llama3.2:3b" if name == "gone:1b" else name)
+    chat = sessions.make(model)
+    chat["messages"] = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    sessions.save(chat)
+    return chat["id"]
+
+
+def test_a_chat_whose_model_was_deleted_opens_with_the_selected_one(gateway, installed):
+    gone, here = _saved_chat("gone:1b"), _saved_chat("qwen3:8b")
+    opened = gateway.load_chat(gone)
+    # Another model answered from then on, and nothing said so.
+    assert opened["model"] == "llama3.2:3b"
+    assert opened["stands_in_for"] == {"model": "gone:1b", "why": "gone"}
+    opened = gateway.load_chat(here)
+    assert opened["model"] == "qwen3:8b" and "stands_in_for" not in opened
+    # It is still that chat's own, for when it is back.
+    installed.names.append("gone:1b")
+    opened = gateway.load_chat(gone)
+    assert opened["model"] == "gone:1b" and "stands_in_for" not in opened
+    # Also when it goes while its chat is open.
+    result, _status = gateway.delete_local_model("gone:1b")
+    assert result["model"] == gateway.model == gateway.current_chat()["model"] != "gone:1b"
+    assert gateway.current_chat()["stands_in_for"]["model"] == "gone:1b"
+    # Until somebody chooses another one for it.
+    gateway.set_model("qwen3:8b")
+    assert "stands_in_for" not in gateway.current_chat()
+
+
+def test_a_local_chat_is_not_handed_to_a_cloud_model_because_its_own_is_gone(
+    gateway, installed, monkeypatch
+):
+    from cagentic import providers
+
+    gone = _saved_chat("gone:1b")
+    monkeypatch.setitem(gateway.config, "providers", {"openai": {"api_key": "sk-0123456789"}})
+    monkeypatch.setattr(providers, "look_again", lambda _cfg: None)
+    assert "error" not in gateway.set_model("openai:gpt-5.6")
+    # What was said to a model on this computer went to OpenAI with the next message.
+    opened = gateway.load_chat(gone)
+    assert opened["model"] in installed.names
+    assert gateway.default_model == "openai:gpt-5.6"  # which is what new chats go on with
+    # With nothing else to answer it is said, before anything is sent.
+    installed.names.clear()
+    opened = gateway.load_chat(_saved_chat("gone:2b"))
+    assert opened["model"] == "openai:gpt-5.6" and opened["stands_in_for"]["why"] == "gone"
+
+
+def test_a_chat_goes_back_to_its_cloud_model_when_the_key_is_back(gateway, installed, monkeypatch):
+    from cagentic import providers
+
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    works = providers.Cloud("works", models=("openai:gpt-5.6",))
+    monkeypatch.setattr(providers, "_ask_cloud", lambda *_a: works)
+    chat = _saved_chat("openai:gpt-5.6")
+    gateway.update_settings({"openai_api_key": "sk-0123456789"})
+    assert gateway.load_chat(chat)["model"] == "openai:gpt-5.6"
+    gateway.update_settings({"openai_api_key": ""})
+    now = gateway.current_chat()
+    assert now["model"] in installed.names
+    assert now["stands_in_for"] == {"model": "openai:gpt-5.6", "why": "no_key"}
+    assert gateway.load_chat(chat)["stands_in_for"]["why"] == "no_key"
+    gateway.update_settings({"openai_api_key": "sk-9876543210"})
+    now = gateway.current_chat()
+    assert now["model"] == "openai:gpt-5.6" and "stands_in_for" not in now
+    assert gateway.engine.client.api_key == "sk-9876543210"
+
+
+def test_opening_a_chat_does_not_wait_for_a_frozen_ollama(gateway, installed, monkeypatch):
+    gateway._refresh_model_list()
+    chat = _saved_chat("gone:1b")
+    frozen = threading.Event()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: frozen.wait(20) and [])
+    monkeypatch.setattr(OllamaClient, "list_models", lambda _self: frozen.wait(20) and [])
+    began = time.monotonic()
+    # Nobody knows whether its model is there, so it stays.
+    assert gateway.load_chat(chat)["model"] == "gone:1b"
+    assert time.monotonic() - began < 3
+    frozen.set()
 
 
 class _Downloaded:

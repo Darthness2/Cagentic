@@ -2205,6 +2205,8 @@ class Gateway:
         }
         if self.session.get("project") is not None:
             current["project"] = self.session["project"]
+        if instead := self._stands_in_for():
+            current["stands_in_for"] = instead
         # So a client can show which profile and approval mode this chat is on without
         # having to remember what it last asked for.
         current["chat_config"] = self.chat_config(self.session)
@@ -3396,12 +3398,7 @@ class Gateway:
                 # the open chat's instead, which can be one of a cloud provider.
                 self._set_default(following)
                 return {}, 200
-            if following:
-                error = self.set_model(following).get("error")
-                if error:
-                    _log.warning("switching to %s after a delete: %s", following, error)
-            else:
-                self._select_no_model()
+            self._go_on_with(following)
             return {"switched": True, "model": self._model_spec}, 200
         finally:
             if selected:
@@ -3495,33 +3492,48 @@ class Gateway:
             return not self._choose(spec).get("error")
 
     def _model_for_chat(self, spec: str) -> str:
-        """A saved chat's own model, or the selected one if its model has been deleted.
+        """A saved chat's own model, or one to stand in for it when that can't answer: it was
+        deleted, or its provider has no key any more. The chat can still be read and go on.
 
-        The same without a key for it: the chat can still be read, and go on with another model.
+        That is what new chats begin with, else the model used last. Not a cloud model where the
+        chat's own ran on this computer, as long as another one here can answer: opening a chat
+        is no reason to send it to a company.
         """
-        spec = str(spec or "").strip()
-        if not spec or self._model_id(spec) == self._model_id(self._model_spec):
-            return self._model_spec
-        provider, name = _parse_model(spec)
-        if provider in _PROVIDER_NAMES:
-            try:
-                _build_client(self.config, provider)
-            except MissingKeyError:
-                return self._model_spec
-        if provider == "magnitude":
-            known = [m["id"] for m in magnitude.engine.known_models()]
-            return spec if name in known else self._model_spec
-        if provider != "ollama":
+        spec, chosen = str(spec or "").strip(), self._model_spec
+        if not spec or self._model_id(spec) == self._model_id(chosen):
+            return chosen
+        if not self._why_not(spec):
             return spec
-        key = self._model_id(spec)
-        cached = _all_models(self.config, cached_only=True).get("ollama") or []
-        if any(self._model_id(m) == key for m in cached):
-            return spec
-        try:
-            names = _build_client(self.config, "ollama").list_models()
-        except Exception:
-            return spec  # Ollama is down: that says nothing about the model
-        return spec if any(self._model_id(m) == key for m in names) else self._model_spec
+        able = [m for m in (self.default_model, chosen) if m and not self._why_not(m)]
+        for model in able:
+            if _sent_to(spec) or not _sent_to(model):
+                return model
+        here = self._model_after(spec, self.installed_models()["models"])
+        return here or next(iter(able), chosen)
+
+    def _stands_in_for(self) -> dict | None:
+        """The model this chat was with and why another one answers in it now, for the page to say.
+        It stays the chat's own until it is written on, for when that model is back."""
+        own = str(self.session.get("model") or "")
+        if not own or self._model_id(own) == self._model_id(self._model_spec):
+            return None
+        if not self.engine.messages or not self._why_not(own):
+            return None
+        provider = _parse_model(own)[0]
+        found = _on_this_computer(self.config, hurry=True)
+        gone = self._is_gone(own, set(), ollama_answered=not found.problem) and self._model_id(
+            own
+        ) not in {self._model_id(m["name"]) for m in (*found.ollama, *found.magnitude)}
+        return {"model": own, "why": "no_key" if provider in CLOUD else "gone" if gone else "cant"}
+
+    def _go_on_with(self, spec: str) -> None:
+        """Have *spec* take over from the selected model, which can't answer any more; "" for none.
+        The open chat keeps the name of the one it was with."""
+        own = self.session.get("model")
+        if not spec or self.set_model(spec).get("error"):
+            self._select_no_model()
+        if self._stored_messages(self.engine):
+            self.session["model"] = own
 
     # -- pairing ------------------------------------------------------------
 
@@ -4417,14 +4429,15 @@ class Gateway:
             self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
         # Without its key at the start the app runs without a model, and the choice is still there.
         chosen = self._model_spec or str(self.config.get("model") or "")
+        own = str(self.session.get("model") or "")
+        if _parse_model(own)[0] in CLOUD and self._stored_messages(self.engine):
+            chosen = own  # another one may have stood in for it while it had no key
         if _parse_model(chosen)[0] in CLOUD:
             if self._activate_model(chosen) is None:
                 self.start_problem = ""
-            elif self._model_spec:
+            elif self._model_id(chosen) == self._model_id(self._model_spec):
                 # Without a key none of its models can answer, as if this one had been deleted.
-                following = self._model_after(chosen, self.installed_models()["models"])
-                if not following or self.set_model(following).get("error"):
-                    self._select_no_model()
+                self._go_on_with(self._model_after(chosen, self.installed_models()["models"]))
         provider = _parse_model(self.default_model)[0]
         if self._model_spec and provider in CLOUD and not cloud_key(self.config, provider):
             # The open chat has another model, but new ones would begin with one of these.
