@@ -436,18 +436,19 @@ _OLLAMA_LIST: tuple[str, Latest | None] = ("", None)
 
 
 class OnThisComputer(NamedTuple):
-    ollama: list[dict]  # as `/api/tags` has them
+    ollama: list[dict]  # as `/api/tags` has them, and `unsupported`: why one can't be run, or ""
     magnitude: list[dict]
     problem: str  # why `ollama` is only what it said earlier, if anything; "" when it said so now
     running: bool  # whether Ollama is there, however slow
 
 
-def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
+def on_this_computer(cfg: dict, *, hurry: bool = False, patience: float = 12.0) -> OnThisComputer:
     """The models here, as the two engines list them.
 
     Without an answer, what this Ollama last said stands in: its models are still on the disk.
-    In a *hurry* that happens after a second, and a question that is still open is not asked
-    twice; otherwise the answer is to a question put just now, so it knows of a delete before it.
+    In a *hurry* that happens after a second, unless it never said anything yet, and a question
+    that is still open is not asked twice; otherwise the answer is to a question put just now, so
+    it knows of a delete before it, or there is none within *patience* seconds.
 
     Each call also renews the names `list_all_models` keeps. Those were asked for at start and
     after a download only, so a model deleted in a terminal stayed on offer until a restart.
@@ -460,15 +461,16 @@ def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
     with _MODEL_CACHE_LOCK:
         host, asked = _OLLAMA_LIST
         if asked is None or host != client.host:
-            asked = Latest(lambda: client.list_models_detailed())
+            asked = Latest(lambda: _listed(client))
             _OLLAMA_LIST = (client.host, asked)
-    if hurry and asked.last().number:
-        answer = asked.look(PATIENCE)
+    if hurry:
+        answer = asked.look(PATIENCE if asked.last().number else patience)
     else:
-        answer = asked.look(12.0, after=asked.mark())
+        answer = asked.look(patience, after=asked.mark())
     rows: list[dict] = list(answer.value or [])
     slow = answer.error is None or isinstance(answer.error.__cause__, requests.ReadTimeout)
-    big = local_models.installed({str(m["name"]) for m in rows})
+    names = {str(m["name"]) for m in rows}
+    big = local_models.installed(names, PATIENCE if hurry else patience)
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE = {
             **_MODEL_CACHE,
@@ -481,6 +483,14 @@ def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
         problem=_list_problem(client.host, answer.error, answer.late),
         running=slow and answer.value is not None,
     )
+
+
+def _listed(client: Any) -> list[dict]:
+    from . import ollama_support
+
+    models = client.list_models_detailed()
+    problems = ollama_support.known_problems(client, models)
+    return [{**m, "unsupported": why} for m, why in zip(models, problems)]
 
 
 def _list_problem(host: str, error: Exception | None, late: bool) -> str:

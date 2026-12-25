@@ -4514,7 +4514,8 @@ async function chooseModel(spec){
   let sent, model, error;
   do{
     sent=mm.wish; error=null;
-    try{ model=(await api('/api/model',{model:sent})).model; setConnectionState('online'); }
+    // What somebody chooses is also what their new chats begin with.
+    try{ model=state.settings.default_model=(await api('/api/model',{model:sent})).model; setConnectionState('online'); }
     catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
   }while(mm.wish!==sent);
   if(error) try{ model=(await api('/api/settings')).model; }catch(e){}
@@ -5508,9 +5509,13 @@ function stFill(){
 }
 function stFillModels(){
   const s=state.settings||{}, sel=$('#setModel'); if(!sel||sel===document.activeElement) return;
+  // Always among them, also when it is gone or none is chosen: a list without it would show its
+  // first model as the default.
+  const chosen=s.default_model||'', all=mmModels().map(m=>m.spec);
+  if(!all.includes(chosen)) all.unshift(chosen);
   sel.innerHTML='';
-  mmModels().map(m=>m.spec).forEach(m=>{
-    const o=document.createElement('option'); o.value=m; o.textContent=modelTitle(m); if(m===s.model) o.selected=true; sel.appendChild(o);
+  all.forEach(m=>{
+    const o=document.createElement('option'); o.value=m; o.textContent=m?modelTitle(m):'None chosen yet'; if(m===chosen) o.selected=true; sel.appendChild(o);
   });
 }
 function stPromptCount(){
@@ -5673,11 +5678,10 @@ document.querySelectorAll('#settingsModal input[type="checkbox"][data-setting]')
 });
 $('#setName').addEventListener('change',e=>saveSetting({user_name:e.target.value}));
 $('#setModel').addEventListener('change',async e=>{
-  stStatus('Saving\u2026');
-  const r=await chooseModel(e.target.value); if(!r) return;
+  // For new chats: the open one keeps the model it has, unless nothing was said in it yet.
+  await saveSetting({default_model:e.target.value});
   // By hand, because filling the pane leaves the control in use alone.
-  e.target.value=state.settings.model;
-  if(r.error) stStatus(r.error.message||'The model could not be switched.',true); else stStatus('Saved');
+  e.target.value=state.settings.default_model;
 });
 $('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target.value).toFixed(2); });
 $('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));

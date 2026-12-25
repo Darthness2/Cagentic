@@ -24,6 +24,7 @@ from cagentic import (
 )
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
+from cagentic.model_memory import Answer
 from cagentic.ollama_client import OllamaClient
 
 GB = 1024**3
@@ -61,6 +62,9 @@ class Engine:
 
     def rows(self):
         return [dict(m) for m in self.shown]
+
+    def look(self, _patience):
+        return Answer(1, self.rows(), None)
 
     def known_models(self):
         return []
@@ -782,8 +786,8 @@ def test_a_model_that_is_answering_keeps_its_memory_until_it_is_done(gateway, en
 
 
 def test_a_load_says_that_it_waits_for_a_reply_and_can_be_cancelled(gateway, engine, monkeypatch):
-    assert "error" not in gateway.set_model(BIG)
     engine.shown = [row(state="loaded")]
+    assert "error" not in gateway.set_model(BIG)
     gateway._begin_reply(lambda *a: None)
     gateway.load_model("qwen3:8b")
     until(lambda: [m["waits_for"] for m in gateway.model_memory.rows()] == ["reply"])

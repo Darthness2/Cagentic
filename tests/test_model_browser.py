@@ -2480,7 +2480,7 @@ def test_a_download_ollama_could_not_run_before_is_asked_about_first(gateway, mo
     name = "hf.co/a/b:Q4_K_M"
     client = _Downloaded(name)
     monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
-    monkeypatch.setattr(gateway_module.ollama_support, "can_run", lambda *_a: True)
+    monkeypatch.setattr(gateway_module.ollama_support, "can_run", lambda *_a, **_k: True)
     monkeypatch.setattr(model_hub, "architecture", lambda _name: "llama")
     monkeypatch.setattr(gateway, "memory_status", lambda: {"models": []})
     client.load_check = lambda *_a: f"{CANT_RUN}: it can't read this file."

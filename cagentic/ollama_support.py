@@ -21,6 +21,7 @@ and version of Ollama, and `installed_problem` is the question for every list of
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import re
@@ -28,6 +29,7 @@ import struct
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 
 from . import storage
@@ -124,15 +126,19 @@ def _probe_format(client: Any, packed: int) -> bool | None:
         return None if refusal else True
 
 
-def _answer(client: Any, namespace: str, what: Any, ask: Callable) -> bool | None:
-    """What *ask* finds out about *what*, kept until Ollama's version changes.
+def _answer(client: Any, namespace: str, what: Any, ask: Callable | None) -> bool | None:
+    """What *ask* finds out about *what*, kept until Ollama's version changes. Without *ask* it is
+    only looked up.
 
     None when it can't be told. Never raises.
     """
     try:
         key = f"{getattr(client, 'host', '')} {_version(client)} {what}"
+        known = storage.get(namespace, key)
+        if ask is None or isinstance(known, dict):
+            return bool(known.get("runs")) if isinstance(known, dict) else None
         with _lock:
-            known = storage.get(namespace, key)
+            known = storage.get(namespace, key)  # somebody else may have asked meanwhile
             if isinstance(known, dict):
                 return bool(known.get("runs"))
             runs = ask(client, what)
@@ -144,17 +150,17 @@ def _answer(client: Any, namespace: str, what: Any, ask: Callable) -> bool | Non
         return None
 
 
-def can_run(client: Any, architecture: str) -> bool | None:
+def can_run(client: Any, architecture: str, *, ask: bool = True) -> bool | None:
     """Whether this Ollama knows *architecture*; None when it can't be told. Never raises."""
     # "clip" is a vision part, which is never the model itself.
     if not re.fullmatch(r"[A-Za-z0-9][\w.\-]{0,63}", architecture or "") or architecture == "clip":
         return None
-    return _answer(client, _ARCH_NAMESPACE, architecture, _probe)
+    return _answer(client, _ARCH_NAMESPACE, architecture, _probe if ask else None)
 
 
-def why_not(client: Any, architecture: str) -> str:
+def why_not(client: Any, architecture: str, *, ask: bool = True) -> str:
     """Why this Ollama can't run *architecture*, for the person; "" if it can or may."""
-    if can_run(client, architecture) is not False:
+    if can_run(client, architecture, ask=ask) is not False:
         return ""
     return explain_unknown_architecture(architecture)
 
@@ -179,12 +185,13 @@ def format_of(model: str) -> str:
     return found[2] if found and not found[1] else ""
 
 
-def unreadable(client: Any, model: str) -> str:
+def unreadable(client: Any, model: str, *, ask: bool = True) -> str:
     """Why this Ollama can't open the file that *model* names; "" if it can or may."""
     packed = format_of(model)
     if not packed:
         return ""
-    if _answer(client, _FORMAT_NAMESPACE, _FORMATS[packed], _probe_format) is not False:
+    question = _probe_format if ask else None
+    if _answer(client, _FORMAT_NAMESPACE, _FORMATS[packed], question) is not False:
         return ""
     return (
         f'{CANT_RUN}: this file is in a format ("{packed}") that your Ollama can\'t open. '
@@ -205,11 +212,14 @@ def remember_failure(client: Any, model: str, reason: str | None) -> None:
         _log.debug("could not record the load check of %s", model, exc_info=True)
 
 
-def installed_problem(client: Any, model: str, architecture: str, digest: str = "") -> str:
+def installed_problem(
+    client: Any, model: str, architecture: str, digest: str = "", *, ask: bool = True
+) -> str:
     """Why a model can't be used with this Ollama; "" when nothing is known against it.
 
     *digest* is the model's in Ollama's list (`/api/tags`). With it a newer file under the same
-    name doesn't pay for the old one, and the same file is known under another name.
+    name doesn't pay for the old one, and the same file is known under another name. What was never
+    found out is asked of Ollama, unless *ask* is off: it answers that behind a load it is busy with.
     """
     try:
         failure = storage.get(_MODEL_NAMESPACE, model)
@@ -220,4 +230,27 @@ def installed_problem(client: Any, model: str, architecture: str, digest: str = 
             return str(failure.get("reason") or "")
     except Exception:
         _log.debug("could not look up %s", model, exc_info=True)
-    return unreadable(client, model) or why_not(client, architecture)
+    return unreadable(client, model, ask=ask) or why_not(client, architecture, ask=ask)
+
+
+def listed_problem(client: Any, listed: dict, *, ask: bool = True) -> str:
+    """The same for a model as Ollama lists it (`/api/tags`)."""
+    name, details = str(listed.get("name")), listed.get("details")
+    # Ollama's own library only has what Ollama runs, so for those only a failure seen before counts.
+    from_hub = name.startswith(("hf.co/", "huggingface.co/"))
+    family = str(details.get("family") or "") if from_hub and isinstance(details, dict) else ""
+    return installed_problem(client, name, family, str(listed.get("digest") or ""), ask=ask)
+
+
+def known_problems(client: Any, listed: list[dict]) -> list[str]:
+    """What is known against each of these models. Ollama is asked for its version, no more."""
+
+    @functools.cache
+    def version() -> tuple[int, ...]:
+        try:
+            return client.version()
+        except OllamaError:
+            return ()
+
+    told = SimpleNamespace(host=getattr(client, "host", ""), version=version)
+    return [listed_problem(told, m, ask=False) for m in listed]

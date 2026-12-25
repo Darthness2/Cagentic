@@ -107,12 +107,7 @@ def _cant_run(client: Any, model: dict) -> str:
     """Why this Ollama can't run one of its own models, or ""."""
     from . import ollama_support
 
-    name = str(model["name"])
-    details = model.get("details")
-    # Ollama's own library only has what Ollama runs, so for those only a failure seen before counts.
-    from_hub = name.startswith(("hf.co/", "huggingface.co/"))
-    family = str(details.get("family") or "") if from_hub and isinstance(details, dict) else ""
-    return ollama_support.installed_problem(client, name, family)
+    return ollama_support.listed_problem(client, model)
 
 
 # ------------------------------------------------------------------------------ ollama ------

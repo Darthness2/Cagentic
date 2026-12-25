@@ -294,8 +294,28 @@ def test_the_settings_choose_a_model_like_the_menu_does(gw, pg, monkeypatch) -> 
     monkeypatch.setattr(gw, "set_model", lambda _m: {"error": "That model is gone."})
     pg.select_option("#setModel", GEMMA)
     expect(pg.locator("#settingsStatus.error")).to_have_text("That model is gone.")
-    assert pg.input_value("#setModel") == LLAMA
+    expect(pg.locator("#setModel")).to_have_value(LLAMA)
     expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
+
+
+def test_the_default_model_leaves_the_open_chat_alone(gw, pg) -> None:
+    # It showed the open chat's model, and a change there switched that chat in the middle.
+    chat = sessions.make(LLAMA, title="with Llama")
+    chat["messages"] = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ho"}]
+    sessions.save(chat)
+    pg.evaluate("id => loadChat(id)", chat["id"])
+    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
+    pg.evaluate("openSettings('models')")
+    expect(pg.locator("#setModel")).to_have_value(QWEN)
+
+    pg.select_option("#setModel", GEMMA)
+    expect(pg.locator("#settingsStatus")).to_have_text("Saved")
+    expect(pg.locator("#setModel")).to_have_value(GEMMA)
+    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
+
+    pg.keyboard.press("Escape")
+    pg.evaluate("newChat()")
+    expect(pg.locator("#msName")).to_have_text("Gemma 3 4B")
 
 
 def test_a_chat_that_cant_be_opened_says_why(gw, pg, monkeypatch) -> None:
