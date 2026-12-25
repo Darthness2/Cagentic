@@ -4154,18 +4154,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "note_write",
-            "description": "Save or update a markdown note in the assistant's knowledge base. Use for facts the user wants you to remember across sessions.",
+            "description": "Save a markdown note for the user: a list, a plan, a recipe, reference text. Not for facts about them (use memory). Without append the body replaces a note of that name.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "Short name like 'home-wifi' or 'travel-prefs'",
+                        "description": "Short name, e.g. 'packing-list' or 'book-ideas'",
                     },
                     "body": {"type": "string"},
                     "append": {
                         "type": "boolean",
-                        "description": "Prepend a dated entry instead of overwriting",
+                        "description": "Keep what is there and put this above it, with the date",
                     },
                 },
                 "required": ["name", "body"],
@@ -5666,7 +5666,9 @@ TOOL_ALIASES: dict[str, str] = {
     # personal-assistant friendly aliases
     "note": "note_write",
     "save_note": "note_write",
-    "remember": "note_write",
+    "remember": "memory",
+    "save_memory": "memory",
+    "memory_save": "memory",
     "remind": "reminder_add",
     "add_reminder": "reminder_add",
     "todo_persistent": "reminder_add",
@@ -5697,6 +5699,7 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "paths": ("files", "file_paths", "path", "file"),
     "content": ("text", "contents", "file_content", "file_text"),
     "new_content": ("content", "text", "new_text", "new_string"),
+    "text": ("content", "fact", "memory", "note", "value"),
     "old_string": ("old_str", "old_text", "old"),
     "new_string": ("new_str", "new_text", "new"),
     "start_line": ("start", "line_start"),

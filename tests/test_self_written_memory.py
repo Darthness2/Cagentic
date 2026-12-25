@@ -24,7 +24,7 @@ from cagentic.permissions import auto_deny_resolver, can_use_tool
 from cagentic.project_scope import describe_skills, find_skill
 from cagentic.services.compact import text_tokens
 from cagentic.state import AppState
-from cagentic.tools import DEFAULT_GROUPS, ToolContext, dispatch
+from cagentic.tools import DEFAULT_GROUPS, ToolContext, dispatch, tidy_arguments
 
 
 @pytest.fixture(autouse=True)
@@ -195,6 +195,18 @@ def test_turning_memory_off_removes_it_from_the_prompt(tmp_path) -> None:
     assert "WHAT YOU REMEMBER" not in fetch_system_prompt_parts(state)
 
 
+def test_a_model_without_memory_does_not_say_it_will_remember(tmp_path) -> None:
+    # "Remember that I'm vegetarian" got a "Noted." with memory off, and with notes on it was
+    # told to keep facts about the user in a note instead, which is in every prompt too.
+    state = _state(tmp_path, user_name="Mete", tool_groups={"notes", "web"})
+    prompt = fetch_system_prompt_parts(state)
+    assert "Switched off right now: remembering what they tell you in later chats" in prompt
+    assert "Never say you did it." in prompt and 'name="profile"' not in prompt
+    state.update(tool_groups={"memory", "web"})
+    prompt = fetch_system_prompt_parts(state)
+    assert "would: remembering what they tell you in later chats, looking things up" in prompt
+
+
 def test_building_a_prompt_on_a_fresh_install_creates_nothing(tmp_path, _config) -> None:
     fetch_system_prompt_parts(_state(tmp_path))
     assert not _config.exists()
@@ -222,6 +234,17 @@ def test_the_memory_tool_remembers_updates_and_forgets(tmp_path) -> None:
     )
     assert dispatch("memory", {"op": "list"}, ctx) == "(no memories yet)"
     assert dispatch("memory", {"op": "remember", "text": "my pin is 1234"}, ctx).startswith("ERROR")
+
+
+def test_a_model_that_calls_remember_reaches_the_memory(tmp_path) -> None:
+    # It led to the notes, which are switched off unless somebody turned them on.
+    ctx = _ctx(_state(tmp_path))
+    for name, args in (
+        ("remember", {"fact": "Mete drinks tea"}),
+        ("save_memory", {"content": "Mete has a cat"}),
+    ):
+        assert dispatch(name, tidy_arguments(name, args), ctx).startswith("OK: remembered")
+    assert can_use_tool("remember", {"text": "x"}, _state(tmp_path), _ask)[0]
 
 
 def test_memory_writes_need_no_approval_but_dry_run_and_ask_all_still_win(tmp_path) -> None:

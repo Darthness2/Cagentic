@@ -32,7 +32,7 @@ def prompt_for(groups=None) -> str:
 
 
 BULLETS = {
-    "notes": "- **Knowledge base**",
+    "notes": "- **Notes**",
     "reminders": "- **Reminders**",
     "life": "- **Personal OS**",
     "browser": "- **Browser**",
