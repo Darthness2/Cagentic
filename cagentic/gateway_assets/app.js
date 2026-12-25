@@ -37,6 +37,22 @@ let state = {
 // share a text size. Applied as data attributes on <html>, which app.css reads.
 const PREF_DEFAULTS={textSize:'default',width:'default',density:'comfortable',codeWrap:false,
   showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1'};
+// The browser keeps localStorage per port. After the port was changed in Settings, or on a day another
+// program had it, the app came up with the default theme, text size, send key and voice. A cookie is
+// the same on every port, so these are kept in one as well. It holds the last choice made on any port,
+// so it goes first.
+const LOOK_KEYS=['cagentic_prefs','cagentic_theme','cagentic_sidebar_collapsed','cagentic_voice','cagentic_voiceout'];
+try{
+  const kept=/(?:^|; )cagentic_look=([^;]*)/.exec(document.cookie), look=kept?JSON.parse(decodeURIComponent(kept[1])):{};
+  for(const key of LOOK_KEYS) if(typeof look[key]==='string') localStorage.setItem(key,look[key]);
+}catch(e){}
+function keepLook(key,value){
+  try{
+    localStorage.setItem(key,value);
+    const look={}; for(const k of LOOK_KEYS){ const v=localStorage.getItem(k); if(v!==null) look[k]=v; }
+    document.cookie='cagentic_look='+encodeURIComponent(JSON.stringify(look))+'; path=/; max-age=34560000; SameSite=Strict';
+  }catch(e){}
+}
 let prefs={...PREF_DEFAULTS};
 try{
   const saved=JSON.parse(localStorage.getItem('cagentic_prefs')||'{}');
@@ -56,7 +72,7 @@ function applyPrefs(){
 function setPref(key,value){
   if(!(key in PREF_DEFAULTS)) return;
   prefs[key]=value;
-  try{ localStorage.setItem('cagentic_prefs',JSON.stringify(prefs)); }catch(e){}
+  keepLook('cagentic_prefs',JSON.stringify(prefs));
   applyPrefs();
 }
 applyPrefs();
@@ -4563,9 +4579,7 @@ const SIDEBAR_MEDIA=window.matchMedia('(min-width: 901px)');
 let _sidebarCollapsed=false;
 let _sidebarReturnFocus=null;
 try{ _sidebarCollapsed=localStorage.getItem('cagentic_sidebar_collapsed')==='1'; }catch(e){}
-function _saveSidebarState(){
-  try{ localStorage.setItem('cagentic_sidebar_collapsed',_sidebarCollapsed?'1':'0'); }catch(e){}
-}
+function _saveSidebarState(){ keepLook('cagentic_sidebar_collapsed',_sidebarCollapsed?'1':'0'); }
 function syncSidebarUI(){
   const panel=$('#sessionsPanel'), backdrop=$('#backdrop'), app=$('#app');
   if(!panel||!backdrop||!app) return;
@@ -4632,7 +4646,7 @@ function toggleVoiceOut(){
   const stateLabel=$('#voiceOutState'); if(stateLabel) stateLabel.textContent=state.voiceOut?'On':'Off';
   const pref=$('#prefVoiceOut'); if(pref) pref.checked=state.voiceOut;
   if(!state.voiceOut && window.speechSynthesis){ _speechRun++; speechSynthesis.cancel(); window.__jSpeak=false; }
-  try{ localStorage.setItem('cagentic_voiceout', state.voiceOut?'1':'0'); }catch(e){}
+  keepLook('cagentic_voiceout',state.voiceOut?'1':'0');
 }
 
 // ---- SEND -------------------------------------------------------------------
@@ -4967,7 +4981,7 @@ function applyTheme(t){
   const stateLabel=$('#themeState');
   if(stateLabel) stateLabel.textContent=t==='auto'?'System':t.charAt(0).toUpperCase()+t.slice(1);
   const tiles=document.querySelector('.theme-tiles'); if(tiles&&typeof stSetRadio==='function') stSetRadio(tiles,t);
-  try{ localStorage.setItem('cagentic_theme',t); }catch(e){}
+  keepLook('cagentic_theme',t);
 }
 (function initTheme(){
   let saved='auto';
@@ -5631,7 +5645,7 @@ function stHasVoice(){
 $('#prefVoiceOut').onchange=()=>{ toggleVoiceOut(); if(state.voiceOut) stHasVoice(); };
 $('#setVoice').addEventListener('change',e=>{
   state.voiceName=e.target.value||'';
-  try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(_){}
+  keepLook('cagentic_voice',state.voiceName);
 });
 $('#stVoiceTest').onclick=()=>stHasVoice()&&speak('This is how Cagentic sounds when it reads a reply aloud.');
 $('#setAutostart').onchange=e=>{

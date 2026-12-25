@@ -79,7 +79,7 @@ def test_settings_apply_as_they_change_with_no_save_button() -> None:
 
 
 def test_appearance_is_kept_on_the_device_and_drives_tokens() -> None:
-    assert "localStorage.setItem('cagentic_prefs'" in _JS
+    assert "keepLook('cagentic_prefs'" in _JS
     for attribute in ("data-text", "data-width", "data-density", "data-codewrap", "data-motion"):
         assert f":root[{attribute}=" in _CSS
     assert ':root[data-width="wide"] { --content-w:' in _CSS
