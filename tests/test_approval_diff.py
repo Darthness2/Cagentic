@@ -10,9 +10,11 @@ writes. A preview that disagrees with the write is worse than no preview.
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
+from cagentic import diff
 from cagentic.permissions import describe_change
 from cagentic.state import AppState
 from cagentic.tools import (
@@ -194,6 +196,55 @@ class TestDescribeChange(_Workspace):
             ),
             "",
         )
+
+
+class TestDiffsOfBigFiles(unittest.TestCase):
+    """One changed word in a 500 KB JSON file took twenty seconds to show for approval, and twenty
+    more to write."""
+
+    def setUp(self) -> None:
+        row = '  {\n    "id": %d,\n    "name": "n%d",\n    "active": true,\n    "tags": []\n  },\n'
+        self.text = "".join(row % (i, i) for i in range(9000))
+        self.started = time.monotonic()
+
+    def tearDown(self) -> None:
+        self.assertLess(time.monotonic() - self.started, 5)
+
+    def test_one_changed_line(self) -> None:
+        after = self.text.replace('"n4000"', '"x"')
+        self.assertEqual(diff.stats(self.text, after), (1, 1))
+        line = self.text[: self.text.index('"n4000"')].count("\n") + 1
+        self.assertEqual(
+            diff.render(self.text, after, "a.json", colorize=False).splitlines()[2:],
+            [
+                f"@@ -{line - 3},7 +{line - 3},7 @@",
+                "   },",
+                "   {",
+                '     "id": 4000,',
+                '-    "name": "n4000",',
+                '+    "name": "x",',
+                '     "active": true,',
+                '     "tags": []',
+                "   },",
+            ],
+        )
+
+    def test_a_word_replaced_everywhere(self) -> None:
+        after = self.text.replace("active", "enabled")
+        self.assertEqual(diff.stats(self.text, after), (9000, 9000))
+        out = diff.render(self.text, after, "a.json", colorize=False).splitlines()
+        self.assertEqual(out[6:8], ['-    "active": true,', '+    "enabled": true,'])
+        self.assertIn("more diff line", out[-1])
+
+    def test_a_change_in_one_very_long_line_is_in_view(self) -> None:
+        before = "x" * 60_000 + "foo" + "y" * 60_000
+        out = diff.render(before, before.replace("foo", "bar"), "min.js", colorize=False)
+        self.assertLess(len(out), 1000)
+        self.assertIn("foo", out)
+        self.assertIn("bar", out)
+
+    def test_a_change_of_only_line_endings_is_not_an_empty_prompt(self) -> None:
+        self.assertIn("line endings", diff.render("a\nb", "a\nb\n", "a.txt", colorize=False))
 
 
 if __name__ == "__main__":
