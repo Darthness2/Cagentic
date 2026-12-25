@@ -34,7 +34,7 @@ def _chosen_model(cfg: dict, spec: str) -> tuple[bool, str]:
                 raise refused
         return True, f"{model.name}, at {label}"
     except model_choice.Unusable as exc:
-        return False, f"{exc} {exc.outside}".strip()
+        return False, model_choice.in_one_line(exc, exc.outside)
 
 
 def run(cfg: dict) -> dict:

@@ -3216,8 +3216,7 @@ def _choose_and_run(options: RuntimeOptions) -> int:
         message = str(exc)
         if variable and not options.model:
             message += " CAGENTIC_MODEL names it."
-        if exc.outside:
-            message += f" {exc.outside[0].upper()}{exc.outside[1:]}"
+        message = model_choice.in_one_line(message, exc.outside)
         ui.error(message)
         if options.result is not None:
             options.result["error"] = message

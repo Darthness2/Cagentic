@@ -1266,8 +1266,8 @@ def test_the_setup_goes_on_without_an_ollama(ollama, answers, capsys) -> None:
     ("model", "ok", "says"),
     [
         ("qwen3:8b", True, "qwen3:8b is installed"),
-        ("gone:7b", False, "gone:7b isn't installed. download it with: ollama pull gone:7b"),
-        ("openai:gpt-5.6", False, "there is no OpenAI key yet. add one with: cagentic --login"),
+        ("gone:7b", False, "gone:7b isn't installed. Download it with: ollama pull gone:7b"),
+        ("openai:gpt-5.6", False, "there is no OpenAI key yet. Add one with: cagentic --login"),
         ("", False, "No model is chosen yet. Choose one with: cagentic --setup"),
     ],
 )

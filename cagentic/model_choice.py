@@ -226,7 +226,10 @@ def _trouble(host: str, problem: str, stopped: bool) -> Unusable:
 
 def what_to_do(host: str, problem: str, stopped: bool) -> str:
     """*problem* with the next step behind it, for a place that has one line for both."""
-    step = _trouble(host, problem, stopped).in_chat if problem else ""
+    return in_one_line(problem, _trouble(host, problem, stopped).in_chat)
+
+
+def in_one_line(problem: object, step: str) -> str:
     return f"{problem} {step[:1].upper()}{step[1:]}".strip()
 
 
