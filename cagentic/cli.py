@@ -3026,7 +3026,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
             bridge.set_status(model=model, activity="idle")
             agent.state.update(browser=bridge)
         else:
-            ui.warn(bridge.error)
+            ui.warn(bridge.error or "Chrome can't be connected this time")
 
     # The gateway, when this run is the desktop app (it is the gateway).
     gateway_holder: dict = {"server": None}
@@ -3081,8 +3081,10 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
                 args.result["error"] = gw.error
             return 1
         gateway_holder["server"] = gw
-        if agent.state.browser is not None:
-            agent.state.browser.page_is_at(gw.port)
+        from .browser import BrowserBridge
+
+        if isinstance(agent.state.browser, BrowserBridge):
+            agent.state.browser.page_is_at(gw.port)  # the side panel in Chrome shows it
         if gw.start_notice:
             ui.warn(gw.start_notice)
         args.on_gateway(gw)
