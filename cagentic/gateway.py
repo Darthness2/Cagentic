@@ -336,8 +336,10 @@ def _find_user_message(messages: list[dict], index: int, message_id: str = "") -
 
 
 class _GatewayHTTPServer(ThreadingHTTPServer):
-    # Makes a quick stop/start reliable when the old listener is in TIME_WAIT.
-    allow_reuse_address = True
+    # Makes a quick stop/start reliable when the old listener is in TIME_WAIT. Windows doesn't need
+    # it for that, and there it means that a port somebody else listens on counts as free: the
+    # window then opened the other program's page instead of moving on to the next port.
+    allow_reuse_address = os.name != "nt"
 
 
 class _ClientGone(Exception):

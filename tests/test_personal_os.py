@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import socket
 import time
 
 from cagentic import gateway as gateway_module
@@ -83,6 +84,20 @@ def test_gateway_uses_next_port_when_configured_port_is_busy(tmp_path, monkeypat
     assert gateway.url() == "http://localhost:8701"
     assert "already in use" in gateway.start_notice
     gateway.stop()
+
+
+def test_a_port_that_another_program_listens_on_counts_as_busy(tmp_path, monkeypatch):
+    """On Windows it counted as free, and connections went to either of the two."""
+    _isolated_config(tmp_path, monkeypatch)
+    with socket.create_server(("127.0.0.1", 0)) as other:
+        port = other.getsockname()[1]
+        agent = Agent(OllamaClient("http://127.0.0.1:1"), "test", tmp_path)
+        gateway = Gateway(agent, {}, port=port)
+        try:
+            assert gateway.start()
+            assert gateway.port != port and gateway.port_fallback
+        finally:
+            gateway.stop()
 
 
 def test_a_port_that_is_refused_never_keeps_the_app_from_opening(tmp_path, monkeypatch):
