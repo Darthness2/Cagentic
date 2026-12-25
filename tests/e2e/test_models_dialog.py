@@ -500,6 +500,23 @@ def test_the_installed_list_never_guesses_before_it_has_an_answer(dialog: Dialog
     assert dialog.rows() == ["Llama 3.2 3B"]  # what was known a moment ago still is
 
 
+def test_an_ollama_that_hangs_is_named_where_its_models_would_be(dialog: Dialog) -> None:
+    """Installed showed grey bars for as long as Ollama hung, without a word."""
+    page = dialog.page
+    dialog.says[LOADED] = {"available": False, "ollama": "slow", "big": False, "models": []}
+    dialog.hold(INSTALLED)
+    dialog.open("Installed")
+    page.evaluate("memPoll()")
+    dialog.until(lambda: page.evaluate("mem.slowSince") > 0, "a slow Ollama")
+    assert page.locator("#mbList .mb-skel").count() > 0  # one slow answer says nothing
+    page.evaluate("mem.slowSince-=9000; memPoll()")
+    empty = page.locator("#mbList .mb-empty")
+    sync_api.expect(empty).to_contain_text("Ollama isn\u2019t answering")
+    there = {"available": True, "reason": "", "models": [model("llama3.2:3b")]}
+    dialog.let_go(INSTALLED, *[there] * 9)
+    dialog.until(lambda: dialog.rows() == ["Llama 3.2 3B"], "the installed models")
+
+
 # -- the engine changes behind the dialog's back -----------------------------------
 
 
@@ -1401,6 +1418,40 @@ def test_the_keyboard_stays_where_it_was_when_a_list_is_drawn_again(dialog: Dial
     assert dialog.page.is_visible("#mbPanel")
 
 
+def test_the_keyboard_is_never_on_nothing_after_a_button_that_goes_away(dialog: Dialog) -> None:
+    """A bar took the place of the Download that was pressed, and the memory buttons were hidden for
+    a moment whenever the list was drawn again. The next Tab began at the top of the page."""
+    page = dialog.page
+    size = "hf.co/acme/Tiny-GGUF:Q4_K_M"
+    at = "(document.activeElement.closest('[data-row]')||document.activeElement).dataset.row"
+    dialog.open("Hf")
+    page.click("#mbList .mb-row:has-text('Tiny')")
+    page.focus("#mbQuants [data-pull]")
+    dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [pull(size, total=GB, completed=GB // 2)]}
+    page.keyboard.press("Enter")
+    sync_api.expect(page.locator("#mbQuants [role=progressbar]")).to_be_visible()
+    assert page.evaluate(at) == size
+    dialog.says[INSTALLED] = {"available": True, "models": [model(size)]}
+    dialog.says[PULLS] = {"pulls": [pull(size, "done")]}
+    sync_api.expect(page.locator("#mbQuants [data-use]")).to_be_focused(timeout=8000)
+
+    # A row that is a button itself keeps the focus too, and its place in the order of Tab.
+    page.focus("#mbList .mb-row:has-text('Tiny')")
+    page.evaluate("mbRenderHfList()")
+    sync_api.expect(page.locator("#mbList .mb-row:has-text('Tiny')")).to_be_focused()
+    assert page.evaluate("document.activeElement.tabIndex") == 0
+
+    row = {"name": "llama3.2:3b", "state": "loaded", "size": 2 * GB, "error": ""}
+    dialog.says[LOADED] = {"available": True, "ollama": "running", "big": False, "models": [row]}
+    dialog.says[INSTALLED] = {"available": True, "models": [model("llama3.2:3b")]}
+    page.evaluate("mbSelectTab('installed'); mbRefreshInstalled(); memPoll()")
+    unload = page.locator('#mbList [data-mem="llama3.2:3b"]')
+    sync_api.expect(unload).to_have_text("Unload")
+    unload.focus()
+    page.evaluate("mbRenderInstalled()")
+    sync_api.expect(unload).to_be_focused()
+
+
 def test_the_sizes_that_do_not_suit_this_computer_are_folded_away(dialog: Dialog) -> None:
     """A repository opened on two dozen names like Q5_K_S, the worst of them on top."""
     labels = ["Q2_K", "Q3_K_M", "Q4_K_S", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
@@ -1420,7 +1471,7 @@ def test_the_sizes_that_do_not_suit_this_computer_are_folded_away(dialog: Dialog
 # -- before there is a model ------------------------------------------------------------
 
 
-def _without_a_model(dialog: Dialog) -> None:
+def _without_a_model(dialog: Dialog, shows: str = "#firstModel [data-pull]") -> None:
     """The first screen of somebody who has no model yet."""
 
     def bootstrap(route: Any) -> None:
@@ -1442,7 +1493,7 @@ def _without_a_model(dialog: Dialog) -> None:
         {"model": "qwen3:4b", "role": "fast", "caps": [], "fit": "good", "size": 3 * GB},
     ]
     dialog.page.reload()
-    dialog.page.wait_for_selector("#firstModel [data-pull]")
+    dialog.page.wait_for_selector(shows)
 
 
 def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
@@ -1499,3 +1550,69 @@ def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Di
     dialog.says["/api/models/pull/dismiss"] = dialog.says[PULLS] = {"pulls": []}
     page.click("#firstModel [data-dismiss]")
     page.wait_for_selector("#firstModel .first-card [data-pull]")
+
+
+AWAY = {"available": False, "ollama": "stopped", "big": False, "models": []}
+
+
+def test_the_first_screen_goes_on_when_ollama_is_there(dialog: Dialog) -> None:
+    """ "Ollama isn't running" with its button stayed after the button had started it."""
+    running = dialog.says[LOADED]
+    dialog.says[LOADED] = {**AWAY, "problem": ""}
+    _without_a_model(dialog, "#firstModel [data-ollama-start]")
+    page = dialog.page
+    assert "Ollama isn’t running" in page.inner_text("#firstModel")
+
+    dialog.says[LOADED] = running
+    page.route("**/api/ollama/start", lambda route: route.fulfill(json={"ok": True}))
+    page.click("#firstModel [data-ollama-start]")
+
+    page.wait_for_selector("#firstModel [data-pull]")
+    assert "Qwen3 30B" in page.inner_text("#firstModel")
+
+
+@pytest.mark.parametrize(
+    ("problem", "title", "button"),
+    [
+        ("Ollama isn't installed on this computer.", "Ollama isn’t installed yet", "Get Ollama"),
+        (
+            "Ollama can't be reached at http://nas:11434. Check that it is running there, then try again.",
+            "Ollama can’t be reached",
+            "Change the address",
+        ),
+        (
+            "Ollama isn't running. Start its service with: sudo systemctl start ollama",
+            "Ollama isn’t running",
+            "",
+        ),
+    ],
+)
+def test_start_ollama_is_offered_only_where_it_can_be_started(
+    dialog: Dialog, problem: str, title: str, button: str
+) -> None:
+    """Without Ollama on the computer the first screen had one button, "Start Ollama", and it
+    answered that Ollama isn't installed."""
+    dialog.says[LOADED] = {**AWAY, "problem": problem}
+    _without_a_model(dialog, "#firstModel .first-card strong")
+    page = dialog.page
+    dialog.until(lambda: title in page.inner_text("#firstModel"), title)
+    assert page.locator("#firstModel button").all_inner_texts() == ([button] if button else [])
+    assert problem.split(" ")[-1] in page.inner_text("#firstModel") or "installed" in problem
+
+    dialog.says[INSTALLED] = {"available": False, "reason": "", "models": []}
+    dialog.open("Installed")
+    page.wait_for_selector(f"#mbList .mb-empty:has-text('{title}')")
+    assert page.locator("#mbList button").all_inner_texts() == ([button] if button else [])
+    page.keyboard.press("Escape")
+
+    page.click("#modelSwitch")
+    strip = page.locator("#modelMenu [data-ollama-off]")
+    dialog.until(lambda: strip.locator("button:visible").count() == bool(button), "its button")
+    if button == "Change the address":
+        strip.locator("button:visible").click()
+        page.wait_for_selector("#setOllamaHost:focus")
+    elif button:
+        with page.expect_popup() as opened:
+            page.route("https://ollama.com/**", lambda route: route.abort())
+            strip.locator("button:visible").click()
+        assert opened.value is not None

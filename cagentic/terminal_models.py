@@ -285,7 +285,7 @@ class Engines:
             start_ollama=self._wake_ollama,
         )
         self.big_memory: local_models.Memory = local_models.Memory(
-            make_room=lambda: self._make_room(self.memory)
+            make_room=lambda hold: self._make_room(self.memory, hold)
         )
 
     def _ollama(self) -> Any:
@@ -314,7 +314,7 @@ class Engines:
         rows = self.memory.rows()
         return rows + (self.big_memory.rows() if magnitude.executable() is not None else [])
 
-    def _make_room(self, other: Any, hold: Callable[[str], bool] = lambda waits_for: True) -> None:
+    def _make_room(self, other: Any, hold: Callable[[str], bool]) -> None:
         """Before a load by one engine: have the *other* free what it holds, as the app does (see
         `Gateway._make_room`). Each sizes a model against the memory that is free."""
         if magnitude.executable() is None:

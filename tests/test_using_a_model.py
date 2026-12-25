@@ -276,6 +276,7 @@ _STATES = (
     "memCan",
     "catalogRow",
     "isCloudModel",
+    "ollamaSilent",
     "modelState",
     "PROVIDER_NAMES",
     "loadWaits",
@@ -529,15 +530,23 @@ def test_a_download_says_how_far_how_fast_and_how_long() -> None:
     assert says(status="Finishing up…") == "Finishing up…"
 
 
-def _ending(error: Exception | dict, *, model: str = "gemma3:12b", fixed: bool = False):
+def _ending(
+    error: Exception | dict,
+    *,
+    model: str = "gemma3:12b",
+    fixed: bool = False,
+    others: tuple[str, ...] = (),
+):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
-    *fixed*: it has looked since, and what was missing is there."""
+    *fixed*: it has looked since, and what was missing is there. *others* are in memory too."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
         f"const state={{settings:{{models:[],model:{json.dumps(model)}}}}}, mm={{catalog:null}},"
-        "mem={available:true}, _ctxUsage={adjustable:true}; function modelState(){ return {kind:'idle'}; }"
+        "mem={available:true,rows:new Map()}, _ctxUsage={adjustable:true};"
+        f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
+        "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
         f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
     )
     return page(
@@ -546,6 +555,7 @@ def _ending(error: Exception | dict, *, model: str = "gemma3:12b", fixed: bool =
         "SAID_BY_BUTTON",
         "endingText",
         "isBig",
+        "memOthers",
         "waysOut",
         before=setup,
     )
@@ -572,6 +582,14 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     # Magnitude sizes the context itself, so that setting would do nothing for its models.
     full = ollama._http_error(500, too_big)
     assert _ending(full, model="magnitude:hf:a/b/c.gguf")[1:] == ["Try another model", "Try again"]
+    # With other models in memory there is a better way than a smaller model.
+    assert _ending(ollama._http_error(500, too_big), others=("gemma3:12b", "qwen3:8b"))[1:] == [
+        "Unload the others",
+        "Try another model",
+        "Lower the context length",
+    ]
+    beside = _ending(full, model="magnitude:hf:a/b/c.gguf", others=("gemma3:12b",))
+    assert beside[1:] == ["Unload the others", "Try another model"]
     said, *ways = _ending(ollama._http_error(500, crash, 131072))
     assert said.endswith("A large context size is the usual cause, and yours is 128K tokens.")
     assert ways == ["Lower the context length", "Try another model", "Try again"]
@@ -586,6 +604,13 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     assert said == "Ollama isn't running, so the model can't answer."
     assert ways == ["Start Ollama", "Try another model"]
     assert _ending(away, fixed=True)[1:] == ["Try again", "Try another model"]
+    # "Start Ollama" could only answer that there is none.
+    none = {
+        "how": "failed",
+        "code": "not_running",
+        "text": "Ollama isn't installed on this computer.",
+    }
+    assert _ending(none)[1:] == ["Get Ollama", "Try again", "Try another model"]
     remote = ollama._chat_connection_error(
         "http://10.0.0.2:11434", ollama.requests.ConnectionError()
     )

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import socket
+import threading
 import time
 
 import pytest
@@ -23,8 +24,11 @@ from cagentic import providers, sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.ollama_client import (  # noqa: E402
+    ModelLoadError,
+    ModelMemoryError,
     ModelMissingError,
     OllamaClient,
+    OllamaError,
     OllamaUnreachableError,
 )
 
@@ -479,6 +483,163 @@ def test_a_model_typed_as_a_command_is_looked_up_in_the_menu(gw, pg, ollama) -> 
     expect(pg.locator(".j-thread")).not_to_contain_text("model →")
 
 
+def test_the_open_menu_stays_where_it_was_scrolled_to(gw, pg, ollama) -> None:
+    """The list is asked for again whenever the menu opens, and its answer threw whoever had scrolled
+    by touch or with the scrollbar back to the top."""
+    ollama.names += [f"family{i}:1b" for i in range(40)]
+    pg.evaluate("loadModelCatalog()")
+    pg.click("#modelSwitch")
+    expect(pg.locator("#mmList .mm-item")).to_have_count(43)
+    pg.mouse.move(5, 5)
+    pg.evaluate("$('#mmList').scrollTop=600")
+    ollama.names.append("family40:1b")
+    pg.evaluate("loadModelCatalog()")
+    expect(pg.locator("#mmList .mm-item")).to_have_count(44)
+    assert pg.evaluate("$('#mmList').scrollTop") == 600
+
+
+def test_a_model_that_cant_run_here_says_so_in_the_menu(gw, pg) -> None:
+    """The Installed tab said "Can't run" and the menu "Runs well". Choosing it there was refused
+    after the menu had closed, and the header showed its name for a moment."""
+    why = 'Ollama can\'t run this model yet: it is built in a new way ("dory9").'
+    asked = []
+    pg.on("request", lambda r: asked.append(r.url) if r.url.endswith("/api/model") else None)
+
+    def cant(route):
+        answer = route.fetch()
+        catalog = answer.json()
+        for m in catalog["groups"][0]["models"]:
+            if m["spec"] == GEMMA:
+                m["unsupported"] = why
+        route.fulfill(response=answer, json=catalog)
+
+    pg.route("**/api/models/catalog", cant)
+    pg.click("#modelSwitch")
+    row = pg.locator(f'#mmList [data-m="{GEMMA}"]')
+    expect(row.locator(".mm-facts")).to_contain_text("Can\u2019t run")
+    assert "Runs" not in row.inner_text()
+
+    row.click()
+
+    expect(row.locator(".mm-facts")).to_have_text(why)
+    expect(pg.locator("#msName")).to_have_text("Qwen3 0.6B")
+    assert asked == []
+    # The row was drawn anew under the mouse, and the keyboard is still in the menu.
+    expect(pg.locator("#mmSearch")).to_be_focused()
+    pg.keyboard.press("Escape")
+    expect(pg.locator("#modelMenu")).to_be_hidden()
+
+    # Nor is it offered where there is no room for the reason.
+    pg.keyboard.press("Control+k")
+    pg.keyboard.type("Gemma 3 4B")
+    expect(pg.locator("#paletteList .pal-item:has-text('Use Gemma')")).to_have_count(0)
+    pg.keyboard.press("Escape")
+    pg.evaluate("openSettings('models')")
+    expect(pg.locator("#setModel option")).to_have_text(["Qwen3 0.6B", "Llama 3.2 3B"])
+    # Also before the list has come: Ctrl+K is quicker than Ollama.
+    offered = """() => { mm.catalog = null; state.settings.models = ['qwen3:0.6b', 'llama3.2:3b'];
+        return paletteActions().filter(a => a.group === 'Models').length; }"""
+    assert pg.evaluate(offered) == 2
+
+
+TOO_BIG = "This model ran out of memory. Lower the context length in Settings > Tuning, or use a smaller model."
+DAMAGED = (
+    "Ollama can't open this model, because its file isn't complete. Delete the model and "
+    "download it again, or pick another file of it."
+)
+
+
+@pytest.mark.parametrize(
+    ("error", "help_with_it"),
+    [
+        (ModelMemoryError(TOO_BIG), "Lower the context length"),
+        (ModelLoadError(DAMAGED), "Download it again"),
+        (ModelLoadError("Ollama can't run this model yet: it is too new."), ""),
+        (ModelMissingError(f'"{QWEN}" isn\'t installed.'), "Download it"),
+        (OllamaError("Ollama ran into a problem (nope)."), "Try again"),
+    ],
+)
+def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
+    gw, pg, ollama, monkeypatch, error, help_with_it
+) -> None:
+    """Beside every reason stood "Try again", also beside a file that can't be read. What does help
+    was a sentence about another window."""
+
+    def load(*_a, **_k):
+        raise error
+
+    monkeypatch.setattr(ollama, "load", load)
+    pg.evaluate("m => loadModel(m)", QWEN)
+    notice = pg.locator("#appToast.show")
+    expect(notice).to_contain_text("couldn\u2019t be loaded")
+    expect(notice.locator(".toast-act")).to_have_text([help_with_it] if help_with_it else [])
+
+    pg.click("#modelSwitch")
+    row = pg.locator("#mmList .mm-row", has=pg.locator(".mm-item.active"))
+    expect(row.locator(".mem-detail")).to_have_text(str(error))
+    button = row.locator("[data-mem]")
+    if help_with_it:
+        expect(button).to_have_text(help_with_it)
+    else:
+        expect(button).to_be_hidden()
+    if help_with_it.startswith("Lower"):
+        button.click()
+        expect(pg.locator("#stPane-tuning")).to_be_visible()
+        expect(pg.locator("#tn-num_ctx")).to_be_focused()
+
+
+def test_a_model_that_doesnt_fit_beside_the_others_can_have_the_room(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    really = ollama.load
+
+    def load(model, *_a, **_k):
+        if ollama.inside:
+            raise ModelMemoryError(
+                "This model ran out of memory. Unload other models, lower the context length in "
+                "Settings > Tuning, or use a smaller model."
+            )
+        really(model)
+
+    monkeypatch.setattr(ollama, "load", load)
+    really(GEMMA)
+    pg.fill("#input", "hello there")
+    pg.press("#input", "Enter")
+    ways = pg.locator(".ending .note-act")
+    expect(ways.first).to_have_text("Unload the others", timeout=15000)
+    expect(pg.locator(".ending .note-text")).to_have_text("This model ran out of memory.")
+
+    ways.first.click()
+
+    pg.wait_for_selector(".msg-row.assistant:has-text('Hello from the fake model')")
+    expect(pg.locator(".msg-row.user")).to_have_count(1)
+    assert list(ollama.inside) == [QWEN]
+
+
+def test_a_damaged_model_is_downloaded_again_in_one_go(gw, pg, ollama, monkeypatch) -> None:
+    """Ollama leaves a file alone that is there, also a damaged one, so it has to go first."""
+    pulled = []
+    monkeypatch.setattr(
+        gw.pulls, "start", lambda model, *_a, **_k: pulled.append((model, list(ollama.names)))
+    )
+    monkeypatch.setattr(
+        ollama, "load", lambda *_a, **_k: (_ for _ in ()).throw(ModelLoadError(DAMAGED))
+    )
+    pg.fill("#input", "hello there")
+    pg.press("#input", "Enter")
+    ways = pg.locator(".ending .note-act")
+    expect(ways).to_have_text(["Download it again", "Try another model"], timeout=15000)
+    expect(pg.locator(".ending .note-text")).to_have_text(DAMAGED.split(" Delete")[0])
+
+    ways.first.click()
+    pg.get_by_role("button", name="Download again", exact=True).click()
+
+    deadline = time.monotonic() + 5
+    while not pulled and time.monotonic() < deadline:
+        pg.wait_for_timeout(50)
+    assert pulled == [(QWEN, [LLAMA, GEMMA])]
+
+
 def test_a_model_that_runs_on_ollamas_servers_is_not_on_this_computer(gw, pg, ollama) -> None:
     """Ollama lists its cloud models with the downloaded ones, so the menu did too, and its button
     said that it "isn't in memory yet"."""
@@ -605,6 +766,84 @@ def test_an_app_that_is_gone_says_nothing_about_the_model(gw, pg, ollama) -> Non
     expect(pg.locator("#gatewayStatusText")).to_have_text("")
     expect(button).to_have_text("Unload")
     expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+
+
+def words_then(pg, monkeypatch, end) -> threading.Event:
+    """The next reply writes a few words, waits for the event returned here, and ends in *end*()."""
+    held = threading.Event()
+
+    def stream(_self, *_a, **_k):
+        yield "delta", "Once upon a time "
+        held.wait(20)
+        yield end()
+
+    monkeypatch.setattr(OllamaClient, "chat_stream_assembled", stream)
+    pg.fill("#input", "tell me a story")
+    pg.press("#input", "Enter")
+    pg.wait_for_selector(".msg-body:has-text('Once upon a time')")
+    return held
+
+
+def test_a_reply_that_breaks_off_shows_in_the_header_at_once(gw, pg, ollama, monkeypatch) -> None:
+    """Ollama died in the middle of a reply, and the dot beside the model stayed green for up to
+    20 seconds: the page waited for its regular look at the engine."""
+    ollama.load(QWEN)
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+
+    def dies():
+        ollama.up = False
+        raise OllamaError(
+            "The connection to Ollama was lost in the middle of the reply. "
+            'Say "continue" to get the rest.',
+            retry=False,
+        )
+
+    held = words_then(pg, monkeypatch, dies)
+    pg.wait_for_timeout(1300)  # the look that was due after the wait for the first word
+    held.set()
+
+    expect(pg.locator(".ending .note-text")).to_contain_text("in the middle of the reply")
+    expect(pg.locator("#msState")).to_have_text("Ollama is off", timeout=3000)
+
+
+def test_an_answer_being_written_proves_that_its_model_is_there(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    """On a busy computer Ollama takes seconds to say what is loaded, and the gateway tells what it
+    knew before. "Ollama is off" stood over an answer that was being written."""
+    ollama.up = False
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msState")).to_have_text("Ollama is off")
+    before = pg.evaluate("api('/api/models/loaded')")
+    ollama.up = True
+    pg.route("**/api/models/loaded", lambda route: route.fulfill(json=before))
+
+    held = words_then(pg, monkeypatch, lambda: ("done", {"message": {"content": "."}}))
+
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    pg.evaluate("memPoll()")  # the same old answer again
+    pg.wait_for_timeout(300)
+    expect(pg.locator("#msState")).to_have_text("")
+    held.set()
+    pg.unroute("**/api/models/loaded")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+
+
+def test_an_ollama_that_stopped_answering_is_not_called_ready(gw, pg, ollama) -> None:
+    """Frozen, it went on being "in memory and ready", for as long as the page was open."""
+    ollama.load(QWEN)
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    last = pg.evaluate("api('/api/models/loaded')")
+    pg.route("**/api/models/loaded", lambda route: route.fulfill(json={**last, "ollama": "slow"}))
+    pg.evaluate("memPoll()")
+    pg.wait_for_timeout(200)
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")  # one slow answer says nothing
+    pg.evaluate("mem.slowSince-=9000; memPoll()")
+    expect(pg.locator("#msState")).to_have_text("Ollama isn\u2019t answering")
+    pg.unroute("**/api/models/loaded")
+    expect(pg.locator("#msState")).to_have_text("", timeout=6000)  # and notices when it is back
 
 
 def test_an_answer_that_never_comes_does_not_stop_the_asking(gw, pg, ollama) -> None:

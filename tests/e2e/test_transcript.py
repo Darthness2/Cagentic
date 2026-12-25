@@ -241,13 +241,15 @@ def test_every_call_of_one_message_gets_its_own_result(page) -> None:
 def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> None:
     app[1].pace = 0.15
     say(page, "steps")
-    until(lambda: "Reading" in page.inner_text(".j-thread"))
+    # Its own words: "Reading the result" is what stands there before they come.
+    until(lambda: "Reading them" in page.inner_text(".j-thread"))
     page.click("#stopBtn")
     page.wait_for_selector(".note-row")
     assert page.inner_text(".note-row") == "This reply was stopped."
     until(lambda: not app[0].is_busy())
     after = reloaded(page)
-    assert "Reading" in after and "This reply was stopped." in after and "Listed folder" in after
+    assert "Reading them" in after and "This reply was stopped." in after
+    assert "Listed folder" in after
 
 
 @pytest.mark.parametrize("case", ["approve", "alias"])
