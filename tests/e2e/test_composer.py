@@ -134,7 +134,7 @@ def rows(pg) -> list[str]:
     """The conversation on the page: user messages and replies, in order."""
     return pg.eval_on_selector_all(
         ".msg-row",
-        "els => els.map(e => e.querySelector('.user-message-text, .msg-body').textContent.trim())",
+        "els => els.map(e => e.querySelector('.user-message-text, .msg-body, .edit-area').textContent.trim())",
     )
 
 
@@ -453,3 +453,100 @@ def test_an_edit_that_fails_can_be_sent_again(page, app):
     gw.engine.client.down = False
     page.press(".edit-area", "Enter")
     assert until(lambda: rows(page) == ["one, better", "re: one, better"] and not busy(page))
+
+
+# -- commands, keys, copying and dictation ----------------------------------------
+
+
+def test_a_message_that_starts_with_a_path_is_a_message(page, app):
+    # Both were answered with "Unknown command", and the text was gone.
+    say(page, "/etc/hosts, what is it for?")
+    say(page, "/home is full")
+    assert rows(page)[1::2] == ["re: /etc/hosts, what is it for?", "re: /home is full"]
+
+
+def test_a_command_that_fails_can_be_corrected_and_one_that_works_shows_everywhere(page):
+    page.fill("#input", "/hlep")
+    page.press("#input", "Enter")
+    assert until(lambda: page.query_selector(".note-row.err:has-text('Unknown command')"))
+    assert page.input_value("#input") == "/hlep"
+    say(page, "/effort high")
+    assert until(lambda: page.evaluate("state.settings.effort") == "high")
+    page.fill("#input", "/help ")
+    page.press("#input", "Enter")
+    listed = page.locator(".note-text:has-text('Show every command')")
+    assert until(lambda: listed.count() == 1)
+    # One command a line. They ran together into one paragraph.
+    assert listed.bounding_box()["height"] > 200
+
+
+def test_clear_asks_before_it_empties_the_chat(page, app):
+    gw, _workspace = app
+    say(page, "keep me")
+    say(page, "/clear ", wait=False)
+    page.click("#confirmCancel")
+    assert rows(page) == ["keep me", "re: keep me"]
+    say(page, "/clear ", wait=False)
+    page.click("#confirmOk")
+    assert until(lambda: rows(page) == [] and saved(gw) == [])
+
+
+def test_keys_that_belong_to_an_input_method_do_nothing_else(page):
+    # Enter picks the word it offers and Esc drops it. They sent the message, or stopped the reply.
+    def composing(key: str, where: str) -> None:
+        page.evaluate(
+            "([key, where]) => document.querySelector(where).dispatchEvent(new KeyboardEvent("
+            "'keydown', {key, isComposing: true, bubbles: true, cancelable: true}))",
+            [key, where],
+        )
+
+    say(page, "one")
+    act(page, 0, "edit")
+    composing("Enter", ".edit-area")
+    composing("Escape", ".edit-area")
+    assert page.is_visible(".edit-area") and rows(page)[1] == "re: one"
+    start(page, "slow")
+    composing("Escape", "#input")
+    assert busy(page)
+    # The editor is what is on top, so Esc closes that and not the reply too.
+    page.press(".edit-area", "Escape")
+    assert not page.query_selector(".edit-area") and busy(page)
+
+
+def test_copy_works_without_permission_and_takes_only_the_words(page):
+    attach(page, "list.txt", b"a file")
+    say(page, "what is in it?")
+    page.evaluate(
+        "() => { window.copied = []; navigator.clipboard.writeText = () => Promise.reject(new Error());"
+        " document.addEventListener('copy', () => copied.push(document.activeElement.value)); }"
+    )
+    act(page, 0, "copy")
+    assert until(lambda: page.evaluate("copied") == ["what is in it?"])
+
+
+def test_dictation_follows_the_browser_language_and_ends_with_the_message(app):
+    # It listened for English whatever was spoken, and words recognised after Send came back
+    # into the empty box.
+    exe = os.environ.get("CAGENTIC_E2E_CHROMIUM") or None
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=exe)
+        page = browser.new_page(locale="tr-TR")
+        page.add_init_script(
+            "window.webkitSpeechRecognition = window.SpeechRecognition = class {"
+            " constructor() { window.heard = this; }"
+            " start() { this.on = true; this.onstart(); }"
+            " abort() { this.on = false; this.onerror({error: 'aborted'}); this.onend(); }"
+            " say(text) { if (!this.on) return; const r = [{transcript: text}]; r.isFinal = true;"
+            " this.onresult({results: [r]}); } };"
+        )
+        page.goto(f"http://127.0.0.1:{app[0].port}/")
+        page.wait_for_selector("#input:enabled")
+        page.click("#micBtn")
+        page.evaluate("heard.say('merhaba')")
+        assert page.input_value("#input") == "merhaba"
+        assert page.evaluate("heard.lang") == "tr-TR"
+        page.press("#input", "Enter")
+        page.evaluate("heard.say('merhaba dünya')")
+        assert until(lambda: rows(page) == ["merhaba", "re: merhaba"])
+        assert page.input_value("#input") == ""
+        browser.close()

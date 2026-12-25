@@ -605,6 +605,8 @@ body {
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .note-row { font-size: var(--fs-xs); color: var(--text-dim); padding: 3px 0; }
+/* The answers of /help, /models and /diag are lists. They ran together into one paragraph. */
+.note-text { white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 26ch; }
 .note-row.err { color: var(--hot); }
 .note-acts { display: flex; flex-wrap: wrap; gap: var(--s-2); margin: var(--s-2) 0 var(--s-1); }
 .note-act {

@@ -1772,11 +1772,12 @@ function _wireCopy(btn, getText){
       // The label is hidden on the icon-only toolbar, so the icon answers too.
       if(icon) icon.setAttribute('href','#i-check');
       setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy');},1400);
-    }).catch(()=>{ label.textContent='Failed'; });
+    }).catch(()=>toast('This could not be copied. Select the text and press '+MOD_KEY+'+C.',true));
   };
 }
 function wireMsgActions(row, idx, rawText, displayText){
-  _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row.querySelector('.bubble').textContent||'');
+  // The words, not the bubble: that ended in the names of the files, stuck to the last word.
+  _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row._displayMessage||'');
   row.querySelector('[data-act="edit"]').onclick=()=>editMsg(idx,row,displayText??rawText);
 }
 // Edit and Regenerate wait for the reply that is running. They used to do nothing at all then.
@@ -1997,7 +1998,7 @@ function editMsg(idx,row,origText){
   // The label says what the button does (it sends), and the pair is the app's
   // usual solid + ghost, not a green and a red outline.
   actions.innerHTML='<button class="msg-act-btn edit-cancel" type="button" title="Cancel (Esc)"><span>Cancel</span></button>'+
-    '<button class="msg-act-btn edit-save" type="button" title="Send (Enter)"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
+    '<button class="msg-act-btn edit-save" type="button" title="Send ('+(prefs.sendKey==='mod'?MOD_KEY+'+Enter':'Enter')+')"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
   const save=()=>{
     if(!ta.value.trim()){cancel();return;}
     if(!waitForReply()) confirmRewind(row,{title:'Send the edited message?',ok:'Send'},resend);
@@ -2029,8 +2030,9 @@ function editMsg(idx,row,origText){
   actions.querySelector('.edit-save').onclick=e=>{ if(e.detail<2) save(); else ta.focus(); };
   actions.querySelector('.edit-cancel').onclick=cancel;
   ta.addEventListener('keydown',e=>{
-    if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();save();}
-    if(e.key==='Escape'){e.preventDefault();cancel();}
+    if(sendsMessage(e)){e.preventDefault();save();}
+    // Only the editor closes: the same Esc went on and stopped the reply being written.
+    if(e.key==='Escape'&&!e.isComposing){e.preventDefault();e.stopPropagation();cancel();}
   });
 }
 function addAssistant(html, tools, raw){
@@ -2672,17 +2674,19 @@ function handle(ev){
 // http on localhost, where navigator.clipboard is available in Chrome but not
 // everywhere) — falls back to a hidden textarea + execCommand.
 function copyText(text){
-  if(navigator.clipboard && window.isSecureContext){
-    return navigator.clipboard.writeText(text);
-  }
+  // Refused in some windows (no permission, or not in front), where the older way still works.
+  if(navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text).catch(()=>copyBySelection(text));
+  return copyBySelection(text);
+}
+function copyBySelection(text){
   return new Promise((resolve,reject)=>{
     try{
-      const ta=document.createElement('textarea');
+      const ta=document.createElement('textarea'), was=document.activeElement;
       ta.value=text; ta.setAttribute('readonly','');
       ta.style.cssText='position:fixed;top:-1000px;opacity:0';
       document.body.appendChild(ta); ta.select();
       const ok=document.execCommand('copy');
-      document.body.removeChild(ta);
+      document.body.removeChild(ta); if(was) was.focus({preventScroll:true});
       ok?resolve():reject(new Error('copy rejected'));
     }catch(err){ reject(err); }
   });
@@ -2766,22 +2770,31 @@ if(!SR){
   mic.title='Voice input isn\u2019t available in this window';
 }
 if(SR){
-  recog=new SR(); recog.lang='en-US'; recog.interimResults=true; recog.continuous=false;
+  recog=new SR(); recog.interimResults=true; recog.continuous=false;
   recog.onstart=()=>setVoiceInputState(true);
   recog.onend=()=>setVoiceInputState(false);
-  recog.onerror=e=>{ setVoiceInputState(false); announceVoiceError(e&&e.error==='not-allowed'?'Microphone access was denied.':'Voice input stopped. You can keep typing your draft.'); };
+  recog.onerror=e=>{
+    setVoiceInputState(false); if(e.error==='aborted') return;   // see dropDictation
+    announceVoiceError({'not-allowed':'Microphone access was denied.','audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
+      'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input could not reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing your draft.');
+  };
   recog.onresult=e=>{
     let txt=''; for(let i=0;i<e.results.length;i++) txt+=e.results[i][0].transcript;
     const left=_dictationBase.slice(0,_dictationStart), right=_dictationBase.slice(_dictationEnd);
     const before=left&&!/\s$/.test(left)?' ':''; const after=right&&!/^\s/.test(right)?' ':'';
-    input.value=left+before+txt.trim()+after+right; autoGrow(); syncComposerState();
+    input.value=left+before+txt.trim()+after+right; autoGrow(); syncComposerState(); scheduleDraftSave();
     if(e.results[e.results.length-1].isFinal) input.focus();
   };
 }
+// The words still being recognised belong to a message that has gone, or to the chat that was
+// left: they came back into the box after sending.
+function dropDictation(){ if(recognizing) recog.abort(); }
 function toggleMic(){
   if(!SR){ toast('Voice input isn\u2019t available in this window.',true); return; }
   if(recognizing){ recog.stop(); } else {
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
+    // It always listened for English, whatever the person speaks.
+    recog.lang=navigator.language||'en-US';
     try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input could not start. You can keep typing your draft.'); }
   }
 }
@@ -2798,7 +2811,7 @@ function showConfirm(msg,cb,opts={}){
   ok.className=opts.danger===false?'btn-primary':'btn-danger';
   openDialog('#confirmModal','#confirmCancel');
 }
-$('#confirmOk').onclick=()=>{ closeDialog('#confirmModal'); if(_confirmCb) _confirmCb(); _confirmCb=null; };
+$('#confirmOk').onclick=()=>{ const go=_confirmCb; _confirmCb=null; closeDialog('#confirmModal'); if(go) go(); };
 $('#confirmCancel').onclick=()=>{ closeDialog('#confirmModal'); _confirmCb=null; };
 $('#confirmClose').onclick=()=>{ closeDialog('#confirmModal'); _confirmCb=null; };
 $('#confirmModal').addEventListener('click',e=>{ if(e.target.id==='confirmModal'){ closeDialog('#confirmModal'); _confirmCb=null; } });
@@ -3211,7 +3224,7 @@ function saveDraft(){
   // A message waiting for the reply to end has not been sent either: closing the window lost it.
   const all=_drafts(), waiting=_queued?_queued.presentation:{displayText:'',attachments:[]};
   // A slash command is an action, not a thought to come back to.
-  const text=[waiting.displayText,input.value.startsWith('/')?'':input.value].filter(t=>t.trim()).join('\n\n');
+  const text=[waiting.displayText,commandIn(input.value)?'':input.value].filter(t=>t.trim()).join('\n\n');
   const files=[...waiting.attachments,..._attachments].filter(a=>a.path&&!a.error).map(({name,path,size,kind,chars})=>({name,path,size,kind,chars}));
   if(files.length) all[_draftKey]={text,files}; else if(text) all[_draftKey]=text; else delete all[_draftKey];
   // Bounded: drafts for chats long gone must not pile up for ever.
@@ -3223,6 +3236,7 @@ function clearDrafts(){ try{ localStorage.removeItem(DRAFTS_KEY); }catch(e){} }
 function switchDraft(cur){
   const key=(cur.messages&&cur.messages.length)?cur.id:'new';
   if(key===_draftKey) return;
+  dropDictation();
   if(_draftKey) saveDraft();
   _draftKey=key;
   const kept=_drafts()[key]||'';
@@ -3993,12 +4007,24 @@ function removeOptimisticTurn(row){
   _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
   if(!_userMsgIdx) _draftKey='new';
 }
+// The command a message is, or ''. "/etc/hosts explained" and "/home is full" are messages; they
+// were answered with "Unknown command" and their text was gone. One unknown word on its own is
+// more likely a slip, and the gateway says so.
+function commandIn(text){
+  const m=/^\/([a-z?]+)(?=\s|$)/i.exec(text); if(!m) return '';
+  const name=m[1].toLowerCase();
+  return m[0]===text.trim()||name==='?'||(state.commands||[]).some(c=>c.name===name)?name:'';
+}
 async function send(text,presentation={}){
   if(state.busy||!state.bootReady) return;
   // Slash commands → /api/cmd instead of /api/chat
-  if(text.startsWith('/')){
+  const cmd=commandIn(text);
+  if(cmd==='clear'&&!presentation.sure&&getThread().querySelector('.msg-row')){
+    showConfirm('Every message in this chat will be removed.',()=>send(text,{...presentation,sure:true}),{title:'Clear this chat?',ok:'Clear'});
+    return;
+  }
+  if(cmd){
     const parts=text.split(/\s+/);
-    const cmd=parts[0].slice(1);
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
     setBusy(true); _abortCtrl=new AbortController();
@@ -4018,7 +4044,10 @@ async function send(text,presentation={}){
         streamEdit(idx,String(d.action.message||''));
         return;
       }
-      addNote(d.text||'Done',!d.ok); done=true;
+      // What a command changes (effort, the model, a name) also shows elsewhere on the page.
+      if(d.ok) mbRefreshSettings(); else restoreComposerDraft(text,presentation);
+      // Columns are lined up with spaces, for the terminal's fixed-width letters.
+      addNote(String(d.text||'Done').replace(/(\S) {2,}/g,'$1\t'),!d.ok); done=true;
     }catch(e){
       if(e&&e.name==='AbortError') return;   // stopped: the page has already moved on
       restoreComposerDraft(text,presentation); addNote('Command failed: '+(e.message||e),true);
@@ -4286,9 +4315,10 @@ function enqueue(text,attachments=[]){
 }
 function queueMessage(){
   const typed=input.value.trim();
-  if(typed.startsWith('/')) return false;
+  if(commandIn(typed)) return false;
   const outgoing=consumeAttachments(typed);
   if(!outgoing.message) return false;
+  dropDictation();
   input.value=''; autoGrow(); syncComposerState();
   enqueue(typed,outgoing.attachments);
   return true;
@@ -4320,7 +4350,7 @@ function submit(checked){
   if(!state.bootReady) return;
   if(_attachments.some(a=>a.pending)){ toast('Your file is still being added. Send again in a moment.'); return; }
   const chars=input.value.length+_attachments.reduce((n,a)=>n+(a.chars||0),0);
-  if(checked!==true&&chars>8000&&!input.value.startsWith('/')){
+  if(checked!==true&&chars>8000){
     tooLong(chars).then(why=>{
       if(why) showConfirm(why,()=>submit(true),{title:'This is too long for the model',ok:'Send anyway',danger:false}); else submit(true);
     });
@@ -4335,20 +4365,22 @@ function submit(checked){
     return;
   }
   const typed=input.value.trim();
-  const outgoing=consumeAttachments(typed);
+  // Files wait for a message: a command has no use for them.
+  const outgoing=commandIn(typed)?{message:typed,attachments:[]}:consumeAttachments(typed);
   if(!outgoing.message||state.busy)return;
+  dropDictation();
   input.value=''; autoGrow(); syncComposerState(); saveDraft();
   send(outgoing.message,{displayText:typed,attachments:outgoing.attachments});
 }
 input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); });
 input.addEventListener('focus',()=>syncHint());
 input.addEventListener('blur',()=>syncHint());
-input.addEventListener('keydown', e=>{
-  if(e.key!=='Enter'||e.isComposing) return;
-  // Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
-  const sends=prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey;
-  if(sends){ e.preventDefault(); submit(); }
-});
+// Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
+// Enter that picks a word in an input method (Japanese, Chinese, an accent) never sends.
+function sendsMessage(e){
+  return e.key==='Enter'&&!e.isComposing&&(prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey);
+}
+input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); submit(); } });
 // Up in an empty composer edits your last message, as in the other chat apps.
 input.addEventListener('keydown',e=>{
   if(e.key!=='ArrowUp'||input.value||state.busy||e.isComposing) return;
@@ -4431,6 +4463,7 @@ $('#backdrop').onclick=()=>{closeSessions();};
 $('#closeSettings').onclick=closeSettings;
 $('#settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal')closeSettings();});
 document.addEventListener('keydown',e=>{
+  if(e.isComposing) return;   // Esc drops the word an input method is offering, not the reply
   // Dialogs own the keyboard while open; global chat shortcuts must not
   // create a conversation or open another surface behind the modal.
   if(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open')) return;
