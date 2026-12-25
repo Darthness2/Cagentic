@@ -607,6 +607,8 @@ class TestPersistedTranscriptRendering(_GatewayCase):
                     "label": "Read file",
                     "label_plural": "Read {n} files",
                     "ask": "Read a file",
+                    "did": ("Read a file", "Read {n} files"),
+                    "doing": "Reading a file",
                     "summary": "notes.txt",
                     "ok": True,
                     "first_line": "OK: notes.txt (2 lines)",

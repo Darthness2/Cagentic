@@ -3401,6 +3401,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .pq-kicker { flex-basis: 100%; color: var(--warn); font-size: var(--fs-xs); font-weight: 500; }
 .pq-what { font-size: var(--fs-base); font-weight: 550; }
 .pq-sum { color: var(--text-2); font: var(--fs-sm) var(--code); overflow-wrap: anywhere; }
+.pq-size { color: var(--text-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 .perm-box .pq-tool { margin-left: auto; color: var(--text-dim); background: transparent; font-size: var(--fs-xs); padding: 0; }
 .perm-btns { gap: var(--s-2); align-items: center; }
 .perm-btns button, .ask-row button {
