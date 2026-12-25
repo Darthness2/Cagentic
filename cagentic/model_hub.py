@@ -1822,10 +1822,8 @@ class PullManager:
             return
         self._say(run, completed=0)
         if problem:
-            if problem is DISK_FULL and tracked is not None and run.plan is not None:
-                room = tracked.room(run.plan.files)
-                if room is not None and room[0] > room[1]:  # then say how much is missing
-                    error = pull_problem(pull_repair.no_room(*room)).text
+            if problem is DISK_FULL and tracked is not None:
+                error = self._shortage(run, tracked) or error
             if run.removed:
                 again = ", so a retry starts over" if problem.can_retry else ""
                 error = f"{error} What had arrived was removed{again}."
@@ -1839,6 +1837,18 @@ class PullManager:
         else:
             self._say(run, "Cancelled. Nothing was kept." if gone else "Cancelled")
 
+    def _shortage(self, run: _Run, tracked: Any) -> str:
+        """How much is missing on a disk that something else filled half way; "" if unknown."""
+        made_of = run.plan or run.parts
+        room = tracked.room(made_of.files) if made_of else None
+        if room is None:
+            return ""
+        needed, free, folder = room
+        needed += run.parts.extra if run.parts else 0
+        if needed <= free:
+            return ""
+        return pull_problem(pull_repair.no_room(needed, free, folder)).text
+
     def _take_back(self, run: _Run) -> None:
         """Ollama had every byte when Cancel was pressed, and installed the model regardless."""
         for delay in (*self.CLEANUP_DELAYS, None):
@@ -1850,7 +1860,7 @@ class PullManager:
                     # And one that another Cagentic was asked for as well isn't ours to delete.
                     self._forget(run)
                     said = "Ready to use. It had already finished when you cancelled."
-                    self._say(run, said, state="done")
+                    self._say(run, said, state="done", can_retry=False)
                     break
                 try:
                     self._client_factory().delete_model(run.model)
