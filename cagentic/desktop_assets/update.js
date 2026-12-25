@@ -21,17 +21,21 @@
   if (window.cagenticUpdate) return;
 
   var STYLE = [
-    '#cagentic-cards{position:fixed;left:12px;z-index:2147483000;width:236px;',
-    'display:flex;flex-direction:column;gap:8px}',
+    '#cagentic-cards{flex:none;margin:8px 4px;display:flex;flex-direction:column;gap:8px}',
+    '#cagentic-cards:empty{display:none}',
+    'body>#cagentic-cards{position:fixed;top:68px;right:12px;z-index:120;width:236px;margin:0}',
+    '@media (min-width:1280px){body.workspace-open>#cagentic-cards{right:calc(var(--workspace-w,0px) + 12px)}}',
     '#cagentic-cards>div{position:relative;box-sizing:border-box;padding:12px;',
     'border:1px solid var(--border-h,var(--border,#333));',
-    'border-radius:10px;background:var(--panel-bg,var(--bg,#000));color:var(--text,#ededed);',
-    'font:13px/1.4 var(--sans,system-ui,sans-serif);box-shadow:var(--shadow-lg,0 12px 32px rgba(0,0,0,.4));',
-    'animation:cagentic-update-rise .32s cubic-bezier(.16,1,.3,1) both}',
+    'border-radius:10px;background:var(--elev-4,var(--bg,#000));color:var(--text,#ededed);',
+    'font:13px/1.4 var(--sans,system-ui,sans-serif)}',
+    'body>#cagentic-cards>div{box-shadow:var(--e-3,0 12px 32px rgba(0,0,0,.4))}',
+    '#cagentic-cards>.cu-new{animation:cagentic-update-rise .32s cubic-bezier(.16,1,.3,1) both}',
     '@keyframes cagentic-update-rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}',
     '#cagentic-cards .cu-title{margin:0 22px 10px 0;font-weight:500;overflow-wrap:anywhere}',
     '#cagentic-cards .cu-note{margin:-4px 0 10px;color:var(--text-dim,#8f8f8f);font-size:12px}',
-    '#cagentic-cards .cu-note a{color:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer}',
+    '#cagentic-cards .cu-note button{padding:0;border:0;background:none;color:inherit;font:inherit;',
+    'text-decoration:underline;text-underline-offset:2px;cursor:pointer}',
     '#cagentic-cards button.cu-primary{width:100%;height:32px;border:0;border-radius:8px;cursor:pointer;',
     'background:var(--text,#ededed);color:var(--bg,#000);font:500 13px var(--sans,system-ui,sans-serif)}',
     '#cagentic-cards button.cu-primary:hover{opacity:.9}',
@@ -41,13 +45,26 @@
     '#cagentic-update .cu-bar{height:4px;border-radius:99px;overflow:hidden;background:var(--surface-2,rgba(255,255,255,.08))}',
     '#cagentic-update .cu-bar>span{display:block;height:100%;background:var(--text,#ededed);transition:width .3s ease}',
     '#cagentic-update .cu-error{color:var(--hot,#d98a87)}',
-    '@media (prefers-reduced-motion:reduce){#cagentic-cards>div{animation:none}}'
+    '@media (prefers-reduced-motion:reduce){#cagentic-cards>.cu-new{animation:none}}'
   ].join('');
 
   var hideTimer = null;
 
   function api() { return window.pywebview && window.pywebview.api; }
   function call(name) { var a = api(); if (a && a[name]) a[name](); }
+
+  // In the sidebar, above the buttons at its foot, where they take nothing's place. Floating over
+  // it they hid the last chats of the list, and with the sidebar closed they lay on the composer
+  // or the reply: then they hang below the header instead.
+  function place() {
+    var cards = document.getElementById('cagentic-cards');
+    var foot = document.querySelector('.sidebar-foot');
+    var toggle = document.getElementById('logsBtn');
+    if (!cards) return;
+    if (foot && toggle && toggle.getAttribute('aria-expanded') === 'true') {
+      if (cards.nextSibling !== foot) foot.parentNode.insertBefore(cards, foot);
+    } else if (cards.parentNode !== document.body) document.body.appendChild(cards);
+  }
 
   function card(id) {
     var el = document.getElementById(id);
@@ -60,17 +77,18 @@
         cards = document.createElement('div');
         cards.id = 'cagentic-cards';
         document.body.appendChild(cards);
+        place();
+        var toggle = document.getElementById('logsBtn');
+        if (toggle) new MutationObserver(place).observe(toggle, { attributeFilter: ['aria-expanded'] });
       }
       el = document.createElement('div');
       el.id = id;
+      el.className = 'cu-new';
+      el.onanimationend = function () { el.className = ''; }; // or it rises again when moved
       el.setAttribute('role', 'status');
       el.setAttribute('aria-live', 'polite');
       cards.appendChild(el);
     }
-    // Above the buttons at the foot of the sidebar: it lay on top of Settings.
-    var foot = document.querySelector('.sidebar-foot');
-    var top = foot && foot.offsetHeight ? foot.getBoundingClientRect().top : 0;
-    el.parentNode.style.bottom = (top ? window.innerHeight - top + 8 : 64) + 'px';
     return el;
   }
 
@@ -216,11 +234,10 @@
         reply: 'when Cagentic has finished its reply'
       }[s && s.reason] || 'when your terminal sessions close'),
       restarting: ' · restarting to finish…',
-      error: ' · couldn’t update'
+      error: s && s.doing === 'install' ? ' · couldn’t update' : ' · couldn’t check for updates'
     }[step] || '';
     label2.textContent = version + status;
-    var busy = step === 'checking' || step === 'downloading' || step === 'waiting' || step === 'restarting';
-    btn2.disabled = busy;
+    btn2.disabled = step === 'checking' || step === 'restarting';
     // Primary only when there is something to install, as AnyGear's Settings row does.
     btn2.className = step === 'available' ? 'st-btn primary' : 'st-btn';
     if (step === 'available' && s.can_install) {
@@ -229,18 +246,35 @@
     } else if (step === 'available') {
       btn2.textContent = 'Get the update';
       btn2.onclick = function () { call('open_release_notes'); };
+    } else if (step === 'downloading' || step === 'waiting') {
+      btn2.textContent = 'Cancel';
+      btn2.onclick = function () { call('cancel_update'); };
     } else {
       btn2.textContent = step === 'error' ? 'Try again' : 'Check for updates';
-      btn2.onclick = function () { call('check_for_updates'); };
+      btn2.onclick = step === 'error' ? again(s) : function () { call('check_for_updates'); };
     }
+  }
+
+  // What went wrong, once more. After a download that broke off it used to look for a new version.
+  function again(s) {
+    return function () { call(s.doing === 'install' ? 'install_update' : 'check_for_updates'); };
+  }
+
+  // The bar alone: drawn anew with every percent, the card took its × away under the mouse.
+  function progress(el, s) {
+    var bar = el.querySelector('.cu-bar');
+    var pct = s.total ? Math.min(100, s.done / s.total * 100) : 0;
+    bar.setAttribute('aria-valuenow', String(Math.round(pct)));
+    bar.firstChild.style.width = pct + '%';
   }
 
   function render(s) {
     try { settingsRow(s); } catch (e) { /* the card matters more than the row */ }
     clearTimeout(hideTimer);
     var step = s && s.step;
-    if (!step || step === 'idle') { remove('cagentic-update'); return; }
+    if (!step || step === 'idle' || s.later) { remove('cagentic-update'); return; }
     var el = card('cagentic-update');
+    if (step === 'downloading' && el.dataset.step === step) { progress(el, s); return; }
     el.textContent = '';
     el.dataset.step = step;
 
@@ -249,7 +283,8 @@
       el.appendChild(text('p', 'cu-title', 'Cagentic ' + s.version + ' is available'));
       var note = document.createElement('p');
       note.className = 'cu-note';
-      var link = text('a', '', 'What’s new');
+      var link = text('button', '', 'What’s new');
+      link.type = 'button';
       link.onclick = function () { call('open_release_notes'); };
       note.appendChild(link);
       el.appendChild(note);
@@ -259,18 +294,18 @@
       el.appendChild(go);
       return;
     }
+    if (step === 'downloading' || step === 'waiting') {
+      el.appendChild(closeButton('Not now', function () { call('cancel_update'); }));
+    }
     if (step === 'downloading' || step === 'restarting') {
       el.appendChild(text('p', 'cu-title',
         step === 'restarting' ? 'Restarting to finish…' : 'Downloading ' + s.version + '…'));
       var bar = document.createElement('div');
       bar.className = 'cu-bar';
       bar.setAttribute('role', 'progressbar');
-      var pct = step === 'restarting' ? 100 : (s.total ? Math.min(100, s.done / s.total * 100) : 0);
-      bar.setAttribute('aria-valuenow', String(Math.round(pct)));
-      var fill = document.createElement('span');
-      fill.style.width = pct + '%';
-      bar.appendChild(fill);
+      bar.appendChild(document.createElement('span'));
       el.appendChild(bar);
+      progress(el, step === 'restarting' ? { done: 1, total: 1 } : s);
       return;
     }
     // The installer also replaces the terminal CLI, so it holds off while `cagentic` is open in
@@ -301,12 +336,13 @@
     }
     if (step === 'error') {
       el.appendChild(closeButton('Dismiss', function () { call('dismiss_update'); }));
-      el.appendChild(text('p', 'cu-title cu-error', 'Couldn’t update'));
-      el.appendChild(text('p', 'cu-note', s.message ? s.message.charAt(0).toUpperCase() + s.message.slice(1) + '.' : ''));
-      var again = text('button', 'cu-primary', 'Try again');
-      again.type = 'button';
-      again.onclick = function () { call('check_for_updates'); };
-      el.appendChild(again);
+      el.appendChild(text('p', 'cu-title cu-error',
+        s.doing === 'install' ? 'Couldn’t update' : 'Couldn’t check for updates'));
+      el.appendChild(text('p', 'cu-note', s.message || ''));
+      var retry = text('button', 'cu-primary', 'Try again');
+      retry.type = 'button';
+      retry.onclick = again(s);
+      el.appendChild(retry);
     }
   }
 

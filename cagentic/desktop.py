@@ -315,12 +315,16 @@ def load_prefs() -> dict:
         return {}
 
 
+_saving_prefs = threading.Lock()  # the page, the updates and the window each have their threads
+
+
 def save_prefs(prefs: dict) -> None:
     try:
-        path = _desktop_dir() / "window.json"
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        with _saving_prefs:
+            path = _desktop_dir() / "window.json"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(prefs.copy(), indent=2), encoding="utf-8")
+            os.replace(tmp, path)
     except OSError:
         _log.debug("could not save window preferences", exc_info=True)
 
@@ -748,6 +752,9 @@ class DesktopApi:
     def dismiss_update(self) -> None:
         self._app.updates.dismiss()
 
+    def cancel_update(self) -> None:
+        self._app.updates.cancel()
+
     def answer_quit(self, yes: bool) -> None:
         self._app.answer_quit(yes is True)
 
@@ -819,7 +826,13 @@ class DesktopApp:
             on_change=self._push_update_state,
             on_restart=self._restart_for_update,
             at_work=self._restart_cuts_off,
+            later=self.prefs.get("update_later"),
+            on_later=lambda later: self._keep(update_later=later),
         )
+
+    def _keep(self, **prefs: Any) -> None:
+        self.prefs.update(prefs)
+        save_prefs(self.prefs)
 
     # -- the page ----------------------------------------------------------
 
@@ -888,8 +901,7 @@ class DesktopApp:
         if theme == self.theme and self.prefs.get("theme") == theme:
             return
         self.theme = theme
-        self.prefs["theme"] = theme
-        save_prefs(self.prefs)
+        self._keep(theme=theme)
         self._apply_chrome()
 
     # -- window chrome -----------------------------------------------------
@@ -964,8 +976,13 @@ class DesktopApp:
             f"window.cagenticUpdate && cagenticUpdate.render({json.dumps(state)})",
             failed="could not update the update card",
         )
-        if state.get("step") == "available" and self._window_hidden and self.tray is not None:
-            self.tray.notify(f"Cagentic {state.get('version')} is available. Open it to update.")
+        version = state.get("version")
+        if state.get("step") != "available" or state.get("later"):
+            return
+        # Once: it came with every check, so four times a day, until it was installed.
+        if self._window_hidden and self.tray and self.prefs.get("update_told") != version:
+            self._keep(update_told=version)
+            self.tray.notify(f"Cagentic {version} is available. Open it to update.")
 
     def check_updates_from_tray(self) -> None:
         self.bring_forward()

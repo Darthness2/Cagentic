@@ -84,12 +84,12 @@ def test_a_signed_manifest_is_accepted():
 def test_any_change_to_a_signed_field_is_rejected(tamper):
     manifest = signed()
     tamper(manifest)
-    with pytest.raises(updater.UpdateError, match="signature"):
+    with pytest.raises(updater.UpdateError, match="isn't signed by Cagentic"):
         updater.parse_manifest(manifest, KEY)
 
 
 def test_a_manifest_signed_with_another_key_is_rejected():
-    with pytest.raises(updater.UpdateError, match="signature"):
+    with pytest.raises(updater.UpdateError, match="isn't signed by Cagentic"):
         updater.parse_manifest(signed(secret=b"\x01" * 32), KEY)
 
 
@@ -100,7 +100,7 @@ def test_even_a_signed_manifest_cannot_point_outside_the_projects_releases():
 
 
 def test_a_build_without_a_key_verifies_nothing():
-    with pytest.raises(updater.UpdateError, match="no update key"):
+    with pytest.raises(updater.UpdateError, match="can't tell a real update"):
         updater.parse_manifest(signed(), None)
 
 
@@ -171,7 +171,7 @@ def test_offline_is_an_update_error(monkeypatch):
         raise requests.ConnectionError("down")
 
     monkeypatch.setattr(requests, "get", offline)
-    with pytest.raises(updater.UpdateError, match="reach GitHub"):
+    with pytest.raises(updater.UpdateError, match="GitHub can't be reached"):
         updater.check(key=KEY)
 
 
@@ -198,8 +198,59 @@ def test_a_swapped_installer_is_deleted_never_run(monkeypatch, tmp_path):
     monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=b"evil installer!"))
     update = updater.parse_manifest(signed(payload=b"real installer!"), KEY)
-    with pytest.raises(updater.UpdateError, match="doesn't match"):
+    with pytest.raises(updater.UpdateError, match="deleted"):
         updater.download(update, lambda d, t: None)
+    assert list((tmp_path / "cagentic-update").iterdir()) == []
+
+
+def test_an_update_that_was_put_off_is_not_downloaded_again(monkeypatch, tmp_path):
+    import requests
+
+    payload = b"the real installer"
+    update = updater.parse_manifest(signed(payload=payload), KEY)
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=payload))
+    folder = tmp_path / "cagentic-update"
+    folder.mkdir()
+    (folder / "Cagentic-0.1.0-Setup.exe").write_bytes(b"what an earlier update left")
+    path = updater.download(update, lambda d, t: None)
+    assert list(folder.iterdir()) == [path]
+    monkeypatch.setattr(requests, "get", lambda *a, **k: pytest.fail("downloaded again"))
+    assert updater.download(update, lambda d, t: None) == path
+    # Only what is still exactly the signed file is taken as it is.
+    path.write_bytes(b"the evil installer")
+    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=payload))
+    assert updater.download(update, lambda d, t: None).read_bytes() == payload
+
+
+def test_what_goes_wrong_with_a_download_is_said_and_leaves_nothing(monkeypatch, tmp_path):
+    import errno
+
+    import requests
+
+    update = updater.parse_manifest(signed(payload=b"the real installer"), KEY)
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    class Breaks(FakeResponse):
+        def __init__(self, error):
+            super().__init__(body=b"the real installer")
+            self.error = error
+
+        def iter_content(self, chunk_size):
+            yield b"the real"
+            raise self.error
+
+    full = OSError(errno.ENOSPC, "No space left on device")
+    for error, said in ((requests.ConnectionError("reset"), "broke off"), (full, "enough room")):
+        monkeypatch.setattr(requests, "get", lambda *a, error=error, **k: Breaks(error))
+        with pytest.raises(updater.UpdateError, match=said):
+            updater.download(update, lambda d, t: None)
+        assert list((tmp_path / "cagentic-update").iterdir()) == []
+    cancelled = threading.Event()
+    cancelled.set()
+    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=b"the real installer"))
+    with pytest.raises(updater.Cancelled):
+        updater.download(update, lambda d, t: None, cancelled)
     assert list((tmp_path / "cagentic-update").iterdir()) == []
 
 
@@ -209,7 +260,7 @@ def test_a_download_larger_than_signed_stops_early(monkeypatch, tmp_path):
     monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=b"x" * 64))
     update = updater.parse_manifest(signed(payload=b"x" * 8), KEY)
-    with pytest.raises(updater.UpdateError, match="larger"):
+    with pytest.raises(updater.UpdateError, match="deleted"):
         updater.download(update, lambda d, t: None)
     assert list((tmp_path / "cagentic-update").iterdir()) == []
 
@@ -225,13 +276,19 @@ def manager(checker):
 
 
 def failing():
-    raise updater.UpdateError("couldn't reach GitHub to check for updates")
+    raise updater.UpdateError("GitHub can't be reached.")
 
 
 def test_a_background_check_that_fails_stays_silent():
     mgr, states, _ = manager(failing)
+    assert mgr.check_now(quiet=True) is False
+    assert not states
+    # And it doesn't take back what an earlier one found.
+    mgr._checker = lambda: updater.parse_manifest(signed("9.0.0"), KEY)
     mgr.check_now(quiet=True)
-    assert [s["step"] for s in states] == ["idle"]
+    mgr._checker = failing
+    mgr.check_now(quiet=True)
+    assert mgr.state["step"] == "available"
 
 
 def test_a_manual_check_shows_why_it_failed():
@@ -250,17 +307,176 @@ def test_a_manual_check_says_up_to_date():
 def test_later_holds_until_the_next_version_or_a_manual_check():
     offered = [updater.parse_manifest(signed("9.0.0"), KEY)]
     mgr, states, _ = manager(lambda: offered[0])
+
+    def card() -> bool:
+        return states[-1]["step"] == "available" and not states[-1]["later"]
+
     mgr.check_now(quiet=True)
-    assert states[-1]["step"] == "available" and states[-1]["version"] == "9.0.0"
+    assert card() and states[-1]["version"] == "9.0.0"
     mgr.dismiss()
     mgr.check_now(quiet=True)
-    assert states[-1]["step"] == "idle"
+    assert not card()
+    assert states[-1]["version"] == "9.0.0", "Settings go on offering it"
     mgr.check_now()
-    assert states[-1]["step"] == "available"
+    assert card()
     mgr.dismiss()
     offered[0] = updater.parse_manifest(signed("9.1.0"), KEY)
     mgr.check_now(quiet=True)
-    assert states[-1]["version"] == "9.1.0"
+    assert card() and states[-1]["version"] == "9.1.0"
+
+
+def test_later_holds_for_some_days_and_through_a_restart(monkeypatch):
+    """It was forgotten with every start of the app, and never ran out while it was open."""
+    update = updater.parse_manifest(signed("9.0.0"), KEY)
+    now = [1_000_000.0]
+    monkeypatch.setattr(updater.time, "time", lambda: now[0])
+    kept: list[dict] = []
+    first = updater.UpdateManager(
+        lambda s: None, lambda: None, checker=lambda: update, on_later=kept.append
+    )
+    first.check_now(quiet=True)
+    first.dismiss()
+
+    def shown(later: object) -> bool:
+        states: list[dict] = []
+        mgr = updater.UpdateManager(
+            states.append, lambda: None, checker=lambda: update, later=later
+        )
+        mgr.check_now(quiet=True)
+        return not states[-1]["later"]
+
+    assert not shown(kept[0])
+    now[0] += updater.LATER_SECONDS + 1
+    assert shown(kept[0])
+    now[0] = 0.0  # a clock set back must not make it "never"
+    assert shown(kept[0])
+    for damaged in ("soon", {}, {"version": "9.0.0"}, {"version": "9.0.0", "until": "x"}):
+        assert shown(damaged)
+
+
+def test_a_click_during_the_background_check_gets_an_answer():
+    """20 seconds after the start: "Check for updates" was looked over, and nothing happened."""
+    entered, answer = threading.Event(), threading.Event()
+
+    def slow():
+        entered.set()
+        assert answer.wait(5)
+        return None
+
+    mgr, states, _ = manager(slow)
+    threading.Thread(target=mgr.check_now, kwargs={"quiet": True}, daemon=True).start()
+    assert entered.wait(5)
+    mgr.check_now()
+    assert states[-1]["step"] == "checking"
+    answer.set()
+    until(lambda: states[-1]["step"] == "current")
+
+
+def test_checks_go_by_the_clock_and_come_again_soon_after_a_failed_one(monkeypatch):
+    """At sign-in there is no internet yet, and the next check was six hours away; and Windows
+    doesn't count the time it sleeps, so on a laptop six hours were days."""
+    now = [1_000_000.0]
+    monkeypatch.setattr(updater.time, "time", lambda: now[0])
+    monkeypatch.setattr(updater, "tidy_downloads", lambda: None)
+    works = [False]
+    checks: list[float] = []
+
+    def checker():
+        checks.append(now[0])
+        if not works[0]:
+            failing()
+
+    mgr, _, _ = manager(checker)
+    looks: list[float] = []
+    monkeypatch.setattr(mgr._stop, "wait", lambda seconds: looked(seconds))
+
+    def looked(seconds: float) -> bool:
+        looks.append(now[0])
+        now[0] += 3600 if works[0] else 60  # the computer sleeps for most of an hour
+        works[0] = works[0] or len(checks) == 2
+        return len(checks) == 4
+
+    mgr.start()
+    until(lambda: len(checks) == 4)
+    waits = [round((b - a) / 60) for a, b in zip(checks, checks[1:])]
+    assert 10 <= waits[0] <= 11
+    assert 60 <= waits[1] <= 120
+    assert 6 * 60 <= waits[2] <= 7 * 60
+
+
+def waiting_manager(monkeypatch, tmp_path, **options):
+    monkeypatch.setattr(updater, "download", lambda u, progress, cancelled=None: tmp_path / "s.exe")
+    monkeypatch.setattr(updater, "WAIT_FOR_CLI_SECONDS", 60)  # so only a click can end the wait
+    states: list[dict] = []
+    restarted = threading.Event()
+    mgr = updater.UpdateManager(
+        states.append,
+        restarted.set,
+        checker=lambda: updater.parse_manifest(signed(), KEY),
+        cli_running=lambda: False,
+        **options,
+    )
+    mgr.check_now()
+    mgr.install()
+    return mgr, states, restarted
+
+
+def test_an_update_that_waits_can_be_put_off_and_taken_up_again(monkeypatch, tmp_path):
+    launched: list[Path] = []
+    monkeypatch.setattr(updater, "launch_installer", launched.append)
+    reason = ["reply"]
+    mgr, states, restarted = waiting_manager(monkeypatch, tmp_path, at_work=lambda: reason[0])
+    until(lambda: states[-1]["step"] == "waiting")
+    mgr.cancel()
+    assert states[-1]["step"] == "available" and not states[-1]["later"]
+    reason[0] = ""
+    threading.Event().wait(0.1)
+    assert not launched and not restarted.is_set()
+    mgr.install()
+    assert restarted.wait(5) and len(launched) == 1
+    mgr.cancel()
+    assert states[-1]["step"] == "restarting", "too late for that"
+
+
+def test_cancelling_a_download_that_hangs_works_at_once(monkeypatch, tmp_path):
+    entered, go_on = threading.Event(), threading.Event()
+    downloads: list[object] = []
+
+    def download(update, progress, cancelled=None):
+        downloads.append(cancelled)
+        if len(downloads) == 1:
+            entered.set()
+            assert go_on.wait(5)  # a server that says nothing
+            progress(1, 2)
+            raise updater.Cancelled("The update was cancelled.")
+        return tmp_path / "s.exe"
+
+    monkeypatch.setattr(updater, "download", download)
+    monkeypatch.setattr(updater, "launch_installer", lambda path: None)
+    mgr, states, restarted = manager(lambda: updater.parse_manifest(signed(), KEY))
+    mgr.check_now()
+    mgr.install()
+    assert entered.wait(5)
+    mgr.cancel()
+    assert downloads[0].is_set() and states[-1]["step"] == "available"
+    mgr.install()
+    assert restarted.wait(5)
+    said = len(states)
+    go_on.set()
+    threading.Event().wait(0.1)
+    assert len(states) == said, "the first one has nothing to say any more"
+
+
+def test_a_check_that_ends_during_an_update_leaves_its_card_alone(monkeypatch, tmp_path):
+    reason = ["reply"]
+    mgr, states, _ = waiting_manager(monkeypatch, tmp_path, at_work=lambda: reason[0])
+    until(lambda: states[-1]["step"] == "waiting")
+    before = len(states)
+    mgr.check_now(quiet=True)
+    mgr.check_now()
+    mgr.dismiss()
+    assert len(states) == before
+    mgr.stop()
 
 
 def test_update_and_restart_downloads_runs_the_installer_then_quits(monkeypatch, tmp_path):
@@ -288,18 +504,20 @@ def test_a_failed_install_shows_try_again_and_does_not_quit(monkeypatch):
     update = updater.parse_manifest(signed(), KEY)
 
     def bad_download(u, progress, cancelled=None):
-        raise updater.UpdateError("the download doesn't match the signed update")
+        raise updater.UpdateError("The download broke off.")
 
     monkeypatch.setattr(updater, "download", bad_download)
     mgr, states, restarted = manager(lambda: update)
     mgr.check_now()
     mgr.install()
-    for _ in range(100):
-        if states[-1]["step"] == "error":
-            break
-        threading.Event().wait(0.02)
-    assert states[-1]["step"] == "error"
+    until(lambda: states[-1]["step"] == "error")
+    # The page's "Try again" goes by `doing`: it used to look for a new version instead.
+    assert states[-1]["message"] == "The download broke off." and states[-1]["doing"] == "install"
     assert not restarted.is_set()
+    monkeypatch.setattr(updater, "download", lambda *a, **k: Path("setup.exe"))
+    monkeypatch.setattr(updater, "launch_installer", lambda path: None)
+    mgr.install()
+    assert restarted.wait(5)
 
 
 def test_a_source_checkout_never_installs(monkeypatch):
@@ -338,6 +556,30 @@ def test_release_notes_open_only_the_offered_projects_page(tmp_path, monkeypatch
     app.updates.check_now()
     api.open_release_notes()
     assert opened == ["https://github.com/Darthness2/Cagentic/releases/tag/v9.0.0"]
+
+
+def test_a_hidden_app_says_once_that_there_is_an_update(tmp_path, monkeypatch):
+    """At the tray icon it was said with every check, so four times a day."""
+    from test_desktop_app import HideableWindow, TrayStub
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    def hidden_app(version: str) -> desktop.DesktopApp:
+        app = desktop.DesktopApp(tmp_path / "log")
+        app.window, app.gateway, app.tray = HideableWindow(), object(), TrayStub()
+        app._window_hidden = True
+        app.updates._checker = lambda: updater.parse_manifest(signed(version), KEY)
+        app.updates.check_now(quiet=True)
+        return app
+
+    first = hidden_app("9.0.0")
+    assert first.tray.notes == ["Cagentic 9.0.0 is available. Open it to update."]
+    assert hidden_app("9.0.0").tray.notes == []
+    assert len(hidden_app("9.1.0").tray.notes) == 1
+    # And "Remind me later" is for that, too.
+    desktop.DesktopApi(first).dismiss_update()
+    assert desktop.load_prefs()["update_later"]["version"] == "9.0.0"
+    assert hidden_app("9.0.0").updates.state["later"] is True
 
 
 def test_the_update_card_ships():
@@ -681,7 +923,7 @@ def test_a_mac_entry_cannot_borrow_the_windows_signature():
     entry = mac_entry()
     entry["signature"] = manifest["signature"]
     manifest["macos-apple-silicon"] = entry
-    with pytest.raises(updater.UpdateError, match="signature"):
+    with pytest.raises(updater.UpdateError, match="isn't signed by Cagentic"):
         updater.parse_manifest(manifest, KEY, "macos-apple-silicon")
 
 
@@ -689,7 +931,7 @@ def test_a_tampered_mac_entry_is_rejected():
     manifest = signed()
     manifest["macos-intel"] = mac_entry("intel")
     manifest["macos-intel"]["size"] += 1
-    with pytest.raises(updater.UpdateError, match="signature"):
+    with pytest.raises(updater.UpdateError, match="isn't signed by Cagentic"):
         updater.parse_manifest(manifest, KEY, "macos-intel")
 
 
@@ -790,7 +1032,7 @@ def test_the_unpacked_mac_app_must_be_the_signed_version(monkeypatch, tmp_path):
     update = updater.parse_manifest(manifest, KEY, "macos-apple-silicon")
 
     monkeypatch.setattr(updater.subprocess, "run", _fake_ditto("8.0.0"))
-    with pytest.raises(updater.UpdateError, match="isn't the version"):
+    with pytest.raises(updater.UpdateError, match="deleted"):
         updater.prepare_mac_bundle(archive, update, exe)
     assert not (tmp_path / "Applications" / ".Cagentic-update-9.0.0").exists()
 

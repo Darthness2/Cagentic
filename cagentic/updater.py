@@ -28,6 +28,7 @@ small shell helper once the app has quit, and reopened.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import logging
@@ -40,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -53,10 +55,20 @@ REPO = "Darthness2/Cagentic"
 MANIFEST_URL = f"https://github.com/{REPO}/releases/latest/download/latest.json"
 RELEASE_DOWNLOAD_PREFIX = f"https://github.com/{REPO}/releases/download/"
 CHECK_EVERY_SECONDS = 6 * 60 * 60
+# After a check that didn't get through. At sign-in the network is often not up yet, and the next
+# look used to be six hours later.
+TRY_AGAIN_SECONDS = 10 * 60
+# "Remind me later". It used to end with the next start of the app, which for one that lives in the
+# tray is the next morning, or weeks away.
+LATER_SECONDS = 3 * 24 * 60 * 60
 
 
 class UpdateError(Exception):
-    """A check or install that failed in a way worth showing the person."""
+    """A check or install that failed, in a sentence for the person."""
+
+
+class Cancelled(UpdateError):
+    """The person changed their mind."""
 
 
 @dataclass(frozen=True)
@@ -112,6 +124,10 @@ def public_key() -> bytes | None:
     return key if len(key) == 32 else None
 
 
+UNREADABLE = "GitHub sent something that isn't about an update. Try again later."
+NOT_OURS = "The update on offer isn't signed by Cagentic, so it won't be installed."
+
+
 class NotForThisPlatform(UpdateError):
     """The release has no build for this kind of computer (yet): not an error to show."""
 
@@ -131,7 +147,9 @@ def platform_key(system: str | None = None, machine: str | None = None) -> str:
 def parse_manifest(data: dict, key: bytes | None, platform: str = "windows") -> Update:
     """A verified Update from a manifest, or UpdateError saying why it can't be trusted."""
     if key is None:
-        raise UpdateError("this build has no update key, so it can't verify updates")
+        raise UpdateError(
+            "This copy of Cagentic can't tell a real update from a false one, so it installs none."
+        )
     if platform != "windows" and isinstance(data, dict) and platform not in data:
         raise NotForThisPlatform(f"this release has no {platform} build")
     try:
@@ -145,13 +163,16 @@ def parse_manifest(data: dict, key: bytes | None, platform: str = "windows") -> 
         raw_signature = data["signature"] if platform == "windows" else entry["signature"]
         signature = base64.b64decode(str(raw_signature), validate=True)
     except (KeyError, TypeError, ValueError) as exc:
-        raise UpdateError("the update information is malformed") from exc
+        raise UpdateError(UNREADABLE) from exc
     if not url.startswith(RELEASE_DOWNLOAD_PREFIX):
-        raise UpdateError("the update points somewhere other than Cagentic's releases")
+        raise UpdateError(
+            "The update on offer comes from somewhere other than Cagentic's releases, "
+            "so it won't be installed."
+        )
     if not re.fullmatch(r"[0-9a-f]{64}", sha256) or size <= 0:
-        raise UpdateError("the update information is malformed")
+        raise UpdateError(UNREADABLE)
     if not ed25519.verify(key, signed_message(version, url, sha256, size), signature):
-        raise UpdateError("the update's signature doesn't match Cagentic's release key")
+        raise UpdateError(NOT_OURS)
     notes = data.get("notes")
     return Update(version, url, sha256, size, notes if isinstance(notes, str) else "")
 
@@ -186,17 +207,19 @@ def check(manifest_url: str = MANIFEST_URL, key: bytes | None = None) -> Update 
     try:
         response = requests.get(manifest_url, timeout=15)
     except requests.RequestException as exc:
-        raise UpdateError("couldn't reach GitHub to check for updates") from exc
+        raise UpdateError(
+            "GitHub can't be reached. Check your internet connection and try again."
+        ) from exc
     if response.status_code == 404:
         return None  # no release yet, or the latest has no manifest
     if response.status_code != 200:
-        raise UpdateError(f"the update check failed (HTTP {response.status_code})")
+        raise UpdateError(f"GitHub has a problem (error {response.status_code}). Try again later.")
     try:
         data = response.json()
     except ValueError as exc:
-        raise UpdateError("the update information is malformed") from exc
+        raise UpdateError(UNREADABLE) from exc
     if not isinstance(data, dict):
-        raise UpdateError("the update information is malformed")
+        raise UpdateError(UNREADABLE)
     try:
         update = parse_manifest(data, key if key is not None else public_key(), platform_key())
     except NotForThisPlatform:
@@ -232,6 +255,39 @@ def default_check() -> Update | None:
 # ------------------------------------------------------------------------------ installing --
 
 
+DAMAGED = "What arrived isn't the update that Cagentic signed, so it was deleted. Try again."
+
+
+def _download_folder() -> Path:
+    return Path(tempfile.gettempdir()) / "cagentic-update"
+
+
+def tidy_downloads(keep: str = "") -> None:
+    """Delete the installers of earlier updates: each one stayed for good, some 60 MB of it."""
+    try:
+        old = [path for path in _download_folder().iterdir() if path.name != keep]
+    except OSError:
+        return  # there is no such folder
+    for path in old:
+        try:
+            path.unlink()
+        except OSError:
+            _log.debug("could not delete %s", path, exc_info=True)
+
+
+def _is_signed_for(path: Path, update: Update) -> bool:
+    try:
+        if path.stat().st_size != update.size:
+            return False
+        digest = hashlib.sha256()
+        with open(path, "rb") as file:
+            while chunk := file.read(1024 * 1024):
+                digest.update(chunk)
+        return digest.hexdigest() == update.sha256
+    except OSError:
+        return False
+
+
 def download(
     update: Update,
     on_progress: Callable[[int, int], None],
@@ -240,12 +296,16 @@ def download(
     """Fetch the installer and prove it is the signed one. Returns its path."""
     import requests
 
-    folder = Path(tempfile.gettempdir()) / "cagentic-update"
+    folder = _download_folder()
     folder.mkdir(parents=True, exist_ok=True)
     # The release's own file name (the installer, or the Mac zip), reduced to safe characters.
     name = re.sub(r"[^A-Za-z0-9._-]", "_", update.url.rsplit("/", 1)[-1]) or "update"
     target = folder / name
-    partial = target.with_suffix(".part")
+    tidy_downloads(keep=name)
+    if _is_signed_for(target, update):
+        return target  # all here since the last time, when it was put off
+    # A name of its own: one that was cancelled can still be waiting for the server.
+    partial = target.with_suffix(f".{threading.get_ident()}.part")
     digest = hashlib.sha256()
     done = 0
     try:
@@ -254,24 +314,35 @@ def download(
             with open(partial, "wb") as out:
                 for chunk in response.iter_content(chunk_size=256 * 1024):
                     if cancelled is not None and cancelled.is_set():
-                        raise UpdateError("the update was cancelled")
+                        raise Cancelled("The update was cancelled.")
                     if not chunk:
                         continue
                     done += len(chunk)
                     if done > update.size:
-                        raise UpdateError("the download is larger than the signed update")
+                        _log.warning("the update is larger than what was signed")
+                        raise UpdateError(DAMAGED)
                     digest.update(chunk)
                     out.write(chunk)
                     on_progress(done, update.size)
     except requests.RequestException as exc:
         partial.unlink(missing_ok=True)
-        raise UpdateError("the download failed; check your connection and try again") from exc
+        raise UpdateError(
+            "The download broke off. Check your internet connection and try again."
+        ) from exc
+    except OSError as exc:
+        partial.unlink(missing_ok=True)
+        if exc.errno != errno.ENOSPC:
+            raise
+        raise UpdateError(
+            "There isn't enough room on the disk for the update. Free some space and try again."
+        ) from exc
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
     if done != update.size or digest.hexdigest() != update.sha256:
+        _log.warning("the update has %s bytes, %s", done, digest.hexdigest())
         partial.unlink(missing_ok=True)
-        raise UpdateError("the download doesn't match the signed update, so it was discarded")
+        raise UpdateError(DAMAGED)
     os.replace(partial, target)
     return target
 
@@ -311,7 +382,10 @@ def launch_installer(installer: Path) -> None:
         code = started.wait(INSTALLER_LOOK)
     except subprocess.TimeoutExpired:
         return
-    raise UpdateError(f"the installer ended right after it started (code {code})")
+    _log.warning("the installer ended right after it started, with code %s", code)
+    raise UpdateError(
+        "Something stopped the installer right after it started. That may be your virus scanner."
+    )
 
 
 def launch_install(downloaded: Path, update: Update) -> None:
@@ -365,7 +439,7 @@ def prepare_mac_bundle(archive: Path, update: Update, executable: str | None = N
     Returns the new Cagentic.app, ready to swap in."""
     bundle = mac_bundle(executable)
     if bundle is None:
-        raise UpdateError("this isn't an installed Mac app, so it can't update itself")
+        raise UpdateError("This isn't an installed Mac app, so it can't update itself.")
     staging = bundle.parent / f".Cagentic-update-{update.version}"
     subprocess.run(["rm", "-rf", str(staging)], check=False)
     try:
@@ -377,14 +451,15 @@ def prepare_mac_bundle(archive: Path, update: Update, executable: str | None = N
         )
     except (OSError, subprocess.SubprocessError) as exc:
         subprocess.run(["rm", "-rf", str(staging)], check=False)
-        raise UpdateError("the update couldn't be unpacked") from exc
+        raise UpdateError("The update couldn't be unpacked. Try again.") from exc
     new_app = staging / "Cagentic.app"
     if (
         bundle_version(new_app) != update.version
         or not (new_app / "Contents" / "MacOS" / "Cagentic").is_file()
     ):
+        _log.warning("the unpacked app isn't version %s", update.version)
         subprocess.run(["rm", "-rf", str(staging)], check=False)
-        raise UpdateError("the update isn't the version that was signed, so it was discarded")
+        raise UpdateError(DAMAGED)
     archive.unlink(missing_ok=True)
     return new_app
 
@@ -530,8 +605,6 @@ def enter_cli_session(
         return
     if sys.platform != "win32":
         return
-    import time
-
     pause = sleep or time.sleep
     if _mutex_exists(SETUP_MUTEX):
         print("Cagentic is installing an update; starting as soon as it finishes…", file=sys.stderr)
@@ -554,7 +627,8 @@ class UpdateManager:
     """Owns the update state the window shows, and the background check every six hours.
 
     `on_change` is called with a plain dict whenever the state changes — the desktop shell
-    forwards it to the page, which draws the "Update and restart" card from it.
+    forwards it to the page, which draws the "Update and restart" card from it. `later` is what
+    "Remind me later" was said to and until when; `on_later` keeps that for the next start.
     """
 
     def __init__(
@@ -564,102 +638,165 @@ class UpdateManager:
         checker: Callable[[], Update | None] = default_check,
         cli_running: Callable[[], bool] = cli_sessions_running,
         at_work: Callable[[], str] = lambda: "",
+        later: object = None,
+        on_later: Callable[[dict], None] = lambda later: None,
     ) -> None:
         self._on_change = on_change
         self._on_restart = on_restart
         self._checker = checker
         self._cli_running = cli_running
         self._at_work = at_work  # what a restart would cut off: "download", "reply" or nothing
-        self._now = threading.Event()  # the person doesn't want to wait for that
+        self._later: dict = later if isinstance(later, dict) else {}
+        self._on_later = on_later
         self._lock = threading.Lock()
         self._state: dict = {"step": "idle", "current": __version__}
         self._update: Update | None = None
-        self._dismissed: str | None = None
         self._stop = threading.Event()
-        self._busy = False
+        self._checking = False
+        self._asked = False  # somebody waits for the answer of the check that is running
+        self._installing: threading.Event | None = None  # set once the person cancels it
+        self._hurry = False  # the person doesn't want to wait for what a restart cuts off
+        self._look_again = threading.Event()  # one of the last three has changed
 
     @property
     def state(self) -> dict:
         with self._lock:
             return dict(self._state)
 
-    def _set(self, **state: object) -> None:
+    def _set(self, *, unless: threading.Event | None = None, **state: object) -> bool:
+        """Say where the update stands. False when *unless* is set, and nothing was said."""
+        state = {"current": __version__, "can_install": can_install(), **state}
         with self._lock:
-            self._state = {"current": __version__, "can_install": can_install(), **state}
-            snapshot = dict(self._state)
+            if unless is not None and unless.is_set():
+                return False
+            if state == self._state:
+                return True  # drawing the same card again would take the focus off its button
+            self._state = state
         try:
-            self._on_change(snapshot)
+            self._on_change(dict(state))
         except Exception:
             _log.debug("update state listener failed", exc_info=True)
+        return True
 
-    def start(self, first_delay: float = 20.0) -> None:
-        """Check soon after launch (once the window has settled), then every six hours."""
+    def _offer(self, update: Update, later: bool = False) -> None:
+        """*later* leaves the card away. Settings go on saying what there is."""
+        self._set(
+            step="available",
+            version=update.version,
+            notes=update.notes,
+            release_page=update.release_page,
+            later=later,
+        )
+
+    def start(self, first_delay: float = 20.0, look: float = 60.0) -> None:
+        """Check soon after launch (once the window has settled), then every six hours.
+
+        By the clock on the wall, looked at every minute: Windows doesn't count the time it
+        sleeps, so on a laptop six hours of waiting were days.
+        """
 
         def loop() -> None:
             if self._stop.wait(first_delay):
                 return
-            while not self._stop.is_set():
-                self.check_now(quiet=True)
-                if self._stop.wait(CHECK_EVERY_SECONDS):
+            if self._installing is None:
+                tidy_downloads()
+            due = 0.0
+            while True:
+                # A clock that was set back would put the next check off for as long.
+                if not 0 < due - time.time() <= CHECK_EVERY_SECONDS:
+                    answered = self.check_now(quiet=True)
+                    due = time.time() + (CHECK_EVERY_SECONDS if answered else TRY_AGAIN_SECONDS)
+                if self._stop.wait(look):
                     return
 
         threading.Thread(target=loop, name="cagentic-updates", daemon=True).start()
 
     def stop(self) -> None:
         self._stop.set()
-        self._now.set()  # an update that waits looks at this one
+        self._look_again.set()
 
-    def check_now(self, quiet: bool = False) -> None:
-        """Look for an update. A quiet (background) check that fails stays silent: offline isn't news."""
+    def check_now(self, quiet: bool = False) -> bool:
+        """Look for an update. False when nobody could be asked.
+
+        A quiet (background) check that fails changes nothing: offline isn't news. Somebody who
+        asks while a quiet one is running gets to see its answer.
+        """
+        if self._installing is not None:
+            return True
+        if not quiet:
+            self._set(step="checking")
         with self._lock:
-            if self._busy:
-                return
-            self._busy = True
+            if self._checking:
+                self._asked = self._asked or not quiet
+                return True
+            self._checking, self._asked = True, not quiet
+        update, problem = None, ""
         try:
-            if not quiet:
-                self._set(step="checking")
-            try:
-                update = self._checker()
-            except UpdateError as exc:
-                _log.info("update check failed: %s", exc)
-                self._set(step="idle") if quiet else self._set(step="error", message=str(exc))
-                return
-            except Exception:
-                _log.warning("update check crashed", exc_info=True)
-                self._set(step="idle") if quiet else self._set(
-                    step="error", message="the update check failed"
-                )
-                return
-            self._update = update
-            if update is None:
-                self._set(step="idle") if quiet else self._set(step="current")
-            elif quiet and self._dismissed == update.version:
-                self._set(step="idle")  # "Later" holds until the next version, or a manual check
-            else:
-                self._set(
-                    step="available",
-                    version=update.version,
-                    notes=update.notes,
-                    release_page=update.release_page,
-                )
-        finally:
-            with self._lock:
-                self._busy = False
+            update = self._checker()
+        except UpdateError as exc:
+            _log.info("update check failed: %s", exc)
+            problem = str(exc)
+        except Exception:
+            _log.warning("update check crashed", exc_info=True)
+            problem = "Something went wrong while checking. The log has the details."
+        with self._lock:
+            asked, self._asked, self._checking = self._asked, False, False
+            if self._installing is not None:  # the click came while this was on its way
+                return not problem
+        if problem:
+            if asked:
+                self._set(step="error", doing="check", message=problem)
+            return False
+        self._update = update
+        if update is not None:
+            self._offer(update, later=not asked and self._put_off(update))
+        else:
+            self._set(step="current" if asked else "idle")
+        return True
+
+    def _put_off(self, update: Update) -> bool:
+        """Whether "Remind me later" still holds. It was said to one version, for some days."""
+        try:
+            left = float(self._later["until"]) - time.time()
+            return self._later["version"] == update.version and 0 < left <= LATER_SECONDS
+        except (KeyError, TypeError, ValueError):
+            return False
 
     def dismiss(self) -> None:
-        if self._update is not None:
-            self._dismissed = self._update.version
-        self._set(step="idle")
+        """The card is closed."""
+        update, state = self._update, self.state
+        if self._installing is not None:
+            return
+        if update is None:
+            self._set(step="idle")
+            return
+        if state["step"] == "available" or state.get("doing") == "install":
+            self._later = {"version": update.version, "until": time.time() + LATER_SECONDS}
+            self._on_later(self._later)
+        self._offer(update, later=self._put_off(update))
+
+    def do_not_wait(self) -> None:
+        """Restart although that throws a download away. A terminal session it still waits for."""
+        self._hurry = True
+        self._look_again.set()
+
+    def cancel(self) -> None:
+        """Not now after all, while the update is downloaded or waits: back to the offer."""
+        update = self._update
+        with self._lock:
+            if self._installing is None or self._state["step"] == "restarting" or update is None:
+                return
+            # Its thread may be waiting for a server that says nothing. Nothing waits for that.
+            self._installing.set()
+            self._installing = None
+        self._look_again.set()
+        self._offer(update)
 
     def _waits_for(self) -> str:
         """What holds the installer off right now: "terminal", "download", "reply" or nothing."""
         if self._cli_running():
             return "terminal"
-        return "" if self._now.is_set() else self._at_work()
-
-    def do_not_wait(self) -> None:
-        """Restart although that throws a download away. A terminal session it still waits for."""
-        self._now.set()
+        return "" if self._hurry else self._at_work()
 
     def install(self) -> None:
         """Download, verify and run the installer, then quit so it can replace the app.
@@ -673,51 +810,64 @@ class UpdateManager:
         if update is None or not can_install():
             return
         if os.environ.get(FAKE_ENV):
-            self._set(step="error", message=f"that was a pretend update ({FAKE_ENV} is set)")
+            message = f"This is a pretend update ({FAKE_ENV} is set)."
+            self._set(step="error", doing="install", version=update.version, message=message)
             return
+        cancelled = threading.Event()
         with self._lock:
-            if self._busy:
+            if self._installing is not None:
                 return
-            self._busy = True
+            self._installing = cancelled
+            self._hurry = False
+
+        def show(**state: object) -> bool:
+            return self._set(unless=cancelled, version=update.version, **state)
+
+        def progress(done: int, total: int) -> None:
+            pct = int(done * 100 / total) if total else 0
+            if pct != last[0]:
+                last[0] = pct
+                show(step="downloading", done=done, total=total)
+
+        def wait_for_the_moment() -> bool:
+            """Hold the verified installer, not the download, until nothing is cut off by it: the
+            person sees that the update is ready, and it goes in the moment their last terminal
+            session ends."""
+            while True:
+                self._look_again.clear()
+                if self._stop.is_set() or cancelled.is_set():
+                    return False
+                if not (reason := self._waits_for()):
+                    return True
+                show(step="waiting", reason=reason)
+                self._look_again.wait(WAIT_FOR_CLI_SECONDS)
 
         def run() -> None:
-            last = [-1]
-            self._now.clear()
-
-            def progress(done: int, total: int) -> None:
-                pct = int(done * 100 / total) if total else 0
-                if pct != last[0]:
-                    last[0] = pct
-                    self._set(step="downloading", version=update.version, done=done, total=total)
-
+            problem = ""
             try:
-                self._set(step="downloading", version=update.version, done=0, total=update.size)
-                installer = download(update, progress)
-                # The verified installer waits here, not the download: the person sees the
-                # update is ready, and it goes in the moment their last terminal session ends.
-                waiting = ""
-                while reason := self._waits_for():
-                    if reason != waiting:
-                        waiting = reason
-                        self._set(step="waiting", version=update.version, reason=reason)
-                    (self._stop if self._now.is_set() else self._now).wait(WAIT_FOR_CLI_SECONDS)
-                    if self._stop.is_set():
-                        return
-                self._set(step="restarting", version=update.version)
+                show(step="downloading", done=0, total=update.size)
+                installer = download(update, progress, cancelled)
+                if not (wait_for_the_moment() and show(step="restarting")):
+                    return
                 launch_install(installer, update)
-            except UpdateError as exc:
-                self._set(step="error", message=str(exc))
+            except Cancelled:
                 return
+            except UpdateError as exc:
+                _log.warning("update install failed: %s", exc)
+                problem = str(exc)
             except Exception:
                 _log.warning("update install failed", exc_info=True)
-                self._set(step="error", message="the update couldn't be installed")
+                problem = "The update couldn't be installed. The log has the details."
+            if not problem:
+                _log.info("update %s handed off; quitting for it", update.version)
+                self._on_restart()
                 return
-            finally:
-                with self._lock:
-                    self._busy = False
-            _log.info("update %s handed off; quitting so it can replace the app", update.version)
-            self._on_restart()
+            with self._lock:
+                if self._installing is cancelled:
+                    self._installing = None
+            show(step="error", doing="install", message=problem)
 
+        last = [-1]
         threading.Thread(target=run, name="cagentic-update-install", daemon=True).start()
 
 
