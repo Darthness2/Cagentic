@@ -674,6 +674,28 @@ def test_quitting_can_free_what_this_run_loaded_and_nothing_else(monkeypatch) ->
     assert ollama_client.models_asked_for() == asked[1:]
 
 
+@pytest.mark.parametrize(
+    ("keep", "stays"), [("30m", False), (0, False), ("-0s", False), (-1, True), ("-1m", True)]
+)
+def test_kept_until_ollama_quits_is_not_freed_when_cagentic_does(monkeypatch, keep, stays) -> None:
+    # That is what the choice in Tuning is called, and every quit freed the model all the same: a
+    # 36 GB one was loaded from the disk again at each start.
+    monkeypatch.setattr(ollama_client, "_LAST_ASKED", {})
+    monkeypatch.setattr(requests, "post", lambda url, **kw: _Answer(200))
+    client = OllamaClient("http://h:1", keep_alive=keep)
+    client.short_answer("m", "name this")
+    assert ollama_client.models_asked_for() == ([] if stays else [("http://h:1", "m")])
+    client.keep_alive = "5m"  # chosen later: the next message asks for that
+    client.short_answer("m", "name this")
+    assert ollama_client.models_asked_for() == [("http://h:1", "m")]
+    client.keep_alive = -1
+    client.short_answer("m", "name this")
+    client.unload("m")
+    client.keep_alive = "5m"
+    client.short_answer("m", "name this")
+    assert ollama_client.models_asked_for() == [("http://h:1", "m")]
+
+
 def test_every_way_to_write_a_name_is_the_same_model() -> None:
     key = model_memory.model_key
     assert len({key(n) for n in ("qwen3", "Qwen3:latest", "library/qwen3")}) == 1
@@ -841,7 +863,7 @@ def test_other_stays_are_sent_as_they_are(keep) -> None:
     assert _kept(keep) == (keep, [])
 
 
-@pytest.mark.parametrize("keep", ["300", "1d", "soon", ""])
+@pytest.mark.parametrize("keep", ["300", "1d", "soon", "", " 5m"])
 def test_a_stay_ollama_cannot_read_does_not_fail_every_message(keep) -> None:
     # Only a hand-written config.json can hold one; Settings shows the default for it.
     assert _kept(keep) == ("30m", [])

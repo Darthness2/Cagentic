@@ -19,7 +19,7 @@ import requests
 
 from . import hang_up, loopback
 from .hang_up import Call
-from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, problem
+from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, never_frees, problem
 
 _log = logging.getLogger(__name__)
 loopback.install()
@@ -35,6 +35,7 @@ _FACTS: dict[tuple[str, str], dict[str, Any]] = {}
 # it. Long enough for a slow tool or a question to the person between two of them.
 BRIEF_STAY = "5m"
 _BRIEFLY_USED: set[tuple[str, str]] = set()  # (server, model) still to be freed that way
+_STAYING: set[tuple[str, str]] = set()  # those last asked for to stay until Ollama quits
 
 
 def model_key(name: str) -> str:
@@ -47,9 +48,10 @@ def model_key(name: str) -> str:
 def models_asked_for() -> list[tuple[str, str]]:
     """(server, model) of every model this run had Ollama load and hasn't freed since.
 
-    Quitting frees these and no others: whatever else is in memory, another program put there.
+    Quitting frees these and no others: whatever else is in memory, another program put there,
+    or it is to stay "until Ollama quits".
     """
-    return list(_LAST_ASKED)
+    return [used for used in list(_LAST_ASKED) if used not in _STAYING]
 
 
 def used_briefly(host: str) -> list[str]:
@@ -768,10 +770,12 @@ class OllamaClient:
             opts.setdefault("num_predict", self.num_predict)
         if payload.get("keep_alive") == _PASSING:
             return
-        asked = payload.get("options") or {}
-        _LAST_ASKED[self.host, model_key(str(payload.get("model")))] = {
-            name: asked[name] for name in MEMORY_OPTIONS if name in asked
-        }
+        asked, used = (
+            payload.get("options") or {},
+            (self.host, model_key(str(payload.get("model")))),
+        )
+        _LAST_ASKED[used] = {name: asked[name] for name in MEMORY_OPTIONS if name in asked}
+        (_STAYING.add if never_frees(payload.get("keep_alive")) else _STAYING.discard)(used)
 
     def _fit_to_model(self, payload: dict) -> None:
         """Leave out what the model can't take: Ollama refuses the whole message over it."""
