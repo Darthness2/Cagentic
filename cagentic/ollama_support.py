@@ -7,8 +7,9 @@ Dec 2026, waited for 7.7 GB of NVIDIA's Dory2.0 to be told "unknown model archit
 Ollama has no list to ask for, and one kept here would be wrong after its next update. So
 it is asked by trying: a file of some fifty bytes that holds nothing but the architecture's
 name. llama.cpp reads the name first, so it says either that it doesn't know it, or, when it
-does, that the rest is missing. That takes about a third of a second, on the processor, and
-leaves models in memory alone. The answer is remembered until Ollama's version changes.
+does, that the rest is missing. That takes about a third of a second, on the processor, and is
+left for later where it would cost a model in memory its place. The answer is remembered until
+Ollama's version changes.
 
 The other thing that can be new is how a file packs its numbers ("PTQ1_0"). Files say that in
 their name, so Ollama is shown one tensor packed that way and says at once if it can't read it.
@@ -25,6 +26,7 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import re
 import struct
 import threading
@@ -108,12 +110,37 @@ def _test_model(client: Any, data: bytes) -> Iterator[str]:
             _log.debug("the test model could not be deleted", exc_info=True)
 
 
+# So many models Ollama keeps in memory, for each graphics card, unless it was told otherwise.
+_HOLDS = 3
+
+
+def _pushes_out(client: Any) -> bool:
+    """Whether loading anything, however small, could cost a model that is in memory its place.
+
+    Ollama makes room before it looks at the file. Told to keep one model, as many do whose model
+    is as big as their computer, it freed that one for the test file (0.40.25), and what had taken
+    minutes to load was gone because somebody looked at a repository.
+    """
+    from .desktop import _is_a_service, _is_local_host
+
+    inside = len(client.loaded_models(strict=True, timeout=3))
+    # A service, or another computer, has settings of its own that can't be seen from here.
+    if _is_a_service(client.host) or not _is_local_host(client.host):
+        return inside > 0
+    told = os.environ.get("OLLAMA_MAX_LOADED_MODELS", "").strip()
+    return inside >= (int(told) if told.isdigit() and int(told) else _HOLDS)
+
+
 def _probe(client: Any, architecture: str) -> bool | None:
+    if _pushes_out(client):
+        return None
     with _test_model(client, _header(architecture)) as refusal:
         if refusal:
             return None
         answer = client.load_error(PROBE_MODEL, {"num_gpu": 0, "num_ctx": 256}).lower()
-    if re.search(r"(unknown|unsupported) (model )?architecture", answer):
+    # The app and a terminal can ask at the same moment, and then one hears about the other's.
+    no = re.search(r"(?:unknown|unsupported) (?:model )?architecture(?:: *'([^']*)')?", answer)
+    if no and no[1] in (None, architecture.lower()):
         return False
     # Only an answer that proves it got past the name counts as a yes.
     return True if f"{architecture.lower()}." in answer or "hyperparameters" in answer else None
