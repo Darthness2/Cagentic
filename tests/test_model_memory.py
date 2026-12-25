@@ -13,6 +13,7 @@ import socket
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -183,6 +184,66 @@ def test_hanging_up_ends_a_request_on_both_sides(monkeypatch, shutting_ends_the_
     with pytest.raises(TimeoutError):
         server.accept()
     server.close()
+
+
+def test_helpers_side_by_side_are_all_asked_again_after_making_way() -> None:
+    # They share one call. It remembered in one place for all of them that they had made way: the
+    # first one back took that away, and the others failed with a lost connection.
+    errand = hang_up.Errand("m", busy=lambda: False)
+    made_way, first_is_back, answered = threading.Event(), threading.Event(), []
+
+    def helper(name: str, cut: threading.Event) -> None:
+        tries: list[None] = []
+
+        def ask() -> SimpleNamespace:
+            tries.append(None)
+            if len(tries) == 1:
+                assert cut.wait(5)
+                raise requests.ConnectionError("the socket was shut down")
+            first_is_back.set()
+            return SimpleNamespace(content=b"")
+
+        errand._when_free(ask)
+        answered.append(name)
+
+    helpers = [
+        threading.Thread(target=helper, args=("quick", made_way), daemon=True),
+        threading.Thread(target=helper, args=("slow", first_is_back), daemon=True),
+    ]
+    for thread in helpers:
+        thread.start()
+    time.sleep(0.05)
+    errand.make_way()
+    made_way.set()
+    for thread in helpers:
+        thread.join(5)
+    assert answered == ["quick", "slow"]
+
+
+def test_a_connection_begun_before_making_way_is_ended_and_no_other() -> None:
+    errand = hang_up.Errand("m", busy=lambda: False)
+    ends = [socket.socketpair() for _ in range(3)]
+    try:
+
+        def ask(ours: socket.socket, way: bool) -> SimpleNamespace:
+            if way:  # a message comes in while this one is still connecting
+                errand.make_way()
+            errand.connected(ours)
+            if not errand.holds(ours):
+                raise requests.ConnectionError("the socket was shut down")
+            return SimpleNamespace(content=b"")
+
+        tries = iter([(ends[0][0], True), (ends[1][0], False)])
+        errand._when_free(lambda: ask(*next(tries)))
+        assert ends[0][1].recv(1) == b""  # Ollama sees that nobody waits for this one any more
+        assert errand.holds(ends[1][0]) and not errand.holds(ends[0][0])
+        ends[1][1].setblocking(False)
+        with pytest.raises(BlockingIOError):
+            ends[1][1].recv(1)
+    finally:
+        for pair in ends:
+            for end in pair:
+                end.close()
 
 
 def test_a_failed_load_says_why_and_can_be_retried() -> None:

@@ -518,8 +518,10 @@ def _as_soon_as_it_is_in(gw, monkeypatch, act) -> None:
     look, done = gw._in_memory, []
 
     def looks(spec: str):
-        if not done and look(spec)[0].get("state") == "loaded":
-            done.append(act())
+        found = look(spec)
+        if done or found[0].get("state") != "loaded":
+            return found
+        done.append(act())
         return look(spec)
 
     monkeypatch.setattr(gw, "_in_memory", looks)
