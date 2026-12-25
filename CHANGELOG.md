@@ -36,8 +36,13 @@ publishes a release.
 
 - **A reply says what it did,** "Read 2 files, ran a command", and what it is doing, "Running a
   command…". It said "Used 3 tools", and you had to open that to learn which.
-- **A step says what it was about and what came of it, once:** "Read file notes.md, 5 lines". A
-  long path shows its end, and a command that ended in an error no longer gets a tick.
+- **A step says what it was about and what came of it, once:** "Read notes.md · 5 lines", "Couldn't
+  read plan.md · It isn't there". A command that ended in an error no longer gets a tick, and a
+  step you said no to isn't told as if it had happened.
+- **Every step opens to what came of it:** what a command printed, the lines that changed in a file,
+  what was found, the text of a page. All you could see before was one line, cut off.
+- **A file the model wrote stands at the end of the reply,** with Open and Show in folder. Open is
+  there for documents, pictures and web pages, never for something that would run.
 - **Approving a change shows the text that changes,** not a patch's technical lines, and "Always
   allow" says what it covers: "Always allow writing any file".
 - The time under a reply leaves out the minutes it waited for your answer.
@@ -52,6 +57,18 @@ publishes a release.
   next message, with Undo. It used to be on screen for a blink.
 - A plan you approved, or didn't, stays in the chat, also after you open it again.
 - A question from the model takes an answer in your own words first, and has a Skip button.
+
+### Reminders
+
+- **"Tomorrow at 9am" is understood,** and so are "friday 14:00", "in half an hour", "2 January at
+  noon" and many more. Only "tomorrow" alone was. Anything else was saved without its time, so it
+  never rang, and nothing told you.
+- A time that can't be read, or that is over, is no longer saved at all: the model hears why and
+  tries again, and the step says "Set a reminder call mum · tomorrow at 9:00".
+- **A reminder rings with its own words.** The notification said "1 overdue deadline" in the second
+  it was due, and with an older one still open the new one wasn't even named. One you leave open
+  comes back once a day in the morning. It came at midnight.
+- Calendar events take the same times, and an end like "16:00" or "2 hours".
 
 ### Reading a reply
 

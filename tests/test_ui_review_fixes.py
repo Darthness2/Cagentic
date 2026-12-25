@@ -473,7 +473,8 @@ def test_a_saved_memory_shows_in_the_reply_with_a_way_to_the_list() -> None:
     chip = _function("memoryChipOf")
     assert "Memory updated" in chip and "Skill saved" in chip
     assert "memoryChipOf" in _function("finishToolRow")
-    assert "openSettings('personalization',{focus:'#stMemTitle'})" in _function("finishToolRow")
+    assert "memoryView(" in _function("finishToolRow")
+    assert "openSettings('personalization',{focus:'#stMemTitle'})" in _function("memoryView")
 
 
 def test_memory_motion_follows_the_in_app_reduce_motion_setting() -> None:

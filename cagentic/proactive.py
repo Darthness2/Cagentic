@@ -14,7 +14,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable
 
-from . import inbox, integrations, personal_os, routines, storage
+from . import inbox, integrations, personal_os, reminders, routines, storage
+from .when import say_when
 
 _log = logging.getLogger(__name__)
 _NS = "os_notifications"
@@ -153,6 +154,40 @@ def _fingerprint(insight: dict, now: float) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
+_RINGS = "reminder_rings"
+_AGAIN_FROM = 9  # o'clock
+
+
+def _due_reminders(now: float) -> list[tuple[str, str]]:
+    """What to say about reminders whose time has come, each as a title and a line under it.
+
+    A reminder rings once, with its own words. It used to be "1 overdue deadline" in the second it
+    was due, and next to an older one that was still open it wasn't even named. One that stays open
+    comes back once a day, in the morning: the day began at midnight, and so did the notification.
+    """
+    today, waiting = time.strftime("%Y-%m-%d", time.localtime(now)), reminders.due(now)
+    rang = {r.id: storage.get(_RINGS, r.id) or {} for r in waiting}
+    fresh = [r for r in waiting if rang[r.id].get("due_at") != r.due_at]
+    again = [
+        r
+        for r in waiting
+        if r not in fresh
+        and rang[r.id].get("day") != today
+        and time.localtime(now).tm_hour >= _AGAIN_FROM
+    ]
+    said = [(r.text, f"Your Cagentic reminder for {say_when(r.due_at or 0, now)}") for r in fresh]
+    if len(fresh) > 3:  # The computer was off for a while.
+        said = [(f"{len(fresh)} reminders are due", reminders.names(fresh))]
+    if len(again) == 1:
+        since = say_when(again[0].due_at or 0, now)
+        said.append((again[0].text, f"This Cagentic reminder is still open, since {since}"))
+    elif again:
+        said.append((f"{len(again)} reminders are still open", reminders.names(again)))
+    for r in fresh + again:
+        storage.put(_RINGS, r.id, {"due_at": r.due_at, "day": today}, now)
+    return said
+
+
 def scan(
     config: dict | None = None,
     *,
@@ -168,8 +203,20 @@ def scan(
         if isinstance(item, dict) and item.get("fingerprint")
     }
     created: list[dict] = []
+    for title, body in _due_reminders(now):
+        item = create_notification(
+            title,
+            body,
+            severity="urgent",
+            action_prompt=f"Help me with this reminder: {title}",
+            expires_at=now + 2 * 86400,
+            now=now,
+        )
+        if item:
+            created.append(item)
     for insight in briefing.get("insights") or []:
-        if insight.get("severity") not in ("urgent", "attention"):
+        # The reminders have rung already, one by one.
+        if insight.get("severity") not in ("urgent", "attention") or insight["id"] == "overdue":
             continue
         fingerprint = _fingerprint(insight, now)
         if fingerprint in known:
@@ -393,5 +440,11 @@ class ProactiveMonitor:
                 self.tick()
             except Exception:
                 _log.warning("proactive monitor tick failed", exc_info=True)
-            if self._stop.wait(self.interval):
+            if self._stop.wait(self._until_next()):
                 break
+
+    def _until_next(self) -> float:
+        """Seconds until the next look: the interval, or less when a reminder is due before."""
+        now = time.time()
+        due = [r.due_at - now for r in reminders.list_all() if r.due_at and r.due_at > now]
+        return max(1.0, min([float(self.interval), *due]))

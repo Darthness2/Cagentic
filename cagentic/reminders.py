@@ -18,7 +18,8 @@ from pathlib import Path
 
 from . import storage
 from .config import config_dir
-from .fmt import fmt_duration, status_mark
+from .fmt import status_mark
+from .when import say_when
 
 
 def _path() -> Path:
@@ -46,13 +47,9 @@ class Reminder:
         mark = status_mark(self.status)
         when = ""
         if self.due_at:
-            d = self.due_at - time.time()
-            if d < 0:
-                when = f"  (overdue {fmt_duration(-d)})"
-            elif d < 86400 * 2:
-                when = f"  (in {fmt_duration(d)})"
-            else:
-                when = f"  (due {time.strftime('%a %b %d', time.localtime(self.due_at))})"
+            # The time itself, not "in 9h": whoever set it has to see if it was understood.
+            over = "was due " if self.due_at < time.time() else ""
+            when = f"  ({over}{say_when(self.due_at)})"
         tags = f"  [{','.join(self.tags)}]" if self.tags else ""
         return f"  [{mark}] {self.id}  {self.text}{tags}{when}"
 
@@ -150,6 +147,21 @@ def delete(rid: str) -> bool:
     return True
 
 
+def names(rems: list[Reminder], at_most: int = 5) -> str:
+    """ "call mum, renew passport and 3 more"."""
+    said = ", ".join(r.text for r in rems[:at_most])
+    return said + (f" and {len(rems) - at_most} more" if len(rems) > at_most else "")
+
+
+def due(now: float) -> list[Reminder]:
+    """The ones whose time has come and that nobody has dealt with, the oldest first."""
+    return [
+        r
+        for r in list_all()
+        if r.status in ("pending", "snoozed") and r.due_at is not None and r.due_at <= now
+    ]
+
+
 def list_all(*, status: str | None = None, include_done: bool = False) -> list[Reminder]:
     rems = _load_all()
     if status:
@@ -165,45 +177,3 @@ def list_all(*, status: str | None = None, include_done: bool = False) -> list[R
 
     rems.sort(key=_key)
     return rems
-
-
-def parse_when(text: str) -> float | None:
-    """Crude due-time parser. Returns a unix timestamp or None.
-
-    Handles: 'in 10m', 'in 2h', 'in 3 days', 'tomorrow', 'tonight',
-    'YYYY-MM-DD', 'YYYY-MM-DD HH:MM'.
-    """
-    if not text:
-        return None
-    s = text.strip().lower()
-    now = time.time()
-    if s in ("tomorrow",):
-        # 9am tomorrow
-        t = time.localtime(now + 86400)
-        return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 9, 0, 0, 0, 0, -1))
-    if s in ("tonight",):
-        t = time.localtime(now)
-        return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 20, 0, 0, 0, 0, -1))
-    # 'in N <unit>'
-    import re as _re
-
-    # The short-form unit char needs a trailing word boundary so "in 5 months"
-    # doesn't match as 5 minutes (m), "in 5 decades" as 5 days (d), etc.
-    # match() doesn't anchor the end, so without \b the first letter of any
-    # unit word starting with s/m/h/d is accepted.
-    m = _re.match(r"in\s+(\d+)\s*([smhd])\b", s) or _re.match(
-        r"in\s+(\d+)\s+(seconds?|minutes?|hours?|days?)\b", s
-    )
-    if m:
-        n = int(m.group(1))
-        unit = m.group(2)[0]
-        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(unit, 0)
-        if mult:
-            return now + n * mult
-    # ISO dates
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return time.mktime(time.strptime(s, fmt))
-        except ValueError:
-            continue
-    return None

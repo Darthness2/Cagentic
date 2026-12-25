@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Any
 
 from . import reminders, storage
+from .when import parse_when
 
 GOAL_STATUSES = {"active", "paused", "completed", "cancelled"}
 EVENT_STATUSES = {"confirmed", "tentative", "cancelled"}
@@ -41,7 +42,26 @@ def parse_timestamp(value: Any) -> float | None:
     try:
         return datetime.fromisoformat(normalized).timestamp()
     except ValueError:
-        return reminders.parse_when(raw)
+        return parse_when(raw)
+
+
+def _event_time(value: Any, which: str) -> float | None:
+    at = parse_timestamp(value)
+    if at is None and value not in (None, ""):
+        raise ValueError(
+            f"can't read the {which} time {str(value)!r}. Write it like 'friday at 15:00' or "
+            "YYYY-MM-DD HH:MM"
+        )
+    return at
+
+
+def _end_after(start: float | None, value: Any) -> float | None:
+    """When an event ends. "16:00" and "2 hours" count from its start: read from now on, an
+    event tomorrow at 15:00 ended today at 16:00 and was refused."""
+    end = _event_time(value, "end")
+    if start is not None and end is not None and end <= start and isinstance(value, str):
+        return parse_when(value, start) or end
+    return end
 
 
 def _match(namespace: str, item_id: str) -> dict | None:
@@ -185,8 +205,8 @@ def create_event(
     color: str = "#858585",
 ) -> dict:
     clean_title = str(title or "").strip()
-    start = parse_timestamp(start_at)
-    end = parse_timestamp(end_at)
+    start = _event_time(start_at, "start")
+    end = _end_after(start, end_at)
     if not clean_title:
         raise ValueError("event title is required")
     if start is None:
@@ -268,12 +288,12 @@ def update_event(event_id: str, **changes: Any) -> dict | None:
                 raise ValueError("event title is required")
             current[field_name] = value
     if "start_at" in changes:
-        start = parse_timestamp(changes["start_at"])
+        start = _event_time(changes["start_at"], "start")
         if start is None:
             raise ValueError("event start time is required")
         current["start_at"] = start
     if "end_at" in changes:
-        current["end_at"] = parse_timestamp(changes["end_at"])
+        current["end_at"] = _end_after(float(current["start_at"]), changes["end_at"])
     if "all_day" in changes:
         current["all_day"] = bool(changes["all_day"])
     if "status" in changes:
@@ -368,16 +388,16 @@ def briefing(
     deadline_items = [r.to_dict() for r in pending_reminders]
     insights: list[dict] = []
 
-    overdue = [r for r in pending_reminders if r.due_at is not None and r.due_at < now]
+    overdue = reminders.due(now)
     if overdue:
         insights.append(
             {
                 "id": "overdue",
                 "severity": "urgent",
-                "title": f"{len(overdue)} overdue deadline{'s' if len(overdue) != 1 else ''}",
-                "body": overdue[0].text,
-                "action": "Review deadlines",
-                "action_prompt": "Help me triage my overdue deadlines and make a realistic plan.",
+                "title": f"{len(overdue)} reminder{'s are' if len(overdue) != 1 else ' is'} overdue",
+                "body": reminders.names(overdue),
+                "action": "Review reminders",
+                "action_prompt": "Help me triage my overdue reminders and make a realistic plan.",
             }
         )
 

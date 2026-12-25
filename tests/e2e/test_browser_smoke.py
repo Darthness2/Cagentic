@@ -204,7 +204,7 @@ def test_a_finished_tool_reads_used_with_its_plain_name(page):
     pg, errors = page
     send(pg, "please read the notes")
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
-    pg.wait_for_selector(".tool-summary:text-is('Read a file')", timeout=5000)
+    pg.wait_for_selector(".tool-summary .tname:text-is('Read')", timeout=5000)
     names = pg.eval_on_selector_all(".tool-row .tname", "els => els.map(e => e.textContent)")
     assert names and "read_file" not in names
     assert errors == []
@@ -236,7 +236,7 @@ def test_reasoning_and_tools_fold_into_the_reply_they_belong_to(page):
     assert "Check the folder first." in row.query_selector(".think-body").text_content()
     assert "<think" not in row.inner_text()
     assert "list_dir" not in row.query_selector(".tname").text_content()
-    assert row.query_selector(".tool-summary").text_content() == "Looked in a folder"
+    assert row.query_selector(".tool-summary").text_content().startswith("Looked in ")
     assert errors == []
 
 

@@ -191,7 +191,7 @@ function highlight(escaped, lang){
 // ---- MARKDOWN ---------------------------------------------------------------
 function _codeBlockHTML(lang, code){
   const clean=code.replace(/\n$/,'');
-  const label=esc((lang||'text').toLowerCase());
+  const label=esc((lang||'').toLowerCase());
   // data-raw carries the *unhighlighted* source so COPY yields real code, not
   // markup, no matter what the highlighter did to it.
   return '<div class="codeblock" data-raw="'+esc(clean)+'">'+
@@ -2184,7 +2184,7 @@ function addUser(text,presentation={}){
 // Only the message you just sent moves into place. A chat you opened slid in from both sides, one
 // row after the other, every time.
 function arrive(row,waited){
-  row.classList.add('arriving');
+  if(motionOK()) row.classList.add('arriving');
   row.addEventListener('animationend',e=>{ if(e.target===row) row.classList.remove('arriving'); });
   showAsked(row,waited);
 }
@@ -2397,13 +2397,10 @@ function toolActivityText(rows){
     const n=/ (?:files|folders|pages|notes|notebooks)$/.test(g.many)?g.on.size:g.n;
     return {n:g.n,text:n>1?g.many.replace('{n}',n):g.one};
   });
-  if(!said.length&&rows.length===1){
-    const ask=rows[0]._tool?.ask||rows[0]._tool?.label||'Use a tool', why=rows[0].querySelector('.tres').textContent;
-    return failed.length?'Couldn\u2019t '+lower(ask):ask+': '+lower((why||'not run').replace(/^Not run: /,''));
-  }
+  const wrong=failed.length+unrun.length, short=!wrong||rows.length<=3;
   const shown=said.length>3?said.slice(0,2):said, more=said.slice(shown.length).reduce((sum,g)=>sum+g.n,0);
-  const parts=shown.map((g,i)=>i?lower(g.text):g.text);
-  if(more) parts.push(more+' more step'+(more===1?'':'s'));
+  const parts=short?shown.map((g,i)=>i?lower(g.text):g.text):[rows.length+' steps'];
+  if(more&&short) parts.push(more+' more step'+(more===1?'':'s'));
   if(failed.length) parts.push(failed.length+(parts.length?'':' step'+(failed.length===1?'':'s'))+' failed');
   if(unrun.length) parts.push(unrun.length+(parts.length?'':' step'+(unrun.length===1?'':'s'))+' not run');
   return parts.join(', ');
@@ -2413,8 +2410,14 @@ function syncToolActivity(activity){
   const rows=[...activity.querySelectorAll('.tool-row:not(.pending)')];
   // Until the first of them is done, the line at the end says it all.
   activity.classList.toggle('hidden',!rows.length); if(!rows.length) return;
-  const label=activity.querySelector('.tool-summary'), text=toolActivityText(rows);
-  if(label&&label.textContent!==text) label.textContent=text;
+  // One step needs no list to hold it: the line is the step, "Read notes.md, 3 lines", and opens
+  // straight to what came of it.
+  const one=rows.length===1?rows[0]:null, label=activity.querySelector('.tool-summary');
+  if(one) label.replaceChildren(...[...one.querySelectorAll('.tname,.tsum,.tres')].filter(n=>n.textContent).flatMap((n,i)=>i?[' ',n.cloneNode(true)]:[n.cloneNode(true)]));
+  else label.textContent=toolActivityText(rows);
+  const opens=!one||!!one._view; activity.classList.toggle('one',!!one); activity.classList.toggle('plain',!opens);
+  activity.querySelector('summary').tabIndex=opens?0:-1;
+  if(!opens) activity.open=false; else if(one&&activity.open) openStep(one,true);
   activity.classList.toggle('has-error',rows.some(row=>row.classList.contains('bad')&&!row.classList.contains('unrun')));
 }
 // The line the next step belongs to: the last one, as long as nothing was written or asked since.
@@ -2425,6 +2428,8 @@ function activityHere(){
   if(el&&el.matches('.tool-activity')) return el;
   const box=document.createElement('details'); box.className='tool-activity hidden';
   box.innerHTML='<summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary"></span></summary><div class="tool-list"></div>';
+  box.querySelector('summary').onclick=e=>{ if(box.classList.contains('plain')) e.preventDefault(); };
+  box.ontoggle=()=>{ if(box.open&&box.classList.contains('one')) openStep(box.querySelector('.tool-row:not(.pending)'),true); };
   return addPart(box);
 }
 // A long path is cut at its start: the end says which file it is. "." is the folder Cagentic
@@ -2435,6 +2440,12 @@ function pathEnd(path){
   const end=path.slice(-55), cut=end.search(/[\\/]/);
   return '\u2026'+(cut<0?end:end.slice(cut));
 }
+// What a step is about, as it stands beside the step's name.
+function aboutStep(t){
+  const about=t.summary||'';
+  if(/^https?:/.test(about)) return about.replace(/^https?:\/\/(?:www\.)?/,'').replace(/\/$/,'');
+  return / (?:files|folders|notebooks)$/.test((t.did||[])[1])?pathEnd(about):about;
+}
 // One row for each call. Calls of one tool used to share a row that kept only the last one's
 // target and result, so of five reads you could see one file, and a failed one not at all.
 function addToolRow(t){
@@ -2444,11 +2455,11 @@ function addToolRow(t){
   /* One status mark per row: a spinner while it runs, a check when it worked,
      a cross when it failed. It used to be a check from the start (and a
      chevron for commands), so a running or failed call looked done. */
-  row.innerHTML='<span class="tool-icon" aria-hidden="true"><span class="tool-spin"></span>'+
+  row.innerHTML='<div class="tool-line"><span class="tool-icon" aria-hidden="true"><span class="tool-spin"></span>'+
     '<svg class="ico sm tool-ok"><use href="#i-check"/></svg><svg class="ico sm tool-bad"><use href="#i-close"/></svg></span>'+
-    '<span class="tname">'+esc(t.ask||t.label||t.name||'')+'</span>'+
-    (t.summary?'<span class="tsum" title="'+esc(t.summary)+'">'+esc(/ (?:files|folders|notebooks)$/.test((t.did||[])[1])?pathEnd(t.summary):t.summary)+'</span>':'')+
-    '<span class="tres"></span>';
+    '<span class="tname">'+esc(t.doing||t.ask||t.label||t.name||'')+'</span>'+
+    (t.summary?'<span class="tsum'+(/command|files$/.test((t.did||[])[0])?' code':'')+'" title="'+esc(t.summary)+'">'+esc(aboutStep(t))+'</span>':'')+
+    '<span class="tres"></span></div>';
   activity.querySelector('.tool-list').appendChild(row);
   live.toolRows.set(t.id||row,row);
   syncToolActivity(activity); scrollDown(); return row;
@@ -2458,21 +2469,6 @@ function addToolRow(t){
 function toolRowFor(d){
   const row=live.toolRows.get(d.id); if(row) return row;
   return [...live.toolRows.values()].find(r=>r.classList.contains('pending')&&r.dataset.name===(d.name||''));
-}
-// Why a call never ran, as words for a person, or '' when it did run.
-function unrunReason(line){
-  const m=/^ERROR:\s*(?:(?:permission denied|blocked by hook) \((.*)\)|((?:denied by|the user did not approve|not approved|plan mode is|dry run is|tool '\S+' is not in).*?)\.?)\s*$/i.exec(String(line||'')); if(!m) return '';
-  const why=m[1]||m[2];
-  if(/^denied by the user, who said never/i.test(why)) return 'Not run: you said never for this tool';
-  if(/^(?:user denied|denied by the user|the user did not approve)/i.test(why)) return 'You said no';
-  if(/nobody answered/i.test(why)) return 'Not run: nobody answered in time';
-  if(/^the reply was stopped/i.test(why)) return 'Stopped';
-  if(/^permission cache: never/i.test(why)) return 'Not run: you said never for this tool';
-  if(/^plan mode/i.test(why)) return 'Not run: plan mode is on';
-  if(/^dry run/i.test(why)) return 'Not run: dry run is on';
-  if(/^denied by rule/i.test(why)) return 'Not run: your rule '+why.replace(/^denied by rule\s*/i,'')+' forbids it';
-  if(/not in an enabled tool group/i.test(why)) return 'Not run: this tool is turned off in Settings';
-  return 'Not run: '+why;
 }
 // What a successful memory or skill_save call says, as words for a person:
 // "OK: remembered [m_3f2a]: Prefers tabs" -> {title:'Memory updated', text:'Prefers tabs'}.
@@ -2486,51 +2482,109 @@ function memoryChipOf(name,line){
   const verb=m[1].toLowerCase();
   return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2]};
 }
-/* What a step came to, beside what it was about. A tool answers the model, so its first line says
-   "OK:" and the file's name once more: "Read file notes.md  notes.md (5 lines)". */
-function stepResult(line){
-  line=String(line||'').replace(/^(?:ERROR|OK):\s*/i,'').trim();
-  const size=/^.+ {2}\(([^()]+)\)(?: {2}(.+))?$/.exec(line), change=/^\S+ .* \+(\d+) -(\d+)(?: |$)/.exec(line);
-  if(size) return size[1]+(size[2]?', '+size[2]:'');
-  if(change) return '+'+change[1]+' \u2212'+change[2];
-  return line;
-}
+/* A finished step reads as one sentence, "Read notes.md, 3 lines", and opens to what came of it.
+   The words are made in cagentic/steps.py, the same for a live reply and a chat opened again. */
 function finishToolRow(row,t){
-  const tool=row._tool||{}, name=row.querySelector('.tname'), res=row.querySelector('.tres');
-  const chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
+  const tool=row._tool||{}, line=row.querySelector('.tool-line'), chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
   row.classList.remove('pending','ok','bad','unrun');
   closeCard(row,t);
+  // No outcome at all: the reply ended while it ran (Stop, or the app was closed).
+  const known=t.ok===true||t.ok===false, went=t.went||(!known?'unrun':t.ok?'ok':'bad');
+  row.classList.add(went==='ok'?'ok':'bad'); row.classList.toggle('unrun',went==='unrun');
+  line.querySelector('.tname').textContent=(known?t.step||tool.label:tool.ask)||tool.label||tool.name||'';
+  line.querySelector('.tres').textContent=known?t.outcome||'':'Stopped';
   if(chip){
     // Saving something about you is worth seeing, the way other assistants say
     // "Memory updated", with a way straight to the list to check or undo it.
-    row.classList.add('ok','memory-row');
-    name.textContent=chip.title;
-    const sum=row.querySelector('.tsum'); if(sum) sum.remove();
-    res.textContent=chip.text.slice(0,120);
-    if(!row.querySelector('.memory-manage')){
-      const b=document.createElement('button'); b.type='button'; b.className='memory-manage';
-      b.textContent='Manage'; b.onclick=()=>openSettings('personalization',{focus:'#stMemTitle'});
-      row.appendChild(b);
-    }
-    syncToolActivity(row.closest('.tool-activity'));
-    return;
-  }
-  // No outcome at all: the reply ended while it ran (Stop, or the app was closed).
-  const known=t.ok===true||t.ok===false, unrun=known?unrunReason(t.first_line):'Stopped';
-  // A command that ran and ended in an error got a tick, with "FAIL (exit code 1)" beside it.
-  const exit=/^(?:PASS|FAIL) \(exit code (-?\d+)\)/.exec(t.first_line||''), ok=t.ok===true&&!(exit&&exit[1]!=='0');
-  row.classList.add(ok?'ok':'bad');
-  if(unrun) row.classList.add('unrun');
-  // "Ran command" is for one that ran; the others keep what was asked for.
-  name.textContent=(unrun?tool.ask:tool.label)||tool.label||tool.name||'';
-  // The icon carries pass/fail now, so the result is just what happened, in
-  // words: no tick prefix, and no "ERROR:" (the engine's marker, not a sentence).
-  const line=unrun||(exit?(ok?'':'Ended with exit code '+exit[1]):stepResult(t.first_line)||(ok?'':'Failed'));
-  res.textContent=line.slice(0,90);
-  res.title=line.slice(0,300);
-  // The header counted "Using 3 tools…" and was never told the calls had
-  // finished, so it said "Using" under a completed answer.
+    line.querySelector('.tname').textContent=chip.title; line.querySelector('.tres').textContent='';
+    const sum=line.querySelector('.tsum')||line.querySelector('.tname').insertAdjacentElement('afterend',document.createElement('span'));
+    sum.className='tsum'; sum.textContent=chip.text; sum.title=chip.text;
+    row._view=()=>memoryView(row.dataset.name==='skill_save'?'It can use this skill in every chat.':chip.title==='Memory removed'?'It no longer knows this.':'It keeps this in mind in every chat.');
+  } else row._view=t.body?()=>stepView(t.body):null;
+  row._made=went==='ok'&&t.body&&t.body.wrote?t.body:null;
+  if(row._view) line.replaceWith(stepButton(row,line));
   syncToolActivity(row.closest('.tool-activity'));
+}
+function stepButton(row,line){
+  const b=document.createElement('button'); b.type='button'; b.className='tool-line'; b.setAttribute('aria-expanded','false');
+  b.append(...line.childNodes); b.insertAdjacentHTML('beforeend','<svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg>');
+  b.onclick=()=>openStep(row,b.getAttribute('aria-expanded')!=='true');
+  return b;
+}
+// Built when it is opened: a long chat has hundreds of these, and most stay closed.
+function openStep(row,open){
+  const line=row.querySelector('.tool-line'), view=row.querySelector('.tool-view')||(open?row.appendChild(row._view()):null);
+  line.setAttribute('aria-expanded',open?'true':'false'); if(view) view.hidden=!open;
+}
+function memoryView(text){
+  const box=document.createElement('div'); box.className='tool-view memory-view';
+  box.innerHTML='<p></p><button type="button" class="btn-ghost">Manage what it remembers</button>';
+  box.querySelector('p').textContent=text;
+  box.querySelector('button').onclick=()=>openSettings('personalization',{focus:'#stMemTitle'});
+  return box;
+}
+/* What opens under a step: the command and what it printed, the change, or what was read. It is the
+   box code in a reply has, with Copy in the same place. */
+function stepView(d){
+  const box=document.createElement('div'), file=d.path?String(d.path).split(/[\\/]/).pop():'';
+  box.className='codeblock tool-view'+(d.prose?' prose':'');
+  const name=file||(d.command?'Terminal':d.url?String(d.url).replace(/^https?:\/\/(?:www\.)?([^/?#]*).*$/,'$1'):d.error?'Error message':'Result');
+  box.innerHTML='<div class="cb-head"><span class="cb-lang">'+esc(name)+'</span><span class="cb-acts"></span></div>';
+  const acts=box.querySelector('.cb-acts'), act=(label,run)=>{
+    const b=document.createElement('button'); b.type='button'; b.className='cb-act'; b.textContent=label; b.onclick=run; acts.append(b);
+  };
+  if(d.opens) act('Open',()=>showFile(d.path,'open'));
+  if(d.path) act('Show in folder',()=>showFile(d.path,'folder'));
+  if(/^https?:/.test(d.url||'')) acts.insertAdjacentHTML('beforeend','<a class="cb-act" target="_blank" rel="noopener noreferrer" href="'+esc(safeUrl(d.url))+'">Open page</a>');
+  if(d.text){
+    box.dataset.raw=d.text;
+    acts.insertAdjacentHTML('beforeend','<button type="button" class="cb-copy" title="Copy"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>');
+  }
+  const pre=d.diff?changeView(d.diff).view:document.createElement('pre'), say=(text,cls)=>{
+    const s=document.createElement('span'); if(cls) s.className=cls; s.textContent=text; pre.append(s);
+  };
+  if(!d.diff){
+    pre.tabIndex=0; pre.setAttribute('aria-label',name);
+    if(d.command) say('$ '+d.command+'\n','cmd');
+    if(d.text) linked(pre,d.text+(d.more||d.note?'\n':'')); else if(d.command) say('It printed nothing.\n','dm');
+    else if(d.path) say('The file is empty.','dm');
+  }
+  if(d.more) say('\u2026 and '+d.more.toLocaleString('en')+' more characters','step-note');
+  if(d.note) say(d.note,'step-note');
+  box.append(pre); return box;
+}
+// Text with its web addresses as links, and nothing else made of it.
+function linked(el,text){
+  let at=0;
+  for(const m of text.matchAll(/https?:\/\/[^\s<>"'`]+[^\s<>"'`.,;:!?)\]}]/g)){
+    el.append(text.slice(at,m.index));
+    const a=document.createElement('a'); a.href=safeUrl(m[0]); a.target='_blank'; a.rel='noopener noreferrer'; a.textContent=m[0];
+    el.append(a); at=m.index+m[0].length;
+  }
+  el.append(text.slice(at));
+}
+/* The files a reply wrote, at its end and one click from being open. "I've saved it as index.html"
+   left it to you to find out where. */
+function closeReply(row){
+  row.classList.remove('live');
+  const files=new Map();
+  row.querySelectorAll('.tool-row').forEach(step=>{ if(step._made) files.set(step._made.path,step._made); });
+  if(!files.size||row.querySelector('.made-files')) return;
+  const box=document.createElement('div'), all=[...files.values()]; box.className='made-files';
+  all.slice(-4).forEach(f=>{
+    const name=String(f.path).split(/[\\/]/).pop(), chip=document.createElement('span'); chip.className='made-file';
+    chip.innerHTML='<button type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-file"/></svg><span class="made-name"></span></button>'+
+      (f.opens?'<button type="button" title="Show in folder" aria-label="Show '+esc(name)+' in its folder"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg></button>':'');
+    const [first,second]=chip.querySelectorAll('button');
+    chip.querySelector('.made-name').textContent=name; first.title=(f.opens?'Open ':'Show in its folder: ')+f.path;
+    first.onclick=()=>showFile(f.path,f.opens?'open':'folder'); if(second) second.onclick=()=>showFile(f.path,'folder');
+    box.append(chip);
+  });
+  row.querySelector('.msg-actions.reply').before(box);
+}
+async function showFile(path,how){
+  try{ const r=await api('/api/files/show',{path,how}); if(r.error) toast(r.error,true); }
+  catch(err){ toast(err.message,true); }
 }
 // One app-wide toast for things that are about the app, not about the reply:
 // "Now using llama3.2", "Moved to Thesis". They used to be written into the
@@ -3943,7 +3997,7 @@ window.addEventListener('pagehide',saveDraft);
 // A saved chat goes through the code that draws the live one, step by step, so the two cannot
 // drift apart.
 function drawSaved(messages){
-  const endReply=()=>{ if(live.row) live.row.classList.remove('live'); resetLive(); };
+  const endReply=()=>{ if(live.row) closeReply(live.row); resetLive(); };
   endReply();
   // Every message scrolled to the end as it was added, and each time the browser laid out all of
   // the chat so far: 300 messages took two seconds to open.
@@ -4881,7 +4935,7 @@ function syncComposerState(){
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
-  if(!on) log.querySelectorAll('.msg-row.live').forEach(r=>r.classList.remove('live'));
+  if(!on) log.querySelectorAll('.msg-row.live').forEach(closeReply);
   // The in-thread indicator already says "Thinking…" with a timer; saying it a
   // second time under the composer was noise. The label stays for screen readers.
   const bl=$('#busyLabel');

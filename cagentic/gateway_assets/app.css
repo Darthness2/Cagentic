@@ -518,8 +518,8 @@ body {
 .msg-body strong { color: var(--text-hi); }
 /* Underlined at rest: with no brand hue the accent is the text colour, so colour alone no longer
    tells a link from the sentence around it. */
-.msg-body a { color: var(--accent); text-decoration: underline; text-decoration-color: var(--text-dim); text-underline-offset: 3px; }
-.msg-body a:hover { text-decoration-color: currentColor; }
+.msg-body a, .tool-view pre a { color: var(--accent); text-decoration: underline; text-decoration-color: var(--text-dim); text-underline-offset: 3px; }
+.msg-body a:hover, .tool-view pre a:hover { text-decoration-color: currentColor; }
 /* Secondary, as the app draws them. Accent markers made every list read as a call to action and
    put the loudest colour on the page next to ordinary prose. */
 .msg-body li::marker { color: var(--text-2); font-variant-numeric: tabular-nums; }
@@ -560,35 +560,6 @@ body {
    look like a footnote here and like content there. */
 .codeblock code { font: inherit; color: var(--code-fg); background: none; }
 
-/* tool rows */
-.tool-activity {
-  margin: 0 0 var(--s-3); color: var(--text-2);
-  border-left: 1px solid var(--border); padding-left: var(--s-3);
-}
-.tool-activity summary {
-  display: flex; align-items: center; gap: var(--s-2); min-height: 32px;
-  width: fit-content; color: var(--text-2); cursor: pointer; list-style: none;
-  font-size: var(--fs-sm); font-weight: 550;
-}
-.tool-activity summary::-webkit-details-marker { display: none; }
-.tool-activity .tool-disclosure { transition: transform var(--t-fast) var(--ease-out); }
-.tool-activity[open] .tool-disclosure { transform: rotate(90deg); }
-.tool-list { padding: var(--s-1) 0 var(--s-1) var(--s-1); }
-.tool-row {
-  display: flex; align-items: center; gap: 8px; padding: 5px var(--s-2);
-  margin: 2px 0; font-size: var(--fs-sm); border: 0;
-  background: transparent;
-  transition: border-color .25s var(--ease), background .25s var(--ease);
-}
-.tool-row .tool-icon { transition: transform .2s var(--ease); }
-.tool-row.ok .tool-icon, .tool-row.bad .tool-icon { transform: scale(1.05); }
-.tool-row .tname { color: var(--text); font-weight: 600; }
-.tool-row .tsum  { color: var(--text-2); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--code); font-size: var(--fs-xs); }
-.tool-row .tres  { margin-left: auto; }
-.tool-row.ok  .tres { color: var(--ok); }
-.tool-row.bad .tres { color: var(--hot); }
-.tool-row.pending .tres { color: var(--warn); animation: pulse 1s ease infinite; }
-.tool-row.pending { background: rgba(245,165,36,.04); }
 @keyframes pulse { 50% { opacity: .3; } }
 
 /* thinking */
@@ -1103,7 +1074,6 @@ body {
 .modal-msg { color: var(--text-2); font-size: var(--fs-sm); margin: 0; }
 .empty-hint { color: var(--text-dim); font-size: var(--fs-xs); padding: 6px 22px; }
 .empty-hint.md { font-size: var(--fs-xs); padding: 8px; }
-.tool-icon { font-size: var(--fs-sm); }
 .ci-arrow { color: var(--accent); font-size: var(--fs-xs); }
 .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 13px 17px; border-bottom: 1px solid var(--border); }
 .modal-body { padding: 16px 17px; display: flex; flex-direction: column; gap: 15px; max-height: 70vh; overflow-y: auto; }
@@ -1840,7 +1810,7 @@ body {
   border-radius: var(--r-control);
 }
 .msg-row.user .bubble, .plan-box, .perm-box, .ix-panel,
-.tool-row, .codeblock, .vp-alert, .qcard, .think-box { border-radius: var(--r-card); }
+.codeblock, .vp-alert, .qcard, .think-box { border-radius: var(--r-card); }
 .cmd-box, .hud-window, .modal-card, .model-menu, .ctx-menu { border-radius: var(--r-sheet); }
 .chip, .st-chip, .sx-status-lbl, .badge, .ms-dot { border-radius: var(--r-pill); }
 .j-avatar, .ix-box { border-radius: var(--r-control); }
@@ -1978,7 +1948,6 @@ body {
 .msg-actions { gap: var(--s-1); padding-top: var(--s-1); }
 .msg-act-btn { min-height: 32px; padding: var(--s-1) var(--s-2); }
 .done-stats, .thread-trimmed { opacity: 1; }
-.tool-row { padding: var(--s-2) var(--s-3); }
 .thinking-row { min-height: 32px; }
 
 .cmd-area {
@@ -2164,7 +2133,7 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   #app, .sessions-panel { transition: none !important; }
-  .j-avatar, .thinking-dots span, .tool-row.pending .tres { animation: none !important; }
+  .j-avatar, .thinking-dots span { animation: none !important; }
 }
 
 /* ===== Conversation-first refinement =======================================
@@ -2902,16 +2871,6 @@ body {
   margin-top: var(--s-2); padding: var(--s-3); border: 1px solid var(--border); border-radius: var(--r-control);
   flex: none; max-width: none; font-size: var(--fs-sm); max-height: 320px; overflow: auto; animation: menuIn var(--t-slow) var(--ease-out);
 }
-/* "Memory updated" in a reply: the tool row turns into a quiet chip with a
-   way to the list, so a saved fact about you is never silent. */
-.tool-row.memory-row .tname { font-weight: 500; }
-.tool-row.memory-row .tres { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
-.memory-manage {
-  flex-shrink: 0; margin-left: auto; padding: 2px var(--s-2); background: none; border: 1px solid var(--border);
-  border-radius: var(--r-control); color: var(--text-2); font: 500 var(--fs-xs) var(--ui); cursor: pointer;
-  transition: color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
-}
-.memory-manage:hover { color: var(--text); border-color: var(--border-h); }
 /* Toast with one action (Undo): text and button on one line; the toast takes
    clicks only then, and its timer bar runs for the longer wait. */
 .mb-toast.app-toast.has-action { display: flex; align-items: center; gap: var(--s-3); pointer-events: auto; text-align: left; }
@@ -3332,7 +3291,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .msg-row.assistant .assistant-content > * + *, .msg-row.assistant .assistant-content > .hidden:first-child + .thinking-row { margin-top: var(--s-1); }
 .msg-row.assistant .assistant-content > .hidden:first-child + .thinking-row { margin-top: 0; }
 .msg-row.assistant .assistant-content > .msg-body + .msg-body,
-.msg-row.assistant .assistant-content > * + :is(.plan-box, .perm-box, .plan-kept, .ix-panel),
+.msg-row.assistant .assistant-content > * + :is(.plan-box, .perm-box, .plan-kept, .ix-panel, .made-files),
 .msg-row.assistant .assistant-content > :is(.plan-box, .perm-box, .plan-kept, .ix-panel) + .msg-body { margin-top: var(--s-3); }
 .msg-row.assistant:not(.live) .msg-actions.reply { animation: revealIn var(--t-slow) var(--ease-out); }
 
@@ -3513,35 +3472,64 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 }
 @keyframes shimmer { from { background-position: 100% 0; } to { background-position: -150% 0; } }
 
-/* Tool rows: label, what it touched, what came back. One line, no fill. */
-.tool-activity .tool-row {
-  display: flex; align-items: center; gap: var(--s-2); min-height: 26px;
-  padding: 2px 0; margin: 0; border-radius: 0; background: none;
-  font-size: var(--fs-sm);
+/* A step: what it did, what it was about and what came of it, as one sentence. It opens to the rest. */
+.tool-line {
+  display: flex; align-items: center; gap: var(--s-2); width: fit-content; max-width: 100%; min-height: 28px;
+  padding: 0; border: 0; background: none; color: var(--text-2); font: var(--fs-sm) var(--ui); text-align: left;
 }
-.tool-activity .tool-row.pending { background: none; }
-.tool-row .tname { color: var(--text); font-weight: 500; flex-shrink: 0; }
-.tool-row .tsum { flex: 0 1 auto; min-width: 0; color: var(--text-dim); }
-.tool-row .tres {
-  flex: 1 1 0; min-width: 0; margin-left: 0; font-size: var(--fs-xs);
-  color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.tool-row .tres:empty { display: none; }
-.tool-row.ok .tres, .tool-row.pending .tres { color: var(--text-dim); animation: none; }
-.tool-row.bad .tres { color: var(--hot); }
-.tool-row .tool-icon {
-  display: inline-grid; place-items: center; width: 16px; height: 16px; flex-shrink: 0;
-  color: var(--text-dim); transform: none;
-}
-.tool-row.ok .tool-icon, .tool-row.bad .tool-icon { transform: none; }
+button.tool-line { cursor: pointer; }
+button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: var(--text); }
+.tool-disclosure { flex-shrink: 0; transition: transform var(--t-fast) var(--ease-out); }
+.tool-activity[open] > summary .tool-disclosure, .tool-line[aria-expanded="true"] .tool-disclosure { transform: rotate(90deg); }
+.tname { flex-shrink: 0; font-weight: 500; }
+.tool-line .tname { color: var(--text); }
+.tsum, .tres { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tsum { flex: 0 1 auto; font-weight: 400; color: var(--text-2); }
+.tsum.code { font: var(--fs-xs) var(--code); }
+/* What it was about gives way first: the end of a sentence says how it went. */
+.tres { flex: 0 0 auto; max-width: 60%; font-weight: 400; color: var(--text-dim); }
+.tres:not(:empty)::before { content: "\00b7"; margin-right: var(--s-2); }
+.tool-icon { display: inline-grid; place-items: center; width: 16px; height: 16px; flex-shrink: 0; color: var(--text-dim); }
 .tool-icon > * { grid-area: 1 / 1; display: none; }
 .tool-row:not(.pending):not(.bad) .tool-ok { display: block; }
 .tool-row.bad .tool-bad { display: block; color: var(--hot); }
+.tool-row.unrun .tool-bad { color: var(--text-dim); }
 .tool-row.pending .tool-spin {
-  display: block; width: 10px; height: 10px; border-radius: 50%;
+  display: block; width: 10px; height: 10px; border-radius: var(--r-pill);
   border: 1.5px solid var(--border-h); border-top-color: var(--text);
   animation: spin .8s linear infinite;
 }
+/* One step is told by the line itself, with nothing between it and what came of it. */
+.tool-activity summary { max-width: 100%; }
+.tool-summary { display: flex; gap: var(--s-2); align-items: baseline; min-width: 0; }
+.tool-activity:not(.one) .tool-summary { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-activity.one .tool-list { margin: 0; padding: 0; border: 0; }
+.tool-activity.one .tool-line { display: none; }
+.tool-activity.plain summary { cursor: default; color: var(--text-2); }
+.tool-activity.plain .tool-disclosure { display: none; }
+
+.tool-view { margin: var(--s-1) 0 var(--s-2); }
+.tool-view pre { max-height: 260px; margin: 0; padding: 10px 12px; border: 0; background: none; overflow: auto; font: var(--fs-sm)/1.55 var(--code); color: var(--code-fg); }
+.tool-view.prose pre { font-family: var(--ui); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-view .cmd { color: var(--text); font-weight: 500; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-view .dm { color: var(--text-dim); }
+.tool-view .step-note { display: block; margin-top: var(--s-2); color: var(--text-dim); font: var(--fs-xs)/1.5 var(--ui); white-space: normal; }
+.tool-view .cb-lang { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cb-acts { display: flex; gap: var(--s-4); flex-shrink: 0; margin-left: var(--s-3); }
+.cb-act { padding: 0; border: 0; background: none; color: var(--text-2); font: var(--fs-xs) var(--ui); text-decoration: none; cursor: pointer; transition: color var(--t-fast) var(--ease); }
+.cb-act:hover { color: var(--text); }
+.memory-view { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-2) var(--s-3); border: 1px solid var(--border); border-radius: var(--r-card); font-size: var(--fs-sm); color: var(--text-2); }
+.memory-view p { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.memory-view .btn-ghost { flex-shrink: 0; }
+
+/* The files a reply wrote, at its end. */
+.made-files { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+.made-file { display: inline-flex; align-items: stretch; max-width: 100%; height: 32px; border: 1px solid var(--border); border-radius: var(--r-control); overflow: hidden; }
+.made-file button { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 0 var(--s-2); border: 0; background: none; color: var(--text-2); font: var(--fs-sm) var(--ui); cursor: pointer; transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
+.made-file button + button { border-left: 1px solid var(--border); }
+.made-file button:hover { background: var(--surface-2); color: var(--text); }
+.made-file button:focus-visible { outline-offset: -2px; }
+.made-file .made-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 
 /* The live indicator sits in the reply's column with the reply's gap. */
 .thinking-row {

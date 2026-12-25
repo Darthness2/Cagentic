@@ -590,7 +590,7 @@ class TestPersistedTranscriptRendering(_GatewayCase):
             {
                 "role": "tool",
                 "name": "read_file",
-                "content": "OK: notes.txt (2 lines)",
+                "content": "notes.txt  (2 lines)\n    1  a\n    2  b",
             },
         ]
 
@@ -611,7 +611,11 @@ class TestPersistedTranscriptRendering(_GatewayCase):
                     "doing": "Reading a file",
                     "summary": "notes.txt",
                     "ok": True,
-                    "first_line": "OK: notes.txt (2 lines)",
+                    "first_line": "notes.txt  (2 lines)",
+                    "went": "ok",
+                    "step": "Read",
+                    "outcome": "2 lines",
+                    "body": {"path": "notes.txt", "opens": True, "text": "1  a\n2  b"},
                 }
             ],
         )

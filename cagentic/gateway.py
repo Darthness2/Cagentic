@@ -586,8 +586,8 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     result was found (e.g. the turn was aborted mid-call). A call the loop
     guard dropped is left out: it never ran, and the live page never showed it.
     """
+    from . import steps, tool_labels
     from .engine import _summarize_args
-    from .tool_labels import activity_pair, label_pair, permission_label, running_label
     from .tools import canonical_name
 
     results: list[tuple[str, str, bool]] = []  # tool name, result text, whether it ran
@@ -627,17 +627,16 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
         if ok is not None and not ran:
             continue
         tool = canonical_name(name)  # the live row says "Ran command" for a call to `bash` too
+        about = _summarize_args(tool, args)
         detail: dict[str, Any] = {
             "name": name,
-            "label": label_pair(tool)[0],
-            "label_plural": label_pair(tool)[1],
-            "ask": permission_label(tool),
-            "did": activity_pair(tool),
-            "doing": running_label(tool),
-            "summary": _summarize_args(tool, args),
+            **tool_labels.words(tool),
+            "summary": about,
             "ok": ok,
             "first_line": first_line,
         }
+        if ok is not None:
+            detail |= steps.told(tool, args, result, about)
         # What these two put on the page besides their row. The stream sends it as an event of
         # its own; a chat opened again has only the call to rebuild it from.
         if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
@@ -2133,6 +2132,24 @@ class Gateway:
         except (PathEscapeError, OSError, ValueError):
             pass
         return None
+
+    def show_file(self, path: str, how: str) -> tuple[dict, int]:
+        """Open a file of the open chat's folder on this computer, or show where it is."""
+        from . import open_file
+        from .tools import PathEscapeError, _resolve_contained
+
+        try:
+            found = _resolve_contained(path, self.agent.state.workspace)
+        except (PathEscapeError, OSError, ValueError):
+            return {"error": "That file isn\u2019t in the folder Cagentic works in."}, 400
+        if not path or not found.exists():
+            return {"error": f"{found.name} isn\u2019t there any more."}, 404
+        try:
+            (open_file.open_file if how == "open" else open_file.show_in_folder)(found)
+        except (OSError, ValueError):
+            _log.warning("could not open a file", exc_info=True)
+            return {"error": f"{found.name} couldn\u2019t be opened."}, 500
+        return {"ok": True}, 200
 
     def context_status(self) -> dict:
         """The context meter for the open chat, whether or not a reply is running."""
@@ -5531,6 +5548,15 @@ class _Handler(BaseHTTPRequestHandler):
         _log.warning("rejected /api request with missing/invalid token")
         return False
 
+    def _from_this_screen(self) -> bool:
+        """Whether the page asking is on this computer. A paired phone has a token too, but what
+        it asks to open would open here."""
+        host = str(self.client_address[0]) if self.client_address else ""
+        supplied = self.headers.get("X-Cagentic-Token") or ""
+        return host in ("127.0.0.1", "::1") and secrets.compare_digest(
+            supplied.encode(), self._gw().token.encode()
+        )
+
     def _deny(self) -> None:
         self._send(b"forbidden", "text/plain", status=403)
 
@@ -5954,6 +5980,14 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             result = gw.erase_all_data()
             self._json(result, status=409 if result.get("error") else 200)
+            return
+        if path == "/api/files/show":
+            if not self._from_this_screen():
+                self._deny()
+                return
+            b = self._body()
+            result, status = gw.show_file(str(b.get("path") or ""), str(b.get("how") or ""))
+            self._json(result, status=status)
             return
         if path == "/api/chats/rename":
             b = self._body()

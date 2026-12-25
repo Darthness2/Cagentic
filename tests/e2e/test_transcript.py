@@ -68,6 +68,7 @@ CASES: dict[str, list[tuple]] = {
     ],
     # A name the model knows from elsewhere: the card says run_bash, the call says bash.
     "alias": [("", "Running it.", [call("bash", command="touch new.txt")]), ("", "Ran.", [])],
+    "prints": [("", "", [call("run_bash", command="echo hi")]), ("", "It said hi.", [])],
     "ask": [
         (
             "",
@@ -217,6 +218,7 @@ def finish(pg) -> None:
         return pg.query_selector("#stopBtn.hidden") is not None
 
     until(over)
+    pg.wait_for_selector(".msg-row.arriving", state="detached")  # the question has moved in
 
 
 def reloaded(pg) -> str:
@@ -257,7 +259,7 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     assert page.inner_text(".note-row") == "This reply was stopped."
     until(lambda: not app[0].is_busy())
     after = reloaded(page)
-    assert "Reading" in after and "This reply was stopped." in after and "Listed folder" in after
+    assert "Reading" in after and "This reply was stopped." in after and "Looked in" in after
 
 
 @pytest.mark.parametrize("case", ["approve", "alias"])
@@ -267,8 +269,8 @@ def test_stop_closes_an_open_approval(app, page, case) -> None:
     page.click("#stopBtn")
     page.wait_for_selector(".note-row")
     assert page.query_selector(".perm-box") is None
-    what = "Write a file" if case == "approve" else "Run a command"
-    assert page.inner_text(".tool-summary") == f"{what}: stopped"
+    what = "Write a file new.txt" if case == "approve" else "Run a command touch new.txt"
+    assert page.text_content(".tool-summary") == f"{what} Stopped"
     assert page.text_content(".tool-row .tres") == "Stopped"
 
 
@@ -490,19 +492,66 @@ def test_a_command_answers_in_lines_below_the_reply(page) -> None:
     assert any(line.startswith("Commands") for line in lines) and len(lines) > 20
 
 
-def test_a_call_that_was_refused_says_why_in_words(page) -> None:
-    said = {
-        "ERROR: permission denied (user denied)": "You said no",
-        "ERROR: denied by the user": "You said no",
-        "ERROR: denied by the user, who said never": "Not run: you said never for this tool",
-        "ERROR: not approved, because nobody answered": "Not run: nobody answered in time",
-        "ERROR: plan mode is on, so nothing can be changed yet": "Not run: plan mode is on",
-        "ERROR: tool 'x' is not in an enabled tool group": (
-            "Not run: this tool is turned off in Settings"
-        ),
-        "ERROR: no such file: denied by the user.txt": "",
-    }
-    assert {line: page.evaluate("line => unrunReason(line)", line) for line in said} == said
+def test_a_step_opens_to_what_came_of_it_live_and_after_a_reload(page) -> None:
+    """The row was the end of it: what a command had printed was nowhere to be seen."""
+    say(page, "prints")
+    finish(page)
+    steps = ".tool-activity > summary"
+
+    def opened() -> str:
+        # One step has no list around it: the line opens straight to what it printed.
+        assert page.locator(steps).count() == 1 and not page.is_visible(".tool-line")
+        page.focus(steps)
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".tool-view", state="visible")
+        return page.inner_text(".tool-view pre")
+
+    live = opened()
+    assert live.startswith("$ echo hi\nhi")
+    assert "exit code" not in live and "--- " not in live
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".tool-view", state="hidden")
+    reloaded(page)
+    assert opened() == live
+
+
+def test_each_of_several_steps_opens_by_itself(page) -> None:
+    say(page, "together")
+    finish(page)
+    page.click(".tool-activity > summary")
+    lines = page.locator("button.tool-line")
+    assert lines.count() == 3
+    lines.nth(1).click()
+    assert page.locator(".tool-view:visible").count() == 1
+    assert "missing.txt" in page.inner_text(".tool-view .cb-head + pre")
+    assert [lines.nth(i).get_attribute("aria-expanded") for i in range(3)] == [
+        *("false", "true", "false")
+    ]
+
+
+def test_a_file_a_reply_wrote_stands_at_its_end(app, page, monkeypatch) -> None:
+    """ "I've saved it as new.txt" left you to find out where."""
+    from cagentic import open_file
+
+    opened: list[tuple[str, str]] = []
+    monkeypatch.setattr(open_file, "open_file", lambda path: opened.append(("open", path.name)))
+    monkeypatch.setattr(
+        open_file, "show_in_folder", lambda path: opened.append(("folder", path.name))
+    )
+    say(page, "approve")
+    finish(page)
+    for _again in range(2):
+        chip = page.locator(".made-files .made-file button")
+        assert chip.count() == 2 and chip.nth(0).inner_text() == "new.txt"
+        chip.nth(0).click()
+        until(lambda: opened == [("open", "new.txt")])
+        chip.nth(1).click()
+        until(lambda: opened == [("open", "new.txt"), ("folder", "new.txt")])
+        opened.clear()
+        reloaded(page)
+    (app[0].agent.state.workspace / "new.txt").unlink()
+    page.locator(".made-files .made-file button").nth(0).click()
+    page.wait_for_selector("#appToast.show:has-text('new.txt isn’t there any more.')")
 
 
 def test_a_long_chat_opens_whole(page) -> None:

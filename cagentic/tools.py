@@ -31,6 +31,7 @@ from . import reminders as _reminders
 from . import routines as _routines
 from . import search as _search
 from . import text_files, ui
+from .when import parse_when, say_when
 
 logger = logging.getLogger(__name__)
 
@@ -1514,22 +1515,43 @@ def _as_tag_list(raw) -> list[str]:
     return [str(raw)]
 
 
+_REPEATS = re.compile(r"\b(?:every|each|daily|weekly|monthly|hourly)\b", re.IGNORECASE)
+
+
+def _reminder_time(said: Any) -> tuple[float | None, str]:
+    """When a reminder is due, or None and why that time can't be used.
+
+    One that couldn't be read was saved without its time, with a note only the model saw. Such a
+    reminder never rings, and nobody finds out.
+    """
+    if said in (None, ""):
+        return None, ""
+    due, now = parse_when(said), time.time()
+    if due is None and _REPEATS.search(str(said)):
+        return None, (
+            "a reminder rings once. For something that repeats use routine_create. If you don't "
+            "have that tool, set the next time only and tell the user"
+        )
+    if due is None:
+        return None, (
+            f"can't read the time {str(said)!r}. Write it like 'in 20 minutes', "
+            "'tomorrow at 9:00', 'friday 14:00' or YYYY-MM-DD HH:MM"
+        )
+    if due < now - 60:
+        clock = time.strftime("%A, %Y-%m-%d %H:%M", time.localtime(now))
+        return None, f"that time is over: {say_when(due, now)}. It is {clock} now"
+    return due, ""
+
+
 def t_reminder_add(args: dict, ctx: ToolContext) -> str:
     text = args.get("text")
     if not text:
         return "ERROR: reminder_add requires 'text'"
-    when_raw = args.get("when")
-    due_at = _reminders.parse_when(when_raw) if when_raw else None
-    if when_raw and due_at is None:
-        # Not fatal — keep the reminder, just without a due time, and note it.
-        note = f"  (couldn't parse 'when' = {when_raw!r}; saved without due time)"
-    else:
-        note = ""
-    tags = _as_tag_list(args.get("tags"))
-    if not ctx.confirm("add reminder", text[:80] + (f" @ {when_raw}" if when_raw else "")):
-        return "ERROR: user denied"
-    r = _reminders.add(text, due_at=due_at, tags=tags)
-    return f"OK: {r.short().strip()}{note}"
+    due_at, problem = _reminder_time(args.get("when"))
+    if problem:
+        return f"ERROR: {problem}. Nothing was saved."
+    r = _reminders.add(str(text), due_at=due_at, tags=_as_tag_list(args.get("tags")))
+    return f"OK: {r.short().strip()}"
 
 
 def t_reminder_list(args: dict, ctx: ToolContext) -> str:
@@ -1568,8 +1590,9 @@ def t_reminder_update(args: dict, ctx: ToolContext) -> str:
     if "status" in args:
         changes["status"] = args["status"]
     if "when" in args:
-        due = _reminders.parse_when(args["when"]) if args["when"] else None
-        changes["due_at"] = due
+        changes["due_at"], problem = _reminder_time(args["when"])
+        if problem:
+            return f"ERROR: {problem}. Nothing was changed."
     if "tags" in args:
         changes["tags"] = _as_tag_list(args["tags"])
     if not changes:
@@ -1632,6 +1655,12 @@ def t_goal_delete(args: dict, ctx: ToolContext) -> str:
     return "OK: deleted" if _personal_os.delete_goal(goal_id) else f"ERROR: no goal {goal_id}"
 
 
+def _event_time(event: dict) -> str:
+    """The time as it was understood, so that a wrong one is seen while it can be put right."""
+    said = say_when(float(event["start_at"]))
+    return f"  ({said.split(' at ')[0] + ', all day' if event.get('all_day') else said})"
+
+
 def t_calendar_event_add(args: dict, ctx: ToolContext) -> str:
     if not args.get("title") or not args.get("start"):
         return "ERROR: calendar_event_add requires 'title' and 'start'"
@@ -1645,7 +1674,7 @@ def t_calendar_event_add(args: dict, ctx: ToolContext) -> str:
         source=args.get("source", "cagentic"),
         external_id=args.get("external_id", ""),
     )
-    return f"OK: {event['id']} — {event['title']}"
+    return f"OK: {event['id']} — {event['title']}{_event_time(event)}"
 
 
 def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
@@ -1675,7 +1704,9 @@ def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
     if "end" in args:
         changes["end_at"] = args["end"]
     event = _personal_os.update_event(event_id, **changes)
-    return f"OK: {event['id']} — {event['title']}" if event else f"ERROR: no event {event_id}"
+    if not event:
+        return f"ERROR: no event {event_id}"
+    return f"OK: {event['id']} — {event['title']}{_event_time(event)}"
 
 
 def t_calendar_event_delete(args: dict, ctx: ToolContext) -> str:
@@ -1694,7 +1725,7 @@ def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
     lines = [
         f"{data['greeting']} — {data['date_label']}",
         f"Today: {data['stats']['events_today']} events, "
-        f"{data['stats']['open_deadlines']} open deadlines, "
+        f"{data['stats']['open_deadlines']} open reminders, "
         f"{data['stats']['active_goals']} active goals",
     ]
     lines.extend(f"- {item['title']}: {item['body']}" for item in data["insights"])
@@ -4244,7 +4275,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_add",
-            "description": "Add a persistent reminder. 'when' accepts 'in 10m', 'in 2h', 'tomorrow', 'tonight', or YYYY-MM-DD[ HH:MM].",
+            "description": "Remind the user: it rings as a notification at 'when', such as 'in 20 minutes', 'tomorrow at 9:00', 'friday 14:00' or YYYY-MM-DD HH:MM. Without 'when' it is a to-do that never rings.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4298,7 +4329,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_update",
-            "description": "Update a reminder's text, status, when, or tags by id.",
+            "description": "Update a reminder's text, status, when, or tags by id. An empty 'when' takes its time away.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4381,7 +4412,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_event_add",
-            "description": "Add an event to the local personal calendar. start/end accept ISO date-times or natural reminder dates.",
+            "description": "Add an event to the local personal calendar. start/end accept ISO date-times or words such as 'friday at 15:00'. An end can also be a length: '2 hours'.",
             "parameters": {
                 "type": "object",
                 "properties": {

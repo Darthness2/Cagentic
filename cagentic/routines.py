@@ -218,7 +218,7 @@ def fallback_output(routine: dict) -> str:
     return (
         f"{insight.get('title', 'Your personal OS is ready')}. "
         f"{insight.get('body', '')} You have {stats['events_today']} events today, "
-        f"{stats['open_deadlines']} open deadlines, {stats['active_goals']} active goals, "
+        f"{stats['open_deadlines']} open reminders, {stats['active_goals']} active goals, "
         f"and {unread} unread inbox items."
     ).strip()
 

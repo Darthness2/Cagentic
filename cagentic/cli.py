@@ -49,6 +49,7 @@ from .providers import (
     parse_model as _parse_model_provider,
 )
 from .services.compact import SUMMARY_MARKER
+from .when import parse_when, say_when
 
 OUTPUT_FORMAT = click.Choice(("text", "json", "stream-json"), case_sensitive=False)
 SERVICE = click.Choice(("github", "openai", "anthropic"), case_sensitive=False)
@@ -1322,7 +1323,7 @@ def repl(
                 if reminder_action == "add":
                     if not arg2:
                         ui.warn(
-                            "usage: /remind add <text>  (or include time: 'call mom @ tomorrow')"
+                            "usage: /remind add <text>  (with a time: 'call mom @ tomorrow 9am')"
                         )
                         continue
                     # Crude '@ when' splitter
@@ -1332,12 +1333,15 @@ def repl(
                     if not text.strip():
                         ui.warn("reminder text cannot be empty")
                         continue
-                    due = _reminders.parse_when(when) if when else None
+                    due = parse_when(when) if when else None
                     if when and due is None:
                         ui.warn(
-                            f"couldn't understand due time {when!r}; "
-                            "nothing was saved — try 'tomorrow', 'in 2h', or YYYY-MM-DD"
+                            f"couldn't read the time {when.strip()!r}; nothing was saved — "
+                            "try 'in 2h', 'tomorrow 9am' or 'friday 14:00'"
                         )
+                        continue
+                    if due and due < time.time() - 60:
+                        ui.warn(f"that time is over ({say_when(due)}); nothing was saved")
                         continue
                     added_reminder = _reminders.add(text.strip(), due_at=due)
                     ui.info(f"added: {added_reminder.short().strip()}")
