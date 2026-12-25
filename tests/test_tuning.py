@@ -121,7 +121,6 @@ def test_an_empty_context_length_is_automatic(gw, sent) -> None:
 def test_the_page_is_told_what_automatic_is(gw, monkeypatch, made_for: int, automatic: int) -> None:
     # The page had no number for it and took 0: "0K tokens", in orange, on every new installation.
     monkeypatch.setattr(OllamaClient, "model_limits", lambda self, model: {"context": made_for})
-    monkeypatch.setattr(OllamaClient, "model_vram_status", lambda self, name: None)
     monkeypatch.setattr(gw, "_model_spec", "some-model")
     assert gw.tuning_status()["auto_context"] == automatic
 

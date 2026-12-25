@@ -4022,10 +4022,12 @@ function setModelBadge(m){
 // before the request was sent: an answer from before the last change is out of date.
 function adoptModel(spec,since=mm.changes){
   if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
-  if(spec!==state.settings.model){ mm.changes++; refreshContextMeter(); }
+  const other=spec!==state.settings.model;
+  if(other){ mm.changes++; refreshContextMeter(); }
   if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
   state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
   setModelBadge(spec); refreshModelMenu();
+  if(other&&tnOpen()) tnLoadStatus();
   const got=mbPull(spec); if(got&&got.state==='done'&&!got.warning) mbDismiss(got.model);
 }
 // The gateway's settings, as a request sent at *since* got them.
@@ -4318,6 +4320,7 @@ function memPaint(){
     if(inside.length>1) el.querySelector('span').textContent=inside.length+' models in memory'+(total?' · '+fmtSize(total):'');
   });
   paintOllamaStrip();
+  if(tnOpen()) tnPaintStatus();
 }
 // -- Ollama itself --
 // "Some models may be missing" said nothing about why or what to do. One line, one button, and it
@@ -5794,8 +5797,8 @@ $('#stDeleteAll').onclick=()=>{
 // ---- TUNING (Settings > Tuning) -------------------------------------------------
 // Every dial Ollama takes, plus how Cagentic manages the context. A control names its
 // dial in data-tune and posts only that one; an empty box is "automatic" (null). What the
-// model allows and how it is loaded right now come from /api/tuning, asked for when the
-// pane opens rather than on every settings read, because it talks to Ollama.
+// model allows comes from /api/tuning, asked for when the pane opens rather than on every
+// settings read, because it talks to Ollama.
 let _tuneStatus=null, _tuneAsk=0;
 const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
 const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString(UI_LANG);
@@ -5850,22 +5853,35 @@ function tnFill(){
   $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
   tnCtxHint(t.num_ctx);
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
-  $('#tnModel').textContent=st&&st.model?modelTitle(state.settings.model||st.model):'Local model';
-  const now=$('#tnLoaded'); now.classList.remove('pending');
-  if(!st) now.textContent='Ollama\u2019s status isn\u2019t available right now.';
-  else if(!state.settings.model) now.textContent='No model is chosen yet.';
-  else if(!st.local) now.textContent=(isBig(state.settings.model)?'Magnitude runs this one and manages its memory itself.':'This is a cloud model.')+' Only temperature, steps and how the chat is shortened affect it.';
-  else if(!st.loaded) now.textContent='Not loaded right now. Your next message loads it with these settings.';
-  else {
-    // Apple silicon shares one memory, so "on the processor" means nothing there.
-    const l=st.loaded, cpu=st.unified?0:Math.round(l.cpu_percent||0), ctx=l.context?' with '+tnK(l.context)+' context':'';
-    now.classList.toggle('pending',cpu>0);
-    now.textContent='Loaded'+ctx+', using '+fmtSize(l.size)+(cpu>0
-      ?'. '+memWhy(cpu)+(cpu<100?' A shorter context leaves more room on the card.':'')
-      :st.unified?' of memory.':', all of it on the graphics card.');
-  }
+  tnPaintStatus();
 }
-async function tnSave(name,value){ return saveSetting({tuning:{[name]:value}}); }
+// How the model in use is loaded, from the rows the header and the lists go by. /api/tuning was asked
+// once, when the page opened: a model that was loaded, freed or chosen after that was still described
+// as before, and nothing said that a new context length makes the next message load it again.
+function tnPaintStatus(){
+  const spec=state.settings.model, st=modelState(spec), row=st.row||{}, now=$('#tnLoaded');
+  const cpu=mem.unified?0:row.cpu_percent||0, slow=st.kind==='loaded'&&cpu>0;
+  const loaded=()=>'Loaded'+(row.context?' with '+tnK(row.context)+' context':'')+', using '+fmtSize(row.size)+
+    // Apple silicon shares one memory, so "on the processor" means nothing there.
+    (slow?'. '+memWhy(cpu)+(cpu<100?' A shorter context leaves more room on the card.':''):mem.unified?' of memory.':', all of it on the graphics card.')+
+    (row.reload?' Your next message loads it again, with the settings you have now.':'');
+  const text=st.kind==='none'?'No model is chosen yet.'
+    :isBig(spec)?'Magnitude runs this one and manages its memory itself, so the context length and most of Memory and speed don\u2019t apply to it.'
+    :st.kind==='cloud'?'This is a cloud model. Only temperature, steps and how the chat is shortened affect it.'
+    :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
+    :st.kind==='loaded'?loaded()
+    :st.kind==='idle'?'Not loaded right now. Your next message loads it with these settings.'
+    :memDetail(row)||describeModel(spec).tip;
+  $('#tnModel').textContent=spec?modelTitle(spec):'Local model';
+  if(now.textContent!==text) now.textContent=text;
+  now.classList.toggle('pending',slow);
+}
+function tnOpen(){ return !$('#settingsModal').classList.contains('hidden')&&!$('#stPane-tuning').hidden; }
+async function tnSave(name,value){
+  const saved=await saveSetting({tuning:{[name]:value}});
+  if(saved) memPoll();  // whether the model has to load again for it
+  return saved;
+}
 document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
   const name=el.dataset.tune;
   el.addEventListener('change',()=>{
@@ -5890,7 +5906,7 @@ $('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent
 $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
 $('#tnReset').onclick=()=>showConfirm('Every setting on this page, temperature included, goes back to how Cagentic came.',
-  ()=>{ saveSetting({tuning_reset:true}); },{title:'Reset this page?',ok:'Reset'});
+  ()=>{ saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };

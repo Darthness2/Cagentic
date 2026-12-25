@@ -3748,27 +3748,22 @@ class Gateway:
         return errors
 
     def tuning_status(self) -> dict:
-        """What the active local model allows, and how it is loaded right now.
+        """What the active local model allows.
 
         This is what makes the dials more than guesses: the longest context the
-        model supports, how many layers it has, the values its author set, and
-        whether it currently fits on the graphics card.
+        model supports, how many layers it has, and the values its author set. How it
+        is loaded right now is in `memory_status`, for this page as for every other.
         """
         provider, name = _parse_model(self._model_spec)
         if provider != "ollama" or not name:
             return {"local": False, "model": name}
-        from .ollama_client import _is_apple_silicon
-
-        client = _build_client(self.config, "ollama")
-        limits = client.model_limits(name)
+        limits = _build_client(self.config, "ollama").model_limits(name)
         return {
             "local": True,
-            "unified": _is_apple_silicon(),
             "model": name,
             "limits": limits,
             # What an empty box for the context length gives this model.
             "auto_context": min(tuning.AUTO_CONTEXT, limits.get("context") or tuning.AUTO_CONTEXT),
-            "loaded": client.model_vram_status(name),
         }
 
     # ------------------------------------------------------------- memory ----
