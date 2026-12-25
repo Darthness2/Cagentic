@@ -93,7 +93,16 @@ def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypa
         {"id": "c1", "name": "Work", "password": "hunter2", "username": "me"},
     )
     paired_devices.pair("phone")
-    gw.config.setdefault("providers", {}).setdefault("openai", {})["api_key"] = "sk-live-9"
+    gw.config.setdefault("providers", {}).setdefault("openai", {})["api_key"] = "sk-live-9876543210"
+    # Whoever has a calendar's private address can read it, and an MCP server's keys go by any name.
+    private = "https://calendar.google.com/calendar/ical/me/private-5f3a9c/basic.ics"
+    storage.put("os_integrations", "g1", {"id": "g1", "name": "Home", "url": private})
+    gw.config["mcp"] = {
+        "servers": {
+            "db": {"command": "pg-mcp", "env": {"DATABASE_URL": "postgres://me:hunter3@db/x"}},
+            "web": {"url": "https://mcp.example.com", "headers": {"X-Pass": "hunter4"}},
+        }
+    }
 
     out = gw.export_everything()
     text = json.dumps(out)
@@ -101,7 +110,10 @@ def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypa
     assert "Mete prefers tea" in text
     assert out["notes"]["groceries"].strip() == "oat milk"
     assert "ship 0.6" in text
-    assert "hunter2" not in text and "sk-live-9" not in text
+    # Not even a masked piece of a key: the page says they are left out.
+    for secret in ("hunter2", "hunter3", "hunter4", "5f3a9c", "sk-l", "3210"):
+        assert secret not in text, secret
+    assert "pg-mcp" in text and "calendar.google.com" in text
     assert paired_devices.NAMESPACE not in out["store"]
 
 

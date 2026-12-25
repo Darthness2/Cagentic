@@ -169,6 +169,32 @@ def test_a_key_from_the_environment_is_reported_as_such(gw, monkeypatch) -> None
     assert provider["configured"] and provider["from_env"]
 
 
+@pytest.mark.parametrize(
+    "pasted",
+    [
+        "  sk-0123456789abcdef\n",
+        '"sk-0123456789abcdef"',
+        "\u201csk-0123456789abcdef\u201d",
+        "\u200bsk-0123456789abcdef",
+        "OPENAI_API_KEY=sk-0123456789abcdef",
+        "export OPENAI_API_KEY='sk-0123456789abcdef'",
+        '$env:OPENAI_API_KEY = "sk-0123456789abcdef"',
+        "Bearer sk-0123456789abcdef",
+    ],
+)
+def test_the_key_is_found_in_what_was_pasted(gw, pasted) -> None:
+    # Quotes and a whole line of a .env file were saved as part of the key, which the provider
+    # then refused.
+    assert "error" not in gw.update_settings({"openai_api_key": pasted})
+    assert gw.config["providers"]["openai"]["api_key"] == "sk-0123456789abcdef"
+
+
+def test_a_key_that_only_looks_wrapped_is_left_alone(gw) -> None:
+    for key in ("QUJDREVGR0hJSg==", "local_KEY-1=2"):
+        gw.update_settings({"openai_api_key": key})
+        assert gw.config["providers"]["openai"]["api_key"] == key
+
+
 def test_something_that_is_not_a_key_is_refused(gw) -> None:
     result = gw.update_settings({"openai_api_key": "two words"})
 

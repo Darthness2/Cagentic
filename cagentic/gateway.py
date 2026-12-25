@@ -525,6 +525,21 @@ Rules:
 _SKILL_STEPS_CHARS = 6000
 
 
+_KEY_WRAPPER = re.compile(
+    r"^(?:export\s+|set\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)\s*=\s*(?=[^=\s])|^Bearer\s+"
+)
+
+
+def _pasted_key(text: str) -> str:
+    """The key itself, out of what people paste.
+
+    A line of a .env file, quotes from a chat or an invisible character from a web page were
+    stored along with the key, and all the person got was a provider that refused it.
+    """
+    seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
+    return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
+
+
 def _skill_steps(path: object) -> str:
     """The instructions of a skill file, without its front matter."""
     from . import skills as _skills
@@ -2865,9 +2880,11 @@ class Gateway:
                 errors.append(f"{field} must be text")
                 continue
             # Empty removes the saved key. The key is stored and never sent back.
-            key = (raw_key or "").strip() or None
-            if key and (len(key) > 512 or any(ch.isspace() for ch in key)):
-                errors.append("That doesn't look like an API key.")
+            key = _pasted_key(raw_key or "") or None
+            if key and (len(key) > 512 or not key.isascii() or any(ch.isspace() for ch in key)):
+                errors.append(
+                    "That doesn't look like an API key. Copy it again and paste only the key."
+                )
                 continue
             _config.set_value(cfg, f"providers.{provider}.api_key", key)
             providers_changed = True
@@ -3145,21 +3162,34 @@ class Gateway:
 
         "Export chats" covered conversations only; memories, goals, calendar,
         inbox, tasks and notes had no way out but copying the database (audit
-        gap 7). Every secret-named field is dropped, so the file carries no
-        passwords or keys, and settings come with their secrets masked.
+        gap 7). Every secret-named field is dropped, in the settings too, so the
+        file carries no passwords or keys.
         """
+        from . import integrations as _integrations
         from . import notes as _notes
         from . import storage as _storage
 
         self._save_current()
 
-        def scrub(value):
+        def scrub(value, key=""):
             if isinstance(value, dict):
-                return {k: scrub(v) for k, v in value.items() if not _config.is_secret_key(str(k))}
+                if key in ("env", "headers"):
+                    # An MCP server's keys go by any name here, so none of the values go along.
+                    return dict.fromkeys(value, "(left out)")
+                return {
+                    k: scrub(v, str(k))
+                    for k, v in value.items()
+                    if not _config.is_secret_key(str(k))
+                }
             if isinstance(value, list):
                 return [scrub(v) for v in value]
             return value
 
+        store = scrub(_storage.export_all(exclude=self._EXPORT_SKIP))
+        for calendar in store.get(_integrations._NS, []):
+            # A calendar's private address is its password: whoever has it can read everything.
+            if isinstance(calendar, dict) and calendar.get("url"):
+                calendar["url"] = urlparse(str(calendar["url"])).hostname or ""
         notes_out: dict[str, str] = {}
         try:
             for path in sorted(_notes.notes_dir(create=False).glob("*.md")):
@@ -3174,9 +3204,9 @@ class Gateway:
             "kind": "everything",
             "version": __import__("cagentic").__version__,
             "exported_at": int(time.time()),
-            "store": scrub(_storage.export_all(exclude=self._EXPORT_SKIP)),
+            "store": store,
             "notes": notes_out,
-            "settings": _config.redact_secrets(self.config),
+            "settings": scrub(self.config),
         }
 
     def _upload_folders(self) -> list[Path]:
