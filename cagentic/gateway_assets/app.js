@@ -4223,7 +4223,7 @@ function modelState(spec){
   if((catalogRow(spec)||{}).missing) return {kind:'missing'};
   const row=memRow(spec);
   // What was in memory when it last answered is no news any more once it has been silent for a while.
-  const silent=mem.slowSince&&Date.now()-Math.max(mem.slowSince,heard.at)>8000&&!isBig(spec)&&!state.busy;
+  const silent=ollamaSilent()&&!isBig(spec)&&!state.busy;
   if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)&&!(silent&&row.state==='loaded')) return {kind:row.state,row,since:memSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
   if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',row:{waits_for:wait.waitsFor},since:wait.since};
@@ -4295,6 +4295,7 @@ function memApply(r){
   }
   memPaint(); syncWait(); paintModelState();
   if(mem.ollama+mem.problem!==was) drawFirstModel();
+  if(!mb.known&&!mb.listError&&mb.tab==='installed'&&mbIsOpen()&&ollamaSilent()) mbShowInstalled(); // grey bars for as long as it hung
   if(turned) loadModelCatalog();  // Ollama went or came back, and its models with it
 }
 function memDetail(row){
@@ -4387,6 +4388,8 @@ function memPaint(){
 // "Some models may be missing" said nothing about why or what to do. One line, one button, and it
 // goes away by itself when Ollama is back.
 function ollamaOff(){ return mem.ollama==='stopped'; }
+// Open, but it hasn't said a word for a while.
+function ollamaSilent(){ return !!mem.slowSince&&Date.now()-Math.max(mem.slowSince,heard.at)>8000; }
 // What to say while it isn't there, and the one button that helps. "Start Ollama" stood on every
 // screen, also on a computer without Ollama, where all it could answer was that it isn't installed.
 function ollamaAway(){
@@ -6959,7 +6962,7 @@ function mbShowInstalled(){
   if(mb.known){ mbRenderInstalled(); return; }
   $('#mbDetail').innerHTML='';
   if(mb.listError) mbFail($('#mbList'),'Your models couldn’t be listed',mb.listError,()=>{ mb.listError=''; mbShowInstalled(); mbRefreshInstalled(); });
-  else $('#mbList').innerHTML=mbSkeleton(4);
+  else $('#mbList').innerHTML=ollamaSilent()?mbEmpty('Ollama isn’t answering','It lists the models on this computer, and they appear here as soon as it does. If it stays like this, quit Ollama and start it again.'):mbSkeleton(4);
 }
 function mbRenderInstalled(){
   const list=$('#mbList'), q=mb.query.installed.trim(), none=!mb.installed.length, typing=document.activeElement===$('#mbSearch');

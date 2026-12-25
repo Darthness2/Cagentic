@@ -276,6 +276,7 @@ _STATES = (
     "memCan",
     "catalogRow",
     "isCloudModel",
+    "ollamaSilent",
     "modelState",
     "PROVIDER_NAMES",
     "loadWaits",

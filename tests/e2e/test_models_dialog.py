@@ -500,6 +500,23 @@ def test_the_installed_list_never_guesses_before_it_has_an_answer(dialog: Dialog
     assert dialog.rows() == ["Llama 3.2 3B"]  # what was known a moment ago still is
 
 
+def test_an_ollama_that_hangs_is_named_where_its_models_would_be(dialog: Dialog) -> None:
+    """Installed showed grey bars for as long as Ollama hung, without a word."""
+    page = dialog.page
+    dialog.says[LOADED] = {"available": False, "ollama": "slow", "big": False, "models": []}
+    dialog.hold(INSTALLED)
+    dialog.open("Installed")
+    page.evaluate("memPoll()")
+    dialog.until(lambda: page.evaluate("mem.slowSince") > 0, "a slow Ollama")
+    assert page.locator("#mbList .mb-skel").count() > 0  # one slow answer says nothing
+    page.evaluate("mem.slowSince-=9000; memPoll()")
+    empty = page.locator("#mbList .mb-empty")
+    sync_api.expect(empty).to_contain_text("Ollama isn\u2019t answering")
+    there = {"available": True, "reason": "", "models": [model("llama3.2:3b")]}
+    dialog.let_go(INSTALLED, *[there] * 9)
+    dialog.until(lambda: dialog.rows() == ["Llama 3.2 3B"], "the installed models")
+
+
 # -- the engine changes behind the dialog's back -----------------------------------
 
 
