@@ -622,14 +622,22 @@ class OllamaClient:
 
     def has_blob(self, digest: str) -> bool:
         """Whether Ollama already has this file (`sha256:…`) in its store."""
-        r = requests.head(f"{self.host}/api/blobs/{digest}", timeout=30)
-        return r.status_code == 200
+        return self._blob("HEAD", digest, timeout=30).status_code == 200
 
     def put_blob(self, digest: str, data: bytes) -> None:
         """Add one file to Ollama's store; Ollama checks it against *digest*."""
-        r = requests.post(f"{self.host}/api/blobs/{digest}", data=data, timeout=60)
+        r = self._blob("POST", digest, data=data, timeout=60)
         if r.status_code not in (200, 201):
             raise OllamaError(f"HTTP {r.status_code}: {_error_text(r.text)}")
+
+    def _blob(self, method: str, digest: str, **kwargs: Any) -> requests.Response:
+        # Raised as they come, requests' own errors read like the internet's.
+        try:
+            return requests.request(method, f"{self.host}/api/blobs/{digest}", **kwargs)
+        except requests.ConnectionError as e:
+            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
+        except requests.RequestException as e:
+            raise OllamaError(_explain_connection_error(self.host, e)) from e
 
     def put_blob_file(self, digest: str, path: Path, cancel: threading.Event) -> None:
         """Add one large file to Ollama's store, read from disk as it is sent.

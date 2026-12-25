@@ -9,7 +9,7 @@ import pytest
 import requests
 
 from cagentic import hang_up, model_hub, pull_cleanup, split_models, storage
-from cagentic.ollama_client import OllamaClient, OllamaError
+from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 REPO = "someone/Big-GGUF"
 MODEL = f"hf.co/{REPO}:Q4_K_M"
@@ -347,6 +347,20 @@ def test_cancel_hangs_up_on_an_ollama_that_says_nothing(tmp_path, asks):
     thread.join(3)
     assert said and not thread.is_alive()
     line.close()
+    server.close()
+
+
+@pytest.mark.parametrize("asks", ["whether it has a file", "to take a small one"])
+def test_an_ollama_that_dies_meanwhile_is_not_taken_for_the_internet(asks):
+    # "The connection to the download server dropped", and nobody started Ollama again.
+    import socket
+
+    server = socket.create_server(("127.0.0.1", 0))
+    threading.Thread(target=lambda: server.accept()[0].close(), daemon=True).start()
+    client = OllamaClient(host=f"http://127.0.0.1:{server.getsockname()[1]}")
+    with pytest.raises(OllamaUnreachableError) as caught:
+        client.put_blob("sha256:1", b"x") if "take" in asks else client.has_blob("sha256:1")
+    assert model_hub.pull_problem(str(caught.value)).text.startswith("Ollama isn't running")
     server.close()
 
 
