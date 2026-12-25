@@ -403,6 +403,75 @@ def _watch(thread, done, seconds):
     return seen.most_common(8)
 
 
+def test_a_chat_that_begins_with_hi_is_named_when_it_is_about_something(tmp_path, monkeypatch):
+    """It was called "Greeting" for good, after a request the first reply had to wait for. With a
+    small model it was called "3-6 plain words", because that is what it had been asked for."""
+    gw = make_gateway(tmp_path, monkeypatch, 19013)
+    asked, titled = [], []
+    answers = iter(["3-6 plain words", "Loud laptop fan"])
+
+    def short_answer(_model, prompt):
+        asked.append(prompt)
+        return next(answers)
+
+    def reply(**_kwargs):
+        yield ("done", {"message": {"role": "assistant", "content": "Hello there."}})
+
+    def say(message):
+        gw.run_turn(
+            message, lambda kind, d: titled.append(d["title"]) if kind == "chat_titled" else None
+        )
+
+    monkeypatch.setattr(gw.engine.client, "short_answer", short_answer)
+    monkeypatch.setattr(gw.engine.client, "chat_stream_assembled", reply)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
+    say("hi")
+    say("you there?")
+    assert not asked and titled == ["hi"] and gw.session["title"] == "hi"
+    say("my laptop fan is loud since yesterday, what can I do?")
+    # "3-6 plain words" isn't a name, so it keeps the first words of what it is about.
+    words = "my laptop fan is loud since yesterday, what can I do?"
+    assert "laptop fan" in asked[0] and titled == ["hi", words]
+    say("it got louder since I opened this window")
+    assert len(asked) == 1  # one try, so no reply after this one waits for a name
+
+    gw.new_chat()
+    say("hello")
+    say("my laptop fan is loud since yesterday, what can I do?")
+    assert titled == ["hi", words, "hello", words, "Loud laptop fan"]
+    assert sessions.load(gw.session["id"])["title"] == "Loud laptop fan"
+
+    gw.new_chat()
+    say("hey")
+    gw.rename_chat(gw.session["id"], "Mine")
+    say("how do heat pumps work when it is cold outside?")
+    assert len(asked) == 2 and gw.session["title"] == "Mine"
+
+
+def test_a_chat_that_begins_with_a_file_is_not_called_by_its_path(tmp_path, monkeypatch):
+    """The path the app keeps the file under was in the sidebar: ".cagentic/uploads/3f2a..."."""
+    gw = make_gateway(tmp_path, monkeypatch, 19014)
+    asked = []
+
+    def reply(**_kwargs):
+        yield ("done", {"message": {"role": "assistant", "content": "It is a lease."}})
+
+    monkeypatch.setattr(
+        gw.engine.client, "short_answer", lambda _m, prompt: asked.append(prompt) or "Lease terms"
+    )
+    monkeypatch.setattr(gw.engine.client, "chat_stream_assembled", reply)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
+    (tmp_path / ".cagentic" / "uploads" / "abc").mkdir(parents=True)
+    file = tmp_path / ".cagentic" / "uploads" / "abc" / "my lease.txt"
+    file.write_text("The deposit is 900.", encoding="utf-8")
+    gw.run_turn('@".cagentic/uploads/abc/my lease.txt"', lambda *_event: None)
+    # Nothing was asked yet, so there is nothing to name it after but the file.
+    assert gw.session["title"] == "my lease.txt" and not asked
+    gw.run_turn("How long before the end do I have to cancel it?", lambda *_event: None)
+    assert gw.session["title"] == "Lease terms"
+    assert "my lease.txt" in asked[0] and "uploads" not in asked[0]
+
+
 def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch, 19011)
     title_started = threading.Event()
@@ -422,7 +491,9 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     monkeypatch.setattr(gw.engine.client, "short_answer", slow_title)
     monkeypatch.setattr(gw.engine.client, "chat_stream_assembled", reply)
     monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
-    turn = threading.Thread(target=gw.run_turn, args=("First message", lambda *_args: None))
+    turn = threading.Thread(
+        target=gw.run_turn, args=("First message of this chat", lambda *_args: None)
+    )
     turn.start()
     busy_with = _watch(turn, title_started, 1)
     assert title_started.is_set(), busy_with
@@ -437,8 +508,11 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     # What was typed is still there, in a chat named after it.
     kept = sessions.load(old_id)
     said = kept["messages"]
-    assert (said[0]["content"], said[-1]["ending"]["how"]) == ("First message", "stopped")
-    assert kept["title"] == "First message"
+    assert (said[0]["content"], said[-1]["ending"]["how"]) == (
+        "First message of this chat",
+        "stopped",
+    )
+    assert kept["title"] == "First message of this chat"
     release_title.set()
 
     # And the stop does not carry over into the next turn.
@@ -465,13 +539,13 @@ def test_the_title_asks_ollama_not_to_reason_and_survives_a_refusal(monkeypatch)
         sent.append(dict(json))
         if "think" in json:
             return Reply(400, {"error": "registry.ollama.ai/x does not support thinking"})
-        return Reply(200, {"message": {"role": "assistant", "content": "Short Title"}})
+        return Reply(200, {"message": {"role": "assistant", "content": "Heat pump basics"}})
 
     monkeypatch.setattr(ollama_client.requests, "post", fake_post)
     title = Gateway._ask_title(
         OllamaClient("http://127.0.0.1:1"), "x", [{"role": "user", "content": "hi"}]
     )
-    assert title == "Short Title"
+    assert title == "Heat pump basics"
     assert sent[0]["think"] is False
     assert sent[0]["options"]["num_predict"] == 32
     assert "think" not in sent[1]

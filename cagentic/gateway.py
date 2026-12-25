@@ -508,6 +508,28 @@ def _upload_kind(path: Path) -> str:
     return "text"
 
 
+_NAME_IT = (
+    "Give this conversation a short title: 3-6 plain words, no quotes, no trailing punctuation. "
+    "Reply with the title only, in the same language as the conversation."
+)
+# A chat that begins with "hi" is named by a later message, up to about the sixth.
+_STILL_NEW = 12
+
+
+def _says_little(message: str) -> bool:
+    """Whether a message is too short to name a chat after: "hi", "you there?", only a file."""
+    without_files = sessions.MENTION_RX.sub("", message).strip()
+    # Chinese and Japanese put no spaces between their words.
+    signs = len(re.findall(r"[\u3040-\u30ff\u3400-\u9fff]", message))
+    return not without_files or (
+        len(message.split()) <= 3 and len(without_files) <= 24 and signs <= 5
+    )
+
+
+def _first_words(message: str) -> str:
+    return sessions.derive_title([{"role": "user", "content": message}])
+
+
 def _as_title(text: str) -> str:
     """The chat title in a model's reply; "" when what it wrote isn't one."""
     line = next((ln for ln in text.splitlines() if ln.strip()), "")
@@ -2465,11 +2487,7 @@ class Gateway:
     def _ask_title(client, model: str, msgs: list[dict]) -> str:
         """Ask *model* for a 3-6 word title; "" when it can't give one."""
         convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
-        prompt = (
-            "Give this conversation a short title: 3-6 plain words, no "
-            "quotes, no trailing punctuation. Reply with the title only, in "
-            "the same language as the conversation.\n\n" + convo
-        )
+        prompt = f"{_NAME_IT}\n\n{convo}"
         try:
             # A new chat is named before its first reply starts, so this call is time the user
             # waits through: a local model is asked not to reason about five words first.
@@ -2478,32 +2496,49 @@ class Gateway:
             else:
                 ask = [{"role": "user", "content": prompt}]
                 reply = client.chat(model, ask, options={"temperature": 0.2}).get("content")
-            return _as_title(_clean(reply or ""))
+            title = _as_title(_clean(reply or ""))
         except Exception:
             if not hang_up.stopped():
                 _log.warning("autotitle: model call failed, falling back", exc_info=True)
             return ""
+        # A small model can repeat what it was asked for: a chat was called "3-6 plain words".
+        words, asked, said = (
+            set(re.findall(r"\w+", text.casefold())) for text in (title, _NAME_IT, convo)
+        )
+        return title if words - asked or words & said else ""
 
-    def _list_chat(self, session: dict, message: str, emit, save) -> str:
+    def _list_chat(self, engine, session: dict, emit, save) -> str:
         """Put a new chat in the sidebar, under its first words. Returns those, for a model to
-        find a better name, or "" when the person has given it one ("/new My title").
+        find a better name, or "" when it needs none: the person can give it one ("/new My title").
+        One that begins with "hi" is called that until a message says what it is about.
 
         As soon as the message is in it. The model can take minutes to load, and leaving the chat
         in that time, or closing the app, lost the message for good: it was in no list, in no file
         and no longer in the box.
         """
-        named = session.get("title") not in (None, "", "untitled", "New chat")
-        if not named:
-            session["title"] = sessions.derive_title([{"role": "user", "content": message}])
-        self._show_title(session, emit, save)
-        return "" if named else session["title"]
+        said = [text for role, text in sessions.spoken(engine.messages) if role == "user"]
+        if len(engine.messages) > _STILL_NEW or not said:
+            return ""
+        *before, asked = said
+        called = session.get("title")
+        if not before:
+            unnamed = called in (None, "", "untitled", "New chat")
+        else:
+            if _says_little(asked) or not all(map(_says_little, before)):
+                return ""
+            unnamed = called == _first_words(before[0])
+        if unnamed:
+            session["title"] = _first_words(asked)
+        if unnamed or not before:
+            self._show_title(session, emit, save)
+        return session["title"] if unnamed and not _says_little(asked) else ""
 
     @staticmethod
     def _show_title(session: dict, emit, save) -> None:
         save()
         emit("chat_titled", {k: session.get(k) for k in ("id", "title", "project_id")})
 
-    def _name_chat(self, engine, session: dict, words: str, message: str, emit, call, save) -> None:
+    def _name_chat(self, engine, session: dict, words: str, emit, call, save) -> None:
         """Have the model name a new chat, which has been called *words* so far.
 
         Mete's call (Dec 21): the title used to be written after the reply, and
@@ -2519,13 +2554,15 @@ class Gateway:
             return
         result: dict[str, str] = {}
         # An attachment by its name. Its whole path ended up in the sidebar.
-        message = re.sub(rf'@"?{re.escape(UPLOAD_DIR)}/[^/\s]+/([^\s"]+)"?', r"\1", message)
-        first = [{"role": "user", "content": message}]
+        said = [
+            {"role": role, "content": sessions.plain_words(text)}
+            for role, text in sessions.spoken(engine.messages)[-4:]
+        ]
         asking = hang_up.Call()
 
         def work() -> None:
             with hang_up.on(asking):
-                result["title"] = self._ask_title(client, model, first)
+                result["title"] = self._ask_title(client, model, said)
 
         worker = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
         worker.start()
@@ -5114,12 +5151,12 @@ class Gateway:
                 """The message is in the chat. What there is to do before its model is asked."""
                 loading = 0
                 try:
-                    words = self._list_chat(session, message, emit, save) if is_first else ""
+                    words = self._list_chat(engine, session, emit, save)
                     loading = self._bring_in_model(engine, emit, call)
                     if not call.ended:
                         self._fit_to_model(engine)
                     if words and not call.ended:
-                        self._name_chat(engine, session, words, message, emit, call, save)
+                        self._name_chat(engine, session, words, emit, call, save)
                 except _ClientGone:
                     call.hang_up()  # nobody is left to read an answer
                 return loading

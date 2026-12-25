@@ -315,7 +315,7 @@ def test_a_name_given_while_the_title_is_written_stays(home, where, which):
         gateway_module._build_client = lambda _cfg, _provider: client
     else:
         chat_id = gw.session["id"]
-    turn = threading.Thread(target=say, args=(gw, "first words", chat_id))
+    turn = threading.Thread(target=say, args=(gw, "the first words of a chat", chat_id))
     turn.start()
     assert client.asked_for_title.wait(5)
 
@@ -329,7 +329,7 @@ def test_a_name_given_while_the_title_is_written_stays(home, where, which):
     turn.join(5)
 
     assert {c["id"]: c["title"] for c in gw.list_chats()}[chat_id] == "My name for it"
-    assert said(chat_id) == ["first words", "re: first words"]
+    assert said(chat_id) == ["the first words of a chat", "re: the first words of a chat"]
 
 
 def test_a_long_turn_is_stored_step_by_step(home):

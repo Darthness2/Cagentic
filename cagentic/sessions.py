@@ -42,7 +42,7 @@ _SAVE_LOCK = threading.Lock()
 _BASE = "_stored"
 
 _TITLE_CHARS = 60
-_MENTION_RX = re.compile(r'(?<!\S)@(?:"([^"]+)"|(\S*[\\/]\S+))')
+MENTION_RX = re.compile(r'(?<!\S)@(?:"([^"]+)"|(\S*[\\/]\S+))')
 
 
 def sessions_dir() -> Path:
@@ -80,6 +80,13 @@ def make(
     }
 
 
+def plain_words(text: str) -> str:
+    """What was typed, on one line. An attached or mentioned file is written as its path; its name
+    says enough."""
+    text = MENTION_RX.sub(lambda at: re.split(r"[\\/]", at[1] or at[2])[-1], text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def derive_title(messages: list[dict]) -> str:
     """The first words of a chat: its name until a model gives it one, or for good when none does."""
     asked = [m for m in messages if m.get("role") == "user"]
@@ -90,10 +97,7 @@ def derive_title(messages: list[dict]) -> str:
     raw = shown if isinstance(shown, str) else m.get("content")
     # Content may be a list (tool/assistant payloads), not a str —
     # coerce so re.sub / slicing don't blow up.
-    text = ("" if raw is None else str(raw)).strip()
-    # An attached file is written as its path in the workspace; its name says enough.
-    text = _MENTION_RX.sub(lambda at: re.split(r"[\\/]", at[1] or at[2])[-1], text)
-    text = re.sub(r"\s+", " ", text).strip()
+    text = plain_words("" if raw is None else str(raw))
     if len(text) > _TITLE_CHARS:
         cut = text[:_TITLE_CHARS]
         if text[_TITLE_CHARS] != " " and " " in cut[_TITLE_CHARS // 2 :]:

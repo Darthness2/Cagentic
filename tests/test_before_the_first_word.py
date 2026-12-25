@@ -371,13 +371,13 @@ def test_a_load_is_announced_and_is_over_before_the_reply(gw, ollama) -> None:
     # The page said "Thinking 185s" about a model that was still being read from the disk, and
     # the model menu didn't know about it either.
     ollama.can_load.clear()
-    turn = Turn(gw)
+    turn = Turn(gw, "What is a comet made of?")
     _until(lambda: turn.events and turn.events[-1][1].get("size") == 10)
     model = {"waits_for": "", "model": "big", "name": "big", "size": 10}
     assert turn.events[-1] == ("model", {"state": "loading", **model})
     # The message is in the chat already, and the chat in the list: leaving it costs nothing.
     assert [k for k, _ in turn.events][:3] == ["user", "chat_titled", "model"]
-    assert sessions.load(gw.session["id"])["messages"][-1]["content"] == "Hello"
+    assert sessions.load(gw.session["id"])["messages"][-1]["content"] == "What is a comet made of?"
     assert [(m["name"], m["state"]) for m in gw.memory_status()["models"]] == [("big", "loading")]
 
     ollama.can_load.set()
