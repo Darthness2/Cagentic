@@ -161,10 +161,14 @@ def context_window_for(model_spec: str, cfg: dict, default: int = 8192) -> int:
 
     if provider == "ollama":
         from . import tuning
+        from .ollama_client import known_facts
 
-        # A local model's usable window is whatever Ollama was told to
-        # allocate, not whatever the weights theoretically support.
-        return tuning.context_length(cfg)
+        # A local model's usable window is whatever Ollama was told to allocate, and Ollama goes
+        # no further than what the model was made for. The meter used to say "22% of 32K" about
+        # an 8K model whose chat no longer fitted (Dec 2026).
+        longest = known_facts(ollama_host(cfg), name)["context"]
+        asked = tuning.context_length(cfg)
+        return min(asked, longest) if longest else asked
 
     if provider == "magnitude":
         from .magnitude_client import known_context
@@ -279,6 +283,34 @@ def cost_without_cache(usage: dict, model_spec: str, cfg: dict) -> float | None:
         + int(usage.get("cache_write", 0) or 0)
     )
     return (uncached * inp + int(usage.get("output", 0) or 0) * out) / 1_000_000.0
+
+
+def abilities(model_spec: str, cfg: dict, *, ask: bool = True) -> list[str] | None:
+    """What Ollama says one of its models can do ("tools", "vision", …); None when nobody knows.
+
+    It is only asked, and waited for, when *ask*.
+    """
+    from .ollama_client import known_facts
+
+    provider, name = parse_model(model_spec)
+    if provider != "ollama" or not name:
+        return None
+    if ask:
+        return build_client(cfg, "ollama").facts(name)["can"]
+    return known_facts(ollama_host(cfg), name)["can"]
+
+
+def takes_tools(model_spec: str, cfg: dict, *, ask: bool = True) -> bool:
+    """Whether a model takes tool definitions as such, rather than described in its prompt.
+
+    One that doesn't take them refuses the whole message, and it used to be asked all the same
+    (Dec 2026). `tools_supported` in the config, noted after such a refusal, counts where nobody
+    says beforehand.
+    """
+    can = abilities(model_spec, cfg, ask=ask)
+    if can is not None:
+        return "tools" in can
+    return _config.get_model_capability(cfg, model_spec, "tools_supported", True) is not False
 
 
 class MissingKeyError(RuntimeError):

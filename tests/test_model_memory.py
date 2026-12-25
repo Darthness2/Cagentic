@@ -434,10 +434,14 @@ def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
 def test_changed_memory_settings_are_known_to_reload_the_model(monkeypatch) -> None:
     # A 36 GB model reloads for minutes with the next message, and nothing on screen said so.
     monkeypatch.setattr(ollama_client, "_LAST_ASKED", {})
-    monkeypatch.setattr(ollama_client, "_LONGEST", {})
+    monkeypatch.setattr(ollama_client, "_FACTS", {})
     longest = {"small:latest": 8192, "big": 262144}
-    limits = lambda self, name: {"context": longest.get(name, 0)}  # noqa: E731
-    monkeypatch.setattr(OllamaClient, "model_limits", limits)
+
+    def show(self, name: str, timeout: float = 5) -> dict:
+        info = {"general.architecture": "x", "x.context_length": longest.get(name, 0)}
+        return {"model_info": info}
+
+    monkeypatch.setattr(OllamaClient, "_show", show)
 
     def again(name: str, context: int, **settings) -> bool:
         client = OllamaClient(**{"num_ctx": 32768, **settings})
@@ -454,6 +458,58 @@ def test_changed_memory_settings_are_known_to_reload_the_model(monkeypatch) -> N
     OllamaClient(num_ctx=32768, load_options={"num_gpu": 20})._apply_keep_alive(asked)
     assert not again("big", 32768, load_options={"num_gpu": 20})
     assert again("big", 32768, load_options={"num_gpu": 30}) and again("big", 32768)
+    # And one whose length nobody can tell has shown it, once it was loaded for us.
+    OllamaClient(num_ctx=32768)._apply_keep_alive({"model": "unknown"})
+    assert not again("unknown", 4096)
+    assert ollama_client.known_facts("http://localhost:11434", "unknown")["context"] == 4096
+
+
+def test_what_a_model_can_do_is_asked_once(monkeypatch) -> None:
+    monkeypatch.setattr(ollama_client, "_FACTS", {})
+    asked: list[str] = []
+    told = {
+        "capabilities": ["completion", "tools"],
+        "model_info": {"general.architecture": "x", "x.context_length": 8192},
+    }
+
+    class Reply(_Answer):
+        def json(self) -> dict:
+            return told if asked[-1] == "/api/show" else {"models": listed}
+
+    def answer(url: str, **kw) -> Reply:
+        asked.append(url.removeprefix("http://h:1"))
+        return Reply()
+
+    monkeypatch.setattr(requests, "get", answer)
+    monkeypatch.setattr(requests, "post", answer)
+    client = OllamaClient("http://h:1")
+    # The list has it all.
+    listed = [
+        {"name": "New", "capabilities": ["completion"], "details": {"context_length": 4096}},
+        {"name": "old:latest", "details": {"family": "llama"}},
+    ]
+    client.list_models_detailed()
+    assert client.facts("new") == {"can": ["completion"], "context": 4096, "asked": False}
+    assert asked == ["/api/tags"]
+    # An older Ollama only says it about one model at a time.
+    assert client.facts("old")["can"] == ["completion", "tools"]
+    assert client.facts("old")["context"] == 8192
+    client.list_models_detailed()
+    assert client.facts("old")["context"] == 8192
+    assert asked == ["/api/tags", "/api/show", "/api/tags"]
+    # Downloaded again, the same name can be another file.
+    listed[0] = {"name": "new", "capabilities": ["completion", "vision"], "details": {}}
+    client.list_models_detailed()
+    assert "vision" in ollama_client.known_facts("http://h:1", "NEW:latest")["can"]
+
+
+def test_a_model_nobody_can_describe_is_asked_about_again(monkeypatch) -> None:
+    monkeypatch.setattr(ollama_client, "_FACTS", {})
+    replies = [_Answer(500), _Answer(200, '{"capabilities": ["vision"]}')]
+    monkeypatch.setattr(requests, "post", lambda url, **kw: replies.pop(0))
+    client = OllamaClient("http://h:1")
+    assert client.facts("m")["can"] is None  # Ollama was only starting
+    assert client.facts("m")["can"] == ["vision"]
 
 
 def test_quitting_can_free_what_this_run_loaded_and_nothing_else(monkeypatch) -> None:

@@ -27,8 +27,8 @@ _log = logging.getLogger(__name__)
 _LAST_ASKED: dict[tuple[str, str], dict[str, Any]] = {}
 # The stay of a load that only finds out whether a model can be loaded; see `load_check`.
 _PASSING = "1s"
-# The longest context a model file allows, by digest: too much to ask at every look.
-_LONGEST: dict[str, int] = {}
+# What each model can do and the longest context it was made for, by server and name; see `facts`.
+_FACTS: dict[tuple[str, str], dict[str, Any]] = {}
 # Under "Unload right away" a model stays this long after each request, and `reply_over` frees
 # it. Long enough for a slow tool or a question to the person between two of them.
 BRIEF_STAY = "5m"
@@ -48,6 +48,11 @@ def models_asked_for() -> list[tuple[str, str]]:
     Quitting frees these and no others: whatever else is in memory, another program put there.
     """
     return list(_LAST_ASKED)
+
+
+def known_facts(host: str, model: str) -> dict[str, Any]:
+    """`OllamaClient.facts` as far as they are known already, for a caller that can't wait."""
+    return _FACTS.get((host, model_key(model))) or {"can": None, "context": 0}
 
 
 def _is_apple_silicon() -> bool:
@@ -128,6 +133,25 @@ def can_chat(entry: dict) -> bool:
         re.search(r"bert|t5", family, re.IGNORECASE)
         or re.search(r"embed(?!ded)|rerank", str(entry.get("name")), re.IGNORECASE)
     )
+
+
+def _limit(shown: dict, name: str) -> int:
+    """One of a model's own limits, from `/api/show`; 0 when it isn't there."""
+    info = shown.get("model_info")
+    if not isinstance(info, dict):
+        return 0
+    # Keys are prefixed by architecture ("qwen3.context_length"). Vision parts have
+    # their own ("qwen3.vision.block_count"), so only the exact name counts.
+    value = info.get(f"{info.get('general.architecture')}.{name}")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _facts_of(can: Any, context: Any) -> dict[str, Any]:
+    whole = isinstance(context, int) and not isinstance(context, bool) and context > 0
+    return {
+        "can": [str(c) for c in can] if isinstance(can, list) and can else None,
+        "context": context if whole else 0,
+    }
 
 
 def _is_load_failure(body: str) -> bool:
@@ -366,6 +390,17 @@ def _name_tool_results(messages: list[dict]) -> list[dict]:
     ]
 
 
+def _unseen(message: dict) -> dict:
+    """A message with pictures, for a model that has no eyes: it is told that they were there."""
+    several = len(message["images"]) > 1
+    note = "(Pictures were" if several else "(A picture was"
+    rest = {k: v for k, v in message.items() if k != "images"}
+    return {
+        **rest,
+        "content": f"{message.get('content') or ''}\n\n{note} attached here. You can't see pictures.)",
+    }
+
+
 class _ThinkingUnsupported(Exception):
     """This model has no reasoning to give. Internal: the caller retries without asking."""
 
@@ -496,6 +531,9 @@ class OllamaClient:
         self._host = _normalize_host(value)
 
     def _apply_keep_alive(self, payload: dict) -> None:
+        """Everything a request needs beside its words. Every one of them comes through here."""
+        if "messages" in payload:
+            self._fit_to_model(payload)
         if self.keep_alive is not None and "keep_alive" not in payload:
             payload["keep_alive"] = self._stay(str(payload.get("model")))
         opts = (
@@ -525,6 +563,25 @@ class OllamaClient:
         _LAST_ASKED[self.host, model_key(str(payload.get("model")))] = {
             name: asked[name] for name in MEMORY_OPTIONS if name in asked
         }
+
+    def _fit_to_model(self, payload: dict) -> None:
+        """Leave out what the model can't take: Ollama refuses the whole message over it."""
+        facts = known_facts(self.host, str(payload.get("model")))
+        if min(self.num_ctx or 4096, facts["context"] or 4096) >= 4096:
+            # A chat longer than the context is refused as well now, and the engine shortens it.
+            # Ollama's own way is to cut the start off, instructions first, and to say nothing.
+            # That is left to it where the instructions alone hardly fit.
+            payload.setdefault("truncate", False)
+        can = facts["can"]
+        if can is None:
+            return
+        if "thinking" not in can:
+            payload.pop("think", None)
+        if "vision" not in can:
+            # One picture in a chat, and this model answered nothing in it any more.
+            payload["messages"] = [
+                _unseen(m) if m.get("images") else m for m in payload["messages"]
+            ]
 
     def _stay(self, model: str) -> Any:
         """How long Ollama is told to keep *model* after this request."""
@@ -577,10 +634,31 @@ class OllamaClient:
         if loaded > self.num_ctx:
             return True
         # Ollama doesn't go beyond what the model was made for, so a shorter one can be right.
-        digest = str(m.get("digest") or name)
-        longest = _LONGEST.get(digest) or self.model_limits(name)["context"]
-        _LONGEST[digest] = longest
+        facts = self.facts(name)
+        if not facts["context"] and (self.host, model_key(name)) in _LAST_ASKED:
+            facts["context"] = loaded  # we asked for more, and this is what there was to have
+        longest = facts["context"]
         return bool(longest) and loaded != min(self.num_ctx, longest)
+
+    def facts(self, model: str) -> dict[str, Any]:
+        """What *model* can do ("tools", "thinking", "vision", …; None when Ollama doesn't say)
+        and the longest context it was made for (0 when that isn't known): `{can, context}`.
+
+        Ollama refuses a whole message over a request the model can't take, and cuts the start of
+        a chat that is longer than the model's context, so both have to be known before. Its list
+        of models has them; an older one is asked about the model itself, once.
+        """
+        key = (self.host, model_key(model))
+        known = _FACTS.get(key)
+        if known is None or not known["asked"] and (known["can"] is None or not known["context"]):
+            shown = self._show(model)
+            told = _facts_of(shown.get("capabilities"), _limit(shown, "context_length"))
+            if known is not None:
+                told = {**told, **{k: v for k, v in known.items() if v}}
+            known = {**told, "asked": bool(shown)}
+            if shown:
+                _FACTS[key] = known
+        return known
 
     def list_models(self) -> list[str]:
         """The names of the models that can chat, as the other clients list theirs."""
@@ -610,7 +688,17 @@ class OllamaClient:
             raise self._not_ollama()
         # Some proxies and custom builds omit "name"; an entry that can't be identified
         # is skipped rather than crashing the whole listing.
-        return [m for m in models or [] if _is_listed(m)]
+        rows = [m for m in models or [] if _is_listed(m)]
+        for m in rows:
+            key, details = (self.host, model_key(str(m["name"]))), m.get("details")
+            told = _facts_of(
+                m.get("capabilities"),
+                details.get("context_length") if isinstance(details, dict) else 0,
+            )
+            # The same name can stand for another file since the last look.
+            if key not in _FACTS or told["can"] is not None or told["context"]:
+                _FACTS[key] = {**told, "asked": False}
+        return rows
 
     def _said(self, r: requests.Response) -> dict:
         """The JSON object in an answer; whatever answers with anything else isn't Ollama."""
@@ -781,11 +869,8 @@ class OllamaClient:
 
     def architecture(self, model: str) -> str:
         """The kind of model an installed one is ("llama"), as its file says; "" if unknown."""
-        try:
-            r = requests.post(f"{self.host}/api/show", json={"model": model}, timeout=30)
-            return str(r.json()["model_info"]["general.architecture"])
-        except (requests.RequestException, ValueError, KeyError, TypeError):
-            return ""
+        info = self._show(model, timeout=30).get("model_info")
+        return str(info.get("general.architecture") or "") if isinstance(info, dict) else ""
 
     def load_check(self, model: str, cancel: threading.Event | None = None) -> str | None:
         """Load *model* once and unload it: None if Ollama can run it, else why not.
@@ -955,6 +1040,15 @@ class OllamaClient:
             error = OllamaUnreachableError if gone else OllamaError
             raise error(_explain_connection_error(self.host, e)) from e
 
+    def _show(self, model: str, timeout: float = 5) -> dict:
+        """What `/api/show` says about one model; {} when it says nothing."""
+        try:
+            r = hang_up.post(f"{self.host}/api/show", json={"model": model}, timeout=timeout)
+            data = r.json() if r.status_code == 200 else {}
+        except (requests.RequestException, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
     def model_limits(self, model: str) -> dict:
         """What the model itself allows: `{context, layers, parameters}` from /api/show.
 
@@ -962,23 +1056,12 @@ class OllamaClient:
         go on the graphics card, `parameters` the defaults its Modelfile sets.
         Best-effort: anything that can't be read is 0 or empty, never guessed.
         """
-        out: dict[str, Any] = {"context": 0, "layers": 0, "parameters": {}}
-        try:
-            r = requests.post(f"{self.host}/api/show", json={"model": model}, timeout=5)
-            data = r.json() if r.status_code == 200 else {}
-        except (requests.RequestException, ValueError):
-            return out
-        if not isinstance(data, dict):
-            return out
-        info = data.get("model_info")
-        if isinstance(info, dict):
-            # Keys are prefixed by architecture ("qwen3.context_length"). Vision parts have
-            # their own ("qwen3.vision.block_count"), so only the exact name counts.
-            arch = info.get("general.architecture")
-            for field, key in (("context", "context_length"), ("layers", "block_count")):
-                value = info.get(f"{arch}.{key}")
-                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                    out[field] = value
+        data = self._show(model)
+        out: dict[str, Any] = {
+            "context": _limit(data, "context_length"),
+            "layers": _limit(data, "block_count"),
+            "parameters": {},
+        }
         for line in str(data.get("parameters") or "").splitlines():
             name, _, raw = line.strip().partition(" ")
             if name and name != "stop":

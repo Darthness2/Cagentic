@@ -90,7 +90,15 @@ class FakeOllama:
                     ]
                     return self.answer({"models": rows})
                 if self.path == "/api/tags":
-                    rows = [{"name": n, "size": 10, **m} for n, m in fake.models.items()]
+                    rows = [
+                        {
+                            "name": n,
+                            "size": 10,
+                            "capabilities": m["capabilities"],
+                            "details": {"context_length": m["context"]},
+                        }
+                        for n, m in fake.models.items()
+                    ]
                     return self.answer({"models": rows})
                 return self.answer({"version": "0.40.25"})
 
@@ -119,8 +127,14 @@ class FakeOllama:
                     return None
                 if "completion" not in known["capabilities"]:
                     return self.answer({"error": f'"{model}" does not support chat'}, 400)
-                if body.get("tools") and "tools" not in known["capabilities"]:
-                    return self.answer({"error": f"{model} does not support tools"}, 400)
+                asked_for = {
+                    "tools": body.get("tools"),
+                    "thinking": body.get("think"),
+                    "vision": any(m.get("images") for m in body["messages"]),
+                }
+                for ability, wanted in asked_for.items():
+                    if wanted and ability not in known["capabilities"]:
+                        return self.answer({"error": f"{model} does not support {ability}"}, 400)
                 if not self.load(model, body) or not self.wait(fake.can_answer):
                     return None
                 if not body.get("stream"):
@@ -457,6 +471,87 @@ def test_a_server_that_does_not_say_what_is_loaded_is_simply_asked(gw, ollama, m
     assert turn.ends_within(5)
     assert "model" not in [k for k, _ in turn.events]
     assert turn.text("delta") == "Hello there."
+
+
+# -- a model that can't do everything ---------------------------------------------------------
+
+
+def test_nothing_is_asked_of_a_model_that_it_cannot_do(gw, ollama) -> None:
+    # A model without tools got them all the same, three times, and the person got its refusal:
+    # no message to such a model was ever answered.
+    gw.set_model("small")
+    gw.update_settings({"tuning": {"think": True}})
+    turn = Turn(gw)
+    assert turn.ends_within(5)
+    assert turn.text("delta") == "Hello there."
+    assert not turn.text("warn") and not turn.text("error")
+    [request] = ollama.chats()
+    assert "tools" not in request and "think" not in request
+    assert "TEXT TOOL PROTOCOL" in request["messages"][0]["content"]
+
+
+def test_tools_are_there_again_for_the_next_model(gw, ollama) -> None:
+    gw.set_model("small")
+    assert Turn(gw).ends_within(5)
+    gw.set_model("big")
+    assert Turn(gw).ends_within(5)
+    assert ollama.chats()[-1]["tools"]
+
+
+def test_a_picture_for_a_model_that_cannot_see(gw, ollama) -> None:
+    # Ollama refuses the message, and every later one of the chat too, as the picture stays in it.
+    picture = gw.agent.state.workspace / "cat.png"
+    picture.write_bytes(b"\x89PNG")
+    turn = Turn(gw, "What is this? @cat.png")
+    assert turn.ends_within(5)
+    assert turn.text("delta") == "Hello there."
+    assert turn.text("warn") == gateway_module.CANNOT_SEE.format(name="big")
+    [request] = ollama.chats()
+    assert not any("images" in m for m in request["messages"])
+    assert "You can't see pictures" in request["messages"][-1]["content"]
+
+    following = Turn(gw, "And now?")
+    assert following.ends_within(5)
+    assert not following.text("warn")
+
+    gw.set_model("eyes")  # the picture is still in the chat
+    seeing = Turn(gw, "Look again")
+    assert seeing.ends_within(5)
+    assert not seeing.text("warn")
+    assert any("images" in m for m in ollama.chats()[-1]["messages"])
+
+
+# -- the length of a chat ---------------------------------------------------------------------
+
+
+def test_the_meter_knows_a_short_model(gw, ollama) -> None:
+    # It said "22% of 32K" about a model made for 8K, which was as good as full: the definitions
+    # of the tools alone took half of it.
+    gw._refresh_model_list()
+    gw.set_model("small")
+    meter = gw.context_status()
+    assert meter["limit"] == 8192
+    assert meter["parts"]["tools"] == 0
+    gw.set_model("big")
+    meter = gw.context_status()
+    assert meter["limit"] == 32768
+    assert meter["parts"]["tools"] > 1000
+
+
+def test_tools_are_only_named_where_their_definitions_leave_no_room(gw, ollama) -> None:
+    gw.update_settings({"tuning": {"num_ctx": 8192}})
+    turn = Turn(gw)
+    assert turn.ends_within(5)
+    assert "tools" not in ollama.chats()[-1]
+    assert not turn.text("warn")
+    gw.update_settings({"tuning": {"num_ctx": 32768}})
+    assert Turn(gw).ends_within(5)
+    assert ollama.chats()[-1]["tools"]
+
+
+def test_ollama_never_cuts_the_start_of_a_chat_by_itself(gw, ollama) -> None:
+    assert Turn(gw).ends_within(5)
+    assert ollama.chats()[-1]["truncate"] is False
 
 
 def test_ollama_is_started_for_a_message(gw, ollama, monkeypatch) -> None:

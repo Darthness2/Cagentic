@@ -65,6 +65,8 @@ from .engine import process_user_input
 from .ollama_client import can_chat
 from .providers import (
     MissingKeyError,
+    abilities,
+    takes_tools,
 )
 from .providers import (
     build_client as _build_client,
@@ -85,7 +87,12 @@ from .providers import (
 from .providers import (
     warm_model_cache as _warm_model_cache,
 )
-from .services.compact import SUMMARY_MARKER, auto_compact
+from .services.compact import (
+    SUMMARY_MARKER,
+    approx_schema_tokens,
+    approx_tokens,
+    auto_compact,
+)
 from .token_count import count_messages
 from .tools import DEFAULT_GROUPS, TOOL_GROUPS
 from .workspaces import WorkspaceError, WorkspacePolicy
@@ -117,6 +124,10 @@ LAN_PAUSED = (
 
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
+CANNOT_SEE = (
+    "{name} can't see pictures, so it only knows that you attached one. "
+    "Choose a model that can to ask about it."
+)
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
@@ -1579,6 +1590,9 @@ class Gateway:
 
     def context_status(self) -> dict:
         """The context meter for the open chat, whether or not a reply is running."""
+        with self._model_lock:
+            if self._active_emit is None:  # what Ollama said about the model since it was chosen
+                self._fit_to_model(self.engine, ask=False)
         return {"id": self.session["id"], **self.engine.context_usage()}
 
     def current_chat(self) -> dict:
@@ -3438,16 +3452,34 @@ class Gateway:
             self.engine.learner.restart(self.engine.messages)
         self.engine.client = self.agent.client
         self.engine.model = self.agent.model
-        tools_supported = bool(
-            _config.get_model_capability(self.config, self._model_spec, "tools_supported", True)
-        )
-        self.agent.state.update(
-            active_model_spec=self._model_spec,
-            tools_enabled=tools_supported,
-        )
-        self.agent.engine.refresh_system_prompt()
-        self.engine.refresh_system_prompt()
+        self.agent.state.update(active_model_spec=self._model_spec)
+        self._fit_to_model(self.engine, ask=False)
+        self._refresh_shared_prompts()
         return before if before != self._model_spec else ""
+
+    @staticmethod
+    def _spec_of(engine) -> str:
+        """The model that answers in *engine*, which another choice doesn't change meanwhile."""
+        return str(engine.state.active_model_spec or engine.model or "")
+
+    @staticmethod
+    def _fit_to_model(engine, *, ask: bool = True) -> None:
+        """Have *engine* offer its tools in the way its model can take them.
+
+        Named in the instructions instead of defined beside them when the model doesn't know
+        tools: it refuses the whole message over them. And when the definitions leave no room for
+        the chat: they are 4,400 tokens of what may be 8,000, where the names are a hundred.
+        """
+        native = takes_tools(Gateway._spec_of(engine), engine.config or {}, ask=ask)
+        if native:
+            window = engine.context_window()
+            fixed = approx_schema_tokens(engine._tool_schemas()) + approx_tokens(
+                [m for m in engine.messages if m.get("role") == "system"]
+            )
+            native = window - fixed >= max(2048, window // 4)
+        if native != engine.state.tools_enabled:
+            engine.state.update(tools_enabled=native)
+            engine.refresh_system_prompt()
 
     def _begin_reply(self, emit: Any) -> None:
         with self._model_lock:
@@ -3893,7 +3925,7 @@ class Gateway:
                     # that. Under the lock, or it could be the one with the client of the other.
                     with self._model_lock:
                         self._use_chosen_model()
-                chosen = engine.state.active_model_spec or engine.model
+                chosen = self._spec_of(engine)
                 if chosen != spec:
                     if began:
                         self._stop_loading(began)
@@ -3982,13 +4014,23 @@ class Gateway:
                 # Inside the turn lock, so the chat's own profile and approval mode apply to this
                 # turn and are put back before anything else uses the shared engine.
                 with self._chat_settings_applied(session, engine, engine.state, panels=panels):
+                    self._fit_to_model(engine)
                     if nameless and not self._title_before_reply(
                         engine, session, shown, emit, call
                     ):
                         return
+                    blind = "vision" not in (
+                        abilities(self._spec_of(engine), self.config) or ["vision"]
+                    )
+                    before = engine.messages[-1:]
                     for ev in engine.submit_message(message, display_prompt=shown):
                         # The first event comes just before the message is in the chat.
                         taken = taken or ev.kind != "user"
+                        if blind and engine.messages[-1:] != before:
+                            blind = False
+                            if engine.messages[-1].get("images"):
+                                name = model_display_name(self._spec_of(engine))[0]
+                                emit("warn", {"text": CANNOT_SEE.format(name=name)})
                         if call.ended:
                             # The engine clears its flag as it starts, which loses a Stop from
                             # right before. And whatever it complains about now is only the
