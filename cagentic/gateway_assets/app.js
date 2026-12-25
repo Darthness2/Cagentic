@@ -5559,6 +5559,7 @@ function stRenderKeys(){
     '<span class="st-combo">'+combo.map(k=>k.length>6?'<span class="st-combo-text">'+esc(k)+'</span>':'<kbd>'+esc(k)+'</kbd>').join('')+'</span></div>').join('');
   document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
 }
+let _stAsked=0; // opened twice in a row, the answer to the first may be the last to come
 function openSettings(pane,opts={}){
   if(!state.bootReady) return;
   let returnFocus=document.activeElement;
@@ -5581,8 +5582,8 @@ function openSettings(pane,opts={}){
   });
   // Providers and model counts change outside this page (a download finishing,
   // Ollama starting), so ask again rather than showing what boot saw.
-  const since=mm.changes, at=_stNewest;
-  api('/api/settings').then(s=>{ if(at===_stNewest){ adoptSettings(s,since); stFill(); } loadModelCatalog(); }).catch(()=>{});
+  const since=mm.changes, at=_stNewest, asked=++_stAsked;
+  api('/api/settings').then(s=>{ if(at===_stNewest&&asked===_stAsked){ adoptSettings(s,since); stFill(); } loadModelCatalog(); }).catch(()=>{});
 }
 function closeSettings(){
   // Instructions still inside their typing pause are saved rather than dropped, and ones that
