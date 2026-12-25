@@ -293,6 +293,16 @@ def test_leaving_a_new_chat_before_it_has_a_title_keeps_the_message(home):
     assert "What is a monad" in kept and "And in one word?" in kept and "re: " in kept
 
 
+def test_a_chat_named_before_its_first_message_is_listed_with_that_message(home):
+    gw = make_gateway(home)
+    gw.handle_cmd("/new", "My title")
+    events = say(gw, "hi")
+    # The page adds a chat to its list when it hears of its name, which used to need a title call.
+    before_the_reply = events[: [kind for kind, _data in events].index("delta")]
+    assert [d["title"] for kind, d in before_the_reply if kind == "chat_titled"] == ["My title"]
+    assert [c["title"] for c in gw.list_chats()] == ["My title"]
+
+
 @pytest.mark.parametrize("where", ["here", "in the terminal"])
 @pytest.mark.parametrize("which", ["the open chat", "another chat"])
 def test_a_name_given_while_the_title_is_written_stays(home, where, which):
