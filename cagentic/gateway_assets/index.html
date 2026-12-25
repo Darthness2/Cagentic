@@ -205,6 +205,10 @@
   </main>
 
   <section class="cmd-area" aria-label="Message composer">
+    <div id="queueBox" class="queue hidden" role="group" aria-labelledby="queueHead">
+      <p id="queueHead" class="queue-head"></p>
+      <ul id="queueList" class="queue-list"></ul>
+    </div>
     <div id="attachBar" class="attach-bar hidden"></div>
     <div class="cmd-box" id="cmdBox">
       <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Commands"></div>
@@ -231,12 +235,6 @@
       <div id="starterPromptList" class="quick-cards"></div>
     </div>
     <div class="cmd-footer">
-      <span id="queuedNote" class="queued-note hidden">
-        <svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg>
-        <span class="queued-label">Sends next:</span>
-        <span id="queuedText" class="queued-text"></span>
-        <button id="queuedCancel" class="icon-btn sm" type="button" title="Don't send this; put it back in the message box" aria-label="Cancel the queued message"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
-      </span>
       <span id="hintText" class="keyboard-hint" aria-hidden="true"></span>
       <span id="busyLabel" class="busy-label sr-only" role="status" aria-live="polite"></span>
       <button id="tokenStats" class="token-stats hidden" type="button" title="Context: how much of this chat the model can hold" aria-haspopup="dialog" aria-expanded="false" aria-controls="ctxPanel">

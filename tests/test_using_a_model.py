@@ -402,3 +402,83 @@ def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) ->
         "qwen4:35b": "slow",
         "huge:200b": "no",
     }
+
+
+# ---------------------------------------------- writing while a reply is written --
+
+_BOX = r"""
+let _queue=[], _queueAt=null, _attachments=[];
+const state={busy:true}, input={value:''};
+const $=()=>null, renderQueue=()=>{}, syncHint=()=>{}, saveDraft=()=>{}, autoGrow=()=>{}, syncComposerState=()=>{};
+const consumeAttachments=text=>({message:text,attachments:[]});
+const restoreComposerDraft=(text,p)=>{ input.value=p.displayText; };
+const type=text=>{ input.value=text; return queueMessage(); };
+const waiting=()=>_queue.map(q=>q.message);
+"""
+
+
+def _box(expr: str):
+    return page(
+        f"(()=>{{ {expr} }})()",
+        "fromComposer",
+        "queueMessage",
+        "unqueue",
+        "stashQueue",
+        before=_BOX,
+    )
+
+
+@needs_node
+def test_several_messages_can_wait_for_a_reply() -> None:
+    """The second message replaced the first without a word."""
+    assert _box("type('one'); type('two'); type('  '); return [waiting(), input.value]") == [
+        ["one", "two"],
+        "  ",
+    ]
+    # They go out in the order they were written, one per finished reply.
+    assert _box("type('one'); type('two'); return [unqueue(false).message, waiting()]") == [
+        "one",
+        ["two"],
+    ]
+    # A command acts on the chat as it is now, so it can't wait.
+    assert _box("return [type('/clear'), waiting(), input.value]") == [False, [], "/clear"]
+
+
+@needs_node
+def test_a_waiting_message_is_never_lost() -> None:
+    # After Stop the first one is back in the box, unless something is being written there.
+    assert _box("type('one'); type('two'); unqueue(true); return [input.value, waiting()]") == [
+        "one",
+        ["two"],
+    ]
+    assert _box(
+        "type('one'); input.value='half'; unqueue(true); return [input.value, waiting()]"
+    ) == [
+        "half",
+        ["one"],
+    ]
+    # Leaving the chat keeps them as its draft; sent later they would land in another chat.
+    assert _box(
+        "type('one'); type('two'); input.value='half'; stashQueue(); return [input.value, waiting()]"
+    ) == [
+        "one\n\ntwo\n\nhalf",
+        [],
+    ]
+
+
+def test_the_message_box_grows_and_long_messages_fold() -> None:
+    assert "window.innerHeight*.4" in JS and "max-height: max(130px, 40vh)" in CSS
+    assert "foldLong(r)" in JS and ".user-message-text.folded" in CSS
+
+
+def test_escape_in_a_menu_closes_the_menu_and_not_the_reply() -> None:
+    header = JS[JS.index("$('#headerMenu').addEventListener('keydown'") :]
+    escape = header[header.index("e.key==='Escape'") :][:120]
+    assert "e.stopPropagation()" in escape
+
+
+def test_the_first_screen_is_for_everybody_and_helps_without_a_model() -> None:
+    quick = JS[JS.index("const QUICK=[") : JS.index("function showEmpty()")]
+    assert "codebase" not in quick.split("const QUICK=[")[1]
+    assert "Get a model for this computer" in quick and "Use ChatGPT or Claude" in quick
+    assert "Choose a model first" in JS

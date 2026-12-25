@@ -1720,30 +1720,44 @@ $('#workspacePane').addEventListener('keydown',e=>{
 /* Suggestions use the same icon family as the rest of the UI and stay short
    enough to feel like directions rather than a feature catalogue. The live
    composer remains the only composer and precedes these buttons in DOM order. */
-const QUICK = [
-  {icon:'i-folder', title:'Review this workspace', sub:'Map the codebase, recent work, and likely next steps', prompt:'Review this workspace and help me decide what to do next'},
-  {icon:'i-search', title:'Research a question', sub:'Compare sources and return a clear, useful answer', prompt:'Research and summarize '},
-  {icon:'i-edit', title:'Draft and refine', sub:'Turn rough notes into polished, purposeful writing', prompt:'Help me draft '},
+// Three things most people come for. "Review this workspace: map the codebase" was the first thing
+// anybody read here, developer or not.
+const QUICK=[
+  {icon:'i-attach',title:'Ask about a file',sub:'Get a summary, or find something in it',run:()=>{ _fileQuestion=true; $('#fileInput').click(); }},
+  {icon:'i-search',title:'Look something up',sub:'Search the web and compare what it says',run:()=>startWith('Look up ')},
+  {icon:'i-edit',title:'Write something',sub:'An email, a post, a plan, a first draft',run:()=>startWith('Help me write ')},
 ];
+// Without a model there is nobody to talk to, so the first screen is about getting one.
+const NO_MODEL=[
+  {icon:'i-cube',title:'Get a model for this computer',sub:'Free and private. See which ones run well here',run:()=>openModels('recommended')},
+  {icon:'i-plus',title:'Use ChatGPT or Claude',sub:'With your own OpenAI or Anthropic key',run:()=>openSettings('models',{focus:'#stProviders'})},
+];
+let _fileQuestion=false;
+function startWith(text){ input.value=text; autoGrow(); syncComposerState(); input.focus(); input.setSelectionRange(text.length,text.length); }
 function showEmpty() {
   clearLog();
   setEmptyMode(true);
   const wrap=document.createElement('div'); wrap.className='j-empty';
-  const who=(state.userName||'').trim().split(/\s+/)[0];
-  wrap.innerHTML=
-    '<h1 class="j-empty-title">What should we work on'+(who?', '+esc(who):'')+'?</h1>'+
-    '<p class="j-empty-sub">Start with a thought or choose a direction below.</p>';
+  const who=(state.userName||'').trim().split(/\s+/)[0], none=!state.settings.model;
+  wrap.innerHTML=none
+    ?'<h1 class="j-empty-title">Choose a model to start</h1><p class="j-empty-sub">A model is what answers you. It can run on this computer or in the cloud.</p>'
+    :'<h1 class="j-empty-title">What should we work on'+(who?', '+esc(who):'')+'?</h1>'+
+      '<p class="j-empty-sub">Ask anything, or start with one of these.</p>';
   log.appendChild(wrap);
+  syncModelNeed();
   const promptList=$('#starterPromptList');
   if(!promptList) return;
-  promptList.innerHTML=QUICK.map((q,i)=>`<button class="qcard" type="button" style="--i:${i}" data-prompt="${esc(q.prompt)}">`+
+  const have=(state.settings.models||[]).length, cards=none
+    ?[...(have?[{icon:'i-check',title:'Pick one you already have',sub:have===1?'1 model is ready':have+' models are ready',run:()=>toggleModelMenuSoon()}]:[]),...NO_MODEL]:QUICK;
+  $('#starterPromptsTitle').hidden=none;
+  promptList.innerHTML=cards.map((q,i)=>`<button class="qcard" type="button" style="--i:${i}">`+
       `<svg class="ico qcard-icon" aria-hidden="true"><use href="#${q.icon}"/></svg>`+
       `<span class="qcard-text"><span class="qcard-title">${esc(q.title)}</span>`+
       `<span class="qcard-sub">${esc(q.sub)}</span></span></button>`).join('');
-  promptList.querySelectorAll('.qcard').forEach(c=>{
-    c.onclick=()=>{ input.value=c.dataset.prompt; autoGrow(); syncComposerState(); input.focus(); };
-  });
+  promptList.querySelectorAll('.qcard').forEach((c,i)=>{ c.onclick=()=>cards[i].run(); });
 }
+// "Ask Cagentic…" with nobody there to ask.
+function syncModelNeed(){ input.placeholder=state.settings.model?'Ask Cagentic\u2026':'Choose a model first'; }
 
 // ---- RENDERING --------------------------------------------------------------
 let _userMsgIdx=0;
@@ -1829,7 +1843,17 @@ function addUser(text,presentation={}){
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText);
-  getThread().appendChild(r); trimThread(); scrollDown(true); return r;
+  getThread().appendChild(r); foldLong(r); trimThread(); scrollDown(true); return r;
+}
+// A pasted log or file filled several screens before the answer. It folds, and opens on request.
+function foldLong(row){
+  const text=row.querySelector('.user-message-text');
+  // Measuring forces a layout, so only what could be long is measured.
+  if(!text||(text.textContent.length<700&&text.textContent.split('\n').length<12)||text.scrollHeight<=340) return;
+  const b=document.createElement('button'); b.type='button'; b.className='fold-btn';
+  const set=folded=>{ text.classList.toggle('folded',folded); b.textContent=folded?'Show all':'Show less'; b.setAttribute('aria-expanded',folded?'false':'true'); };
+  b.onclick=()=>set(!text.classList.contains('folded'));
+  text.after(b); set(true);
 }
 // ---- DOM HELPERS (shared) ---------------------------------------------------
 function truncateAfter(row, includeSelf){
@@ -1935,7 +1959,7 @@ function editMsg(idx,row,origText){
   actions.querySelector('.edit-cancel').onclick=cancel;
   ta.addEventListener('keydown',e=>{
     if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();save();}
-    if(e.key==='Escape'){e.preventDefault();cancel();}
+    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();cancel();}
   });
 }
 function addAssistant(html, tools, raw){
@@ -2541,6 +2565,9 @@ function handle(ev){
     live.tokensIn=+d.used||0;
     showContextMeter(d);
   } else if(k==='compact'){
+    // Dropping old reasoning and joining two unanswered messages lose nothing of the chat, and said
+    // "Older messages condensed" on the third message of a new one.
+    if(d.strategy==='snipCompact'||d.strategy==='contextCollapse') return;
     // One quiet line where it happened. The terminal's "compacting context (~96,412 \u2192
     // \u226496,000 tokens)\u2026" used to be printed into the chat, and what it freed never was.
     settleLiveBody(false); addCompactMark(d); keepThinkingLast();
@@ -2806,7 +2833,7 @@ $('#ctxMenu').addEventListener('keydown',e=>{
     e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
   } else if(e.key==='Home'){ e.preventDefault(); items[0].focus(); }
   else if(e.key==='End'){ e.preventDefault(); items[items.length-1].focus(); }
-  else if(e.key==='Escape'){ e.preventDefault(); hideCtx(true); }
+  else if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); hideCtx(true); }
 });
 $('#ctxMenu').addEventListener('focusout',e=>{
   if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget)) hideCtx();
@@ -3009,7 +3036,7 @@ function renderSessions(){
   // --- Projects expandable group ---
   const projGrp=document.createElement('div'); projGrp.className='sess-group';
   const projHead=document.createElement('div'); projHead.className='sess-group-head'+(state._openProjectsRoot?' open':'');
-  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Projects</span><span class="sg-count">'+state.projects.length+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
+  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Projects</span><span class="sg-count">'+(state.projects.length||'')+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
   wireDisclosure(projHead.querySelector('.sg-disclosure'),state._openProjectsRoot,'projects','projects-root',()=>{
     state._openProjectsRoot=!state._openProjectsRoot; renderSessions();
   });
@@ -3123,7 +3150,7 @@ function clearDrafts(){ try{ localStorage.removeItem(DRAFTS_KEY); }catch(e){} }
 function switchDraft(cur){
   const key=(cur.messages&&cur.messages.length)?cur.id:'new';
   if(key===_draftKey) return;
-  if(_draftKey) saveDraft();
+  if(_draftKey){ stashQueue(); saveDraft(); }
   _draftKey=key;
   input.value=_drafts()[key]||'';
   autoGrow(); syncComposerState();
@@ -3326,6 +3353,9 @@ function fmtSize(n){
 function setModelBadge(m){
   const n=$('#msName'); if(!n) return;
   n.textContent=m?modelTitle(m):'Choose a model'; paintModelState();
+  // Having a model or not changes what the first screen is for.
+  const had=input.placeholder!=='Choose a model first'; syncModelNeed();
+  if(had!==!!m&&log.querySelector('.j-empty')) showEmpty();
 }
 async function boot(){
   setBootReady(false);
@@ -3374,11 +3404,14 @@ async function newChat(){
     state.creatingChat=false; setBootReady(state.bootReady);
   }
 }
+// Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
+// the conversation, so there the conversation gets the focus.
+function focusChat(){ (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
 async function loadChat(id){
   if(!state.bootReady) return;
   try{
     const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); if(current.model){state.settings.model=current.model;setModelBadge(current.model);renderModelMenu();} closeSessions(false,false);
-    setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
+    setConnectionState('online'); requestAnimationFrame(focusChat);
   }catch(e){ setConnectionState('offline'); addNote('That chat could not be opened. Try again.',true); }
 }
 async function deleteChat(id){
@@ -3712,6 +3745,8 @@ function toggleModelMenu(open){
   loadModelCatalog(); memPoll();
   requestAnimationFrame(()=>$('#mmSearch').focus());
 }
+// From inside a click: the same click, on its way up, would close the menu again.
+function toggleModelMenuSoon(ms=0){ setTimeout(()=>toggleModelMenu(true),ms); }
 function closeModelMenu(){
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
@@ -3784,7 +3819,7 @@ $('#headerMenu').addEventListener('keydown',e=>{
     e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
   } else if(e.key==='Home'){ e.preventDefault(); items[0].focus(); }
   else if(e.key==='End'){ e.preventDefault(); items[items.length-1].focus(); }
-  else if(e.key==='Escape'){ e.preventDefault(); closeHeaderMenu(true); }
+  else if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeHeaderMenu(true); }
   else if(e.key==='Tab'){
     e.preventDefault(); closeHeaderMenu();
     (e.shiftKey?$('#headerMenuBtn'):$('#mainContent')).focus();
@@ -3873,15 +3908,18 @@ function toggleVoiceOut(){
 
 // ---- SEND -------------------------------------------------------------------
 function syncComposerState(){
-  const ready=_attachments.some(a=>a.path&&!a.error&&!a.pending);
-  const uploading=_attachments.some(a=>a.pending);
-  // Keep the textarea available while a response streams so the next thought
-  // can be drafted immediately. Sending and input side effects stay gated
-  // until the current turn completes.
+  const ready=_attachments.some(a=>a.path&&!a.error&&!a.pending), uploading=_attachments.some(a=>a.pending);
+  const typed=input.value.trim(), something=!!typed||ready;
+  // The next message can be written, given files and sent while a reply is still coming; it waits its
+  // turn above the box. Only a command can't wait, because it acts on the chat as it is now.
+  const next=state.busy&&something&&!typed.startsWith('/');
   input.disabled=!state.bootReady;
-  $('#attachBtn').disabled=state.busy||!state.bootReady;
+  $('#attachBtn').disabled=!state.bootReady;
   $('#micBtn').disabled=state.busy||!state.bootReady;
-  sendBtn.disabled=state.busy||!state.bootReady||uploading||(!input.value.trim()&&!ready);
+  sendBtn.classList.toggle('hidden',state.busy&&!next);
+  $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
+  sendBtn.disabled=!state.bootReady||uploading||!something;
+  sendBtn.title=uploading?'Waiting for the file to upload':state.busy?'Send when this reply is done (Enter)':'Send (Enter)';
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
@@ -3890,9 +3928,7 @@ function setBusy(on){
   // second time under the composer was noise. The label stays for screen readers.
   const bl=$('#busyLabel');
   if(bl){ bl.textContent=on&&live.thinking?waitLabel()+'…':''; }
-  syncHint();
-  sendBtn.classList.toggle('hidden',on);
-  $('#stopBtn').classList.toggle('hidden',!on); syncComposerState(); _syncWorkspacePane();
+  syncHint(); syncComposerState(); renderQueue(); _syncWorkspacePane();
 }
 // A turn that ends early (Stop, an error, a dropped connection) can leave an
 // approval card with live buttons and a tool row that says "Running…" forever.
@@ -3961,7 +3997,7 @@ async function send(text,presentation={}){
     const parts=text.split(/\s+/);
     const cmd=parts[0].slice(1);
     // Without a name it printed the model's tag into the chat; the menu shows it and can change it.
-    if(/^models?$/.test(cmd)&&!parts[1]){ setTimeout(()=>toggleModelMenu(true),0); return; }
+    if(/^models?$/.test(cmd)&&!parts[1]){ toggleModelMenuSoon(); return; }
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
     setBusy(true);
@@ -4095,7 +4131,10 @@ function consumeAttachments(text){
   return {message:text?text+'\n\n'+mentions:mentions,attachments};
 }
 $('#attachBtn').onclick=()=>$('#fileInput').click();
-$('#fileInput').addEventListener('change',e=>{ addFiles(e.target.files); e.target.value=''; });
+$('#fileInput').addEventListener('change',e=>{
+  if(_fileQuestion&&e.target.files.length&&!input.value.trim()) startWith('Summarize this file');
+  _fileQuestion=false; addFiles(e.target.files); e.target.value='';
+});
 input.addEventListener('paste',e=>{
   const items=[...(e.clipboardData&&e.clipboardData.items||[])];
   const files=items.filter(it=>it.kind==='file').map(it=>it.getAsFile()).filter(Boolean);
@@ -4206,45 +4245,87 @@ if(THEME_MEDIA.addEventListener){
 }
 
 // ---- COMPOSER + WIRING ------------------------------------------------------
-function autoGrow(){ input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,130)+'px'; }
-// ---- QUEUED MESSAGE ---------------------------------------------------------
-// Enter while a reply is streaming used to do nothing at all, with the Send
-// button hidden behind Stop. Now the message waits and is sent when the reply
-// finishes. One at a time: a second Enter replaces the first rather than
-// building a backlog nobody can see. Stopping the reply, or a failed turn,
-// hands the text back to the composer instead of sending it into a conversation
-// that did not go the way the message assumed.
-let _queued=null;
-function renderQueued(){
-  const el=$('#queuedNote'); if(!el) return;
-  el.classList.toggle('hidden',!_queued);
-  if(_queued) $('#queuedText').textContent=_queued.presentation.displayText||_queued.message;
-  syncHint();
+// Up to two fifths of the window: at five lines the box began to scroll, so a longer message or a
+// pasted one was written through a slot.
+function autoGrow(){
+  input.style.height='auto';
+  input.style.height=Math.min(input.scrollHeight,Math.max(130,Math.round(window.innerHeight*.4)))+'px';
+  scrollDown();
+}
+// ---- QUEUED MESSAGES --------------------------------------------------------
+// Enter while a reply is written puts the message here, above the box, and it goes out when the reply
+// is done. There used to be room for one: a second replaced the first without a word, and the only
+// way to change it was to cancel it. Stopping the reply, or a failed turn, sends nothing, since the
+// conversation didn't go the way the message assumed: the first goes back into the box and the rest
+// wait for the next reply.
+let _queue=[], _queueAt=null;   // _queueAt: the place of the one being edited in the box
+function renderQueue(){
+  const box=$('#queueBox'); if(!box) return;
+  box.classList.toggle('hidden',!_queue.length);
+  if(!_queue.length){ $('#queueList').innerHTML=''; return; }
+  $('#queueHead').textContent=state.busy?'Sent when this reply is done':'Sent after your next message';
+  $('#queueList').innerHTML=_queue.map((q,i)=>{
+    const files=(q.presentation.attachments||[]).map(a=>a.name), text=q.presentation.displayText||files.join(', ');
+    return '<li class="queue-row"><span class="queue-text" title="'+esc(text)+'">'+esc(text)+'</span>'+
+      (files.length&&q.presentation.displayText?'<span class="queue-files">'+files.length+(files.length===1?' file':' files')+'</span>':'')+
+      '<button class="icon-btn sm" type="button" data-q-edit="'+i+'" title="Edit" aria-label="Edit this message"><svg class="ico" aria-hidden="true"><use href="#i-edit"/></svg></button>'+
+      '<button class="icon-btn sm" type="button" data-q-drop="'+i+'" title="Don’t send" aria-label="Don’t send this message"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button></li>';
+  }).join('');
+}
+function fromComposer(){
+  const typed=input.value.trim(), outgoing=consumeAttachments(typed);
+  if(!outgoing.message) return null;
+  input.value=''; autoGrow(); syncComposerState(); saveDraft();
+  return {message:outgoing.message,presentation:{displayText:typed,attachments:outgoing.attachments}};
 }
 function queueMessage(){
-  const typed=input.value.trim();
-  if(!typed||typed.startsWith('/')) return false;
-  _queued={message:typed,presentation:{displayText:typed,attachments:[]}};
-  input.value=''; autoGrow(); syncComposerState(); saveDraft(); renderQueued();
+  if(input.value.trim().startsWith('/')) return false;
+  const q=fromComposer(); if(!q) return false;
+  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null; renderQueue(); syncHint();
   const status=$('#responseStatus'); if(status) status.textContent='Message queued. It will be sent when this reply finishes.';
   return true;
 }
+// The next message to send or, after a stop or a failure (`restore`), the first one back in the box.
 function unqueue(restore){
-  const q=_queued; _queued=null; renderQueued();
-  if(q&&restore){ if(!input.value) input.value=q.message; autoGrow(); syncComposerState(); saveDraft(); }
+  if(!_queue.length||(restore&&(input.value.trim()||_attachments.length))){ renderQueue(); return null; }
+  const q=_queue.shift(); if(_queueAt) _queueAt--; renderQueue(); syncHint();
+  if(restore){ restoreComposerDraft(q.message,q.presentation); saveDraft(); }
   return q;
 }
+// Leaving a chat turns what was waiting into its draft: sending it later would send it to the chat
+// that is open by then.
+function stashQueue(){
+  if(!_queue.length) return;
+  const waiting=_queue.map(q=>q.presentation.displayText).filter(Boolean); _queue=[];
+  input.value=[...waiting,input.value.trim()].filter(Boolean).join('\n\n'); renderQueue();
+}
+$('#queueList').addEventListener('click',e=>{
+  const edit=e.target.closest('[data-q-edit]'), drop=e.target.closest('[data-q-drop]'); if(!edit&&!drop) return;
+  const i=+(edit||drop).dataset[edit?'qEdit':'qDrop'];
+  if(drop){
+    const [q]=_queue.splice(i,1); renderQueue(); syncHint(); input.focus();
+    toast('Message removed',false,{label:'Undo',run:()=>{ _queue.splice(Math.min(i,_queue.length),0,q); renderQueue(); syncHint(); }});
+    return;
+  }
+  // Whatever is in the box takes the place of the one being edited, so neither is lost.
+  const mine=fromComposer(), [q]=_queue.splice(i,1,...(mine?[mine]:[]));
+  _queueAt=mine?null:i;
+  restoreComposerDraft(q.message,q.presentation); saveDraft(); renderQueue(); syncHint();
+  input.focus(); input.setSelectionRange(input.value.length,input.value.length);
+});
 // The one line under the composer: which key sends, or what Enter does right now.
 function syncHint(){
   const el=$('#hintText'); if(!el) return;
   const mod=prefs.sendKey==='mod', key=mod?MOD_KEY+'+Enter':'Enter', other=mod?'Enter':'Shift+Enter';
   let text='';
-  if(state.busy) text=_queued?'':(key+' to send next \u00b7 Esc to stop');
+  if(state.busy) text=input.value.trim().startsWith('/')?'Commands work when the reply is done \u00b7 Esc to stop':key+' to send next \u00b7 Esc to stop';
   else if(document.activeElement===input&&!input.value) text=key+' to send \u00b7 '+other+' for a new line';
   el.textContent=text; el.classList.toggle('show',!!text);
 }
 function submit(){
   if(!state.bootReady) return;
+  // Enter went ahead without a file that was still uploading.
+  if(_attachments.some(a=>a.pending)){ toast('One moment, the file is still uploading'); return; }
   if(state.busy){
     if(!queueMessage()){
       // Nothing to queue (empty, or a command that can't wait): draw the eye to
@@ -4253,11 +4334,8 @@ function submit(){
     }
     return;
   }
-  const typed=input.value.trim();
-  const outgoing=consumeAttachments(typed);
-  if(!outgoing.message||state.busy)return;
-  input.value=''; autoGrow(); syncComposerState(); saveDraft();
-  send(outgoing.message,{displayText:typed,attachments:outgoing.attachments});
+  if(!state.settings.model&&!input.value.trim().startsWith('/')){ toggleModelMenuSoon(); return; }
+  const q=fromComposer(); if(q) send(q.message,q.presentation);
 }
 input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); warmModel(); });
 input.addEventListener('focus',()=>syncHint());
@@ -4280,7 +4358,6 @@ function copyLastReply(){
   const btn=last&&last.querySelector('.msg-actions.reply [data-act="copy"]');
   if(btn){ btn.click(); toast('Reply copied'); } else toast('There is no reply to copy yet.',true);
 }
-$('#queuedCancel').onclick=()=>{ unqueue(true); input.focus(); };
 sendBtn.onclick=submit;
 $('#stopBtn').onclick=abortGeneration;
 $('#micBtn').onclick=toggleMic;
@@ -5065,7 +5142,7 @@ function paletteActions(){
   const acts=[
     {icon:'i-plus',label:'New chat',hint:MOD_KEY+' ⇧ O',run:()=>newChat()},
     // Once the palette has closed: closing hands focus back, and the menu's search box wants it.
-    {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' ⇧ M',run:()=>setTimeout(()=>toggleModelMenu(true),60)},
+    {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' ⇧ M',run:()=>toggleModelMenuSoon(60)},
     {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
     {icon:'i-download',label:'Get models',run:()=>openModels()},
     {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},

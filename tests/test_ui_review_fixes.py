@@ -292,7 +292,7 @@ def test_enter_during_a_reply_queues_the_message() -> None:
     finish = _function("finishTurn")
     # Sent only after a reply that completed; handed back after a stop or a failure.
     assert "unqueue(!announce)" in finish
-    assert 'id="queuedNote"' in _HTML and 'id="queuedCancel"' in _HTML
+    assert 'id="queueBox"' in _HTML and 'id="queueList"' in _HTML
 
 
 # -- saying things in the right place -----------------------------------------
