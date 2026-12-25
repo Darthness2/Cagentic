@@ -888,7 +888,8 @@ class Gateway:
         raw_token = gw_cfg.get("token")
         pinned = raw_token.strip() if isinstance(raw_token, str) else ""
         self.token = pinned or secrets.token_urlsafe(32)
-        # Set by the Mac desktop app: its window's page may use eval (see _CSP_DESKTOP_EVAL).
+        # Set by the desktop app on a Mac and on Linux: its window's page may use eval (see
+        # _CSP_DESKTOP_EVAL).
         self.desktop_shell_eval = False
 
         # A pairing window is opened deliberately (/token) and closes on the
@@ -5777,8 +5778,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _gw(self) -> Gateway:
         return self.server.gateway  # type: ignore[attr-defined]
 
-    # The desktop window's page on macOS: the same policy plus 'unsafe-eval', which pywebview's
-    # bridge needs there (see DesktopApp._on_gateway). Only for the page the app itself opens
+    # The desktop window's page on macOS and Linux: the same policy plus 'unsafe-eval', which
+    # pywebview's bridge needs there (see DesktopApp._on_gateway). Only for the page the app opens
     # (?shell=desktop), only when the app turned it on; a browser tab keeps the strict policy.
     _CSP_DESKTOP_EVAL = _CSP.replace("script-src 'self';", "script-src 'self' 'unsafe-eval';")
 

@@ -1286,13 +1286,14 @@ class DesktopApp:
         self._wait(self._loaded, 15.0)
         self._run_js("window.cagenticSplash && cagenticSplash.leave()", wait=1.0)
         time.sleep(0.28)  # the splash's fade-out
-        # WKWebView holds the scripts pywebview runs to the page's Content-Security-Policy, and
-        # pywebview needs eval: evaluate_js wraps every script in eval(), and window.pywebview.api
-        # is built with new Function. Under the gateway's plain "script-src 'self'" the Mac app
-        # never got its update card or Settings > Updates row (0.5.0 never offered 0.6.0), and
-        # every Settings button that calls back into the app was dead. WebView2 lets the
-        # embedder's eval through, so Windows keeps the strict policy.
-        if sys.platform == "darwin":
+        # WKWebView, WebKitGTK and Qt hold the scripts pywebview runs to the page's
+        # Content-Security-Policy, and pywebview needs eval: evaluate_js wraps every script in
+        # eval(), and window.pywebview.api is built with new Function. Under the gateway's plain
+        # "script-src 'self'" the Mac app never got its update card or Settings > Updates row
+        # (0.5.0 never offered 0.6.0), and every Settings button that calls back into the app was
+        # dead; on Linux the same, and quitting asked nothing. WebView2 lets the embedder's eval
+        # through, so Windows keeps the strict policy.
+        if sys.platform != "win32":
             gateway.desktop_shell_eval = True
         self.gateway = gateway
         _log.info("gateway ready on port %s", gateway.port)
