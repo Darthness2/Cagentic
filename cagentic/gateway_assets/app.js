@@ -1848,19 +1848,15 @@ function truncateAfter(row, includeSelf){
   _userMsgIdx=thread.querySelectorAll('.msg-row.user').length;
 }
 
-// reconcileCurrent() re-renders the chat from the saved session, which wipes the
-// error note the stream already showed. Carry the reason into the note it adds, or
-// a model that fails to load (Mac, Dec 2026) reads only as "could not be completed".
-function withReason(summary,reason){
-  const why=String(reason||'').trim();
-  return why?summary+' '+why:summary+' The conversation was restored to the gateway state.';
-}
+// Draws the chat again from what is saved, where a failed reply says why it failed. `message` is
+// for what the chat doesn't know, such as a message that was never accepted.
 async function reconcileCurrent(message){
   try{
     const b=await api('/api/bootstrap'), current=requireCurrent(b);
     state.chats=b.chats||[]; state.projects=b.projects||[];
     clearViewport(); setCurrent(current); renderSessions(); setConnectionState('online');
-    if(message) addNote(message,true);
+    const last=(current.messages||[]).at(-1);
+    if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
     return true;
   }catch(e){
     setConnectionState('offline'); setBootReady(false);
@@ -1887,12 +1883,12 @@ async function streamEdit(idx,text){
     const outcome=await readSSE(response,handle);
     clearThinking();
     if(state.busy) finishTurn(!outcome.hadError,!outcome.hadError);
-    if(outcome.hadError) await reconcileCurrent(withReason('The edited turn could not be completed.',outcome.errorText));
+    if(outcome.hadError) await reconcileCurrent(outcome.errorText);
   }catch(e){
     if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false,false); return; }
     setConnectionState('offline'); clearThinking();
     if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The edit was interrupted. The conversation was restored to the gateway state.');
+    await reconcileCurrent('The window lost touch with Cagentic, so this reply was stopped.');
   }
 }
 
@@ -2111,14 +2107,14 @@ function addCompactMark(d){
 // A line about the chat itself. `how` is true for a problem, or {bad, actions:[{label, run}]}:
 // a problem with a known way out carries the button for it, so nobody has to go looking.
 function addNote(text, how){
-  const {bad=false,actions=[]}=how&&typeof how==='object'?how:{bad:!!how};
+  const {bad=false,actions=[],once=false}=how&&typeof how==='object'?how:{bad:!!how};
   text=String(text||'').trim();
   // Engine notes are written lowercase for the terminal ("the 54 enabled
   // tools take…"); in the chat they read as sentences.
   if(text) text=text.charAt(0).toUpperCase()+text.slice(1);
   // The context-size warning arrived on every turn, so a chat grew one
-  // identical paragraph per message. Say a note once per chat.
-  if(!bad&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
+  // identical paragraph per message. Those are said once per chat.
+  if(once&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
   const n=document.createElement('div'); n.className='note-row'+(bad?' err':'');
   n.setAttribute('role',bad?'alert':'status');
   const p=document.createElement('div'); p.className='note-text'; p.textContent=text; n.append(p);
@@ -2135,6 +2131,10 @@ function addNote(text, how){
   getThread().appendChild(n); scrollDown();
   return n;
 }
+// Why a reply ends where it does: stopped, failed or cut off. Saved with the chat (`ending`), so
+// this line is the same live and after coming back to it, where the reason used to be gone and
+// only the question was left. A failure's `code` says which way out to offer beside it.
+function addEnding(e){ return e&&e.text?addNote(e.text,{bad:e.how==='failed'}):null; }
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
   box.setAttribute('role','group'); box.setAttribute('aria-label','Approval needed');
@@ -2380,18 +2380,29 @@ function flushLiveBody(){
   if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
   paintLiveBody(true);
 }
-function settleLiveBody(discard=false){
+function settleLiveBody(){
   finishThinking();
   if(!live.body) return;
-  if(discard){
-    if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
-    _liveRenderFrame=0;
-    live.body.closest('.msg-row.assistant')?.remove();
-  } else {
-    flushLiveBody(); stashLiveRaw();
-    live.body.classList.remove('cursor');
-  }
+  flushLiveBody(); stashLiveRaw();
+  live.body.classList.remove('cursor');
   live.body=null; live.raw='';
+}
+function dropLiveBody(){
+  if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
+  _liveRenderFrame=0;
+  if(live.body) live.body.remove();
+  live.body=null; live.raw='';
+}
+// The model is asked again from the start of this step. What the failed try had shown goes; the
+// steps before it stay. Every warning used to do this, and took the whole reply with it, the
+// tools it had used and all.
+function restartLiveStep(){
+  finishThinking(); dropLiveBody();
+  const row=live.row, box=row&&row.querySelector('.think-box'), before=live.thought;
+  if(box&&before&&before.length){ box._text.data=box._text.data.slice(0,before.length); box._ms=before.ms; labelThinkBox(box); }
+  else if(box) box.remove();
+  if(row&&!row.querySelector('.think-box,.tool-row,.msg-body[data-settled]')){ row.remove(); live.row=null; }
+  if(!live.thinking) showThinking(!!live.row);
 }
 // ---- WAITING FOR THE MODEL ----------------------------------------------------
 // The wait before a local model's first word is mostly not thinking: a 21 GB model takes a minute
@@ -2501,6 +2512,7 @@ function handle(ev){
   // Every step of a turn starts with one. After a tool has run, a local model reads the result for
   // seconds or minutes, and the screen showed nothing at all.
   if(k==='context'&&state.busy&&!live.thinking&&live.row) showThinking(true);
+  if(k==='context'){ const box=live.row&&live.row.querySelector('.think-box'); live.thought=box?{length:box._text.length,ms:box._ms}:null; }
   if(k!=='thinking'&&k!=='context'&&k!=='chat_titled') finishThinking();
   if(k==='delta'){
     if(!live.body) ensureLiveBody();
@@ -2511,6 +2523,8 @@ function handle(ev){
   } else if(k==='assistant'){
     const txt=(d.text||'');
     if(!live.body&&stripHud(txt)){ensureLiveBody();live.body.innerHTML=md(stripHud(txt));live.raw=txt;live.row.classList.remove('tool-only');}
+    // Nothing left of it: the text was a tool call the model wrote out.
+    else if(live.body&&!stripHud(txt)) dropLiveBody();
     else if(live.body){ live.raw=txt; flushLiveBody(); }
     if(live.body) live.body.classList.remove('cursor');
     renderPanels(txt);
@@ -2518,7 +2532,9 @@ function handle(ev){
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
-    addPlanBlock(d.steps||[]); settleLiveSegment();
+    // Above the reply it belongs to, where it also is when the chat is opened again. The reply
+    // goes on in the same place: cut in two here, its text appeared twice.
+    const box=addPlanBlock(d.steps||[]); if(box&&live.row) live.row.before(box);
   } else if(k==='tool_call'){
     // The engine sends the plain-words label with every call. Dropping it here showed
     // "read_file" while a reply streamed, and "Read a file" only after a reload.
@@ -2543,16 +2559,18 @@ function handle(ev){
   } else if(k==='compact'){
     // One quiet line where it happened. The terminal's "compacting context (~96,412 \u2192
     // \u226496,000 tokens)\u2026" used to be printed into the chat, and what it freed never was.
-    settleLiveBody(false); addCompactMark(d); keepThinkingLast();
+    settleLiveBody(); addCompactMark(d); keepThinkingLast();
   } else if(k==='info'){
     if(d.topic==='compact') return;
-    addNote(d.text,false); settleLiveBody(false); keepThinkingLast();
-  } else if(k==='warn'){ settleLiveBody(true); addNote(d.text,false); keepThinkingLast();
-  } else if(k==='error'){ settleLiveBody(false); addNote(d.text||'Something went wrong. Try again.',true);
+    addNote(d.text,{once:true}); settleLiveBody(); keepThinkingLast();
+  } else if(k==='warn'){
+    if(d.restart) restartLiveStep();
+    addNote(d.text,{once:true}); keepThinkingLast();
+  } else if(k==='error'){ settleLiveBody(); addEnding({how:'failed',text:d.text||'Something went wrong. Try again.',code:d.code});
   } else if(k==='widget'){
     // show_widget SSE event — render a dedicated specialty card in the output
     // workspace, using the same renderer as fenced visual-output directives.
-    live.body=null;
+    settleLiveSegment();
     renderWidget(d);
   } else if(k==='chat_titled'){
     // A new chat is named before its first reply, so it joins the sidebar now
@@ -2567,6 +2585,7 @@ function handle(ev){
     // per-turn cost while silently growing every turn.
     const stats=statsRow(d.stats||{...(d.turn_usage||{}),cost:d.cost});
     if(stats) placeStats(live.row,stats);
+    addEnding(d.ending);
     live.turnStart=null;
   }
   scrollDown();
@@ -3165,6 +3184,10 @@ function setCurrent(cur){
         const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(row,stats);
       }
       else pendingTools.push(...tools);
+      if(m.ending){
+        if(pendingTools.length||pendingThinks.length){ row=withThinks(addAssistant('',pendingTools)); pendingTools=[]; idx++; }
+        addEnding(m.ending);
+      }
     }
     if(row) row.style.setProperty('--i',Math.min(idx-1,5));
   });
@@ -3857,8 +3880,8 @@ async function abortGeneration({announce=true,refresh=true}={}){
   if(_abortCtrl) try{ _abortCtrl.abort(); }catch(e){}
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
-  clearThinking(); settleLiveBody(false);
-  if(announce) addNote('Stopped.',false); finishTurn(false,refresh);
+  clearThinking(); settleLiveBody();
+  if(announce) addEnding({how:'stopped',text:'This reply was stopped.'}); finishTurn(false,refresh);
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
@@ -3927,15 +3950,15 @@ async function send(text,presentation={}){
       const rejected=/still working|session is busy|busy or unavailable/i.test(outcome.errorText||'');
       if(rejected){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
       if(state.busy) finishTurn(false,false);
-      await reconcileCurrent(rejected?'Your message was not sent because the previous response was still finishing. Your draft was restored.':withReason('The response could not be completed.',outcome.errorText));
+      await reconcileCurrent(rejected?'Your message was not sent because the previous response was still finishing. Your draft was restored.':outcome.errorText);
       return;
     }
     if(state.busy) finishTurn(true);
   }catch(e){
     if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false); return; }
-    setConnectionState('offline'); settleLiveBody(false); clearThinking();
+    setConnectionState('offline'); settleLiveBody(); clearThinking();
     if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The response was interrupted. The conversation was restored to the gateway state.');
+    await reconcileCurrent('The window lost touch with Cagentic, so this reply was stopped.');
   }
 }
 

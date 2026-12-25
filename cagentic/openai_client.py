@@ -79,7 +79,11 @@ def explain_no_answer(service: str, exc: Exception, began: bool = False) -> tupl
     if isinstance(exc, requests.Timeout) or "Read timed out" in str(exc):
         return f"{service} took too long to answer. Try again in a minute.", False
     if began:
-        return f"The connection to {service} was lost in the middle of the reply.", True
+        return (
+            f"The connection to {service} was lost in the middle of the reply. Say "
+            '"continue" to go on, or send your message again.',
+            True,
+        )
     if isinstance(exc, requests.exceptions.SSLError):
         return f"The secure connection to {service} failed. Check your network, then try again.", (
             False

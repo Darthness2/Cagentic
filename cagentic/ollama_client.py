@@ -329,7 +329,10 @@ def _chat_connection_error(host: str, exc: Exception, began: bool = False) -> Ol
             retry=False,
         )
     if began:
-        return OllamaError("The connection to Ollama was lost in the middle of the reply.")
+        return OllamaError(
+            "The connection to Ollama was lost in the middle of the reply. Say "
+            '"continue" to go on, or send your message again.'
+        )
     if isinstance(exc, requests.ConnectionError):
         from urllib.parse import urlparse
 

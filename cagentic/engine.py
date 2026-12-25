@@ -2138,9 +2138,13 @@ class QueryEngine:
         the middle of a sentence, and nothing said why or how to get the rest."""
         if reply.end == "length":
             if not answered:
+                # Only Ollama lets a reply run until its context is full.
+                capped = tuning.read(self.config, "num_predict") > 0
+                room = "context length" if hasattr(self.client, "num_ctx") and not capped else ""
                 return _failed(
-                    "The model used up its whole length limit on thinking, so there is no answer. "
-                    "Turn thinking off, or raise the limit, in Settings > Tuning."
+                    "The model ran out of room while it was still thinking, so there is no answer. "
+                    f"Turn thinking off, or raise the {room or 'longest reply'}, in Settings > "
+                    "Tuning."
                 )
             return {
                 "how": "length",
@@ -2291,7 +2295,7 @@ class QueryEngine:
                 yield value
         finally:
             gone.set()
-            reader.join(0.2)
+            reader.join(0.05)
 
     def _reply_options(self) -> dict:
         """Sampling for a reply. Read from the config each time, so a change in Settings

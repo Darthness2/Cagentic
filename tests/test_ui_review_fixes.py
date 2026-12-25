@@ -16,7 +16,7 @@ import pytest
 from cagentic import gateway as gateway_module
 from cagentic import projects, sessions, tool_labels
 from cagentic.agent import Agent
-from cagentic.engine import Message
+from cagentic.engine import STOPPED, Message
 from cagentic.gateway import GATEWAY_COMMANDS, Gateway
 from cagentic.ollama_client import OllamaClient
 
@@ -224,7 +224,10 @@ def test_a_reply_stopped_while_the_model_was_thinking_keeps_the_thoughts(gw) -> 
 
 
 def test_stop_settles_the_live_reply_and_escape_closes_dialogs_first() -> None:
-    assert "settleLiveBody(false);" in _function("abortGeneration")
+    stop = _function("abortGeneration")
+    assert "settleLiveBody();" in stop
+    # The line is the one that is saved, so it reads the same after a reload.
+    assert STOPPED["text"] in stop
     keys = _JS[_JS.index("if(e.key==='Escape'){") :]
     keys = keys[: keys.index("// ---- SETTINGS")]
     # Stop is the last resort, after every dialog and menu has had its turn.
