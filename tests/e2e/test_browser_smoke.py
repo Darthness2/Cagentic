@@ -14,6 +14,7 @@ CAGENTIC_E2E_CHROMIUM to use a browser binary that's already on the machine.
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -485,9 +486,14 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
     # Mete, Dec 2026: the row showed "http: no Location header in response" and nothing else.
     from cagentic import model_hub
 
+    errors_to_come = ["pull model manifest: 520: error code: 520"]
+    again = threading.Event()
+
     class _Fails:
         def pull_stream(self, model):
-            yield {"error": "pull model manifest: 520: error code: 520"}
+            if not errors_to_come:
+                again.wait(10)
+            yield {"error": (errors_to_come or ["http: no Location header in response"]).pop()}
 
     gw, _ = app
     gw.pulls = model_hub.PullManager(_Fails, retry_delays=())
@@ -498,13 +504,95 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
     pg.wait_for_selector(".mb-direct code")
     assert pg.inner_text(".mb-direct code") == "hf.co/a/B-GGUF:Q4_K_M"
     pg.click(".mb-direct [data-pull]")
+    # A server with problems is waited out, because ending here would delete what has arrived.
+    pg.wait_for_selector(".mb-dl-running .mb-dl-meta:has-text('having problems')")
+    assert pg.is_visible(".mb-dl [data-cancel]") and not pg.is_visible(".mb-dl [data-pull]")
+    again.set()
     pg.wait_for_selector(".mb-dl-error")
-    assert "having problems" in pg.inner_text(".mb-dl-error .mb-dl-meta")
+    assert "in a way Ollama doesn't accept" in pg.inner_text(".mb-dl-error .mb-dl-meta")
     assert not pg.is_visible(".mb-dl-raw code")
     pg.click(".mb-dl-raw summary")
-    assert "520" in pg.inner_text(".mb-dl-raw code")
+    assert "no Location header" in pg.inner_text(".mb-dl-raw code")
     if os.environ.get("CAGENTIC_E2E_SHOT"):
         pg.screenshot(path=os.environ["CAGENTIC_E2E_SHOT"])
+    assert errors == []
+
+
+def test_the_page_says_what_a_message_waits_for(app, page, monkeypatch) -> None:
+    """A 36 GB model takes minutes to load, and the page called that "Thinking 185s"."""
+    gw, _ = app
+    pg, errors = page
+    steps = {name: threading.Event() for name in ("engine", "loading", "loaded")}
+    model = {"model": "qwen3:8b", "name": "qwen3:8b", "size": 5_200_000_000}
+
+    def bring_in(_engine, emit, _call) -> int:
+        emit("model", {"state": "loading", "waits_for": "engine", **model, "size": 0})
+        steps["engine"].wait(10)
+        emit("model", {"state": "loading", "waits_for": "", **model})
+        steps["loading"].wait(10)
+        emit("model", {"state": "ready", "waits_for": "", **model})
+        steps["loaded"].wait(10)
+        return 0  # milliseconds of loading
+
+    monkeypatch.setattr(gw, "_bring_in_model", bring_in)
+    send(pg, "hi there")
+    label = pg.locator(".thinking-label")
+    sync_api.expect(label).to_have_text("Starting Ollama")
+    steps["engine"].set()
+    sync_api.expect(label).to_have_text("Loading Qwen3 8B into memory (5.2 GB)")
+    steps["loading"].set()
+    sync_api.expect(label).not_to_contain_text("Loading")
+    steps["loaded"].set()
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=10000)
+    assert errors == []
+
+
+def test_the_page_says_when_ollama_is_off_and_when_it_is_starting(app, page, monkeypatch) -> None:
+    """The button beside "Ollama isn't running" had no route, a starting Ollama was called off,
+    and one that can't be started from here was offered to be started."""
+    from cagentic import desktop
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    gw, _ = app
+    pg, errors = page
+    up, began, installed = threading.Event(), threading.Event(), ["ollama", "serve"]
+
+    class Ollama:
+        host = "http://localhost:11434"
+
+        def loaded_models(self, strict=False, timeout=5):
+            if not up.is_set():
+                raise OllamaUnreachableError("nothing is listening")
+            return []
+
+    def wake(client) -> str:
+        began.set()
+        up.wait(10)
+        began.clear()
+        return ""
+
+    monkeypatch.setattr(gw.model_memory, "_client", Ollama)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: installed)
+    monkeypatch.setattr(desktop, "ollama_is_starting", lambda host: began.is_set())
+    monkeypatch.setattr(desktop, "wake_ollama", wake)
+    header, strip = pg.locator("#msState"), pg.locator("#modelMenu [data-ollama-off]")
+    pg.click("#modelSwitch")
+    sync_api.expect(strip).to_contain_text("Ollama isn’t running")
+    sync_api.expect(header).to_have_text("Ollama is off")
+    strip.locator("button").click()
+    sync_api.expect(strip).to_contain_text("Ollama is starting…")
+    sync_api.expect(strip.locator("button")).to_be_hidden()
+    sync_api.expect(header).to_have_text("Starting Ollama…")
+    up.set()
+    sync_api.expect(strip).to_be_hidden()
+    sync_api.expect(header).to_be_hidden()
+
+    up.clear()
+    installed = None
+    pg.evaluate("memPoll()")
+    sync_api.expect(strip).to_have_text("Ollama isn't installed on this computer.Start Ollama")
+    sync_api.expect(strip.locator("button")).to_be_hidden()
+    sync_api.expect(header).to_have_text("Ollama is off")
     assert errors == []
 
 
@@ -560,12 +648,12 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     here = {"program": False}
 
     def row(state, **over):
-        base = {**magnitude.simplify({"modelId": big}), "name": "Big", "size": 30 * 1024**3}
+        base = {**magnitude.simplify({"modelId": big}), "name": "Big", "size": 22 * 1024**3}
         return {**base, "state": state, "fit": "yes", "gpu": 9, "ram": 1, **over}
 
     def act(action, _model):
         if action == "pull":
-            shown[:] = [row("downloading", completed=1, total=2)]
+            shown[:] = [row("downloading", stage="downloading", completed=1, total=2)]
         elif action in ("load", "stop"):
             shown[:] = [row("loaded" if action == "load" else "installed", memory=6 * 10**9)]
 
@@ -582,7 +670,8 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     monkeypatch.setattr(engine, "follow", lambda _model: shown[0])
     monkeypatch.setattr(engine, "act", act)
     monkeypatch.setattr(engine, "delete", lambda _model: shown.clear())
-    pick = {"id": big, "name": "Big <b>model</b>", "size": 30 * 1024**3, "desc": "", "speed": 12.3}
+    monkeypatch.setattr(engine, "discard", lambda _model: True)
+    pick = {"id": big, "name": "Big <b>model</b>", "size": 22 * 1024**3, "desc": "", "speed": 12.3}
     monkeypatch.setattr(engine, "picks", lambda: [pick])
 
     pg.click("#sidebarModelsBtn")
@@ -732,6 +821,44 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
 def _shot(pg, name):
     if os.environ.get("CAGENTIC_E2E_SHOTS"):
         pg.screenshot(path=f"{os.environ['CAGENTIC_E2E_SHOTS']}/{name}.png")
+
+
+def test_the_question_before_a_quit_is_one_of_the_pages_own_dialogs(page):
+    """The desktop shell puts it into the page (desktop_assets/update.js), because Windows' own box
+    only knows "OK" and "Cancel"."""
+    pg, errors = page
+    script = Path(gateway_module.__file__).parent / "desktop_assets" / "update.js"
+    pg.evaluate(
+        "() => { window.said = []; window.stopped = 0; const own = abortGeneration;"
+        " window.abortGeneration = () => { window.stopped++; own(); };"
+        " window.pywebview = {api: {answer_quit: yes => said.push(yes)}}; }"
+    )
+    pg.evaluate(script.read_text(encoding="utf-8"))
+
+    def ask(percent: int) -> bool:
+        return pg.evaluate(
+            "p => cagenticUpdate.ask({title: 'Quit Cagentic?', yes: 'Quit anyway',"
+            " no: 'Keep downloading', message: `Qwen3 8B is still downloading: ${p}%.`})",
+            percent,
+        )
+
+    question = pg.locator("#cagentic-quit")
+    pg.evaluate("() => { state.busy = true; }")  # where Escape alone would stop the reply
+    assert ask(43) is True
+    sync_api.expect(pg.locator("#cagentic-quit-no")).to_be_focused()
+    assert ask(51) is True
+    sync_api.expect(question).to_contain_text("51%")
+    assert question.count() == 1
+    pg.keyboard.press("Escape")
+    sync_api.expect(question).to_have_count(0)
+    assert pg.evaluate("() => [said, stopped]") == [[False], 0]
+    ask(60)
+    pg.click("#cagentic-quit-yes")
+    ask(70)
+    assert pg.evaluate("() => cagenticUpdate.ask(null)") is True, "nothing is lost any more"
+    sync_api.expect(question).to_have_count(0)
+    assert pg.evaluate("() => said") == [False, True]
+    pg.evaluate("() => { state.busy = false; }")
 
 
 def test_a_long_chat_shows_once_where_the_models_summary_begins(app, page):

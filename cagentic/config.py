@@ -57,14 +57,7 @@ _DEFAULTS: dict[str, Any] = {
     "user_name": None,  # how the assistant addresses you
     "tool_groups": None,  # None = cagentic.tools.DEFAULT_GROUPS
     "ollama": {
-        # Was 8192, which was wired for 2024-era models and is no longer a
-        # workable default: the tool schemas plus the system prompt are a fixed
-        # ~10k tokens that every request carries and no amount of compaction can
-        # shrink, so an 8k window left *negative* room for the conversation and
-        # tripped the engine's own "little fits in this context" warning on the
-        # very first turn. 32k clears the floor with room to work and is well
-        # within what current local coding models handle.
-        "num_ctx": 32768,
+        "num_ctx": None,  # automatic: tuning.AUTO_CONTEXT, or less if the model can't do that
         "keep_alive": "30m",
         "stream": True,
     },
@@ -133,7 +126,9 @@ _DEFAULTS: dict[str, Any] = {
 
 
 def _merge(base: dict, override: dict) -> dict:
-    out = dict(base)
+    # A copy all the way down. Sections the file doesn't have were the defaults' own dicts, so a
+    # key saved in Settings was a default from then on, and there again after it was removed.
+    out = copy.deepcopy(base)
     for k, v in override.items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _merge(out[k], v)
@@ -193,7 +188,7 @@ def _parse(raw: bytes) -> dict:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ValueError(f"has a mistake near line {exc.lineno}") from None
-    except UnicodeDecodeError:
+    except (UnicodeDecodeError, RecursionError):
         raise ValueError("is damaged") from None
     if not isinstance(data, dict):
         raise ValueError("doesn't hold settings")
@@ -412,6 +407,9 @@ def save(cfg: dict) -> None:
 
     The file can hold API tokens, so the temp file is created 0600 BEFORE any
     bytes are written and fsynced before the replace.
+
+    A file that can't be read is moved aside, not written over: with one comma missing it may
+    still hold API keys and everything else somebody set.
     """
     config_dir().mkdir(parents=True, exist_ok=True)
     with _SAVE_LOCK, _one_process_at_a_time():
@@ -431,6 +429,11 @@ def save(cfg: dict) -> None:
 def default(key: str) -> Any:
     """The shipped value of a top-level setting."""
     return _DEFAULTS[key]
+
+
+def defaults() -> dict:
+    """The settings of a new installation."""
+    return copy.deepcopy(_DEFAULTS)
 
 
 def set_value(cfg: dict, dotted_key: str, value: Any) -> dict:

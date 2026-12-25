@@ -2958,7 +2958,7 @@ function showAnswer(text){
 // model only once it is in memory, so "not listed yet" is loading and "listed, but silent" is
 // reading. Each label is something that is really going on (see `showThinking`'s old verbs:
 // "hello" was answered with "Reviewing…").
-const wait={phase:'',spec:'',since:0,timer:0,again:false};
+const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0};
 const LOAD_TIMES_KEY='cagentic_load_times';
 function loadTimes(){ try{ return JSON.parse(localStorage.getItem(LOAD_TIMES_KEY))||{}; }catch(e){ return {}; } }
 function noteLoadTime(spec,seconds){
@@ -2968,8 +2968,17 @@ function noteLoadTime(spec,seconds){
   try{ localStorage.setItem(LOAD_TIMES_KEY,JSON.stringify(all)); }catch(e){}
 }
 function usualLoadTime(spec){ return loadTimes()[mbKey(String(spec||'').replace(/^ollama:/,''))]||0; }
+// What a load is held up by, in the same words here, in the header and in the lists; "" while the
+// model is on its way in.
+function loadWaits(spec,why){
+  return why==='engine'?'Starting '+(isBig(spec)?'Magnitude':'Ollama')
+    :why==='room'?'Making room in memory'
+    :why==='load'?'Waiting for another model to finish loading'
+    :why==='reply'?'Waiting for an answer to finish':'';
+}
 function waitLabel(){
-  if(wait.phase==='loading') return 'Loading '+modelParts(wait.spec).title+' into memory';
+  if(wait.phase==='loading') return loadWaits(wait.spec,wait.waitsFor)
+    ||'Loading '+modelParts(wait.spec).title+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
   if(wait.phase==='reading') return wait.again?'Reading the result':'Reading your message';
   return 'Thinking';
 }
@@ -2996,10 +3005,17 @@ function setWaitPhase(phase,since){
 }
 // What the last look at the engines says about the model being waited for.
 function syncWait(){
-  if(!wait.phase||wait.phase==='thinking') return;
+  if(!wait.phase||wait.phase==='thinking'||wait.told) return;
   const row=memRow(wait.spec);
   if(row&&row.state==='loaded') setWaitPhase('reading');
   else if(memCan(wait.spec)&&mem.known) setWaitPhase('loading',memSince(wait.spec));
+}
+// The gateway loads the model before it asks it anything, and says so. That is worth more than
+// what the last look at the engines says: it knows of a load that waits for something else.
+function waitForModel(d){
+  if(!live.thinking) return;
+  wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0;
+  setWaitPhase(d.state==='ready'?'reading':'loading'); paintWait();
 }
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
@@ -3015,8 +3031,9 @@ function showThinking(again){
   getThread().appendChild(t); scrollDown(); live.thinking=t;
   if(!live.turnStart) live.turnStart=Date.now();
   const spec=state.settings.model, row=memRow(spec);
-  wait.spec=spec; wait.again=!!again; wait.phase='';
-  const local=spec&&!isCloudModel(spec)&&(!mem.known||memCan(spec));
+  wait.spec=spec; wait.again=!!again; wait.phase=''; wait.told=false; wait.waitsFor=''; wait.size=0;
+  const local=spec&&!isCloudModel(spec)&&(!isBig(spec)||!mem.known||mem.big);
+  if(local&&!isBig(spec)&&(ollamaOff()||mem.ollama==='starting')) wait.waitsFor='engine';
   setWaitPhase(!local?'thinking':row&&row.state==='loaded'?'reading':'loading',local?memSince(spec):0);
   clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
   if(local) memPoll();
@@ -3053,6 +3070,7 @@ function placeStats(reply,stats){
 }
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
+  if(k==='model'){ waitForModel(d); return; }
   if(k==='ping') return;
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
@@ -4162,12 +4180,12 @@ async function loadModelCatalog(){
 // asked again while anything on screen shows it, and every second while one is on its way in or
 // out. Rows are painted in place: redrawing them would drop keyboard focus from the button just
 // pressed and reset the marked row.
-const mem={known:false,available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0};
+const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0};
 function memRow(name){ return mem.rows.get(mbKey(String(name||'').replace(/^ollama:/,''))); }
 // Two engines run local models: Ollama, and Magnitude for the ones bigger than the graphics card.
 // Only the start of a model's name tells them apart here.
 function isBig(name){ return /^magnitude:/.test(name||''); }
-function memCan(name){ return isBig(name)?mem.big:mem.available; }
+function memCan(name){ return isBig(name)?mem.big:mem.available||mem.ollama==='starting'||!!memRow(name); }
 function memSince(name){ return mem.since.get(mbKey(String(name||'').replace(/^ollama:/,'')))||0; }
 // -- what the model in use is doing --
 // The dot beside its name was green whenever this page could reach Cagentic: with the model not
@@ -4185,7 +4203,8 @@ function modelState(spec){
   const row=memRow(spec);
   if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)) return {kind:row.state,row,since:memSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
-  if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',since:wait.since};
+  if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',row:{waits_for:wait.waitsFor},since:wait.since};
+  if(mem.ollama==='starting'&&!isBig(spec)) return {kind:'starting'};
   if(mem.known&&!memCan(spec)) return {kind:'off'};
   return {kind:'idle'};
 }
@@ -4195,8 +4214,11 @@ function describeModel(spec){
   if(st.kind==='none') return {dot:'',text:'',tip:'Choose a model to chat with'};
   if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'Ollama')+'’s servers. Your messages are sent there.'};
   if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
-  if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':'Ollama runs the models on this computer, and it isn’t running.'};
-  if(st.kind==='loading') return {dot:'busy',text:'Loading'+(secs>=2?' '+fmtSeconds(secs*1000):'…'),tip:name+' is being put into memory.'};
+  if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':mem.problem||'Ollama runs the models on this computer, and it isn’t running.'};
+  if(st.kind==='loading'||st.kind==='starting'){
+    const why=st.row?st.row.waits_for:'engine', waits=loadWaits(spec,why);
+    return {dot:'busy',text:(why==='engine'?waits:waits?'Waiting':'Loading')+(secs>=2&&why!=='engine'?' '+fmtSeconds(secs*1000):'…'),tip:waits?waits+'.':name+' is being put into memory.'};
+  }
   if(st.kind==='unloading') return {dot:'busy',text:'Freeing memory…',tip:name+' is leaving memory.'};
   if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||name+' could not be loaded.'};
   if(st.kind==='loaded') return {dot:'ready',text:'',tip:name+' is in memory and ready.'};
@@ -4219,8 +4241,9 @@ function memWatched(){
 }
 function memApply(r){
   if(!r||!Array.isArray(r.models)) return;
-  const before=mem.rows, turned=mem.known&&mem.available!==!!r.available;
-  mem.known=true; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
+  const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available;
+  mem.ollama=r.ollama||(r.available?'running':'stopped'); mem.problem=r.problem||''; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
+  mem.known=mem.available||mem.ollama!=='slow';  // slow to say anything at all isn't off
   mem.rows=new Map(r.models.map(m=>[mbKey(m.name),m]));
   for(const [key,m] of mem.rows){
     if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
@@ -4241,7 +4264,7 @@ function memApply(r){
 }
 function memDetail(row){
   if(!row) return '';
-  if(row.state==='loading') return isBig(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
+  if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':isBig(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
   if(row.state==='unloading') return 'Freeing its memory…';
   if(row.state==='error') return row.error||'It could not be loaded.';
   if(row.state!=='loaded') return '';
@@ -4293,10 +4316,15 @@ function memPaint(){
 // -- Ollama itself --
 // "Some models may be missing" said nothing about why or what to do. One line, one button, and it
 // goes away by itself when Ollama is back.
-function ollamaOff(){ return mem.known&&!mem.available; }
+function ollamaOff(){ return mem.ollama==='stopped'; }
 function paintOllamaStrip(){
-  const off=ollamaOff();
+  const starting=mem.ollama==='starting', off=ollamaOff()||starting;
   document.querySelectorAll('[data-ollama-off]').forEach(el=>{
+    // Settings says it above the button already.
+    const words=el.querySelector('span'), text=starting?'Ollama is starting…':mem.problem||'Ollama isn’t running, so the models on this computer can’t answer.';
+    if(off&&words&&words.textContent!==text) words.textContent=text;
+    // Not where it can't help: Ollama isn't installed, or runs on another computer.
+    el.querySelector('[data-ollama-start]').classList.toggle('hidden',starting||!!mem.problem);
     if(el.classList.contains('hidden')===!off) return;
     el.classList.toggle('hidden',!off);
     if(!off){ loadModelCatalog(); if(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed') mbRefreshInstalled(); }
@@ -4306,7 +4334,9 @@ function paintOllamaStrip(){
 async function startOllama(){
   const all=document.querySelectorAll('[data-ollama-start]');
   all.forEach(b=>{ b.disabled=true; b.textContent='Starting…'; });
-  try{ await api('/api/ollama/start',{}); }
+  const asked=api('/api/ollama/start',{});
+  memPoll();  // it says "starting" everywhere from now on
+  try{ await asked; }
   catch(e){ toast(e.message||'Ollama could not be started. Open it yourself, then try again.',true); }
   all.forEach(b=>{ b.disabled=false; b.textContent='Start Ollama'; });
   await memPoll();
@@ -4323,8 +4353,8 @@ async function memPoll(){
 // Every second while something is moving, a few seconds while a list of models is open, and now and
 // then for the header, so that it notices Ollama stopping or a model timing out by itself.
 function memEvery(){
-  if(memPending()||(wait.phase&&wait.phase!=='thinking')) return 1000;
-  return memWatched()?4000:document.hidden?120000:20000;
+  if(memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
+  return memWatched()||!mem.known?4000:document.hidden?120000:20000;
 }
 // Back from another window, from the tray or from sleep: models may have come and gone meanwhile.
 let _modelsSeen=-1e9;
@@ -4344,7 +4374,7 @@ async function memAct(path,body){
 // Into memory now, so that the first reply doesn't wait for it. Nothing happens for a cloud model or
 // one that is already there.
 function loadModel(spec){
-  if(/^(idle|error|off)$/.test(modelState(spec).kind)) memAct('/api/models/load',{model:spec.replace(/^ollama:/,'')});
+  if(/^(idle|error|off|starting)$/.test(modelState(spec).kind)) memAct('/api/models/load',{model:spec.replace(/^ollama:/,'')});
 }
 // One listener for every Load and Unload button, in the menu and in the Models dialog.
 document.addEventListener('click',e=>{
@@ -4455,7 +4485,7 @@ async function chooseModel(spec){
 let _warmed='';
 function warmModel(){
   const spec=state.settings.model, text=input.value.trim();
-  if(!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||modelState(spec).kind!=='idle'||!mem.known) return;
+  if(!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||!/^(idle|starting)$/.test(modelState(spec).kind)||!mem.known) return;
   _warmed=spec; loadModel(spec);
 }
 // Choosing a model means wanting to use it, so it goes into memory at once and the first message

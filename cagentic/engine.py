@@ -552,8 +552,9 @@ def _cannot_run(name: str, args: dict) -> str:
 
 
 # The argument that says what a call is about, the most telling first.
-_ABOUT = ("path", "title", "name", "query", "pattern", "command", "question", "message", "uri")
-_ABOUT += ("text", "key", "server", "prompt")
+_ABOUT = tuple(
+    "path title name query pattern command question message uri text key server prompt".split()
+)
 
 
 def _summarize_args(name: str, args: dict) -> str:
@@ -1722,6 +1723,10 @@ class QueryEngine:
         # Another way to be told to stop, asked while the model is silent: Ctrl-C in the terminal,
         # and for a sub-agent the turn that is waiting for it.
         self.stop_asked: Callable[[], bool] | None = None
+        # What a front end does between a message and the first thing its model is asked, on the
+        # turn's own thread: the gateway has a local model loaded. It returns the milliseconds
+        # that took, and an OllamaError says why there won't be a reply.
+        self.get_ready: Callable[[], int] | None = None
         # What this turn's requests go over, so that a stop ends the one that is open.
         self._call = hang_up.Call()
         self._partial = _PartialReply()
@@ -2361,6 +2366,19 @@ class QueryEngine:
         # restore "everything since turn N" as one unit.
         self.state.update(turn_index=int(getattr(self.state, "turn_index", 0)) + 1)
 
+        if self.get_ready is not None:
+            try:
+                self._usage["load_ms"] += self.get_ready()
+            except OllamaError as e:
+                yield Message("error", {"text": str(e), "code": e.code})
+                return
+            if self.stopping():
+                return
+            self._listen()  # another model can have been chosen meanwhile
+            # The time a reply took is what is compared between models. Loading isn't part of it,
+            # as it happens once, and has a line of its own.
+            self._turn_started = time.monotonic()
+
         # Asks the model once how much it can read. That, another model or a new day (the app
         # stays open for weeks) changes what the prompt has to say.
         self.context_window()
@@ -2681,6 +2699,10 @@ class QueryEngine:
         """Forget a stop that was meant for what came before."""
         self._abort_turn = self._stuck = False
         self._call = hang_up.current() or hang_up.Call()
+        self._listen()
+
+    def _listen(self) -> None:
+        """Have a client that keeps connections of its own end them with the turn."""
         session = getattr(self.client, "_session", None)
         if session is not None:
             hang_up.listen(session)

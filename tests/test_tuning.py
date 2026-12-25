@@ -8,6 +8,7 @@ what it always did, and waiting longer to compact can't push the request past th
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -103,6 +104,37 @@ def test_a_dial_goes_back_to_automatic(gw, sent) -> None:
     assert result["tuning"]["num_gpu"] is None
     gw.engine._chat_once(yield_deltas=False)
     assert not {"num_gpu", "top_p"} & set(sent[-1]["options"])
+
+
+def test_an_empty_context_length_is_automatic(gw, sent) -> None:
+    # The page says "leave a box empty for automatic", and emptying this one brought 32768 back.
+    gw.update_settings({"tuning": {"num_ctx": 8192}})
+    result = gw.update_settings({"tuning": {"num_ctx": None}})
+    assert result["tuning"]["num_ctx"] is None
+    # Automatic is a number all the same: left out, Ollama takes 4,096 and the tools alone fill it.
+    gw.engine._chat_once(yield_deltas=False)
+    assert sent[-1]["options"]["num_ctx"] == tuning.AUTO_CONTEXT
+    assert command_utils.validate_config_value("ollama.num_ctx", None) is None
+
+
+def test_values_no_model_works_with_are_refused(gw) -> None:
+    # One thread more than the processor has, and a model never finished loading; a batch of 1
+    # crashed Ollama at every message; a context of 1 token was accepted.
+    cores = os.cpu_count() or 1
+    for dial, value in {"num_thread": cores + 1, "num_batch": 1, "num_ctx": 1}.items():
+        result = gw.update_settings({"tuning": {dial: value}})
+        assert result["error"], dial
+        assert result["tuning"][dial] is None
+    assert "error" not in gw.update_settings({"tuning": {"num_thread": cores}})
+    # How many another computer has, nobody here knows.
+    gw.config["host"] = "http://192.168.1.20:11434"
+    assert "error" not in gw.update_settings({"tuning": {"num_thread": cores + 1}})
+
+
+def test_too_many_threads_saved_earlier_are_not_sent(sent) -> None:
+    cfg = {"ollama": {"num_thread": (os.cpu_count() or 1) + 1, "num_gpu": 3}}
+    build_client(cfg, "ollama").chat("m", [])
+    assert "num_thread" not in sent[0]["options"] and sent[0]["options"]["num_gpu"] == 3
 
 
 def test_a_bad_value_is_refused_and_the_rest_saved(gw) -> None:

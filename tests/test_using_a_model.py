@@ -238,7 +238,7 @@ const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
 const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
 const getThread=()=>({querySelectorAll:()=>({length:1})});
 """
-_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "waitLabel", "waitHint")
+_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel", "waitHint")
 
 
 @needs_node
@@ -277,6 +277,7 @@ _STATES = (
     "isCloudModel",
     "modelState",
     "PROVIDER_NAMES",
+    "loadWaits",
     "describeModel",
 )
 
@@ -385,7 +386,7 @@ def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) ->
     from cagentic.ollama_client import OllamaClient
 
     GB = 1024**3
-    card = hardware.Hardware(32 * GB, "Card", 8 * GB, False)
+    card = hardware.Hardware(32 * GB, "Card", 16 * GB, False)
     monkeypatch.setattr(hardware, "detect", lambda *a, **k: card)
     sizes = {"gemma3:12b": 8 * GB, "qwen4:35b": 21 * GB, "huge:200b": 120 * GB}
     rows = [{"name": name, "size": size} for name, size in sizes.items()]

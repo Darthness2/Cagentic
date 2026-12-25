@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import collections
 import json
+import sys
 import threading
+import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -301,6 +305,7 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
     def fake_turn(message, **_kwargs):
         gw.engine.messages.append({"role": "user", "content": message, "_id": message})
         yield Message("user", {"text": message, "id": message})
+        gw.engine.get_ready()
         order.append("reply")
         gw.engine.messages.append({"role": "assistant", "content": "Done."})
         yield Message("assistant", {"text": "Done."})
@@ -308,6 +313,7 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
 
     monkeypatch.setattr(gw.engine.client, "short_answer", fake_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
 
     titled = []
 
@@ -335,6 +341,17 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
     assert len(title_requests) == 1
 
 
+def _watch(thread, done, seconds):
+    """Wait for *done*, and say what *thread* was doing all that time, for the failure message."""
+    seen = collections.Counter()
+    until = time.monotonic() + seconds
+    while not done.wait(0.02) and time.monotonic() < until:
+        frame = sys._current_frames().get(thread.ident)
+        own = [f for f in traceback.extract_stack(frame) if "cagentic" in f.filename.lower()]
+        seen[" > ".join(f"{f.name}:{f.lineno}" for f in own[-4:])] += 1
+    return seen.most_common(8)
+
+
 def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch, 19011)
     title_started = threading.Event()
@@ -353,9 +370,11 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     old_id = gw.session["id"]
     monkeypatch.setattr(gw.engine.client, "short_answer", slow_title)
     monkeypatch.setattr(gw.engine.client, "chat_stream_assembled", reply)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
     turn = threading.Thread(target=gw.run_turn, args=("First message", lambda *_args: None))
     turn.start()
-    assert title_started.wait(1)
+    busy_with = _watch(turn, title_started, 1)
+    assert title_started.is_set(), busy_with
 
     # New chat stops the waiting turn rather than queueing behind the model call.
     current = gw.new_chat()

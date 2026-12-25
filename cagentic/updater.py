@@ -536,11 +536,14 @@ class UpdateManager:
         on_restart: Callable[[], None],
         checker: Callable[[], Update | None] = default_check,
         cli_running: Callable[[], bool] = cli_sessions_running,
+        at_work: Callable[[], str] = lambda: "",
     ) -> None:
         self._on_change = on_change
         self._on_restart = on_restart
         self._checker = checker
         self._cli_running = cli_running
+        self._at_work = at_work  # what a restart would cut off: "download", "reply" or nothing
+        self._now = threading.Event()  # the person doesn't want to wait for that
         self._lock = threading.Lock()
         self._state: dict = {"step": "idle", "current": __version__}
         self._update: Update | None = None
@@ -577,6 +580,7 @@ class UpdateManager:
 
     def stop(self) -> None:
         self._stop.set()
+        self._now.set()  # an update that waits looks at this one
 
     def check_now(self, quiet: bool = False) -> None:
         """Look for an update. A quiet (background) check that fails stays silent: offline isn't news."""
@@ -620,11 +624,23 @@ class UpdateManager:
             self._dismissed = self._update.version
         self._set(step="idle")
 
+    def _waits_for(self) -> str:
+        """What holds the installer off right now: "terminal", "download", "reply" or nothing."""
+        if self._cli_running():
+            return "terminal"
+        return "" if self._now.is_set() else self._at_work()
+
+    def do_not_wait(self) -> None:
+        """Restart although that throws a download away. A terminal session it still waits for."""
+        self._now.set()
+
     def install(self) -> None:
         """Download, verify and run the installer, then quit so it can replace the app.
 
         The installer replaces the terminal CLI too, so it only starts once no `cagentic`
-        session is open (see enter_cli_session); until then the state is "waiting".
+        session is open (see enter_cli_session); until then the state is "waiting". It waits for a
+        model that is being downloaded and for a reply as well: the click on "Update and restart"
+        is minutes old by then, and nobody would connect it with a download that is suddenly gone.
         """
         update = self._update
         if update is None or not can_install():
@@ -639,6 +655,7 @@ class UpdateManager:
 
         def run() -> None:
             last = [-1]
+            self._now.clear()
 
             def progress(done: int, total: int) -> None:
                 pct = int(done * 100 / total) if total else 0
@@ -651,11 +668,14 @@ class UpdateManager:
                 installer = download(update, progress)
                 # The verified installer waits here, not the download: the person sees the
                 # update is ready, and it goes in the moment their last terminal session ends.
-                if self._cli_running():
-                    self._set(step="waiting", version=update.version)
-                    while self._cli_running():
-                        if self._stop.wait(WAIT_FOR_CLI_SECONDS):
-                            return
+                waiting = ""
+                while reason := self._waits_for():
+                    if reason != waiting:
+                        waiting = reason
+                        self._set(step="waiting", version=update.version, reason=reason)
+                    (self._stop if self._now.is_set() else self._now).wait(WAIT_FOR_CLI_SECONDS)
+                    if self._stop.is_set():
+                        return
                 self._set(step="restarting", version=update.version)
                 launch_install(installer, update)
             except UpdateError as exc:

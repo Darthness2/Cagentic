@@ -265,6 +265,54 @@ def test_nothing_outside_the_mac_module_imports_pyobjc():
             assert name not in text, f"{path.name} imports PyObjC; keep it in desktop_macos.py"
 
 
+def test_a_logout_is_not_held_up_and_cmd_q_still_quits_in_order(monkeypatch):
+    """Both arrive as the same question. The answer to Cmd+Q, "not now, I quit by myself", made
+    macOS give up the whole logout: "Cagentic interrupted restart"."""
+    import threading
+
+    done: list[str] = []
+    quit_ = threading.Event()
+    monkeypatch.setattr(
+        desktop_macos,
+        "_hooks",
+        {"quit": quit_.set, "session end": lambda: done.append("cleaned up")},
+    )
+
+    class Event:
+        def __init__(self, reason: str | None) -> None:
+            self.reason = reason
+
+        def attributeDescriptorForKeyword_(self, keyword: int) -> str | None:
+            assert keyword.to_bytes(4, "big") == b"why?"
+            return self.reason
+
+    class Manager:
+        current: Event | None = None
+
+        @classmethod
+        def sharedAppleEventManager(cls):
+            return cls
+
+        @classmethod
+        def currentAppleEvent(cls):
+            return cls.current
+
+    fake = type(sys)("Foundation")
+    fake.NSAppleEventManager = Manager
+    monkeypatch.setitem(sys.modules, "Foundation", fake)
+
+    for event in (None, Event(None)):  # Cmd+Q, and "Quit" in the Dock's menu
+        Manager.current = event
+        quit_.clear()
+        assert desktop_macos._terminate() == 0
+        assert quit_.wait(2) and not done
+    quit_.clear()
+    Manager.current = Event("rlgo")
+    assert desktop_macos._terminate() == 1
+    assert done == ["cleaned up"], "before it returns: the process ends right after"
+    assert not quit_.wait(0.1)
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa only on a Mac")
 def test_the_app_hooks_install_on_a_real_mac():
     pytest.importorskip("webview")
@@ -276,6 +324,8 @@ def test_the_app_hooks_install_on_a_real_mac():
 
 class _GatewayStub:
     port = 8700
+    model = "openai:gpt-5.2"
+    start_problem = ""
     desktop_shell_eval = False
 
 

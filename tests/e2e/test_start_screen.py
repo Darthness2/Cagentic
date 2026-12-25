@@ -66,11 +66,6 @@ def test_each_problem_offers_what_helps_with_it(splash) -> None:
     assert splash.is_visible("text=Opening Cagentic")
 
 
-def test_a_way_in_that_the_app_does_not_have_is_not_offered(splash) -> None:
-    splash.evaluate("() => { delete window.pywebview.api.skip_setup; }")
-    assert show(splash, "ollama") == ["Get Ollama"]
-
-
 def test_the_ring_stays_where_it_is_and_everything_fits(splash) -> None:
     """Everything was centred, so the ring jumped up with each line that came under it."""
     states: list[tuple[str, dict]] = [

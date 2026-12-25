@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark light" />
 <title>Cagentic</title>
 <!-- The desktop app's first screen: shown the instant the window opens, while the runtime boots
-     behind it, and the place first-run setup happens (finding Ollama, fetching a starter model).
+     behind it, and where it says that Ollama is missing. The first model is chosen in the app.
      Loaded from disk rather than the gateway because the gateway is the thing still starting.
      Same tokens, type and mark as the app it hands over to, so the switch is a fade, not a jump. -->
 <style>
@@ -23,10 +23,7 @@
   --text-dim: #858585;
   --accent: #ededed;
   --accent-ink: #000000;
-  --accent-glow: rgba(255,255,255,.16);
   --border: #262626;
-  --hot: #ff5a5f;
-  --track: rgba(255,255,255,.08);
   --ui: "Geist", "Segoe UI", -apple-system, sans-serif;
   --reading: "Geist", "Segoe UI", -apple-system, sans-serif;
   --ease-out: cubic-bezier(.16,1,.3,1);
@@ -41,10 +38,7 @@
   --text-dim: #6e6e6e;
   --accent: #0a0a0a;
   --accent-ink: #ffffff;
-  --accent-glow: rgba(0,0,0,.12);
   --border: #e5e5e5;
-  --hot: #d12f35;
-  --track: rgba(0,0,0,.07);
   color-scheme: light;
 }
 
@@ -147,51 +141,6 @@ button.quiet:hover { background: var(--card-h); color: var(--text); }
 [hidden] { display: none !important; }
 .hint { margin-top: 22px; font-family: var(--reading); font-size: 13px; color: var(--text-dim); }
 
-/* Starter models: two choices, presented as cards rather than a dropdown, because the trade
-   (size against capability) is the whole decision and should be visible at a glance. */
-.models { display: grid; gap: 10px; width: 100%; margin-top: 22px; }
-.model {
-  display: grid;
-  grid-template-columns: 18px 1fr auto;
-  gap: 12px;
-  align-items: center;
-  height: auto;
-  padding: 14px 16px;
-  text-align: left;
-  border-radius: 12px;
-}
-.model .radio {
-  width: 16px; height: 16px; border-radius: 50%;
-  border: 1.5px solid var(--text-dim);
-  display: grid; place-items: center;
-}
-.model[aria-checked="true"] { border-color: var(--accent); background: var(--card-h); }
-.model[aria-checked="true"] .radio { border-color: var(--accent); }
-.model[aria-checked="true"] .radio::after {
-  content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
-}
-.model .name { font-size: 15px; font-weight: 600; }
-.model .blurb { margin-top: 3px; font: 400 13px/1.4 var(--reading); color: var(--text-dim); }
-.model .size { font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums; }
-
-.progress { width: 100%; margin-top: 26px; }
-.bar { height: 6px; border-radius: 99px; background: var(--track); overflow: hidden; }
-.bar > span {
-  display: block; height: 100%; width: 0;
-  border-radius: inherit;
-  background: var(--accent);
-  transition: width .3s ease;
-}
-.bar.indeterminate > span { width: 30%; animation: slide 1.3s ease-in-out infinite; }
-@keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
-.progress .meta {
-  display: flex; justify-content: space-between;
-  margin-top: 10px;
-  font: 400 13px var(--reading);
-  color: var(--text-dim);
-  font-variant-numeric: tabular-nums;
-}
-
 footer {
   position: fixed; bottom: 18px; left: 0; right: 0;
   text-align: center;
@@ -221,30 +170,9 @@ footer {
     <div class="actions">
       <button class="primary" type="button" id="getOllama" data-action="get_ollama">Get Ollama</button>
       <button class="primary" type="button" id="retryOllama" data-action="retry" hidden>Try again</button>
-      <button type="button" id="skipOllama" data-action="skip_setup" hidden>Use ChatGPT or Claude instead</button>
+      <button type="button" id="skipOllama" data-action="skip_setup">Use ChatGPT or Claude instead</button>
     </div>
     <div class="hint" id="ollamaHint" role="status">Waiting for Ollama&#8230;</div>
-  </section>
-
-  <section class="view" data-view="models">
-    <h1>Choose a starter model</h1>
-    <p class="detail">It downloads once and runs entirely on this computer. You can add or switch models any time.</p>
-    <div class="models" role="radiogroup" aria-label="Starter models" id="modelList"></div>
-    <div class="actions">
-      <button class="primary" type="button" id="pullBtn" data-action="pull">Download</button>
-    </div>
-  </section>
-
-  <section class="view" data-view="pulling">
-    <h1 id="pullTitle">Downloading</h1>
-    <p class="detail">You can keep using your computer. This only happens once.</p>
-    <div class="progress">
-      <div class="bar" id="pullBar"><span></span></div>
-      <div class="meta"><span id="pullDone">Preparing&#8230;</span><span id="pullRate"></span></div>
-    </div>
-    <div class="actions">
-      <button type="button" data-action="cancel_pull">Cancel</button>
-    </div>
   </section>
 
   <section class="view" data-view="error">
@@ -268,10 +196,8 @@ footer {
   if (params.get('v')) document.getElementById('version').textContent = 'v' + params.get('v');
 
   var $ = function (id) { return document.getElementById(id); };
-  var selectedModel = null;
-  // The words each screen opens with. A state without a title of its own puts these back:
-  // keeping whatever the last one said showed "The download didn't finish" over a startup
-  // crash that came after a failed download.
+  // The words each screen opens with. A state without a title of its own puts these back: it used
+  // to keep what the last one said, over a different problem.
   var defaults = {
     ollamaTitle: $('ollamaTitle').textContent,
     ollamaDetail: $('ollamaDetail').textContent,
@@ -282,10 +208,10 @@ footer {
 
   // pywebview injects its bridge asynchronously; a click that lands before it does is queued
   // rather than dropped, because the first thing a person does on a stalled screen is click.
-  function call(name, arg) {
+  function call(name) {
     var go = function () {
       var api = window.pywebview && window.pywebview.api;
-      if (api && typeof api[name] === 'function') return arg === undefined ? api[name]() : api[name](arg);
+      if (api && typeof api[name] === 'function') return api[name]();
     };
     if (window.pywebview && window.pywebview.api) return go();
     window.addEventListener('pywebviewready', go, { once: true });
@@ -295,50 +221,18 @@ footer {
     document.querySelectorAll('.view').forEach(function (el) {
       el.classList.toggle('on', el.dataset.view === name);
     });
-    document.body.classList.toggle('busy', name === 'starting' || name === 'pulling');
-  }
-
-  function fmtBytes(n) {
-    if (!n) return '0 MB';
-    if (n >= 1e9) return (n / 1e9).toFixed(1) + ' GB';
-    return Math.max(1, Math.round(n / 1e6)) + ' MB';
-  }
-
-  function renderModels(models) {
-    var list = $('modelList');
-    list.textContent = '';
-    models.forEach(function (m, i) {
-      var b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'model';
-      b.setAttribute('role', 'radio');
-      b.dataset.model = m.id;
-      b.innerHTML = '<span class="radio"></span><span><div class="name"></div><div class="blurb"></div></span><span class="size"></span>';
-      b.querySelector('.name').textContent = m.name;
-      b.querySelector('.blurb').textContent = m.blurb;
-      b.querySelector('.size').textContent = m.size;
-      b.addEventListener('click', function () { select(m.id); });
-      list.appendChild(b);
-      if (i === 0) select(m.id);
-    });
-  }
-  function select(id) {
-    selectedModel = id;
-    document.querySelectorAll('.model').forEach(function (el) {
-      el.setAttribute('aria-checked', String(el.dataset.model === id));
-    });
+    document.body.classList.toggle('busy', name === 'starting');
   }
 
   // Which way on is offered depends on what is wrong: a download is no help when Ollama is
   // installed but asleep, or runs on another computer.
   function ollama(s) {
-    var missing = !s.title, api = window.pywebview && window.pywebview.api;
+    var missing = !s.title;
     $('ollamaTitle').textContent = s.title || defaults.ollamaTitle;
     $('ollamaDetail').textContent = s.detail || defaults.ollamaDetail;
     $('ollamaHint').textContent = missing ? defaults.ollamaHint : 'Checking again every few seconds…';
     $('getOllama').hidden = !missing;
     $('retryOllama').hidden = missing;
-    $('skipOllama').hidden = !(api && typeof api.skip_setup === 'function');
     $('skipOllama').textContent = missing ? 'Use ChatGPT or Claude instead' : 'Open Cagentic anyway';
   }
 
@@ -348,7 +242,6 @@ footer {
     var action = btn.dataset.action;
     if (action === 'get_ollama') $('ollamaHint').textContent = 'The download page is open in your browser. Waiting for Ollama…';
     if (action === 'skip_setup') { $('status').textContent = 'Opening Cagentic…'; view('starting'); }
-    if (action === 'pull') { if (selectedModel) call('pull_model', selectedModel); return; }
     if (action === 'retry') view('starting');
     call(action);
   });
@@ -363,19 +256,6 @@ footer {
         slowly = setTimeout(function () { $('slow').classList.add('on'); }, 9000);
       }
       if (s.view === 'ollama') ollama(s);
-      if (s.view === 'models') renderModels(s.models || []);
-      if (s.view === 'pulling') {
-        $('pullTitle').textContent = 'Downloading ' + (s.name || 'model');
-        var bar = $('pullBar');
-        var known = s.total > 0;
-        bar.classList.toggle('indeterminate', !known);
-        bar.firstElementChild.style.width = known ? Math.min(100, s.completed / s.total * 100).toFixed(1) + '%' : '';
-        // A retry says so in words ("The connection dropped. Trying again in 5s…"); under the
-        // byte count it was hidden, and the bar just stopped with no reason given.
-        $('pullDone').textContent = s.retrying ? s.status
-          : known ? fmtBytes(s.completed) + ' of ' + fmtBytes(s.total) : (s.status || 'Preparing…');
-        $('pullRate').textContent = s.rate ? fmtBytes(s.rate) + '/s' : '';
-      }
       if (s.view === 'error') {
         $('errorTitle').textContent = s.title || defaults.errorTitle;
         $('errorDetail').textContent = s.detail || '';

@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from cagentic import command_utils
+from cagentic import command_utils, tuning
 from cagentic.config import _DEFAULTS, set_model_capability
 from cagentic.engine import COMPACT_FRACTION
 from cagentic.providers import context_window_for
@@ -142,10 +142,10 @@ class TestCompactThreshold(unittest.TestCase):
 
     def test_a_tiny_window_still_leaves_room_for_the_reply(self) -> None:
         cfg = _cfg()
-        cfg["ollama"]["num_ctx"] = 512
+        cfg["ollama"]["num_ctx"] = 1024
         engine = self._engine("llama3:8b", cfg)
         # A flat minimum of 4,000 tokens was eight times what this model can read.
-        self.assertEqual(engine.compact_threshold(), 512 * 3 // 4)
+        self.assertEqual(engine.compact_threshold(), 1024 * 3 // 4)
 
 
 class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):
@@ -182,7 +182,7 @@ class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):
     def test_the_default_floor_fits_the_default_window(self) -> None:
         from cagentic.tools import DEFAULT_GROUPS
 
-        window = _DEFAULTS["ollama"]["num_ctx"]
+        window = tuning.context_length(_DEFAULTS)
         floor = self._floor(DEFAULT_GROUPS)
         self.assertLess(
             floor / window,
@@ -194,7 +194,7 @@ class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):
     def test_enabling_the_assistant_groups_still_leaves_room(self) -> None:
         from cagentic.tools import ASSISTANT_GROUPS, DEFAULT_GROUPS
 
-        window = _DEFAULTS["ollama"]["num_ctx"]
+        window = tuning.context_length(_DEFAULTS)
         floor = self._floor(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
         self.assertLess(
             floor / window,

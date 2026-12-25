@@ -144,6 +144,7 @@ def test_a_slow_ollama_does_not_hold_up_the_menu(tmp_path, monkeypatch) -> None:
         # It runs, so the page mustn't say otherwise; it can say that this list may be old.
         assert look["local_available"] and "taking long" in look["local_problem"]
     awake.set()
+    monkeypatch.setattr(providers, "PATIENCE", 5)  # a thread alone can take 50 ms to start
     # Whoever needs to know waits for it, whatever has been asked before.
     assert [m["name"] for m in gw.installed_models()["models"]][-1] == "new:1b"
     assert gw.model_catalog()["local_problem"] == ""

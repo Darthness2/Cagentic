@@ -183,8 +183,8 @@ def test_the_store_link_is_not_python() -> None:
 def test_cmd_gets_the_command_as_it_was_written() -> None:
     """As a list, subprocess wrote the quotes as \\", which cmd doesn't know, and
     everything after the first line break was dropped."""
-    assert _cmd_line('type "My notes.txt"').endswith('& type "My notes.txt""')
-    assert _cmd_line("cd app\r\n\r\nnpm test\n").endswith('& cd app & npm test"')
+    assert _cmd_line('type "My notes.txt"').endswith('& cmd /d /s /c ^"type ^"My notes.txt^"^""')
+    assert _cmd_line("cd app\r\n\r\nnpm test\n").endswith('/c ^"cd app ^& npm test^""')
 
 
 @WINDOWS
@@ -193,8 +193,33 @@ def test_quotes_lines_and_letters_on_the_real_cmd(tmp_path: Path) -> None:
     (tmp_path / "ğüşiöç.txt").write_text("", encoding="utf-8")
     done = processes.Command(_cmd_line('type "My notes.txt"\ndir /b'), cwd=tmp_path).wait(60)
     assert done.returncode == 0, done.stderr
-    page = processes.Command("cmd /d /c chcp 65001 & chcp & where chcp", cwd=tmp_path).wait(60)
-    assert "içerik" in done.stdout and "ğüşiöç.txt" in done.stdout, page
+    assert "içerik" in done.stdout and "ğüşiöç.txt" in done.stdout, done
+
+
+@WINDOWS
+@pytest.mark.parametrize(
+    ("command", "printed"),
+    [
+        ('echo a & echo "b & c"', ["a", '"b & c"']),
+        ("echo 1 ^& 2 ^| 3", ["1 & 2 | 3"]),
+        ("echo %OS%", ["Windows_NT"]),
+        ("echo 100% sure", ["100% sure"]),
+        ("for %i in (1 2) do @echo n%i", ["n1", "n2"]),
+        ("echo wow! ^^ (x)", ["wow! ^ (x)"]),
+        ("(echo one) && (echo two) || echo three", ["one", "two"]),
+        ("echo hi>out.txt & type out.txt", ["hi"]),
+        ('set "word=a b"\nset word', ["word=a b"]),
+        ('findstr /c:"b c" "in put.txt"', ["a b c"]),
+        ("echo x| findstr x", ["x"]),
+    ],
+)
+def test_the_real_cmd_reads_a_command_the_way_it_always_does(
+    tmp_path: Path, command: str, printed: list[str]
+) -> None:
+    (tmp_path / "in put.txt").write_text("a b c\n", encoding="utf-8")
+    done = processes.Command(_cmd_line(command), cwd=tmp_path).wait(60)
+    assert [line.strip() for line in done.stdout.splitlines() if line.strip()] == printed, done
+    assert processes.Command(_cmd_line("exit /b 3"), cwd=tmp_path).wait(60).returncode == 3
 
 
 @WINDOWS
