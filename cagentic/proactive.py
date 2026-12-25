@@ -14,7 +14,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable
 
-from . import inbox, integrations, personal_os, routines, storage
+from . import inbox, integrations, personal_os, reminders, routines, storage
 
 _log = logging.getLogger(__name__)
 _NS = "os_notifications"
@@ -28,6 +28,7 @@ class Notification:
     severity: str = "attention"
     action_prompt: str = ""
     fingerprint: str = ""
+    covers: list[str] = field(default_factory=list)  # fingerprints told in this one as well
     read: bool = False
     dismissed: bool = False
     created_at: float = field(default_factory=time.time)
@@ -56,6 +57,15 @@ def _match(notification_id: str) -> dict | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _told() -> set[str]:
+    """The fingerprints of everything a notice was made for."""
+    told: set[str] = set()
+    for item in storage.list_values(_NS):
+        if isinstance(item, dict):
+            told.update(str(mark) for mark in (item.get("fingerprint"), *item.get("covers", ())))
+    return told - {"", "None"}
+
+
 def create_notification(
     title: str,
     body: str,
@@ -63,19 +73,14 @@ def create_notification(
     severity: str = "attention",
     action_prompt: str = "",
     fingerprint: str = "",
+    covers: list[str] | None = None,
     expires_at: float | None = None,
     now: float | None = None,
 ) -> dict | None:
     """Persist one notification, returning None when its fingerprint exists."""
     now = float(now or time.time())
-    if fingerprint:
-        known = {
-            str(item.get("fingerprint"))
-            for item in storage.list_values(_NS)
-            if isinstance(item, dict) and item.get("fingerprint")
-        }
-        if fingerprint in known:
-            return None
+    if fingerprint and fingerprint in _told():
+        return None
     item = Notification(
         id=_new_id(),
         title=str(title or "Cagentic noticed something")[:160],
@@ -83,6 +88,7 @@ def create_notification(
         severity=str(severity or "attention"),
         action_prompt=str(action_prompt or "")[:2000],
         fingerprint=str(fingerprint or "")[:160],
+        covers=list(covers or ()),
         created_at=now,
         updated_at=now,
         expires_at=expires_at,
@@ -141,15 +147,13 @@ def dismiss(notification_id: str) -> bool:
 def _fingerprint(insight: dict, now: float) -> str:
     # A daily bucket allows persistent conditions to resurface tomorrow while
     # preventing a one-minute monitor loop from spamming the same alert.
+    #
+    # What an insight is about, rather than what it says, where the words count down: "Dentist
+    # starts in 40 min" was a new one every minute, sixty notices for one event (Dec 2026).
     day = time.strftime("%Y-%m-%d", time.localtime(now))
-    payload = "|".join(
-        (
-            day,
-            str(insight.get("id") or ""),
-            str(insight.get("title") or ""),
-            str(insight.get("body") or ""),
-        )
-    )
+    about = insight.get("about")
+    said = (about,) if about else (insight.get("title"), insight.get("body"))
+    payload = "|".join(str(part or "") for part in (day, insight.get("id"), *said))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
@@ -159,16 +163,14 @@ def scan(
     now: float | None = None,
     browser_connected: bool = False,
 ) -> list[dict]:
-    """Turn actionable briefing insights into durable, deduplicated alerts."""
+    """Turn what is due and actionable into durable, deduplicated alerts."""
     now = float(now or time.time())
     briefing = personal_os.briefing(config or {}, now=now, browser_connected=browser_connected)
-    known = {
-        str(item.get("fingerprint"))
-        for item in storage.list_values(_NS)
-        if isinstance(item, dict) and item.get("fingerprint")
-    }
-    created: list[dict] = []
+    known = _told()
+    created = _remind(now, known)
     for insight in briefing.get("insights") or []:
+        if insight.get("id") == "overdue":
+            continue  # a notice of its own for each reminder, above
         if insight.get("severity") not in ("urgent", "attention"):
             continue
         fingerprint = _fingerprint(insight, now)
@@ -188,6 +190,64 @@ def scan(
         created.append(item)
         known.add(fingerprint)
     return created
+
+
+# More than this at once, after a holiday for instance, and they share one notice.
+_REMINDERS_EACH = 3
+
+
+def _remind(now: float, told: set[str]) -> list[dict]:
+    """A notice in its own words for each reminder that has come due.
+
+    They all shared "2 overdue deadlines" with the words of the oldest, so what the second one
+    was about was never said (Dec 2026). One that isn't done comes back a day later at the same
+    time; one that was moved comes when it is due again.
+    """
+    due: dict[str, reminders.Reminder] = {}
+    for item in reminders.list_all():
+        if item.due_at is None or item.due_at > now or item.status not in ("pending", "snoozed"):
+            continue
+        days = int((now - item.due_at) // 86400)
+        mark = f"reminder|{item.id}|{item.due_at}|{days}"
+        mark = hashlib.sha256(mark.encode("utf-8")).hexdigest()[:24]
+        if mark not in told:
+            due[mark] = item
+
+    notices: list[tuple[str, str, list[str]]] = []
+    if len(due) > _REMINDERS_EACH:
+        listed = " \u00b7 ".join(item.text for item in due.values())
+        notices.append((f"{len(due)} reminders are due", listed, list(due)))
+    else:
+        for mark, item in due.items():
+            when = f"Cagentic reminder, due {_when(item.due_at or now, now)}"
+            # A title gets one line, and is cut wherever that ends.
+            body = f"{item.text}\n{when}" if len(item.text) > 60 else when
+            notices.append((item.text, body, [mark]))
+    made = (
+        create_notification(
+            title,
+            body,
+            severity="urgent",
+            action_prompt=f"Help me with what is due: {title}",
+            fingerprint=marks[0],
+            covers=marks[1:],
+            expires_at=now + 2 * 86400,
+            now=now,
+        )
+        for title, body, marks in notices
+    )
+    return [notice for notice in made if notice]
+
+
+def _when(due: float, now: float) -> str:
+    """ "at 14:05", "yesterday at 14:05", "12 Dec at 14:05"."""
+    then, today = time.localtime(due), time.localtime(now)
+    at = time.strftime("at %H:%M", then)
+    if then[:3] == today[:3]:
+        return at
+    if then[:3] == time.localtime(now - 86400)[:3]:
+        return f"yesterday {at}"
+    return f"{then.tm_mday} {time.strftime('%b', then)} {at}"
 
 
 # Windows toast through PowerShell's WinRT bridge — no dependency, nothing to
@@ -237,7 +297,10 @@ def _desktop_notify(item: dict) -> None:
     body = str(item.get("body") or "")[:500]
     try:
         if sys.platform == "darwin":
-            script = f"display notification {json.dumps(body)} with title {json.dumps(title)}"
+            # AppleScript doesn't know JSON's \u escapes: "Müll rausbringen" was a syntax error,
+            # and that notice never came.
+            said, about = (json.dumps(text, ensure_ascii=False) for text in (body, title))
+            script = f"display notification {said} with title {about}"
             subprocess.run(
                 ["osascript", "-e", script],
                 check=False,
@@ -264,7 +327,7 @@ def _desktop_notify(item: dict) -> None:
             )
         elif sys.platform.startswith("linux"):
             subprocess.run(
-                ["notify-send", title, body],
+                ["notify-send", "--", title, body],  # words somebody wrote, not options
                 check=False,
                 timeout=5,
                 stdout=subprocess.DEVNULL,

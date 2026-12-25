@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from cagentic import config, sessions, storage
+from cagentic import config, personal_os, proactive, reminders, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -166,3 +166,109 @@ def test_a_deleted_chat_is_only_in_the_backups(make_gateway):
     }
     assert holding == {copy.name for copy in storage.list_backups()}
     assert sessions.load("ocelot")["messages"][0]["content"].startswith("the ocelot plan 2")
+
+
+# -- notices say what they are about -------------------------------------------
+
+
+@pytest.fixture
+def own_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    storage._MIGRATED.clear()
+
+
+def _afternoon() -> float:
+    """14:05 today, so that no minute or two of a test crosses midnight."""
+    today = time.localtime()
+    return time.mktime((today.tm_year, today.tm_mon, today.tm_mday, 14, 5, 0, 0, 0, -1))
+
+
+def test_a_reminder_goes_off_in_its_own_words(own_store):
+    # The notice said "1 overdue deadline", and with a second one "2 overdue deadlines" and the
+    # words of the first: what the second was about was never said.
+    now = _afternoon()
+    reminders.add("Call the landlord", due_at=now)
+    reminders.add("Send the invoice", due_at=now + 120)
+
+    (first,) = proactive.scan(now=now)
+    assert first["title"] == "Call the landlord"
+    assert first["body"] == "Cagentic reminder, due at 14:05"
+    assert proactive.scan(now=now + 60) == []
+    (second,) = proactive.scan(now=now + 120)
+    assert second["title"] == "Send the invoice"
+    assert proactive.scan(now=now + 180) == []
+
+
+def test_a_reminder_that_is_not_done_comes_back_the_next_day(own_store):
+    now = _afternoon()
+    call = reminders.add("Call the landlord", due_at=now)
+    bins = reminders.add("Take the bins out", due_at=now + 60)
+    assert len(proactive.scan(now=now + 60)) == 2
+
+    reminders.update(bins.id, status="done")
+    assert proactive.scan(now=now + 60 + DAY - 120) == [], "not at midnight, and not before"
+    (again,) = proactive.scan(now=now + DAY)
+    assert (again["title"], again["body"]) == (
+        "Call the landlord",
+        "Cagentic reminder, due yesterday at 14:05",
+    )
+
+    # Put off to another time: it comes then, and says that time.
+    later = now + 2 * DAY + 600
+    reminders.update(call.id, due_at=later)
+    assert proactive.scan(now=later - 600) == []
+    (moved,) = proactive.scan(now=later)
+    assert moved["body"] == time.strftime("Cagentic reminder, due at %H:%M", time.localtime(later))
+
+    reminders.update(call.id, status="cancelled", due_at=now + 3 * DAY)
+    assert proactive.scan(now=now + 3 * DAY) == []
+
+
+def test_a_pile_of_reminders_is_one_notice_with_all_their_words(own_store):
+    now = _afternoon()
+    for n, words in enumerate(("Water the plants", "Pay the rent", "Call Ada", "Buy milk")):
+        reminders.add(words, due_at=now - (4 - n) * DAY)
+
+    (notice,) = proactive.scan(now=now)
+    assert notice["title"] == "4 reminders are due"
+    assert notice["body"] == "Water the plants \u00b7 Pay the rent \u00b7 Call Ada \u00b7 Buy milk"
+    assert proactive.scan(now=now + 60) == []
+
+
+def test_a_long_reminder_is_readable_to_its_end(own_store):
+    now = _afternoon()
+    words = "Ask the landlord about the heating, the window in the kitchen and the second key"
+    reminders.add(words, due_at=now)
+
+    (notice,) = proactive.scan(now=now)
+    assert notice["title"] == words
+    assert notice["body"].startswith(words + "\n")
+
+
+def test_an_event_is_announced_once_and_not_every_minute(own_store):
+    # "Dentist starts in 40 min", "in 39 min", "in 38 min": sixty notices for one event.
+    now = _afternoon()
+    personal_os.create_event("Dentist", start_at=now + 40 * 60, end_at=now + 70 * 60)
+
+    told = [item for minute in range(41) for item in proactive.scan(now=now + minute * 60)]
+
+    assert [(item["title"], item["body"]) for item in told] == [
+        ("Dentist starts in 40 min", "At 14:45.")
+    ]
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_a_reminder_in_any_language_reaches_the_screen(monkeypatch, platform):
+    ran: list[list[str]] = []
+    monkeypatch.setattr(proactive.sys, "platform", platform)
+    monkeypatch.setattr(proactive.os, "name", "posix")
+    monkeypatch.setattr(proactive.subprocess, "run", lambda cmd, **_kw: ran.append(cmd))
+
+    proactive._desktop_notify({"title": '-- "M\u00fcll" rausbringen', "body": "a\nb"})
+
+    if platform == "darwin":  # a string AppleScript can read: it knows \" and \n, not \u00fc
+        assert ran[0][-1] == (
+            'display notification "a\\nb" with title "-- \\"M\u00fcll\\" rausbringen"'
+        )
+    else:
+        assert ran[0] == ["notify-send", "--", '-- "M\u00fcll" rausbringen', "a\nb"]
