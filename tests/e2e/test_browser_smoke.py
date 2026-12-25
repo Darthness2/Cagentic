@@ -374,6 +374,15 @@ def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
     pg.wait_for_selector("#stopBtn", state="hidden")
     pg.wait_for_selector("#tokenStats:has-text('Context')")
+    # "Context 23%" after one short question read like a warning: a ring until half is used.
+    pg.evaluate("showContextMeter({..._ctxUsage, used: 23, limit: 100})")
+    assert not pg.is_visible("#ctxText")
+    pg.hover("#tokenStats")
+    assert pg.is_visible("#ctxText")
+    pg.mouse.move(0, 0)
+    pg.evaluate("showContextMeter({..._ctxUsage, used: 60, limit: 100})")
+    assert pg.is_visible("#ctxText")
+    pg.evaluate("refreshContextMeter()")
 
     pg.click("#tokenStats")
     rows = pg.inner_text("#ctxRows")
@@ -389,6 +398,28 @@ def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     pg.wait_for_selector("#tokenStats", state="hidden")
     pg.evaluate("id => loadChat(id)", first)
     pg.wait_for_selector("#tokenStats:has-text('Context')")
+    assert errors == []
+
+
+def test_the_chat_lines_up_with_the_box_it_is_typed_in(page):
+    # The chat was narrower than the box in a big window and wider in a small one, and the box
+    # moved up when the first reply had ended.
+    pg, errors = page
+    edges = """s => { const r=document.querySelector(s).getBoundingClientRect();
+      return [r.left, r.right, r.top].map(Math.round) }"""
+    pg.emulate_media(reduced_motion="reduce")  # the sidebar slides otherwise
+    pg.set_viewport_size({"width": 760, "height": 520})
+    send(pg, "hello")
+    pg.wait_for_selector(".msg-row.user")
+    before = pg.evaluate(edges, ".cmd-box")
+    pg.wait_for_selector("#stopBtn", state="hidden")
+    pg.wait_for_selector("#tokenStats:not(.hidden)")
+    assert pg.evaluate(edges, ".cmd-box") == before
+    for width, height in ((1280, 840), (760, 520), (390, 740)):
+        pg.set_viewport_size({"width": width, "height": height})
+        left, right, _top = pg.evaluate(edges, ".cmd-box")
+        assert pg.evaluate(edges, ".msg-row.user .bubble")[1] == right, width
+        assert pg.evaluate(edges, ".msg-row.assistant")[0] == left, width
     assert errors == []
 
 

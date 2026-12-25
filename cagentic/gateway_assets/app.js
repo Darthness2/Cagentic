@@ -402,6 +402,8 @@ function showContextMeter(d){
   const level=share>=0.9?'hot':share>=0.75?'warn':'';
   $('#ctxRing').style.strokeDashoffset=String(100-share*100);
   $('#ctxText').textContent='Context '+pct;
+  // Half of a window is no news, and "Context 23%" after one short question reads like a warning.
+  el.classList.toggle('quiet',share<0.5);
   for(const node of [el,$('#ctxPanel')]){
     node.classList.toggle('ctx-warn',level==='warn'); node.classList.toggle('ctx-hot',level==='hot');
   }
@@ -429,7 +431,7 @@ function renderContextPanel(){
 // Asks for the meter of the open chat: after a reply, on opening a chat, and after anything
 // that changes the size of the window or what is in it.
 async function refreshContextMeter(){
-  if(!getThread().querySelector('.msg-row')){ hideContextMeter(); return; }
+  if(!state.settings.model||!getThread().querySelector('.msg-row')){ hideContextMeter(); return; }
   const seq=++_ctxSeq;
   let d;
   try{ d=await api('/api/context'); }catch(e){ return; }
@@ -3878,6 +3880,7 @@ function toggleModelMenu(open){
   const menu=$('#modelMenu'), opening=open===true||menu.classList.contains('hidden');
   if(!opening){ closeModelMenu(); return; }
   closeHeaderMenu();
+  mm.from=document.activeElement===input?input:$('#modelSwitch'); // where Esc goes back to
   $('#mmSearch').value='';
   menu.classList.remove('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','true');
@@ -3922,7 +3925,7 @@ $('#mmSearch').addEventListener('keydown',e=>{
   }
 });
 $('#modelMenu').addEventListener('keydown',e=>{
-  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); $('#modelSwitch').focus(); }
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); mm.from.focus(); }
 });
 $('#mmEffort').addEventListener('click',e=>{
   const b=e.target.closest('[data-effort]'); if(b&&b.getAttribute('aria-checked')!=='true') setMenuEffort(b.dataset.effort);

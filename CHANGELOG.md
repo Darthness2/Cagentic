@@ -63,6 +63,10 @@ publishes a release.
 - The first screen suggests things anybody would ask.
 - "Older messages condensed" no longer appears in new chats where nothing was condensed.
 - The sidebar has one left edge, and the first line of code blocks is no longer indented.
+- The chat and the message box share their edges, with less empty space before a reply. The box
+  no longer moves up when the first reply ends.
+- The context meter is a small ring until half of the window is used. "Context 23%" after one short
+  question read like a warning.
 
 ### Settings
 
