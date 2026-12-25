@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from cagentic import gateway as gateway_module
+from cagentic import providers
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient, OllamaError
@@ -45,6 +46,8 @@ def _gateway(tmp_path, monkeypatch, *, model="qwen3:8b", cloud=None, local=_LOCA
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "root"))
     listed = {"ollama": [m["name"] for m in (local or [])], **(cloud or {})}
     monkeypatch.setattr(gateway_module, "_all_models", lambda cfg, **kwargs: listed)
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_SAID", ("", []))
     if local is None:
 
         def down(self):

@@ -898,6 +898,7 @@ def installed(monkeypatch):
         ]
 
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_SAID", ("", []))
     monkeypatch.setattr(OllamaClient, "list_models_detailed", detailed)
     monkeypatch.setattr(OllamaClient, "list_models", lambda _self: list(store.names))
     monkeypatch.setattr(
@@ -906,6 +907,42 @@ def installed(monkeypatch):
     monkeypatch.setattr(OllamaClient, "unload", unload)
     monkeypatch.setattr(OllamaClient, "delete_model", delete)
     return store
+
+
+def _offered(gateway) -> dict[str, dict]:
+    return {m["spec"]: m for g in gateway.model_catalog()["groups"] for m in g["models"]}
+
+
+def test_a_model_removed_in_a_terminal_leaves_every_list(gateway, installed):
+    # The names were asked for at start and after a download, and the menu added what Ollama
+    # said now to them: `ollama rm` left a model on offer until the app was restarted.
+    gateway._refresh_model_list()
+    assert list(_offered(gateway)) == ["llama3.2:3b", "qwen3:8b"]
+    installed.names = ["llama3.2:3b", "brand-new:1b"]
+    assert list(_offered(gateway)) == ["llama3.2:3b", "brand-new:1b"]
+    settings = gateway.get_settings()
+    assert settings["models"] == gateway.presence()["models"] == ["llama3.2:3b", "brand-new:1b"]
+    assert settings["providers"]["ollama"]["models"] == 2
+
+
+def test_what_ollama_last_said_stands_in_while_it_is_off(gateway, installed, monkeypatch):
+    before = _offered(gateway)
+    assert before["qwen3:8b"]["size"] == 1
+
+    def down(_self):
+        raise OllamaError("Ollama isn't running")
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", down)
+    monkeypatch.setattr(OllamaClient, "list_models", down)
+    # Saving a cloud key asks everybody again, and used to forget the local models over it.
+    gateway._refresh_model_list()
+    assert gateway.model_catalog()["local_available"] is False
+    assert _offered(gateway) == before
+    assert gateway.get_settings()["models"] == list(before)
+    # They say nothing about the models of another computer.
+    gateway.config["host"] = "http://192.0.2.7:11434"
+    gateway._refresh_model_list()
+    assert list(_offered(gateway)) == ["llama3.2:3b"]
 
 
 def test_an_idle_selected_model_can_be_deleted(gateway, installed):

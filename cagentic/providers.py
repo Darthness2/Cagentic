@@ -359,9 +359,43 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
 
 
 _MODEL_CACHE: dict[str, list[str]] = {}
-_MODEL_CACHE_AT = 0.0
+_MODEL_CACHE_AT = -math.inf
 _MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_WARMING = False
+# An Ollama's address, and what it last listed.
+_OLLAMA_SAID: tuple[str, list[dict]] = ("", [])
+
+
+def on_this_computer(cfg: dict) -> tuple[list[dict], list[dict], str]:
+    """Ollama's models as `/api/tags` has them, Magnitude's, and "" or why Ollama didn't answer.
+
+    Without an answer, what this Ollama last said stands in: its models are still on the disk.
+
+    Each call also renews the names `list_all_models` keeps. Those were asked for at start and
+    after a download only, so a model deleted in a terminal stayed on offer until a restart.
+    """
+    global _MODEL_CACHE, _OLLAMA_SAID
+    from . import local_models
+    from .ollama_client import OllamaError
+
+    host = problem = ""
+    try:
+        client = build_client(cfg, "ollama")
+        host = client.host
+        rows = client.list_models_detailed()
+        _OLLAMA_SAID = (host, rows)
+    except (OllamaError, RuntimeError, OSError) as exc:
+        problem = str(exc) or "Ollama didn't answer."
+        said_by, said = _OLLAMA_SAID
+        rows = said if host and said_by == host else []
+    big = local_models.installed({str(m["name"]) for m in rows})
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE = {
+            **_MODEL_CACHE,
+            "ollama": [str(m["name"]) for m in rows],
+            "magnitude": [m["name"] for m in big],
+        }
+    return list(rows), big, problem
 
 
 def list_all_models(
@@ -378,24 +412,10 @@ def list_all_models(
             return {key: list(value) for key, value in _MODEL_CACHE.items()}
     if cached_only:
         return {"ollama": []}
+    # What is on this computer goes into the cache by itself, as it may be renewed again while
+    # the providers below, on the internet, are still being asked.
+    on_this_computer(cfg)
     result: dict[str, list[str]] = {}
-
-    # Ollama
-    try:
-        client = build_client(cfg, "ollama")
-        result["ollama"] = client.list_models()
-    except Exception:
-        result["ollama"] = []
-
-    # Magnitude: listed when it is running, never started for a listing. What it had when it
-    # last ran stands in otherwise, because choosing one of those is what starts it.
-    from . import magnitude
-
-    if magnitude.executable() is not None:
-        try:
-            result["magnitude"] = build_client(cfg, "magnitude").list_models()
-        except Exception:
-            result["magnitude"] = [f"magnitude:{m['id']}" for m in magnitude.engine.known_models()]
 
     # OpenAI
     if os.environ.get("OPENAI_API_KEY") or _config.get_value(cfg, "providers.openai.api_key"):
@@ -414,9 +434,10 @@ def list_all_models(
             result["anthropic"] = []
 
     with _MODEL_CACHE_LOCK:
-        _MODEL_CACHE = {key: list(value) for key, value in result.items()}
+        local = {key: _MODEL_CACHE[key] for key in ("ollama", "magnitude")}
+        _MODEL_CACHE = {**local, **result}
         _MODEL_CACHE_AT = time.monotonic()
-    return result
+        return {key: list(value) for key, value in _MODEL_CACHE.items()}
 
 
 def warm_model_cache(cfg: dict) -> threading.Thread:

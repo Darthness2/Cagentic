@@ -68,6 +68,9 @@ from .providers import (
     list_all_models as _all_models,
 )
 from .providers import (
+    on_this_computer as _on_this_computer,
+)
+from .providers import (
     parse_model as _parse_model,
 )
 from .providers import resolve_model_selector as _resolve_model_selector
@@ -1982,18 +1985,15 @@ class Gateway:
 
         `available` and `reason` are about Ollama; Magnitude's models are listed either way.
         """
-        from .ollama_client import OllamaError
-
-        try:
-            client = _build_client(self.config, "ollama")
-            raw = client.list_models_detailed()
-        except (OllamaError, RuntimeError) as exc:
+        raw, big, problem = _on_this_computer(self.config)
+        if problem:
             return {
                 "available": False,
-                "reason": str(exc),
-                "models": local_models.installed(set()),
+                "reason": problem,
+                "models": big,
                 "active": self._model_spec,
             }
+        client = _build_client(self.config, "ollama")
         models = []
         for m in raw:
             raw_details = m.get("details")
@@ -2023,8 +2023,7 @@ class Gateway:
             )
         models.sort(key=lambda x: x["modified"], reverse=True)
         # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
-        models = local_models.installed({str(m["name"]) for m in models}) + models
-        return {"available": True, "models": models, "active": self._model_spec}
+        return {"available": True, "models": big + models, "active": self._model_spec}
 
     def model_catalog(self) -> dict:
         """Every model that can be switched to, grouped by where it runs, for the picker.
@@ -2033,34 +2032,21 @@ class Gateway:
         the facts about local models (and says so in `local_available`), because the cloud
         models and the one in use still have to be choosable.
         """
-        from .ollama_client import OllamaError
-
         listed = _all_models(self.config, cached_only=True)
-        facts: dict[str, dict] = {}
-        local_available = True
-        try:
-            for m in _build_client(self.config, "ollama").list_models_detailed():
-                raw_details = m.get("details")
-                details: dict = raw_details if isinstance(raw_details, dict) else {}
-                facts[str(m.get("name"))] = {
-                    "size": int(m.get("size") or 0),
-                    "params": details.get("parameter_size") or "",
-                    "quant": details.get("quantization_level") or "",
-                    "remote": bool(m.get("remote_host")),
-                }
-        except (OllamaError, RuntimeError, OSError):
-            local_available = False
-        ollama_names = list(facts)
-
-        big = local_models.installed(set(ollama_names))
-        facts.update({m["name"]: m for m in big})
+        rows, big, problem = _on_this_computer(self.config)
+        facts: dict[str, dict] = {m["name"]: m for m in big}
+        for m in rows:
+            raw_details = m.get("details")
+            details: dict = raw_details if isinstance(raw_details, dict) else {}
+            facts[str(m.get("name"))] = {
+                "size": int(m.get("size") or 0),
+                "params": details.get("parameter_size") or "",
+                "quant": details.get("quantization_level") or "",
+                "remote": bool(m.get("remote_host")),
+            }
 
         specs: dict[str, list[str]] = {
-            "local": list(
-                dict.fromkeys(
-                    [m["name"] for m in big] + (listed.get("ollama") or []) + ollama_names
-                )
-            ),
+            "local": list(facts),
             "openai": list(listed.get("openai") or []),
             "anthropic": list(listed.get("anthropic") or []),
         }
@@ -2094,7 +2080,7 @@ class Gateway:
                         "quant": known.get("quant", ""),
                         "remote": known.get("remote", group_id in ("openai", "anthropic")),
                         "missing": spec == current
-                        and self._is_gone(spec, set(facts), ollama_answered=local_available),
+                        and self._is_gone(spec, set(facts), ollama_answered=not problem),
                     }
                 )
             if rows:
@@ -2102,7 +2088,7 @@ class Gateway:
         return {
             "active": current,
             "effort": self.agent.state.effort or "",
-            "local_available": local_available,
+            "local_available": not problem,
             "groups": groups,
         }
 
