@@ -16,6 +16,7 @@ from cagentic.ollama_client import (
     CANT_RUN,
     PROBE_MODEL,
     OllamaClient,
+    OllamaError,
     _error_text,
     _explain_http_error,
     explain_unknown_architecture,
@@ -112,6 +113,21 @@ def test_ollama_is_asked_once_per_version():
     assert old.tries == 2 and old.deleted == [PROBE_MODEL] * 2
     # An update may bring support, so the old answer doesn't outlive it.
     assert ollama_support.can_run(_Ollama(("dory2",), (0, 41, 0)), "dory2") is True
+
+
+def test_a_test_model_that_was_left_behind_is_deleted():
+    # Ollama was ended while it was asked. `ollama list` showed "cagentic-architecture-check" from
+    # then on, among the person's own models.
+    class Ended(_Ollama):
+        def delete_model(self, name):
+            raise OllamaError("Ollama isn't running.")
+
+    ollama_support.can_run(Ended(), "dory2")
+    ollama_support.known_kinds(Ended())  # it still can't
+    ollama = _Ollama()
+    ollama_support.known_kinds(ollama)
+    ollama_support.known_kinds(ollama)
+    assert ollama.deleted == [PROBE_MODEL]  # once, and never without a reason
 
 
 @pytest.mark.parametrize(

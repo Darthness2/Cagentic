@@ -50,6 +50,7 @@ _log = logging.getLogger(__name__)
 _ARCH_NAMESPACE = "ollama_architectures"
 _FORMAT_NAMESPACE = "ollama_formats"
 _MODEL_NAMESPACE = "ollama_cannot_run"
+_TEST_NAMESPACE = "ollama_test_model"  # by address, while there is one
 _lock = threading.Lock()  # one probe at a time: they share a model name
 
 
@@ -101,14 +102,34 @@ def _test_model(client: Any, data: bytes) -> Iterator[str]:
     """Give Ollama a file as a model for a moment: what it says against it, "" if nothing."""
     digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
     client.put_blob(digest, data)
+    storage.put(_TEST_NAMESPACE, client.host, {})
     try:
         events = client.create_stream(PROBE_MODEL, {"model.gguf": digest})
         yield next((str(event["error"]) for event in events if event.get("error")), "")
     finally:
+        _delete_test_model(client)
+
+
+def _delete_test_model(client: Any) -> None:
+    try:
+        client.delete_model(PROBE_MODEL)
+    except OllamaError:
+        _log.debug("the test model could not be deleted", exc_info=True)
+        return  # `_clear_up` tries again
+    storage.delete(_TEST_NAMESPACE, client.host)
+
+
+def _clear_up(client: Any) -> None:
+    """Delete a test model that was left behind.
+
+    It exists for a quarter of a second. When Ollama or Cagentic is ended in it, it stays: hidden
+    here, but `ollama list` and other programs show it among the person's models.
+    """
+    if storage.get(_TEST_NAMESPACE, client.host) is not None and _lock.acquire(blocking=False):
         try:
-            client.delete_model(PROBE_MODEL)
-        except OllamaError:
-            _log.debug("the test model could not be deleted", exc_info=True)
+            _delete_test_model(client)
+        finally:
+            _lock.release()
 
 
 # So many models Ollama keeps in memory, for each graphics card, unless it was told otherwise.
@@ -194,6 +215,7 @@ def known_kinds(client: Any) -> dict[str, str]:
     can't be asked for its version, because another one may give other answers.
     """
     asked = f"{getattr(client, 'host', '')} {_version(client)} "
+    _clear_up(client)
     said = {
         key.removeprefix(asked): json.loads(answer).get("runs")
         for key, answer in storage.texts(_ARCH_NAMESPACE)
