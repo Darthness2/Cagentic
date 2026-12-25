@@ -1626,12 +1626,13 @@ def test_terminal_command_aliases_have_safe_smoke_paths(tmp_path, monkeypatch, c
     assert "learning from chats is on" in out and "unknown command" not in out
 
 
-def test_exit_command_is_removed_and_quit_is_the_only_leave_command(tmp_path, monkeypatch, capsys):
+def test_exit_leaves_too_and_the_catalog_lists_quit_once(tmp_path, monkeypatch, capsys):
+    """It was unknown, and the hint for it was "Did you mean /set?"."""
     agent = _agent(tmp_path, monkeypatch)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
-    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/exit", "/quit"))
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/exit"))
     assert cli.repl(agent, {}) == 0
-    assert "unknown command: /exit" in capsys.readouterr().out
+    assert "unknown command" not in capsys.readouterr().out
     catalog = {name for _section, entries in COMMAND_GROUPS for name, _args, _hint in entries}
     assert "/exit" not in catalog
     assert "/quit" in catalog

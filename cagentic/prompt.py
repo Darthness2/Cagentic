@@ -10,10 +10,13 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from . import ui
 from .config import is_secret_key
+from .text_files import decode
 
 # The one command catalog: (name, argument-spec, hint), grouped for /help.
 #
@@ -104,7 +107,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ("/hooks", "", "lifecycle hooks configured for this install"),
             ("/diag", "", "model / workspace / tools / data status"),
             ("/help", "", "show this list"),
-            ("/quit", "", "leave Cagentic"),
+            ("/quit", "", "leave Cagentic (so do /exit and Ctrl-D)"),
         ],
     ),
 ]
@@ -116,8 +119,19 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     for name, args, hint in entries
 ]
 
+# On a line of their own: somebody on the way out, not a message.
+LEAVE_WORDS = frozenset({"exit", "quit", "exit()", "quit()", ":q", ":q!", ":wq", ":x"})
+
 # Every command name the REPL knows, for the "did you mean" hint.
-ALL_COMMANDS: list[str] = [name for name, _ in SLASH_COMMANDS] + ["/reminders", "/skills", "/learn"]
+ALL_COMMANDS: list[str] = [
+    *(name for name, _ in SLASH_COMMANDS),
+    "/reminders",
+    "/skills",
+    "/learn",
+    "/exit",
+    "/bye",
+    "/q",
+]
 
 
 def _toolbar_clean(value: object) -> str:
@@ -339,7 +353,8 @@ def _build_pt_session(
         def get_completions(self, document, complete_event):
             text = document.text_before_cursor
             if text.startswith("/") and " " not in text:
-                for name, hint in SLASH_COMMANDS:
+                also = [] if text in ("/", "/e") else [("/exit", "leave Cagentic")]
+                for name, hint in SLASH_COMMANDS + also:
                     if name.startswith(text):
                         yield Completion(
                             name,
@@ -415,7 +430,6 @@ def _build_pt_session(
         """
         from prompt_toolkit.application import run_in_terminal
 
-        from . import ui
         from .tools import last_truncated
 
         def _show() -> None:
@@ -490,9 +504,17 @@ def _install_readline_fallback() -> bool:
 
 
 class Prompt:
+    _piped = False  # nobody types here: the input is a file, a pipe or nothing
+
     def __init__(self, *, persist_history: bool = True) -> None:
         self._workspace_provider: Callable[[], Path] = Path.cwd
         self._context_provider: Callable[[], dict[str, object]] = lambda: {}
+        self._piped = not ui.keyboard_attached()
+        self._pt: Any = None
+        self._pt_error: str | None = None
+        if self._piped:
+            self._readline = False
+            return
         self._pt, self._pt_error = _build_pt_session(
             persist_history=persist_history,
             workspace_provider=lambda: self._workspace_provider(),
@@ -513,7 +535,7 @@ class Prompt:
 
     @property
     def status_note(self) -> str | None:
-        if self._pt is not None:
+        if self._pt is not None or self._piped:
             return None
         reason = self._pt_error or "prompt_toolkit unavailable"
         if self._readline:
@@ -532,6 +554,8 @@ class Prompt:
         """`default` pre-fills the input line, editable and with the cursor at
         its end. Used to hand back text the user was mid-typing when a turn
         finished under them (see `typeahead.partial_buffer`)."""
+        if self._piped:
+            return self._next_line(prompt)
         if self._pt is not None:
             rendered_prompt: Any
             try:
@@ -567,3 +591,44 @@ class Prompt:
             except (ImportError, OSError, ValueError):
                 pass
         return result
+
+    @staticmethod
+    def _next_line(prompt: str) -> str:
+        """The next line of the file or pipe the program was given. Raises EOFError at its end."""
+        stdin = sys.stdin
+        if stdin is None:
+            raise EOFError
+        # Its bytes: read as text, a file in UTF-8 came in as cp1254 on a Turkish Windows.
+        try:
+            raw = getattr(stdin, "buffer", stdin).readline()
+        except (OSError, ValueError):  # closed, or not one to read from
+            raise EOFError from None
+        if not raw:
+            raise EOFError
+        line = decode(raw) if isinstance(raw, bytes) else raw
+        print(prompt + ui.sanitize(line).rstrip("\n"))
+        return line.lstrip("\ufeff")
+
+
+def leave_open_prompt() -> bool:
+    """End the question that is on the screen, the way Ctrl-D does. False when there is none.
+
+    For a signal, which arrives in the middle of whatever runs. An exception out of its handler
+    tore through prompt_toolkit's event loop, and one time in three that waited for ever: the
+    window was closed and the program stayed behind.
+    """
+    try:
+        from prompt_toolkit.application.current import get_app_or_none
+    except ImportError:
+        return False
+    app = get_app_or_none()
+    loop = getattr(app, "loop", None)
+    if app is None or loop is None or not app.is_running:
+        return False
+
+    def end() -> None:
+        if not app.is_done:
+            app.exit(exception=EOFError())
+
+    loop.call_soon_threadsafe(end)
+    return True

@@ -142,6 +142,43 @@ def supports_cursor_control(stream=None) -> bool:
     return configured not in {"never", "off", "0", "false", "no"}
 
 
+def keyboard_attached() -> bool:
+    """Whether somebody can type here: the input is a terminal, not a file, a pipe or nothing.
+
+    prompt_toolkit knows terminals only. It gave up at once on `cagentic < questions.txt`, wrote
+    its toolbar into the output behind a pipe, and on Windows, where NUL passes for a terminal
+    too, it kept asking for a key that never comes, at full speed and without end.
+    """
+    stdin = sys.stdin
+    try:
+        if stdin is None:
+            return False
+        if os.name != "nt":
+            return stdin.isatty()
+        import ctypes
+        import msvcrt
+
+        kernel32 = getattr(ctypes, "windll").kernel32
+        handle = ctypes.c_void_p(getattr(msvcrt, "get_osfhandle")(stdin.fileno()))
+        if kernel32.GetConsoleMode(handle, ctypes.byref(ctypes.c_ulong())):
+            return True
+
+        # Git Bash's own window hands its terminal over as a pipe with a telling name.
+        class _FileName(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("name", ctypes.c_wchar * 260)]
+
+        info = _FileName()
+        file_name_info = 2
+        if not kernel32.GetFileInformationByHandleEx(
+            handle, file_name_info, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            return False
+        name = info.name[: info.length // 2]
+        return "-pty" in name and ("msys-" in name or "cygwin-" in name)
+    except (AttributeError, ImportError, OSError, ValueError):
+        return False
+
+
 def motion_enabled(stream=None) -> bool:
     """Honor a terminal-friendly reduced-motion preference."""
     configured = os.environ.get("CAGENTIC_MOTION", "auto").strip().lower()
@@ -1224,8 +1261,13 @@ def input_prompt(label: str, default: str | None = None) -> str:
     prompt = color("  › ", GLOW + BOLD) + color(f"{clean_label}{suffix}: ", SURFACE)
     from .typeahead import keyboard_for_prompt  # it imports this module
 
+    if sys.stdin is None:  # started without any input: input() calls that a RuntimeError
+        raise EOFError
     with keyboard_for_prompt():
-        return input(prompt)
+        answer = input(prompt)
+    if not keyboard_attached():
+        print(sanitize(answer))  # a terminal shows what is typed, a pipe doesn't
+    return answer
 
 
 def prompt_prefix() -> str:

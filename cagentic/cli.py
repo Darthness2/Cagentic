@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import io
 import json
 import logging
@@ -44,7 +45,7 @@ from . import (
 )
 from .agent import Agent
 from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon, _normalize_host
-from .prompt import ALL_COMMANDS, Prompt
+from .prompt import ALL_COMMANDS, LEAVE_WORDS, Prompt, leave_open_prompt
 from .providers import (
     build_client as _build_client,
 )
@@ -1026,6 +1027,9 @@ def repl(
             if not line:
                 continue
 
+        if line.lower() in LEAVE_WORDS:
+            return 0
+
         # A project command (.cagentic/commands/*.md) runs as an ordinary turn, and the engine
         # fills it in. Looked up every time, so that a file counts as soon as it is there; the
         # built-ins come first, so that a project can't shadow /quit or /yolo.
@@ -1052,16 +1056,19 @@ def repl(
 
             no_argument_commands = {
                 "browser",
+                "bye",
                 "clear",
                 "compact",
                 "config",
                 "context",
                 "cost",
                 "diag",
+                "exit",
                 "help",
                 "hooks",
                 "models",
                 "notes",
+                "q",
                 "quit",
                 "retry",
                 "sessions",
@@ -1115,7 +1122,7 @@ def repl(
                 ui.warn(f"dry run: would execute {line!r} · no changes made")
                 continue
 
-            if cmd == "quit":
+            if cmd in ("quit", "exit", "bye", "q"):
                 return 0
             if cmd == "init":
                 from .project_scope import PROJECT_DIR, instruction_files
@@ -3076,6 +3083,21 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
 
     clean_up.append(_shutdown)
 
+    ending = {"flag": False}
+
+    def _end(*_):
+        """The window was closed, or the system says to stop. `clean_up` does the rest."""
+        if ending["flag"]:
+            return
+        ending["flag"] = True
+        # Nobody sees this program any more, so whatever hangs from here on must not keep it: a
+        # terminal that stays behind also holds up every update of the app.
+        last_resort = threading.Timer(SHUTDOWN_PATIENCE + 3.0, os._exit, (0,))
+        last_resort.daemon = True
+        last_resort.start()
+        if not leave_open_prompt():
+            sys.exit(0)
+
     # signal.signal() only works on the main thread. The desktop app runs this
     # whole function on a worker so its GUI can own the main thread, and every
     # attempt here used to log a ValueError traceback per signal.
@@ -3085,7 +3107,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         if sig is None:
             continue
         try:
-            signal.signal(sig, lambda *_: (_shutdown(), sys.exit(0)))
+            signal.signal(sig, _end)
         except (ValueError, OSError):
             logger.warning("could not install handler for %s", sig_name, exc_info=True)
 
@@ -4239,6 +4261,24 @@ def _json_error(message: str, exit_code: int, context: click.Context | None = No
 _NO_ARGS_IS_HELP = getattr(click.exceptions, "NoArgsIsHelpError", ())
 
 
+def _nobody_reads(exc: OSError) -> bool:
+    """Whether the output has nowhere to go any more: a closed window, or `| more` and then q."""
+    if exc.filename is not None:
+        return False  # about a file, not about the terminal
+    # Windows calls writing to such a pipe an invalid argument.
+    gone = {errno.EPIPE, errno.EIO, *([errno.EINVAL] if os.name == "nt" else [])}
+    return exc.errno in gone
+
+
+def _leave_quietly() -> int:
+    """End without a word: there is nobody to say it to, and saying it fails again."""
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        for stream in (sys.stdout, sys.stderr):
+            os.dup2(nowhere, stream.fileno())
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the Click app and convert every failure into a stable exit code."""
     global _DEBUG_ACTIVE
@@ -4288,6 +4328,8 @@ def main(argv: list[str] | None = None) -> int:
         ui.error(str(exc))
         return 1
     except Exception as exc:
+        if isinstance(exc, OSError) and _nobody_reads(exc):
+            return _leave_quietly()
         if _DEBUG_ACTIVE:
             raise
         if json_output:

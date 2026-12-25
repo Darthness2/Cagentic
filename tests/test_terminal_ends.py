@@ -1,0 +1,180 @@
+"""A terminal session ends when its input or its window does, and when somebody says so.
+
+prompt_toolkit only knows terminals. A file as the input was not read at all, a pipe got the
+toolbar and its cursor codes mixed into the output, and on Windows NUL, which passes for a
+terminal, was asked for keys without end. Closing the window left the program behind about one
+time in three, and a terminal that stays behind keeps an update of the app waiting.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import types
+
+import pytest
+
+from cagentic import cli, ui
+from cagentic.agent import Agent
+from cagentic.prompt import Prompt, leave_open_prompt
+
+
+class _Client:
+    """A model that says what it was asked last."""
+
+    supports_streaming = False
+    host = "http://unused"
+    num_ctx = 8192
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def list_models(self) -> list[str]:
+        return ["test-model"]
+
+    def chat(self, *_args, **kwargs) -> dict:
+        self.asked.append(kwargs["messages"][-1]["content"])
+        return {"role": "assistant", "content": f"answer to {self.asked[-1]}"}
+
+
+@pytest.fixture
+def agent(tmp_path, monkeypatch) -> Agent:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    return Agent(_Client(), "test-model", tmp_path, stream=False)
+
+
+def piped(monkeypatch, data: bytes) -> None:
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data), encoding="cp1254"))
+
+
+def test_every_line_of_a_file_is_a_message_and_its_end_is_the_end(agent, monkeypatch, capsys):
+    piped(monkeypatch, "naber, İğne?\nand this\n".encode())
+    assert cli.repl(agent, {}) == 0
+    assert agent.client.asked == ["naber, İğne?", "and this"]
+    out = capsys.readouterr().out
+    assert "› and this" in out and "answer to and this" in out
+    # No toolbar, no menu, no cursor codes: this goes into a file or to another program.
+    assert "\x1b" not in out and "/ commands ·" not in out.split("› naber")[1]
+
+
+@pytest.mark.parametrize("stdin", [None, io.StringIO("")])
+def test_no_input_at_all_ends_at_once(agent, monkeypatch, stdin):
+    monkeypatch.setattr(sys, "stdin", stdin)
+    assert cli.repl(agent, {}) == 0
+    assert agent.client.asked == []
+
+
+@pytest.mark.parametrize("is_console", [True, False])
+def test_on_windows_only_a_console_counts_as_a_keyboard(monkeypatch, is_console):
+    """NUL's isatty() is true there."""
+    kernel32 = types.SimpleNamespace(
+        GetConsoleMode=lambda *_a: int(is_console),
+        GetFileInformationByHandleEx=lambda *_a: 0,
+    )
+    nul = types.SimpleNamespace(isatty=lambda: True, fileno=lambda: 0)
+    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(get_osfhandle=lambda fd: fd))
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
+    monkeypatch.setattr(sys, "stdin", nul)
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(ui.os, "name", "nt")
+        attached = ui.keyboard_attached()
+    assert attached is is_console
+
+
+def test_a_signal_ends_an_open_prompt_the_way_ctrl_d_does():
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    assert leave_open_prompt() is False  # nothing is open
+    with create_pipe_input() as keys:
+        session: PromptSession = PromptSession(input=keys, output=DummyOutput())
+        threading.Timer(0.2, leave_open_prompt).start()
+        with pytest.raises(EOFError):
+            session.prompt("> ")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="closes a pseudo terminal")
+def test_closing_the_window_ends_the_program(tmp_path):
+    import pty
+    import select
+
+    from test_before_the_first_word import FakeOllama
+
+    ollama = FakeOllama()
+    env = {
+        **os.environ,
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "OLLAMA_HOST": ollama.url,
+        "CAGENTIC_MODEL": "small",
+        "TERM": "xterm",
+        "PYTHONPATH": os.path.dirname(os.path.dirname(cli.__file__)),
+    }
+    try:
+        for _again in range(4):
+            window, terminal = pty.openpty()
+            program = subprocess.Popen(
+                [sys.executable, "-m", "cagentic.cli"],
+                stdin=terminal,
+                stdout=terminal,
+                stderr=terminal,
+                env=env,
+                start_new_session=True,
+            )
+            os.close(terminal)
+            seen = b""
+            while b"\x1b[?2004h" not in seen:  # the prompt is open: pasting is switched on
+                assert select.select([window], [], [], 20)[0], seen
+                seen += os.read(window, 65536)
+            os.write(window, b"\x1b[12;3R")  # where the cursor is, which it asks for
+            time.sleep(0.2)
+            os.close(window)
+            program.send_signal(signal.SIGHUP)
+            time.sleep(0.001)
+            program.send_signal(signal.SIGHUP)  # the shell it runs in passes its own on
+            try:
+                program.wait(8)
+            except subprocess.TimeoutExpired:
+                program.kill()
+                program.wait()
+                pytest.fail("still there after its window was closed")
+    finally:
+        ollama.close()
+
+
+@pytest.mark.parametrize("word", ["/exit", "/quit", "/bye", "/q", "exit", "Quit", ":q", "exit()"])
+def test_what_people_type_to_leave_leaves(agent, monkeypatch, word):
+    piped(monkeypatch, f"{word}\nnot asked any more\n".encode())
+    assert cli.repl(agent, {}) == 0
+    assert agent.client.asked == []
+
+
+def test_a_sentence_about_leaving_is_still_a_message(agent, monkeypatch):
+    piped(monkeypatch, b"quit smoking tips\n")
+    assert cli.repl(agent, {}) == 0
+    assert agent.client.asked == ["quit smoking tips"]
+
+
+def test_output_that_nobody_reads_any_more_is_no_error(monkeypatch, capsys):
+    """`cagentic --sessions | more` and then q: Windows calls that an invalid argument."""
+    left = []
+    monkeypatch.setattr(cli, "_leave_quietly", lambda: left.append(1) or 1)
+    monkeypatch.setattr(cli.cli, "main", lambda **_kw: (_ for _ in ()).throw(OSError(5, "I/O")))
+    assert cli.main([]) == 1
+    assert left and "unexpected" not in capsys.readouterr().err
+    # Something about a file is said, as before.
+    missing = OSError(5, "I/O", "config.json")
+    monkeypatch.setattr(cli.cli, "main", lambda **_kw: (_ for _ in ()).throw(missing))
+    assert cli.main([]) == 1
+    assert "config.json" in capsys.readouterr().err
+
+
+def test_the_prompt_shows_no_note_about_a_missing_menu_to_a_file(monkeypatch):
+    piped(monkeypatch, b"")
+    assert Prompt().status_note is None
