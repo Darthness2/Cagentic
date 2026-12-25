@@ -48,7 +48,8 @@ Promise.resolve(run()).then(v => process.stdout.write(JSON.stringify(v)));
 
 def page(expr: str, *names: str, before: str = ""):
     """The value of *expr* with the named functions of app.js around it."""
-    before = "const mb={pulls:[]};" + before  # downloads: a name has to differ from theirs too
+    # Downloads: a name has to differ from theirs too. And what is being deleted.
+    before = "const mb={pulls:[],deleting:new Set()};" + before
     done = subprocess.run(
         ["node", "-e", _HARNESS],
         input=json.dumps([JS, list(names), before, expr]),
@@ -323,7 +324,7 @@ let _warmed='';
 const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
 const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{},
-  refreshContextMeter=()=>{}, setConnectionState=()=>{};
+  refreshContextMeter=()=>{}, setConnectionState=()=>{}, tnOpen=()=>false;
 """
 
 

@@ -2668,6 +2668,7 @@ def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, ins
     assert gateway.model_catalog()["active"] == ""
     assert gateway.tuning_status()["local"] is False
     assert "error" not in gateway.new_chat()
+    installed.names.append("qwen3:8b")
     assert "error" not in gateway.set_model("qwen3:8b")
 
 

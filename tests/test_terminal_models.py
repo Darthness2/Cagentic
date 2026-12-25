@@ -85,7 +85,7 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     monkeypatch.setattr(OllamaClient, "list_models", lambda _self: [m["name"] for m in fake.rows()])
     monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_kw: fake.loaded())
     monkeypatch.setattr(OllamaClient, "unload", lambda _self, _model: True)
-    monkeypatch.setattr(ollama_support, "installed_problem", lambda *_a: "")
+    monkeypatch.setattr(ollama_support, "installed_problem", lambda *_a, **_kw: "")
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr(desktop, "_starts", {})
@@ -147,7 +147,7 @@ def test_the_terminal_lists_both_local_engines_and_the_cloud(ollama, monkeypatch
     monkeypatch.setattr(
         local_models,
         "installed",
-        lambda _names: [
+        lambda *_a: [
             {"name": BIG, "params": "35B", "quant": "UD-Q4_K_M", "size": 35 * GB, "unsupported": ""}
         ],
     )
@@ -774,7 +774,7 @@ def test_a_model_this_ollama_cannot_run_is_not_offered(chat, ollama, monkeypatch
         ollama_support,
         "installed_problem",
         # The digest tells a newer file under the same name from the one that failed.
-        lambda _client, _name, _family, digest: CANT_RUN if digest == "dory" else "",
+        lambda _client, _name, _family, digest, **_kw: CANT_RUN if digest == "dory" else "",
     )
     said, agent = chat("/models", "/model dory", model=QWEN)
     assert "● 1 Qwen3-0.6B" in said
