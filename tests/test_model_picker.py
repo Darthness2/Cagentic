@@ -342,13 +342,14 @@ def test_display_names(spec: str, name: str, owner: str) -> None:
 def test_the_menu_can_be_searched() -> None:
     assert 'id="mmSearch"' in _HTML and 'id="mmList"' in _HTML
     assert "function modelMenuFilter(" in _JS
-    assert "No models match" in _JS
+    # A name that isn't here leads on to finding it, instead of ending at "No models match".
+    assert "Not on this computer" in _JS and "data-mm-find" in _JS
 
 
 def test_the_menu_reads_the_catalog_and_falls_back_to_plain_names() -> None:
     assert "/api/models/catalog" in _JS
     # Opening must not wait on the request: the last known list is drawn first.
-    opening = _JS[_JS.index("function toggleModelMenu()") : _JS.index("function closeModelMenu()")]
+    opening = _JS[_JS.index("function toggleModelMenu(") : _JS.index("function closeModelMenu()")]
     assert opening.index("renderModelMenu()") < opening.index("loadModelCatalog()")
     assert "function fallbackCatalog()" in _JS
 
@@ -362,9 +363,9 @@ def test_effort_sits_in_the_menu() -> None:
 
 def test_the_menu_leads_on_to_downloads_and_provider_setup() -> None:
     assert 'id="mmBrowse"' in _HTML and 'id="mmProviders"' in _HTML
-    assert "openSettings('models')" in _JS
+    assert "openSettings('models',{focus:'#stProviders'})" in _JS
 
 
 def test_the_menu_is_styled_from_tokens() -> None:
-    for rule in (".mm-search", ".mm-group", ".mm-meta", ".mm-foot", ".mm-effort"):
+    for rule in (".mm-search", ".mm-group", ".mm-facts", ".mm-foot", ".mm-effort"):
         assert rule in _CSS
