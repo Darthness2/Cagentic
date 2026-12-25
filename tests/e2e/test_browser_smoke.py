@@ -506,7 +506,8 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
     pg.click(".mb-direct [data-pull]")
     # A server with problems is waited out, because ending here would delete what has arrived.
     pg.wait_for_selector(".mb-dl-running .mb-dl-meta:has-text('having problems')")
-    assert pg.is_visible(".mb-dl [data-cancel]") and not pg.is_visible(".mb-dl [data-pull]")
+    assert pg.is_visible(".mb-dl [data-cancel]")
+    assert pg.inner_text(".mb-dl [data-pull]") == "Try now"
     again.set()
     pg.wait_for_selector(".mb-dl-error")
     assert "in a way Ollama doesn't accept" in pg.inner_text(".mb-dl-error .mb-dl-meta")
@@ -640,6 +641,7 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
 def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatch):
     # Mete, Dec 2026: Magnitude's models had their own tab, list, buttons and menu group.
     from cagentic import hardware, local_models, magnitude
+    from cagentic.model_memory import Answer
 
     gw, _ = app
     pg, errors = page
@@ -667,6 +669,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     monkeypatch.setattr(engine, "install", lambda: here.update(program=True))
     monkeypatch.setattr(engine, "ensure", lambda: True)
     monkeypatch.setattr(engine, "rows", lambda: list(shown))
+    monkeypatch.setattr(engine, "look", lambda _patience: Answer(1, list(shown), None))
     monkeypatch.setattr(engine, "follow", lambda _model: shown[0])
     monkeypatch.setattr(engine, "act", act)
     monkeypatch.setattr(engine, "delete", lambda _model: shown.clear())
