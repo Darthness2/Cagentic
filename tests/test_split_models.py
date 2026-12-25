@@ -508,6 +508,28 @@ def test_what_cannot_work_fails_at_once_and_says_why(
     assert words in entry["error"]
 
 
+def test_a_disk_that_something_else_filled_names_what_is_missing(hub, monkeypatch, tmp_path):
+    models = tmp_path / "models"
+    (models / "blobs").mkdir(parents=True)
+    ollama = _Ollama()
+    ollama.host, ollama.models_folder = "http://127.0.0.1:11434", lambda: models
+    free = [10**9]
+    usage = lambda _path: type("U", (), {"free": free[0]})()  # noqa: E731
+    monkeypatch.setattr(split_models.shutil, "disk_usage", usage)
+
+    def fetch(_repo, _part, target, _stop):
+        target.write_bytes(b"some")
+        free[0] = 12_000
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(split_models, "_fetch", fetch)
+    entry = _run(ollama)
+    # 5,000 + 6,000 + 400, and for a moment the biggest of them once more.
+    assert entry["error"].startswith("This download needs 17 KB of disk space")
+    assert "12 KB free" in entry["error"] and "What had arrived was removed" in entry["error"]
+    assert not list(models.rglob("*.part"))
+
+
 def test_only_the_parts_of_one_model_are_put_together(hub, monkeypatch):
     names = ["A-Q4_K_M-00001-of-00002.gguf", "B-Q4_K_M-00002-of-00002.gguf"]
     tree = [{"type": "file", "path": p, "size": 5} for p in [*names, "C-Q8_0.gguf"]]

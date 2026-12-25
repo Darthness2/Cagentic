@@ -258,7 +258,8 @@ def test_cancelling_an_update_too_late_keeps_the_model_and_says_it_is_there(blob
     manager.cancel("xbig")
     ollama.go_on.set()
     _until(lambda: manager.list()[0]["state"] == "done")
-    assert "already finished" in manager.list()[0]["status"]
+    row = manager.list()[0]
+    assert "already finished" in row["status"] and not row["can_retry"]
     assert "xbig:latest" in ollama.installed and "a" in _names(blobs)
 
 
