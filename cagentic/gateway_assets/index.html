@@ -193,6 +193,13 @@
   <main class="main-area" id="mainContent" tabindex="-1">
     <div class="chat-stage">
       <div class="center-stack" id="centerStack">
+        <div id="findBar" class="find-bar hidden" role="search" aria-label="Find in this chat">
+          <input id="findInput" type="text" placeholder="Find in this chat" aria-label="Find in this chat" autocomplete="off" spellcheck="false">
+          <span id="findCount" class="find-count" role="status"></span>
+          <button id="findPrev" class="icon-btn sm" type="button" title="Previous match" data-keys="Shift Enter" aria-label="Previous match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
+          <button id="findNext" class="icon-btn sm" type="button" title="Next match" data-keys="Enter" aria-label="Next match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
+          <button id="findClose" class="icon-btn sm" type="button" title="Close" data-keys="Esc" aria-label="Close"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>
+        </div>
         <div id="log" class="chat-log" role="region" aria-label="Conversation"></div>
         <span id="responseStatus" class="sr-only" role="status" aria-live="polite"></span>
         <button id="jumpBtn" class="jump-btn hidden" type="button" title="Jump to latest" aria-label="Jump to latest message">

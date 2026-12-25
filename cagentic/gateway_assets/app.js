@@ -30,6 +30,17 @@ let state = {
   _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true,
 };
 
+// ---- KEYS ---------------------------------------------------------------------
+// One way to write a shortcut, wherever it stands: "Ctrl Shift O", and "Cmd Shift O" on a Mac. The
+// sidebar said "Ctrl ⇧ O", its tooltip "Ctrl+Shift+O" and Settings showed three keys.
+const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
+const MOD_KEY=IS_MAC?'Cmd':'Ctrl';
+function keyText(combo){ return combo.replace('Mod',MOD_KEY).replace('Alt',IS_MAC?'Option':'Alt'); }
+function keyCaps(combo){ return '<span class="st-combo">'+keyText(combo).split(' ').map(k=>'<kbd>'+esc(k)+'</kbd>').join('')+'</span>'; }
+// What a button does and the keys for it: "Hide the sidebar (Ctrl B)".
+function keyTitle(el,what){ el.title=what+' ('+keyText(el.dataset.keys)+')'; }
+document.querySelectorAll('[data-keys]').forEach(el=>{ if(el.tagName==='KBD') el.textContent=keyText(el.dataset.keys); else keyTitle(el,el.title); });
+
 // ---- PREFERENCES (this device) ------------------------------------------------
 // How the app looks and feels on this screen: text size, width, density, the
 // send key. Kept in localStorage rather than the gateway's config because a
@@ -5271,7 +5282,10 @@ document.addEventListener('keydown',e=>{
   // Ctrl+S used to open Settings too; it means "save" everywhere else, and
   // Ctrl+, is the settings key people already know.
   if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
-  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); openPalette(); return; }
+  // In this chat, or over everything while there is no chat to look in.
+  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); if(getThread().querySelector('.msg-row')) findOpen(); else openPalette(); return; }
+  // F3 and Ctrl/Cmd+G go on from match to match, as they do in a browser.
+  if(findIsOpen()&&(e.key==='F3'||(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='g')){ e.preventDefault(); findGo(e.shiftKey?-1:1); return; }
   if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='b'){ e.preventDefault(); toggleSessions(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='c'){ e.preventDefault(); copyLastReply(); return; }
   // "/" from anywhere that isn't a text field puts the cursor in the composer.
@@ -5294,6 +5308,7 @@ document.addEventListener('keydown',e=>{
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
+    else if(findIsOpen()) findClose();
     // With nothing open, Escape mid-reply means "stop", as it does in the
     // other chat apps.
     else if(state.busy) abortGeneration();
@@ -5525,8 +5540,6 @@ function stRenderToolGroups(){
     c.onchange=()=>saveSetting({tool_groups:{[c.dataset.group]:c.checked}});
   });
 }
-const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-const MOD_KEY=IS_MAC?'⌘':'Ctrl';
 document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
 function stRenderKeys(){
   const send=prefs.sendKey==='mod';
@@ -6190,6 +6203,188 @@ $('#paletteList').addEventListener('mousemove',e=>{
 });
 $('#paletteModal').addEventListener('click',e=>{ if(e.target.id==='paletteModal') closePalette(); });
 $('#sidebarSearchBtn').onclick=()=>openPalette();
+
+// ---- FIND IN THIS CHAT --------------------------------------------------------
+// Ctrl/Cmd+F with a chat open. Matches are marked with the CSS Custom Highlight API, which paints
+// over the text and leaves the page as it is: nothing is wrapped in a tag, so a reply that is still
+// being written, the colours of code and what a copy picks up are not touched. WebView2 has it, and
+// WKWebView from Safari 17.2 on; an older web view gets a frame around the match one is at.
+const FIND_SKIP='.msg-actions,.cb-head,summary,button,svg,input,textarea,.hidden,[hidden],[aria-hidden="true"]';
+const FIND_BLOCKS='p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote,div,details';
+const find={list:[],at:-1,text:null,opened:[],back:null,chat:null,timer:null,took:0};
+const _findMarks=typeof Highlight==='function'&&window.CSS&&CSS.highlights;
+function findIsOpen(){ return !$('#findBar').classList.contains('hidden'); }
+// The chat as one folded string and where each piece of it stands, so that a match may run over a
+// bold word or the coloured parts of a line of code. A new block starts a new line in it, which
+// nothing typed into the field can match.
+function findText(){
+  const pieces=[]; let flat='', last=null;
+  const walk=document.createTreeWalker(getThread(),NodeFilter.SHOW_ELEMENT|NodeFilter.SHOW_TEXT,{acceptNode:n=>
+    n.nodeType===3||n.tagName==='BR'?NodeFilter.FILTER_ACCEPT:n.matches(FIND_SKIP)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_SKIP});
+  for(let n;(n=walk.nextNode());){
+    if(n.nodeType!==3){ flat+=' '; continue; }
+    const block=n.parentElement.closest(FIND_BLOCKS);
+    if(block!==last){ flat+='\n'; last=block; }
+    const piece={node:n,at:flat.length,places:null};
+    if(/^[\x00-\x7f]*$/.test(n.data)) flat+=n.data.toLowerCase().replace(/\s/g,' ');
+    else{
+      // Folding makes some letters longer and drops accents, so each one remembers where it was.
+      let i=0; piece.places=[];
+      for(const c of n.data){ const f=_foldChar(c); flat+=f; for(let k=0;k<f.length;k++) piece.places.push(i); i+=c.length; }
+    }
+    pieces.push(piece);
+  }
+  return {flat,pieces};
+}
+const _folds=new Map();
+function _foldChar(c){
+  let f=_folds.get(c);
+  if(f===undefined) _folds.set(c,f=foldText(c).replace(/\s/g,' '));
+  return f;
+}
+function findMatches(query){
+  const wanted=foldText(query).replace(/\s/g,' '), list=[];
+  if(!wanted.trim()) return list;
+  const {flat,pieces}=find.text||(find.text=findText());
+  // The piece a place in the string belongs to; places only go up, so the search goes on from the last.
+  let p=0;
+  const piece=i=>{ while(p+1<pieces.length&&pieces[p+1].at<=i) p++; return pieces[p]; };
+  for(let i=flat.indexOf(wanted);i>=0;i=flat.indexOf(wanted,i+wanted.length)){
+    const a=piece(i), from=a.places?a.places[i-a.at]:i-a.at;
+    const end=i+wanted.length, b=piece(end-1), k=end-b.at;
+    const to=b.places&&k<b.places.length?b.places[k]:b.places?b.node.length:k;
+    if(from!==undefined) list.push([a.node,Math.min(from,a.node.length),b.node,Math.min(to,b.node.length)]);
+  }
+  return list;
+}
+function findRange(m){ const r=document.createRange(); r.setStart(m[0],m[1]); r.setEnd(m[2],m[3]); return r; }
+function findAfter(m,node,offset){
+  if(m[0]===node) return m[1]>=offset;
+  return !!(node.compareDocumentPosition(m[0])&Node.DOCUMENT_POSITION_FOLLOWING);
+}
+// Where to begin: at the first match on the screen or below it, as a browser does, else at the top.
+function findStart(){
+  const top=log.getBoundingClientRect().top;
+  const row=[...getThread().children].find(r=>r.getBoundingClientRect().bottom>top);
+  if(!row) return 0;
+  const at=find.list.findIndex(m=>{
+    if(!row.contains(m[0])) return findAfter(m,row,0);
+    const r=findRange(m).getBoundingClientRect(); return r.height>0&&r.bottom>top;
+  });
+  return Math.max(0,at);
+}
+// Looks again: what was typed changed, or the chat did (`keep`), and then the view stays where it is.
+function findUpdate(keep=false){
+  const now=find.list[find.at], was=find.at, began=performance.now();
+  find.list=findMatches($('#findInput').value);
+  if(!find.list.length) find.at=-1;
+  else if(now&&now[0].isConnected){
+    const at=find.list.findIndex(m=>findAfter(m,now[0],now[1]));
+    find.at=at<0?(keep?find.list.length-1:0):at;
+  }
+  else find.at=keep&&was>=0?Math.min(was,find.list.length-1):findStart();
+  if(_findMarks){
+    const all=new Highlight(); find.list.forEach(m=>all.add(new StaticRange({startContainer:m[0],startOffset:m[1],endContainer:m[2],endOffset:m[3]})));
+    CSS.highlights.set('find',all);
+  }
+  find.took=performance.now()-began;
+  findShow(!keep);
+}
+function findGo(step){
+  const n=find.list.length; if(!n) return;
+  find.at=(find.at+step+n)%n; findShow(true);
+}
+function findShow(go){
+  const n=find.list.length, m=find.list[find.at];
+  $('#findCount').textContent=n?(find.at+1).toLocaleString()+' of '+n.toLocaleString():$('#findInput').value.trim()?'No matches':'';
+  $('#findPrev').disabled=$('#findNext').disabled=!n;
+  if(go) findUnfold(m&&m[0]);
+  if(m&&go) findScroll(m);
+  if(_findMarks){ const now=new Highlight(...(m?[findRange(m)]:[])); now.priority=1; CSS.highlights.set('find-now',now); }
+  else findFrame(m);
+}
+// A match in the thoughts or in a long message opens them. Going on closes them again, or a walk
+// through a chat would leave everything open behind it.
+function findUnfold(node){
+  find.opened=find.opened.filter(o=>(node&&o.box.contains(node))||(o.box.isConnected&&o.shut(),false));
+  if(!node) return;
+  for(let box=node.parentElement.closest('details:not([open])');box;box=box.parentElement.closest('details:not([open])')){
+    const it=box; it.open=true; find.opened.push({box:it,shut:()=>{ it.open=false; }});
+  }
+  const long=node.parentElement.closest('.folded'), more=long&&long.parentElement.querySelector('.fold-btn');
+  if(more){ more.click(); find.opened.push({box:long,shut:()=>{ if(!long.classList.contains('folded')) more.click(); }}); }
+}
+function findScroll(m){
+  const range=findRange(m), view=log.getBoundingClientRect();
+  // Sideways first: a long line of code and a wide table scroll in a box of their own.
+  for(let n=m[0].parentElement;n&&n!==log;n=n.parentElement){
+    if(n.scrollWidth<=n.clientWidth+1) continue;
+    const r=range.getBoundingClientRect(), box=n.getBoundingClientRect();
+    if(r.left<box.left||r.right>box.right) n.scrollLeft+=r.left-box.left-box.width/3;
+  }
+  const r=range.getBoundingClientRect();
+  // Not under the bar at the top or the "Latest" button at the bottom.
+  if(r.top<view.top+64||r.bottom>view.bottom-56) log.scrollTop+=r.top-view.top-view.height*.4;
+  _stick=false; _lastTop=log.scrollTop; syncJump();
+}
+function findFrame(m){
+  log.querySelector('.find-frames')?.remove();
+  if(!m) return;
+  const box=document.createElement('div'); box.className='find-frames'; log.prepend(box);
+  const at=box.getBoundingClientRect();
+  for(const r of findRange(m).getClientRects()){
+    const f=document.createElement('i'); f.style.cssText='left:'+(r.left-at.left-2)+'px;top:'+(r.top-at.top-1)+'px;width:'+(r.width+4)+'px;height:'+(r.height+2)+'px';
+    box.append(f);
+  }
+}
+// The chat changes while the bar is open: a reply is being written, or a message is sent.
+const _findWatch=new MutationObserver(list=>{
+  if(list.every(c=>c.target.closest?.('.find-frames')||[...c.addedNodes,...c.removedNodes].some(n=>n.className==='find-frames'))) return;
+  if((find.chat&&find.chat!==state.currentId)||!getThread().querySelector('.msg-row')){ findClose(false); return; }
+  find.text=null;
+  // At once, or the marks in the line being written would blink. In a chat so long that looking
+  // through it takes a while, only now and then.
+  if(find.took<12) findUpdate(true);
+  else if(!find.timer) find.timer=setTimeout(()=>{ find.timer=null; findUpdate(true); },300);
+});
+function findOpen(){
+  const field=$('#findInput');
+  if(!findIsOpen()){
+    const was=document.activeElement;
+    find.back=was&&was!==document.body?was:null; find.chat=state.currentId; find.text=null; find.at=-1; find.list=[];
+    // Room for the bar above the first message. Further down the text stays where it is.
+    const before=log.scrollHeight;
+    $('#findBar').classList.remove('hidden'); $('#centerStack').classList.add('finding');
+    if(log.scrollTop>0) log.scrollTop+=log.scrollHeight-before;
+    _findWatch.observe(log,{childList:true,subtree:true,characterData:true});
+  }
+  const picked=getSelection();
+  if(!picked.isCollapsed&&log.contains(picked.anchorNode)&&picked.toString().trim().length<=80&&!picked.toString().trim().includes('\n')) field.value=picked.toString().trim();
+  field.focus({preventScroll:true}); field.select(); findUpdate();
+}
+function findClose(focus=true){
+  if(!findIsOpen()) return;
+  _findWatch.disconnect(); clearTimeout(find.timer); find.timer=null;
+  const before=log.scrollHeight, back=find.back;
+  $('#findBar').classList.add('hidden'); $('#centerStack').classList.remove('finding');
+  if(log.scrollTop>0) log.scrollTop+=log.scrollHeight-before;
+  if(_findMarks){ CSS.highlights.delete('find'); CSS.highlights.delete('find-now'); } else findFrame(null);
+  find.list=[]; find.at=-1; find.text=null; find.opened=[];
+  if(gapBelow()<=END_SLACK) _stick=true;
+  _lastTop=log.scrollTop; syncJump();
+  if(focus) (back&&back.isConnected&&back.offsetParent?back:input).focus({preventScroll:true});
+}
+$('#findInput').addEventListener('input',()=>findUpdate());
+$('#findBar').addEventListener('keydown',e=>{
+  if(e.isComposing) return;
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); findClose(); }
+  else if(e.key==='Enter'&&e.target===$('#findInput')){ e.preventDefault(); findGo(e.shiftKey?-1:1); }
+});
+// The field keeps the cursor, so one can go on typing after a click.
+$('#findBar').addEventListener('mousedown',e=>{ if(e.target!==$('#findInput')) e.preventDefault(); });
+$('#findPrev').onclick=()=>findGo(-1);
+$('#findNext').onclick=()=>findGo(1);
+$('#findClose').onclick=()=>findClose();
 
 // ---- SLASH COMMANDS -----------------------------------------------------------
 // Typing "/" lists what the gateway accepts, so the commands are discoverable

@@ -3791,3 +3791,27 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* They act on the last message, so an older reply that failed only says so. */
 .note-row.ending:not(:last-child) .note-acts { display: none; }
 @media (max-width: 600px) { .note-row.ending { grid-template-columns: 28px minmax(0, 1fr); gap: 0 var(--s-2); } }
+
+/* ===== Find in this chat ===================================================
+   A small bar over the top right corner of the chat. The chat makes room above its first message
+   while the bar is open, or it would cover what was found there. */
+.find-bar {
+  position: absolute; z-index: 41; top: var(--s-2); right: var(--s-4);
+  display: flex; align-items: center; width: 344px; max-width: calc(100% - 2 * var(--s-3)); height: 44px;
+  padding: 0 6px 0 var(--s-3); background: var(--elev-4); border: 1px solid var(--border-h);
+  border-radius: var(--r-card); box-shadow: var(--e-3); animation: fadeIn var(--t-fast) var(--ease);
+}
+.find-bar.hidden { display: none; }
+.find-bar:focus-within { border-color: var(--text-dim); }
+.find-bar input { flex: 1; min-width: 0; height: 100%; padding: 0; background: transparent; border: 0; outline: 0; color: var(--text); font: var(--fs-sm) var(--ui); }
+.find-bar input::placeholder { color: var(--text-dim); }
+.find-count { flex: none; padding: 0 var(--s-2); color: var(--text-dim); font: var(--fs-xs) var(--ui); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.find-bar .icon-btn { flex: none; }
+#findPrev .ico { transform: rotate(180deg); }
+.finding .j-thread { padding-top: 44px; }
+/* Mid grey over black and over white: both keep the text readable. */
+::highlight(find) { background-color: rgba(128, 128, 128, .42); }
+::highlight(find-now) { background-color: var(--accent); color: var(--on-accent); }
+.find-frames { position: absolute; top: 0; left: 0; width: 0; height: 0; pointer-events: none; }
+.find-frames i { position: absolute; border-radius: 2px; box-shadow: 0 0 0 2px var(--accent); }
+@media (max-width: 600px) { .find-bar { right: var(--s-3); } }
