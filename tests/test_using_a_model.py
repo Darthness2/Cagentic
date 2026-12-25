@@ -192,6 +192,7 @@ def test_the_line_under_a_reply_is_still_there_when_the_chat_is_opened_again(hom
 
 
 _STATS = r"""
+const UI_LANG='en';
 const document={createElement:()=>({})}, esc=x=>x, state={settings:{models:[]}}, mm={catalog:null};
 """
 

@@ -77,13 +77,11 @@
     <span>New chat</span>
     <kbd id="newChatKbd">Ctrl &#8679; O</kbd>
   </button>
-  <div class="sessions-search">
-    <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
-    <label class="sr-only" for="chatSearch">Search chats</label>
-    <input id="chatSearch" type="search" placeholder="Search chats" autocomplete="off" spellcheck="false" />
-    <button id="sidebarPaletteBtn" class="search-kbd" type="button" title="Search everything and run commands" aria-label="Search everything and run commands" aria-haspopup="dialog"><kbd><span class="mod-key">Ctrl</span> K</kbd></button>
-    <button id="chatSearchClear" class="icon-btn sm hidden" type="button" title="Clear search" aria-label="Clear chat search"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
-  </div>
+  <button id="sidebarSearchBtn" class="sidebar-new-chat" type="button" aria-haspopup="dialog">
+    <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
+    <span>Search chats</span>
+    <kbd><span class="mod-key">Ctrl</span> K</kbd>
+  </button>
   <div id="sessionList" class="session-list"></div>
   <div class="sidebar-foot">
     <button id="sidebarModelsBtn" class="sidebar-utility" type="button">
@@ -847,12 +845,12 @@
 
 <!-- Command palette (Ctrl/Cmd+K): find a chat, switch model, or run an action.
      Before the confirm so that still stacks above everything. -->
-<div id="paletteModal" class="modal pal-modal hidden" role="dialog" aria-modal="true" aria-label="Search and commands">
+<div id="paletteModal" class="modal pal-modal hidden" role="dialog" aria-modal="true" aria-label="Search">
   <div class="modal-card pal-card">
     <div class="pal-search">
       <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
-      <label class="sr-only" for="paletteInput">Search chats and commands</label>
-      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, or type a command" autocomplete="off" spellcheck="false" />
+      <label class="sr-only" for="paletteInput">Search chats, models and actions</label>
+      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, models and actions" autocomplete="off" spellcheck="false" />
       <kbd>Esc</kbd>
     </div>
     <div id="paletteList" class="pal-list" role="listbox" aria-label="Results"></div>
@@ -904,7 +902,8 @@
     </div>
     <div class="modal-body">
       <label class="sr-only" for="newProjectInput">Project name</label>
-      <input id="newProjectInput" type="text" placeholder="Project name" class="modal-input" autocomplete="off" />
+      <input id="newProjectInput" type="text" placeholder="Project name" class="modal-input" autocomplete="off" aria-describedby="newProjectWhat" />
+      <p id="newProjectWhat" class="field-hint">Keeps chats on one subject together. In its settings you can give all of them the same instructions and background.</p>
     </div>
     <div class="modal-foot">
       <button id="newProjectCancel" class="btn-ghost" type="button">Cancel</button>

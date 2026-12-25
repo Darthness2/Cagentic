@@ -775,31 +775,6 @@ body {
 .center-stack { position: relative; }
 .thread-trimmed { opacity: .65; font-style: italic; }
 
-/* ---- SIDEBAR SEARCH -------------------------------------------------------- */
-.sessions-search {
-  display: flex; align-items: center; gap: 7px; flex-shrink: 0;
-  margin: 0 12px 8px; padding: 7px 9px; border-radius: var(--r-card);
-  background: var(--surface); border: 1px solid var(--border);
-  transition: border-color .15s var(--ease);
-}
-.sessions-search:focus-within { border-color: var(--accent); }
-.sessions-search svg { color: var(--text-dim); flex-shrink: 0; }
-.sessions-search input {
-  flex: 1; min-width: 0; background: transparent; border: 0; outline: 0;
-  color: var(--text); font: var(--fs-sm) var(--mono);
-}
-.sessions-search input::placeholder { color: var(--text-dim); }
-.sessions-search input::-webkit-search-cancel-button { display: none; }
-.icon-btn.sm { font-size: var(--fs-xs); padding: 0 2px; }
-.search-result {
-  padding: 8px 10px; margin: 0 12px 4px; border-radius: var(--r-card); cursor: pointer;
-  border: 1px solid transparent; transition: background .12s, border-color .12s;
-}
-.search-result:hover { background: var(--surface); border-color: var(--border); }
-.search-result .sr-title { font-size: var(--fs-xs); color: var(--text); margin-bottom: 3px; }
-.search-result .sr-snip { font-size: var(--fs-xs); color: var(--text-dim); line-height: 1.45; }
-.search-result mark { background: var(--accent-glow); color: var(--text-hi); border-radius: 2px; padding: 0 1px; }
-.search-meta { padding: 4px 14px 8px; font-size: var(--fs-xs); color: var(--text-dim); }
 
 /* ---- OUTPUT WORKSPACE ------------------------------------------------------ */
 .workspace-pane {
@@ -1867,7 +1842,7 @@ body {
   .drop-card { padding: 24px 28px; }
   .modal-card { width: calc(100vw - 20px); max-height: calc(100dvh - 40px); }
   /* iOS Safari zooms any input under 16px on focus, which breaks the layout. */
-  .cmd-box textarea, .sessions-search input, .modal-input { font-size: 16px; }
+  .cmd-box textarea, .pal-search input, .modal-input { font-size: 16px; }
   .md-table th, .md-table td { padding: 6px 8px; }
 }
 /* Landscape phones: the composer must not eat the whole viewport. */
@@ -2088,11 +2063,6 @@ body {
   margin-left: auto; color: var(--text-dim); font: var(--fs-xs) var(--ui);
   border: 1px solid var(--border); border-radius: var(--r-control); padding: 2px var(--s-1);
 }
-.sessions-search {
-  min-height: 42px; margin: var(--s-3) 0 var(--s-2); padding: 0 var(--s-3);
-  border-radius: var(--r-control); background: var(--surface);
-}
-.sessions-search input { font: var(--fs-sm) var(--ui); }
 .sidebar-section-head {
   display: flex; justify-content: space-between; padding: var(--s-2) var(--s-2) var(--s-1);
   color: var(--text-dim); font-size: var(--fs-xs);
@@ -2123,12 +2093,6 @@ body {
 }
 .gateway-status-dot { width: 7px; height: 7px; border-radius: var(--r-pill); background: var(--ok); }
 .gateway-version { margin-left: auto; }
-.search-result {
-  width: calc(100% - var(--s-2)); margin: 0 var(--s-1) var(--s-1); text-align: left;
-  background: transparent; color: inherit; font-family: var(--ui);
-}
-.search-result .sr-title { font-size: var(--fs-sm); }
-.search-result .sr-snip { font-size: var(--fs-xs); }
 .backdrop { z-index: 190; background: var(--scrim); }
 
 .modal { padding: var(--s-4); backdrop-filter: blur(8px); }
@@ -2223,7 +2187,7 @@ body {
   .icon-action, .exec-btn { width: 44px; height: 44px; }
   .cmd-area { padding: var(--s-2) var(--s-2) max(var(--s-2), env(safe-area-inset-bottom)); }
   .cmd-box { min-height: 60px; padding: 7px; }
-  .cmd-box textarea, .sessions-search input, .modal-input,
+  .cmd-box textarea, .pal-search input, .modal-input,
   .field select, .field input[type=text], .field input[type=number], #setSysPrompt { font-size: var(--fs-base); }
   .cmd-footer { display: none; }
   .modal { padding: var(--s-2); }
@@ -2356,12 +2320,6 @@ body {
 .sidebar-new-chat:hover,
 .sidebar-utility:hover { background: var(--surface); border-color: transparent; }
 .sidebar-new-chat kbd { border: 0; padding: 0; }
-.sessions-search {
-  min-height: 40px; margin: var(--s-1) 0 var(--s-4); padding-inline: var(--s-2);
-  border: 1px solid transparent; background: transparent;
-}
-.sessions-search:hover { background: var(--surface); }
-.sessions-search:focus-within { background: var(--surface); border-color: var(--border); }
 .session-list {
   min-height: 0; padding-bottom: var(--s-3); overscroll-behavior: contain;
 }
@@ -2390,10 +2348,6 @@ body {
     padding-left: max(var(--s-2), env(safe-area-inset-left));
     padding-right: max(var(--s-2), env(safe-area-inset-right));
   }
-  .sidebar-new-chat, .sidebar-utility,
-  .sess-group-head, .sg-disclosure,
-  .chat-item-j, .chat-item-j.no-indent { min-height: 44px; }
-  .ci-menu-btn { min-width: 44px; min-height: 44px; opacity: 1; }
 }
 
 @media (max-width: 760px) {
@@ -3185,7 +3139,6 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 :root[data-density="compact"] { --lh-body: 1.5; }
 :root[data-density="compact"] .msg-row { margin: var(--s-3) 0; }
 :root[data-density="compact"] .msg-body p { margin-bottom: var(--s-2); }
-:root[data-density="compact"] .chat-item-j { min-height: 30px; }
 :root[data-codewrap="on"] .codeblock pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 :root[data-stats="off"] .done-stats { display: none; }
 :root[data-starters="off"] .starter-prompts { display: none !important; }
@@ -3200,14 +3153,10 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
    actions. */
 .sess-date { padding: var(--s-3) var(--s-2) var(--s-1); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 500; }
 .sess-date:first-child { padding-top: var(--s-1); }
-.search-kbd { background: transparent; border: 0; padding: 0; cursor: pointer; flex: none; display: inline-flex; }
-.search-kbd kbd, .pal-search kbd, .pal-foot kbd {
+.pal-search kbd, .pal-foot kbd {
   display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border: 1px solid var(--border);
-  border-radius: var(--r-control); color: var(--text-dim); font: var(--fs-xs) var(--code); white-space: nowrap;
+  border-radius: var(--r-control); color: var(--text-dim); font: var(--fs-xs) var(--ui); white-space: nowrap;
 }
-.search-kbd:hover kbd { border-color: var(--border-h); color: var(--text); }
-.search-kbd:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-control); }
-#chatSearch:not(:placeholder-shown) ~ .search-kbd { display: none; }
 
 /* Message actions: icons only, always there under the latest reply and on
    hover for the rest, so the transcript is not a column of buttons. */
@@ -3224,8 +3173,9 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .pal-search { display: flex; align-items: center; gap: var(--s-3); height: 52px; padding: 0 var(--s-4); border-bottom: 1px solid var(--border); color: var(--text-dim); }
 .pal-search input { flex: 1; min-width: 0; height: 100%; background: transparent; border: 0; outline: 0; color: var(--text); font: var(--fs-base) var(--ui); }
 .pal-search input::placeholder { color: var(--text-dim); }
-.pal-list { max-height: min(52vh, 420px); overflow-y: auto; padding: var(--s-2); }
-.pal-group { padding: var(--s-2) var(--s-2) var(--s-1); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 500; }
+.pal-list { max-height: min(56vh, 480px); overflow-y: auto; padding: var(--s-2); }
+.pal-group { padding: var(--s-3) var(--s-2) var(--s-1); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 500; }
+.pal-group:first-child { padding-top: var(--s-1); }
 .pal-item {
   display: flex; align-items: center; gap: var(--s-3); width: 100%; min-height: 38px; padding: 6px var(--s-2);
   background: transparent; border: 0; border-radius: var(--r-control); cursor: pointer; text-align: left;
@@ -3237,7 +3187,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .pal-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .pal-label, .pal-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pal-sub { color: var(--text-dim); font-size: var(--fs-xs); }
-.pal-hint { flex: none; color: var(--text-dim); font: var(--fs-xs) var(--code); }
+.pal-hint { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); font: var(--fs-xs) var(--ui); }
 .pal-item mark, .pal-sub mark { background: transparent; color: var(--text); font-weight: 600; }
 .pal-empty { padding: var(--s-6) var(--s-4); text-align: center; color: var(--text-dim); font-size: var(--fs-sm); }
 .pal-foot { display: flex; gap: var(--s-4); padding: var(--s-2) var(--s-4); border-top: 1px solid var(--border); color: var(--text-dim); font-size: var(--fs-xs); }
@@ -3261,7 +3211,6 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 @media (max-width: 760px) { .slash-name { min-width: 0; } .slash-item { flex-direction: column; gap: 2px; } }
 /* On the home screen the composer sits mid-window with the greeting above it, so the list opens downward. */
 #app.empty-chat .slash-menu { bottom: auto; top: calc(100% + var(--s-2)); }
-.search-kbd kbd { gap: 4px; }
 
 
 /* ---- Model picker ---------------------------------------------------------------------------
@@ -3381,7 +3330,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .ask-row button:active, .jump-btn:active { transform: scale(.96); }
 .icon-btn:disabled:active, .exec-btn:disabled:active, .st-btn:disabled:active, .mb-btn:disabled:active { transform: none; }
 .chat-item-j:active, .ctx-item:active, .header-menu-item:active, .mm-item:active, .slash-item:active,
-.sidebar-utility:active, .sidebar-new-chat:active, .st-tab:active, .proj-item-j:active, .search-result:active,
+.sidebar-utility:active, .sidebar-new-chat:active, .st-tab:active, .proj-item-j:active,
 .pal-item:active { background: var(--surface-2); }
 
 /* -- Menus arrive. Dialogs already eased in (modalIn) while every menu simply
@@ -3726,17 +3675,54 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .brand-lockup { gap: 11px; }
 .brand-lockup .brand-mark { width: 18px; }
 .brand-lockup .brand-mark .ico,
-.sidebar-new-chat > .ico, .sidebar-utility > .ico, .sessions-search > .ico { width: 18px; height: 18px; flex: none; }
-.sidebar-new-chat, .sidebar-utility, .sessions-search { gap: 11px; }
-.sidebar-new-chat, .sidebar-utility, .sessions-search input { color: var(--text-2); }
+.sidebar-new-chat > .ico, .sidebar-utility > .ico { width: 18px; height: 18px; flex: none; }
+.sidebar-new-chat, .sidebar-utility { gap: 11px; }
+.sidebar-new-chat, .sidebar-utility { color: var(--text-2); }
 .sidebar-new-chat:hover, .sidebar-utility:hover { color: var(--text); }
-.sessions-search { margin-top: 0; }
-.sessions-search input { padding: 0; }
-.sessions-search .search-kbd kbd { border: 0; padding: 0; background: none; color: var(--text-dim); font: var(--fs-xs) var(--ui); }
-.sg-disclosure { gap: var(--s-1); }
-.sg-disclosure .sg-name { flex: none; max-width: calc(100% - 20px); }
-.sg-disclosure .sg-caret { order: 1; }
-#sessionList .empty-hint { padding-left: var(--s-2); }
+/* -- Chats and projects. A row reacted to a click only on the words in it, with 11px of nothing above
+   and below, and a project's chats stood level with the project, so nothing said they were in it. */
+:root { --row-h: 34px; --row-in: calc(var(--s-2) + 18px + 11px); }
+:root[data-density="compact"] { --row-h: 30px; }
+@media (pointer: coarse) { :root, :root[data-density="compact"] { --row-h: 44px; } .sidebar-new-chat, .sidebar-utility { min-height: 44px; } }
+.first-project { width: 100%; margin-bottom: var(--s-2); }
+.session-list { padding-top: var(--s-3); }
+.session-list:has(> .first-project) { padding-top: 0; }
+.sess-group + .sess-group { margin-top: var(--s-2); }
+.sess-group-head, .chat-item-j, .chat-item-j.no-indent { min-height: var(--row-h); gap: 0; font-size: var(--fs-sm); }
+.sess-group-head { padding-right: var(--s-1); }
+.sg-disclosure { gap: var(--s-1); padding: 0; min-height: var(--row-h); }
+.sg-disclosure .sg-name { flex: 0 1 auto; }
+.sg-disclosure .sg-caret { flex: none; }
+.sess-section, .sess-section:hover { background: none; color: var(--text-dim); }
+.sess-section { font-size: var(--fs-xs); font-weight: 500; }
+.sess-section:hover { color: var(--text); }
+.sess-project .sg-folder { width: 18px; height: 18px; margin-right: calc(11px - var(--s-1)); flex: none; }
+.chat-item-j { padding: 0 var(--s-1) 0 0; }
+.chat-item-j .ci-title { align-self: stretch; padding: 0 var(--s-1) 0 var(--s-2); border-radius: inherit; }
+.sess-in-project .ci-title { padding-left: var(--row-in); }
+.sess-in-project { margin-bottom: var(--s-1); }
+.ci-menu-btn, .sess-group-head :is(.sg-menu, .sg-new, .sg-add) {
+  display: grid; place-items: center; flex: none; width: 28px; min-width: 28px; height: 28px; min-height: 28px; padding: 0;
+  border: 0; border-radius: var(--r-control); background: none; color: var(--text-dim); cursor: pointer;
+}
+:is(.ci-menu-btn, .sg-menu, .sg-new, .sg-add):hover { background: var(--surface-2); color: var(--text); }
+.chat-item-j.active .ci-menu-btn:hover { background: var(--border-h); }
+.sess-project :is(.sg-menu, .sg-new) { opacity: 0; transition: opacity var(--t-fast) var(--ease); }
+.sess-project:is(:hover, :focus-within) :is(.sg-menu, .sg-new), :is(.sg-menu, .ci-menu-btn)[aria-expanded="true"] { opacity: 1; }
+@media (pointer: coarse) {
+  .ci-menu-btn, .sess-project :is(.sg-menu, .sg-new) { opacity: 1; }
+  .ci-menu-btn, .sess-group-head :is(.sg-menu, .sg-new, .sg-add) { width: 44px; min-width: 44px; height: 44px; }
+}
+/* In a low window half the sidebar was buttons. The version is in Settings too. */
+@media (max-height: 640px) and (pointer: fine) {
+  .sidebar-new-chat, .sidebar-utility { min-height: var(--row-h); }
+  .gateway-version { display: none; }
+  .gateway-status:not(:has(#gatewayStatusText:not(:empty))) { min-height: 0; padding: 0; }
+}
+.sess-date { padding: var(--s-3) var(--s-2) var(--s-1); font-weight: 400; }
+.sess-date:first-child { padding-top: var(--s-1); }
+#sessionList .empty-hint { padding: var(--s-2); font-size: var(--fs-sm); }
+#sessionList .sess-in-project .empty-hint { padding-left: var(--row-in); }
 .gateway-status { padding-inline: var(--s-2); }
 .gateway-version { order: -1; margin-left: 0; }
 
