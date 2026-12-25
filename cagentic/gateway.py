@@ -3976,6 +3976,9 @@ class Gateway:
                     self._waiting = False
                 if call.ended:
                     return
+                own_session = getattr(engine.client, "_session", None)
+                if own_session is not None:  # a cloud model's: its requests end with a Stop, too
+                    hang_up.listen(own_session)
                 # Inside the turn lock, so the chat's own profile and approval mode apply to this
                 # turn and are put back before anything else uses the shared engine.
                 with self._chat_settings_applied(session, engine, engine.state, panels=panels):

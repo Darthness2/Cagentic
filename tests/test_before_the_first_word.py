@@ -98,6 +98,10 @@ class FakeOllama:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 model = body.get("model", "")
                 fake.asked.append((self.path, body))
+                if self.path == "/v1/chat/completions":  # a cloud model, for once
+                    if self.wait(fake.can_answer):
+                        self.answer({"error": {"message": "no"}}, 400)
+                    return None
                 known = fake.models.get(model)
                 if known is None:
                     return self.answer({"error": f"model '{model}' not found"}, 404)
@@ -235,6 +239,18 @@ def test_stop_ends_the_wait_for_a_silent_model(
     following = Turn(gw, "Next")
     assert following.ends_within(5)
     assert following.text("delta") == "Hello there."
+
+
+def test_stop_also_ends_the_wait_for_a_cloud_model(gw, ollama) -> None:
+    gw.config["providers"] = {"openai": {"api_key": "k", "base_url": f"{ollama.url}/v1"}}
+    assert gw.set_model("openai:gpt-9") == {"model": "openai:gpt-9"}
+    ollama.can_answer.clear()
+    turn = Turn(gw)
+    _until(lambda: ollama.asked)
+    gw.abort_generation()
+    _until(lambda: ollama.hung_up == ["/v1/chat/completions"])
+    assert turn.ends_within(2)
+    assert not turn.text("error")
 
 
 def test_new_chat_right_after_send_does_not_wait_for_the_reply(gw, ollama, monkeypatch) -> None:
