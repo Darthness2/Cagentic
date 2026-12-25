@@ -176,6 +176,32 @@ def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, caps
     assert "switched to qwen3.8:27b" in output
 
 
+def test_the_terminal_can_correct_a_memory(tmp_path, monkeypatch, capsys):
+    """It could only forget one, or ask the model to put it right."""
+    from cagentic import memory
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    kept, _ = memory.remember("Sam lives in Izmir", source="noticed")
+    agent = Agent(_ModelClient(), "llama3.2:3b", tmp_path, stream=False)
+    monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
+    lines = (
+        f"/memory edit {kept.id} Sam lives in Berlin",
+        f"/memory edit {kept.id}",
+        f"/memory edit {kept.id} the password is kedi",
+        "/groups disable memory",
+        "/memory",
+        "/quit",
+    )
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
+
+    assert cli.repl(agent, {}) == 0
+    (fixed,) = memory.list_memories()
+    assert (fixed.id, fixed.text, fixed.source) == (kept.id, "Sam lives in Berlin", "told")
+    said = capsys.readouterr().out
+    assert "now: Sam lives in Berlin" in said and "/memory edit <id>" in said
+    assert "looks like a password" in said and "memory is switched off" in said
+
+
 def test_a_skill_loaded_by_hand_reaches_the_model(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     folder = tmp_path / ".cagentic" / "skills"

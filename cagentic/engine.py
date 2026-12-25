@@ -698,7 +698,8 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
         "  (answer length, tone, languages, tools, units), ongoing projects and goals,\n"
         "  and every correction they give you. One fact per call, third person, specific\n"
         '  and self-contained: "{user_name} prefers TypeScript for new projects", not\n'
-        '  "likes TS". If they say "remember ...", save it; if they say "forget ...",\n'
+        '  "likes TS". Write dates out ("on 2 January 2027", never "next Friday").\n'
+        '  If they say "remember ...", save it; if they say "forget ...",\n'
         "  forget it; if a memory below is wrong or outdated, update it.\n"
         "  Never save: details that only matter to the task at hand, guesses, things\n"
         "  already remembered, or secrets (passwords, keys, account numbers). Health,\n"

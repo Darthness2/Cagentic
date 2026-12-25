@@ -192,7 +192,7 @@ def _clean_inputs(name: object, description: object, instructions: object) -> tu
         )
     if len(body.encode("utf-8")) > MAX_INSTRUCTIONS:
         raise SkillRefused(f"instructions are over {MAX_INSTRUCTIONS // 1024} KB; tighten them")
-    if looks_secret(body) or looks_secret(desc):
+    if looks_secret(body, steps=True) or looks_secret(desc, steps=True):
         raise SkillRefused(
             "the skill appears to contain a password, key or token. Refer to where the "
             "secret is stored (an environment variable, /login) instead of the secret."

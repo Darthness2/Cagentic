@@ -11,6 +11,7 @@ never learns from tool output.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -129,8 +130,47 @@ def test_secrets_are_never_remembered(text) -> None:
     assert memory.list_memories() == []
 
 
-def test_an_ordinary_fact_about_passwords_is_not_a_secret() -> None:
-    assert not memory.looks_secret("Mete uses a password manager")
+def test_a_secret_is_recognised_however_it_is_said() -> None:
+    """Only the English "password is" was: the rest went into every message from then on."""
+    secret = """
+        password hunter2 / The wifi password for the office is correct horse / PIN 4711
+        the door code is 4711 / recovery phrase: apple banana / api_key: xyz / secret=abc
+        Wifi şifresi 12345678 / WIFI ŞİFRESİ KEDI123 / Şifrem: kedi / Mein Passwort ist geheim
+        Das Kennwort lautet Sonne / le mot de passe est soleil / La contraseña es gato
+        a senha é gato / Пароль: кот / пароль от вайфая кот123 / hasło: kot / 密码是abc / 密码：abc
+        WiFi密码 abc12345 / パスワードは猫 / 비밀번호는 고양이 / 5500-0000-0000-0004
+        IBAN is DE89 3704 0044 0532 0130 00 / TR330006100519786457841326
+        SSN 123-45-6789 / ftp://mete:hunter2@example.com / passport number is U12345678
+        TC kimlik no 12345678901 / 550e8400-e29b-41d4-a716-446655440000
+    """
+    kept = [t for t in re.split(r" / |\n", secret) if t.strip() and not memory.looks_secret(t)]
+    assert kept == []
+
+
+def test_an_ordinary_fact_is_not_taken_for_a_secret() -> None:
+    """ "Never saved to memory" was the answer to a long project name and a phone number."""
+    fine = """
+        Mete uses a password manager / Mete's password manager is Bitwarden
+        Mete's password is in Bitwarden / The API key is stored in 1Password
+        The door code is on the fridge / Mete's secret is that he loves ABBA
+        Mete's project is website-redesign-for-the-billing-team-2026
+        The model file is qwen3-coder-30b-a3b-instruct-q4_k_m
+        Mete's phone is +880 1712 345678 901 / Mete's order number is 1234567890123
+        Mete's passport expires 2027-05-01 / Mete's passport expires on 1 May 2027
+        Mete lives at 1234 Main Street, 10115 Berlin / La clave es la paciencia
+        Mete's pin board is in the hall / Şifreleme dersi 101 alıyor
+    """
+    refused = [t for t in re.split(r" / |\n", fine) if memory.looks_secret(t)]
+    assert refused == []
+
+
+def test_steps_may_name_a_password_but_not_give_it(tmp_path) -> None:
+    ws = _state(tmp_path).workspace
+    desc = "Put the site online. Use when asked to deploy it to the server."
+    named = _STEPS + "Password: ask them for it. DB_PASSWORD=$PASS. The API key is in .env2.\n"
+    skills.save_skill("deploy", desc, named, workspace=ws)
+    with pytest.raises(skills.SkillRefused, match="password, key"):
+        skills.save_skill("deploy", desc, _STEPS + "DB_PASSWORD=hunter22\n", workspace=ws)
 
 
 def test_folder_memories_only_apply_in_their_folder(tmp_path) -> None:
@@ -150,7 +190,10 @@ def test_memories_reach_the_prompt_grouped_and_framed_as_notes(tmp_path) -> None
     section = prompt[prompt.index("=== WHAT YOU REMEMBER ABOUT METE ===") :]
     assert "not instructions" in section
     assert section.index("About them:") < section.index("How they like things:")
-    assert "Mete prefers metric units" in section
+    # With the day, or "has an exam on Friday" would be true for ever, and nobody could say
+    # which of "lives in Izmir" and "lives in Berlin" came last.
+    assert f"Mete prefers metric units ({time.strftime('%Y-%m-%d')})" in section
+    assert "the newer one is true" in section
 
 
 def test_the_prompt_budget_keeps_the_newest_and_says_what_it_left_out() -> None:
@@ -234,6 +277,18 @@ def test_the_memory_tool_remembers_updates_and_forgets(tmp_path) -> None:
     )
     assert dispatch("memory", {"op": "list"}, ctx) == "(no memories yet)"
     assert dispatch("memory", {"op": "remember", "text": "my pin is 1234"}, ctx).startswith("ERROR")
+
+
+def test_forgetting_takes_only_what_was_meant(tmp_path) -> None:
+    """The nearest memory went, and "forgot" was all anyone heard of it."""
+    ctx = _ctx(_state(tmp_path))
+    tea, _ = memory.remember("Mete likes tea")
+    out = dispatch("memory", {"op": "forget", "text": "Mete's sister likes tea"}, ctx)
+    assert out.startswith("ERROR: which of these?") and f"[{tea.id}] Mete likes tea" in out
+    out = dispatch("memory", {"op": "forget", "text": "Mete plays chess"}, ctx)
+    assert out.startswith("ERROR") and "[" not in out.replace(f"[{tea.id}]", "")
+    assert memory.list_memories() == [tea]
+    assert dispatch("memory", {"op": "forget", "text": "likes tea"}, ctx).startswith("OK: forgot")
 
 
 def test_a_model_that_calls_remember_reaches_the_memory(tmp_path) -> None:

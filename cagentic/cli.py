@@ -1245,6 +1245,7 @@ def repl(
             if cmd == "memory":
                 from . import learn as _learn
                 from . import memory as _memory
+                from .tools import active_groups
 
                 mem_action, _, mem_rest = full_arg.partition(" ")
                 mem_action = mem_action.lower()
@@ -1259,6 +1260,19 @@ def repl(
                     else:
                         ui.info(f"forgot: {gone.text}")
                         agent.engine.refresh_system_prompt()
+                    continue
+                if mem_action in {"edit", "update", "fix"}:
+                    mem_id, _, mem_text = mem_rest.partition(" ")
+                    if not mem_text.strip():
+                        ui.warn("usage: /memory edit <id> <what it should say>")
+                        continue
+                    try:
+                        fixed = _memory.update(mem_id, mem_text, source="told")
+                    except _memory.MemoryRefused as exc:
+                        ui.warn(str(exc))
+                        continue
+                    ui.info(f"now: {fixed.text}")
+                    agent.engine.refresh_system_prompt()
                     continue
                 if mem_action == "clear":
                     total = len(_memory.list_memories(everything=True))
@@ -1283,9 +1297,13 @@ def repl(
                     continue
                 if mem_action not in {"", "all"}:
                     ui.warn(
-                        "usage: /memory [all]  |  /memory forget <id>  |  /memory learn on|off  |  /memory clear"
+                        "usage: /memory [all]  |  /memory edit <id> <text>  |  /memory forget <id>"
+                        "  |  /memory learn on|off  |  /memory clear"
                     )
                     continue
+                if "memory" not in active_groups(agent.state.tool_groups):
+                    ui.warn("memory is switched off: nothing is saved, and no chat gets what is")
+                    ui.meta("saved already  (/groups enable memory)")
                 remembered = _memory.list_memories(
                     agent.state.workspace, everything=mem_action == "all"
                 )

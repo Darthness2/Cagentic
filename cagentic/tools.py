@@ -3751,20 +3751,26 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
                 return f"OK: updated memory [{m.id}]{where}: {m.text}"
             return f"OK: remembered [{m.id}]{where}: {m.text}"
         if op == "update":
-            m = _mem.update(
-                str(args.get("id") or ""), str(args.get("text") or ""), args.get("kind")
-            )
+            text, kind = str(args.get("text") or ""), args.get("kind")
+            m = _mem.update(str(args.get("id") or ""), text, kind, source="told")
             return f"OK: updated memory [{m.id}]: {m.text}"
         if op == "forget":
             _mem.unlearn()  # even if it isn't saved yet
             target = str(args.get("id") or "").strip()
-            if not target and args.get("text"):
-                # "forget that I live in Berlin" → the closest memory, if it is close.
-                hits = _mem.search(str(args["text"]), ctx.root, limit=1)
-                if hits and _mem.similarity(hits[0].text, str(args["text"])) >= 0.3:
-                    target = hits[0].id
+            about = str(args.get("text") or args.get("query") or "").strip()
             if not target:
-                return "ERROR: give the id of the memory to forget (memory op=list shows ids)"
+                # Only the one that says all of it. "Mete's sister likes tea" took "Mete likes
+                # tea" away, as the nearest there was.
+                near = _mem.search(about, ctx.root, limit=5)
+                wanted = _mem.content_words(about)
+                same = [m for m in near if _mem.content_words(m.text) == wanted]
+                same = same or [m for m in near if wanted <= _mem.content_words(m.text)]
+                if len(same) != 1:
+                    lines = "\n".join(_mem.format_line(m) for m in near)
+                    if lines:
+                        return f"ERROR: which of these? Give its id.\n{lines}"
+                    return f"ERROR: nothing is remembered about '{about}' (op=list shows it all)"
+                target = same[0].id
             gone = _mem.forget(target)
             if gone is None:
                 return f"ERROR: no memory '{target}'"
@@ -5365,7 +5371,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "text": {
                         "type": "string",
-                        "description": "One self-contained fact in third person, e.g. 'Mete prefers short answers'.",
+                        "description": "One self-contained fact in third person, with dates written out, e.g. 'Mete prefers short answers'.",
                     },
                     "kind": {
                         "type": "string",
