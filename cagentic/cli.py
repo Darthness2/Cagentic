@@ -320,19 +320,17 @@ def print_help(workspace: Path | None = None) -> None:
 
     groups = list(COMMAND_GROUPS)
     if workspace is not None:
-        from .project_scope import command_summary, discover_commands
+        from .project_scope import command_summaries
 
-        found = discover_commands(workspace)
-        if found:
-            groups.append(
-                (
-                    "this project",
-                    [
-                        (f"/{name}", "[args]", command_summary(body))
-                        for name, body in sorted(found.items())
-                    ],
-                )
-            )
+        taken = "not available: Cagentic has a command of that name. Rename the file"
+        own = [
+            (f"/{name}", "", taken)
+            if name in _BUILTIN_COMMAND_NAMES
+            else (f"/{name}", "[args]", summary)
+            for name, summary in sorted(command_summaries(workspace).items())
+        ]
+        if own:
+            groups.append(("this project", own))
 
     usage = {
         name: (f"{name} {args}" if args else name)
@@ -757,6 +755,12 @@ def _session_miss(arg: str, listed: list[dict]) -> str:
     return f"no session matching '{arg}'"
 
 
+def _typed(message: dict) -> str:
+    """What the user wrote, without the text of the files, pages or command that went with it."""
+    shown = message.get("_display_content")
+    return (shown if isinstance(shown, str) else str(message.get("content") or "")).strip()
+
+
 def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     from .services.compact import is_turn_start
 
@@ -777,7 +781,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
             if not is_turn_start(m):
                 continue
             prefix = ui.color("  › ", ui.GLOW)
-            content = ui.sanitize(content)
+            content = ui.sanitize(_typed(m))
             for index, line in enumerate(
                 textwrap.wrap(content, width=max(1, ui.width() - 4)) or [""]
             ):
@@ -953,6 +957,7 @@ def repl(
     shown_models: list[str] | None = None
     # Type-ahead: lets the user compose while the model streams. Constructed
     # once and reused; a no-op when the terminal can't support it.
+    from .project_scope import command_in, render_command
     from .typeahead import TypeAhead
 
     typeahead = TypeAhead()
@@ -1001,42 +1006,24 @@ def repl(
             if not line:
                 continue
 
-        if line.startswith("/"):
+        # A project command (.cagentic/commands/*.md) runs as an ordinary turn, and the engine
+        # fills it in. Looked up every time, so that a file counts as soon as it is there; the
+        # built-ins come first, so that a project can't shadow /quit or /yolo.
+        project_command = None
+        if line.startswith("/") and line.split()[0][1:].lower() not in _BUILTIN_COMMAND_NAMES:
+            project_command = command_in(agent.state.workspace, line)
+        if project_command is not None:
+            name, template, arguments = project_command
+            if not render_command(template, arguments):
+                ui.warn(f"/{name} is empty — nothing to run")
+                continue
+            ui.meta(f"running project command /{name}")
+        elif line.startswith("/"):
             parts = line.split(maxsplit=2)
             cmd = parts[0][1:].lower()
             arg1 = parts[1] if len(parts) > 1 else ""
             arg2 = parts[2] if len(parts) > 2 else ""
             full_arg = command_utils.full_argument(arg1, arg2)
-
-            # Project commands (.cagentic/commands/*.md) expand into a prompt
-            # and run as an ordinary turn. Looked up per invocation rather than
-            # cached at start-up so adding a command file takes effect
-            # immediately, and checked AFTER the built-ins so a project can't
-            # shadow /quit or /yolo.
-            if cmd not in _BUILTIN_COMMAND_NAMES:
-                from .project_scope import discover_commands, render_command
-
-                project_commands = discover_commands(agent.state.workspace)
-                if cmd in project_commands:
-                    rendered = render_command(project_commands[cmd], full_arg)
-                    if not rendered:
-                        ui.warn(f"/{cmd} is empty — nothing to run")
-                        continue
-                    ui.meta(f"running project command /{cmd}")
-                    line = rendered
-                    # Fall through to the normal turn path below.
-                    if not (line.startswith("/") and line.split(maxsplit=1)[0].lower() == "/retry"):
-                        _catch_up(session, agent)
-                        retry_messages = _retry_snapshot(agent)
-                    last_user_input = line
-                    try:
-                        agent.turn(line, typeahead=typeahead)
-                    except KeyboardInterrupt:
-                        ui.warn("interrupted")
-                        continue
-                    queued = agent.pending_input
-                    carried = agent.pending_partial or carried
-                    continue
 
             no_argument_commands = {
                 "browser",
@@ -2544,10 +2531,7 @@ def _turn_summary(agent: Agent, history: list[dict]) -> list[tuple[int, str, int
         edits_per_turn[turn] = edits_per_turn.get(turn, 0) + 1
     out: list[tuple[int, str, int]] = []
     for number, index in enumerate(_user_message_indices(agent.messages), start=1):
-        text = str(agent.messages[index].get("content") or "").strip()
-        # Attachments are appended after a blank line; the first line is what
-        # the user actually typed.
-        preview = ui.single_line(text.split("\n\n")[0])
+        preview = ui.single_line(_typed(agent.messages[index]).split("\n\n")[0])
         out.append((number, ui.truncate(preview, 60), edits_per_turn.get(number, 0)))
     return out
 

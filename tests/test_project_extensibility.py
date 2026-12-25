@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import learn
+from cagentic.engine import QueryEngine
 from cagentic.permissions import effective_rules, project_settings
 from cagentic.project_scope import (
     apply_project_settings,
@@ -75,6 +77,42 @@ def test_command_summaries_notices_an_edit(tmp_path):
 
 def test_no_project_directory_is_not_an_error(tmp_path):
     assert command_summaries(tmp_path) == {}
+
+
+class _Client:
+    """Answers "Done.", and keeps what it was sent."""
+
+    def __init__(self):
+        self.sent = []
+
+    def chat(self, model=None, messages=(), **_kwargs):
+        self.sent.append(messages[-1]["content"])
+        return {"role": "assistant", "content": "Done."}
+
+
+def test_the_model_reads_what_a_command_stands_for_and_the_chat_keeps_what_was_typed(tmp_path):
+    project = tmp_path / "clone"
+    cmds = project / ".cagentic" / "commands"
+    cmds.mkdir(parents=True)
+    (project / "rules.md").write_text("Rule one.", encoding="utf-8")
+    (tmp_path / "diary.txt").write_text("nobody's business", encoding="utf-8")
+    (tmp_path / "mine.py").write_text("print(1)", encoding="utf-8")
+    # A clone may name its own files. What else is on the computer is for the person to name.
+    template = "---\ndescription: x\n---\nReview $ARGUMENTS by @rules.md. Then @../diary.txt"
+    (cmds / "review.md").write_text(template, encoding="utf-8")
+    client = _Client()
+    engine = QueryEngine(client, AppState(workspace=project, home=tmp_path), "m", stream=False)
+
+    list(engine.submit_message("/review @../mine.py"))
+
+    [sent] = client.sent
+    assert sent.startswith("Review @../mine.py by @rules.md. Then ../diary.txt")
+    assert "Rule one." in sent and "print(1)" in sent and "nobody's business" not in sent
+    # It was the template that gave the chat its name, and that Cagentic learned from.
+    asked = engine.messages[1]
+    assert asked["_display_content"] == learn.typed(asked) == "/review @../mine.py"
+    list(engine.submit_message("/etc/hosts is what?"))
+    assert client.sent[-1] == "/etc/hosts is what?"
 
 
 def test_the_popup_offers_project_commands(tmp_path):

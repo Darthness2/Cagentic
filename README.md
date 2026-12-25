@@ -427,10 +427,11 @@ Drop a `.cagentic/` directory in a repo and check it in:
     skills/*.md           project skills, which beat your global ones
 ```
 
-A command file becomes a slash command named after the file, with `$ARGUMENTS`
-substituted (and appended if the template doesn't mention it). It shows up in
-`/help` under "this project". Built-in commands always win, so a repo can't
-redefine `/quit`.
+A command file becomes a slash command named after the file, in the app and in the
+terminal: `Release notes.md` is `/release-notes`. What you type after the name takes the
+place of `$ARGUMENTS`, or goes at the end if the file doesn't mention it. `/` lists the
+folder's commands with Cagentic's own, and so does `/help`. Built-in commands always win,
+so a repo can't redefine `/quit`.
 
 `/init` writes an `AGENTS.md` describing the project, and every chat in the folder
 gets it. So does a `CAGENTIC.md`, and a `CLAUDE.md` where there is neither, in the

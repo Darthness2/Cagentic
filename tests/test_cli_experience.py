@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -1377,6 +1378,33 @@ def test_init_keeps_the_file_the_model_wrote_itself(tmp_path, monkeypatch, capsy
     out = capsys.readouterr().out
     assert "already exists" in out  # the second time
     assert "instructions" in out and "AGENTS.md" in out.split("Diagnostics", 1)[1]
+
+
+def test_a_project_command_runs_as_what_was_typed(tmp_path, monkeypatch, capsys):
+    cmds = tmp_path / ".cagentic" / "commands"
+    cmds.mkdir(parents=True)
+    (cmds / "review.md").write_text("Review $ARGUMENTS.", encoding="utf-8")
+    (cmds / "later.md").write_text("description: not written yet\n", encoding="utf-8")
+    (cmds / "quit.md").write_text("Never mind.", encoding="utf-8")
+    agent = _agent(tmp_path, monkeypatch)
+    said = []
+    monkeypatch.setattr(agent, "turn", lambda line, typeahead=None: said.append(line) or "")
+    lines = ("/review src/x.py", "/later", "/retry", "/help", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
+    assert cli.repl(agent, {}) == 0
+    # The engine fills it in; /retry says the same again.
+    assert said == ["/review src/x.py", "/review src/x.py"]
+    out = capsys.readouterr().out
+    assert "/later is empty" in out
+    # It was listed as if it could be used, and /quit quit.
+    assert re.search(r"/quit +not available", out)
+
+
+def test_an_opened_chat_shows_what_was_typed_and_not_what_went_with_it(capsys):
+    page = {"role": "user", "content": "A web page.\n\nSum it up", "_display_content": "Sum it up"}
+    cli._replay_conversation([page, {"role": "assistant", "content": "It is short."}])
+    out = capsys.readouterr().out
+    assert "Sum it up" in out and "A web page." not in out
 
 
 def test_invalid_set_value_does_not_mutate_or_save_config(tmp_path, monkeypatch):

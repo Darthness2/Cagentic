@@ -65,6 +65,7 @@ from . import (
 from . import config as _config
 from . import learn as _learn
 from .ollama_client import can_chat
+from .project_scope import command_summaries
 from .providers import (
     MissingKeyError,
 )
@@ -279,12 +280,12 @@ GATEWAY_COMMAND_NAMES = frozenset(name for name, _args, _hint in GATEWAY_COMMAND
 _GATEWAY_ARGUMENTS = {name: args for name, args, _hint in GATEWAY_COMMANDS}
 
 
-def _gateway_help_text() -> str:
-    usages = [f"/{name}{f' {args}' if args else ''}" for name, args, _ in GATEWAY_COMMANDS]
+def _gateway_help_text(commands: list[dict]) -> str:
+    usages = [f"/{c['name']} {c['args']}".rstrip() for c in commands]
     width = max(len(usage) for usage in usages) + 2
     lines = ["Commands:"]
-    for usage, (_name, _args, hint) in zip(usages, GATEWAY_COMMANDS):
-        lines.append(f"  {usage:<{width}}{hint}")
+    for usage, command in zip(usages, commands):
+        lines.append(f"  {usage:<{width}}{command['hint']}")
     return "\n".join(lines)
 
 
@@ -3995,17 +3996,25 @@ class Gateway:
             "current": self.current_chat(),
             "settings": settings,
             "projects": self.list_projects(),
-            # The composer lists these when "/" is typed, from the same catalogue
-            # _handle_cmd answers to.
-            "commands": [
-                {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
-            ],
+            "commands": self.list_commands(),
             # Collama-compat keys, kept for existing API clients.
             "workspace": str(self.agent.state.workspace),
             "effort": getattr(self.agent.state, "effort", "medium"),
             "yolo": settings["yolo"],
             "models": settings.get("models") or [],
         }
+
+    def list_commands(self) -> list[dict]:
+        """What the composer lists when "/" is typed: the catalogue _handle_cmd answers to, then
+        the commands of the folder the chat works in, which are sent like any other message."""
+        rows: list[dict] = [
+            {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
+        ]
+        for name, summary in command_summaries(self.agent.state.workspace).items():
+            if name not in GATEWAY_COMMAND_NAMES:
+                hint = f"{summary} (this folder)"
+                rows.append({"name": name, "args": "[text]", "hint": hint, "message": True})
+        return rows
 
     # -- Collama-compat surface (alternate paths/shapes) ---------------------
 
@@ -4623,7 +4632,14 @@ class Gateway:
                 return {"ok": False, "text": _gateway_usage(canonical_cmd)}
 
         if cmd in ("help", "?"):
-            return {"ok": True, "text": _gateway_help_text()}
+            text = _gateway_help_text(self.list_commands())
+            own = command_summaries(agent.state.workspace)
+            if taken := [f"/{name}" for name in own if name in GATEWAY_COMMAND_NAMES]:
+                text += (
+                    f"\n\nNot available: {', '.join(taken)} from this folder, because Cagentic has a "
+                    "command of that name. Rename the file."
+                )
+            return {"ok": True, "text": text}
 
         if cmd == "new":
             cur = self.new_chat()
@@ -5214,6 +5230,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().tuning_status())
         elif path == "/api/context":
             self._json(self._gw().context_status())
+        elif path == "/api/commands":
+            self._json({"commands": self._gw().list_commands()})
         elif path == "/api/devices":
             self._json(self._gw().list_devices())
         elif path == "/api/memory":

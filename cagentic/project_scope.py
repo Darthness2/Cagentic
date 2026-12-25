@@ -32,8 +32,6 @@ from . import text_files
 _log = logging.getLogger(__name__)
 
 PROJECT_DIR = ".cagentic"
-# Slash-command names have to be safe as both a filename and a typed token.
-_NAME_RX = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$", re.IGNORECASE)
 # A command body is a prompt, not a program — cap it so a stray binary file
 # dropped in commands/ can't blow up the context window.
 MAX_BODY_BYTES = 64 * 1024
@@ -70,43 +68,49 @@ def parse_front_matter(text: str) -> tuple[dict[str, str], str]:
     return fields, "".join(lines[end + 1 :]).lstrip("\r\n")
 
 
-def _read_markdown_dir(directory: Path) -> dict[str, str]:
-    """Map stem → body for every *.md in `directory`. Missing dir → {}."""
+def discover_commands(workspace: Path) -> dict[str, str]:
+    """Custom slash commands defined by the project: name → prompt template.
+
+    The name is the file's, in the form that can be typed: "Release notes.md" is /release-notes.
+    It used to be left out for its space, and nothing said why.
+    """
     out: dict[str, str] = {}
     try:
-        entries = sorted(directory.glob("*.md"))
+        entries = sorted((project_dir(workspace) / "commands").glob("*.md"))
     except OSError:
         return out
     for path in entries:
-        name = path.stem.lower()
-        if not _NAME_RX.match(name):
-            _log.warning("ignoring %s: not a usable command/skill name", path)
-            continue
+        name = skill_key(path.stem)
         try:
-            if path.stat().st_size > MAX_BODY_BYTES:
-                _log.warning("ignoring %s: larger than %d bytes", path, MAX_BODY_BYTES)
+            if not name or path.stat().st_size > MAX_BODY_BYTES or _leads_out(path, workspace):
+                _log.warning("ignoring %s: no name, too large, or a link out of the project", path)
                 continue
-            out[name] = path.read_text(encoding="utf-8", errors="replace")
+            out.setdefault(name, text_files.decode(path.read_bytes()))
         except OSError:
             _log.warning("could not read %s", path, exc_info=True)
     return out
 
 
-def discover_commands(workspace: Path) -> dict[str, str]:
-    """Custom slash commands defined by the project: name → prompt template."""
-    return _read_markdown_dir(project_dir(workspace) / "commands")
+def command_in(workspace: Path, message: str) -> tuple[str, str, str] | None:
+    """(name, template, arguments) of the project command that a message asks for, like
+    "/review src/x.py"."""
+    asked = re.match(r"/([^\s/\\]+)(?:\s+|$)", message)
+    if asked is None:
+        return None
+    name = skill_key(asked[1])
+    template = discover_commands(workspace).get(name)
+    return None if template is None else (name, template, message[asked.end() :].strip())
+
+
+# A file may also say what it is for in a line before its text.
+_DESCRIPTION_LINE = re.compile(r"\A((?:\s|#.*\n|---+[^\S\n]*\n)*)description:(.*)", re.IGNORECASE)
 
 
 def _declared_summary(body: str) -> str:
-    """What a file says it is for, in front matter or in a `description:` line near the top."""
+    """What a file says it is for, in front matter or in a `description:` line at the top."""
     fields, text = parse_front_matter(body)
-    if fields.get("description"):
-        return fields["description"]
-    for line in text.splitlines()[:10]:
-        key, colon, value = line.partition(":")
-        if colon and key.strip().lower() == "description":
-            return value.strip()
-    return ""
+    line = _DESCRIPTION_LINE.match(text)
+    return fields.get("description") or (line[2].strip() if line else "")
 
 
 def command_summary(body: str) -> str:
@@ -139,15 +143,8 @@ def render_command(body: str, arguments: str) -> str:
     mention it gets the arguments appended, so `/review src/x.py` does the
     obvious thing even for a body that never anticipated an argument.
     """
-    # Strip a leading YAML-ish front matter block — it's metadata for the
-    # catalog, not instructions for the model.
-    text = body
-    if text.startswith("---"):
-        end = text.find("\n---", 3)
-        if end != -1:
-            text = text[end + 4 :]
-    text = re.sub(r"^\s*description:.*$", "", text, count=1, flags=re.MULTILINE)
-    text = text.strip()
+    # What it says about itself is for the catalog, not for the model.
+    text = _DESCRIPTION_LINE.sub(r"\1", parse_front_matter(body)[1]).strip()
 
     arguments = (arguments or "").strip()
     if "$ARGUMENTS" in text:

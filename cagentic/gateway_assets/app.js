@@ -4708,8 +4708,10 @@ function removeOptimisticTurn(row){
 // more likely a slip, and the gateway says so.
 function commandIn(text){
   const m=/^\/([a-z?]+)(?=\s|$)/i.exec(text); if(!m) return '';
-  const name=m[1].toLowerCase();
-  return m[0]===text.trim()||name==='?'||(state.commands||[]).some(c=>c.name===name)?name:'';
+  const name=m[1].toLowerCase(), known=(state.commands||[]).find(c=>c.name===name);
+  // One from the folder's .cagentic/commands is a message: the gateway fills in what it stands for.
+  if(known&&known.message) return '';
+  return m[0]===text.trim()||name==='?'||known?name:'';
 }
 async function send(text,presentation={}){
   if(state.busy||!state.bootReady) return;
@@ -6142,12 +6144,17 @@ $('#sidebarSearchBtn').onclick=()=>openPalette();
 // Typing "/" lists what the gateway accepts, so the commands are discoverable
 // instead of something you had to read /help to learn. The list comes from the
 // gateway's own catalogue (GATEWAY_COMMANDS), so it cannot drift from it.
-const slash={items:[],at:0};
+const slash={items:[],at:0,on:false};
 function slashClose(){ slash.items=[]; $('#slashMenu').classList.add('hidden'); input.removeAttribute('aria-activedescendant'); }
+// The folder a chat works in has commands of its own, and they change with the chat.
+async function slashRefresh(){
+  try{ const d=await api('/api/commands'); state.commands=d.commands; }catch(e){ return; }
+  if(document.activeElement===input) slashUpdate();
+}
 function slashUpdate(){
-  const m=/^\/([a-z]*)$/i.exec(input.value);
+  const m=/^\/([\p{L}\p{N}_-]*)$/u.exec(input.value);
   if(!m||!(state.commands||[]).length){ slashClose(); return; }
-  const typed=m[1].toLowerCase();
+  const typed=foldText(m[1]).replace(/_/g,'-');
   slash.items=state.commands.filter(c=>c.name.startsWith(typed));
   if(!slash.items.length){ slashClose(); return; }
   slash.at=Math.min(slash.at,slash.items.length-1);
@@ -6166,7 +6173,10 @@ function slashPick(i){
   input.value='/'+c.name+(c.args?' ':'');
   slashClose(); autoGrow(); syncComposerState(); input.focus();
 }
-input.addEventListener('input',()=>{ slash.at=0; slashUpdate(); });
+input.addEventListener('input',()=>{
+  slash.at=0; slashUpdate();
+  const on=input.value.startsWith('/'); if(on&&!slash.on) slashRefresh(); slash.on=on;
+});
 input.addEventListener('blur',()=>setTimeout(slashClose,120));
 // Capture phase, so the menu takes Enter and the arrows before the composer's
 // own handler treats Enter as "send".

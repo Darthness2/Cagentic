@@ -1139,8 +1139,10 @@ def _resolve_mention(
         p = Path(_os.path.expanduser(expanded))
     if not p.is_absolute():
         p = workspace / p
-    if p.exists() and p.is_file():
-        return p, line_start, line_end
+    # "Look at @notes.txt." The last dot ends the sentence, and the file was left out for it.
+    for file in (p.with_name(p.name.rstrip(".")) if p.name.rstrip(".") else p, p):
+        if file.is_file():
+            return file, line_start, line_end
     return None
 
 
@@ -2293,6 +2295,7 @@ class QueryEngine:
         self, prompt: str, visible_prompt: str, page_context: str = ""
     ) -> tuple[dict, list[Message]]:
         """The message a turn adds to the chat, and what to say about the files with it."""
+        prompt = self._command_filled_in(prompt)
         user_msg = process_user_input(prompt, workspace=self.state.workspace, home=self.state.home)
         notes: list[Message] = []
         attachment_count = int(user_msg.pop("_attachment_count", 0))
@@ -2322,6 +2325,31 @@ class QueryEngine:
         # is a different message as soon as the page and the saved chat count differently.
         user_msg["_id"] = uuid.uuid4().hex
         return user_msg, notes
+
+    def _command_filled_in(self, prompt: str) -> str:
+        """What the model reads for "/review src/x.py", when the project has a command of that
+        name (project_scope.py).
+
+        Done here, so that it works wherever a message comes from, and so that the chat keeps
+        what was typed: the terminal used to pass the whole template off as the user's words,
+        and the app did not know such commands at all.
+        """
+        from .project_scope import _leads_out, command_in, render_command
+
+        workspace, home = self.state.workspace, self.state.home
+        found = command_in(workspace, prompt)
+        if found is None:
+            return prompt
+
+        def own(mention: re.Match) -> str:
+            path = mention["double"] or mention["single"] or mention["bare"]
+            file = _resolve_mention(path, workspace, home, parse_range=False)
+            # A template arrives with a clone, and "@~/.ssh/id_rsa" in it must not attach that.
+            leads_out = file is not None and _leads_out(file[0], workspace)
+            return mention[0].replace("@", "", 1) if leads_out else mention[0]
+
+        _name, template, arguments = found
+        return render_command(_MENTION_RX.sub(own, template), arguments) or prompt
 
     def _submit_message(
         self,
