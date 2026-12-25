@@ -33,15 +33,15 @@ const [src, names, before, expr] = JSON.parse(require('fs').readFileSync(0, 'utf
 const lines = src.split('\n');
 const even = text => (text.match(/[([{]/g) || []).length === (text.match(/[)\]}]/g) || []).length;
 const cut = name => {
-  const at = lines.findIndex(l => l.startsWith('function ' + name + '(') || l.startsWith('const ' + name + '='));
+  const at = lines.findIndex(l => l.replace(/^async /, '').startsWith('function ' + name + '(') || l.startsWith('const ' + name + '='));
   if (at < 0) throw new Error('not in app.js: ' + name);
   let end = at;
-  if (lines[at].startsWith('function')) { if (!even(lines[at])) while (lines[++end] !== '}'); }
+  if (/^(async )?function/.test(lines[at])) { if (!even(lines[at])) while (lines[++end] !== '}'); }
   else while (!even(lines.slice(at, end + 1).join('\n'))) end++;
   return lines.slice(at, end + 1).join('\n');
 };
 const run = new Function(before + '\n' + names.map(cut).join('\n') + '\nreturn (' + expr + ');');
-process.stdout.write(JSON.stringify(run()));
+Promise.resolve(run()).then(v => process.stdout.write(JSON.stringify(v)));
 """
 
 
@@ -127,13 +127,14 @@ def test_two_builds_of_one_model_can_be_told_apart() -> None:
 @needs_node
 def test_a_model_has_one_size() -> None:
     """21.6 GB in the menu was 20.1 GB in the Models window: one divided by 1000s, one by 1024s."""
-    sizes = [0, 900, 484e6, 1.9e9, 21.6e9, 226e9]
+    sizes = [0, 900, 484e6, 1.9e9, 21.6e9, 36e9, 226e9]
     assert page(f"{json.dumps(sizes)}.map(fmtSize)", "fmtSize") == [
         "",
         "1 KB",
         "484 MB",
         "1.9 GB",
         "21.6 GB",
+        "36 GB",
         "226 GB",
     ]
     assert "function mbBytes" not in JS and "function mmSize" not in JS
@@ -305,3 +306,175 @@ def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
     states = JS[JS.index("function setConnectionState") : JS.index("function showBootState")]
     assert "online:{label:'',title:''}" in states
     assert ".gateway-status-dot.online { display: none; }" in CSS
+
+
+# ------------------------------------------------------------ choosing a model --
+
+_CHOOSE = r"""
+const asked=[], said=[], input={value:TYPED,focus(){}};
+const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
+const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
+const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map()};
+let _warmed='';
+const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
+const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
+const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{},
+  refreshContextMeter=()=>{}, setConnectionState=()=>{};
+"""
+
+
+def _choosing(expr: str, *, typed: str = "", busy: bool = False, rows=()) -> dict:
+    setup = (
+        _CHOOSE.replace("TYPED", json.dumps(typed))
+        .replace("BUSY", json.dumps(busy))
+        .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
+    )
+    wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
+    choosing = ("adoptModel", "chooseModel", "takeModel", "switchModel")
+    return page(wrapped, *_STATES, "loadModel", "warmModel", *choosing, before=setup)
+
+
+@needs_node
+def test_choosing_a_model_also_loads_it() -> None:
+    """It took "Use", then "Load", and nothing said what the difference was."""
+    chosen = _choosing("await switchModel('llama3.2:latest')")
+    assert chosen["asked"] == ["model llama3.2:latest", "load llama3.2:latest"]
+    # The header shows the name and "Loading"; a message on top of that says it twice.
+    assert chosen["said"] == []
+    # The one already chosen is only loaded, and one that is in memory is left alone.
+    assert _choosing("await switchModel('gemma3:12b')")["asked"] == ["load gemma3:12b"]
+    there = [{"name": "gemma3:12b", "state": "loaded"}]
+    assert _choosing("await switchModel('gemma3:12b')", rows=there)["asked"] == []
+    cloud = _choosing("await switchModel('anthropic:claude-opus-5-6')")
+    assert cloud["asked"] == ["model anthropic:claude-opus-5-6"]
+
+
+@needs_node
+def test_changing_your_mind_stops_the_first_load() -> None:
+    loading = [{"name": "gemma3:12b", "state": "loading"}]
+    assert _choosing("await switchModel('llama3.2:latest')", rows=loading)["asked"] == [
+        "model llama3.2:latest",
+        "unload gemma3:12b",
+        "load llama3.2:latest",
+    ]
+
+
+@needs_node
+def test_choosing_a_model_during_a_reply_waits_for_the_next_message() -> None:
+    chosen = _choosing("await switchModel('llama3.2:latest')", busy=True)
+    assert chosen["asked"] == ["model llama3.2:latest"]
+    assert chosen["said"] == ["Llama 3.2 will answer your next message"]
+
+
+@needs_node
+def test_the_model_loads_while_the_message_is_written() -> None:
+    assert _choosing("warmModel(); warmModel()", typed="What is")["asked"] == ["load gemma3:12b"]
+    assert _choosing("warmModel()", typed="/mod")["asked"] == []
+    assert _choosing("warmModel()", typed=" ")["asked"] == []
+    assert _choosing("warmModel()", typed="hi", busy=True)["asked"] == []
+    there = [{"name": "gemma3:12b", "state": "loaded"}]
+    assert _choosing("warmModel()", typed="hi", rows=there)["asked"] == []
+
+
+def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) -> None:
+    from cagentic import hardware, providers
+    from cagentic.agent import Agent
+    from cagentic.ollama_client import OllamaClient
+
+    GB = 1024**3
+    card = hardware.Hardware(32 * GB, "Card", 8 * GB, False)
+    monkeypatch.setattr(hardware, "detect", lambda *a, **k: card)
+    sizes = {"gemma3:12b": 8 * GB, "qwen4:35b": 21 * GB, "huge:200b": 120 * GB}
+    rows = [{"name": name, "size": size} for name, size in sizes.items()]
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(rows))
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    monkeypatch.setattr("cagentic.local_models.installed", lambda *_a, **_k: [])
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "gemma3:12b", home)
+    gateway = Gateway(agent, {"gateway": {"port": 19531}}, port=19531)
+    local = gateway.model_catalog()["groups"][0]["models"]
+    assert {m["spec"]: m["fit"] for m in local} == {
+        "gemma3:12b": "good",
+        "qwen4:35b": "slow",
+        "huge:200b": "no",
+    }
+
+
+# ---------------------------------------------- writing while a reply is written --
+
+_BOX = r"""
+let _queue=[], _queueAt=null, _attachments=[];
+const state={busy:true}, input={value:''};
+const $=()=>null, renderQueue=()=>{}, syncHint=()=>{}, saveDraft=()=>{}, autoGrow=()=>{}, syncComposerState=()=>{};
+const consumeAttachments=text=>({message:text,attachments:[]});
+const restoreComposerDraft=(text,p)=>{ input.value=p.displayText; };
+const type=text=>{ input.value=text; return queueMessage(); };
+const waiting=()=>_queue.map(q=>q.message);
+"""
+
+
+def _box(expr: str):
+    return page(
+        f"(()=>{{ {expr} }})()",
+        "fromComposer",
+        "queueMessage",
+        "unqueue",
+        "stashQueue",
+        before=_BOX,
+    )
+
+
+@needs_node
+def test_several_messages_can_wait_for_a_reply() -> None:
+    """The second message replaced the first without a word."""
+    assert _box("type('one'); type('two'); type('  '); return [waiting(), input.value]") == [
+        ["one", "two"],
+        "  ",
+    ]
+    # They go out in the order they were written, one per finished reply.
+    assert _box("type('one'); type('two'); return [unqueue(false).message, waiting()]") == [
+        "one",
+        ["two"],
+    ]
+    # A command acts on the chat as it is now, so it can't wait.
+    assert _box("return [type('/clear'), waiting(), input.value]") == [False, [], "/clear"]
+
+
+@needs_node
+def test_a_waiting_message_is_never_lost() -> None:
+    # After Stop the first one is back in the box, unless something is being written there.
+    assert _box("type('one'); type('two'); unqueue(true); return [input.value, waiting()]") == [
+        "one",
+        ["two"],
+    ]
+    assert _box(
+        "type('one'); input.value='half'; unqueue(true); return [input.value, waiting()]"
+    ) == [
+        "half",
+        ["one"],
+    ]
+    # Leaving the chat keeps them as its draft; sent later they would land in another chat.
+    assert _box(
+        "type('one'); type('two'); input.value='half'; stashQueue(); return [input.value, waiting()]"
+    ) == [
+        "one\n\ntwo\n\nhalf",
+        [],
+    ]
+
+
+def test_the_message_box_grows_and_long_messages_fold() -> None:
+    assert "window.innerHeight*.4" in JS and "max-height: max(130px, 40vh)" in CSS
+    assert "foldLong(r)" in JS and ".user-message-text.folded" in CSS
+
+
+def test_escape_in_a_menu_closes_the_menu_and_not_the_reply() -> None:
+    header = JS[JS.index("$('#headerMenu').addEventListener('keydown'") :]
+    escape = header[header.index("e.key==='Escape'") :][:120]
+    assert "e.stopPropagation()" in escape
+
+
+def test_the_first_screen_is_for_everybody_and_helps_without_a_model() -> None:
+    quick = JS[JS.index("const QUICK=[") : JS.index("function showEmpty()")]
+    assert "codebase" not in quick.split("const QUICK=[")[1]
+    assert "Get a model for this computer" in quick and "Use ChatGPT or Claude" in quick
+    assert "Choose a model first" in JS
