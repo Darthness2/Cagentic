@@ -152,3 +152,43 @@ def test_a_huge_tree_is_bounded_rather_than_endless(tmp_path):
     out = monkey({"pattern": "**/nothing_matches_this"}, ctx)
     # 3,660 entries is under the cap, so this must complete rather than truncate.
     assert out == "(no matches)"
+
+
+def test_double_star_in_the_middle_matches_zero_folders_too(ctx):
+    # `src/**/*.py` left out every file directly in src.
+    assert found(t_glob({"pattern": "pkg/**/*.py"}, ctx)) == {"pkg/core.py", "pkg/sub/deep.py"}
+
+
+def test_braces_are_alternatives(ctx):
+    assert found(t_glob({"pattern": "*.{md,toml}"}, ctx)) == {"README.md", "pyproject.toml"}
+
+
+def test_a_star_stays_in_its_folder(ctx):
+    assert found(t_glob({"pattern": "pkg/*.py"}, ctx)) == {"pkg/core.py"}
+
+
+def test_an_answer_can_be_handed_to_read_file(ctx):
+    # They were relative to `path`, so read_file("core.py") was the next, failing call.
+    assert found(t_glob({"pattern": "*.py", "path": "pkg"}, ctx)) == {"pkg/core.py"}
+
+
+def test_windows_and_absolute_ways_to_write_it(ctx, tree):
+    for pattern in ("pkg\\*.py", "./pkg/*.py", f"{tree.resolve()}/pkg/*.py"):
+        assert found(t_glob({"pattern": pattern}, ctx)) == {"pkg/core.py"}
+    assert t_glob({"pattern": "../*"}, ctx).startswith("ERROR: path escapes workspace")
+
+
+def test_nothing_here_but_something_below_says_how_to_find_it(ctx):
+    assert "2 matches in the folders below it: use **/*.py" in t_glob({"pattern": "*.py"}, ctx)
+
+
+def test_a_folder_that_is_named_is_searched_even_if_ignored(ctx):
+    assert found(t_glob({"pattern": "ignored_dir/*.py"}, ctx)) == {"ignored_dir/hidden.py"}
+
+
+def test_a_cut_list_ends_between_two_files_and_says_how_many_are_left(ctx, tree):
+    for i in range(620):
+        (tree / f"file_{i:03}.txt").write_text("")
+    lines = t_glob({"pattern": "*.txt"}, ctx).splitlines()
+    assert lines[499] == "file_499.txt"
+    assert lines[500].startswith("[120 more.")

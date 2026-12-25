@@ -872,6 +872,7 @@ def test_agent_marks_error_only_turn_as_failed(capsys):
         # show pressure rather than a bare token count.
         context_window=lambda: 200_000,
         compact_threshold=lambda: 120_000,
+        context_usage=lambda: {"used": 0},
     )
     agent.on_turn_complete = None
     agent.last_turn_failed = False
@@ -1264,6 +1265,20 @@ def test_retry_restores_the_history_before_the_previous_turn(tmp_path, monkeypat
     assert [m for m in histories[0] if m.get("role") == "user"] == []
     assert [m for m in histories[1] if m.get("role") == "user"] == []
     assert [m["content"] for m in agent.messages if m.get("role") == "user"] == ["hello"]
+
+
+def test_rules_are_saved_and_removed_from_the_terminal(tmp_path, monkeypatch, capsys):
+    """/rules allow <rule> answered with its own usage line, whatever was typed."""
+    agent = _agent(tmp_path, monkeypatch)
+    cfg: dict = {}
+    saved: list = []
+    monkeypatch.setattr(cli.config, "save", lambda c: saved.append(c["permissions"]["allow"][:]))
+    rule = "run_bash(git status *)"
+    prompt = _ScriptedPrompt(f"/rules allow {rule}", f"/rules remove {rule}", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: prompt)
+    assert cli.repl(agent, cfg) == 0
+    assert saved == [[rule], []]
+    assert "usage:" not in capsys.readouterr().out
 
 
 def test_invalid_set_value_does_not_mutate_or_save_config(tmp_path, monkeypatch):

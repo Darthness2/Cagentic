@@ -13,6 +13,8 @@ Two bugs, both reported live:
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from cagentic import ui
 from cagentic.typeahead import _CURSOR, TypeAhead, _visible_tail
@@ -325,6 +327,32 @@ class TestVisibleTail(unittest.TestCase):
         out = _visible_tail("y" * 200_000, 40)
         self.assertLessEqual(ui._vlen(out), 40)
         self.assertTrue(out.startswith("…"))
+
+
+class TestPromptInTheMiddleOfATurn(unittest.TestCase):
+    """An approval asks while the type-ahead reader runs. Both read the keyboard,
+    so the "y" could end up queued as the next message."""
+
+    def test_the_prompt_has_the_keyboard_to_itself(self) -> None:
+        class _Reader(_Ta):
+            def _run(self) -> None:
+                self._stop.wait(20)
+
+        ta = _Reader()
+        ta.start_after_bar(SimpleNamespace(_active=True))
+        self.addCleanup(ta.stop)
+        ta._buf = "half a mess"
+        reading: list[bool] = []
+
+        def typed(_prompt: str) -> str:
+            reading.append(ta._thread is not None and ta._thread.is_alive())
+            return "y"
+
+        with patch("builtins.input", typed):
+            self.assertEqual(ui.input_prompt("Decision"), "y")
+        self.assertEqual(reading, [False])
+        self.assertTrue(ta._thread is not None and ta._thread.is_alive())
+        self.assertEqual(ta.partial_buffer(), "half a mess")
 
 
 if __name__ == "__main__":

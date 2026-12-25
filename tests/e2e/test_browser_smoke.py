@@ -674,3 +674,40 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
 def _shot(pg, name):
     if os.environ.get("CAGENTIC_E2E_SHOTS"):
         pg.screenshot(path=f"{os.environ['CAGENTIC_E2E_SHOTS']}/{name}.png")
+
+
+def test_a_long_chat_shows_once_where_the_models_summary_begins(app, page):
+    # "Older messages condensed, 35 tokens freed" stood above every reply from the fourth on, and
+    # after a real one the condensed messages were gone when the chat was opened again.
+    pg, errors = page
+    gw, _workspace = app
+    chat = []
+    for i in range(12):
+        chat += [
+            {"role": "user", "content": f"question {i}"},
+            {"role": "assistant", "content": f"answer {i} " + "word " * 900},
+        ]
+    gw.engine.load_messages(chat)
+    gw._save_current()
+    pg.reload()
+    pg.wait_for_selector(".msg-row.user:has-text('question 11')")
+    assert pg.query_selector(".compact-mark") is None
+
+    # Which message the line stands above, and whether it is the only one.
+    below = """() => [...document.querySelectorAll('.compact-mark')]
+        .map(mark => mark.nextElementSibling.querySelector('.user-message-text').textContent)"""
+    send(pg, "hi there")
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=15000)
+    pg.wait_for_selector("#stopBtn", state="hidden")
+    live = pg.evaluate(below)
+    assert len(live) == 1 and live[0].startswith("question ")
+    send(pg, "hi again")
+    pg.wait_for_selector(".msg-row.user:has-text('hi again')")
+    pg.wait_for_selector("#stopBtn", state="hidden")
+    assert pg.evaluate(below) == live
+
+    pg.reload()
+    pg.wait_for_selector(".msg-row.user:has-text('hi again')")
+    assert pg.evaluate(below) == live
+    assert pg.locator(".msg-row.user").count() == 14
+    assert errors == []

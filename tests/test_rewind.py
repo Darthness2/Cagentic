@@ -15,6 +15,9 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import pytest
 
 from cagentic.cli import (
     _revert_edits,
@@ -23,7 +26,20 @@ from cagentic.cli import (
     _user_message_indices,
 )
 from cagentic.state import AppState
-from cagentic.tools import ToolContext, _read_text_robust, mark_file_seen, t_edit_file, t_write_file
+from cagentic.tools import (
+    ToolContext,
+    _read_text_robust,
+    _write_text_raw,
+    mark_file_seen,
+    t_edit_file,
+    t_write_file,
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path_factory, monkeypatch):
+    """These open the state database, which is the user's own one unless told otherwise."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("config")))
 
 
 class _FakeAgent:
@@ -141,6 +157,45 @@ class TestRevertEdits(unittest.TestCase):
         self.assertEqual(reverted, 0)
         self.assertIn("changed after Cagentic's edit", problems[0])
         self.assertEqual(_read_text_robust(self.root / "a.py"), "hand-edited by me\n")
+
+    def test_one_conflict_leaves_every_file_alone(self) -> None:
+        """/rewind says "no files were reverted". It had put back the ones before the conflict,
+        and those then counted as changed by the user on every later try."""
+        one, two = self.root / "one.py", self.root / "two.py"
+        one.write_bytes(b"theirs\n")
+        two.write_bytes(b"b\n")
+        entries = [
+            {"path": str(two), "before": "a\n", "after": "b\n", "op": "edit"},
+            {"path": str(one), "before": "a\n", "after": "b\n", "op": "edit"},
+        ]
+        reverted, problems = _revert_edits(entries)
+        self.assertEqual((reverted, len(problems)), (0, 1))
+        self.assertEqual(two.read_bytes(), b"b\n")
+        one.write_bytes(b"b\n")
+        self.assertEqual(_revert_edits(entries), (2, []))
+        self.assertEqual((one.read_bytes(), two.read_bytes()), (b"a\n", b"a\n"))
+
+    def test_a_file_that_cannot_be_written_leaves_every_file_alone(self) -> None:
+        """Another program holds one file open (Windows): what was put back or deleted returns."""
+        new, two, one = (self.root / name for name in ("new.py", "two.py", "one.py"))
+        for path in (new, two, one):
+            path.write_bytes(b"b\r\n")
+        entries = [
+            {"path": str(new), "before": "", "after": "b\r\n", "op": "create"},
+            {"path": str(two), "before": "a\r\n", "after": "b\r\n", "op": "edit"},
+            {"path": str(one), "before": "a\r\n", "after": "b\r\n", "op": "edit"},
+        ]
+
+        def locked(path, *rest):
+            if path == one:
+                raise PermissionError(13, "Permission denied", str(path))
+            return _write_text_raw(path, *rest)
+
+        with mock.patch("cagentic.tools._write_text_raw", locked):
+            reverted, problems = _revert_edits(entries)
+        self.assertEqual((reverted, len(problems)), (0, 1))
+        self.assertEqual([path.read_bytes() for path in (new, two, one)], [b"b\r\n"] * 3)
+        self.assertEqual(_revert_edits(entries), (3, []))
 
     def test_reports_a_vanished_file_instead_of_recreating_it(self) -> None:
         (self.root / "a.py").write_bytes("one\n".encode())

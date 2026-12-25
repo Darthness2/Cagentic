@@ -79,7 +79,8 @@ def test_streams_require_a_terminal_event_and_keep_handler_failures_visible() ->
     assert "if(!ended) throw new Error('Response stream ended before completion.')" in _JS
     assert "onEvent(event);" in _JS
     assert "try{onEvent" not in _JS
-    assert "settleLiveBody(true)" in _JS
+    # Only a step that starts over drops what it had shown; other warnings leave the reply alone.
+    assert "if(d.restart) restartLiveStep();" in _JS
     assert "return {hadError,errorText}" in _JS
 
 

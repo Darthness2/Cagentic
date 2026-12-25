@@ -301,6 +301,7 @@ class AnthropicClient:
             # Response hit the output cap — surface so the engine warns and the
             # user knows the answer is cut short.
             msg["truncated"] = True
+            msg["stop_reason"] = "max_tokens"
         return msg
 
     @staticmethod
@@ -507,7 +508,7 @@ class AnthropicClient:
             try:
                 args = json.loads(tb["input_str"]) if tb["input_str"] else {}
             except json.JSONDecodeError:
-                args = {}
+                args = tb["input_str"]  # not {}: the engine answers a call it can't read, unrun
             tcs.append(
                 {
                     "id": cid,
@@ -532,6 +533,7 @@ class AnthropicClient:
             # these are additional to prompt_eval_count, not a subset of it.
             "cache_read_count": cache_read,
             "cache_write_count": cache_write,
+            "stop_reason": stop_reason,
         }
         if truncated:
             done["truncated"] = True

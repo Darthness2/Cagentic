@@ -185,7 +185,8 @@ def _print_context(
     as_json: bool = False,
     context_limit: int = 8192,
 ) -> int:
-    from .services.compact import SUMMARY_MARKER, auto_compact
+    from .engine import normalize_messages_for_api
+    from .services.compact import SUMMARY_MARKER, manage_context
     from .token_count import count_messages
 
     listed = sessions.list_all()
@@ -211,7 +212,9 @@ def _print_context(
     data = copy.deepcopy(loaded)
     messages = [dict(message) for message in data.get("messages", [])]
     session_model = str(data.get("model") or "")
-    before = count_messages(messages, session_model)
+    # What the model is sent, not everything that is saved: the messages a summary stands for
+    # stay in the chat.
+    before = count_messages(normalize_messages_for_api(messages), session_model)
     # The session records the model it ran under, which beats the caller's
     # config-derived default: inspecting a Claude session from a machine
     # configured for a local model must not report an 8k window.
@@ -221,7 +224,7 @@ def _print_context(
         )
     limit = max(1, int(context_limit * threshold))
     if compact:
-        auto_compact(messages, max_tokens=limit, keep_recent=6)
+        manage_context(messages, max_tokens=limit, keep_recent=6)
         data["messages"] = [
             message
             for message in messages
@@ -242,7 +245,7 @@ def _print_context(
                 else:
                     ui.error(message)
                 return 1
-    after = count_messages(messages, str(data.get("model") or ""))
+    after = count_messages(normalize_messages_for_api(messages), session_model)
     report = {
         "ok": True,
         "id": session_id,
@@ -736,11 +739,13 @@ def _session_miss(arg: str, listed: list[dict]) -> str:
 
 
 def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
+    from .services.compact import is_turn_start
+
     convo = [m for m in messages if m.get("role") != "system"]
     if not convo:
         ui.info("(empty conversation)")
         return
-    user_idxs = [i for i, m in enumerate(convo) if m.get("role") == "user"]
+    user_idxs = [i for i, m in enumerate(convo) if is_turn_start(m)]
     start = 0
     if len(user_idxs) > max_turns:
         start = user_idxs[-max_turns]
@@ -750,14 +755,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
         role = m.get("role")
         content = (m.get("content") or "").strip()
         if role == "user":
-            if content.startswith(
-                (
-                    "Tool result for ",
-                    "[background] ",
-                    "STOP. You have called",
-                    "STOP. Tool outputs",
-                )
-            ):
+            if not is_turn_start(m):
                 continue
             prefix = ui.color("  › ", ui.GLOW)
             content = ui.sanitize(content)
@@ -2135,42 +2133,37 @@ def repl(
                         ui.list_item(item["title"], detail=item["id"])
                 continue
             if cmd == "context":
-                from .token_count import count_messages
-
-                used = count_messages(agent.messages, agent.state.active_model_spec or agent.model)
-                # Ask about the model actually in play — a /model switch that
-                # hasn't been persisted still has to report the right window.
-                limit = command_utils.context_window(
-                    cfg, model_spec=agent.state.active_model_spec or agent.model
-                )
+                # The engine's own figures, for the model actually in play. Counting the
+                # messages here left out the tool definitions, more than half of a new chat.
+                usage = agent.engine.context_usage()
+                used, limit, parts = usage["used"], usage["limit"], usage["parts"]
                 ui.info(f"context: {used:,} / {limit:,} tokens ({used / max(1, limit):.0%})")
+                ui.meta(
+                    f"instructions {parts['instructions']:,} · tools {parts['tools']:,} · "
+                    f"files and tool results {parts['results']:,} · "
+                    f"conversation {parts['conversation']:,}"
+                )
+                if usage["shorten_at"]:
+                    ui.meta(
+                        f"older messages are summed up for the model from "
+                        f"{usage['shorten_at'] / max(1, limit):.0%}"
+                    )
                 continue
             if cmd == "cost":
                 _report_cost(agent)
                 continue
             if cmd == "compact":
-                from .services.compact import auto_compact
-                from .token_count import count_messages
-
-                before = count_messages(
-                    agent.messages, agent.state.active_model_spec or agent.model
-                )
-                report = auto_compact(
-                    agent.messages,
-                    max_tokens=int(command_utils.context_window(cfg) * 0.9),
-                    keep_recent=6,
-                    summarize_with_model=agent.engine._summarize_with_model,
-                )
+                before = agent.engine.context_usage()["used"]
+                if not agent.engine.condense():
+                    ui.info("nothing to sum up yet: this chat only has a few messages")
+                    continue
                 if not _persist_session():
                     continue
-                last_user_input = ""
-                retry_messages = None
-                after = count_messages(agent.messages, agent.state.active_model_spec or agent.model)
+                after = agent.engine.context_usage()["used"]
                 ui.info(
-                    f"context compacted: {before:,} → {after:,} tokens"
-                    if report.triggered
-                    else f"context already compact enough ({after:,} tokens)"
+                    f"older messages are summed up for the model: {before:,} → {after:,} tokens"
                 )
+                ui.meta("the chat itself keeps every message")
                 continue
             if cmd == "save":
                 if arg1 or arg2:
@@ -2219,11 +2212,9 @@ def repl(
                     ui.info("accept-edits: OFF — every change asks again")
                 continue
             if cmd == "rules":
-                from .permissions import effective_rules
+                from .permissions import effective_rules, session_rules
 
-                parts = arg1.split(maxsplit=1)
-                action = parts[0].lower() if parts else ""
-                rule = parts[1].strip() if len(parts) > 1 else ""
+                action, rule = arg1.lower(), arg2.strip()
                 cfg_rules = cfg.setdefault("permissions", {"allow": [], "deny": []})
                 if action in ("allow", "deny"):
                     if not rule:
@@ -2244,6 +2235,12 @@ def repl(
                         if rule in bucket:
                             bucket.remove(rule)
                             removed = True
+                    if rule in agent.state.permissions:
+                        kept = {k: v for k, v in agent.state.permissions.items() if k != rule}
+                        agent.state.update(permissions=kept)
+                        if not removed:
+                            ui.info(f"will ask again: {rule}")
+                            continue
                     if not removed:
                         ui.warn(f"no such rule: {rule}")
                         continue
@@ -2256,7 +2253,13 @@ def repl(
                     ui.warn("usage: /rules [allow|deny|remove <rule>]")
                     continue
                 in_force = effective_rules(agent.state)
-                if not in_force["allow"] and not in_force["deny"]:
+                # "always" and "rule" at a prompt: in force, and listed nowhere before.
+                for given in sorted(
+                    {k for k, v in agent.state.permissions.items() if v == "always"}
+                    | set(session_rules(agent.state))
+                ):
+                    ui.list_item(given, detail="allow, until you quit", marker="✓")
+                if not in_force["allow"] and not in_force["deny"] and not agent.state.permissions:
                     ui.info("no permission rules configured")
                     ui.meta("example: /rules allow run_bash(git status*)")
                     ui.meta("deny beats everything, including yolo")
@@ -2384,46 +2387,73 @@ def _revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
     file the user has touched since Cagentic wrote it. Entries must already be
     ordered newest-first, because two edits to one file only unwind correctly
     in reverse.
+
+    All or nothing: with a problem anywhere, no file is touched. /rewind says
+    that it reverted nothing, and with some files already put back the next try
+    found those "changed after Cagentic's edit", so it could never succeed.
     """
+    from .text_files import _put
     from .tools import _read_text_robust, _write_text_raw
 
-    reverted = 0
     problems: list[str] = []
+    now: dict[Path, str | None] = {}
     for entry in entries:
         path = Path(entry["path"])
-        op = entry.get("op", "edit")
+        created = entry.get("op", "edit") == "create"
         try:
-            if not path.exists() and op != "create":
-                problems.append(f"{path} no longer exists")
-                continue
-            if path.exists() and _read_text_robust(path) != entry.get("after", ""):
-                problems.append(f"{path} changed after Cagentic's edit; review it before reverting")
-                continue
-            if op == "create":
+            if path not in now:
+                now[path] = _read_text_robust(path) if path.exists() else None
+        except (OSError, ValueError) as exc:
+            problems.append(f"{path}: {exc}")
+            now[path] = None
+            continue
+        if now[path] is None and not created:
+            problems.append(f"{path} no longer exists")
+        elif now[path] not in (None, entry.get("after", "")):
+            problems.append(f"{path} changed after Cagentic's edit; review it before reverting")
+        now[path] = None if created else entry.get("before", "")
+    if problems:
+        return 0, list(dict.fromkeys(problems))
+
+    reverted = 0
+    held: dict[Path, bytes | None] = {}
+    for entry in entries:
+        path = Path(entry["path"])
+        try:
+            if path not in held:
+                held[path] = path.read_bytes() if path.exists() else None
+            if entry.get("op", "edit") == "create":
                 path.unlink(missing_ok=True)
             else:
                 # Same raw write the edit tools use: Path.write_text would
                 # translate "\n" to os.linesep and turn an LF file into CRLF
                 # on Windows, so a revert would leave a whole-file diff behind.
-                _write_text_raw(path, entry.get("before", ""))
+                _write_text_raw(path, entry.get("before", ""), entry.get("encoding"))
             reverted += 1
         except OSError as exc:
+            # A file that another program holds open on Windows: the ones before it go back too.
             problems.append(f"{path}: {exc}")
+            for done, data in held.items():
+                try:
+                    if data is not None:
+                        _put(done, data, done.exists())
+                except OSError as again:
+                    problems.append(f"{done}: {again}")
+            return 0, list(dict.fromkeys(problems))
     return reverted, problems
 
 
 def _user_message_indices(messages: list[dict]) -> list[int]:
     """Positions of the real user turns, skipping tool results and injections.
 
-    Tool results are stored with role "tool", but background notifications are
-    injected as plain user messages — those aren't turns the user typed, and
-    counting them would make /rewind's numbering drift from what it printed.
+    Tool results are stored with role "tool", but background notifications (and,
+    for models without native tools, the results too) are plain user messages —
+    those aren't turns the user typed, and counting them would make /rewind's
+    numbering drift from what it printed.
     """
-    return [
-        i
-        for i, m in enumerate(messages)
-        if m.get("role") == "user" and not str(m.get("content") or "").startswith("[background]")
-    ]
+    from .services.compact import is_turn_start
+
+    return [i for i, m in enumerate(messages) if is_turn_start(m)]
 
 
 def _turn_summary(agent: Agent, history: list[dict]) -> list[tuple[int, str, int]]:

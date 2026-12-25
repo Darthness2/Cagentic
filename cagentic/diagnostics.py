@@ -10,11 +10,10 @@ from . import command_utils, config, sessions
 from .providers import build_client, context_window_for, parse_model
 from .storage import database_path
 
-# How much of the window the uncompactable floor may take before this is a
-# finding rather than a note. Above roughly a third, compaction is fighting for
-# what little is left and long turns start failing for reasons no amount of
-# trimming can fix.
-_FLOOR_LIMIT = 0.35
+# How much of the window the uncompactable floor may take before this is a finding rather than a
+# note. The chat still works above it (the engine always leaves it a fifth of the window), but with
+# less than half left its older messages are summarised all the time.
+_FLOOR_LIMIT = 0.5
 
 
 def run(cfg: dict) -> dict:
@@ -53,27 +52,38 @@ def run(cfg: dict) -> dict:
     # should be a line in `--doctor` rather than a mystery.
     if model_spec:
         try:
-            from .engine import fetch_system_prompt_parts
+            from .engine import chosen_groups, fetch_system_prompt_parts, groups_for_window
             from .services.compact import approx_schema_tokens, approx_tokens
             from .state import AppState
             from .tools import all_tool_schemas
 
             groups_raw = cfg.get("tool_groups")
-            groups = set(groups_raw) if isinstance(groups_raw, list) else None
-            schemas = all_tool_schemas(groups)
-            probe_state = AppState(workspace=Path.cwd(), home=Path.home())
-            floor = approx_schema_tokens(schemas) + approx_tokens(
-                [{"role": "system", "content": fetch_system_prompt_parts(probe_state)}]
+            probe_state = AppState(
+                workspace=Path.cwd(),
+                home=Path.home(),
+                tool_groups=set(groups_raw) if isinstance(groups_raw, list) else None,
             )
             window = context_window_for(model_spec, cfg)
+            # What this model is really given: a small window gets fewer of the chosen tools.
+            chosen = chosen_groups(probe_state)
+            groups = groups_for_window(chosen, window)
+            schemas = all_tool_schemas(groups) if groups else []
+            prompt = fetch_system_prompt_parts(probe_state, groups=groups, window=window)
+            floor = approx_schema_tokens(schemas) + approx_tokens(
+                [{"role": "system", "content": prompt}]
+            )
             share = (floor / window) if window else 0.0
             detail = (
                 f"~{floor:,} tokens before any conversation "
                 f"({len(schemas)} tools + system prompt) of a {window:,}-token window"
             )
-            if share >= _FLOOR_LIMIT:
+            fits = share < _FLOOR_LIMIT
+            if chosen and not groups:
+                fits = False
+                detail += ". Too small for tools, so it can only chat. Raise the context size."
+            elif not fits:
                 detail += f" — {share:.0%}. Raise the context size or turn off tool groups."
-            add("context_floor", share < _FLOOR_LIMIT, detail)
+            add("context_floor", fits, detail)
         except Exception as exc:  # a diagnostic must never be the thing that breaks
             add("context_floor", True, f"not measured ({type(exc).__name__}: {exc})")
 

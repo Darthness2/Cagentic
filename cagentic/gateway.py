@@ -59,7 +59,6 @@ from . import (
 )
 from . import config as _config
 from . import learn as _learn
-from .engine import process_user_input
 from .ollama_client import can_chat
 from .providers import (
     MissingKeyError,
@@ -83,7 +82,14 @@ from .providers import (
 from .providers import (
     warm_model_cache as _warm_model_cache,
 )
-from .services.compact import SUMMARY_MARKER, auto_compact
+from .services.compact import (
+    SUMMARY_MARKER,
+    chat_before,
+    digest,
+    is_turn_start,
+    manage_context,
+    summarised_turn,
+)
 from .token_count import count_messages
 from .tools import DEFAULT_GROUPS, TOOL_GROUPS
 from .workspaces import WorkspaceError, WorkspacePolicy
@@ -98,12 +104,6 @@ def _sandbox_windows_enabled(config: object) -> bool:
     from . import sandbox as _sandbox
 
     return _sandbox.windows_sandbox_enabled(config)
-
-
-def _sandbox_backend(config: object) -> str:
-    from . import sandbox as _sandbox
-
-    return _sandbox.backend(config)
 
 
 # Why network access can't be switched on from the app for now. Shared by the
@@ -274,24 +274,9 @@ def _gateway_usage(name: str) -> str:
     return f"usage: /{name}{f' {args}' if args else ''}"
 
 
-_HIDDEN_USER_PREFIXES = (
-    "Tool result for ",
-    "[background] ",
-    "STOP. ",
-    "You called ",
-    "[older context, compacted]",
-)
-
-
 def _visible_user_indices(messages: list[dict]) -> list[int]:
     """Indices whose user messages are actually rendered in the web chat."""
-    return [
-        index
-        for index, message in enumerate(messages)
-        if message.get("role") == "user"
-        and bool(str(message.get("content") or "").strip())
-        and not str(message.get("content") or "").strip().startswith(_HIDDEN_USER_PREFIXES)
-    ]
+    return [index for index, message in enumerate(messages) if is_turn_start(message)]
 
 
 class _GatewayHTTPServer(ThreadingHTTPServer):
@@ -303,7 +288,14 @@ class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
 
-from .engine import _PLAN_RX, _extract_plan, normalize_messages_for_api
+from .engine import (
+    SENT_IN_PART,
+    SMALL_WINDOW,
+    _calls_of,
+    _extract_plan,
+    normalize_messages_for_api,
+    without_plans,
+)
 
 _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 
@@ -372,53 +364,12 @@ def _exported(message: dict) -> str:
     if message.get("role") == "user":
         return str(message.get("content") or "")
     if message.get("role") == "assistant":
-        return reasoning.answer_of(str(message.get("content") or ""))
+        return reasoning.answer_of(str(message.get("_shown", message.get("content")) or ""))
     return ""
 
 
-class _PartialReply:
-    """What has reached the screen of a reply that the engine has not recorded yet.
-
-    The engine appends a reply only once its stream completes, so a stopped turn left the user's
-    message with nothing after it: the half-written answer vanished on reload, and the next
-    message sat directly after the first, where context collapse merged the two into one bubble.
-    """
-
-    def __init__(self) -> None:
-        self._forget()
-
-    def _forget(self) -> None:
-        self._thinking = self._answer = ""
-        self._clock = reasoning.Clock()
-
-    def note(self, event) -> None:
-        text = str(event.data.get("text") or "")
-        if event.kind == "delta":
-            self._answer += text
-            self._clock.note(reasoning.TEXT)
-        elif event.kind == "thinking" and event.data.get("delta"):
-            self._thinking += text
-            if event.data.get("reclaim"):
-                self._answer = ""
-            self._clock.note(reasoning.RECLAIM if event.data.get("reclaim") else reasoning.THINKING)
-        elif event.kind in ("assistant", "tool_call", "context", "done"):
-            self._forget()  # the engine has recorded it itself, or starts the next step
-
-    def keep(self, messages: list[dict]) -> None:
-        """Add it to a stopped chat. Only when the user's message is still the last one: a turn
-        stopped between a tool call and its result must keep the engine's own pairing."""
-        thinking, answer = self._thinking.strip(), self._answer.strip()
-        if not (thinking or answer) or not messages or messages[-1].get("role") != "user":
-            return
-        message: dict[str, Any] = {"role": "assistant", "content": answer}
-        if thinking:
-            message["thinking"] = thinking
-            message["thinking_ms"] = max(1, self._clock.stop())
-        messages.append(message)
-
-
 def _clean(text: str) -> str:
-    text = _PLAN_RX.sub("", reasoning.answer_of(text))
+    text = without_plans(reasoning.answer_of(text))
     text = _STEP_RX.sub("", text)
     return text.strip()
 
@@ -693,17 +644,18 @@ class Gateway:
         # can't resolve a different prompt (avoids the old set-before-clear
         # race on a single process-global answer).
         self._perm_cv = threading.Condition()
-        self._perm_id: str | None = None  # id of the prompt currently awaiting an answer
-        self._perm_pending: set[str] = set()
+        # prompt_id -> the engine whose turn is waiting on it. Two chats can each have one
+        # open, and stopping the one must not answer for the other.
+        self._perm_pending: dict[str, object] = {}
         self._perm_answers: dict[str, str] = {}  # prompt_id -> answer
-        # prompt_id -> the rule strings that prompt offered, so an answer
-        # can only install a rule the user was actually shown.
-        self._perm_rules: dict[str, tuple[str, ...]] = {}
+        # prompt_id -> the rule that prompt offered, so an answer can only
+        # install a rule the user was actually shown.
+        self._perm_rules: dict[str, str] = {}
         # `ask_user_question` needs an answer from whoever is watching. Kept apart from the
         # permission prompts above: a question is not an approval, it can be outstanding at the
         # same time as one, and answering the wrong kind must not satisfy the other.
         self._ask_cv = threading.Condition()
-        self._ask_pending: set[str] = set()
+        self._ask_pending: dict[str, object] = {}
         self._ask_answers: dict[str, str] = {}
 
         # Page context queued by the extension side panel, folded into the
@@ -868,81 +820,138 @@ class Gateway:
     def _resolve(self, name: str, args: dict, state) -> str:
         emit = getattr(self._thread_context, "emit", None) or self._active_emit
         if emit is None:
-            return "no"
+            return "unanswered"
         import uuid
 
         from .engine import _summarize_args
-        from .permissions import describe_change, suggest_rule
+        from .tool_labels import permission_label
 
         prompt_id = str(uuid.uuid4())
-        with self._perm_cv:
-            self._perm_answers.pop(prompt_id, None)
-            self._perm_pending.add(prompt_id)
-            self._perm_id = prompt_id
         payload: dict[str, object] = {
             "id": prompt_id,
             "tool": name,
             "summary": _summarize_args(name, args),
         }
-        # Same patch the REPL shows before a y/n — plain text, since ANSI
-        # escapes would be rendered literally in the browser.
-        patch = describe_change(name, args, state, colorize=False)
-        if patch:
-            payload["diff"] = patch
-        # The narrow standing approval the terminal already offers. Without it
-        # the browser's only durable choice is "always allow this whole tool",
-        # which is exactly the coarse grant Phase 1d set out to replace.
-        rule = suggest_rule(name, args)
-        if rule:
-            payload["rule"] = rule
-            with self._perm_cv:
-                self._perm_rules[prompt_id] = (rule,)
-        # Say which confinement a shell command will actually run under —
-        # "approve this command" means something different with the sandbox off.
-        if name in ("run_bash", "bash_async") or (
-            name == "powershell" and _sandbox_backend(self.config) == "appcontainer"
-        ):
-            from . import sandbox as _sandbox
-
-            shell_cfg = self.config.get("shell") if isinstance(self.config, dict) else None
-            shell_cfg = shell_cfg if isinstance(shell_cfg, dict) else {}
-            if str(shell_cfg.get("sandbox", "auto")).lower() == "off":
-                payload["sandbox"] = "unconfined (shell.sandbox=off)"
-            else:
-                net = bool(args.get("network")) or (
-                    str(shell_cfg.get("network", "deny")).lower() == "allow"
-                )
-                payload["sandbox"] = _sandbox.describe(self.config) + (
-                    " · network allowed" if net else " · no network"
-                )
-            payload["network"] = bool(args.get("network"))
-        from .permissions import FETCH_TOOLS, NOVEL_FETCH_NOTE
-
-        if name in FETCH_TOOLS:
-            # It only reaches the prompt when the address is new (see
-            # permissions.fetch_is_novel), so say why it is being asked.
-            payload["note"] = NOVEL_FETCH_NOTE
         # A plain-words name for the prompt's heading ("Run a command"); `tool`
         # stays as it was, because the extension reads it.
-        from .tool_labels import permission_label
-
         payload["label"] = permission_label(name)
-        emit("permission", payload)
+        # Same patch the REPL shows before a y/n — plain text, since ANSI
+        # escapes would be rendered literally in the browser.
+        patch = permissions.describe_change(name, args, state, colorize=False)
+        if patch:
+            payload["diff"] = patch
+        else:
+            # All of it: the summary is one cut line, and for a dozen tools nothing at all.
+            payload["request"] = permissions.describe_request(name, args)
+        rule = ""
+        if permissions.asks_every_time(name, args, state):
+            # No "always" for a call that hands out permission itself; the gate
+            # would not honour one, so the page must not offer it.
+            payload["once"] = True
+            if name == "exit_plan_mode":
+                payload["plan"] = payload.pop("request", "")
+            else:
+                payload["note"] = permissions.EVERY_TIME_NOTE
+        else:
+            # The narrow standing approval the terminal already offers. Without it
+            # the browser's only durable choice is "always allow this whole tool",
+            # which is exactly the coarse grant Phase 1d set out to replace.
+            rule = permissions.suggest_rule(name, args, state.workspace)
+        if rule:
+            payload["rule"] = rule
+            payload["rule_label"] = permissions.rule_title(rule)
+        if name in permissions.SHELL_TOOLS:
+            payload["any_label"] = "any command"
+            payload.update(self._confinement(name, args))
+        if name in permissions.FETCH_TOOLS:
+            # It only reaches the prompt when the address is new (see
+            # permissions.fetch_is_novel), so say why it is being asked.
+            payload["note"] = permissions.NOVEL_FETCH_NOTE
+        with self._perm_cv:
+            self._perm_pending[prompt_id] = self._waiting_engine()
+            if rule:
+                self._perm_rules[prompt_id] = rule
         try:
-            with self._perm_cv:
-                deadline = time.monotonic() + 300
-                while prompt_id not in self._perm_answers:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return "no"
-                    self._perm_cv.wait(remaining)
-                return self._perm_answers.pop(prompt_id)
+            emit("permission", payload)
+            answer = self._await_answer(self._perm_cv, self._perm_answers, prompt_id, emit)
+            return answer or "unanswered"
         finally:
             with self._perm_cv:
-                if self._perm_id == prompt_id:
-                    self._perm_id = next(iter(self._perm_pending - {prompt_id}), None)
-                self._perm_pending.discard(prompt_id)
+                self._perm_pending.pop(prompt_id, None)
+                self._perm_answers.pop(prompt_id, None)
                 self._perm_rules.pop(prompt_id, None)
+
+    def _confinement(self, name: str, args: dict) -> dict[str, object]:
+        """What a shell command could reach if it is approved, for its prompt.
+
+        "Approve this command" means something different with the sandbox off."""
+        from . import sandbox as _sandbox
+
+        shell_cfg = self.config.get("shell") if isinstance(self.config, dict) else None
+        shell_cfg = shell_cfg if isinstance(shell_cfg, dict) else {}
+        backend = _sandbox.backend(self.config)
+        if name == "powershell" and backend != "appcontainer":
+            backend = "none"  # never wrapped elsewhere, see t_powershell
+        if backend == "none" or str(shell_cfg.get("sandbox", "auto")).lower() == "off":
+            # Without a sandbox there is nothing to say "no network" about: it
+            # used to say so anyway, next to "none".
+            return {
+                "sandbox": "Not confined: it can change any file you can",
+                "unconfined": True,
+            }
+        network = bool(args.get("network")) or (
+            str(shell_cfg.get("network", "deny")).lower() == "allow"
+        )
+        return {
+            "sandbox": "Can only change files in this folder" + ("" if network else ", no network"),
+            "network": bool(args.get("network")),
+        }
+
+    def _waiting_engine(self) -> Any:
+        """The engine whose turn is running on this thread."""
+        return getattr(self._thread_context, "engine", None) or self.engine
+
+    def _await_answer(
+        self, cv: threading.Condition, answers: dict[str, str], prompt_id: str, emit
+    ) -> str | None:
+        """Park the turn until its prompt is answered. None: nobody is going to.
+
+        As long as a page is showing the prompt there is no deadline. It used to
+        be five minutes, after which the call counted as "user denied" while the
+        card still offered to approve it: come back from lunch, press Approve,
+        and nothing ran. What does end the wait is the page going away, and only
+        writing to it finds that out, hence the ping. A caller that can't be
+        pinged keeps the five minutes, or a turn nobody watches would hold the
+        chat for good.
+        """
+        ping = getattr(emit, "ping", None)
+        deadline = time.monotonic() + 300
+        while True:
+            with cv:
+                if prompt_id not in answers:
+                    cv.wait(1.0)
+                if prompt_id in answers:
+                    return answers.pop(prompt_id)
+            if ping is None:
+                if time.monotonic() >= deadline:
+                    return None
+                continue
+            try:
+                ping()
+            except _ClientGone:
+                return None
+
+    def _drop_prompts(self, engine: object) -> None:
+        """Wake a stopped turn that is waiting on the person, unanswered."""
+        for cv, pending, answers in (
+            (self._perm_cv, self._perm_pending, self._perm_answers),
+            (self._ask_cv, self._ask_pending, self._ask_answers),
+        ):
+            with cv:
+                for prompt_id, owner in pending.items():
+                    if owner is engine:
+                        answers[prompt_id] = ""
+                cv.notify_all()
 
     def ask_user(self, question: str, options: list[str] | None = None) -> str:
         """Put a question to whoever is watching this turn and block until they answer.
@@ -960,74 +969,58 @@ class Gateway:
 
         choices = [str(o) for o in (options or []) if str(o).strip()]
         prompt_id = str(uuid.uuid4())
+        engine = self._waiting_engine()
         with self._ask_cv:
-            self._ask_answers.pop(prompt_id, None)
-            self._ask_pending.add(prompt_id)
-        emit("question", {"id": prompt_id, "question": question, "options": choices})
+            self._ask_pending[prompt_id] = engine
         try:
-            with self._ask_cv:
-                # The same five minutes a permission prompt gets. Past that the turn has to be
-                # able to continue rather than hold the lock forever.
-                deadline = time.monotonic() + 300
-                while prompt_id not in self._ask_answers:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return "ERROR: no answer — the question timed out."
-                    self._ask_cv.wait(remaining)
-                return self._ask_answers.pop(prompt_id)
+            emit("question", {"id": prompt_id, "question": question, "options": choices})
+            answer = self._await_answer(self._ask_cv, self._ask_answers, prompt_id, emit)
+            if answer:
+                return answer
+            if engine.stopping():
+                return "ERROR: not answered, because the reply was stopped."
+            return "ERROR: nobody answered the question."
         finally:
             with self._ask_cv:
-                self._ask_pending.discard(prompt_id)
+                self._ask_pending.pop(prompt_id, None)
+                self._ask_answers.pop(prompt_id, None)
 
-    def deliver_answer(self, answer: str, prompt_id: str | None = None) -> None:
-        """Record an answer for a pending question and wake the turn waiting on it."""
+    def deliver_answer(self, answer: str, prompt_id: str) -> bool:
+        """Hand an answer to the turn waiting on that question. False when none is.
+
+        A stale id is refused rather than applied to whatever is pending now: answering a
+        question that has already gone away must not silently answer the next one.
+        """
         with self._ask_cv:
-            if prompt_id is None:
-                prompt_id = next(iter(self._ask_pending), None)
-            # A stale id is ignored rather than applied to whatever is pending now: answering a
-            # question that has already timed out must not silently answer the next one.
-            if prompt_id is None or prompt_id not in self._ask_pending:
-                return
+            if prompt_id not in self._ask_pending:
+                return False
             self._ask_answers[prompt_id] = str(answer)
             self._ask_cv.notify_all()
+            return True
 
-    def deliver_permission(
-        self, answer: str, prompt_id: str | None = None, rule: str | None = None
-    ) -> None:
-        """Record an answer for a pending permission prompt.
-
-        When `prompt_id` is given it must match the prompt currently awaiting
-        an answer; a mismatched/stale id is ignored. When omitted (e.g. an
-        internal abort), the answer is applied to whatever prompt is active.
+    def deliver_permission(self, answer: str, prompt_id: str, rule: str | None = None) -> bool:
+        """Hand an answer to the turn waiting on that prompt. False when none is.
 
         `answer == "rule"` means "allow, and remember this narrow pattern" —
         the browser's equivalent of the terminal resolver's `rule` choice. The
-        rule is session-scoped; persisting it stays an explicit /rules call so
-        a single click can't silently edit config on disk.
+        gate files it with the chat the prompt belongs to (see can_use_tool);
+        it lasts until the app closes, and persisting it stays an explicit
+        /rules call so a single click can't silently edit config on disk.
         """
-        if answer == "rule" and rule:
-            rules = dict(getattr(self.agent.state, "permission_rules", None) or {})
-            allow = list(rules.get("allow") or [])
-            # Only accept a rule this prompt actually offered, so a crafted
-            # request can't inject an arbitrary standing approval.
-            if rule in self._perm_rules.get(prompt_id or "", ()):
-                if rule not in allow:
-                    allow.append(rule)
-                rules["allow"] = allow
-                self.agent.state.update(permission_rules=rules)
-            else:
-                _log.warning("ignoring permission rule that was not offered for this prompt")
-            answer = "yes"
-        answer = answer if answer in ("yes", "no", "always", "never") else "no"
         with self._perm_cv:
-            target = prompt_id or self._perm_id
-            if target is None:
-                return
-            if prompt_id is not None and prompt_id not in self._perm_pending:
+            if prompt_id not in self._perm_pending:
                 _log.warning("ignoring permission answer for stale/unknown prompt id")
-                return
-            self._perm_answers[target] = answer
+                return False
+            if answer == "rule" and rule != self._perm_rules.get(prompt_id):
+                # Only the rule this prompt offered, so a crafted request can't
+                # inject an arbitrary standing approval.
+                _log.warning("ignoring permission rule that was not offered for this prompt")
+                answer = "yes"
+            if answer not in ("yes", "no", "always", "rule", "never"):
+                answer = "no"
+            self._perm_answers[prompt_id] = answer
             self._perm_cv.notify_all()
+            return True
 
     @property
     def panels_enabled(self) -> bool:
@@ -1042,7 +1035,11 @@ class Gateway:
         return command_utils.boolean_value(gw_cfg.get("panels", True), True)
 
     def _composed_suffix(
-        self, *, system_prompt: str | None = None, panels: bool | None = None
+        self,
+        *,
+        system_prompt: str | None = None,
+        panels: bool | None = None,
+        engine=None,
     ) -> str:
         """Build the live gateway prompt without a per-turn device tail.
 
@@ -1058,12 +1055,14 @@ class Gateway:
         style = _RESPONSE_STYLE_PROMPTS.get(self._response_style)
         if style:
             parts.append(style)
-        if self.panels_enabled if panels is None else panels:
+        # A thousand tokens about panels are more than a small model has to spare for looks.
+        window = (engine or self.engine).context_window(ask=False)
+        if (self.panels_enabled if panels is None else panels) and not 0 < window < SMALL_WINDOW:
             parts.append(_HUD_INSTRUCTIONS)
         parts.append(personal_os.system_context())
         parts.append(inbox.system_context())
         parts.append(routines.system_context())
-        return "\n\n".join(parts)
+        return "\n\n".join(part for part in parts if part)
 
     @staticmethod
     def chat_config(session: dict | None) -> dict:
@@ -1121,9 +1120,13 @@ class Gateway:
         # produces charts for nobody.
         if panels is not None:
             state.update(panels_enabled=panels)
+        # Asks a model that is used for the first time how much it can read, before the prompt
+        # is written for it.
+        engine.context_window()
         engine.system_suffix = self._composed_suffix(
             system_prompt=profile["system_prompt"] or None,
             panels=panels,
+            engine=engine,
         )
         if profile["temperature"] is not None:
             engine.temperature = profile["temperature"]
@@ -1260,9 +1263,6 @@ class Gateway:
         if self._turn_lock.acquire(blocking=False):
             return True  # no turn running
         self._stop(self.engine)
-        # Unblock a pending permission wait too, or the lock acquisition
-        # below would time out against its 300s wait.
-        self.deliver_permission("no")
         got = self._turn_lock.acquire(timeout=timeout)
         if got:
             # We own the lock now, so the turn is finished; clear the flag so
@@ -1283,6 +1283,9 @@ class Gateway:
         call = self._calls.get(id(engine))
         if call is not None:
             call.hang_up()
+        # One that waits for the person has to be woken to see that. It was done for approvals
+        # only: with a question open, opening another chat hung for 15 seconds and then refused.
+        self._drop_prompts(engine)
 
     @contextlib.contextmanager
     def _stoppable(self, engine) -> Iterator[hang_up.Call]:
@@ -1353,7 +1356,8 @@ class Gateway:
     def render_messages(self, messages: list[dict]) -> list[dict]:
         """Turn stored messages into display items for the web UI."""
         out: list[dict] = []
-        visible_users = set(_visible_user_indices(messages))
+        visible_users = _visible_user_indices(messages)
+        summarised = summarised_turn(messages)
         for i, m in enumerate(messages):
             role = m.get("role")
             if role == "system":
@@ -1362,13 +1366,21 @@ class Gateway:
             if role == "user":
                 if i in visible_users:
                     out.append({"role": "user", "content": _display_user_content(m)})
+                    if summarised is not None and visible_users.index(i) == summarised:
+                        # The page draws a line above it: what comes before reaches the model
+                        # as a summary. On the message, so clients that don't know it lose
+                        # nothing.
+                        out[-1]["summary_above"] = True
+                    if "content" in (m.get("_sent") or {}):
+                        # Said when it was sent; the message is still only read in part.
+                        out[-1]["note"] = SENT_IN_PART
             elif role == "assistant":
-                tool_calls = m.get("tool_calls") or []
+                tool_calls = _calls_of(m)
                 tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]
                 thinking, content = reasoning.split(content, m.get("thinking") or "")
                 plan, _without_plan = _extract_plan(content)
-                cleaned = _clean(content)
-                if cleaned or tools or thinking or plan:
+                cleaned = _clean(str(m.get("_shown", content)))
+                if cleaned or tools or thinking or plan or m.get("ending"):
                     msg = {
                         "role": "assistant",
                         "content": cleaned,
@@ -1382,6 +1394,9 @@ class Gateway:
                         msg["plan"] = plan
                     if m.get("stats"):
                         msg["stats"] = m["stats"]
+                    if m.get("ending"):
+                        # Why it ends there: stopped, failed or cut off (see `engine.STOPPED`).
+                        msg["ending"] = m["ending"]
                     if tool_calls:
                         # Rich per-call info (args summary + outcome) so
                         # clients can re-render tool chips after a reload.
@@ -1970,6 +1985,7 @@ class Gateway:
             "user_name": self.agent.state.user_name or "",
             "stream": self.engine.stream,
             "yolo": self.agent.state.yolo,
+            "approvals": permissions.standing_answers(self.engine.state),
             "gateway_port": gateway_port,
             "gateway_auto_start": command_utils.boolean_value(gw_cfg.get("auto_start", True), True),
             "panels": self.panels_enabled,
@@ -2761,9 +2777,24 @@ class Gateway:
     def abort_generation(self) -> None:
         """Abort the current streaming generation."""
         self._stop(self.engine)
-        # A turn blocked in a permission wait holds the turn lock for up to
-        # 300s — answer "no" so it wakes up and winds down immediately.
-        self.deliver_permission("no")
+
+    def _ask_again(self, key: str) -> None:
+        """Take back an "always allow", or a saved rule (update_settings saves the config)."""
+        state = self.engine.state
+        if key in state.permissions:
+            state.update(permissions={k: v for k, v in state.permissions.items() if k != key})
+        saved = self.config.get("permissions")
+        if not isinstance(saved, dict):
+            return
+        rules = {
+            bucket: [rule for rule in entries if rule != key]
+            if isinstance(entries, list)
+            else entries
+            for bucket, entries in saved.items()
+        }
+        if rules != saved:
+            self.config["permissions"] = rules
+            state.update(permission_rules=json.loads(json.dumps(rules)))
 
     def update_settings(self, data: dict) -> dict:
         cfg = self.config
@@ -2810,6 +2841,8 @@ class Gateway:
             if enabled is not None:
                 self._apply_shared_runtime_setting("ollama.stream", enabled)
                 _config.set_value(cfg, "ollama.stream", self.engine.stream)
+        if "ask_again" in data:
+            self._ask_again(str(data["ask_again"]))
         if "yolo" in data:
             enabled = incoming_bool("yolo")
             if enabled is not None:
@@ -3525,14 +3558,18 @@ class Gateway:
             target_model = str(target.get("model") or self._model_spec)
             context_window = command_utils.context_window(self.config, model_spec=target_model)
             max_tokens = max(1, int(context_window * threshold_value))
-            before = count_messages(working, target_model)
-            report = auto_compact(
+            before = count_messages(normalize_messages_for_api(working), target_model)
+            report = manage_context(
                 working,
                 max_tokens=max_tokens,
                 keep_recent=6,
                 summarize_with_model=lambda older: self._summarize_compaction(older, target_model),
             )
-            after = count_messages(working, target_model) if report.triggered else before
+            after = (
+                count_messages(normalize_messages_for_api(working), target_model)
+                if report.triggered
+                else before
+            )
 
             if report.triggered:
                 persisted = [
@@ -3572,7 +3609,10 @@ class Gateway:
             if model_spec == self._model_spec
             else _build_client(self.config, provider)
         )
-        transcript = json.dumps(normalize_messages_for_api(older), ensure_ascii=False, default=str)
+        # Within the model's own window: sent whole, a chat too long to continue was also too
+        # long to sum up.
+        window = command_utils.context_window(self.config, model_spec=model_spec)
+        transcript = digest(older, max(500, window // 2))
         prompt = (
             "Create a compact but complete hidden context summary of the conversation below. "
             "Preserve requirements, decisions and rationale, changed files, exact identifiers, "
@@ -3753,7 +3793,7 @@ class Gateway:
                 return {"error": f"invalid message index {index}"}
             target = user_indices[index]
             # Truncate everything from this user message onward
-            self.engine.messages = self.engine.messages[:target]
+            self.engine.messages = chat_before(self.engine.messages, target)
             self._save_current()
             return self.current_chat()
         finally:
@@ -3789,10 +3829,8 @@ class Gateway:
         """One message and its reply, the same whichever way it was sent.
 
         *shown* is what the person typed; *message* can carry more, for the model. However this
-        ends, the message and what was written of the reply stay in the chat.
+        ends, the engine leaves the message and what was written of the reply in the chat.
         """
-        taken = completed = False
-        partial = _PartialReply()
         with self._stoppable(engine) as call:
             try:
                 if engine is self.engine:
@@ -3805,22 +3843,10 @@ class Gateway:
                     if nameless and not self._title_before_reply(
                         engine, session, shown, emit, call
                     ):
+                        engine.stopped_unanswered(message, shown)
                         return
                     for ev in engine.submit_message(message, display_prompt=shown):
-                        # The first event comes just before the message is in the chat.
-                        taken = taken or ev.kind != "user"
-                        if call.ended:
-                            # The engine clears its flag as it starts, which loses a Stop from
-                            # right before. And whatever it complains about now is only the
-                            # request we hung up on.
-                            engine._abort_turn = True
-                            if ev.kind in ("warn", "error", "assistant"):
-                                continue
-                        if ev.kind == "done":
-                            completed = True
-                        partial.note(ev)
                         emit(ev.kind, ev.data)
-                    taken = True
             except _ClientGone:
                 raise
             except Exception as e:
@@ -3829,25 +3855,7 @@ class Gateway:
                 # failure into an "error" event once hid a broken submit_message call
                 # signature behind a test that failed on a missing chat title instead.
                 _log.warning("gateway turn failed", exc_info=True)
-                emit("error", {"text": f"{type(e).__name__}: {e}"})
-            finally:
-                if not taken:
-                    self._keep_question(engine, message, shown)
-                if not completed:
-                    partial.keep(engine.messages)
-
-    @staticmethod
-    def _keep_question(engine, message: str, shown: str) -> None:
-        """Put the message in the chat when the turn ended before the engine did.
-
-        A Stop while the model is loading comes that early. What was typed is there after a reload
-        then, and can be edited and sent again like any other.
-        """
-        asked = process_user_input(message, engine.state.workspace, engine.state.home)
-        asked.pop("_attachment_count", None)
-        if str(asked.get("content") or "") != shown:
-            asked["_display_content"] = shown
-        engine.messages.append(asked)
+                emit("error", {"text": f"{type(e).__name__}: {e}", "code": "other"})
 
     def _session_actor(self, session_id: str) -> dict | None:
         """Build an isolated engine/runtime for a saved-session API actor."""
@@ -3905,7 +3913,7 @@ class Gateway:
             )
             engine.executor.widget_action = self.engine.executor.widget_action
             engine.executor.ask_user = self.ask_user
-            engine.system_suffix = self._composed_suffix()
+            engine.system_suffix = self._composed_suffix(engine=engine)
             engine.project_context = context
             engine.load_messages(data.get("messages", []))
             engine.session_id = session_id
@@ -3942,12 +3950,14 @@ class Gateway:
         engine = actor["engine"]
         data = actor["session"]
         self._thread_context.emit = emit
+        self._thread_context.engine = engine
         try:
             # A saved-session actor has its own engine and state, so its chat's profile and mode
             # apply here without touching the primary engine at all.
             self._answer(engine, data, message, message, emit, panels)
         finally:
             self._thread_context.emit = None
+            self._thread_context.engine = None
             data["model"] = actor["model_spec"]
             data["messages"] = [
                 item
@@ -4748,17 +4758,17 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/answer":
             b = self._body()
-            gw.deliver_answer(str(b.get("answer") or ""), str(b.get("id") or "") or None)
-            self._json({"ok": True})
+            self._answered(gw.deliver_answer(str(b.get("answer") or ""), str(b.get("id") or "")))
             return
         if path == "/api/permission":
             b = self._body()
-            gw.deliver_permission(
-                str(b.get("answer", "no")),
-                str(b["id"]) if b.get("id") else None,
-                str(b["rule"]) if b.get("rule") else None,
+            self._answered(
+                gw.deliver_permission(
+                    str(b.get("answer", "no")),
+                    str(b.get("id") or ""),
+                    str(b["rule"]) if b.get("rule") else None,
+                )
             )
-            self._json({"ok": True})
             return
         # Collama-compat session routes — same chats, different paths and
         # response shapes.
@@ -4987,6 +4997,14 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(b"not found", "text/plain", status=404)
 
+    def _answered(self, accepted: bool) -> None:
+        """Reply to an answered approval or question, honestly: a page that shows
+        "Approved" for a prompt nobody is waiting on any more is lying."""
+        if accepted:
+            self._json({"ok": True})
+        else:
+            self._json({"error": "This was no longer waiting for an answer."}, status=409)
+
     def _begin_sse(self):
         """Set up SSE response headers and return an emit callback."""
         self.send_response(200)
@@ -5003,6 +5021,15 @@ class _Handler(BaseHTTPRequestHandler):
             except OSError:
                 raise _ClientGone()
 
+        def ping() -> None:
+            # An SSE comment, which every client skips. See _await_answer.
+            try:
+                self.wfile.write(b": waiting\n\n")
+                self.wfile.flush()
+            except OSError:
+                raise _ClientGone()
+
+        emit.ping = ping  # type: ignore[attr-defined]
         return emit
 
     def _stream_chat(

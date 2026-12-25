@@ -423,9 +423,11 @@ function renderContextPanel(){
     +'<li><span class="ctx-dot" aria-hidden="true"></span><span>Free</span><span class="ctx-num">'+ctxTokens(Math.max(0,d.limit-d.used),d.limit)+'</span></li>';
   const fixed=(+parts.instructions||0)+(+parts.tools||0);
   // Shortening only touches the chat, so when the fixed part is the problem say that instead.
-  $('#ctxNote').textContent=fixed>=d.limit*0.5
+  $('#ctxNote').textContent=d.fewer_tools
+    ?'This model reads only '+ctxTokens(d.limit,d.limit)+' tokens at once, so Cagentic gives it fewer tools. '+(d.adjustable?'A longer context length or another model':'Another model')+' brings them back.'
+    :fixed>=d.limit*0.5
     ?'Instructions and tools fill most of this model\u2019s context before you type. '+(d.adjustable?'A longer context or fewer tools':'Turning off tools you don\u2019t need')+' leaves more room for the chat.'
-    :d.shorten_at?'Cagentic condenses older messages when this reaches about '+ctxPercent(d.shorten_at,d.limit)+'.':'Cagentic condenses older messages when the chat gets long.';
+    :(d.shorten_at?'At about '+ctxPercent(d.shorten_at,d.limit):'When the chat gets long')+', the model gets a summary of the oldest messages. You still see all of them.';
   $('#ctxLength').hidden=!d.adjustable;
 }
 // Asks for the meter of the open chat: after a reply, on opening a chat, and after anything
@@ -1930,19 +1932,15 @@ function truncateAfter(row, includeSelf){
   _userMsgIdx=thread.querySelectorAll('.msg-row.user').length;
 }
 
-// reconcileCurrent() re-renders the chat from the saved session, which wipes the
-// error note the stream already showed. Carry the reason into the note it adds, or
-// a model that fails to load (Mac, Dec 2026) reads only as "could not be completed".
-function withReason(summary,reason){
-  const why=String(reason||'').trim();
-  return why?summary+' '+why:summary+' The conversation was restored to the gateway state.';
-}
+// Draws the chat again from what is saved, where a failed reply says why it failed. `message` is
+// for what the chat doesn't know, such as a message that was never accepted.
 async function reconcileCurrent(message){
   try{
     const b=await api('/api/bootstrap'), current=requireCurrent(b);
     state.chats=b.chats||[]; state.projects=b.projects||[];
     clearViewport(); setCurrent(current); renderSessions(); setConnectionState('online');
-    if(message) addNote(message,true);
+    const last=(current.messages||[]).at(-1);
+    if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
     return true;
   }catch(e){
     setConnectionState('offline'); setBootReady(false);
@@ -1969,12 +1967,12 @@ async function streamEdit(idx,text){
     const outcome=await readSSE(response,handle);
     clearThinking();
     if(state.busy) finishTurn(!outcome.hadError,!outcome.hadError);
-    if(outcome.hadError) await reconcileCurrent(withReason('The edited turn could not be completed.',outcome.errorText));
+    if(outcome.hadError) await reconcileCurrent(outcome.errorText);
   }catch(e){
     if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false,false); return; }
     setConnectionState('offline'); clearThinking();
     if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The edit was interrupted. The conversation was restored to the gateway state.');
+    await reconcileCurrent('The window lost touch with Cagentic, so this reply was stopped.');
   }
 }
 
@@ -2184,23 +2182,28 @@ function toast(text,isErr,action){
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
 }
-function addCompactMark(d){
-  const n=document.createElement('div'); n.className='compact-mark'; n.setAttribute('role','status');
-  const freed=(+d.before||0)-(+d.after||0);
-  n.textContent='Older messages condensed'+(freed>0?', '+fmtTokens(freed)+' tokens freed':'');
-  getThread().appendChild(n); scrollDown();
+// Where the model's own view of a long chat begins, above *row*. It said "Older messages condensed,
+// 35 tokens freed" over reply after reply, which told nobody what had happened to their chat.
+// There is one line at most, in the same place live and after a reload, and nothing is removed.
+function markSummary(row){
+  getThread().querySelectorAll('.compact-mark').forEach(n=>n.remove());
+  if(!row||!row.previousElementSibling) return;
+  const n=document.createElement('div'); n.className='compact-mark'; n.setAttribute('role','note');
+  n.textContent='The model gets a summary of the messages above';
+  n.title='This chat is longer than the model can read at once. You still have every message.';
+  row.before(n);
 }
 // A line about the chat itself. `how` is true for a problem, or {bad, actions:[{label, run}]}:
 // a problem with a known way out carries the button for it, so nobody has to go looking.
 function addNote(text, how){
-  const {bad=false,actions=[]}=how&&typeof how==='object'?how:{bad:!!how};
+  const {bad=false,actions=[],once=false}=how&&typeof how==='object'?how:{bad:!!how};
   text=String(text||'').trim();
   // Engine notes are written lowercase for the terminal ("the 54 enabled
   // tools take…"); in the chat they read as sentences.
   if(text) text=text.charAt(0).toUpperCase()+text.slice(1);
   // The context-size warning arrived on every turn, so a chat grew one
-  // identical paragraph per message. Say a note once per chat.
-  if(!bad&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
+  // identical paragraph per message. Those are said once per chat.
+  if(once&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
   const n=document.createElement('div'); n.className='note-row'+(bad?' err':'');
   n.setAttribute('role',bad?'alert':'status');
   const p=document.createElement('div'); p.className='note-text'; p.textContent=text; n.append(p);
@@ -2217,6 +2220,10 @@ function addNote(text, how){
   getThread().appendChild(n); scrollDown();
   return n;
 }
+// Why a reply ends where it does: stopped, failed or cut off. Saved with the chat (`ending`), so
+// this line is the same live and after coming back to it, where the reason used to be gone and
+// only the question was left. A failure's `code` says which way out to offer beside it.
+function addEnding(e){ return e&&e.text?addNote(e.text,{bad:e.how==='failed'}):null; }
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
   box.setAttribute('role','group'); box.setAttribute('aria-label','Approval needed');
@@ -2224,7 +2231,7 @@ function showPermission(d){
   // know it. The id alone meant nothing to anyone who had not read the source.
   const what=d.label||('Use '+String(d.tool||'a tool').replace(/_/g,' '));
   box.innerHTML='<div class="pq"><span class="pq-kicker">Approval needed</span><strong class="pq-what">'+esc(what)+'</strong>'+
-    (d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
+    (d.summary&&!d.request?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
   // Show the patch before the buttons — approving a file change you can't see
   // is exactly what this preview exists to prevent.
   if(d.diff){
@@ -2238,12 +2245,21 @@ function showPermission(d){
       span.textContent=line+'\n'; pre.appendChild(span);
     });
     box.appendChild(pre);
+  } else if(d.plan){
+    // Drawn like a reply: it is one, and the raw version was a wall of ** and ##.
+    const plan=document.createElement('div'); plan.className='perm-plan msg-body'; plan.tabIndex=0;
+    plan.innerHTML=md(d.plan); box.appendChild(plan);
+  } else if(d.request){
+    // The whole of it. The summary is one cut line, and the end of a long command
+    // is exactly the part that matters.
+    const pre=document.createElement('pre'); pre.className='perm-diff perm-req';
+    pre.textContent=d.request; pre.tabIndex=0; box.appendChild(pre);
   }
-  // What the user needs to know before deciding, not after: which sandbox a
-  // command will run under, and whether it asked for network access.
+  // What the user needs to know before deciding, not after: what a command can
+  // reach, and whether it asked for the network.
   const facts=[];
-  if(d.sandbox) facts.push({text:d.sandbox, warn:/unconfined/.test(d.sandbox)});
-  if(d.network) facts.push({text:'requests network access', warn:true});
+  if(d.sandbox) facts.push({text:d.sandbox, warn:!!d.unconfined});
+  if(d.network) facts.push({text:'Asks for the network', warn:true});
   if(d.note) facts.push({text:d.note, warn:true});
   if(facts.length){
     const row=document.createElement('div'); row.className='perm-facts';
@@ -2255,25 +2271,42 @@ function showPermission(d){
     box.appendChild(row);
   }
   const btns=document.createElement('div'); btns.className='perm-btns';
-  const answer=(a,past,rule)=>{
-    const denied=a==='no';
+  const summary=d.plan?'':d.summary||String(d.request||'').split('\n')[0].slice(0,120);
+  const decide=(past,denied)=>{
     box.classList.add('decided');
-    box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'</div>'+
+    box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(summary?'<span class="pq-sum">'+esc(summary)+'</span>':'')+'</div>'+
       '<div class="perm-decided'+(denied?' denied':'')+'"><svg class="ico sm" aria-hidden="true"><use href="#'+(denied?'i-close':'i-check')+'"/></svg>'+esc(past)+'</div>';
+  };
+  const answer=(a,past,rule)=>{
+    decide(past,a==='no');
     // The buttons that had focus are gone; go back to the composer, not <body>.
     if(!_visibleDialog()) input.focus();
-    fetch('/api/permission',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})});
+    // "Approved" is only true once Cagentic has taken the answer.
+    postAnswer('/api/permission',rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})
+      .then(taken=>{ if(!taken&&a!=='no') decide('Too late: this was no longer waiting, so nothing ran',true); });
+    if(a!=='always'&&a!=='rule') return;
+    // The way back, where it was given. Settings > Tools lists it too.
+    const undo=document.createElement('button'); undo.type='button'; undo.className='perm-undo'; undo.textContent='Undo';
+    undo.onclick=async()=>{
+      try{ await api('/api/settings',{ask_again:rule||d.tool}); decide('Approved once. You will be asked next time'); }
+      catch(e){ toast(e.message||'That could not be undone. Try again.',true); }
+    };
+    box.querySelector('.perm-decided').append(undo);
   };
   const choices=[['yes','Approve','Approved',null]];
   // Offer the narrow standing grant ahead of the blanket one — "always allow
   // git status" is a far smaller decision than "always allow every command".
-  if(d.rule) choices.push(['rule','Always allow '+d.rule,'Always allowed: '+d.rule,d.rule]);
-  choices.push(['always','Always allow this tool','Always allowed',null]);
-  choices.push(['no','Deny','Denied',null]);
+  // Both end when Cagentic closes, and say so.
+  if(d.rule){
+    const covers=d.rule_label||d.rule;
+    choices.push(['rule','Always allow '+covers,'Approved. Won’t ask again for '+covers+' until you close Cagentic',d.rule]);
+  }
+  if(!d.once) choices.push(['always','Always allow '+(d.any_label||'this tool'),'Approved. Won’t ask again for '+(d.any_label||'this tool')+' until you close Cagentic',null]);
+  choices.push(d.plan?['no','Keep planning','Not approved',null]:['no','Deny','Denied',null]);
   choices.forEach(([a,l,p,rule])=>{
     const b=document.createElement('button'); b.type='button';
     b.className=a==='rule'?'rule':a; b.textContent=l;
+    if(a==='rule'||a==='always') b.title='Until you close Cagentic';
     if(a==='yes') b.innerHTML=esc(l)+'<kbd>Enter</kbd>';
     if(a==='no') b.innerHTML=esc(l)+'<kbd>Esc</kbd>';
     b.onclick=()=>answer(a,p,rule); btns.appendChild(b);
@@ -2281,13 +2314,21 @@ function showPermission(d){
   // Esc denies while focus is inside the prompt. Scoped to the box, and stopped
   // here, so it is not also read as "stop the reply".
   box.addEventListener('keydown',e=>{
-    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); answer('no','Denied',null); }
+    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); btns.querySelector('.no').click(); }
   });
   box.appendChild(btns); getThread().appendChild(box); scrollDown(true);
   // The turn is parked on this answer, so the answer gets the keyboard: Enter
   // approves at once. It used to need the mouse or a long Shift+Tab. Not while a
   // dialog is open, and not if the user is mid-sentence in the composer.
   if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) btns.querySelector('.yes').focus({preventScroll:true});
+}
+
+// Whether the turn that asked was still waiting for this answer.
+async function postAnswer(url,body){
+  try{
+    const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    return r.ok;
+  }catch(e){ return false; }
 }
 
 // The model asking *us* something. Distinct from an approval: it wants information, not
@@ -2299,12 +2340,16 @@ function showQuestion(d){
   box.setAttribute('role','group'); box.setAttribute('aria-label','Question');
   box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>';
 
-  const send=(text)=>{
+  const settle=(text,failed)=>{
     box.classList.add('decided');
     box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>'
-      +'<div class="perm-decided">'+esc(text)+'</div>';
-    fetch('/api/answer',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({id:d.id,answer:text})});
+      +'<div class="perm-decided'+(failed?' denied':'')+'">'+esc(text)+'</div>';
+  };
+  const send=(text)=>{
+    settle(text);
+    if(!_visibleDialog()) input.focus();
+    postAnswer('/api/answer',{id:d.id,answer:text})
+      .then(taken=>{ if(!taken) settle('Too late: this was no longer waiting for an answer',true); });
   };
 
   const options=Array.isArray(d.options)?d.options.filter(Boolean):[];
@@ -2319,7 +2364,7 @@ function showQuestion(d){
   }
 
   // Always offer free text, even with options: a list the model wrote may not contain the
-  // answer, and being unable to say so would park the turn for five minutes.
+  // answer, and the turn is parked until there is one.
   const row=document.createElement('div'); row.className='ask-row';
   const field=document.createElement('input');
   field.type='text'; field.className='ask-input';
@@ -2333,7 +2378,9 @@ function showQuestion(d){
   row.appendChild(field); row.appendChild(go); box.appendChild(row);
 
   getThread().appendChild(box); scrollDown(true);
-  field.focus();
+  // Not while the person is typing something else: the rest of that sentence landed in
+  // here, and their Enter sent it as the answer.
+  if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) field.focus({preventScroll:true});
 }
 
 // ---- SSE STREAM READER (shared) -------------------------------------------
@@ -2462,18 +2509,29 @@ function flushLiveBody(){
   if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
   paintLiveBody(true);
 }
-function settleLiveBody(discard=false){
+function settleLiveBody(){
   finishThinking();
   if(!live.body) return;
-  if(discard){
-    if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
-    _liveRenderFrame=0;
-    live.body.closest('.msg-row.assistant')?.remove();
-  } else {
-    flushLiveBody(); stashLiveRaw();
-    live.body.classList.remove('cursor');
-  }
+  flushLiveBody(); stashLiveRaw();
+  live.body.classList.remove('cursor');
   live.body=null; live.raw='';
+}
+function dropLiveBody(){
+  if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
+  _liveRenderFrame=0;
+  if(live.body) live.body.remove();
+  live.body=null; live.raw='';
+}
+// The model is asked again from the start of this step. What the failed try had shown goes; the
+// steps before it stay. Every warning used to do this, and took the whole reply with it, the
+// tools it had used and all.
+function restartLiveStep(){
+  finishThinking(); dropLiveBody();
+  const row=live.row, box=row&&row.querySelector('.think-box'), before=live.thought;
+  if(box&&before&&before.length){ box._text.data=box._text.data.slice(0,before.length); box._ms=before.ms; labelThinkBox(box); }
+  else if(box) box.remove();
+  if(row&&!row.querySelector('.think-box,.tool-row,.msg-body[data-settled]')){ row.remove(); live.row=null; }
+  if(!live.thinking) showThinking(!!live.row);
 }
 // ---- WAITING FOR THE MODEL ----------------------------------------------------
 // The wait before a local model's first word is mostly not thinking: a 21 GB model takes a minute
@@ -2583,6 +2641,7 @@ function handle(ev){
   // Every step of a turn starts with one. After a tool has run, a local model reads the result for
   // seconds or minutes, and the screen showed nothing at all.
   if(k==='context'&&state.busy&&!live.thinking&&live.row) showThinking(true);
+  if(k==='context'){ const box=live.row&&live.row.querySelector('.think-box'); live.thought=box?{length:box._text.length,ms:box._ms}:null; }
   if(k!=='thinking'&&k!=='context'&&k!=='chat_titled') finishThinking();
   if(k==='delta'){
     if(!live.body) ensureLiveBody();
@@ -2590,9 +2649,13 @@ function handle(ev){
     live.raw+=d.text||'';
     live.tokensOut+=Math.round((d.text||'').length/4);
     scheduleLiveBody();
-  } else if(k==='assistant'){
+  } else if(k==='assistant'||k==='narration'){
+    // `narration` is what a model says before it uses a tool when replies aren't streamed. It was
+    // left out here, and there after a reload.
     const txt=(d.text||'');
     if(!live.body&&stripHud(txt)){ensureLiveBody();live.body.innerHTML=md(stripHud(txt));live.raw=txt;live.row.classList.remove('tool-only');}
+    // Nothing left of it: the text was a tool call the model wrote out.
+    else if(live.body&&!stripHud(txt)) dropLiveBody();
     else if(live.body){ live.raw=txt; flushLiveBody(); }
     if(live.body) live.body.classList.remove('cursor');
     renderPanels(txt);
@@ -2600,7 +2663,9 @@ function handle(ev){
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
-    addPlanBlock(d.steps||[]); settleLiveSegment();
+    // Above the reply it belongs to, where it also is when the chat is opened again. The reply
+    // goes on in the same place: cut in two here, its text appeared twice.
+    const box=addPlanBlock(d.steps||[]); if(box&&live.row) live.row.before(box);
   } else if(k==='tool_call'){
     // The engine sends the plain-words label with every call. Dropping it here showed
     // "read_file" while a reply streamed, and "Read a file" only after a reload.
@@ -2623,21 +2688,18 @@ function handle(ev){
     live.tokensIn=+d.used||0;
     showContextMeter(d);
   } else if(k==='compact'){
-    // Dropping old reasoning and joining two unanswered messages lose nothing of the chat, and said
-    // "Older messages condensed" on the third message of a new one.
-    if(d.strategy==='snipCompact'||d.strategy==='contextCollapse') return;
-    // One quiet line where it happened. The terminal's "compacting context (~96,412 \u2192
-    // \u226496,000 tokens)\u2026" used to be printed into the chat, and what it freed never was.
-    settleLiveBody(false); addCompactMark(d); keepThinkingLast();
+    // `turn` counts the person's messages; null means the model reads the whole chat again.
+    markSummary(d.turn==null?null:getThread().querySelector('.msg-row.user[data-idx="'+(+d.turn)+'"]'));
   } else if(k==='info'){
-    if(d.topic==='compact') return;
-    addNote(d.text,false); settleLiveBody(false); keepThinkingLast();
-  } else if(k==='warn'){ settleLiveBody(true); addNote(d.text,false); keepThinkingLast();
-  } else if(k==='error'){ settleLiveBody(false); addNote(d.text||'Something went wrong. Try again.',true);
+    addNote(d.text,{once:true}); settleLiveBody(); keepThinkingLast();
+  } else if(k==='warn'){
+    if(d.restart) restartLiveStep();
+    addNote(d.text,{once:true}); keepThinkingLast();
+  } else if(k==='error'){ settleLiveBody(); addEnding({how:'failed',text:d.text||'Something went wrong. Try again.',code:d.code});
   } else if(k==='widget'){
     // show_widget SSE event — render a dedicated specialty card in the output
     // workspace, using the same renderer as fenced visual-output directives.
-    live.body=null;
+    settleLiveSegment();
     renderWidget(d);
   } else if(k==='chat_titled'){
     // A new chat is named before its first reply, so it joins the sidebar now
@@ -2652,6 +2714,7 @@ function handle(ev){
     // per-turn cost while silently growing every turn.
     const stats=statsRow(d.stats||{...(d.turn_usage||{}),cost:d.cost});
     if(stats) placeStats(live.row,stats);
+    addEnding(d.ending);
     live.turnStart=null;
   }
   scrollDown();
@@ -3245,6 +3308,8 @@ function setCurrent(cur){
     if(m.role==='user'){
       if(pendingTools.length||pendingThinks.length){ const toolsRow=withThinks(addAssistant('',pendingTools)); toolsRow.style.setProperty('--i',Math.min(idx++,5)); pendingTools=[]; }
       row=addUser(m.content); idx++;
+      if(m.summary_above) markSummary(row);
+      if(m.note) addNote(m.note,false);
     }
     else {
       pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim())); pendingMs+=m.thinking_ms||0;
@@ -3260,6 +3325,10 @@ function setCurrent(cur){
         const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(row,stats);
       }
       else pendingTools.push(...tools);
+      if(m.ending){
+        if(pendingTools.length||pendingThinks.length){ row=withThinks(addAssistant('',pendingTools)); pendingTools=[]; idx++; }
+        addEnding(m.ending);
+      }
     }
     if(row) row.style.setProperty('--i',Math.min(idx-1,5));
   });
@@ -4128,8 +4197,8 @@ async function abortGeneration({announce=true,refresh=true}={}){
   if(_abortCtrl) try{ _abortCtrl.abort(); }catch(e){}
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
-  clearThinking(); settleLiveBody(false);
-  if(announce) addNote('Stopped.',false); finishTurn(false,refresh);
+  clearThinking(); settleLiveBody();
+  if(announce) addEnding({how:'stopped',text:'This reply was stopped.'}); finishTurn(false,refresh);
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
@@ -4200,15 +4269,15 @@ async function send(text,presentation={}){
       const rejected=/still working|session is busy|busy or unavailable/i.test(outcome.errorText||'');
       if(rejected){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
       if(state.busy) finishTurn(false,false);
-      await reconcileCurrent(rejected?'Your message was not sent because the previous response was still finishing. Your draft was restored.':withReason('The response could not be completed.',outcome.errorText));
+      await reconcileCurrent(rejected?'Your message was not sent because the previous response was still finishing. Your draft was restored.':outcome.errorText);
       return;
     }
     if(state.busy) finishTurn(true);
   }catch(e){
     if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false); return; }
-    setConnectionState('offline'); settleLiveBody(false); clearThinking();
+    setConnectionState('offline'); settleLiveBody(); clearThinking();
     if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The response was interrupted. The conversation was restored to the gateway state.');
+    await reconcileCurrent('The window lost touch with Cagentic, so this reply was stopped.');
   }
 }
 
@@ -4680,6 +4749,24 @@ async function saveSetting(patch){
     return false;
   }
 }
+// What "always allow" has let through, with the way back. It was nowhere to be seen, and
+// a click too many could only be undone by restarting the app.
+function stFillApprovals(list){
+  const box=$('#stApprovals'); if(!box) return;
+  box.hidden=!list.length; box.replaceChildren();
+  list.forEach(a=>{
+    const row=document.createElement('div'); row.className='st-row';
+    const label=document.createElement('div'); label.className='st-label';
+    const what=document.createElement('label'); what.textContent=(a.allowed?'Runs without asking: ':'Never runs: ');
+    const code=document.createElement('code'); code.textContent=a.text; what.append(code);
+    const when=document.createElement('small'); when.textContent=a.saved?'A saved rule.':'Until you close Cagentic.';
+    label.append(what,when);
+    const b=document.createElement('button'); b.type='button'; b.className='btn-ghost'; b.textContent=a.saved?'Remove':'Ask again';
+    b.setAttribute('aria-label',b.textContent+': '+a.text);
+    b.onclick=async()=>{ if(await saveSetting({ask_again:a.key})) stFillApprovals(state.settings.approvals||[]); };
+    row.append(label,b); box.append(row);
+  });
+}
 function stAfterSave(){
   const s=state.settings;
   state.userName=s.user_name||'';
@@ -4705,6 +4792,7 @@ function stFill(){
   stFillModels();
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
   check('setStream',s.stream); check('setYolo',s.yolo);
+  stFillApprovals(s.approvals||[]);
   check('setPanels',s.panels!==false);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);

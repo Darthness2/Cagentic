@@ -435,7 +435,7 @@ def sync_due_email() -> list[dict]:
 def system_context(limit: int = 12) -> str:
     items = list_items(limit=limit)
     if not items:
-        return "=== UNIFIED INBOX ===\nNo active inbox items."
+        return ""
     lines = ["=== UNIFIED INBOX ===", f"{unread_count()} unread items:"]
     for item in items:
         lines.append(

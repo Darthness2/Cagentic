@@ -16,7 +16,7 @@ import pytest
 from cagentic import gateway as gateway_module
 from cagentic import projects, sessions, tool_labels
 from cagentic.agent import Agent
-from cagentic.engine import Message
+from cagentic.engine import STOPPED
 from cagentic.gateway import GATEWAY_COMMANDS, Gateway
 from cagentic.ollama_client import OllamaClient
 
@@ -125,17 +125,25 @@ def test_new_project_from_add_to_project_files_the_chat() -> None:
 # -- stopping a reply ---------------------------------------------------------
 
 
-def test_a_stopped_reply_is_kept(gw, monkeypatch) -> None:
+def _streams(gw, *pieces: tuple[str, str]) -> None:
+    """Make the chat's model say *pieces*, and then go on for ever."""
+
+    class StreamingClient:
+        def chat_stream_assembled(self, model=None, messages=(), **_k):
+            yield from pieces
+            while True:
+                yield ("delta", "")
+
+    gw.agent.client = gw.engine.client = StreamingClient()
+    gw.engine.stream = True
+    gw.engine.learning = False
+
+
+def test_a_stopped_reply_is_kept(gw) -> None:
     # The engine records a reply only when its stream completes. Stop used to leave the
     # user's message with nothing after it: the half-written answer was gone on reload and
     # the next message was merged into the first by context collapse.
-    def fake_submit(message, display_prompt=None):
-        gw.engine.messages.append({"role": "user", "content": message})
-        yield Message("delta", {"text": "Half an "})
-        yield Message("delta", {"text": "answer"})
-        yield Message("delta", {"text": " that is never sent"})
-
-    monkeypatch.setattr(gw.engine, "submit_message", fake_submit)
+    _streams(gw, ("delta", "Half an "), ("delta", "answer"), ("delta", " that is never sent"))
     seen: list[str] = []
 
     def emit(kind: str, data: dict) -> None:
@@ -147,12 +155,9 @@ def test_a_stopped_reply_is_kept(gw, monkeypatch) -> None:
     with pytest.raises(gateway_module._ClientGone):
         gw.run_turn("write something long", emit)
 
-    assert gw.engine.messages[-1] == {
-        "role": "assistant",
-        "content": "Half an answer that is never sent",
-    }
-    stored = sessions.load(gw.session["id"]) or {}
-    assert stored["messages"][-1]["role"] == "assistant"
+    kept = {"role": "assistant", "content": "Half an answer that is never sent", "ending": STOPPED}
+    assert gw.engine.messages[-1] == kept
+    assert (sessions.load(gw.session["id"]) or {})["messages"][-1] == kept
 
 
 def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
@@ -184,43 +189,33 @@ def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
 
     assert len(seen) == 3
     assert closed == [True]
-    assert gw.engine.messages[-1] == {"role": "assistant", "content": "word0 word1 word2"}
-
-
-def test_a_stop_between_a_tool_call_and_its_result_is_left_alone(gw) -> None:
-    # Every tool call needs exactly one result; appending prose after an unanswered call
-    # would break that pairing, so only a turn still ending on the user's message is touched.
-    gw.engine.messages.extend(
-        [
-            {"role": "user", "content": "run it"},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
-        ]
-    )
-    before = list(gw.engine.messages)
-    partial = gateway_module._PartialReply()
-    partial.note(Message("delta", {"text": "partial text"}))
-    partial.keep(gw.engine.messages)
-    assert gw.engine.messages == before
-    gw.engine.messages[:] = [{"role": "user", "content": "hi"}]
-    blank = gateway_module._PartialReply()
-    blank.note(Message("delta", {"text": "   "}))
-    blank.keep(gw.engine.messages)
-    assert len(gw.engine.messages) == 1
+    assert gw.engine.messages[-1] == {
+        "role": "assistant",
+        "content": "word0 word1 word2",
+        "ending": {"how": "stopped", "text": "This reply was stopped."},
+    }
 
 
 def test_a_reply_stopped_while_the_model_was_thinking_keeps_the_thoughts(gw) -> None:
-    gw.engine.messages.append({"role": "user", "content": "hi"})
-    partial = gateway_module._PartialReply()
-    partial.note(Message("context", {}))
-    partial.note(Message("thinking", {"text": "Let me ", "delta": True}))
-    partial.note(Message("thinking", {"text": "see", "delta": True}))
-    partial.keep(gw.engine.messages)
+    _streams(gw, ("thinking", "Let me "), ("thinking", "see"))
+    seen: list[str] = []
+
+    def emit(kind: str, data: dict) -> None:
+        if kind == "thinking":
+            seen.append(data["text"])
+            if len(seen) == 2:
+                gw.engine._abort_turn = True
+
+    gw.run_turn("hi", emit)
     saved = gw.engine.messages[-1]
     assert (saved["role"], saved["content"], saved["thinking"]) == ("assistant", "", "Let me see")
 
 
 def test_stop_settles_the_live_reply_and_escape_closes_dialogs_first() -> None:
-    assert "settleLiveBody(false);" in _function("abortGeneration")
+    stop = _function("abortGeneration")
+    assert "settleLiveBody();" in stop
+    # The line is the one that is saved, so it reads the same after a reload.
+    assert STOPPED["text"] in stop
     keys = _JS[_JS.index("if(e.key==='Escape'){") :]
     keys = keys[: keys.index("// ---- SETTINGS")]
     # Stop is the last resort, after every dialog and menu has had its turn.

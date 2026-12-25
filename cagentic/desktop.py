@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode
 
-from . import __version__, config, desktop_background, updater
+from . import __version__, config, desktop_background, processes, updater
 
 _log = logging.getLogger("cagentic.desktop")
 
@@ -1216,6 +1216,7 @@ def self_test() -> int:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     log_path = setup_logging()
+    processes.hide_consoles()
     if "--self-test" in args:
         return self_test()
     debug = "--debug" in args

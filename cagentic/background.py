@@ -13,14 +13,17 @@ Two kinds of background work:
 
 from __future__ import annotations
 
+import atexit
 import logging
 import subprocess
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from . import processes
 from .tasks import TaskGraph, TaskKind, new_id
 
 logger = logging.getLogger(__name__)
@@ -30,13 +33,30 @@ logger = logging.getLogger(__name__)
 MAX_INFLIGHT = 8
 
 
+# Daemon threads die with Cagentic, the servers they started don't: the dev server from
+# this morning still held its port in the next session.
+_EXECUTORS: "weakref.WeakSet[BackgroundExecutor]" = weakref.WeakSet()
+
+
+@atexit.register
+def _close_all() -> None:
+    for executor in list(_EXECUTORS):
+        executor.close()
+
+
 @dataclass
 class BackgroundJob:
     id: str
     kind: str  # "bash" | "dream"
     label: str  # the cmd / prompt
-    status: str = "running"  # running | done | failed
+    status: str = "running"  # running | done | failed | cancelled
     result: str = ""
+    # The chat that started it. The app keeps one executor for all its chats, and a
+    # job that finished after a switch was reported to the chat that was open then.
+    chat: str = ""
+    # The running process, for what it has printed so far and to end it.
+    command: processes.Command | None = None
+    stopping: bool = False
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
     # The concrete TaskGraph task id this job maps to (if any). Matching the
@@ -55,6 +75,7 @@ class BackgroundExecutor:
         # Bound concurrency; acquired before starting a worker, released in
         # the runners' finally block.
         self._slots = threading.BoundedSemaphore(MAX_INFLIGHT)
+        _EXECUTORS.add(self)
 
     # -- internal helpers -----------------------------------------------
 
@@ -71,10 +92,11 @@ class BackgroundExecutor:
         command: str,
         cwd: Path,
         *,
-        timeout: int = 600,
+        timeout: float = float("inf"),
         sandbox: bool = True,
         network: bool = False,
         config: object = None,
+        chat: str = "",
     ) -> str:
         if not self._slots.acquire(blocking=False):
             raise RuntimeError(
@@ -82,7 +104,7 @@ class BackgroundExecutor:
             )
         self._reap_threads()
         job_id = new_id(TaskKind.BASH)
-        job = BackgroundJob(id=job_id, kind="bash", label=command)
+        job = BackgroundJob(id=job_id, kind="bash", label=command, chat=chat)
         try:
             if self.tasks is not None:
                 task = self.tasks.create(
@@ -97,7 +119,7 @@ class BackgroundExecutor:
                 self._jobs[job_id] = job
             t = threading.Thread(
                 target=self._run_bash,
-                args=(job_id, command, cwd, timeout, sandbox, network, config),
+                args=(job, command, cwd, timeout, sandbox, network, config),
                 daemon=True,
             )
             t.start()
@@ -113,7 +135,7 @@ class BackgroundExecutor:
             self._threads.append(t)
         return job_id
 
-    def submit_dream(self, prompt: str, run: Callable[[str], str]) -> str:
+    def submit_dream(self, prompt: str, run: Callable[[str], str], chat: str = "") -> str:
         """Run an arbitrary callable in the background. `run(prompt)` should
         return the final text. Used by the agent_call tool's async variant."""
         if not self._slots.acquire(blocking=False):
@@ -122,7 +144,7 @@ class BackgroundExecutor:
             )
         self._reap_threads()
         job_id = new_id(TaskKind.DREAM)
-        job = BackgroundJob(id=job_id, kind="dream", label=prompt[:120])
+        job = BackgroundJob(id=job_id, kind="dream", label=prompt[:120], chat=chat)
         try:
             with self._lock:
                 self._jobs[job_id] = job
@@ -149,19 +171,46 @@ class BackgroundExecutor:
         with self._lock:
             return sorted(self._jobs.values(), key=lambda j: j.started_at)
 
-    def wait(self, job_id: str, timeout: float = 60.0) -> Optional[BackgroundJob]:
+    def wait(
+        self, job_id: str, timeout: float = 60.0, stop: Callable[[], bool] | None = None
+    ) -> Optional[BackgroundJob]:
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not (stop is not None and stop()):
             j = self.status(job_id)
-            if j and j.status != "running":
+            if j is None or j.status != "running":
                 return j
             time.sleep(0.1)
         return self.status(job_id)
 
-    def drain_notifications(self) -> List[dict]:
+    def stop(self, job_id: str) -> Optional[BackgroundJob]:
+        """End a job, and wait until it has ended."""
+        job = self.status(job_id)
+        if job is None or job.status != "running":
+            return job
+        job.stopping = True
+        if job.kind == "bash":
+            return self.wait(job_id, timeout=15)
+        self._finish(job_id, "cancelled", "")  # a sub-agent: nothing to end, only its report
+        return job
+
+    def close(self) -> None:
+        """End every command still running, when Cagentic goes away."""
         with self._lock:
-            out = list(self._notifications)
-            self._notifications.clear()
+            running = [j for j in self._jobs.values() if j.status == "running"]
+        for job in running:
+            job.stopping = True
+            command = job.command
+            if command is not None and command.proc.poll() is None:
+                command.kill()
+            # Written here: the thread that ran it gets no more turns while Python
+            # goes down, and the task stood in the list as "active" for ever.
+            self._finish(job.id, "cancelled", "It ended when Cagentic was closed.")
+
+    def drain_notifications(self, chat: str = "") -> List[dict]:
+        """What finished since the last call and hasn't been told to this chat."""
+        with self._lock:
+            out = [n for n in self._notifications if n["chat"] == chat]
+            self._notifications = [n for n in self._notifications if n["chat"] != chat]
         return out
 
     # -- runners ---------------------------------------------------------
@@ -169,7 +218,7 @@ class BackgroundExecutor:
     def _finish(self, job_id: str, status: str, result: str) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or job.status == "cancelled":
                 return
             task_id = job.task_id
         # Update the concrete task by id — not by matching description, which
@@ -182,7 +231,7 @@ class BackgroundExecutor:
             try:
                 self.tasks.update(
                     task_id,
-                    status="done" if status == "done" else "failed",
+                    status=status,
                     result=result[:2000],
                 )
             except Exception:
@@ -191,9 +240,12 @@ class BackgroundExecutor:
             job.status = status
             job.result = result
             job.finished_at = time.time()
+            if status == "cancelled":
+                return  # whoever stopped it knows
             self._notifications.append(
                 {
                     "id": job_id,
+                    "chat": job.chat,
                     "kind": job.kind,
                     "label": job.label,
                     "status": status,
@@ -203,10 +255,10 @@ class BackgroundExecutor:
 
     def _run_bash(
         self,
-        job_id: str,
+        job: BackgroundJob,
         command: str,
         cwd: Path,
-        timeout: int,
+        timeout: float,
         sandbox: bool = True,
         network: bool = False,
         config: object = None,
@@ -215,13 +267,16 @@ class BackgroundExecutor:
         # the model emits; route through bash/sh when available. Lazy import to
         # avoid a tools<->background import-time dependency.
         from . import sandbox as _sandbox
-        from .tools import _shell_run_invocation
+        from .tools import _confinement_note, _shell_run_invocation, command_result, ended_result
 
-        run_cmd, use_shell = _shell_run_invocation(command)
-        # A backgrounded command is the same command — confining the foreground
-        # one and not this would leave the sandbox trivially bypassable by
-        # asking for bash_async instead.
+        def started(running: processes.Command) -> None:
+            job.command = running
+
         try:
+            run_cmd, use_shell = _shell_run_invocation(command)
+            # A backgrounded command is the same command — confining the foreground
+            # one and not this would leave the sandbox trivially bypassable by
+            # asking for bash_async instead.
             proc, note = _sandbox.run(
                 run_cmd,
                 use_shell,
@@ -230,31 +285,25 @@ class BackgroundExecutor:
                 network=network,
                 enabled=sandbox,
                 config=config,
+                stop=lambda: job.stopping,
+                started=started,
             )
-            ok = proc.returncode == 0
-            parts = [f"exit code: {proc.returncode}"]
-            if proc.stdout:
-                parts.append(f"--- stdout ---\n{proc.stdout}")
-            if proc.stderr:
-                parts.append(f"--- stderr ---\n{proc.stderr}")
-            if (
-                not ok
-                and not network
-                and _sandbox.looks_like_network_denial(proc.stderr or "", proc.stdout or "")
-            ):
-                parts.append(
-                    "NOTE: the shell sandbox denies network access by default; "
-                    "re-run with network=true if this command needs it."
-                )
-            if note.startswith("NOT sandboxed"):
-                parts.append(f"NOTE: {note}")
-            self._finish(job_id, "done" if ok else "failed", "\n".join(parts))
-        except subprocess.TimeoutExpired:
-            self._finish(job_id, "failed", f"timed out after {timeout}s")
+            text = command_result(
+                proc.returncode,
+                [("stdout", proc.stdout), ("stderr", proc.stderr)],
+                network=network,
+                notes=_confinement_note(note),
+            )
+            self._finish(job.id, "done" if proc.returncode == 0 else "failed", text)
+        except processes.Stopped as exc:
+            self._finish(job.id, "cancelled", ended_result(exc))
+        except subprocess.TimeoutExpired as exc:
+            self._finish(job.id, "failed", ended_result(exc))
         except Exception as e:
-            logger.warning("background bash job %s failed", job_id, exc_info=True)
-            self._finish(job_id, "failed", f"{type(e).__name__}: {e}")
+            logger.warning("background bash job %s failed", job.id, exc_info=True)
+            self._finish(job.id, "failed", f"{type(e).__name__}: {e}")
         finally:
+            job.command = None
             self._slots.release()
 
     def _run_dream(self, job_id: str, prompt: str, run: Callable[[str], str]) -> None:

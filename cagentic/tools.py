@@ -12,6 +12,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -27,11 +29,18 @@ from . import personal_os as _personal_os
 from . import proactive as _proactive
 from . import reminders as _reminders
 from . import routines as _routines
-from . import ui
+from . import search as _search
+from . import text_files, ui
 
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_CHARS = 16000
+
+# For subprocess calls: the desktop app has no console, so without this Windows flashes a black
+# window on the screen every time the model looks at git or searches a folder.
+NO_WINDOW: dict[str, Any] = (
+    {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
+)
 
 
 # Ctrl-O reprints the most recent truncated tool result. Only the newest is
@@ -54,11 +63,20 @@ def last_truncated() -> dict | None:
     return dict(_last_truncated) if _last_truncated else None
 
 
+_ASK_FOR_LESS = "ask for a smaller part if you need them"
+
+
+def was_cut(result: str) -> bool:
+    """Whether part of this tool result was left out, so the terminal can offer the rest."""
+    return _ASK_FOR_LESS in result
+
+
 def _truncate(s: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     if len(s) <= limit:
         return s
     _remember_truncated(s)
-    return s[:limit] + f"\n…[truncated, {len(s) - limit} more chars — Ctrl-O to expand]"
+    # Written for the model, which can't press Ctrl-O. The terminal names the key on its own line.
+    return s[:limit] + f"\n…[{len(s) - limit:,} more characters left out; {_ASK_FOR_LESS}]"
 
 
 def _truncate_ends(s: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -78,13 +96,17 @@ def _truncate_ends(s: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     dropped = len(s) - head - tail
     return (
         s[:head]
-        + f"\n\n…[{dropped} chars omitted from the middle — Ctrl-O to expand]\n\n"
+        + f"\n\n…[{dropped:,} characters omitted from the middle; {_ASK_FOR_LESS}]\n\n"
         + s[-tail:]
     )
 
 
 class PathEscapeError(Exception):
     """Raised when a resolved path would escape the workspace root."""
+
+
+class ToolError(Exception):
+    """Why a tool can't do what it was asked, in words the model can act on."""
 
 
 def _is_within(child: Path, root: Path) -> bool:
@@ -114,8 +136,10 @@ def _contain(p: Path, root: Path) -> Path:
     root_real = root.resolve()
     target_real = p.resolve()
     if not _is_within(target_real, root_real):
+        leads = "" if str(p) == str(target_real) else f" leads to {target_real}, which"
         raise PathEscapeError(
-            f"path escapes workspace: {p} resolves to {target_real}, which is outside {root_real}"
+            f"path escapes workspace: {p}{leads} is outside {root_real}, and only files in there "
+            "can be used. If the person means that file, set_workspace switches to its folder."
         )
     return target_real
 
@@ -177,78 +201,245 @@ class ToolContext:
 # Files: read, write, edit, replace_lines, list_dir, grep, glob, set_workspace
 # ============================================================================
 
+# Bigger files are read from the front, line by line, and no further than the page needs: a log of
+# a few gigabytes must not push the model out of memory.
+_STREAM_BYTES = 50_000_000
+
+_PICTURES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tif", ".tiff"})
+
+# Names that promise a format plain text can't be, and what to write instead. A model asked for
+# "my essay as a Word file" writes its text into essay.docx, and then Word refuses to open it.
+_NOT_FROM_TEXT = {
+    **dict.fromkeys((".docx", ".doc", ".odt"), "Save it as .html, which Word opens, or as .md"),
+    **dict.fromkeys((".xlsx", ".xls", ".ods"), "Save it as .csv, which Excel opens"),
+    **dict.fromkeys((".pptx", ".ppt", ".odp"), "Save it as .html or .md"),
+    ".pdf": "Save it as .html, which a browser can print to PDF, or as .md",
+    **dict.fromkeys(_PICTURES, "A drawing can be saved as .svg"),
+    **dict.fromkeys(
+        (".zip", ".gz", ".tar", ".7z", ".rar", ".exe", ".dll", ".msi"), "Make it with a command"
+    ),
+    **dict.fromkeys((".mp3", ".wav", ".ogg", ".mp4", ".mov", ".avi"), "Make it with a command"),
+}
+
+_WINDOWS = sys.platform == "win32"
+
+
+def _as_line(value: Any, name: str) -> int | None:
+    """A line number the model gave, or None when it left it out."""
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ToolError(f"{name} must be a line number, got {value!r}") from None
+
+
+def _size(count: float) -> str:
+    """12 bytes, 3.4 KB, 1.2 GB."""
+    if count < 1000:
+        return f"{int(count)} bytes"
+    for unit in ("KB", "MB"):
+        count /= 1000
+        if count < 1000:
+            return f"{count:.1f} {unit}" if count < 10 else f"{count:.0f} {unit}"
+    return f"{count / 1000:.1f} GB"
+
+
+def _shown(p: Path, root: Path) -> str:
+    """A path the way the model should write it: from the workspace, with forward slashes."""
+    try:
+        return p.relative_to(root.resolve()).as_posix() or "."
+    except ValueError:
+        return str(p)
+
+
+def _not_found(path: str, p: Path, root: Path, *, folder: bool = False) -> str:
+    """ "Not found", with what was probably meant.
+
+    A small model that gets a bare "file not found" tries the same path again, or decides that the
+    file doesn't exist and tells the person so.
+    """
+    import difflib
+
+    close = [_shown(hit, root) for hit in _search.named(root.resolve(), p.name, folder=folder)]
+    if not close and p.parent.is_dir():
+        try:
+            names = [e.name for e in os.scandir(p.parent) if e.is_dir() == folder]
+        except OSError:
+            names = []
+        lower = {name.lower(): name for name in names}
+        near = difflib.get_close_matches(p.name.lower(), list(lower), n=3, cutoff=0.6)
+        close = [_shown(p.parent / lower[name], root) for name in near]
+    what = "folder" if folder else "file"
+    if close:
+        return f"{what} not found: {path}. Did you mean {' or '.join(close)}?"
+    return f"{what} not found: {path}. glob with **/part-of-the-name* finds {what}s by name."
+
+
+def _find_file(path: Any, root: Path) -> Path:
+    """The existing file a tool was asked about. Raises ToolError or PathEscapeError."""
+    if not isinstance(path, str) or not path.strip():
+        raise ToolError("path is empty. Give the file's path, for example src/main.py")
+    p = _resolve_contained(path, root)
+    try:
+        if p.is_dir():
+            raise ToolError(f"{path} is a folder, not a file. list_dir shows what is in it.")
+        if p.is_file():
+            return p
+        # A pipe or a device is no file: opening one waits for ever.
+        if p.exists():
+            raise ToolError(f"{path} is not a file that can be opened.")
+    except OSError as exc:
+        raise ToolError(_blocked(path, exc)) from exc
+    raise ToolError(_not_found(path, p, root))
+
+
+def _blocked(path: str, exc: OSError) -> str:
+    """Why the system refused, in words that say what to do about it."""
+    if isinstance(exc, PermissionError):
+        # What Windows answers for a file that Word or Excel has open, as well as for one that
+        # is read-only or somebody else's.
+        return (
+            f"the system does not allow it for {path}. It may be open in another program, "
+            "read-only, or belong to another user. Ask the person to check that."
+        )
+    return f"could not open {path}: {exc.strerror or exc}"
+
+
+def _numbered(lines: list[str], first: int) -> tuple[str, int]:
+    """As many whole lines as fit, numbered, and the number of the last one shown."""
+    rows: list[str] = []
+    room = MAX_OUTPUT_CHARS
+    for number, line in enumerate(lines, first):
+        row = f"{number:>5}  {line}"
+        if len(row) > room:
+            if rows:
+                break
+            row = f"{row[:room]} …[{len(row) - room:,} more characters on this line]"
+        rows.append(row)
+        room -= len(row) + 1
+    return "\n".join(rows), first + len(rows) - 1
+
 
 def t_read_file(args: dict, ctx: ToolContext) -> str:
     path = args["path"]
-    start = int(args.get("start_line", 1))
-    end = args.get("end_line")
     try:
-        p = _resolve_contained(path, ctx.root)
-    except PathEscapeError as e:
+        start = max(1, _as_line(args.get("start_line"), "start_line") or 1)
+        end = _as_line(args.get("end_line"), "end_line")
+        if end is not None and end < start:
+            return f"ERROR: end_line ({end}) is before start_line ({start})"
+        p = _find_file(path, ctx.root)
+    except (PathEscapeError, ToolError) as e:
         return f"ERROR: {e}"
-    if not p.exists():
-        return f"ERROR: file not found: {path}"
-    if not p.is_file():
-        return f"ERROR: not a file: {path}"
+    if p.suffix.lower() in _PICTURES:
+        return (
+            f"ERROR: {path} is a picture, and read_file reads only text. If the person wants you "
+            "to look at it, they can attach it to a message."
+        )
 
-    abs_path = str(p.resolve())
+    # Taken before the file is read. Taken after it, a save that lands in between would count
+    # as something we have seen, and the next edit would throw it away.
+    version = _fingerprint(p)
     # The cache key includes the requested range: re-reading the SAME slice is
     # the wasteful repeat we want to suppress, but asking for a different range
     # (paging through a long file, or fetching the tail after a truncated read)
     # is legitimate — keying on the path alone made those later pages
-    # unreachable, since every one came back as "[CACHED]".
-    range_key = f"{abs_path}::{max(1, start)}-{'' if end is None else int(end)}"
+    # unreachable, since every one came back as "[CACHED]". It includes the version too: a file
+    # that a command or the person changed since answers "[CACHED]" otherwise, while every edit
+    # of it answers "it changed, read it again".
+    range_key = f"{p}::{start}-{'' if end is None else end}::{version}"
     cache = ctx.read_cache if isinstance(ctx.read_cache, dict) else None
     state = getattr(ctx, "state", None)
+    files_read = set(getattr(state, "files_read", set()) or set())
     # Look the cache up by the SAME key it is written with. The lookup was left
     # keyed on abs_path while the write used range_key, so nothing ever matched
     # and the re-read guard silently did nothing.
-    already_read = (cache is not None and range_key in cache) or (
-        state is not None and range_key in getattr(state, "files_read", set())
-    )
-    if already_read:
+    if (cache is not None and range_key in cache) or range_key in files_read:
+        # Said once. A model that asks again has lost the text (long turns are shortened to fit
+        # its window), and "scroll back" would then be a dead end.
+        if cache is not None:
+            cache.pop(range_key, None)
+        if state is not None:
+            state.update(files_read=files_read - {range_key})
         return (
             f"[CACHED — you already read {path} (lines "
-            f"{max(1, start)}-{end if end is not None else 'end'}) earlier in "
-            f"this turn. Scroll back, or request a different line range.]"
+            f"{start}-{end if end is not None else 'end'}) earlier in "
+            f"this turn, and it has not changed. Use what you have, or request a different line "
+            f"range.]"
         )
 
     # PDF / DOCX get their text extracted; everything else is read as text.
-    if _documents.is_document(p):
-        try:
-            text = _documents.extract_text(p)
-        except _documents.DocumentError as exc:
-            return f"ERROR: {exc}"
-        except Exception as exc:
-            return f"ERROR: could not read {path}: {type(exc).__name__}: {exc}"
-        kind = p.suffix.lower().lstrip(".")
+    kind = p.suffix.lower().lstrip(".") if _documents.is_document(p) else None
+    try:
+        if kind:
+            lines = text_files.split_lines(_documents.whole_text(p, version or ""))
+        elif p.stat().st_size > _STREAM_BYTES:
+            return _read_big(path, p, start, end)
+        else:
+            lines = text_files.split_lines(text_files.load(p)[0])
+    except _documents.DocumentError as exc:
+        return f"ERROR: {exc}"
+    except text_files.NotTextError:
+        size = _size(p.stat().st_size)
+        return f"ERROR: {path} is not a text file ({size}), so there is nothing in it to read."
+    except OSError as exc:
+        return f"ERROR: {_blocked(path, exc)}"
+    except Exception as exc:
+        return f"ERROR: could not read {path}: {type(exc).__name__}: {exc}"
+
+    total = len(lines)
+    if start > total and total:
+        return f"ERROR: {path} has only {_count(total, 'line')}, so there is no line {start}."
+    chosen = [line.rstrip("\r\n") for line in lines[start - 1 : end]]
+    body, last = _numbered(chosen, start)
+    if not total:
+        header = f"{path}  (empty file)"
+    elif len(chosen) == total and last == total:
+        header = f"{path}  ({_count(total, 'line')})"
     else:
-        try:
-            text = p.read_text(errors="replace")
-        except Exception as exc:
-            return f"ERROR: {exc}"
-        kind = None
-    lines = text.splitlines()
-    s = max(1, start) - 1
-    end_idx = len(lines) if end is None else min(len(lines), int(end))
-    selected = lines[s:end_idx]
-    numbered = "\n".join(f"{i + s + 1:>5}  {ln}" for i, ln in enumerate(selected))
+        header = f"{path}  (lines {start}-{last} of {total})"
     if kind:
-        header = f"{path}  ({len(lines)} lines of text extracted from {kind})"
-    else:
-        header = f"{path}  ({len(lines)} lines)"
-    out = _truncate(f"{header}\n{numbered}")
+        header += f"  text taken out of the {kind}"
+    out = f"{header}\n{body}"
+    if last < start + len(chosen) - 1:
+        _remember_truncated(
+            f"{header}\n" + "\n".join(f"{n:>5}  {ln}" for n, ln in enumerate(chosen, start))
+        )
+        out += f"\n[There is more. Read on with start_line={last + 1}.]"
     if cache is not None:
         cache[range_key] = out
     if state is not None:
-        files_read = set(getattr(state, "files_read", set()) or set())
-        files_read.add(range_key)
-        state.update(files_read=files_read)
-    _note_file_version(ctx, p)
+        state.update(files_read=files_read | {range_key})
+    _note_file_version(ctx, p, version)
     return out
 
 
+def _count(n: int, noun: str) -> str:
+    return f"{n:,} {noun}" + ("" if n == 1 else "s")
+
+
+def _read_big(path: str, p: Path, start: int, end: int | None) -> str:
+    """A page of a file that is too big to load."""
+    from itertools import islice
+
+    # More lines than a page of the shortest ones can hold; `_numbered` stops where it is full.
+    stop = start - 1 + MAX_OUTPUT_CHARS // 8
+    stop = stop if end is None else min(stop, end)
+    page = [line.rstrip("\r\n") for line in islice(text_files.stream_lines(p), start - 1, stop)]
+    if not page:
+        return f"ERROR: {path} has no line {start}."
+    body, last = _numbered(page, start)
+    header = f"{path}  (lines {start}-{last} of a {_size(p.stat().st_size)} file)"
+    more = "" if last == end else f"\n[Read on with start_line={last + 1}, or search it with grep.]"
+    return f"{header}\n{body}{more}"
+
+
 MAX_EDIT_HISTORY = 50
+
+# read_file runs in parallel when a model asks for several files at once, and each run adds its
+# file to a set the others are adding to. Without this, reading four files left the assistant
+# "not having read" one or more of them, and the next edit was refused.
+_seen_lock = threading.Lock()
 
 
 def _fingerprint(p: Path) -> str | None:
@@ -260,17 +451,19 @@ def _fingerprint(p: Path) -> str | None:
     return f"{st.st_mtime_ns}:{st.st_size}"
 
 
-def _note_file_version(ctx: ToolContext, p: Path) -> None:
-    """Remember the file as it stands now, because we just read or wrote it."""
+def _note_file_version(ctx: ToolContext, p: Path, version: str | None = None) -> None:
+    """Remember the file as it was when we read or wrote it: now, or at `version`."""
     state = getattr(ctx, "state", None)
     if state is None:
         return
-    fp = _fingerprint(p)
+    fp = version or _fingerprint(p)
     if fp is None:
         return
-    versions = dict(getattr(state, "file_versions", {}) or {})
-    versions[str(p.resolve())] = fp
-    state.update(file_versions=versions)
+    key = str(p.resolve())
+    with _seen_lock:
+        versions = dict(getattr(state, "file_versions", {}) or {})
+        versions[key] = fp
+        state.update(file_versions=versions)
 
 
 def mark_file_seen(ctx: ToolContext, p: Path) -> None:
@@ -330,7 +523,14 @@ def _edit_precondition(ctx: ToolContext, p: Path, path: str) -> str | None:
 _stale_file_error = _edit_precondition
 
 
-def _record_edit(ctx: ToolContext, path: Path, before: str, after: str, op: str) -> None:
+def _record_edit(
+    ctx: ToolContext,
+    path: Path,
+    before: str,
+    after: str,
+    op: str,
+    encoding: text_files.Encoding | None = None,
+) -> None:
     state = getattr(ctx, "state", None)
     if state is not None:
         import time as _t
@@ -343,6 +543,9 @@ def _record_edit(ctx: ToolContext, path: Path, before: str, after: str, op: str)
                 "before": before,
                 "after": after,
                 "op": op,
+                # What the file was in, for the undo. Take the last accented letter out of a
+                # Windows-1252 file and nothing in it says so any more.
+                "encoding": encoding,
                 # Which user turn produced this edit — /rewind restores whole
                 # turns, not individual writes.
                 "turn": int(getattr(state, "turn_index", 0)),
@@ -373,53 +576,19 @@ def _record_edit(ctx: ToolContext, path: Path, before: str, after: str, op: str)
     _note_file_version(ctx, path)
 
 
-def _syntax_note(p: Path, text: str) -> str:
+def _syntax_note(p: Path, before: str, after: str) -> str:
     """Flag an edit that left the file unparseable. Never raises."""
     try:
         from .coding_tools import syntax_warning_for
 
-        return syntax_warning_for(p, text)
+        warning = syntax_warning_for(p, after)
+        if warning and before.strip() and syntax_warning_for(p, before):
+            # A settings.json with comments, a template with placeholders: never strict, and
+            # not this edit's doing. Blaming the edit sent the model off to "repair" it.
+            return ""
+        return warning
     except Exception:
         return ""
-
-
-def t_write_file(args: dict, ctx: ToolContext) -> str:
-    path = args["path"]
-    content = args.get("content")
-    if content is None:
-        return "ERROR: missing argument 'content'"
-    if not isinstance(content, str):
-        return f"ERROR: 'content' must be a string, got {type(content).__name__}"
-    try:
-        p = _resolve_contained(path, ctx.root)
-    except PathEscapeError as e:
-        return f"ERROR: {e}"
-    existed = p.is_file()
-    if p.exists() and not existed:
-        return f"ERROR: not a file: {path}"
-    stale = _stale_file_error(ctx, p, path) if existed else None
-    if stale:
-        return stale
-    # Read verbatim so the undo snapshot restores the original bytes, line
-    # endings included.
-    old_text = _read_text_robust(p) if existed else ""
-    if existed and old_text.strip() and not content.strip() and not args.get("allow_empty"):
-        return (
-            f"ERROR: refusing to write empty content to existing file {path}. "
-            f"If you really meant to empty it, pass allow_empty=true."
-        )
-    detail = f"{'overwrite' if existed else 'create'} {path} ({len(content)} bytes)"
-    if not ctx.confirm("file write", detail):
-        return "ERROR: user denied write"
-    if existed:
-        # Overwriting a CRLF file with the model's LF text would flip every
-        # line ending in it; keep the file's own convention.
-        content = _restore_eol(old_text, _norm_eol(content))
-    p.parent.mkdir(parents=True, exist_ok=True)
-    _write_text_raw(p, content)
-    _record_edit(ctx, p, old_text, content, "write" if existed else "create")
-    adds, dels = _diff.stats(old_text, content)
-    return f"OK: wrote {path} +{adds} -{dels}" + _syntax_note(p, content)
 
 
 def _norm_eol(s: str) -> str:
@@ -444,36 +613,102 @@ def _restore_eol(original: str, normalized: str) -> str:
     return normalized
 
 
-def _fuzzy_span(text: str, old: str):
-    """Locate the single line range matching `old` (whitespace-tolerant).
+def _read_text_robust(p: Path) -> str:
+    """Read a file for editing WITHOUT newline translation.
 
-    Returns (start, end, exact) where `exact` is True only if the matched
-    region is byte-identical to `old` (no whitespace normalization was needed).
-    Returns None if there is not exactly one match. Callers should refuse a
-    non-exact (`exact is False`) match rather than silently rewriting a region
-    whose whitespace differs from what the model supplied.
+    Path.read_text opens in universal-newline mode, which turns every "\\r\\n"
+    into "\\n" in the returned string. Paired with _write_text_raw (which writes
+    verbatim), that quietly converted every CRLF file to LF on the first edit —
+    a one-line change landed as a whole-file diff. Reading verbatim keeps
+    the real line endings, so the edit tools can preserve them. The encoding is
+    kept the same way, see text_files. Raises text_files.NotTextError for a
+    file that holds no text.
     """
-    text_lines = text.split("\n")
-    old_lines = old.split("\n")
-    while len(old_lines) > 1 and old_lines[-1] == "":
-        old_lines = old_lines[:-1]
-    while len(old_lines) > 1 and old_lines[0] == "":
-        old_lines = old_lines[1:]
-    n = len(old_lines)
-    if n == 0:
+    return text_files.load(p)[0]
+
+
+def _write_text_raw(p: Path, text: str, encoding: text_files.Encoding | None = None) -> str:
+    """Write with NO newline translation, in the encoding the file already has.
+
+    Path.write_text defaults to newline=None, which translates "\\n"→
+    os.linesep ("\\r\\n" on Windows). That silently turns every LF file into
+    CRLF after an edit (noisy git diffs, broken LF-only repos) and corrupts
+    already-CRLF content into "\\r\\r\\n". Pair it with _read_text_robust, which
+    reads verbatim too — the two together are what keep a CRLF file CRLF across
+    an edit. Returns a sentence when the encoding had to change, "" otherwise.
+    """
+    return text_files.save(p, text, encoding)
+
+
+def _without_line_numbers(text: str, first: int | None = None) -> str | None:
+    """`text` without the line numbers that read_file prints, or None if it has none.
+
+    Small models copy them along with the text. Then it matches nothing in the file, or worse,
+    the numbers are written into it. With `first`, the text is about to be written and nothing
+    checks it against the file, so only read_file's exact layout counts: "1  Introduction" can
+    be the first line of somebody's table of contents.
+    """
+    rows = _norm_eol(text).split("\n")
+    ended = len(rows) > 1 and rows[-1] == ""
+    plain: list[str] = []
+    number = first
+    for row in rows[:-1] if ended else rows:
+        numbered = re.match(r" *(\d+)(?:  (.*))?$", row)
+        if not numbered or (number is not None and int(numbered[1]) != number):
+            return None
+        if first is not None and plain and not row.startswith(f"{number:>5}"):
+            return None
+        plain.append(numbered[2] or "")
+        number = int(numbered[1]) + 1
+    if first is not None and len(plain) == 1 and not rows[0].startswith(f"{first:>5}  "):
         return None
-    norm_old = [ln.rstrip() for ln in old_lines]
-    hits = [
-        i
-        for i in range(len(text_lines) - n + 1)
-        if [ln.rstrip() for ln in text_lines[i : i + n]] == norm_old
-    ]
-    if len(hits) != 1:
+    return "\n".join(plain + [""] if ended else plain)
+
+
+def _find_text(raw: str, old: str) -> list[tuple[int, int]]:
+    """Every place `old` occurs, whatever line endings either of them uses.
+
+    The model writes LF, and most files on Windows are CRLF: a plain search for two lines of
+    such a file finds nothing.
+    """
+    lines = [re.escape(line) for line in _norm_eol(old).split("\n")]
+    return [m.span() for m in re.finditer(r"(?:\r\n|\r|\n)".join(lines), raw)]
+
+
+def _shared_indent(region: list[str], want: list[str]) -> str | None:
+    """The indentation that `region` has in front of every line of `want`, if it is one and the
+    same; "" when they differ only at the line ends; None when they differ in more."""
+    shared: str | None = None
+    for have, line in zip(region, want):
+        have, line = have.rstrip(), line.rstrip()
+        extra = have[: len(have) - len(line)]
+        if extra + line != have or extra.strip() or (line and shared not in (None, extra)):
+            return None
+        if line:
+            shared = extra
+    return shared or ""
+
+
+def _loose_edit(rows: list[str], old: str, new: str) -> tuple[int, int, list[str], str] | None:
+    """Where `old` fits apart from trailing spaces or missing indentation, and what to put there.
+
+    Only when there is exactly one such place. Lines the edit doesn't change keep the file's own
+    spaces, and new ones get the indentation that was left out. Anything looser is a guess.
+    """
+    want = old.strip("\n").split("\n")
+    found = []
+    for i in range(len(rows) - len(want) + 1):
+        if rows[i].strip() == want[0].strip():
+            indent = _shared_indent(rows[i : i + len(want)], want)
+            if indent is not None:
+                found.append((i, indent))
+    if len(found) != 1:
         return None
-    start = hits[0]
-    region = text_lines[start : start + n]
-    exact = region == old_lines
-    return (start, start + n, exact)
+    i, indent = found[0]
+    kept = {line.rstrip(): row for line, row in zip(want, rows[i : i + len(want)])}
+    put = new.strip("\n").split("\n") if new.strip("\n") else []
+    put = [kept.get(line.rstrip(), indent + line if line.strip() else line) for line in put]
+    return i, i + len(want), put, indent
 
 
 def _closest_region(text: str, old: str) -> str:
@@ -487,54 +722,20 @@ def _closest_region(text: str, old: str) -> str:
     if not first:
         return ""
     text_lines = text.split("\n")
+    matcher = difflib.SequenceMatcher(None, b=first)
     best_i, best = 0, 0.0
     for i, ln in enumerate(text_lines):
-        score = difflib.SequenceMatcher(None, ln.strip(), first).ratio()
-        if score > best:
-            best, best_i = score, i
+        # A minified file is one line of a million characters, and comparing that takes minutes.
+        ln = ln.strip()[:500]
+        matcher.set_seq1(ln)
+        if matcher.real_quick_ratio() > best and matcher.quick_ratio() > best:
+            score = matcher.ratio()
+            if score > best:
+                best, best_i = score, i
     if best < 0.4:
         return ""
     lo, hi = max(0, best_i - 2), min(len(text_lines), best_i + 6)
-    return "\n".join(f"{j + 1:>5}  {text_lines[j]}" for j in range(lo, hi))
-
-
-def _read_text_robust(p: Path) -> str:
-    """Read a file for editing WITHOUT newline translation.
-
-    Path.read_text opens in universal-newline mode, which turns every "\\r\\n"
-    into "\\n" in the returned string. Paired with _write_text_raw (which writes
-    verbatim), that quietly converted every CRLF file to LF on the first edit —
-    a one-line change landed as a whole-file diff. Reading with newline="" keeps
-    the real line endings, so the edit tools can preserve them.
-    """
-    try:
-        with p.open("r", encoding="utf-8", errors="replace", newline="") as f:
-            text = f.read()
-    except (UnicodeDecodeError, OSError):
-        with p.open("r", errors="replace", newline="") as f:
-            text = f.read()
-    if text and text[0] == "﻿":
-        text = text[1:]
-    return text
-
-
-def _write_text_raw(p: Path, text: str) -> None:
-    """Write UTF-8 with NO newline translation.
-
-    Path.write_text defaults to newline=None, which translates "\\n"→
-    os.linesep ("\\r\\n" on Windows). That silently turns every LF file into
-    CRLF after an edit (noisy git diffs, broken LF-only repos) and corrupts
-    already-CRLF content into "\\r\\r\\n". newline="" writes the string's
-    bytes verbatim, so files keep whatever line endings the in-memory text has.
-    Pair it with _read_text_robust, which reads verbatim too — the two together
-    are what keep a CRLF file CRLF across an edit.
-
-    Written through open() rather than Path.write_text because that method only
-    grew a `newline` argument in 3.10; while 3.9 was supported the keyword was
-    a TypeError on every single edit.
-    """
-    with open(p, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
+    return "\n".join(f"{j + 1:>5}  {text_lines[j][:500]}" for j in range(lo, hi))
 
 
 # Sentinel for the one _plan_edit failure the caller must handle itself: the
@@ -554,175 +755,345 @@ def _plan_edit(raw: str, old: str, new: str, replace_all: bool) -> tuple[str | N
     Never touches the filesystem. Exactly one of new_text / error is set, and
     the returned text already has the file's original line endings restored.
     """
-    count = raw.count(old)
-    if count == 1 or (count > 1 and replace_all):
+    if _norm_eol(old) == _norm_eol(new):
+        return None, "", "ERROR: old_string and new_string are the same, so nothing would change"
+    if not old:
+        if not raw:
+            return new, "fill the empty file", ""
+        # Python finds "" between every two characters, and replace_all put new_string there.
+        return (
+            None,
+            "",
+            "ERROR: old_string is empty. Copy the text to change from the file, or use "
+            "replace_lines or write_file",
+        )
+    spans, label = _find_text(raw, old), "exact"
+    if not spans and (plain := _without_line_numbers(old)) is not None:
+        spans = _find_text(raw, plain) if plain.strip() else []
+        if spans:
+            old, new, label = plain, re.sub(r"(?m)^ *\d+(?:  |$)", "", _norm_eol(new)), "numbered"
+
+    if len(spans) == 1 or (spans and replace_all):
         # The model writes LF; splicing that into a CRLF file would leave mixed
         # endings on the new lines. Match the replacement to the file.
         spliced = _restore_eol(raw, _norm_eol(new))
-        new_text = raw.replace(old, spliced) if replace_all else raw.replace(old, spliced, 1)
-        return new_text, f"replace {count} occurrence(s)", ""
+        parts, at = [], 0
+        for begin, end in spans:
+            parts += [raw[at:begin], spliced]
+            at = end
+        return "".join([*parts, raw[at:]]), label, ""
 
-    if count > 1:
+    if spans:
+        lines = [raw.count("\n", 0, begin) + 1 for begin, _ in spans]
+        where = ", ".join(map(str, lines[:10])) + (", …" if len(lines) > 10 else "")
         return (
             None,
             "",
-            f"ERROR: old_string matches {count} times — pass replace_all=true or supply more context",
+            f"ERROR: old_string matches {len(spans)} times (lines {where}). Add the lines around "
+            f"the one you mean, or pass replace_all=true to change them all",
         )
 
-    # Recovery: line-ending + whitespace tolerant
-    text = _norm_eol(raw)
-    old_n = _norm_eol(old)
-    new_n = _norm_eol(new)
-    if text.count(old_n) == 1:
-        merged = text.replace(old_n, new_n, 1)
-        return _restore_eol(raw, merged), "replace 1 occurrence (line-ending normalized)", ""
-
-    span = _fuzzy_span(text, old_n)
-    if span is None:
+    rows = text_files.split_lines(raw)
+    loose = _loose_edit([row.rstrip("\r\n") for row in rows], _norm_eol(old), _norm_eol(new))
+    if loose is None:
         return None, "", _EDIT_NOT_FOUND
-    i, j, exact = span
-    if not exact:
-        # The only match differs from old_string by whitespace alone.
-        # Refuse rather than silently rewriting a region the model didn't
-        # supply verbatim — point it at the surgical line-range tool.
-        return (
-            None,
-            "",
-            f"ERROR: no exact match for old_string; the closest region (lines "
-            f"{i + 1}-{j}) differs only in whitespace. Re-supply old_string "
-            f"matching the file EXACTLY (including indentation), or use "
-            f"replace_lines(path, start_line, end_line, new_content) for a "
-            f"surgical edit.",
-        )
-    file_lines = text.split("\n")
-    merged = "\n".join(file_lines[:i] + new_n.split("\n") + file_lines[j:])
-    return (
-        _restore_eol(raw, merged),
-        f"replace lines {i + 1}-{j} (whitespace-tolerant)",
-        "",
-    )
+    i, j, put, indent = loose
+    label = f"lines {i + 1}-{j}, indented" if indent else "spaces at the line ends"
+    return "".join(rows[:i] + _as_rows(put, rows, i, j) + rows[j:]), label, ""
 
 
-def t_edit_file(args: dict, ctx: ToolContext) -> str:
-    path = args["path"]
-    old = args["old_string"]
-    new = args["new_string"]
-    replace_all = bool(args.get("replace_all", False))
-    try:
-        p = _resolve_contained(path, ctx.root)
-    except PathEscapeError as e:
-        return f"ERROR: {e}"
-    if not p.exists():
-        return f"ERROR: file not found: {path}"
-    stale = _stale_file_error(ctx, p, path)
-    if stale:
-        return stale
-    raw = _read_text_robust(p)
+def _as_rows(lines: list[str], rows: list[str], i: int, j: int) -> list[str]:
+    """`lines` with the endings of the rows i..j they replace.
 
-    new_text, label, error = _plan_edit(raw, old, new, replace_all)
-    if error == _EDIT_NOT_FOUND:
-        text = _norm_eol(raw)
-        lines = len(text.splitlines())
-        state = getattr(ctx, "state", None)
-        fail_count = 1
-        if state is not None:
-            fails = dict(getattr(state, "edit_fails", {}) or {})
-            rp = str(p.resolve())
-            fails[rp] = fails.get(rp, 0) + 1
-            fail_count = fails[rp]
-            state.update(edit_fails=fails)
-        msg = (
-            f"ERROR: old_string not found in {path} (file has {lines} lines). "
-            f"old_string must match the file EXACTLY, including indentation."
-        )
-        hint = _closest_region(text, _norm_eol(old))
-        if hint:
-            msg += f"\n\nClosest region:\n{hint}"
-        if fail_count >= 2:
-            msg += (
-                "\n\nSwitch to replace_lines(path, start_line, end_line, new_content) "
-                "— surgical line-range edit, no string matching."
-            )
-        return msg
-    if error:
-        # The pure planner doesn't know the path; name it here so the model
-        # still gets the file in the message it has to act on.
-        return error.replace("ERROR: ", f"ERROR: in {path}: ", 1)
-    assert new_text is not None
-    if not ctx.confirm("file edit", f"{path}: {label}"):
-        return "ERROR: user denied edit"
-    if raw.strip() and not new_text.strip() and not args.get("allow_empty"):
-        return f"ERROR: refusing to empty {path}. Pass allow_empty=true to confirm."
-    _write_text_raw(p, new_text)
-    _record_edit(ctx, p, raw, new_text, "edit")
-    adds, dels = _diff.stats(raw, new_text)
-    return f"OK: edited {path} +{adds} -{dels}" + _syntax_note(p, new_text)
+    A file whose last line has no line ending keeps it that way when that line is replaced.
+    """
+    if not lines:
+        return []
+    had = rows[i] if i < len(rows) else rows[-1] if rows else "\n"
+    end = had[len(had.rstrip("\r\n")) :] or ("\r\n" if rows[0].endswith("\r\n") else "\n")
+    out = [line + end for line in lines]
+    if j == len(rows) and rows and rows[-1] == rows[-1].rstrip("\r\n"):
+        out[-1] = lines[-1]
+    return out
 
 
 def _plan_replace_lines(
     raw: str, start: int, end: int, new_content: str
 ) -> tuple[str | None, int, int, str]:
     """Pure core of t_replace_lines — (new_text, s, e, error). See _plan_edit."""
-    lines = raw.splitlines(keepends=True)
-    s = max(1, int(start)) - 1
-    e = min(len(lines), int(end))
-    if s >= len(lines):
-        return None, s, e, f"ERROR: start_line {start} is past end of file ({len(lines)} lines)"
-    if e < s + 1:
+    rows = text_files.split_lines(raw)
+    total = len(rows)
+    s, e = start - 1, min(total, end)
+    if start < 1:
+        return None, s, e, "ERROR: lines are numbered from 1, the way read_file shows them"
+    if end < start:
         return None, s, e, f"ERROR: end_line ({end}) must be >= start_line ({start})"
-    # Preserve the original per-line EOL of the replaced region rather than
-    # forcing a whole-file CRLF heuristic (which corrupts mixed-EOL files).
-    # We look at the first line being replaced; fall back to the dominant EOL
-    # only when the replaced region has no detectable line ending of its own.
-    eol = "\n"
-    first_replaced = lines[s] if s < len(lines) else ""
-    if first_replaced.endswith("\r\n"):
-        eol = "\r\n"
-    elif first_replaced.endswith("\r"):
-        eol = "\r"
-    elif first_replaced.endswith("\n"):
-        eol = "\n"
-    elif raw and "\r\n" in raw and raw.count("\r\n") >= raw.count("\n") / 2:
-        eol = "\r\n"
-    if new_content == "":
-        # Empty new_content means "delete these lines". Appending an EOL to it
-        # instead left a stray blank line behind, so the range could never
-        # actually be removed.
-        replacement: list[str] = []
-    else:
-        replacement = [new_content if new_content.endswith(("\n", "\r")) else new_content + eol]
-    return "".join(lines[:s] + replacement + lines[e:]), s, e, ""
+    if start > total + 1:
+        return None, s, e, f"ERROR: start_line {start} is past end of file ({total} lines)"
+    content = _norm_eol(_without_line_numbers(new_content, start) or new_content)
+    # Empty new_content means "delete these lines". Appending an EOL to it
+    # instead left a stray blank line behind, so the range could never
+    # actually be removed.
+    lines = content.removesuffix("\n").split("\n") if content else []
+    if start == total + 1:
+        # One past the end adds lines there. The last line may have to get its line ending first.
+        body = raw if not raw or raw.endswith(("\n", "\r")) else raw + _restore_eol(raw, "\n")
+        return body + "".join(_as_rows(lines, rows, s, total + 1)), s, total + len(lines), ""
+    put = _as_rows(lines, rows, s, e)
+    if put and content.endswith("\n") and put[-1] == lines[-1]:
+        put[-1] += _restore_eol(raw, "\n")
+    return "".join(rows[:s] + put + rows[e:]), s, e, ""
+
+
+@dataclass
+class Change:
+    """What a tool is about to do to one file, worked out before anything is touched."""
+
+    path: str  # the way the model wrote it
+    file: Path
+    before: str
+    after: str
+    op: str
+    done: str  # what the tool answers once it is written
+    note: str = ""
+    encoding: text_files.Encoding | None = None
+
+
+def _text_to_edit(path: str, p: Path) -> tuple[str, text_files.Encoding]:
+    """The text of a file that is about to be changed. Raises ToolError when that can't work."""
+    if _documents.is_document(p):
+        raise ToolError(
+            f"{path} is a {p.suffix.lower()} document. read_file shows its text, but these tools "
+            "write plain text, and that would destroy it. Save the new version as another file, "
+            "for example .html or .md."
+        )
+    try:
+        return text_files.load(p)
+    except text_files.NotTextError:
+        raise ToolError(
+            f"{path} is not a text file, and writing text into it would destroy it. "
+            "Save the result under another name."
+        ) from None
+    except OSError as exc:
+        raise ToolError(_blocked(path, exc)) from exc
+
+
+def _check_new_name(path: str, p: Path, content: str) -> None:
+    """Refuse a file name that can't become what it says."""
+    suffix = p.suffix.lower()
+    instead = _NOT_FROM_TEXT.get(suffix)
+    if instead and not content.startswith("%PDF-"):
+        raise ToolError(
+            f"write_file writes plain text, and no program would open that as a {suffix} file. "
+            f"{instead}."
+        )
+    bad = sorted(set(p.name) & set('<>:"|?*'))
+    if _WINDOWS and bad:
+        # "Meeting 10:30.md" is the worst of these: Windows makes an empty file "Meeting 10" and
+        # hides the text in a stream that nothing shows.
+        raise ToolError(f"Windows does not allow {' '.join(bad)} in a file name. Pick another one.")
+
+
+def _plan_write(args: dict, root: Path, ctx: ToolContext | None) -> Change:
+    path, content = args.get("path"), args.get("content")
+    if content is None:
+        raise ToolError("missing argument 'content': the whole text of the file")
+    if not isinstance(content, str):
+        raise ToolError(f"'content' must be a string, got {type(content).__name__}")
+    if not isinstance(path, str) or not path.strip():
+        raise ToolError("missing argument 'path': where to save it, for example notes/todo.md")
+    p = _resolve_contained(path, root)
+    if path.endswith(("/", "\\")) or p.is_dir():
+        raise ToolError(f"{path} is a folder. Add the name of the file to write in it.")
+    existed = p.is_file()
+    if p.exists() and not existed:
+        raise ToolError(f"not a file: {path}")
+    if not existed:
+        parent = next((q for q in p.parents if q.exists()), p.parent)
+        if not parent.is_dir():
+            raise ToolError(f"{_shown(parent, root)} is a file, so nothing can be saved in it.")
+    blocked = _stale_file_error(ctx, p, path) if ctx is not None and existed else None
+    if blocked:
+        raise ToolError(blocked.removeprefix("ERROR: "))
+    # Read verbatim so the undo snapshot restores the original bytes, line
+    # endings included.
+    before, encoding = _text_to_edit(path, p) if existed else ("", None)
+    if not existed:
+        _check_new_name(path, p, content)
+    if before.strip() and not content.strip() and not args.get("allow_empty"):
+        raise ToolError(
+            f"refusing to write empty content to existing file {path}. "
+            f"If you really meant to empty it, pass allow_empty=true."
+        )
+    plain = _without_line_numbers(content, 1)
+    content = content if plain is None else plain
+    if existed:
+        # Overwriting a CRLF file with the model's LF text would flip every
+        # line ending in it; keep the file's own convention.
+        content = _restore_eol(before, _norm_eol(content))
+    elif p.suffix.lower() in (".bat", ".cmd"):
+        # cmd.exe loses its place in a script with bare LF endings and then "cannot find the
+        # batch label specified".
+        content = _norm_eol(content).replace("\n", "\r\n")
+    op = "write" if existed else "create"
+    return Change(path, p, before, content, op, f"wrote {path}", encoding=encoding)
+
+
+def _plan_edit_file(args: dict, path: str, p: Path, before: str) -> Change:
+    old, new = args.get("old_string"), args.get("new_string")
+    if not isinstance(old, str) or not isinstance(new, str):
+        missing = "old_string" if not isinstance(old, str) else "new_string"
+        raise ToolError(
+            f"missing argument '{missing}'. edit_file needs path, old_string (text copied from "
+            "the file) and new_string (what to put there)"
+        )
+    after, label, error = _plan_edit(before, old, new, bool(args.get("replace_all", False)))
+    if error == _EDIT_NOT_FOUND:
+        raise ToolError(_edit_not_found(path, before, old))
+    if error or after is None:
+        # The pure planner doesn't know the path; name it here so the model
+        # still gets the file in the message it has to act on.
+        raise ToolError(f"in {path}: {error.removeprefix('ERROR: ')}")
+    return Change(path, p, before, after, "edit", f"edited {path}", _loose_note(label))
+
+
+def _loose_note(label: str) -> str:
+    if not label.endswith("indented"):
+        return ""
+    return (
+        f"NOTE: old_string was missing the file's indentation ({label.removesuffix(', indented')})"
+        ", so the new text got the same one."
+    )
+
+
+def _edit_not_found(path: str, before: str, old: str) -> str:
+    text = _norm_eol(before)
+    lines = len(text_files.split_lines(text))
+    message = (
+        f"old_string not found in {path} (file has {lines} lines). "
+        f"old_string must match the file EXACTLY, including indentation."
+    )
+    near = _closest_region(text, _norm_eol(old))
+    if near:
+        message += (
+            f"\n\nClosest region:\n{near}\n\nCopy the text from there without the line numbers, "
+            "or change those lines with replace_lines(path, start_line, end_line, new_content)."
+        )
+    return message
+
+
+def _plan_line_range(args: dict, path: str, p: Path, before: str) -> Change:
+    start = _as_line(args.get("start_line"), "start_line")
+    end = _as_line(args.get("end_line"), "end_line")
+    new_content = args.get("new_content")
+    if start is None or end is None:
+        raise ToolError("replace_lines requires start_line and end_line (1-indexed, inclusive)")
+    if not isinstance(new_content, str):
+        # Left out, it used to count as "", which means "delete these lines".
+        raise ToolError(
+            f"missing argument 'new_content': the text for lines {start}-{end}. "
+            'To delete them, pass new_content="".'
+        )
+    after, s, e, error = _plan_replace_lines(before, start, end, new_content)
+    if error or after is None:
+        raise ToolError(f"{path}: {error.removeprefix('ERROR: ')}")
+    moved = len(text_files.split_lines(after)) - len(text_files.split_lines(before))
+    note = ""
+    if moved and e < len(text_files.split_lines(before)):
+        # The next call of a batch still has the numbers from before this one.
+        note = f"NOTE: what was line {e + 1} is now line {e + 1 + moved}."
+    return Change(path, p, before, after, "replace_lines", f"replaced {path}:{s + 1}-{e}", note)
+
+
+def _plan_batch(args: dict, path: str, p: Path, before: str) -> Change:
+    from .coding_tools import plan_multi_edit
+
+    edits = args.get("edits")
+    after, error, notes = plan_multi_edit(before, edits if isinstance(edits, list) else [])
+    if error or after is None:
+        raise ToolError(error.removeprefix("ERROR: "))
+    done = f"applied {_count(len(notes), 'edit')} to {path}"
+    return Change(path, p, before, after, "edit", done, next((n for n in notes if n), ""))
+
+
+_EDIT_PLANS = {
+    "edit_file": _plan_edit_file,
+    "replace_lines": _plan_line_range,
+    "multi_edit": _plan_batch,
+}
+
+
+def plan_change(name: str, args: dict, root: Path, ctx: ToolContext | None = None) -> Change:
+    """What a file tool would do with these arguments, without doing it.
+
+    The tools, the diff in the approval prompt and the check before that prompt all come through
+    here, so what the person approves is what gets written. Raises ToolError or PathEscapeError
+    when it can't be done. With `ctx` that includes a file the model has not read as it is now.
+    """
+    if name == "write_file":
+        return _plan_write(args, root, ctx)
+    path = args.get("path")
+    p = _find_file(path, root)
+    assert isinstance(path, str)
+    blocked = _stale_file_error(ctx, p, path) if ctx is not None else None
+    if blocked:
+        raise ToolError(blocked.removeprefix("ERROR: "))
+    before, encoding = _text_to_edit(path, p)
+    change = _EDIT_PLANS[name](args, path, p, before)
+    change.encoding = encoding
+    if change.after == before:
+        raise ToolError(f"{path} already says that, so nothing would change")
+    if before.strip() and not change.after.strip() and not args.get("allow_empty"):
+        raise ToolError(f"refusing to empty {path}. Pass allow_empty=true to confirm.")
+    return change
+
+
+def change_problem(name: str, args: dict, ctx: ToolContext) -> str:
+    """What the tool would answer if this change to a file can't be made, "" when it can."""
+    name = TOOL_ALIASES.get(name.lower(), name)
+    if name != "write_file" and name not in _EDIT_PLANS:
+        return ""
+    try:
+        plan_change(name, args, ctx.root, ctx)
+    except (PathEscapeError, ToolError) as exc:
+        return f"ERROR: {exc}"
+    except Exception:  # whatever it is, the tool itself reports it
+        return ""
+    return ""
+
+
+def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
+    """The body of every tool that changes one text file."""
+    try:
+        change = plan_change(name, args, ctx.root, ctx)
+    except (PathEscapeError, ToolError) as exc:
+        return f"ERROR: {exc}"
+    p, before, after = change.file, change.before, change.after
+    if change.op == "write" and after == before:
+        return f"OK: {change.path} already has exactly this text, so it was left alone"
+    if not ctx.confirm("file change", change.done):
+        return "ERROR: user denied edit"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        recoded = _write_text_raw(p, after, change.encoding)
+    except OSError as exc:
+        return f"ERROR: {_blocked(change.path, exc)}"
+    _record_edit(ctx, p, before, after, change.op, change.encoding)
+    adds, dels = _diff.stats(before, after)
+    notes = "".join(f"\n{note}" for note in (change.note, recoded and f"NOTE: {recoded}") if note)
+    return f"OK: {change.done} +{adds} -{dels}{notes}" + _syntax_note(p, before, after)
+
+
+def t_write_file(args: dict, ctx: ToolContext) -> str:
+    return apply_change("write_file", args, ctx)
+
+
+def t_edit_file(args: dict, ctx: ToolContext) -> str:
+    return apply_change("edit_file", args, ctx)
 
 
 def t_replace_lines(args: dict, ctx: ToolContext) -> str:
-    path = args["path"]
-    start = args.get("start_line")
-    end = args.get("end_line")
-    new_content = args.get("new_content", "")
-    if start is None or end is None:
-        return "ERROR: replace_lines requires start_line and end_line (1-indexed, inclusive)"
-    try:
-        p = _resolve_contained(path, ctx.root)
-    except PathEscapeError as exc:
-        return f"ERROR: {exc}"
-    if not p.exists():
-        return f"ERROR: file not found: {path}"
-    stale = _stale_file_error(ctx, p, path)
-    if stale:
-        return stale
-    raw = _read_text_robust(p)
-    new_text, s, e, error = _plan_replace_lines(raw, int(start), int(end), new_content)
-    if error:
-        return error
-    assert new_text is not None
-    if not ctx.confirm("file edit (replace_lines)", f"{path}: lines {s + 1}-{e}"):
-        return "ERROR: user denied edit"
-    if raw.strip() and not new_text.strip() and not args.get("allow_empty"):
-        return f"ERROR: refusing to empty {path}. Pass allow_empty=true."
-    _write_text_raw(p, new_text)
-    _record_edit(ctx, p, raw, new_text, "replace_lines")
-    adds, dels = _diff.stats(raw, new_text)
-    return f"OK: replaced {path}:{s + 1}-{e} +{adds} -{dels}" + _syntax_note(p, new_text)
+    return apply_change("replace_lines", args, ctx)
 
 
 def preview_change(name: str, args: dict, root: Path) -> tuple[str, str, str] | None:
@@ -732,83 +1103,77 @@ def preview_change(name: str, args: dict, root: Path) -> tuple[str, str, str] | 
     patch instead of "edit_file · replace 1 occurrence(s)". Approving a change
     you can't see is the thing this exists to fix.
 
-    Every branch delegates to the same pure planner the tool itself uses, so a
-    previewed diff cannot disagree with what gets written. Returns None when
-    the change can't be predicted (unknown tool, unreadable file, a match that
-    would fail anyway) — the caller falls back to the plain summary rather than
-    guessing, since a *wrong* diff is worse than no diff.
+    It is the tool's own plan, so a previewed diff cannot disagree with what
+    gets written. Returns None when the change can't be predicted (unknown tool,
+    unreadable file, a match that would fail anyway) — the caller falls back to
+    the plain summary rather than guessing, since a *wrong* diff is worse than
+    no diff.
     """
+    if name != "write_file" and name not in _EDIT_PLANS:
+        return None
     try:
-        path = args.get("path")
-        if not isinstance(path, str) or not path:
-            return None
-        p = _resolve_contained(path, root)
-
-        if name == "write_file":
-            content = args.get("content")
-            if not isinstance(content, str):
-                return None
-            existed = p.is_file()
-            before = _read_text_robust(p) if existed else ""
-            written = _restore_eol(before, _norm_eol(content)) if existed else content
-            return path, before, written
-
-        if not p.is_file():
-            return None
-        before = _read_text_robust(p)
-
-        if name == "edit_file":
-            old, new = args.get("old_string"), args.get("new_string")
-            if not isinstance(old, str) or not isinstance(new, str):
-                return None
-            edited, _label, error = _plan_edit(
-                before, old, new, bool(args.get("replace_all", False))
-            )
-            return None if error or edited is None else (path, before, edited)
-
-        if name == "replace_lines":
-            start, end = args.get("start_line"), args.get("end_line")
-            if start is None or end is None:
-                return None
-            spliced, _s, _e, error = _plan_replace_lines(
-                before, int(start), int(end), args.get("new_content", "")
-            )
-            return None if error or spliced is None else (path, before, spliced)
-
-        if name == "multi_edit":
-            from .coding_tools import plan_multi_edit
-
-            batched, error, _notes = plan_multi_edit(before, args.get("edits") or [])
-            return None if error or batched is None else (path, before, batched)
-    except (PathEscapeError, OSError, ValueError, TypeError):
+        change = plan_change(name, args, root)
+    except (PathEscapeError, ToolError, OSError, ValueError, TypeError):
         # A preview must never be able to break the approval prompt itself.
         return None
-    return None
+    return change.path, change.before, change.after
+
+
+def _find_folder(path: Any, root: Path) -> Path:
+    """The existing folder a tool was asked about. Raises ToolError or PathEscapeError."""
+    path = str(path or ".")
+    p = _resolve_contained(path, root)
+    if p.is_file():
+        raise ToolError(f"{path} is a file, not a folder. read_file shows what is in it.")
+    if not p.is_dir():
+        raise ToolError(_not_found(path, p, root, folder=True))
+    return p
 
 
 def t_list_dir(args: dict, ctx: ToolContext) -> str:
-    path = args.get("path", ".")
+    path = args.get("path") or "."
     try:
-        p = _resolve_contained(path, ctx.root)
-    except PathEscapeError as exc:
+        p = _find_folder(path, ctx.root)
+        entries = sorted(os.scandir(p), key=lambda e: (not e.is_dir(), e.name.lower()))
+    except (PathEscapeError, ToolError) as exc:
         return f"ERROR: {exc}"
-    if not p.exists():
-        return f"ERROR: not found: {path}"
-    if not p.is_dir():
-        return f"ERROR: not a directory: {path}"
-    rows = []
-    for entry in sorted(p.iterdir(), key=lambda e: (not e.is_dir(), e.name)):
+    except OSError as exc:
+        return f"ERROR: {_blocked(path, exc)}"
+    rows, hidden = [], []
+    for entry in entries:
+        name = f"{entry.name}/" if entry.is_dir() else entry.name
         if entry.name.startswith("."):
+            hidden.append(name)
             continue
-        kind = "dir " if entry.is_dir() else "file"
         try:
-            size = entry.stat().st_size if entry.is_file() else 0
+            size = _size(entry.stat().st_size) if entry.is_file() else ""
         except OSError:
-            size = 0
-        rows.append(f"  {kind}  {size:>9}  {entry.name}")
-    header = f"{path}  ({len(rows)} entries)"
-    body = "\n".join(rows) if rows else "(empty or only dotfiles)"
-    return _truncate(f"{header}\n{body}")
+            size = ""
+        rows.append(f"  {'dir ' if entry.is_dir() else 'file'}  {size:>9}  {name}")
+    shown, more = _whole_rows(rows)
+    out = f"{path}  ({_count(len(rows), 'item')})\n" + ("\n".join(shown) or "(empty)")
+    if more:
+        out += f"\n[{more:,} more. glob finds files here by name, for example *.pdf]"
+    if hidden:
+        out += f"\n[Hidden: {', '.join(hidden[:20])}{', …' if len(hidden) > 20 else ''}]"
+    return out
+
+
+def _whole_rows(rows: list[str], most: int | None = None) -> tuple[list[str], int]:
+    """The rows that fit in one answer, and how many are left out.
+
+    Cut between two rows: half a path at the end of a list is a file that doesn't exist.
+    """
+    room = MAX_OUTPUT_CHARS
+    shown: list[str] = []
+    for row in rows[:most]:
+        room -= len(row) + 1
+        if room < 0 and shown:
+            break
+        shown.append(row)
+    if len(shown) < len(rows):
+        _remember_truncated("\n".join(rows))
+    return shown, len(rows) - len(shown)
 
 
 def _grep_options(args: dict) -> tuple[int, int, str, str]:
@@ -833,242 +1198,187 @@ def _grep_options(args: dict) -> tuple[int, int, str, str]:
     return before, after, file_glob, mode
 
 
-def t_grep(args: dict, ctx: ToolContext) -> str:
-    import fnmatch
+# How long a search may take. It says so when it had to stop there.
+_GREP_SECONDS = 20.0
+_GLOB_SECONDS = 10.0
+_MOST_HITS = 200
+_MOST_PATHS = 500
 
-    pattern = args.get("pattern") or args.get("query") or args.get("regex")
+
+def _around(line: str, start: int, width: int = 300) -> str:
+    """The part of a long line that the match is in. A minified file is one line of a megabyte."""
+    if len(line) <= width:
+        return line.rstrip()
+    at = max(0, min(start - width // 3, len(line) - width))
+    return ("…" if at else "") + line[at : at + width] + ("…" if at + width < len(line) else "")
+
+
+def t_grep(args: dict, ctx: ToolContext) -> str:
+    pattern = str(args.get("pattern") or args.get("query") or args.get("regex") or "")
     if not pattern:
         return "ERROR: missing argument 'pattern'"
-    path = args.get("path", ".")
-    case_insensitive = bool(args.get("case_insensitive", False))
+    # `.*word` finds the lines `word` finds, but Python tries it from every letter of a line. On
+    # a minified file, one line of a megabyte, that stopped the whole app.
+    pattern = re.sub(r"^(?:\.\*\??)+(?!\+)", "", pattern)
+    path = args.get("path") or "."
     before, after, file_glob, mode = _grep_options(args)
+    root = ctx.root.resolve()
     try:
-        p = _resolve_contained(path, ctx.root)
-    except PathEscapeError as exc:
+        base = _resolve_contained(path, root)
+        if not base.is_dir():
+            named = base.exists() or base.suffix
+            base = _find_file(path, root) if named else _find_folder(path, root)
+    except (PathEscapeError, ToolError) as exc:
         return f"ERROR: {exc}"
 
-    home = Path.home().resolve()
-    target = p.resolve()
-    if target == home or target == Path(home.anchor):
-        return f"ERROR: grep target {p} is too broad. Specify a narrower path."
-
-    import shutil as _sh
-
-    rg = _sh.which("rg")
-    if rg and p.exists():
-        # --no-require-git: rg only applies .gitignore inside a repository,
-        # but the Python fallback below applies it everywhere. Without this
-        # the two paths disagree in a non-repo directory — the exact class
-        # of bug this filtering exists to remove.
-        cmd = [rg, "-n", "--no-heading", "--color=never", "--no-require-git", "-m", "200"]
-        if case_insensitive:
-            cmd.append("-i")
-        if file_glob:
-            cmd += ["--glob", file_glob]
-        if mode == "files_with_matches":
-            cmd.append("-l")
-        elif mode == "count":
-            cmd.append("-c")
-        else:
-            if before:
-                cmd += ["-B", str(before)]
-            if after:
-                cmd += ["-A", str(after)]
-        cmd.extend(["--", pattern, str(p)])
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        except subprocess.TimeoutExpired:
-            return "ERROR: rg timed out after 30s"
-        if proc.returncode in (0, 1):
-            out = proc.stdout.strip()
-            return _truncate(out) if out else "(no matches)"
-
-    flags = re.IGNORECASE if case_insensitive else 0
+    notes = []
+    flags = re.IGNORECASE if args.get("case_insensitive") else 0
     try:
         rx = re.compile(pattern, flags)
-    except re.error as e:
-        return f"ERROR: bad regex: {e}"
-    # ripgrep (the branch above) skips gitignored files for free. Without the
-    # same filter here the SAME search returns different results depending on
-    # whether `rg` happens to be installed. The same goes for every option
-    # above: an answer that changes with what is installed is worse than either
-    # answer alone.
-    from .gitignore import matcher_for
+    except re.error as exc:
+        # "foo(" and "C:\\Users": somebody who writes that is looking for that.
+        rx = re.compile(re.escape(pattern), flags)
+        notes.append(f"[Not a regular expression ({exc}), so searched for exactly this text.]")
 
-    ignores = matcher_for(ctx.root)
-    # Candidates come from the resolved `p`, so relativize against the
-    # resolved root too. Against the raw root, any workspace reached through a
-    # symlink (macOS /var -> /private/var) or a Windows 8.3 short name
-    # (RUNNER~1) failed is_relative_to and every hit came back as an absolute
-    # path, while rg, given the same input, printed relative ones.
-    root_real = ctx.root.resolve()
-    matches: list[str] = []
-    targets = [p] if p.is_file() else list(p.rglob("*")) if p.is_dir() else []
-    scanned = 0
-    total = 0
-    MAX_SCAN = 2000
-    for f in targets:
-        if not f.is_file():
-            continue
-        if ignores.is_ignored(f):
-            continue
-        if any(s in f.parts for s in (".cache", "site-packages", ".tox", ".pytest_cache")):
-            continue
-        if file_glob and not (
-            fnmatch.fnmatch(f.name, file_glob) or fnmatch.fnmatch(str(f), file_glob)
-        ):
-            continue
-        scanned += 1
-        if scanned > MAX_SCAN:
-            matches.append(f"…[scanned {MAX_SCAN}+ files, stopping]")
-            return _truncate("\n".join(matches))
-        rel = f.relative_to(root_real) if f.is_relative_to(root_real) else f
-        try:
-            with f.open("r", errors="replace") as fp:
-                lines = fp.read().splitlines()
-        except (OSError, UnicodeDecodeError):
-            continue
-
-        hits = [i for i, line in enumerate(lines) if rx.search(line)]
-        if not hits:
-            continue
-        if mode == "files_with_matches":
-            matches.append(str(rel))
-            if len(matches) >= 200:
-                matches.append("…[200 file cap]")
+    clock, skipped = _search.Clock(_GREP_SECONDS), _search.Skipped()
+    content = mode == "content"
+    hits = _search.hits(
+        root,
+        base,
+        rx,
+        file_glob,
+        (before, after) if content else (0, 0),
+        mode == "files_with_matches",
+        clock,
+        skipped,
+        NO_WINDOW,
+    )
+    rows: list[str] = []
+    found: dict[str, int] = {}
+    room, full = MAX_OUTPUT_CHARS, False
+    for hit in hits:
+        if hit.start >= 0:
+            full = sum(found.values()) >= _MOST_HITS if content else len(found) > _MOST_HITS
+            if full:
                 break
-            continue
-        if mode == "count":
-            matches.append(f"{rel}:{len(hits)}")
-            if len(matches) >= 200:
-                matches.append("…[200 file cap]")
+            found[hit.path] = found.get(hit.path, 0) + 1
+        if content:
+            # ':' both sides for a match, '-' both sides for context: grep's own convention.
+            sep = ":" if hit.start >= 0 else "-"
+            row = f"{hit.path}{sep}{hit.number}{sep} {_around(hit.text, hit.start)}"
+            room -= len(row) + 1
+            if room < 0:
+                full = True
                 break
-            continue
-
-        emitted: set[int] = set()
-        for i in hits:
-            lo = max(0, i - before)
-            hi = min(len(lines), i + after + 1)
-            for j in range(lo, hi):
-                if j in emitted:
-                    continue
-                emitted.add(j)
-                # ':' both sides for a match, '-' both sides for context —
-                # grep's convention, and ripgrep's, so output reads the same
-                # whichever branch above produced it.
-                sep = ":" if rx.search(lines[j]) else "-"
-                matches.append(f"{rel}{sep}{j + 1}{sep} {lines[j].rstrip()}")
-            total += 1
-            if total >= 200:
-                matches.append("…[200 match cap]")
-                return _truncate("\n".join(matches))
-    return _truncate("\n".join(matches) if matches else "(no matches)")
+            rows.append(row)
+    if mode == "files_with_matches":
+        rows = list(found)[:_MOST_HITS]
+    elif mode == "count":
+        rows = [f"{name}:{count}" for name, count in list(found.items())[:_MOST_HITS]]
+    if full:
+        notes.append("[There are more. Narrow it with path= or glob=.]")
+    if clock.stopped:
+        notes.append(
+            f"[Stopped after {clock.seconds:.0f} seconds, so not every file was searched. "
+            "Narrow it with path= or glob=.]"
+        )
+    if skipped.big:
+        notes.append(f"[Not searched, too big: {', '.join(skipped.big[:5])}]")
+    return "\n".join([*(rows or ["(no matches)"]), *notes])
 
 
 def t_glob(args: dict, ctx: ToolContext) -> str:
-    import fnmatch
-
-    pattern = args["pattern"]
+    pattern = str(args.get("pattern") or "").strip().replace("\\", "/")
+    if not pattern:
+        return "ERROR: missing argument 'pattern', for example **/*.md"
+    root = ctx.root.resolve()
+    # The folders that are written out are walked to, not searched for. That takes no time, and
+    # it is the only way into one that searches leave out, such as node_modules.
+    parts = pattern.split("/")
+    fixed = next(
+        (i for i, part in enumerate(parts[:-1]) if set(part) & set("*?[{")), len(parts) - 1
+    )
+    folder, wanted = "/".join(parts[:fixed]), "/".join(parts[fixed:])
     try:
-        base = _resolve_contained(args.get("path", "."), ctx.root)
-    except PathEscapeError as exc:
+        inside = _contain(_resolve(folder or ".", _find_folder(args.get("path"), root)), root)
+    except (PathEscapeError, ToolError) as exc:
         return f"ERROR: {exc}"
-    if not base.exists() or not base.is_dir():
-        return f"ERROR: not a directory: {base}"
-    from .gitignore import matcher_for
+    if not inside.is_dir():
+        return f"(no matches: there is no folder {folder})"
+    if not wanted:  # "src/"
+        wanted = "*"
 
-    ignores = matcher_for(ctx.root)
-    matches: list[str] = []
-    if "**" in pattern or "/" in pattern:
-        # `**/x` has to match `x` at the top level too. fnmatch has no idea what
-        # `**` means — it is just "any characters" to it — so `**/pyproject.toml`
-        # requires a literal slash and silently misses the file in the root of the
-        # very directory being searched. That is the most natural pattern a model
-        # writes, and getting "(no matches)" for a file it can see sends it into a
-        # retry loop. Match the zero-directory form as well.
-        patterns = [pattern]
-        if pattern.startswith("**/"):
-            patterns.append(pattern[3:])
-        # Prune ignored directories during the walk instead of enumerating the
-        # whole tree and filtering afterwards. rglob("*") descends into .venv,
-        # .git and node_modules in full before the ignore test throws every one
-        # of those paths away, which is most of the cost of a glob in any real
-        # checkout — and an agent that globs several times a turn pays it again
-        # each time.
-        # Bounded like grep's MAX_SCAN, and for the same reason. The workspace
-        # can legitimately be somewhere enormous — it defaults to $HOME when
-        # Cagentic is launched from its own install directory — and an unbounded
-        # `**/x` there walks the user's entire home directory. That is not a
-        # hypothetical: it burned twenty minutes of a turn before this cap.
-        MAX_SCAN = 20000
-        scanned = 0
-        truncated = False
-        base_str = str(base)
-        for dirpath, dirnames, filenames in os.walk(base):
-            # Relative prefix for this directory, computed once per directory
-            # rather than per entry, and without a syscall — see is_ignored_rel.
-            prefix = dirpath[len(base_str) :].lstrip(os.sep).replace(os.sep, "/")
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if not ignores.is_ignored_rel(
-                    f"{prefix}/{d}" if prefix else d, True, ancestors_clear=True
-                )
-            ]
-            for name, is_dir in [(d, True) for d in dirnames] + [(f, False) for f in filenames]:
-                scanned += 1
-                if scanned > MAX_SCAN:
-                    truncated = True
-                    break
-                rel = f"{prefix}/{name}" if prefix else name
-                if ignores.is_ignored_rel(rel, is_dir, ancestors_clear=True):
-                    continue
-                if any(fnmatch.fnmatch(rel, pat) for pat in patterns):
-                    matches.append(rel)
-            if truncated:
-                break
-        if truncated:
-            matches.append(
-                f"…[scanned {MAX_SCAN:,}+ paths under {base}, stopping. "
-                "Narrow the pattern or pass a more specific path=.]"
+    clock = _search.Clock(_GLOB_SECONDS)
+    deep = "/" in wanted or "**" in wanted
+    top = "" if inside == root else inside.relative_to(root).as_posix() + "/"
+
+    def matching(regex: re.Pattern[str], deep: bool) -> list[str]:
+        return [
+            f"{rel}/" if is_dir else rel
+            for rel, is_dir in _search.walk(root, inside, clock, deep)
+            if regex.fullmatch(rel[len(top) :])
+        ]
+
+    matches = matching(_search.glob_regex(wanted), deep)
+    if not matches and not deep:
+        below = matching(_search.glob_regex(f"**/{wanted}"), True)
+        if below:
+            count = _count(len(below), "match") if len(below) == 1 else f"{len(below):,} matches"
+            return (
+                f"(no matches in this folder itself, but {count} in the folders below it: "
+                f"use {folder + '/' if folder else ''}**/{wanted})"
             )
-    else:
-        for p in base.iterdir():
-            if ignores.is_ignored(p):
-                continue
-            if fnmatch.fnmatch(p.name, pattern):
-                matches.append(p.name)
     if str(args.get("sort", "name")).lower() == "mtime":
         # Newest first. Alphabetical order cannot answer "what did I touch
         # recently", which is most of why an agent globs a directory at all.
         def _mtime(rel: str) -> float:
             try:
-                return (base / rel).stat().st_mtime
+                return (root / rel).stat().st_mtime
             except OSError:
                 return 0.0
 
         matches.sort(key=_mtime, reverse=True)
     else:
         matches.sort()
-    return _truncate("\n".join(matches[:500]) if matches else "(no matches)")
+    shown, more = _whole_rows(matches, _MOST_PATHS)
+    if more:
+        shown.append(f"[{more:,} more. Narrow the pattern or pass a more specific path=.]")
+    if clock.stopped:
+        shown.append(
+            f"[Stopped after {clock.seconds:.0f} seconds, so not every folder was searched. "
+            "Narrow the pattern or pass a more specific path=.]"
+        )
+    return "\n".join(shown) if shown else "(no matches)"
 
 
-def t_set_workspace(args: dict, ctx: ToolContext) -> str:
-    path = args["path"]
-    create = bool(args.get("create", False))
-    p = _resolve(path, ctx.root)
+def folder_to_open(args: dict, ctx: ToolContext) -> Path:
+    """The folder that set_workspace or push_workspace switches to. Raises ToolError."""
+    p = _resolve(args["path"], ctx.root)
     if ctx.workspace_boundary is not None:
         try:
             p = _contain(p, ctx.workspace_boundary)
-        except PathEscapeError as e:
-            return f"ERROR: pinned project boundary: {e}"
+        except PathEscapeError:
+            raise ToolError(
+                "pinned project boundary: this chat belongs to a project and stays in its folder, "
+                f"{ctx.workspace_boundary}. Tell the person: they can copy the file there, or ask "
+                "in a chat outside the project."
+            ) from None
+    if p.is_file():
+        p = p.parent  # the file that is wanted, where its folder is asked for
     if not p.exists():
-        if not create:
-            return f"ERROR: directory does not exist: {p}. Pass create=true to mkdir it."
+        if not args.get("create", False):
+            raise ToolError(f"directory does not exist: {p}. Pass create=true to mkdir it.")
         p.mkdir(parents=True, exist_ok=True)
     elif not p.is_dir():
-        return f"ERROR: not a directory: {p}"
-    ctx.root = p.resolve()
+        raise ToolError(f"not a directory: {p}")
+    return p.resolve()
+
+
+def t_set_workspace(args: dict, ctx: ToolContext) -> str:
+    try:
+        ctx.root = folder_to_open(args, ctx)
+    except ToolError as exc:
+        return f"ERROR: {exc}"
     return f"OK: workspace set to {ctx.root}"
 
 
@@ -2729,7 +3039,7 @@ def windows_posix_shell() -> str | None:
 
 
 def _shell_run_invocation(cmd: str):
-    """Return (args, shell) for subprocess.run to execute `cmd` under a shell.
+    """Return (args, shell) for subprocess to execute `cmd` under a shell.
 
     On POSIX, shell=True uses /bin/sh. On Windows, shell=True uses cmd.exe,
     which rejects the Unix shell syntax the model often emits (&&, $VAR,
@@ -2746,8 +3056,50 @@ def _shell_run_invocation(cmd: str):
         posix_shell = windows_posix_shell()
         if posix_shell:
             return ([posix_shell, "-c", cmd], False)
-        return (["cmd", "/c", cmd], False)
+        return (_cmd_line(cmd), False)
     return (cmd, True)
+
+
+def _cmd_line(cmd: str) -> str:
+    """The command line that makes cmd.exe run `cmd` as it was written.
+
+    One string, not a list: subprocess escapes quotes in a list as \\", which cmd
+    doesn't know, so `type "My notes.txt"` looked for a file with the quotes in its
+    name. /s takes off the outer pair and leaves the rest alone. chcp makes cmd's
+    own output UTF-8, or ş and ğ in `dir` come in the console's old code page. And
+    cmd stops at the first line break, so further lines are chained to it.
+    """
+    lines = [line.strip() for line in cmd.splitlines() if line.strip()]
+    return f'cmd /d /s /c "chcp 65001 >nul 2>&1 & {" & ".join(lines)}"'
+
+
+def shell_description(config: object = None, commands: bool = True) -> str:
+    """The system and what run_bash really is on it, for the system prompt.
+
+    The tool's own description is the same everywhere and speaks of a sandbox and a
+    persistent shell. On Windows neither holds, and the model wasn't told it was on
+    Windows at all: it sent Unix commands to cmd.exe and lost every `cd`.
+    """
+    from . import sandbox
+
+    windows = os.name == "nt"
+    system = "Windows" if windows else "macOS" if sys.platform == "darwin" else "Linux"
+    if not commands:
+        return system
+    if not windows:
+        text = f"{system}. run_bash is sh."
+    elif windows_posix_shell():
+        text = "Windows. run_bash is Git Bash: Unix commands, paths like /c/Users."
+    else:
+        text = (
+            "Windows. run_bash is cmd.exe: dir, type and findstr, not ls, cat and grep. "
+            "For anything more, use the powershell tool."
+        )
+    if windows:
+        text += " Every command starts in the working dir, so write `cd folder && ...`."
+    if sandbox.backend(config or {}) == "none":
+        text += " Commands are not sandboxed here, and always have the network."
+    return text
 
 
 def shell_sandbox_settings(ctx: ToolContext, args: dict) -> tuple[bool, bool]:
@@ -2768,15 +3120,105 @@ def shell_sandbox_settings(ctx: ToolContext, args: dict) -> tuple[bool, bool]:
     return enabled, network
 
 
-def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: int) -> str | None:
-    """Run `cmd` in the workspace's persistent shell, or None to fall back.
+def stop_requested(ctx: ToolContext) -> Callable[[], bool]:
+    """Whether the person has pressed Stop, for a tool that is waiting on something."""
+    return getattr(getattr(ctx, "engine", None), "stopping", None) or (lambda: False)
 
-    Returning None (rather than an error) on every unhappy path is deliberate:
-    a session is an optimisation, and a user whose shell died should still get
-    their command run.
+
+def seconds_argument(args: dict, default: float, most: float = 3600.0) -> float:
+    """A tool call's `timeout` in seconds, whatever the model wrote there."""
+    try:
+        value = float(str(args.get("timeout")).lower().rstrip("s "))
+    except ValueError:
+        return default
+    if value > 3 * most:
+        value /= 1000  # milliseconds, which other agents count in
+    return min(value, most) if value > 0 else default
+
+
+# What a command prints when it asked something and got no answer.
+_WANTED_INPUT = re.compile(
+    r"EOFError|EOF when reading|not a (?:tty|terminal)|no tty present|terminal is required|"
+    r"stdin is not|could not read (?:Username|Password)|\[y/n\]|\(y(?:es)?/n(?:o)?\)",
+    re.IGNORECASE,
+)
+
+
+def command_result(
+    code: int,
+    streams: list[tuple[str, str]],
+    *,
+    ended: str = "",
+    network: bool = True,
+    notes: "list[str] | None" = None,
+) -> str:
+    """What the model, and the person who opens the row, reads about a command.
+
+    `ended` says why it was cut off, if it was. What it printed until then is kept:
+    "timed out after 60s" alone told nobody that the server had been up all along.
     """
     from . import sandbox as _sandbox
-    from .shell_session import POOL
+
+    printed = "\n".join(text for _name, text in streams)
+    if ended:
+        parts = [f"ERROR: {ended}"]
+    else:
+        parts = [f"{'PASS' if code == 0 else 'FAIL'} (exit code {code})"]
+    for name, text in streams:
+        if text.strip():
+            parts.append(f"--- {name}{' so far' if ended else ''} ---\n{text}")
+    if not printed.strip():
+        parts.append("(no output)")
+    if code != 0 and not ended:
+        if not network and _sandbox.looks_like_network_denial(printed):
+            # The most confusing sandbox failure by far: the command looks
+            # broken when it was only offline. Name the fix in the result the
+            # model reads, so it can re-request rather than flailing.
+            parts.append(
+                "NOTE: the shell sandbox denies network access by default. If this "
+                "command genuinely needs the network, call run_bash again with "
+                "network=true — the user will be shown that it wants network access."
+            )
+        if _WANTED_INPUT.search(printed):
+            parts.append(
+                "NOTE: nobody can type into a command here. Put the answer in the command "
+                "itself, for example with -y or `echo y | …`."
+            )
+        if "Python was not found" in printed:
+            parts.append(
+                "NOTE: Python isn't installed on this PC. This `python` is only Windows' link "
+                "to the Microsoft Store. Try `py`, or ask the user to install it from python.org."
+            )
+        hint = _analyze_failure(printed, "")
+        if hint:
+            parts.append(hint)
+    parts.extend(notes or [])
+    return _truncate_ends("\n".join(parts))
+
+
+TIMED_OUT_NOTE = (
+    "NOTE: it was ended, with everything it started. Pass a longer timeout if it needs one. "
+    "A server or a watcher never finishes: use bash_async for that. If it was waiting for "
+    "input, it can't get any here."
+)
+
+
+def _confinement_note(note: str) -> list[str]:
+    # Never let a missing sandbox be silent: the user's safety expectation
+    # depends on knowing whether one is actually in place.
+    return [f"NOTE: {note}"] if note.startswith("NOT sandboxed") else []
+
+
+def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> str | None:
+    """Run `cmd` in the workspace's persistent shell, or None to fall back.
+
+    None (rather than an error) whenever there is no shell to run it in: a session
+    is an optimisation, and a user whose shell can't start should still get their
+    command run. Once it has been handed the command there is no falling back,
+    because that would run it a second time.
+    """
+    from . import sandbox as _sandbox
+    from .shell_session import EXITED, NOT_RUNNING, POOL, STOPPED
 
     if not POOL.supported():
         return None
@@ -2789,7 +3231,9 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: int) -> str
     enabled, network = shell_sandbox_settings(ctx, args)
     # The sandbox profile is baked into the shell at launch, so a call whose
     # confinement differs from the session's cannot reuse it.
-    key = f"{Path(ctx.root).resolve()}|{enabled}|{network}"
+    # A chat has a shell of its own, or one chat's `cd` moved the next one's commands.
+    chat = getattr(engine, "session_id", "")
+    key = f"{Path(ctx.root).resolve()}|{enabled}|{network}|{chat}"
     argv, use_shell, note = _sandbox.wrap(
         ["/bin/sh"], False, workspace=Path(ctx.root), network=network, enabled=enabled
     )
@@ -2801,39 +3245,36 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: int) -> str
 
     with session.lock:
         with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            code, output, error = session.run(cmd, timeout=timeout)
-    if error:
-        # Died or timed out: the caller retries one-shot, which also reports
-        # the timeout in the shape the model already understands.
-        logger.info("shell session unusable (%s); falling back to one-shot", error)
+            code, output, error = session.run(cmd, timeout, stop_requested(ctx))
+    if error == NOT_RUNNING:
         return None
-
-    status = "PASS" if code == 0 else "FAIL"
-    parts = [f"{status} (exit code {code})"]
-    if output:
-        # Session mode merges stderr into stdout — one stream is what makes the
-        # single-reader design deadlock-free. Label it honestly.
-        parts.append(f"--- output ---\n{output}")
-    if code != 0:
-        if not network and _sandbox.looks_like_network_denial(output):
-            parts.append(
-                "NOTE: the shell sandbox denies network access by default. If this "
-                "command genuinely needs the network, call run_bash again with "
-                "network=true — the user will be shown that it wants network access."
-            )
-        hint = _analyze_failure(output, "")
-        if hint:
-            parts.append(hint)
-    if note.startswith("NOT sandboxed"):
-        parts.append(f"NOTE: {note}")
-    return _truncate_ends("\n".join(parts))
+    ended = ""
+    notes = []
+    if error and error != EXITED:
+        ended = error
+        if error != STOPPED:
+            notes.append(TIMED_OUT_NOTE)
+    if error:
+        notes.append(
+            "NOTE: the shell was started again, so any `cd` or variable is back to the start."
+        )
+    # Session mode merges stderr into stdout — one stream is what makes the
+    # single-reader design deadlock-free. Label it honestly.
+    return command_result(
+        code,
+        [("output", output)],
+        ended=ended,
+        network=network,
+        notes=[*notes, *_confinement_note(note)],
+    )
 
 
 def t_run_bash(args: dict, ctx: ToolContext) -> str:
+    from . import processes
     from . import sandbox as _sandbox
 
     cmd = args["command"]
-    timeout = int(args.get("timeout", 60))
+    timeout = seconds_argument(args, 120)
     if not ctx.confirm("shell command", cmd):
         return "ERROR: user denied command"
 
@@ -2850,9 +3291,7 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
     try:
         with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
             # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
-            # bubblewrap) or a launch inside the Windows AppContainer. Output is
-            # decoded with errors="replace" either way, so bytes the locale codec
-            # can't decode don't blow up the tool call.
+            # bubblewrap) or a launch inside the Windows AppContainer.
             proc, note = _sandbox.run(
                 run_cmd,
                 use_shell,
@@ -2861,9 +3300,10 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
                 network=network,
                 enabled=enabled,
                 config=getattr(getattr(ctx, "engine", None), "config", None),
+                stop=stop_requested(ctx),
             )
-    except subprocess.TimeoutExpired:
-        return f"ERROR: timed out after {timeout}s"
+    except (subprocess.TimeoutExpired, processes.Stopped) as exc:
+        return ended_result(exc)
     except FileNotFoundError as exc:
         # The sandbox binary vanished between the availability check and the
         # run. Say so rather than reporting it as the command's own failure.
@@ -2877,30 +3317,23 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
             f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
             '"Confine commands" in Settings > Tools to run commands unconfined.'
         )
-    status = "PASS" if proc.returncode == 0 else "FAIL"
-    parts = [f"{status} (exit code {proc.returncode})"]
-    if proc.stdout:
-        parts.append(f"--- stdout ---\n{proc.stdout}")
-    if proc.stderr:
-        parts.append(f"--- stderr ---\n{proc.stderr}")
-    if proc.returncode != 0:
-        if not network and _sandbox.looks_like_network_denial(proc.stderr or "", proc.stdout or ""):
-            # The most confusing sandbox failure by far: the command looks
-            # broken when it was only offline. Name the fix in the result the
-            # model reads, so it can re-request rather than flailing.
-            parts.append(
-                "NOTE: the shell sandbox denies network access by default. If this "
-                "command genuinely needs the network, call run_bash again with "
-                "network=true — the user will be shown that it wants network access."
-            )
-        hint = _analyze_failure(proc.stdout, proc.stderr)
-        if hint:
-            parts.append(hint)
-    if note.startswith("NOT sandboxed"):
-        # Never let a missing sandbox be silent: the user's safety expectation
-        # depends on knowing whether one is actually in place.
-        parts.append(f"NOTE: {note}")
-    return _truncate_ends("\n".join(parts))
+    return command_result(
+        proc.returncode,
+        [("stdout", proc.stdout), ("stderr", proc.stderr)],
+        network=network,
+        notes=_confinement_note(note),
+    )
+
+
+def ended_result(exc: Exception) -> str:
+    """The result of a command that ran out of time or was stopped."""
+    from . import processes
+
+    streams = [(name, str(getattr(exc, name, None) or "")) for name in ("stdout", "stderr")]
+    seconds = getattr(exc, "timeout", None)
+    if seconds is None:
+        return command_result(-1, streams, ended=str(exc))
+    return command_result(-1, streams, ended=processes.timed_out(seconds), notes=[TIMED_OUT_NOTE])
 
 
 def t_bash_async(args: dict, ctx: ToolContext) -> str:
@@ -2908,7 +3341,8 @@ def t_bash_async(args: dict, ctx: ToolContext) -> str:
     if bg is None:
         return "ERROR: background executor not available"
     cmd = args["command"]
-    timeout = int(args.get("timeout", 600))
+    # No limit unless asked: ten minutes ended every dev server in the middle of the work.
+    timeout = seconds_argument(args, float("inf"), most=86_400)
     if not ctx.confirm("background shell command", cmd):
         return "ERROR: user denied command"
     enabled, network = shell_sandbox_settings(ctx, args)
@@ -2919,8 +3353,9 @@ def t_bash_async(args: dict, ctx: ToolContext) -> str:
         sandbox=enabled,
         network=network,
         config=getattr(getattr(ctx, "engine", None), "config", None),
+        chat=getattr(getattr(ctx, "engine", None), "session_id", None) or "",
     )
-    return f"OK: queued {job_id}  (poll with task_status / task_wait)"
+    return f"OK: started {job_id}  (task_status shows its output, task_stop ends it)"
 
 
 # ============================================================================
@@ -2954,6 +3389,15 @@ def t_task_list(args: dict, ctx: ToolContext) -> str:
     return "\n".join(t.short() for t in tasks[:60])
 
 
+def _job_text(job) -> str:
+    """What a background job has printed, also while it is running."""
+    if job.command is not None:
+        # The last of it: that is where a server says it is ready, or why it isn't.
+        out = "\n".join(text.rstrip() for text in job.command.output() if text.strip())
+        return f"--- output so far ---\n{out[-4000:]}" if out else "(no output so far)"
+    return job.result
+
+
 def t_task_status(args: dict, ctx: ToolContext) -> str:
     bg = getattr(ctx, "background", None)
     if bg is None:
@@ -2961,21 +3405,21 @@ def t_task_status(args: dict, ctx: ToolContext) -> str:
     job = bg.status(args["task_id"])
     if not job:
         return f"ERROR: no background job {args['task_id']}"
-    summary = job.result.splitlines()[0][:160] if job.result else ""
-    return f"{job.id}  status={job.status}  kind={job.kind}  label={job.label[:80]}\n{summary}"
+    text = _job_text(job) if job.status == "running" else "\n".join(job.result.splitlines()[:1])
+    return f"{job.id}  status={job.status}  kind={job.kind}  label={job.label[:80]}\n{text}"
 
 
 def t_task_wait(args: dict, ctx: ToolContext) -> str:
     bg = getattr(ctx, "background", None)
     if bg is None:
         return "ERROR: background executor not available"
-    timeout = float(args.get("timeout", 60))
-    job = bg.wait(args["task_id"], timeout=timeout)
+    timeout = seconds_argument(args, 60)
+    job = bg.wait(args["task_id"], timeout=timeout, stop=stop_requested(ctx))
     if not job:
         return f"ERROR: no background job {args['task_id']}"
     if job.status == "running":
-        return f"still running after {timeout}s"
-    return _truncate(f"{job.id} finished {job.status}\n\n{job.result}")
+        return f"still running after {timeout:g}s\n{_job_text(job)}"
+    return _truncate_ends(f"{job.id} finished {job.status}\n\n{job.result}")
 
 
 def t_task_output(args: dict, ctx: ToolContext) -> str:
@@ -2985,7 +3429,7 @@ def t_task_output(args: dict, ctx: ToolContext) -> str:
     if bg is not None:
         job = bg.status(tid)
         if job:
-            return _truncate(f"[bg {job.id} status={job.status}]\n{job.result}")
+            return _truncate_ends(f"[bg {job.id} status={job.status}]\n{_job_text(job)}")
     if tasks is not None:
         t = tasks.get(tid)
         if t:
@@ -3209,7 +3653,9 @@ def t_sleep(args: dict, ctx: ToolContext) -> str:
 
     secs = float(args.get("seconds", 1))
     secs = max(0.0, min(60.0, secs))
-    _time.sleep(secs)
+    stop, until = stop_requested(ctx), _time.monotonic() + secs
+    while (left := until - _time.monotonic()) > 0 and not stop():
+        _time.sleep(min(left, 0.1))
     return f"OK: slept {secs}s"
 
 
@@ -3251,14 +3697,14 @@ def t_skill(args: dict, ctx: ToolContext) -> str:
     if op == "get":
         if not candidate:
             return f"ERROR: no skill '{name}'"
-        return _truncate(candidate.read_text(errors="replace"))
+        return _truncate(text_files.decode(candidate.read_bytes()))
     if op == "use":
         if not candidate:
             return f"ERROR: no skill '{name}'"
         engine = getattr(ctx, "engine", None)
         if engine is None:
             return "ERROR: engine not available"
-        body = candidate.read_text(errors="replace")
+        body = text_files.decode(candidate.read_bytes())
         if not engine.messages or engine.messages[0].get("role") != "system":
             # Nothing to attach to — reporting OK here made an attach that
             # never happened look successful.
@@ -3574,7 +4020,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a text file, or extract the text from a PDF or Word (.docx) document. Returns line-numbered content.",
+            "description": (
+                "Read a text, PDF or Word (.docx) file, with line numbers. start_line and "
+                "end_line read a part of a long one."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3590,7 +4039,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Create or overwrite a file with the given content. Asks for approval.",
+            "description": (
+                "Create a file or replace all of its text. Can't make .docx, .xlsx, .pdf "
+                "or pictures: write .html, .md or .csv. Asks for approval."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3605,7 +4057,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Replace an exact string in a file. old_string must be unique unless replace_all=true.",
+            "description": (
+                "Replace old_string by new_string in a file. Copy old_string exactly as "
+                "read_file shows it; it must be there once, or use replace_all."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3622,7 +4077,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "replace_lines",
-            "description": "Surgical line-range replacement (1-indexed, inclusive). Use when edit_file fails on string matching.",
+            "description": (
+                "Replace lines start_line to end_line of a file, both included, by "
+                "new_content. For when edit_file can't find the text."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3639,7 +4097,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_dir",
-            "description": "List entries in a directory (skips dotfiles).",
+            "description": "List the files and folders in one folder, with their sizes.",
             "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
         },
     },
@@ -3648,11 +4106,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "grep",
             "description": (
-                "Recursive regex search. Skips .git, node_modules and gitignored files. "
-                "context=N surrounds each hit with N lines either side (or before=/after= "
-                "separately); glob='*.py' restricts which files are searched; "
-                "mode='files_with_matches' lists just the filenames and mode='count' "
-                "the per-file totals, both far cheaper than reading every hit."
+                "Search inside files with a regex. glob='*.py' limits which files, "
+                "context=2 adds lines around, mode='files_with_matches' lists only names."
             ),
             "parameters": {
                 "type": "object",
@@ -3678,9 +4133,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "glob",
             "description": (
-                "File pattern matching; ** matches at any depth including the top "
-                "level. sort='mtime' returns most-recently-modified first, which is "
-                "what you want for 'what changed lately'."
+                "Find files by name: '**/*.pdf' looks in every folder, '*.pdf' only in "
+                "this one. sort='mtime' lists the last changed first."
             ),
             "parameters": {
                 "type": "object",
@@ -3697,7 +4151,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "set_workspace",
-            "description": "Change the workspace directory used to resolve relative paths.",
+            "description": (
+                "Switch to another folder. The file tools only reach what is inside the "
+                "current one."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4636,12 +5093,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_bash",
-            "description": "Run a shell command in the workspace. Requires user approval. Runs in a sandbox: it can read the system but can only write inside the workspace, and has NO network access unless you pass network=true. Commands share one persistent shell, so `cd` and exported variables persist between calls.",
+            "description": "Run a shell command in the workspace. Requires user approval. Runs in a sandbox: it can read the system but can only write inside the workspace, and has NO network access unless you pass network=true. Commands share one persistent shell, so `cd` and exported variables persist between calls. Nobody can type into it: pass -y and the like.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout": {"type": "integer"},
+                    "timeout": {"type": "integer", "description": "Seconds, 120 if left out."},
                     "network": {
                         "type": "boolean",
                         "description": "Request network access for this command (installs, downloads, git fetch/push). The user sees that it was requested when approving. Leave unset for anything that doesn't need the internet.",
@@ -4659,12 +5116,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "bash_async",
-            "description": "Run a shell command in the background. Returns a job id; poll with task_status / task_wait. Sandboxed exactly like run_bash — workspace-only writes, no network unless network=true.",
+            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id; task_status shows what it printed so far, task_wait waits for it. It ends when Cagentic closes. Sandboxed exactly like run_bash — workspace-only writes, no network unless network=true.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout": {"type": "integer"},
+                    "timeout": {"type": "integer", "description": "Seconds. Left out: no limit."},
                     "network": {
                         "type": "boolean",
                         "description": "Request network access for this command.",
@@ -5223,6 +5680,123 @@ TOOL_ALIASES: dict[str, str] = {
     # Collama-era name for the server listing.
     "mcp_servers": "mcp_list_servers",
 }
+
+
+def canonical_name(name: str) -> str:
+    """The tool a call by this name runs, found the way dispatch() finds it."""
+    if name in _all_tools():
+        return name
+    return TOOL_ALIASES.get(str(name).lower(), name)
+
+
+# What models call an argument when they misremember its name.
+_ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
+    "path": (
+        "file_path",
+        "filepath",
+        "file",
+        "filename",
+        "file_name",
+        "directory",
+        "dir",
+        "folder",
+    ),
+    "paths": ("files", "file_paths", "path", "file"),
+    "content": ("text", "contents", "file_content", "file_text"),
+    "new_content": ("content", "text", "new_text", "new_string"),
+    "old_string": ("old_str", "old_text", "old"),
+    "new_string": ("new_str", "new_text", "new"),
+    "start_line": ("start", "line_start"),
+    "end_line": ("end", "line_end"),
+    "pattern": ("query", "regex", "name", "glob"),
+    "command": ("cmd",),
+}
+
+
+@lru_cache(maxsize=1)
+def _argument_schemas() -> dict[str, dict]:
+    """What each tool takes, from the same schemas the model is shown."""
+    schemas = _cached_tool_schemas(frozenset(TOOL_GROUPS), False)
+    return {s["function"]["name"]: s["function"].get("parameters") or {} for s in schemas}
+
+
+def tidy_arguments(name: str, args: dict) -> dict:
+    """The arguments the way the tool wants them, where a model got them nearly right.
+
+    Small local models send "10" for 10, "false" for false, `file` for `path`, a list as text,
+    null for what they mean to leave out, and a path with quotes or a line break around it.
+    Every one of those was an error, or worse: "false" counts as true, so an edit meant for one
+    place was made everywhere. Only what can mean one thing is changed.
+    """
+    schema = _argument_schemas().get(canonical_name(name), {})
+    return _tidy(args, schema) if args and isinstance(args, dict) else args
+
+
+def _tidy(args: dict, schema: dict) -> dict:
+    takes = schema.get("properties") or {}
+    tidy = dict(args)
+    for right, wrong in _ARGUMENT_ALIASES.items():
+        if right in takes and tidy.get(right) is None:
+            sent = next((w for w in wrong if w not in takes and tidy.get(w) is not None), None)
+            if sent:
+                tidy[right] = tidy.pop(sent)
+    for key, spec in takes.items():
+        if key not in tidy:
+            continue
+        tidy[key] = _as_type(tidy[key], spec)
+        if tidy[key] is None and key not in schema.get("required", ()):
+            del tidy[key]
+        elif key == "path" and isinstance(tidy[key], str):
+            tidy[key] = _plain_path(tidy[key])
+        elif key == "paths" and isinstance(tidy[key], list):
+            tidy[key] = [_plain_path(p) if isinstance(p, str) else p for p in tidy[key]]
+    return tidy
+
+
+def _as_type(value: Any, spec: dict) -> Any:
+    """`value` as the type the schema asks for, or as it is when that isn't clear."""
+    kind, items = spec.get("type"), spec.get("items") or {}
+    if isinstance(value, str) and kind not in (None, "string"):
+        word = value.strip().lower()
+        if word in ("", "null", "none"):
+            return None
+        if kind == "boolean":
+            return {
+                "true": True,
+                "yes": True,
+                "1": True,
+                "false": False,
+                "no": False,
+                "0": False,
+            }.get(word, value)
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = value
+        # One path where a list of them is wanted.
+        value = value if kind == "array" and isinstance(parsed, (int, float)) else parsed
+    if kind == "integer" and isinstance(value, float) and value.is_integer():
+        return int(value)
+    if kind == "string" and isinstance(value, (int, float)):
+        return json.dumps(value)
+    if kind == "array" and isinstance(value, (str, dict)):
+        value = [value]
+    if kind == "array" and isinstance(value, list) and items.get("properties"):
+        return [_tidy(item, items) if isinstance(item, dict) else item for item in value]
+    return value
+
+
+def _plain_path(path: str) -> str:
+    """A path without what models wrap around it."""
+    path = path.strip()
+    if len(path) > 2 and path[0] == path[-1] and path[0] in "\"'`":
+        path = path[1:-1].strip()
+    if path.lower().startswith("file://"):
+        from urllib.parse import urlsplit
+        from urllib.request import url2pathname
+
+        path = url2pathname(urlsplit(path).path)
+    return path
 
 
 def dispatch(name: str, args: dict, ctx: ToolContext) -> str:

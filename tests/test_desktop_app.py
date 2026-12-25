@@ -488,7 +488,7 @@ def test_quit_from_the_tray_really_closes(tmp_path):
 
 
 def test_a_sign_in_launch_shows_the_window_when_setup_needs_the_person(tmp_path, monkeypatch):
-    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", lambda self: [])
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", lambda self: [])
     app = desktop.DesktopApp(tmp_path / "log")
     window = HideableWindow()
     app.window = window

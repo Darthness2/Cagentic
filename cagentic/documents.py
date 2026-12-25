@@ -15,16 +15,20 @@ OLE compound file with no stdlib reader. Ask the user to "Save As .docx".
 
 from __future__ import annotations
 
+import time
 import xml.etree.ElementTree as ET
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 
 # Extensions this module knows how to turn into text.
 SUPPORTED = {".pdf", ".docx"}
 
-# Stop pulling text out of a huge document once we have comfortably more
-# than read_file will ever surface — keeps a 2000-page PDF from hanging.
+# How much of a document goes into a message when the whole file is put there.
 _EXTRACT_CHAR_CAP = 120_000
+# read_file shows a document in parts, so it wants all of it. A PDF of thousands of pages, or a
+# damaged one, must not hang the reply.
+_EXTRACT_SECONDS = 30.0
 
 
 class DocumentError(RuntimeError):
@@ -36,16 +40,26 @@ def is_document(path: Path) -> bool:
     return path.suffix.lower() in SUPPORTED
 
 
-def extract_text(path: Path) -> str:
-    """Extract plain text from a supported document.
+@lru_cache(maxsize=2)
+def whole_text(path: Path, version: str) -> str:
+    """All the text of a document, kept while the file stays as it is (`version`).
+
+    A model reads a long document in twenty calls, and taking the text out again for each of them
+    took longer than reading it.
+    """
+    return extract_text(path, most=None)
+
+
+def extract_text(path: Path, most: int | None = _EXTRACT_CHAR_CAP) -> str:
+    """Extract plain text from a supported document, about the first `most` characters of it.
 
     Raises DocumentError with a human-readable reason on any failure.
     """
     ext = path.suffix.lower()
     if ext == ".docx":
-        return _extract_docx(path)
+        return _extract_docx(path, most)
     if ext == ".pdf":
-        return _extract_pdf(path)
+        return _extract_pdf(path, most)
     if ext == ".doc":
         raise DocumentError(
             "the old binary .doc format isn't supported — open it in Word "
@@ -54,24 +68,13 @@ def extract_text(path: Path) -> str:
     raise DocumentError(f"unsupported document type: {ext or '(no extension)'}")
 
 
-def read_text_or_document(path: Path) -> str:
-    """Read any file as text — transparently extracting PDF/DOCX.
-
-    Plain files are read with errors='replace'. Raises DocumentError on a
-    document failure, OSError on a plain-file IO error.
-    """
-    if is_document(path):
-        return extract_text(path)
-    return path.read_text(errors="replace")
-
-
 # --------------------------------------------------------------- DOCX -------
 
 # WordprocessingML main namespace — stable across every .docx since 2007.
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
-def _extract_docx(path: Path) -> str:
+def _extract_docx(path: Path, most: int | None) -> str:
     try:
         zf = zipfile.ZipFile(path)
     except zipfile.BadZipFile as e:
@@ -115,8 +118,8 @@ def _extract_docx(path: Path) -> str:
                 parts.append("\n")
         paragraphs.append("".join(parts))
         total += len(paragraphs[-1])
-        if total > _EXTRACT_CHAR_CAP:
-            paragraphs.append("… [document truncated — it's large; ask for a specific section]")
+        if most is not None and total > most:
+            paragraphs.append("… [the document goes on: read_file shows the rest of its lines]")
             break
 
     text = "\n".join(paragraphs).strip()
@@ -126,7 +129,7 @@ def _extract_docx(path: Path) -> str:
 # --------------------------------------------------------------- PDF --------
 
 
-def _extract_pdf(path: Path) -> str:
+def _extract_pdf(path: Path, most: int | None) -> str:
     try:
         from pypdf import PdfReader
     except ImportError:
@@ -173,6 +176,7 @@ def _extract_pdf(path: Path) -> str:
     out: list[str] = []
     total = 0
     extracted_any = False
+    end = time.monotonic() + _EXTRACT_SECONDS
     for i, page in enumerate(pages, 1):
         try:
             txt = (page.extract_text() or "").strip()
@@ -183,11 +187,16 @@ def _extract_pdf(path: Path) -> str:
         header = f"[page {i} of {len(pages)}]"
         out.append(f"{header}\n{txt}" if txt else f"{header}  (no extractable text)")
         total += len(txt)
-        if total > _EXTRACT_CHAR_CAP:
+        if i == len(pages):
+            break
+        if most is not None and total > most:
             out.append(
-                f"… [stopped after {i} pages — the PDF is large; ask "
-                f"for a specific page or section]"
+                f"… [these are the first {i} of {len(pages)} pages: read_file shows the rest of "
+                "its lines]"
             )
+            break
+        if time.monotonic() > end:
+            out.append(f"… [only the first {i} of {len(pages)} pages: the rest takes too long]")
             break
 
     if not extracted_any:

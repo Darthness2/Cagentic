@@ -20,6 +20,7 @@ import pytest
 
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
+from cagentic.engine import STOPPED
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
 
@@ -217,7 +218,9 @@ def test_stop_ends_the_wait_for_a_silent_model(gw, ollama, waiting_for, first_me
     assert turn.ends_within(2), "the turn went on waiting"
     _until(lambda: len(ollama.hung_up) == 1)  # Ollama was told, so it stopped as well
     assert not turn.text("error")
-    assert gw.engine.messages[-1] == {"role": "user", "content": "Wait for it"}
+    asked_for, answer = gw.engine.messages[-2:]
+    assert asked_for == {"role": "user", "content": "Wait for it"}
+    assert answer == {"role": "assistant", "content": "", "ending": STOPPED}
     getattr(ollama, waiting_for).set()
     following = Turn(gw, "Next")
     assert following.ends_within(5)
