@@ -11,6 +11,7 @@ re-upload is folded under one row without becoming unreachable.
 from __future__ import annotations
 
 import itertools
+import re
 from pathlib import Path
 
 import pytest
@@ -368,37 +369,65 @@ def test_models_on_another_computer_are_not_judged_by_this_one() -> None:
 # -- what to recommend --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("tag", "billions"),
-    [("8b", 8.0), ("270m", 0.27), ("1.7b", 1.7), ("e4b", 4.0), ("", 0.0), ("latest", 0.0)],
-)
-def test_a_size_tag_is_read_as_a_parameter_count(tag: str, billions: float) -> None:
-    assert model_hub.tag_params(tag) == pytest.approx(billions * 1e9)
+BIG_CARD = Hardware(ram=64 * GB, gpu="NVIDIA GeForce RTX 4090", vram=24 * GB)
+MAC_128 = Hardware(ram=128 * GB, gpu="Apple M4 Max", unified=True)
 
 
-def test_picks_are_models_this_machine_runs_well() -> None:
-    picks = model_hub.recommend(GAMING_PC)
-    assert picks and picks[0]["role"] == "best"
-    assert all(p["fit"] == "good" for p in picks)
-    assert all(p["fit_note"] for p in picks)
-    assert len({p["model"] for p in picks}) == len(picks)
-    # Nothing that can't hold a conversation.
-    assert not any("embed" in p["model"] for p in picks)
+def _picks(hw: Hardware) -> dict[str, dict]:
+    picks = model_hub.recommend(hw)
+    assert len({p["role"] for p in picks}) == len({p["model"] for p in picks}) == len(picks)
+    return {p["role"]: p for p in picks}
 
 
-def test_a_bigger_machine_is_offered_a_bigger_model() -> None:
-    small = model_hub.recommend(OFFICE_LAPTOP)[0]
-    large = model_hub.recommend(GAMING_PC)[0]
-    assert large["size"] > small["size"]
+@pytest.mark.parametrize("hw", [h for h in COMPUTERS.values() if h.ram] + [BIG_CARD, MAC_128])
+def test_picks_are_models_this_machine_runs_well(hw: Hardware) -> None:
+    picks = _picks(hw)
+    assert next(iter(picks)) == "best"
+    assert all(p["fit"] == "good" and p["fit_note"] and p["why"] for p in picks.values())
+    # Nothing that can't hold a conversation or use the assistant's tools.
+    assert all("tools" in p["caps"] for p in picks.values())
+    if "alt" in picks:
+        # Another size of the same family is no second opinion.
+        maker, other = (re.match("[a-z]+", picks[r]["model"])[0] for r in ("best", "alt"))
+        assert maker != other
 
 
-def test_the_picks_cover_a_lighter_option_and_code() -> None:
-    roles = [p["role"] for p in model_hub.recommend(GAMING_PC)]
-    assert "fast" in roles and "code" in roles
-    best, fast = (
-        next(p for p in model_hub.recommend(GAMING_PC) if p["role"] == r) for r in ("best", "fast")
-    )
-    assert fast["size"] < best["size"]
+def test_a_computer_too_small_for_any_model_is_offered_none() -> None:
+    assert model_hub.recommend(Hardware(ram=4 * GB)) == []
+
+
+def test_a_better_computer_is_offered_a_more_capable_model() -> None:
+    # It went by the number of parameters, and led with a dense 31B that ran at 3 words a second.
+    order = [model_hub._BEST.index(_picks(hw)["best"]["model"]) for hw in (OWNER, MACBOOK)]
+    assert order == sorted(order) and len(set(order)) == 2
+    assert _picks(OFFICE_LAPTOP)["best"]["size"] < 3e9
+
+
+def test_the_quicker_pick_is_quicker_than_the_best_one() -> None:
+    # The owner's best one works from memory as well, so what fits the graphics card is quicker.
+    best, fast = (_picks(OWNER)[role] for role in ("best", "fast"))
+    assert best["size"] > OWNER.vram > fast["size"]
+    assert fast["fit_note"] == "Fits your graphics card"
+    # Where the best one fits the card as well, only one that has much less to do is quicker.
+    best, fast = (_picks(BIG_CARD)[role] for role in ("best", "fast"))
+    assert best["fit_note"] == fast["fit_note"] == "Fits your graphics card"
+    assert "mixture" not in best["desc"] and "mixture" in fast["desc"]
+
+
+def test_a_better_model_that_takes_patience_is_not_the_first_suggestion() -> None:
+    picks = _picks(BIG_CARD)
+    # 58 GB, of which two thirds are read from memory: worth offering, not worth starting with.
+    assert picks["best"]["size"] < 24e9 < 40e9 < picks["big"]["size"]
+    assert "Loading it takes a minute or more" in picks["big"]["why"]
+    # With 128 GB for models it is the best one and nothing special.
+    apple = _picks(MAC_128)
+    assert apple["best"]["model"] == picks["big"]["model"] and "big" not in apple
+
+
+def test_a_model_for_code_is_offered_where_there_is_a_good_one() -> None:
+    assert _picks(OWNER)["code"]["desc"] and _picks(BIG_CARD)["code"]["desc"]
+    # The coding models for an 8 GB laptop are from 2024, and today's general ones beat them.
+    assert "code" not in _picks(OFFICE_LAPTOP)
 
 
 def test_an_unreadable_machine_still_gets_a_safe_start() -> None:

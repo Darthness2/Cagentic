@@ -616,6 +616,37 @@ def test_library_search_matches_name_and_description():
     )
 
 
+def test_the_library_says_how_big_every_download_is():
+    # Nobody could tell what "qwen3:32b · Download" would cost them: the size was nowhere.
+    families = {m["name"]: m for m in model_hub.search_library("")}
+    for family in families.values():
+        # A family that comes in one size has no size in its name, and "" stands for it.
+        assert list(family["about"]) == (family["sizes"] or [""])
+        assert list(family["about"]) == list(family["fits"]) == list(family["fit_notes"])
+        sizes = list(family["about"].values())
+        assert all(isinstance(n, int) and 100e6 < n < 1e12 for n in sizes)
+    # What ollama.com shows for them. All of these were a guess of 0.65 bytes for a parameter,
+    # which made 7.2 GB of Gemma "about 1.3 GB".
+    assert families["qwen3"]["about"]["32b"] == 20_000_000_000
+    assert families["gemma4"]["about"]["e2b"] == 7_200_000_000
+    assert families["glm-ocr"]["about"] == {"": 2_200_000_000}
+
+
+def test_the_library_knows_the_models_of_today():
+    # Qwen 4 is what the owner of this app runs, and it wasn't in the list (Dec 2026).
+    have = {f"{m['name']}:{s}" for m in model_hub.search_library("") for s in m["about"]}
+    assert {"qwen4:35b-a3b", "muse-glimmer-1.5:30b", "inkling-2-mini:26b-a5b"} <= have
+    assert {"qwen3.8:27b", "ornith-1.5:9b", "mistral-5-nano:95b-a7b", "lfm2.5:8b"} <= have
+
+
+def test_a_model_that_cannot_chat_is_listed_only_for_who_asks():
+    everything = [m["name"] for m in model_hub.search_library("")]
+    assert not any("embed" in name for name in everything) and "bge-m3" not in everything
+    for asked in ("nomic-embed-text", "bge", "embedding"):
+        found = model_hub.search_library(asked)
+        assert found and all(m["caps"] == ["embedding"] for m in found)
+
+
 # ------------------------------------------------------------- downloads --
 
 

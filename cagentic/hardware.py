@@ -305,7 +305,8 @@ _MIXTURES = frozenset(
     {
         *("qwen3next", "qwen4exp", "gptoss", "llama4", "dbrx", "grok", "arctic", "jamba", "olmoe"),
         *("deepseek2", "deepseek32", "deepseek4", "deepseek41", "glmdsa", "glm5next", "ergo"),
-        *("inkling2", "inkling2loop", "nemochonk", "mistral4", "minimaxm2", "minimaxm3", "mimo2"),
+        *("inkling2", "inkling2loop", "nemochonk", "mistral4", "mistral5", "mimo2"),
+        *("minimaxm2", "minimaxm3"),
         *("hyv3", "hyv4", "hyv4flash", "hunyuanmoe", "laguna", "flint", "step35", "bailingmoe3"),
         *("kimik2", "kimik3", "kimilinear", "dots1", "cogvlmmoe"),
     }
@@ -325,12 +326,13 @@ _EXPERTS = re.compile(
     re.IGNORECASE,
 )
 _LEAN_NAME = re.compile(r"gemma-?4[:n-]e\d|qwen-?3\.[5-9]", re.IGNORECASE)
+# Google's small models are mostly tables to look words up in.
+_TABLES = re.compile(r"gemma-?(?:4|3n)[:-]e\d", re.IGNORECASE)
 
-# The largest files that still answer at a reading pace from system memory. A mixture of experts
-# reads about a tenth of itself for each word, and a card takes over the heavy part of the work.
-_QUICK = 3.5e9
-_QUICK_MIXTURE = 35e9
-_QUICK_MIXTURE_BESIDE_A_CARD = 80e9
+# The most a model may read for each word to answer at a reading pace from system memory, and the
+# most when a graphics card takes over the heavy part of it.
+_QUICK = 4.5e9
+_QUICK_BESIDE_A_CARD = 10e9
 # "Room to spare" is a fifth of what there is.
 _ROOMY = 0.8
 # What a card whose memory can't be read has at most, among those people have at home.
@@ -345,6 +347,13 @@ def is_mixture(name: str, architecture: str) -> bool:
     """Whether this is a mixture of experts, which uses a small part of itself at a time."""
     kind = _kind(architecture)
     return kind in _MIXTURES or kind.endswith("moe") or bool(_EXPERTS.search(name))
+
+
+def at_work(size: float, *, name: str = "", architecture: str = "", **_: Any) -> float:
+    """Roughly how many bytes of a model are read for each word: the fewer, the quicker it is."""
+    if is_mixture(name, architecture):
+        return size / 8
+    return size * 0.4 if _TABLES.search(name) else size
 
 
 def needed(
@@ -409,17 +418,16 @@ def verdict(
     mixture = is_mixture(name, architecture)
     card, together = _rooms(hw)
     roomy = need <= together * _ROOMY
-    quick = _QUICK
-    if mixture:
-        quick = _QUICK_MIXTURE_BESIDE_A_CARD if card else _QUICK_MIXTURE
+    working = at_work(size, name=name, architecture=architecture)
+    limit = _QUICK_BESIDE_A_CARD if card and working < size else _QUICK
 
     unread = ""
     if hw.elsewhere:
         unread = "Your models run on another computer"
     elif size <= 0:
         unread = "Its size isn't known"
-    elif need <= card or hw.ram > 0 and roomy and size <= quick:
-        return {"fit": "good", "fit_note": _why_quick(hw, mixture, whole=need <= card)}
+    elif need <= card or hw.ram > 0 and roomy and working <= limit:
+        return {"fit": "good", "fit_note": _why_quick(hw, working < size, whole=need <= card)}
     elif hw.ram <= 0:
         unread = "This computer's memory couldn't be read"
     elif hw.unread and need <= _rooms(replace(hw, vram=_LARGEST_CARD))[1]:
@@ -453,18 +461,27 @@ def verdict(
     return {"fit": "slow", "fit_note": note}
 
 
-def _why_quick(hw: Hardware, mixture: bool, whole: bool) -> str:
+def _why_quick(hw: Hardware, partly: bool, whole: bool) -> str:
     cards = f"your graphics card{'s' if hw.cards > 1 else ''}"
     if hw.unified:
         return "Fits this computer's memory"
     if whole:
         return f"Fits {cards}"
-    if not mixture:
+    if not partly:
         return "Small enough to run well without a graphics card"
     if hw.vram >= _MIN_DEDICATED:
         why = "but only a small part of it works at a time, so it stays quick"
         return f"Bigger than {cards}, {why}"
     return "Only a small part of it works at a time, so it runs well without a graphics card"
+
+
+def patience(hw: Hardware) -> str:
+    """What to expect of a model that takes up most of this computer."""
+    loading = "Loading it takes a minute or more."
+    if hw.vram >= _MIN_DEDICATED:
+        cards = f"graphics card{'s' if hw.cards > 1 else ''}"
+        return f"Larger than your {cards}, so it uses this computer's memory as well. {loading}"
+    return f"It fills much of this computer's memory. {loading}"
 
 
 def fit(hw: Hardware, size: int, **model: Any) -> str:

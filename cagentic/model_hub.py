@@ -857,98 +857,198 @@ def hf_files(repo: str) -> dict:
 
 # ------------------------------------------------------- Ollama library --
 
-# Curated from ollama.com/library (Dec 2026). Each entry is a family; `sizes` are
-# its parameter tags, pulled as `<name>:<size>`. Capabilities mirror the badges
-# the library shows. `arch` is the family Ollama reports for them, and `mixtures`
-# the sizes that are mixtures of experts, which decides what fits. Ordered by what
-# someone setting up a local assistant most likely wants, not by raw popularity.
+# Curated from ollama.com/library (Dec 2026). Each entry is a family, and `sizes` are its tags,
+# pulled as `<name>:<size>`, with what each of them downloads in GB: the default 4-bit build and
+# the part that reads images. For the families of this autumn that is what Hugging Face says of the
+# same files. "" is a family that comes in one size without a name. Capabilities mirror the badges
+# the library shows. `arch` is the kind of model Ollama reports for them, and `mixtures` the sizes
+# that are mixtures of experts where the kind doesn't say so, which decides what fits. `longest` is
+# the context they take at most, where that is short. Ordered by what someone setting up a local
+# assistant most likely wants, not by raw popularity.
 OLLAMA_LIBRARY: list[dict] = [
     {
-        "name": "qwen3.5",
-        "desc": "Alibaba's open multimodal family: chat, code, vision and reasoning in one model.",
-        "sizes": ["0.8b", "2b", "4b", "9b", "27b", "35b", "122b"],
+        "name": "qwen4",
+        "desc": "Alibaba's newest: long tasks, code and images, and quick for its size.",
+        "sizes": {"35b-a3b": 36},
+        "caps": ["vision", "tools", "thinking"],
+        "arch": "qwen4exp",
+    },
+    {
+        "name": "muse-glimmer-1.5",
+        "desc": "Meta's model for long tasks and code, made to fit a 24 GB graphics card.",
+        "sizes": {"30b": 19},
+        "caps": ["vision", "tools", "thinking"],
+        "arch": "muse-glimmer",
+    },
+    {
+        "name": "inkling-2-mini",
+        "desc": "Thinking Machines' small mixture of experts for chat, code and images.",
+        "sizes": {"26b-a5b": 18},
+        "caps": ["vision", "tools", "thinking"],
+        "arch": "inkling2_loop",
+    },
+    {
+        "name": "qwen3.8",
+        "desc": "Alibaba's all-round 27B, a favourite for coding.",
+        "sizes": {"27b": 18},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
-        "mixtures": ["35b", "122b"],
     },
     {
         "name": "gemma4",
-        "desc": "Google's newest multi-size family for reasoning, coding and multimodal work.",
-        "sizes": ["e2b", "e4b", "12b", "26b", "31b"],
+        "desc": "Google's family for reasoning, coding and multimodal work, from laptops up.",
+        "sizes": {"e2b": 7.2, "e4b": 9.6, "12b": 7.7, "26b": 18, "31b": 20},
         "caps": ["vision", "tools", "thinking"],
         "arch": "gemma4",
         "mixtures": ["26b"],
     },
     {
+        "name": "qwen3.5",
+        "desc": "Alibaba's multimodal family in every size: chat, code, vision and reasoning.",
+        "sizes": {"0.8b": 1.0, "2b": 2.7, "4b": 3.4, "9b": 6.6, "27b": 17, "35b": 24, "122b": 81},
+        "caps": ["vision", "tools", "thinking"],
+        "arch": "qwen35",
+        "mixtures": ["35b", "122b"],
+    },
+    {
         "name": "gpt-oss",
         "desc": "OpenAI's open-weight models for reasoning and agentic tasks.",
-        "sizes": ["20b", "120b"],
+        "sizes": {"20b": 14, "120b": 65},
         "caps": ["tools", "thinking"],
         "arch": "gptoss",
     },
     {
-        "name": "qwen3",
-        "desc": "Dense and mixture-of-experts models with a switchable thinking mode.",
-        "sizes": ["0.6b", "1.7b", "4b", "8b", "14b", "30b", "32b", "235b"],
-        "caps": ["tools", "thinking"],
-        "arch": "qwen3",
-        "mixtures": ["30b", "235b"],
+        "name": "ornith-1.5",
+        "desc": "Trained for coding agents, and strong at it for its size.",
+        "sizes": {"9b": 6.7, "35b": 23, "122b": 77},
+        "caps": ["vision", "tools", "thinking"],
+        "arch": "qwen35",
+        "mixtures": ["35b", "122b"],
+    },
+    {
+        "name": "mistral-5-nano",
+        "desc": "Mistral AI's 95B mixture of experts, for computers with a lot of memory.",
+        "sizes": {"95b-a7b": 58},
+        "caps": ["vision", "tools", "thinking"],
+        "arch": "nemochonk",
     },
     {
         "name": "qwen3.6",
         "desc": "Qwen update focused on agentic coding.",
-        "sizes": ["27b", "35b"],
+        "sizes": {"27b": 17, "35b": 24},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
         "mixtures": ["35b"],
     },
     {
+        "name": "nemotron-3.5-lightning",
+        "desc": "NVIDIA's quick mixture of experts for agents.",
+        "sizes": {"30b": 25},
+        "caps": ["tools", "thinking"],
+        "arch": "nemotron_h_moe",
+    },
+    {
+        "name": "nemotron-3.5-bolt",
+        "desc": "NVIDIA's 74B mixture of experts, packed to fit in 24 GB.",
+        "sizes": {"74b-a9b-iq2": 24},
+        "caps": ["vision", "tools", "thinking"],
+        "arch": "nemotron_h_moe",
+    },
+    {
+        "name": "qwen3",
+        "desc": "Dense and mixture-of-experts models with a switchable thinking mode.",
+        "sizes": {
+            **{"0.6b": 0.523, "1.7b": 1.4, "4b": 2.5, "8b": 5.2, "14b": 9.3},
+            **{"30b": 19, "32b": 20, "235b": 142},
+        },
+        "caps": ["tools", "thinking"],
+        "arch": "qwen3",
+        "mixtures": ["30b", "235b"],
+    },
+    {
         "name": "qwen3-coder",
         "desc": "Alibaba's coding and agentic models, built for long tool-calling sessions.",
-        "sizes": ["30b", "480b"],
+        "sizes": {"30b": 19, "480b": 290},
         "caps": ["tools"],
         "arch": "qwen3moe",
     },
     {
+        "name": "ministral-3",
+        "desc": "Mistral AI's small models for chat and images.",
+        "sizes": {"3b": 3.0, "8b": 6.0, "14b": 9.1},
+        "caps": ["vision", "tools"],
+        "arch": "mistral3",
+    },
+    {
+        "name": "devstral-small-2",
+        "desc": "Mistral AI's 24B model for coding agents.",
+        "sizes": {"24b": 15},
+        "caps": ["vision", "tools"],
+        "arch": "mistral3",
+    },
+    {
+        "name": "granite4.2",
+        "desc": "IBM's models for work with documents and tools.",
+        "sizes": {"3b": 2.2, "8b": 5.4, "30b": 18},
+        "caps": ["tools", "thinking"],
+        "arch": "granite",
+    },
+    {
+        "name": "lfm2.5",
+        "desc": "Liquid AI's mixtures of experts, quick even without a graphics card.",
+        "sizes": {"8b": 5.2, "24b": 14.5},
+        "caps": ["tools", "thinking"],
+        "arch": "lfm2moe",
+    },
+    {
+        "name": "glm-4.7-flash",
+        "desc": "Z.ai's 30B mixture of experts for code and tools.",
+        "sizes": {"": 19},
+        "caps": ["tools", "thinking"],
+        "arch": "deepseek2",
+    },
+    {
         "name": "deepseek-r1",
         "desc": "DeepSeek's open reasoning models that think before they answer.",
-        "sizes": ["1.5b", "7b", "8b", "14b", "32b", "70b", "671b"],
+        "sizes": {
+            **{"1.5b": 1.1, "7b": 4.7, "8b": 5.2, "14b": 9.0, "32b": 20, "70b": 43, "671b": 404},
+        },
         "caps": ["tools", "thinking"],
         "arch": "qwen2",
         "mixtures": ["671b"],
     },
     {
         "name": "gemma3",
-        "desc": "Google's most capable model that still runs on a single GPU.",
-        "sizes": ["270m", "1b", "4b", "12b", "27b"],
+        "desc": "Google's family before Gemma 4, still good at reading images.",
+        "sizes": {"270m": 0.292, "1b": 0.815, "4b": 3.3, "12b": 8.1, "27b": 17},
         "caps": ["vision"],
         "arch": "gemma3",
     },
     {
         "name": "llama3.2",
         "desc": "Meta's small models for fast answers on modest hardware.",
-        "sizes": ["1b", "3b"],
+        "sizes": {"1b": 1.3, "3b": 2.0},
         "caps": ["tools"],
         "arch": "llama",
     },
     {
         "name": "llama3.1",
         "desc": "Meta's general-purpose family, from laptop to datacentre sizes.",
-        "sizes": ["8b", "70b", "405b"],
+        "sizes": {"8b": 4.9, "70b": 43, "405b": 243},
         "caps": ["tools"],
         "arch": "llama",
     },
     {
         "name": "llama3.3",
         "desc": "A 70B model that performs close to far larger Llamas.",
-        "sizes": ["70b"],
+        "sizes": {"70b": 43},
         "caps": ["tools"],
         "arch": "llama",
     },
     {
         "name": "qwen3-vl",
         "desc": "Qwen's vision-language models for images, screenshots and documents.",
-        "sizes": ["2b", "4b", "8b", "30b", "32b", "235b"],
+        "sizes": {"2b": 1.9, "4b": 3.3, "8b": 6.1, "30b": 20, "32b": 21, "235b": 143},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen3vl",
         "mixtures": ["30b", "235b"],
@@ -956,124 +1056,135 @@ OLLAMA_LIBRARY: list[dict] = [
     {
         "name": "qwen2.5-coder",
         "desc": "Qwen 2.5 tuned for code generation and repair.",
-        "sizes": ["0.5b", "1.5b", "3b", "7b", "14b", "32b"],
+        "sizes": {"0.5b": 0.398, "1.5b": 0.986, "3b": 1.9, "7b": 4.7, "14b": 9.0, "32b": 20},
         "caps": ["tools"],
         "arch": "qwen2",
+        "longest": 32768,
     },
     {
         "name": "mistral-nemo",
         "desc": "A 12B model with a 128k context window, built with NVIDIA.",
-        "sizes": ["12b"],
+        "sizes": {"12b": 7.1},
         "caps": ["tools"],
         "arch": "llama",
     },
     {
         "name": "mistral",
         "desc": "Mistral AI's fast, capable 7B model.",
-        "sizes": ["7b"],
+        "sizes": {"7b": 4.4},
         "caps": ["tools"],
         "arch": "llama",
+        "longest": 32768,
     },
     {
         "name": "phi4",
         "desc": "Microsoft's 14B model, strong at reasoning for its size.",
-        "sizes": ["14b"],
+        "sizes": {"14b": 9.1},
         "caps": [],
         "arch": "phi3",
+        "longest": 16384,
     },
     {
         "name": "glm-ocr",
         "desc": "Multimodal OCR for complex documents, tables and forms.",
-        "sizes": [],
+        "sizes": {"": 2.2},
         "caps": ["vision", "tools"],
+        "arch": "glmocr",
     },
     {
         "name": "minicpm-v",
         "desc": "Compact vision-language model for image understanding.",
-        "sizes": ["8b"],
+        "sizes": {"8b": 5.5},
         "caps": ["vision"],
         "arch": "qwen2",
+        "longest": 32768,
     },
     {
         "name": "smollm2",
         "desc": "Tiny models that run almost anywhere.",
-        "sizes": ["135m", "360m", "1.7b"],
+        "sizes": {"135m": 0.271, "360m": 0.726, "1.7b": 1.8},
         "caps": ["tools"],
         "arch": "llama",
+        "longest": 8192,
     },
     {
         "name": "dolphin3",
         "desc": "Instruction-tuned general assistant based on Llama 3.1 8B.",
-        "sizes": ["8b"],
+        "sizes": {"8b": 4.9},
         "caps": [],
         "arch": "llama",
     },
+    # What can't chat is listed only for somebody who searches for it.
     {
         "name": "nomic-embed-text",
         "desc": "Text embeddings with a large context window, for search and memory.",
-        "sizes": [],
+        "sizes": {"": 0.274},
         "caps": ["embedding"],
+        "arch": "nomic-bert",
+        "longest": 2048,
     },
     {
         "name": "qwen3-embedding",
         "desc": "Qwen3-based multilingual text embeddings.",
-        "sizes": ["0.6b", "4b", "8b"],
+        "sizes": {"0.6b": 0.639, "4b": 2.5, "8b": 4.7},
         "caps": ["embedding"],
+        "arch": "qwen3",
     },
     {
         "name": "bge-m3",
         "desc": "BAAI's multilingual embedding model.",
-        "sizes": ["567m"],
+        "sizes": {"567m": 1.2},
         "caps": ["embedding"],
+        "arch": "bert",
+        "longest": 8192,
     },
 ]
 
 
-# Bytes per parameter of the 4-bit build Ollama serves by default (qwen3:8b is 5.2 GB for
-# 8.2B parameters). Only used to sort library sizes into what fits; the download shows the
-# real size as it runs.
-_Q4_BYTES_PER_PARAM = 0.65
+def _library_name(entry: dict, size: str) -> str:
+    return f"{entry['name']}:{size}" if size else str(entry["name"])
 
 
-def tag_params(tag: str) -> float:
-    """The parameter count a size tag names: '8b' is 8e9, '270m' is 2.7e8, 'e4b' is 4e9."""
-    match = re.search(r"(\d+(?:\.\d+)?)([bm])$", (tag or "").lower())
-    if not match:
-        return 0.0
-    return float(match.group(1)) * (1e9 if match.group(2) == "b" else 1e6)
-
-
-def tag_bytes(tag: str) -> int:
-    return int(tag_params(tag) * _Q4_BYTES_PER_PARAM)
+def _about(entry: dict, size: str) -> int:
+    """What a size of a library family downloads, in bytes. ollama.com counts in thousands."""
+    return int(entry["sizes"][size] * 1e9)
 
 
 def library_verdict(
     entry: dict, size: str, hw: hardware.Hardware, context: int = hardware.DEFAULT_CONTEXT
 ) -> dict[str, str]:
     """`hardware.verdict` for one size of a library family."""
+    return hardware.verdict(hw, _about(entry, size), context=context, **_kind(entry, size))
+
+
+def _kind(entry: dict, size: str) -> dict[str, Any]:
+    """What `hardware` wants to know about one size of a library family beside its bytes."""
     kind = str(entry.get("arch") or "")
     if size in entry.get("mixtures", ()):
         kind += "moe"
-    name = f"{entry['name']}:{size}"
-    return hardware.verdict(hw, tag_bytes(size), name=name, architecture=kind, context=context)
+    return {
+        "name": _library_name(entry, size),
+        "architecture": kind,
+        "longest": int(entry.get("longest") or 0),
+    }
 
 
-def library_fits(
-    entry: dict, hw: hardware.Hardware, context: int = hardware.DEFAULT_CONTEXT
-) -> tuple[dict[str, str], str]:
-    """Each size of a library family as a fit, and the largest that runs well ('' if none)."""
-    fits = {size: library_verdict(entry, size, hw, context)["fit"] for size in entry["sizes"]}
-    good = [size for size in entry["sizes"] if fits[size] == "good"]
-    return fits, max(good, key=tag_bytes, default="")
-
-
-def _is_general(entry: dict) -> bool:
-    name = entry["name"]
-    return (
-        "tools" in entry["caps"]
-        and "embedding" not in entry["caps"]
-        and not any(word in name for word in ("coder", "ocr", "embed", "-vl"))
-    )
+# The general models worth suggesting in December 2026, the most capable first, by what Artificial
+# Analysis measures (Mistral 5 Nano 36, Muse Glimmer 1.5 31, Qwen 4 25) and, for those it has no
+# number for, by what people who run them at home report. All of them can use tools.
+_BEST = (
+    *("mistral-5-nano:95b-a7b", "muse-glimmer-1.5:30b", "qwen4:35b-a3b", "inkling-2-mini:26b-a5b"),
+    *("qwen3.8:27b", "qwen3.6:35b", "gemma4:31b", "gemma4:26b", "qwen3.5:9b", "gpt-oss:20b"),
+    *("gemma4:12b", "granite4.2:8b", "qwen3.5:4b", "gemma4:e4b", "lfm2.5:8b", "gemma4:e2b"),
+    *("qwen3.5:2b", "granite4.2:3b", "qwen3.5:0.8b"),
+)
+# There is none for a small computer on purpose: the coding models of that size are two years old,
+# and the general ones of today write better code.
+_CODE = ("qwen3.8:27b", "ornith-1.5:35b", "ornith-1.5:9b")
+# A download larger than this isn't the first thing to suggest, unless it fits the graphics card.
+_LARGE = 40e9
+# Smaller ones than this lose the thread too easily to be suggested for their speed.
+_CAPABLE = 2e9
 
 
 def _maker(name: str) -> str:
@@ -1089,22 +1200,74 @@ _REFERENCE = hardware.Hardware(ram=8 * hardware.GB)
 def recommend(hw: hardware.Hardware, context: int = hardware.DEFAULT_CONTEXT) -> list[dict]:
     """A handful of library models picked for this machine, the main suggestion first.
 
-    Roles: `best` (the largest general model that runs well), `alt` (the same from another
-    maker, because models differ in voice as much as in size), `fast` (a step down, for quick
-    answers), `code`, and `vision` when the main pick can't read images. Every pick is a tag
-    from `OLLAMA_LIBRARY`, judged by `hardware.verdict`, so nothing is suggested that the same
-    page would then mark as too big.
+    Roles: `best` (the most capable general model that runs well), `alt` (the next one from another
+    maker, because models differ in voice as much as in size), `fast` (a good one that answers
+    quicker), `code`, `vision` when the main pick can't read images, and `big`, a better one than
+    the main pick for who has the memory and the patience. Every pick is a tag from
+    `OLLAMA_LIBRARY`, judged by `hardware.verdict`, so nothing is suggested that the same page
+    would then mark as too big.
     """
     known = hw.ram > 0 and not hw.elsewhere
     machine = hw if known else _REFERENCE
-    picks: list[dict] = []
-    taken: set[str] = set()
+    entries = {_library_name(e, size): (e, size) for e in OLLAMA_LIBRARY for size in e["sizes"]}
 
-    def add(entry: dict, size: str, role: str, why: str) -> None:
-        model = f"{entry['name']}:{size}"
-        if model in taken:
-            return
-        taken.add(model)
+    def runs_well(model: str) -> bool:
+        return library_verdict(*entries[model], machine, context)["fit"] == "good"
+
+    def whole(model: str) -> bool:
+        kind = _kind(*entries[model])
+        return hardware.in_graphics_memory(machine, about(model), context=context, **kind)
+
+    def about(model: str) -> int:
+        return _about(*entries[model])
+
+    general = [model for model in _BEST if runs_well(model)]
+    best = next((m for m in general if whole(m) or about(m) <= _LARGE), "")
+    if not best:
+        return []
+    others = general[general.index(best) + 1 :]
+
+    def quicker(model: str) -> bool:
+        # What has a graphics card to itself is quicker than what doesn't fit it, and otherwise
+        # the one that has less to read for each word is.
+        if not _CAPABLE <= about(model) <= about(best):
+            return False
+        if machine.unified or machine.vram:
+            if not whole(model):
+                return False
+            if not whole(best):
+                return True
+        work, most = (hardware.at_work(about(m), **_kind(*entries[m])) for m in (model, best))
+        return work <= most / 2
+
+    def sees(model: str) -> bool:
+        return "vision" in entries[model][0]["caps"]
+
+    fast = next(filter(quicker, others), "")
+    alt = next((m for m in others if m != fast and _maker(m) != _maker(best)), "")
+    code = next((m for m in _CODE if m not in (best, alt, fast) and runs_well(m)), "")
+    vision = "" if sees(best) or sees(alt or best) else next(filter(sees, others), "")
+    big = general[0] if general[0] != best else ""
+    chosen = {
+        "best": (
+            best,
+            "The most capable model that runs well on this computer."
+            if known and not big
+            else "The most capable model that stays quick on this computer."
+            if known
+            else "A safe start for most computers.",
+        ),
+        "alt": (alt, "The best from another maker for this computer."),
+        "fast": (fast, "Answers quicker, for everyday questions."),
+        "code": (code, "Trained for writing and fixing code."),
+        "vision": (vision, "Reads images and screenshots."),
+        "big": (big, hardware.patience(machine)),
+    }
+    picks = []
+    for role, (model, why) in chosen.items():
+        if not model:
+            continue
+        entry, size = entries[model]
         picks.append(
             {
                 "model": model,
@@ -1113,69 +1276,10 @@ def recommend(hw: hardware.Hardware, context: int = hardware.DEFAULT_CONTEXT) ->
                 "why": why,
                 "desc": entry["desc"],
                 "caps": list(entry["caps"]),
-                "size": tag_bytes(size),
+                "size": about(model),
                 **library_verdict(entry, size, hw, context),
             }
         )
-
-    general = [e for e in OLLAMA_LIBRARY if _is_general(e)]
-    best_entry: dict | None = None
-    best_size = ""
-    for entry in general:
-        size = library_fits(entry, machine, context)[1]
-        if size:
-            best_entry, best_size = entry, size
-            break
-    if best_entry is None:
-        return picks
-    add(
-        best_entry,
-        best_size,
-        "best",
-        f"The largest {best_entry['name']} that runs well on this computer."
-        if known
-        else "A safe start for most computers.",
-    )
-
-    for entry in general:
-        if _maker(entry["name"]) == _maker(best_entry["name"]):
-            continue
-        size = library_fits(entry, machine, context)[1]
-        if size:
-            add(entry, size, "alt", "A different maker's model of about the same weight.")
-            break
-
-    smaller = [
-        s
-        for s in best_entry["sizes"]
-        if 0 < tag_bytes(s) <= tag_bytes(best_size) * 0.6
-        and tag_params(s) >= 1e9
-        and library_verdict(best_entry, s, machine, context)["fit"] == "good"
-    ]
-    if smaller:
-        add(
-            best_entry,
-            max(smaller, key=tag_bytes),
-            "fast",
-            "Smaller and quicker, for everyday questions.",
-        )
-
-    for entry in OLLAMA_LIBRARY:
-        if "coder" not in entry["name"]:
-            continue
-        size = library_fits(entry, machine, context)[1]
-        if size:
-            add(entry, size, "code", "Tuned for writing and fixing code.")
-            break
-
-    if "vision" not in best_entry["caps"]:
-        for entry in OLLAMA_LIBRARY:
-            if "vision" not in entry["caps"] or "ocr" in entry["name"]:
-                continue
-            size = library_fits(entry, machine, context)[1]
-            if size:
-                add(entry, size, "vision", "Reads images and screenshots.")
-                break
     return picks
 
 
@@ -1186,12 +1290,15 @@ def search_library(
 ) -> list[dict]:
     """Library families whose name or description mention *query*, judged for *hw*.
 
-    `fits` and `fit_notes` have an answer for every size, and `best` is the largest that runs well.
+    `about` (bytes), `fits` and `fit_notes` have an answer for every size, under "" for a family
+    without named ones, and `best` is the largest model that runs well.
     """
     q = (query or "").strip().lower()
     out = []
     for entry in OLLAMA_LIBRARY:
-        if q and q not in entry["name"].lower() and q not in entry["desc"].lower():
+        if q not in entry["name"].lower() and q not in entry["desc"].lower():
+            continue
+        if not q and "embedding" in entry["caps"]:
             continue
         verdicts = {
             s: library_verdict(entry, s, hw or hardware.Hardware(), context) for s in entry["sizes"]
@@ -1199,10 +1306,12 @@ def search_library(
         good = [size for size, verdict in verdicts.items() if verdict["fit"] == "good"]
         out.append(
             {
-                **{key: entry[key] for key in ("name", "desc", "sizes", "caps")},
+                **{key: entry[key] for key in ("name", "desc", "caps")},
+                "sizes": [size for size in entry["sizes"] if size],
+                "about": {size: _about(entry, size) for size in entry["sizes"]},
                 "fits": {size: verdict["fit"] for size, verdict in verdicts.items()},
                 "fit_notes": {size: verdict["fit_note"] for size, verdict in verdicts.items()},
-                "best": max(good, key=tag_bytes, default=""),
+                "best": good[-1] if good else "",
                 "url": f"https://ollama.com/library/{entry['name']}",
             }
         )
