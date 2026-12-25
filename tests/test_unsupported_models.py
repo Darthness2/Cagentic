@@ -327,7 +327,7 @@ def test_the_architecture_comes_from_hugging_face(monkeypatch):
 
     def get(path, params=None):
         asked.append(path)
-        return {"gguf": {"architecture": "dory2"}}
+        return {"gguf": {"architecture": "dory2", "context_length": 262144}}
 
     model_hub.clear_cache()
     monkeypatch.setattr(model_hub, "_hf_get", get)
@@ -346,7 +346,7 @@ def _gguf_start(architecture):
     return head + struct.pack("<I", 8) + text(architecture) + text("general.name")
 
 
-@pytest.mark.parametrize("reported", ["dflash", "clip", "controlvector", ""])
+@pytest.mark.parametrize("reported", ["dflash", "clip", "controlvector", "deepseek4-vision", ""])
 def test_the_architecture_is_the_models_not_that_of_a_file_beside_it(monkeypatch, reported):
     # Hugging Face looks at one file of a repository, often the first. For
     # prism-ml/Ternary-Bonsai-2-9B-gguf (2.8 million downloads) that is a draft head, so all

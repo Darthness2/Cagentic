@@ -1158,6 +1158,23 @@ def test_a_build_that_fits_stands_for_one_that_does_not(monkeypatch):
     assert leader(LAPTOP) == ("bartowski", "unknown", ["no"])
 
 
+def test_a_part_of_a_model_says_nothing_about_the_model(monkeypatch):
+    # antirez/deepseek-v4.1-flash-gguf, Dec 2026. Hugging Face read the part that sees, a kind that
+    # Ollama doesn't know, and so none of the models beside it could run: they all can.
+    eyes = {"architecture": "deepseek4-vision", "total": 485_268_480}
+    files = ("DeepSeek-V4.1-Flash-Vision.gguf", "DeepSeek-V4.1-Flash-Q2.gguf")
+    repo = {**_found("antirez/deepseek-v4.1-flash-gguf", *files), "gguf": eyes}
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [repo])
+    here = BIG_PC._replace(cannot_run=lambda kind, _repo: f"no {kind}")
+    row = model_hub.find("deepseek", here=lambda: here)["results"][0]
+    assert (row["unsupported"], row["fit_note"]) == ("", "")
+    # What has the length of a conversation is a model, and one of these no Ollama knows yet.
+    repo["gguf"] = {"architecture": "deepseek9", "context_length": 1048576}
+    model_hub.clear_cache()
+    row = model_hub.find("deepseek", here=lambda: here)["results"][0]
+    assert row["unsupported"] == "no deepseek9"
+
+
 def test_what_cannot_run_is_marked_and_comes_last(monkeypatch):
     _deepseek(monkeypatch)
 

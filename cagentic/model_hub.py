@@ -1010,7 +1010,9 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         model = {"name": row["id"], "architecture": kind, "longest": row["context_length"]}
         # The kinds differ in the room that a conversation takes, so without one that is left out.
         model["context"] = here.context if kind else 0
-        why = here.cannot_run(kind, row["id"]) if kind else ""
+        # A model has a longest conversation. What has none goes with a model, whatever it is called:
+        # "deepseek4-vision" said "Can't run yet" of a DeepSeek V4.1 that runs.
+        why = here.cannot_run(kind, row["id"]) if kind and row["context_length"] else ""
         # What is too big stays that, also when an update of Ollama brings support for its kind.
         fit, note = "unknown", why
         verdict = hardware.verdict(here.hw, least, **model)
@@ -1552,8 +1554,9 @@ def architecture(model: str) -> str:
     repo = match[1]
 
     def fetch() -> str:
-        reported = str(_row_of(repo).get("architecture") or "")
-        if reported and not _is_helper_kind(reported):
+        row = _row_of(repo)
+        reported = str(row.get("architecture") or "")
+        if reported and row["context_length"] and not _is_helper_kind(reported):
             return reported
         listing = hf_files(repo)
         offered = [q for q in listing["quants"] if q["model"] == listing["recommended"]]

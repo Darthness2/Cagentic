@@ -260,7 +260,8 @@ def on_the_hub(monkeypatch, about, *files):
     def get(path, params=None):
         if path.endswith("/tree/main"):
             return [{"type": "file", "path": p, "size": int(s * GB)} for p, s in files]
-        return {**about, "siblings": [{"rfilename": p} for p, _ in files]}
+        gguf = {"context_length": 262144, **about.get("gguf", {})}
+        return {**about, "gguf": gguf, "siblings": [{"rfilename": p} for p, _ in files]}
 
     model_hub.clear_cache()
     monkeypatch.setattr(model_hub, "_hf_get", get)
