@@ -90,6 +90,10 @@ class Latest:
         with self._news:
             return self._last
 
+    def still_asking(self) -> bool:
+        with self._news:
+            return self._asked > self._last.number
+
     def look(self, patience: float, after: int = 0) -> Answer:
         """Ask, and wait up to *patience* seconds for an answer newer than *after*."""
         deadline = time.monotonic() + patience
@@ -138,6 +142,7 @@ class ModelMemory:
         self._lock = threading.Lock()
         self._ops: dict[str, dict] = {}
         self._ollama = Latest(self._ask)
+        self.still_asking = self._ollama.still_asking
 
     def _ask(self) -> tuple[str, list[dict] | None]:
         """What is loaded, and where that was asked; None when Ollama isn't running."""

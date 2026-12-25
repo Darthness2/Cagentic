@@ -29,6 +29,8 @@ import math
 import os
 import re
 import secrets
+import select
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -297,6 +299,33 @@ def _visible_user_indices(messages: list[dict]) -> list[int]:
 class _GatewayHTTPServer(ThreadingHTTPServer):
     # Makes a quick stop/start reliable when the old listener is in TIME_WAIT.
     allow_reuse_address = True
+
+
+class _Stream:
+    """Server-sent events for one page: call it to send one."""
+
+    def __init__(self, handler: _Handler) -> None:
+        self._handler = handler
+
+    def __call__(self, kind: str, data: dict) -> None:
+        payload = json.dumps({"kind": kind, "data": data})
+        try:
+            self._handler.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+            self._handler.wfile.flush()
+        except OSError:
+            raise _ClientGone()
+
+    def gone(self) -> bool:
+        """Whether the page has closed the connection. It sends nothing after its request, so
+        whatever there is to read is the end of it."""
+        connection = self._handler.connection
+        try:
+            readable, _, _ = select.select([connection], [], [], 0)
+            return bool(readable) and not connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
+        except ValueError:  # select() takes no more than so many connections
+            return False
 
 
 class _ClientGone(Exception):
@@ -652,7 +681,8 @@ class Gateway:
         # Simple in-memory rate limit for the email-verification endpoint:
         # list of monotonic timestamps of recent sends.
         self._turn_lock = threading.Lock()
-        # The call each engine's turn is on, by id(engine), so that Stop can hang up on it.
+        # The call each turn is on, so that Stop can hang up on it: by the id of its engine, and
+        # of the `emit` it talks to the page through.
         self._calls: dict[int, hang_up.Call] = {}
         # The open chat's turn is waiting for its model to be loaded, so nothing is asked yet.
         self._waiting = False
@@ -939,9 +969,9 @@ class Gateway:
                 deadline = time.monotonic() + 300
                 while prompt_id not in self._perm_answers:
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    if remaining <= 0 or self._was_stopped(emit):
                         return "no"
-                    self._perm_cv.wait(remaining)
+                    self._perm_cv.wait(min(remaining, 0.25))
                 return self._perm_answers.pop(prompt_id)
         finally:
             with self._perm_cv:
@@ -979,7 +1009,11 @@ class Gateway:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return "ERROR: no answer — the question timed out."
-                    self._ask_cv.wait(remaining)
+                    if self._was_stopped(emit):
+                        # Stop used to answer permissions only, so a reply stopped at a question
+                        # kept every new message out for the rest of its five minutes.
+                        return "ERROR: the reply was stopped before the question was answered."
+                    self._ask_cv.wait(min(remaining, 0.25))
                 return self._ask_answers.pop(prompt_id)
         finally:
             with self._ask_cv:
@@ -1265,11 +1299,13 @@ class Gateway:
         Returns True when the lock was acquired (caller must release)."""
         if self._turn_lock.acquire(blocking=False):
             return True  # no turn running
-        self._stop(self.engine)
-        # Unblock a pending permission wait too, or the lock acquisition
-        # below would time out against its 300s wait.
-        self.deliver_permission("no")
-        got = self._turn_lock.acquire(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        got = False
+        while not got and time.monotonic() < deadline:
+            # Again and again: a turn that is just beginning has no call to hang up yet, and it
+            # clears the engine's flag, which took this Stop with it.
+            self._stop(self.engine)
+            got = self._turn_lock.acquire(timeout=0.25)
         if got:
             # We own the lock now, so the turn is finished; clear the flag so
             # the next turn can run. If we DIDN'T get the lock the turn is
@@ -1290,20 +1326,44 @@ class Gateway:
         if call is not None:
             call.hang_up()
 
+    def _was_stopped(self, emit) -> bool:
+        """Has the turn that talks through *emit* been stopped? For what it waits for besides a
+        model, whichever thread that is on."""
+        call = self._calls.get(id(emit))
+        return call is not None and call.ended
+
     @contextlib.contextmanager
-    def _stoppable(self, engine) -> Iterator[hang_up.Call]:
-        """Everything *engine*'s turn asks a model goes over one call, which `_stop` hangs up."""
-        session = getattr(engine.client, "_session", None)
-        if session is not None:
-            hang_up.listen(session)
-        call = self._calls[id(engine)] = hang_up.Call()
+    def _stoppable(self, engine, emit) -> Iterator[hang_up.Call]:
+        """Everything *engine*'s turn asks a model goes over one call, which `_stop` hangs up.
+
+        So does the page by closing the connection. That used to be noticed when something was
+        written to it, and a model that is being loaded or reads a long chat writes nothing for
+        minutes: a page that was reloaded meanwhile was told "still working on the previous
+        message" for as long, about an answer nobody would see. It also makes up for a Stop
+        pressed so soon after Send that it got here first, because the page hangs up as well.
+        """
+        call = self._calls[id(engine)] = self._calls[id(emit)] = hang_up.Call()
         # A Stop left over from the last turn would end this one unseen.
         engine._abort_turn = False
+        over = threading.Event()
+        gone: Callable[[], bool] | None = getattr(emit, "gone", None)
+
+        def watch() -> None:
+            while gone is not None and not over.wait(0.5):
+                if gone():
+                    self._stop(engine)
+                    return
+
+        watcher = threading.Thread(target=watch, name="cagentic-page-watch", daemon=True)
+        watcher.start()
         try:
             with hang_up.on(call):
                 yield call
         finally:
+            over.set()
+            watcher.join()  # or it could still stop the turn after this one
             self._calls.pop(id(engine), None)
+            self._calls.pop(id(emit), None)
 
     def is_busy(self) -> bool:
         """Is a turn in flight, on the main engine or any saved-session actor?
@@ -2770,9 +2830,6 @@ class Gateway:
     def abort_generation(self) -> None:
         """Abort the current streaming generation."""
         self._stop(self.engine)
-        # A turn blocked in a permission wait holds the turn lock for up to
-        # 300s — answer "no" so it wakes up and winds down immediately.
-        self.deliver_permission("no")
 
     def update_settings(self, data: dict) -> dict:
         cfg = self.config
@@ -3779,28 +3836,32 @@ class Gateway:
     def _run_on_main(self, message: str, shown: str, emit, panels: bool | None = None) -> None:
         """A turn of the chat that is open, for a caller that holds the turn lock; it is released
         here."""
-        self._begin_reply(emit)
+        wrote_it = ""
         try:
+            self._begin_reply(emit)
             self._answer(self.engine, self.session, message, shown, emit, panels)
         finally:
-            wrote_it = self._end_reply()
             try:
+                wrote_it = self._end_reply()
                 self._save_current()
             except Exception:
-                _log.warning("failed to save chat after turn", exc_info=True)
+                _log.warning("failed to finish a turn", exc_info=True)
             self._turn_lock.release()
             self.model_memory.reply_over()
             if wrote_it:
                 self._hand_over_memory(wrote_it)
 
-    def _in_memory(self, spec: str) -> tuple[dict | None, bool]:
-        """What the model menu says about a local model, and whether its engine tells at all."""
+    def _in_memory(self, spec: str) -> tuple[dict | None, bool | None]:
+        """What the model menu says about a local model, and whether its engine tells at all:
+        None while it is only slow to say."""
         big = local_models.is_big(spec)
         status = {} if big else self.model_memory.status()
         rows = self.big_memory.rows() if big else status["models"]
         key = self._model_id(spec)
         row = next((r for r in rows if self._model_id(r["name"]) == key), None)
-        return row, big or status["ollama"] != "slow"
+        if big or status["ollama"] != "slow":
+            return row, True
+        return row, None if self.model_memory.still_asking() else False
 
     def _bring_in_model(self, engine, emit, call: hang_up.Call) -> None:
         """Have this turn's local model in memory before anything is asked of it.
@@ -3824,40 +3885,52 @@ class Gateway:
                 told = now
                 emit("model", dict(now))
 
-        while not call.ended:
-            if engine is self.engine:
-                # Somebody tired of waiting picks another model, and wants the answer from that.
-                self._use_chosen_model()
-            chosen = engine.state.active_model_spec or engine.model
-            if chosen != spec:
-                if began:
-                    self._stop_loading(began)
-                spec, waiting, began = chosen, "", ""
-                if not self._runs_here(engine):
+        try:
+            while not call.ended:
+                if engine is self.engine:
+                    # Somebody tired of waiting picks another model, and wants the answer from
+                    # that. Under the lock, or it could be the one with the client of the other.
+                    with self._model_lock:
+                        self._use_chosen_model()
+                chosen = engine.state.active_model_spec or engine.model
+                if chosen != spec:
+                    if began:
+                        self._stop_loading(began)
+                    spec, waiting, began = chosen, "", ""
+                    if not spec:
+                        raise _NoReply(NO_MODEL)
+                    if not self._runs_here(engine):
+                        break
+                row, known = self._in_memory(spec)
+                state = row["state"] if row else ""
+                if state == "loaded" and (waiting or not row.get("reload")):
                     break
-            row, known = self._in_memory(spec)
-            state = row["state"] if row else ""
-            if state == "loaded" and (waiting or not row.get("reload")):
-                break
-            if not row and not known:
-                break  # a server that doesn't say what is loaded: just ask the model
-            if waiting and state == "error":
-                raise _NoReply(row["error"])
-            if waiting and not row:
-                name = model_display_name(spec)[0]
-                raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
-            if state == "loading":
-                waiting = spec
-                tell("loading", row.get("waits_for") or "", row.get("file_size") or 0)
-            elif not waiting:
-                waiting = began = spec
-                self._memory_of(spec).load(_parse_model(spec)[1])
-                continue
-            call.wait(1.0 if local_models.is_big(spec) else 0.25)
-        if call.ended:
-            if began:
+                if known is False and not row:
+                    break  # a server that doesn't say what is loaded: just ask the model
+                if waiting and state == "error":
+                    raise _NoReply(row["error"])
+                if waiting and known and not row:
+                    name = model_display_name(spec)[0]
+                    raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
+                if state == "loading":
+                    waiting = spec
+                    tell("loading", row.get("waits_for") or "", row.get("file_size") or 0)
+                elif not waiting and (known or row):
+                    waiting = began = spec
+                    self._memory_of(spec).load(_parse_model(spec)[1])
+                    continue
+                call.wait(1.0 if local_models.is_big(spec) else 0.25)
+        except _ClientGone:
+            call.hang_up()  # nobody is left to read an answer
+            raise
+        finally:
+            if call.ended and began:
                 self._stop_loading(began)
-        elif told:
+        if call.ended:
+            return
+        if began and not local_models.is_big(spec):
+            engine.client.use_briefly(engine.model)  # also when a Stop comes before the reply
+        if told:
             tell("ready")
 
     @staticmethod
@@ -3889,7 +3962,7 @@ class Gateway:
         """
         taken = completed = False
         partial = _PartialReply()
-        with self._stoppable(engine) as call:
+        with self._stoppable(engine, emit) as call:
             try:
                 if engine is self.engine:
                     # Refresh the user's live goals/calendar context before every turn.
@@ -5093,7 +5166,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(b"not found", "text/plain", status=404)
 
-    def _begin_sse(self):
+    def _begin_sse(self) -> _Stream:
         """Set up SSE response headers and return an emit callback."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -5101,15 +5174,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-        def emit(kind: str, data: dict) -> None:
-            payload = json.dumps({"kind": kind, "data": data})
-            try:
-                self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
-                self.wfile.flush()
-            except OSError:
-                raise _ClientGone()
-
-        return emit
+        return _Stream(self)
 
     def _stream_chat(
         self,

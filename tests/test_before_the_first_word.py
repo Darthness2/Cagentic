@@ -44,6 +44,7 @@ class FakeOllama:
         self.asked: list[tuple[str, dict]] = []
         self.hung_up: list[str] = []
         self.reply = ["Hello", " there."]
+        self.tool_calls: list[dict] = []  # what the next reply asks for, instead of words
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -123,7 +124,12 @@ class FakeOllama:
                     return self.answer({"message": message, "done": True})
                 self.send_response(200)
                 self.end_headers()
-                for word in fake.reply:
+                calls, fake.tool_calls = fake.tool_calls, []
+                if calls:
+                    self.line(
+                        {"message": {"role": "assistant", "content": "", "tool_calls": calls}}
+                    )
+                for word in fake.reply if not calls else []:
                     self.line({"message": {"role": "assistant", "content": word}})
                 self.line({"message": {"role": "assistant", "content": ""}, "done": True})
                 self.close_connection = True
@@ -231,6 +237,56 @@ def test_stop_ends_the_wait_for_a_silent_model(
     assert following.text("delta") == "Hello there."
 
 
+def test_new_chat_right_after_send_does_not_wait_for_the_reply(gw, ollama, monkeypatch) -> None:
+    # A Stop that came before the turn had begun was lost: New chat then waited 15 seconds, and
+    # said "still working on the previous message".
+    begin = gw._begin_reply
+
+    def slowly(emit) -> None:
+        begin(emit)
+        time.sleep(0.4)
+
+    monkeypatch.setattr(gw, "_begin_reply", slowly)
+    ollama.can_answer.clear()
+    turn = Turn(gw)
+    _until(gw._turn_lock.locked)
+    began = time.monotonic()
+    assert not gw.new_chat().get("error")
+    assert time.monotonic() - began < 3
+    assert turn.ends_within(1)
+
+
+def test_a_turn_that_fails_to_begin_does_not_lock_the_chat(gw, ollama, monkeypatch) -> None:
+    use = gw._use_chosen_model
+    monkeypatch.setattr(gw, "_use_chosen_model", lambda: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        gw.run_turn("Hello", lambda *a: None)
+    monkeypatch.setattr(gw, "_use_chosen_model", use)
+    following = Turn(gw, "Next")
+    assert following.ends_within(5)
+    assert following.text("delta") == "Hello there."
+
+
+@pytest.mark.parametrize(
+    "tool, arguments, kind",
+    [
+        ("ask_user_question", {"question": "Which one?", "options": ["a", "b"]}, "question"),
+        ("run_bash", {"command": "rm -r build"}, "permission"),
+    ],
+)
+def test_stop_ends_the_wait_for_an_answer_of_the_person(gw, ollama, tool, arguments, kind) -> None:
+    # Stop answered a permission with "no" and forgot about questions: the reply went on waiting
+    # for five minutes, and every message until then was refused with "still working".
+    ollama.tool_calls = [{"function": {"name": tool, "arguments": arguments}}]
+    turn = Turn(gw)
+    _until(lambda: turn.events and turn.events[-1][0] == kind)
+    gw.abort_generation()
+    assert turn.ends_within(2)
+    following = Turn(gw, "Next")
+    assert following.ends_within(5)
+    assert following.text("delta") == "Hello there."
+
+
 # -- a model that has to be loaded first ------------------------------------------------------
 
 
@@ -295,6 +351,60 @@ def test_stop_leaves_a_load_alone_that_the_person_began(gw, ollama) -> None:
     gw.abort_generation()
     assert turn.ends_within(2)
     assert [m["state"] for m in gw.memory_status()["models"]] == ["loading"]
+
+
+def test_unload_right_away_also_after_a_stop_before_the_first_word(gw, ollama) -> None:
+    # The load asks for half an hour, because what comes next asks for less. After a Stop between
+    # the two nothing came next.
+    gw.engine.client.keep_alive = 0
+    ollama.can_answer.clear()
+    turn = Turn(gw)
+    _until(lambda: any(path == "/api/chat" for path, _ in ollama.asked))
+    gw.abort_generation()
+    assert turn.ends_within(2)
+    _until(lambda: ollama.loaded == {})
+
+
+def test_a_page_that_is_gone_does_not_keep_the_next_message_out(gw, ollama) -> None:
+    # Reloaded while the model was loading, the page got "still working on the previous message"
+    # for every new one, until the whole load was over and its answer had nobody to go to.
+    ollama.can_load.clear()
+
+    class Page(list):
+        left = False
+
+        def __call__(self, kind: str, data: dict) -> None:
+            self.append(kind)
+
+        def gone(self) -> bool:
+            return self.left
+
+    page = Page()
+    turn = threading.Thread(target=gw.run_turn, args=("Hello", page), daemon=True)
+    turn.start()
+    _until(lambda: page)
+    page.left = True
+    turn.join(3)
+    assert not turn.is_alive()
+    _until(lambda: ollama.hung_up == ["/api/generate"])
+    assert gw.engine.messages[-1] == {"role": "user", "content": "Hello"}
+
+
+def test_a_slow_ollama_is_given_time_to_say_what_is_loaded(gw, ollama, monkeypatch) -> None:
+    # Taken for one that never says, it was asked for the chat's name at once: that loads the
+    # model all the same, but nobody can see it or cancel it.
+    monkeypatch.setattr("cagentic.model_memory.PATIENCE", 0.05)
+    slowly = OllamaClient.loaded_models
+
+    def loaded_models(self, *a, **kw):
+        time.sleep(0.3)
+        return slowly(self, *a, **kw)
+
+    monkeypatch.setattr(OllamaClient, "loaded_models", loaded_models)
+    turn = Turn(gw)
+    assert turn.ends_within(10)
+    assert [d["state"] for k, d in turn.events if k == "model"][-1:] == ["ready"]
+    assert turn.text("delta") == "Hello there."
 
 
 def test_a_load_cancelled_in_the_menu_is_not_begun_again(gw, ollama) -> None:
