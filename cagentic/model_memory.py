@@ -152,6 +152,8 @@ class ModelMemory:
         self._start_ollama = start_ollama or (lambda: _not_running(self._host()))
         self._lock = threading.Lock()
         self._ops: dict[str, dict] = {}
+        self._cancelled: set[str] = set()  # models whose last load somebody ended
+        self._freeing: list[str] = []  # what Ollama was asked to free and hasn't answered yet
         self._ollama = Latest(self._ask)
         self.still_asking = self._ollama.still_asking
 
@@ -176,9 +178,15 @@ class ModelMemory:
                 return
             op = {"model": model, "state": "loading", "call": Call(), "since": time.monotonic()}
             self._ops[key] = op
+            self._cancelled.discard(key)
         threading.Thread(
             target=self._load, args=(key, op), name="cagentic-model-load", daemon=True
         ).start()
+
+    def was_cancelled(self, model: str) -> bool:
+        """Whether *model* isn't there because somebody ended its last load."""
+        with self._lock:
+            return model_key(model) in self._cancelled
 
     def _load(self, key: str, op: dict) -> None:
         error = ""
@@ -189,6 +197,10 @@ class ModelMemory:
             return not op["call"].ended
 
         try:
+            # Ollama that stood still for a while answers whatever waited in any order, so a load
+            # that overtook the request to free the same model was undone by it (Dec 2026).
+            while key in self._freeing and not op["call"].wait(0.1):
+                pass
             if self._make_room is not None:
                 self._make_room(hold)
             self._bring_in(op)
@@ -211,6 +223,17 @@ class ModelMemory:
                     op["asked"] = None
                 else:
                     del self._ops[key]
+            # Cancelled in the moment between Ollama being done and its answer reaching us.
+            undo = current is None and not error
+            if undo:
+                self._freeing.append(key)
+        if undo:
+            try:
+                self._client().unload(op["model"])
+            except (OllamaError, RuntimeError, OSError):
+                _log.warning("unloading after a cancelled load failed", exc_info=True)
+            finally:
+                self._freeing.remove(key)
         if file_is_bad is not None:
             from . import ollama_support
 
@@ -218,12 +241,6 @@ class ModelMemory:
             ollama_support.remember_failure(
                 self._client(), op["model"], error if file_is_bad else None
             )
-        if current is None and not error:
-            # Cancelled in the moment between Ollama being done and its answer reaching us.
-            try:
-                self._client().unload(op["model"])
-            except (OllamaError, RuntimeError, OSError):
-                _log.warning("unloading after a cancelled load failed", exc_info=True)
 
     def _bring_in(self, op: dict) -> None:
         """Load the model, and once more if Ollama went away under it: its tray app quits, or
@@ -293,6 +310,7 @@ class ModelMemory:
                 # Ollama frees nothing that is still on its way in: its answer is "done", and the
                 # model comes in all the same. Hanging up on the load is what makes it stop.
                 del self._ops[key]
+                self._cancelled.add(key)
                 op["call"].hang_up()
                 return
             op = {"model": model, "state": "unloading", "since": time.monotonic()}
@@ -306,18 +324,27 @@ class ModelMemory:
 
     def _unload(self, key: str, op: dict, asked_for: bool) -> None:
         model, error = op["model"], ""
-        while self._ops.get(key) is op:
+        # Cancel pressed twice asks to free a model that isn't there. That waited for the reply that
+        # was itself waiting for the model, and so for ever (Dec 2026).
+        gone = self._answering(model) and not self._inside(key)
+        while self._ops.get(key) is op and not gone:
             if self._answering(model):
                 # One reply is several requests: the chat's name, each step with a tool. Freed
                 # between two of them, the model would be loaded all over again for the next one,
                 # and that one would keep it.
                 time.sleep(0.25)
                 continue
+            with self._lock:
+                if self._ops.get(key) is not op:
+                    return
+                self._freeing.append(key)
             try:
                 agreed = self._client().unload(model, timeout=60)
                 op["agreed"] = time.monotonic()
             except (OllamaError, RuntimeError, OSError):
                 agreed = False
+            finally:
+                self._freeing.remove(key)
             # What it lists afterwards counts, not what it answered. On a busy computer its yes
             # can take longer than anybody waits, and "Ollama didn't unload the model" was then
             # said about one that was gone.
@@ -333,6 +360,11 @@ class ModelMemory:
                 op.update(state="kept", error=error, since=time.monotonic())
             else:
                 del self._ops[key]
+
+    def _inside(self, key: str) -> bool:
+        """Is the model in memory right now? Yes, as long as Ollama doesn't say that it isn't."""
+        now = self._ollama.look(10, after=self._ollama.mark())
+        return now.late or now.error is not None or key in self._listed(now)
 
     def _left(self, key: str, op: dict) -> bool:
         """Wait until the model Ollama was asked to free is gone. False when it isn't going:

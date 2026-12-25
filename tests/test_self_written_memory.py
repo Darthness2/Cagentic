@@ -564,6 +564,28 @@ def test_what_an_ended_pass_was_reading_is_read_with_the_next_by_the_same_model(
     assert "private" not in read_by("m", "hello again")
 
 
+def test_what_a_skipped_pass_was_to_read_is_read_with_the_next(monkeypatch) -> None:
+    # Three messages, ten minutes away, New chat: Ollama had freed the model by then, so the pass
+    # was skipped. The chat counted as read, and what was said in it was never remembered.
+    client, learner, inside = _Client([]), learn.Learner(), [False]
+    monkeypatch.setattr("cagentic.local_models.in_memory", lambda _client, _model: inside[0])
+
+    def a_pass_with(text: str) -> None:
+        chunk = [{"role": "user", "content": text}]
+        assert learner.run_async(client, "m", chunk, user_name="", workspace=None)
+        learner.thread.join(5)
+
+    a_pass_with("I have a cat")
+    a_pass_with("and a dog")
+    assert client.requests == []
+    inside[0] = True
+    a_pass_with("and a parrot")
+    read = client.requests[-1][1]["content"]
+    assert "cat" in read and "dog" in read and "parrot" in read
+    a_pass_with("nothing new")
+    assert "cat" not in client.requests[-1][1]["content"]
+
+
 @pytest.mark.parametrize("cloud", ["openai:gpt-4o", "gpt-oss:120b-cloud"])
 @pytest.mark.parametrize("leave", ["new_chat", "reopen"])
 def test_a_chat_with_a_local_model_is_not_shown_to_a_cloud_model(

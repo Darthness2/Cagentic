@@ -19,7 +19,7 @@ import requests
 
 from . import hang_up, loopback
 from .hang_up import Call
-from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, problem
+from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, never_frees, problem
 
 _log = logging.getLogger(__name__)
 loopback.install()
@@ -35,6 +35,7 @@ _FACTS: dict[tuple[str, str], dict[str, Any]] = {}
 # it. Long enough for a slow tool or a question to the person between two of them.
 BRIEF_STAY = "5m"
 _BRIEFLY_USED: set[tuple[str, str]] = set()  # (server, model) still to be freed that way
+_STAYING: set[tuple[str, str]] = set()  # those last asked for to stay until Ollama quits
 
 
 def model_key(name: str) -> str:
@@ -47,9 +48,10 @@ def model_key(name: str) -> str:
 def models_asked_for() -> list[tuple[str, str]]:
     """(server, model) of every model this run had Ollama load and hasn't freed since.
 
-    Quitting frees these and no others: whatever else is in memory, another program put there.
+    Quitting frees these and no others: whatever else is in memory, another program put there,
+    or it is to stay "until Ollama quits".
     """
-    return list(_LAST_ASKED)
+    return [used for used in list(_LAST_ASKED) if used not in _STAYING]
 
 
 def used_briefly(host: str) -> list[str]:
@@ -142,6 +144,26 @@ def can_chat(entry: dict) -> bool:
         re.search(r"bert|t5", family, re.IGNORECASE)
         or re.search(r"embed(?!ded)|rerank", str(entry.get("name")), re.IGNORECASE)
     )
+
+
+def _shared_out(m: dict, host: str) -> dict:
+    """A model in memory as `/api/ps` has it, with no more of it on the graphics card than that
+    holds.
+
+    Ollama counts weights that it rewrote for the processor among those on the card ("AMX model
+    buffer", or CPU_REPACK). So on a computer without any card a model was 86% on the processor,
+    "because the graphics card is too small" (Dec 2026).
+    """
+    from . import hardware
+    from .desktop import _is_local_host
+
+    size, there = int(m.get("size") or 0), int(m.get("size_vram") or 0)
+    if not there or not _is_local_host(host):
+        return m
+    computer = hardware.detect()
+    if computer.unified or computer.unread or not computer.vram and there >= size:
+        return m  # the last: graphics that Ollama was told to use, and that nobody counts as a card
+    return {**m, "size_vram": min(there, computer.vram)}
 
 
 def _limit(shown: dict, name: str) -> int:
@@ -285,7 +307,8 @@ def _explain_no_memory(body: str, others: bool | None = None) -> str:
     )
     context = re.search(r"attempted to allocate ([\d.]+) MB.*kv cache", body, re.DOTALL)
     if need:
-        short = f": it needs {need[1]} GB and {need[2]} GB is free"
+        needs, free = (float(gb) for gb in need.groups())
+        short = f": it needs {needs:g} GB and {free:g} GB is free"
     elif context:
         size = float(context[1]) / 1024
         short = f": its context length alone needs {size:.1f} GB, and that much isn't free"
@@ -748,10 +771,12 @@ class OllamaClient:
             opts.setdefault("num_predict", self.num_predict)
         if payload.get("keep_alive") == _PASSING:
             return
-        asked = payload.get("options") or {}
-        _LAST_ASKED[self.host, model_key(str(payload.get("model")))] = {
-            name: asked[name] for name in MEMORY_OPTIONS if name in asked
-        }
+        asked, used = (
+            payload.get("options") or {},
+            (self.host, model_key(str(payload.get("model")))),
+        )
+        _LAST_ASKED[used] = {name: asked[name] for name in MEMORY_OPTIONS if name in asked}
+        (_STAYING.add if never_frees(payload.get("keep_alive")) else _STAYING.discard)(used)
 
     def _fit_to_model(self, payload: dict) -> None:
         """Leave out what the model can't take: Ollama refuses the whole message over it."""
@@ -1229,7 +1254,7 @@ class OllamaClient:
         try:
             r = requests.get(f"{self.host}/api/ps", timeout=timeout)
             r.raise_for_status()
-            return r.json().get("models", []) or []
+            return [_shared_out(m, self.host) for m in r.json().get("models", []) or []]
         except (requests.RequestException, ValueError, AttributeError) as e:
             if not strict:
                 return []

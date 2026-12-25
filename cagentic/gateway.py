@@ -3850,7 +3850,23 @@ class Gateway:
             "limits": limits,
             # What an empty box for the context length gives this model.
             "auto_context": min(tuning.AUTO_CONTEXT, limits.get("context") or tuning.AUTO_CONTEXT),
+            "longest": self._longest_context(name, limits.get("context") or 0),
         }
+
+    def _longest_context(self, name: str, made_for: int) -> dict[str, int | None]:
+        """How long a context this computer has room for with an installed model."""
+        key = self._model_id(name)
+        m = next((m for m in self._models_here() if self._model_id(str(m["name"])) == key), {})
+        raw_details = m.get("details")
+        details: dict = raw_details if isinstance(raw_details, dict) else {}
+        hw, _ = self._computer()
+        return hardware.longest_context(
+            hw,
+            0 if m.get("remote_host") else int(m.get("size") or 0),
+            made_for or int(tuning.BY_NAME["num_ctx"].high),
+            name=name,
+            architecture=str(details.get("family") or ""),
+        )
 
     # ------------------------------------------------------------- memory ----
 
@@ -4876,7 +4892,9 @@ class Gateway:
                 told = now
                 emit("model", dict(now))
 
-        self._waiting = engine is self.engine
+        if engine is self.engine:  # and not a routine's, which can end while a message waits
+            self._waiting = True
+        pushed_out = False
         try:
             while not call.ended:
                 if engine is self.engine:
@@ -4899,13 +4917,20 @@ class Gateway:
                 state = row.get("state", "")
                 if state == "loaded" and (waiting or not row.get("reload")):
                     break
+                if waiting and state == "unloading" and row["waits_for"] == "reply":
+                    break  # Unload, pressed just as it was in: it goes after this answer
                 if known is False and not row:
                     break  # a server that doesn't say what is loaded: just ask the model
                 if waiting and state == "error":
                     raise _NoReply(row["error"], row["code"])
                 if waiting and known and not row:
-                    name = model_display_name(spec)[0]
-                    raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
+                    if local_models.is_big(spec) or self.model_memory.was_cancelled(engine.model):
+                        name = model_display_name(spec)[0]
+                        raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
+                    if pushed_out:
+                        break  # Ollama keeps a model for as long as it answers, so just ask
+                    # Another program's model needed the room, and took it between two looks.
+                    pushed_out, waiting = True, ""
                 if state == "loading":
                     waiting = spec
                     tell("loading", row.get("waits_for") or "", row.get("file_size") or 0)
@@ -4920,7 +4945,8 @@ class Gateway:
             call.hang_up()  # nobody is left to read an answer
             raise
         finally:
-            self._waiting = False
+            if engine is self.engine:
+                self._waiting = False
             if call.ended and began:
                 self._stop_loading(began)
         if call.ended:

@@ -13,11 +13,12 @@ import socket
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 import requests
 
-from cagentic import desktop, hang_up, model_memory, ollama_client
+from cagentic import desktop, hang_up, hardware, model_memory, ollama_client
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hang_up import Call
@@ -183,6 +184,66 @@ def test_hanging_up_ends_a_request_on_both_sides(monkeypatch, shutting_ends_the_
     with pytest.raises(TimeoutError):
         server.accept()
     server.close()
+
+
+def test_helpers_side_by_side_are_all_asked_again_after_making_way() -> None:
+    # They share one call. It remembered in one place for all of them that they had made way: the
+    # first one back took that away, and the others failed with a lost connection.
+    errand = hang_up.Errand("m", busy=lambda: False)
+    made_way, first_is_back, answered = threading.Event(), threading.Event(), []
+
+    def helper(name: str, cut: threading.Event) -> None:
+        tries: list[None] = []
+
+        def ask() -> SimpleNamespace:
+            tries.append(None)
+            if len(tries) == 1:
+                assert cut.wait(5)
+                raise requests.ConnectionError("the socket was shut down")
+            first_is_back.set()
+            return SimpleNamespace(content=b"")
+
+        errand._when_free(ask)
+        answered.append(name)
+
+    helpers = [
+        threading.Thread(target=helper, args=("quick", made_way), daemon=True),
+        threading.Thread(target=helper, args=("slow", first_is_back), daemon=True),
+    ]
+    for thread in helpers:
+        thread.start()
+    time.sleep(0.05)
+    errand.make_way()
+    made_way.set()
+    for thread in helpers:
+        thread.join(5)
+    assert answered == ["quick", "slow"]
+
+
+def test_a_connection_begun_before_making_way_is_ended_and_no_other() -> None:
+    errand = hang_up.Errand("m", busy=lambda: False)
+    ends = [socket.socketpair() for _ in range(3)]
+    try:
+
+        def ask(ours: socket.socket, way: bool) -> SimpleNamespace:
+            if way:  # a message comes in while this one is still connecting
+                errand.make_way()
+            errand.connected(ours)
+            if not errand.holds(ours):
+                raise requests.ConnectionError("the socket was shut down")
+            return SimpleNamespace(content=b"")
+
+        tries = iter([(ends[0][0], True), (ends[1][0], False)])
+        errand._when_free(lambda: ask(*next(tries)))
+        assert ends[0][1].recv(1) == b""  # Ollama sees that nobody waits for this one any more
+        assert errand.holds(ends[1][0]) and not errand.holds(ends[0][0])
+        ends[1][1].setblocking(False)
+        with pytest.raises(BlockingIOError):
+            ends[1][1].recv(1)
+    finally:
+        for pair in ends:
+            for end in pair:
+                end.close()
 
 
 def test_a_failed_load_says_why_and_can_be_retried() -> None:
@@ -419,6 +480,33 @@ def test_load_takes_an_unload_back() -> None:
     busy.clear()
     time.sleep(0.4)
     assert _states(memory) == {"m": "loaded"} and fake.unloads == []
+
+
+def test_a_load_does_not_overtake_the_unload_before_it() -> None:
+    # Ollama stood still for a few seconds. Unload, then Load: it got both at once when it went on
+    # and did the unload last, so nothing was in memory and nobody said why.
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake)
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+    fake.awake.clear()
+    memory.unload("m")
+    _until(lambda: fake.unloads)
+    memory.load("m")
+    time.sleep(0.2)
+    fake.awake.set()
+    _until(lambda: not _loading_threads())
+    time.sleep(0.1)
+    assert _states(memory) == {"m": "loaded"} and fake.asked == ["m"]
+
+    # Cancelled while it waits, it is never asked for.
+    fake.awake.clear()
+    memory.unload("m")
+    _until(lambda: len(fake.unloads) == 2)
+    memory.load("m")
+    memory.unload("m")
+    fake.awake.set()
+    _until(lambda: _states(memory) == {})
+    assert fake.asked == ["m"]
 
 
 def test_only_a_reply_by_that_model_holds_up_its_unload(tmp_path, monkeypatch) -> None:
@@ -674,6 +762,28 @@ def test_quitting_can_free_what_this_run_loaded_and_nothing_else(monkeypatch) ->
     assert ollama_client.models_asked_for() == asked[1:]
 
 
+@pytest.mark.parametrize(
+    ("keep", "stays"), [("30m", False), (0, False), ("-0s", False), (-1, True), ("-1m", True)]
+)
+def test_kept_until_ollama_quits_is_not_freed_when_cagentic_does(monkeypatch, keep, stays) -> None:
+    # That is what the choice in Tuning is called, and every quit freed the model all the same: a
+    # 36 GB one was loaded from the disk again at each start.
+    monkeypatch.setattr(ollama_client, "_LAST_ASKED", {})
+    monkeypatch.setattr(requests, "post", lambda url, **kw: _Answer(200))
+    client = OllamaClient("http://h:1", keep_alive=keep)
+    client.short_answer("m", "name this")
+    assert ollama_client.models_asked_for() == ([] if stays else [("http://h:1", "m")])
+    client.keep_alive = "5m"  # chosen later: the next message asks for that
+    client.short_answer("m", "name this")
+    assert ollama_client.models_asked_for() == [("http://h:1", "m")]
+    client.keep_alive = -1
+    client.short_answer("m", "name this")
+    client.unload("m")
+    client.keep_alive = "5m"
+    client.short_answer("m", "name this")
+    assert ollama_client.models_asked_for() == [("http://h:1", "m")]
+
+
 def test_every_way_to_write_a_name_is_the_same_model() -> None:
     key = model_memory.model_key
     assert len({key(n) for n in ("qwen3", "Qwen3:latest", "library/qwen3")}) == 1
@@ -795,6 +905,9 @@ class _Answer:
     def json(self) -> dict:
         return json.loads(self.text)
 
+    def raise_for_status(self) -> None:
+        pass
+
     def __enter__(self) -> _Answer:
         return self
 
@@ -838,7 +951,7 @@ def test_other_stays_are_sent_as_they_are(keep) -> None:
     assert _kept(keep) == (keep, [])
 
 
-@pytest.mark.parametrize("keep", ["300", "1d", "soon", ""])
+@pytest.mark.parametrize("keep", ["300", "1d", "soon", "", " 5m"])
 def test_a_stay_ollama_cannot_read_does_not_fail_every_message(keep) -> None:
     # Only a hand-written config.json can hold one; Settings shows the default for it.
     assert _kept(keep) == ("30m", [])
@@ -907,6 +1020,12 @@ _REFUSALS = [
         "model requires more system memory (62.1 GiB) than is available (31.9 GiB)",
         "no_memory",
         "This model ran out of memory: it needs 62.1 GB and 31.9 GB is free. ",
+    ),
+    (  # a whole number of GB has no ".0"
+        500,
+        "model requires more system memory (41.0 GiB) than is available (12.0 GiB)",
+        "no_memory",
+        "This model ran out of memory: it needs 41 GB and 12 GB is free. ",
     ),
     (
         500,
@@ -1023,6 +1142,37 @@ def test_a_model_made_for_something_else_is_called_what_it_is(monkeypatch) -> No
     monkeypatch.setattr(client, "facts", lambda _model, **kw: {"can": ["embedding"], "context": 0})
     with pytest.raises(OllamaError, match="only makes embeddings"):
         client.chat("m", [])
+
+
+GB = hardware.GB
+
+
+@pytest.mark.parametrize(
+    ("computer", "size", "said", "host", "on_the_processor"),
+    [
+        # Without a card: what Ollama 0.40.25 says of SmolLM2 135M there. It was called 86%.
+        (hardware.Hardware(ram=16 * GB), 374131915, 53802434, "http://localhost:1", 100),
+        (hardware.Hardware(ram=64 * GB, vram=16 * GB), 32 * GB, 30 * GB, "http://localhost:1", 50),
+        (hardware.Hardware(ram=64 * GB, vram=16 * GB), 32 * GB, 8 * GB, "http://localhost:1", 75),
+        (hardware.Hardware(ram=64 * GB, vram=16 * GB), 8 * GB, 8 * GB, "http://localhost:1", 0),
+        # Nothing is known about the card there, so what Ollama says stays.
+        (hardware.Hardware(ram=16 * GB), 374131915, 53802434, "http://192.168.1.9:1", 86),
+        (hardware.Hardware(ram=16 * GB, unread=True), 374131915, 53802434, "http://[::1]:1", 86),
+        (hardware.Hardware(ram=16 * GB, unified=True), 10, 10, "http://localhost:1", 0),
+        # Graphics inside the processor, which Ollama was told to use.
+        (hardware.Hardware(ram=16 * GB), 10, 10, "http://localhost:1", 0),
+    ],
+)
+def test_no_more_of_a_model_is_on_the_card_than_the_card_holds(
+    monkeypatch, computer, size, said, host, on_the_processor
+) -> None:
+    # Ollama counts weights it rewrote for the processor among those on the graphics card.
+    monkeypatch.setattr(hardware, "detect", lambda: computer)
+    told = {"models": [{"name": "m", "size": size, "size_vram": said}]}
+    monkeypatch.setattr(requests, "get", lambda url, **kw: _Answer(200, json.dumps(told)))
+    client = OllamaClient(host)
+    assert ModelMemory(lambda: client).status()["models"][0]["cpu_percent"] == on_the_processor
+    assert round(client.model_vram_status("m")["cpu_percent"]) == on_the_processor
 
 
 def test_a_load_without_an_end_is_not_called_a_request() -> None:
