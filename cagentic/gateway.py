@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import inspect
 import json
 import logging
 import math
@@ -32,7 +31,7 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -40,6 +39,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import (
     command_utils,
+    hang_up,
     hardware,
     inbox,
     local_models,
@@ -61,6 +61,7 @@ from . import (
 )
 from . import config as _config
 from . import learn as _learn
+from .engine import process_user_input
 from .ollama_client import can_chat
 from .providers import (
     MissingKeyError,
@@ -564,6 +565,8 @@ class Gateway:
         # Simple in-memory rate limit for the email-verification endpoint:
         # list of monotonic timestamps of recent sends.
         self._turn_lock = threading.Lock()
+        # The call each engine's turn is on, by id(engine), so that Stop can hang up on it.
+        self._calls: dict[int, hang_up.Call] = {}
         # Held while a scheduled routine runs; separate from the turn lock so a
         # routine never makes chat answer "still working" (see
         # _run_proactive_routine), but still visible to is_busy.
@@ -601,7 +604,10 @@ class Gateway:
             ),
         )
         self.model_memory = model_memory.ModelMemory(
-            self._ollama_client, make_room=lambda: self._make_room("ollama")
+            self._ollama_client,
+            make_room=lambda: self._make_room("ollama"),
+            answering=self._answering_with,
+            start_ollama=self._ensure_ollama_running,
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
         self.big_pulls = local_models.Downloads(
@@ -1179,7 +1185,7 @@ class Gateway:
         Returns True when the lock was acquired (caller must release)."""
         if self._turn_lock.acquire(blocking=False):
             return True  # no turn running
-        self.engine._abort_turn = True
+        self._stop(self.engine)
         # Unblock a pending permission wait too, or the lock acquisition
         # below would time out against its 300s wait.
         self.deliver_permission("no")
@@ -1191,6 +1197,33 @@ class Gateway:
             # don't pretend we interrupted it.
             self.engine._abort_turn = False
         return got
+
+    def _stop(self, engine) -> None:
+        """End *engine*'s turn now, also while the model hasn't said anything yet.
+
+        The engine looks at its flag when a word arrives. A model that is being loaded or is
+        reading a long prompt sends none for minutes, so until Dec 2026 Stop did nothing then:
+        Ollama went on for nobody and every new message was refused as "still working".
+        """
+        engine._abort_turn = True
+        call = self._calls.get(id(engine))
+        if call is not None:
+            call.hang_up()
+
+    @contextlib.contextmanager
+    def _stoppable(self, engine) -> Iterator[hang_up.Call]:
+        """Everything *engine*'s turn asks a model goes over one call, which `_stop` hangs up."""
+        session = getattr(engine.client, "_session", None)
+        if session is not None:
+            hang_up.listen(session)
+        call = self._calls[id(engine)] = hang_up.Call()
+        # A Stop left over from the last turn would end this one unseen.
+        engine._abort_turn = False
+        try:
+            with hang_up.on(call):
+                yield call
+        finally:
+            self._calls.pop(id(engine), None)
 
     def is_busy(self) -> bool:
         """Is a turn in flight, on the main engine or any saved-session actor?
@@ -1209,6 +1242,16 @@ class Gateway:
         with self._actors_lock:
             actors = list(self._actors.values())
         return any(a["lock"].locked() for a in actors)
+
+    def _answering_with(self, spec: str) -> bool:
+        """Is this very model writing a reply? The other ones can leave memory meanwhile."""
+        model = self._model_id(spec)
+        if self._turn_lock.locked() or self._routine_lock.locked():
+            if self._model_id(self._model_spec) == model:
+                return True
+        with self._actors_lock:
+            actors = list(self._actors.values())
+        return any(a["lock"].locked() and self._model_id(a["model_spec"]) == model for a in actors)
 
     def list_chats(self) -> list[dict]:
         self._save_current()
@@ -1619,57 +1662,52 @@ class Gateway:
     def _ask_title(client, model: str, msgs: list[dict]) -> str:
         """Ask *model* for a 3-6 word title; "" when it can't give one."""
         convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
-        ask = [
-            {
-                "role": "user",
-                "content": (
-                    "Give this conversation a short title: 3-6 plain words, no "
-                    "quotes, no trailing punctuation. Reply with the title only.\n\n" + convo
-                ),
-            }
-        ]
-        options: dict = {"temperature": 0.2}
-        extra: dict = {}
+        prompt = (
+            "Give this conversation a short title: 3-6 plain words, no "
+            "quotes, no trailing punctuation. Reply with the title only.\n\n" + convo
+        )
         try:
-            # A new chat is now named before its first reply starts, so this call is
-            # time the user waits through. Only the Ollama client takes `think`: a
-            # reasoning model would otherwise think about a five-word title first.
-            if "think" in inspect.signature(client.chat).parameters:
-                extra["think"] = False
-                options["num_predict"] = 32
-            reply = client.chat(model, ask, options=options, **extra)
-            lines = _clean(reply.get("content") or "").strip().strip("\"'").splitlines()
+            # A new chat is named before its first reply starts, so this call is time the user
+            # waits through: a local model is asked not to reason about five words first.
+            if hasattr(client, "short_answer"):
+                reply = client.short_answer(model, prompt)
+            else:
+                ask = [{"role": "user", "content": prompt}]
+                reply = client.chat(model, ask, options={"temperature": 0.2}).get("content")
+            lines = _clean(reply or "").strip().strip("\"'").splitlines()
             # A model often answers in Markdown even when asked for plain words, and
             # "**Binary search**" then sat in the sidebar with its asterisks.
             return re.sub(r"[*_`#]+", "", lines[0]).strip()[:60] if lines else ""
         except Exception:
-            _log.warning("autotitle: model call failed, falling back", exc_info=True)
+            if not hang_up.stopped():
+                _log.warning("autotitle: model call failed, falling back", exc_info=True)
             return ""
 
-    def _title_before_reply(self, engine, session: dict, message: str, emit) -> bool:
+    def _title_before_reply(self, engine, session: dict, message: str, emit, call) -> bool:
         """Name a new chat and put it in the sidebar before its first reply.
 
         Mete's call (Dec 21): the title used to be written after the reply, and
         before the stream ended, so on a large local model a finished reply kept
         Stop up for minutes. Now it comes first, from the user's message alone.
-        The model call can't be interrupted, so it runs on its own thread while
-        this waits on the turn's abort flag: Stop or New chat still answer at
-        once. Returns False when the turn was stopped while waiting.
+        Not every client's request can be hung up on, so it runs on its own thread while
+        this waits for Stop: New chat still answers at once.
+        Returns False when the turn was stopped while waiting.
         """
         result: dict[str, str] = {}
         client, model = engine.client, engine.model
         first = [{"role": "user", "content": message}]
 
         def work() -> None:
-            result["title"] = self._ask_title(client, model, first)
+            with hang_up.on(call):
+                result["title"] = self._ask_title(client, model, first)
 
         worker = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
         worker.start()
         while worker.is_alive():
-            if engine._abort_turn:
+            if call.ended:
                 return False
             worker.join(0.1)
-        if engine._abort_turn:
+        if call.ended:
             return False
         title = result.get("title") or sessions.derive_title(first)
         session["title"] = title
@@ -2608,7 +2646,7 @@ class Gateway:
 
     def abort_generation(self) -> None:
         """Abort the current streaming generation."""
-        self.engine._abort_turn = True
+        self._stop(self.engine)
         # A turn blocked in a permission wait holds the turn lock for up to
         # 300s — answer "no" so it wakes up and winds down immediately.
         self.deliver_permission("no")
@@ -3593,28 +3631,7 @@ class Gateway:
         target = user_indices[index]
         # Truncate to before the target user message so submit_message adds it fresh
         self.engine.messages = self.engine.messages[:target]
-        self._begin_reply(emit)
-        try:
-            self._rebuild_suffix()
-            # A re-run is still a turn in this chat, so it runs under the chat's own profile and
-            # approval mode. Without this an edited message quietly ignored both.
-            with self._chat_settings_applied(self.session, self.engine, self.agent.state):
-                for ev in self.engine.submit_message(message):
-                    emit(ev.kind, ev.data)
-        except _ClientGone:
-            raise
-        except Exception as e:
-            _log.warning("gateway edit_and_resend turn failed", exc_info=True)
-            emit("error", {"text": f"{type(e).__name__}: {e}"})
-        finally:
-            wrote_it = self._end_reply()
-            try:
-                self._save_current()
-            except Exception:
-                _log.warning("failed to save chat after edit_and_resend", exc_info=True)
-            self._turn_lock.release()
-            if wrote_it:
-                self._hand_over_memory(wrote_it)
+        self._run_on_main(message, message, emit)
 
     def delete_message(self, index: int) -> dict:
         """Delete the *index*-th user message and everything after it."""
@@ -3639,52 +3656,16 @@ class Gateway:
         if not prelocked and not self._turn_lock.acquire(blocking=False):
             emit("error", {"text": "Cagentic is still working on the previous message."})
             return
+        self._run_on_main(self._consume_pending_context(message), message, emit, panels)
+
+    def _run_on_main(self, message: str, shown: str, emit, panels: bool | None = None) -> None:
+        """A turn of the chat that is open, for a caller that holds the turn lock; it is released
+        here."""
         self._begin_reply(emit)
-        # The engine clears this when a reply starts, but the title now runs before
-        # that: a Stop left over from the last turn would end this one unseen.
-        self.engine._abort_turn = False
-        should_autotitle = self._needs_autotitle(self.session, self.engine.messages)
-        completed = False
-        partial: list[str] = []
         try:
-            # Refresh the user's live goals/calendar context before every turn.
-            self._rebuild_suffix()
-            display_message = message
-            model_message = self._consume_pending_context(message)
-            # Inside the turn lock, so the chat's own profile and approval mode apply to this
-            # turn and are put back before anything else uses the shared engine.
-            with self._chat_settings_applied(
-                self.session, self.engine, self.agent.state, panels=panels
-            ):
-                if should_autotitle and not self._title_before_reply(
-                    self.engine, self.session, display_message, emit
-                ):
-                    return
-                for ev in self.engine.submit_message(
-                    model_message,
-                    display_prompt=display_message,
-                ):
-                    if ev.kind == "done":
-                        completed = True
-                    elif ev.kind == "delta":
-                        partial.append(str(ev.data.get("text") or ""))
-                    elif ev.kind in ("assistant", "tool_call"):
-                        # The engine has recorded this text itself.
-                        partial.clear()
-                    emit(ev.kind, ev.data)
-        except _ClientGone:
-            raise
-        except Exception as e:
-            # The emit callback may discard this (a headless caller, a dead SSE
-            # client, a test stub), so log the traceback too. Flattening every
-            # failure into an "error" event once hid a broken submit_message call
-            # signature behind a test that failed on a missing chat title instead.
-            _log.warning("gateway turn failed", exc_info=True)
-            emit("error", {"text": f"{type(e).__name__}: {e}"})
+            self._answer(self.engine, self.session, message, shown, emit, panels)
         finally:
             wrote_it = self._end_reply()
-            if not completed:
-                self._keep_stopped_reply("".join(partial))
             try:
                 self._save_current()
             except Exception:
@@ -3693,7 +3674,78 @@ class Gateway:
             if wrote_it:
                 self._hand_over_memory(wrote_it)
 
-    def _keep_stopped_reply(self, text: str) -> None:
+    def _answer(
+        self, engine, session: dict, message: str, shown: str, emit, panels: bool | None = None
+    ) -> None:
+        """One message and its reply, the same whichever way it was sent.
+
+        *shown* is what the person typed; *message* can carry more, for the model. However this
+        ends, the message and what was written of the reply stay in the chat.
+        """
+        taken = completed = False
+        partial: list[str] = []
+        with self._stoppable(engine) as call:
+            try:
+                if engine is self.engine:
+                    # Refresh the user's live goals/calendar context before every turn.
+                    self._rebuild_suffix()
+                nameless = self._needs_autotitle(session, engine.messages)
+                # Inside the turn lock, so the chat's own profile and approval mode apply to this
+                # turn and are put back before anything else uses the shared engine.
+                with self._chat_settings_applied(session, engine, engine.state, panels=panels):
+                    if nameless and not self._title_before_reply(
+                        engine, session, shown, emit, call
+                    ):
+                        return
+                    for ev in engine.submit_message(message, display_prompt=shown):
+                        # The first event comes just before the message is in the chat.
+                        taken = taken or ev.kind != "user"
+                        if call.ended:
+                            # The engine clears its flag as it starts, which loses a Stop from
+                            # right before. And whatever it complains about now is only the
+                            # request we hung up on.
+                            engine._abort_turn = True
+                            if ev.kind in ("warn", "error", "assistant"):
+                                continue
+                        if ev.kind == "done":
+                            completed = True
+                        elif ev.kind == "delta":
+                            partial.append(str(ev.data.get("text") or ""))
+                        elif ev.kind in ("assistant", "tool_call"):
+                            # The engine has recorded this text itself.
+                            partial.clear()
+                        emit(ev.kind, ev.data)
+                    taken = True
+            except _ClientGone:
+                raise
+            except Exception as e:
+                # The emit callback may discard this (a headless caller, a dead SSE
+                # client, a test stub), so log the traceback too. Flattening every
+                # failure into an "error" event once hid a broken submit_message call
+                # signature behind a test that failed on a missing chat title instead.
+                _log.warning("gateway turn failed", exc_info=True)
+                emit("error", {"text": f"{type(e).__name__}: {e}"})
+            finally:
+                if not taken:
+                    self._keep_question(engine, message, shown)
+                if not completed:
+                    self._keep_stopped_reply(engine, "".join(partial))
+
+    @staticmethod
+    def _keep_question(engine, message: str, shown: str) -> None:
+        """Put the message in the chat when the turn ended before the engine did.
+
+        A Stop while the model is loading comes that early. What was typed is there after a reload
+        then, and can be edited and sent again like any other.
+        """
+        asked = process_user_input(message, engine.state.workspace, engine.state.home)
+        asked.pop("_attachment_count", None)
+        if str(asked.get("content") or "") != shown:
+            asked["_display_content"] = shown
+        engine.messages.append(asked)
+
+    @staticmethod
+    def _keep_stopped_reply(engine, text: str) -> None:
         """Record what the model had written when the user pressed Stop.
 
         The engine appends a reply only once its stream completes, so a stopped
@@ -3704,7 +3756,7 @@ class Gateway:
         between a tool call and its result must keep the engine's own pairing.
         """
         text = text.strip()
-        messages = self.engine.messages
+        messages = engine.messages
         if not text or not messages or messages[-1].get("role") != "user":
             return
         messages.append({"role": "assistant", "content": text})
@@ -3801,21 +3853,11 @@ class Gateway:
             return
         engine = actor["engine"]
         data = actor["session"]
-        should_autotitle = self._needs_autotitle(data, engine.messages)
-        engine._abort_turn = False
         self._thread_context.emit = emit
         try:
             # A saved-session actor has its own engine and state, so its chat's profile and mode
             # apply here without touching the primary engine at all.
-            with self._chat_settings_applied(data, engine, engine.state, panels=panels):
-                if should_autotitle and not self._title_before_reply(engine, data, message, emit):
-                    return
-                for event in engine.submit_message(message):
-                    emit(event.kind, event.data)
-        except _ClientGone:
-            raise
-        except Exception as exc:
-            emit("error", {"text": f"{type(exc).__name__}: {exc}"})
+            self._answer(engine, data, message, message, emit, panels)
         finally:
             self._thread_context.emit = None
             data["model"] = actor["model_spec"]

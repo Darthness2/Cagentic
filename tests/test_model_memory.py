@@ -8,6 +8,7 @@ purpose, and Unload pressed while a model is still loading has to win.
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -15,40 +16,70 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import requests
 
+from cagentic import model_memory
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
-from cagentic.model_memory import ModelMemory
+from cagentic.hang_up import Call
+from cagentic.model_memory import Latest, ModelMemory
 from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 
+def _in(seconds: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+
 class FakeOllama:
+    host = "http://localhost:11434"
+
     def __init__(self) -> None:
         self.inside: dict[str, dict] = {}
         self.gate = threading.Event()
         self.gate.set()
         self.load_error: Exception | None = None
         self.up = True
+        self.awake = threading.Event()  # cleared: the program is there, but answers nothing
+        self.awake.set()
+        self.replying = False
+        self.cuts = 0  # so many loads lose their connection
+        self.asked: list[str] = []
         self.unloads: list[str] = []
 
-    def load(self, model: str) -> None:
-        self.gate.wait(5)
+    def load(self, model: str, call: Call | None = None) -> None:
+        self.asked.append(model)
+        while not self.gate.wait(0.01):
+            if call is not None and call.ended:
+                raise OllamaError("hung up")
+        if not self.up:
+            raise OllamaUnreachableError("nothing is listening")
+        if self.cuts:
+            self.cuts -= 1
+            raise OllamaUnreachableError("closed without a response")
         if self.load_error:
             raise self.load_error
         self.inside[model] = {"name": model, "size": 100, "size_vram": 75}
 
-    def unload(self, model: str) -> bool:
+    def unload(self, model: str, timeout: float = 5) -> bool:
         self.unloads.append(model)
-        self.inside.pop(model, None)
+        assert self.awake.wait(5)
+        if self.replying:  # as the real one does: it goes when the answer it is writing is done
+            self.inside[model]["expires_at"] = _in(0)
+        else:
+            self.inside.pop(model, None)
         return self.up
 
-    def loaded_models(self, strict: bool = False) -> list[dict]:
+    def loaded_models(self, strict: bool = False, timeout: float = 5) -> list[dict]:
+        assert self.awake.wait(5)
         if not self.up:
-            raise OllamaError("down")
+            raise OllamaUnreachableError("nothing is listening")
         return list(self.inside.values())
 
 
 def _states(memory: ModelMemory) -> dict[str, str]:
     return {m["name"]: m["state"] for m in memory.status()["models"]}
+
+
+def _loading_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "cagentic-model-load"]
 
 
 def _until(check) -> None:
@@ -70,31 +101,286 @@ def test_a_load_is_reported_while_it_runs_and_when_it_is_in() -> None:
     row = memory.status()["models"][0]
     assert (row["size"], row["vram"], row["cpu_percent"]) == (100, 75, 25)
     memory.unload("qwen3:8b")
-    assert _states(memory) == {}
+    _until(lambda: _states(memory) == {})
 
 
-def test_unload_pressed_during_a_load_wins() -> None:
+def test_cancel_ends_a_load_at_once() -> None:
+    # It used to be only noted: Ollama went on loading for minutes, and nothing else could load.
     fake = FakeOllama()
     fake.gate.clear()
     memory = ModelMemory(lambda: fake)
     memory.load("big")
+    _until(lambda: fake.asked == ["big"])
     memory.unload("big")
-    assert _states(memory) == {"big": "unloading"}
+    assert _states(memory) == {}
+    _until(lambda: not _loading_threads())
+    assert fake.inside == {} and _states(memory) == {}
     fake.gate.set()
+    memory.load("big")  # and a second try is an ordinary load
+    _until(lambda: _states(memory) == {"big": "loaded"})
+
+
+def test_cancel_before_ollama_was_even_asked() -> None:
+    # Making room in the other engine comes first and can take a while.
+    fake, room = FakeOllama(), threading.Event()
+    memory = ModelMemory(lambda: fake, make_room=lambda: room.wait(5) and None)
+    memory.load("big")
+    memory.unload("big")
+    room.set()
+    _until(lambda: not _loading_threads())
+    assert fake.asked == [] and _states(memory) == {}
+
+
+def test_cancel_that_comes_too_late_still_frees_the_model() -> None:
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake)
+    load = fake.load
+
+    def slow_answer(model: str, call: Call | None = None) -> None:
+        load(model, call)
+        memory.unload(model)  # it is in, but the answer hasn't reached us yet
+
+    fake.load = slow_answer  # type: ignore[method-assign]
+    memory.load("big")
     _until(lambda: fake.unloads == ["big"])
     assert _states(memory) == {}
 
 
+def test_hanging_up_ends_a_request_on_both_sides() -> None:
+    server = socket.create_server(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{server.getsockname()[1]}/api/generate"
+    call, ended = Call(), threading.Event()
+
+    def ask() -> None:
+        with pytest.raises(OllamaError):
+            OllamaClient(url.removesuffix("/api/generate")).load("m", call)
+        ended.set()
+
+    threading.Thread(target=ask, daemon=True).start()
+    conn, _ = server.accept()
+    conn.settimeout(5)
+    assert conn.recv(4096).startswith(b"POST /api/generate")
+    call.hang_up()
+    assert ended.wait(2), "the call went on waiting for an answer"
+    while conn.recv(4096):  # b"" is how Ollama learns that nobody is waiting any more
+        pass
+    conn.close()
+    with pytest.raises(requests.ConnectionError):
+        call.post(url, json={}, timeout=5)  # ended before it began: nothing is sent
+    server.settimeout(0.2)
+    with pytest.raises(TimeoutError):
+        server.accept()
+    server.close()
+
+
 def test_a_failed_load_says_why_and_can_be_retried() -> None:
     fake = FakeOllama()
-    fake.load_error = OllamaUnreachableError("nothing is listening")
+    fake.load_error = OllamaError("Not enough free memory.")
     memory = ModelMemory(lambda: fake)
     memory.load("m")
     _until(lambda: _states(memory) == {"m": "error"})
-    assert memory.status()["models"][0]["error"].startswith("Ollama isn't running")
+    # Minutes into a load nobody is looking any more: the reason used to be gone after one.
+    memory._ops["m"]["since"] -= 1200
+    row = memory.status()["models"][0]
+    assert row["error"] == "Not enough free memory." and row["since"] == 1200
+    memory._ops["m"]["since"] -= 1200
+    assert _states(memory) == {}
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
     fake.load_error = None
     memory.load("m")
     _until(lambda: _states(memory) == {"m": "loaded"})
+
+
+def test_a_load_starts_an_ollama_that_went_away() -> None:
+    # Its tray app quits, or restarts to update itself. Downloads already brought it back.
+    fake, starts = FakeOllama(), []
+
+    def start() -> bool:
+        starts.append(memory.status()["models"][0]["waits_for"])
+        fake.up = True
+        return True
+
+    memory = ModelMemory(lambda: fake, start_ollama=start)
+    fake.up = False
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "loaded"})
+    assert starts == ["engine"]
+
+
+def test_no_ollama_is_only_said_while_there_is_none() -> None:
+    fake = FakeOllama()
+    fake.up = False
+    memory = ModelMemory(lambda: fake, start_ollama=lambda: False)
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
+    row = memory.status()["models"][0]
+    assert row["error"].startswith("Ollama isn't running") and row["waits_for"] == ""
+    fake.up = True
+    assert _states(memory) == {}
+    fake.up, fake.host = False, "http://192.168.1.5:11434"
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
+    assert "can't be reached at http://192.168.1.5" in memory.status()["models"][0]["error"]
+
+
+def test_a_connection_cut_during_a_load_is_not_ollama_being_off() -> None:
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake, start_ollama=lambda: pytest.fail("it is running"))
+    fake.cuts = 1
+    memory.load("m")  # Ollama restarted: the load is simply begun again
+    _until(lambda: _states(memory) == {"m": "loaded"})
+    memory.unload("m")
+    _until(lambda: _states(memory) == {})
+    fake.asked.clear()
+    fake.cuts = 9
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
+    error = memory.status()["models"][0]["error"]
+    assert "closed the connection" in error and "isn't running" not in error
+    assert fake.asked == ["m", "m"]
+
+
+def test_unload_during_a_reply_happens_when_the_reply_is_over() -> None:
+    # One reply is several requests: the chat's name, each step with a tool. Freed between two of
+    # them, the model was loaded all over again for the next, which kept it for 30 more minutes.
+    fake, busy = FakeOllama(), {"m"}
+    memory = ModelMemory(lambda: fake, answering=busy.__contains__)
+    fake.inside = {n: {"name": n, "size": 1, "expires_at": _in(1800)} for n in ("m", "idle")}
+    began = time.monotonic()
+    memory.unload("m")
+    assert time.monotonic() - began < 0.5, "the click waited for the reply"
+    row = memory.status()["models"][0]
+    assert (row["state"], row["waits_for"]) == ("unloading", "reply")
+    memory.unload("idle")  # the reply doesn't need this one
+    _until(lambda: _states(memory) == {"m": "unloading"})
+    time.sleep(0.4)
+    assert fake.unloads == ["idle"]
+    busy.clear()
+    _until(lambda: _states(memory) == {})
+    assert fake.unloads == ["idle", "m"]
+
+
+def test_a_reply_that_slips_in_after_the_unload_only_delays_it() -> None:
+    fake, busy = FakeOllama(), set()
+    memory = ModelMemory(lambda: fake, answering=busy.__contains__)
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+    fake.replying = True
+    memory.unload("m")
+    busy.add("m")
+    fake.inside["m"]["expires_at"] = _in(1800)
+    time.sleep(0.4)
+    assert _states(memory) == {"m": "unloading"} and fake.unloads == ["m"]
+    fake.replying = False
+    busy.clear()
+    _until(lambda: _states(memory) == {})
+    assert fake.unloads == ["m", "m"]
+
+
+def test_an_unload_another_program_overruled_is_not_repeated() -> None:
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake)
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+    fake.replying = True
+    memory.unload("m")
+    assert _states(memory) == {"m": "unloading"}
+    fake.inside["m"]["expires_at"] = _in(300)
+    _until(lambda: _states(memory) == {"m": "loaded"})
+    assert fake.unloads == ["m"]
+
+
+def test_load_takes_an_unload_back() -> None:
+    fake, busy = FakeOllama(), {"m"}
+    memory = ModelMemory(lambda: fake, answering=busy.__contains__)
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+    memory.unload("m")
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "loaded"})
+    busy.clear()
+    time.sleep(0.4)
+    assert _states(memory) == {"m": "loaded"} and fake.unloads == []
+
+
+def test_only_a_reply_by_that_model_holds_up_its_unload(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "Qwen3", tmp_path)
+    gw = Gateway(agent, {"gateway": {"port": 19534}}, port=19534)
+    assert not gw._answering_with("qwen3")
+    with gw._turn_lock:
+        assert gw._answering_with("qwen3:latest") and not gw._answering_with("other")
+        assert not gw._answering_with("magnitude:qwen3")
+    lock = threading.Lock()
+    gw._actors["x"] = {"lock": lock, "model_spec": "magnitude:Big"}
+    with lock:
+        assert gw._answering_with("magnitude:Big") and not gw._answering_with("qwen3")
+
+
+def test_a_slow_ollama_neither_holds_up_the_page_nor_empties_it(monkeypatch) -> None:
+    # Every look used to take 5 seconds then, and said that nothing was in memory.
+    monkeypatch.setattr(model_memory, "PATIENCE", 0.05)
+    fake = FakeOllama()
+    fake.inside["big"] = {"name": "big", "size": 36}
+    memory = ModelMemory(lambda: fake)
+    assert memory.status()["ollama"] == "running"
+    fake.awake.clear()
+    began = time.monotonic()
+    status = memory.status()
+    assert status["ollama"] == "slow" and status["available"]
+    assert [m["name"] for m in status["models"]] == ["big"]
+    memory.unload("big")
+    memory.load("other")
+    assert _states(memory) == {"big": "unloading", "other": "loading"}
+    assert time.monotonic() - began < 2, "a click or a look waited for Ollama"
+    fake.awake.set()
+    _until(lambda: _states(memory) == {"other": "loaded"})
+    assert memory.status()["ollama"] == "running"
+
+
+def test_ollama_gone_is_not_ollama_slow() -> None:
+    fake = FakeOllama()
+    fake.inside["big"] = {"name": "big", "size": 36}
+    memory = ModelMemory(lambda: fake)
+    assert memory.status()["available"]
+    fake.up = False
+    status = memory.status()
+    assert (status["ollama"], status["available"], status["models"]) == ("stopped", False, [])
+
+
+def test_a_loaded_model_is_never_missing_for_a_moment() -> None:
+    # The list asked for just before a load ended doesn't have it yet. A page that got that one
+    # saw "loading", nothing, "loaded", and never said that the model was ready.
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake)
+    seen: set[str] = set()
+    for n in range(20):
+        memory.load(f"m{n}")
+        while (state := _states(memory).get(f"m{n}")) != "loaded":
+            seen.add(str(state))
+    assert seen <= {"loading"}
+
+
+def test_one_question_at_a_time_however_many_ask() -> None:
+    gate, asked = threading.Event(), []
+
+    def ask() -> int:
+        asked.append(1)
+        gate.wait(5)
+        return len(asked)
+
+    latest = Latest(ask)
+    lookers = [threading.Thread(target=latest.look, args=(5,)) for _ in range(5)]
+    for looker in lookers:
+        looker.start()
+    _until(lambda: bool(asked))
+    before = latest.mark()
+    assert latest.look(0.05).late
+    gate.set()
+    for looker in lookers:
+        looker.join()
+    assert len(asked) <= 2
+    # What was asked before something happened doesn't know about it.
+    assert latest.look(5, after=before).number > before
 
 
 def test_latest_is_the_same_model() -> None:
@@ -113,6 +399,7 @@ def test_unload_all_and_ollama_being_down() -> None:
     fake.inside = {n: {"name": n, "size": 1} for n in ("a", "b")}
     memory.unload_all()
     assert sorted(fake.unloads) == ["a", "b"]
+    _until(lambda: _states(memory) == {})
     fake.up = False
     assert memory.status()["available"] is False
     with pytest.raises(OllamaError):
@@ -147,7 +434,7 @@ class _Answer:
 @pytest.mark.parametrize(("keep", "sent"), [("1h", "1h"), (0, "30m"), ("0", "30m"), (-1, -1)])
 def test_a_load_sends_the_options_a_message_sends(monkeypatch, keep, sent) -> None:
     calls: list[dict] = []
-    monkeypatch.setattr(requests, "post", lambda url, **kw: calls.append(kw["json"]) or _Answer())
+    monkeypatch.setattr(Call, "post", lambda _, url, **kw: calls.append(kw["json"]) or _Answer())
     OllamaClient(num_ctx=4096, keep_alive=keep, load_options={"num_gpu": 20}).load("m")
     assert calls[0]["options"] == {"num_ctx": 4096, "num_gpu": 20}
     assert calls[0]["keep_alive"] == sent
@@ -156,7 +443,7 @@ def test_a_load_sends_the_options_a_message_sends(monkeypatch, keep, sent) -> No
 
 def test_too_big_says_how_much_is_missing(monkeypatch) -> None:
     body = '{"error":"model requires more system memory (62.1 GiB) than is available (31.9 GiB)"}'
-    monkeypatch.setattr(requests, "post", lambda url, **kw: _Answer(500, body))
+    monkeypatch.setattr(Call, "post", lambda _, url, **kw: _Answer(500, body))
     with pytest.raises(OllamaError, match="needs 62.1 GB and 31.9 GB is free"):
         OllamaClient().load("m")
 
@@ -180,6 +467,7 @@ def test_the_routes_need_the_token_and_refuse_cloud_models(tmp_path, monkeypatch
         assert r.status_code == 200
         _until(lambda: _states(gw.model_memory) == {"m": "loaded"})
         r = requests.post(f"{base}/unload", json={"all": True}, headers=headers, timeout=5)
-        assert r.json()["models"] == []
+        assert r.status_code == 200
+        _until(lambda: _states(gw.model_memory) == {})
     finally:
         gw.stop()

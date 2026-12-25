@@ -293,10 +293,10 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
     order = []
     title_requests = []
 
-    def fake_title(model, messages, **_kwargs):
-        title_requests.append(messages)
+    def fake_title(model, prompt):
+        title_requests.append(prompt)
         order.append("title-call")
-        return {"content": "**Gateway Reliability Fixes**"}
+        return "**Gateway Reliability Fixes**"
 
     def fake_turn(message, **_kwargs):
         order.append("reply")
@@ -309,7 +309,7 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
         yield Message("assistant", {"text": "Done."})
         yield Message("done", {})
 
-    monkeypatch.setattr(gw.engine.client, "chat", fake_title)
+    monkeypatch.setattr(gw.engine.client, "short_answer", fake_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
 
     events = []
@@ -329,8 +329,8 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
         {"id": gw.session["id"], "title": "Gateway Reliability Fixes"},
     )
     # Asked from the user's words alone: there is no reply yet.
-    assert "Please improve gateway reliability" in title_requests[0][0]["content"]
-    assert "assistant:" not in title_requests[0][0]["content"]
+    assert "Please improve gateway reliability" in title_requests[0]
+    assert "assistant:" not in title_requests[0]
     assert gw.session["title"] == "Gateway Reliability Fixes"
     assert sessions.load(gw.session["id"])["title"] == "Gateway Reliability Fixes"
     assert sessions.load(gw.session["id"])["messages"][-1]["content"] == "Done."
@@ -345,17 +345,17 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     release_title = threading.Event()
     replies = []
 
-    def slow_title(_model, _messages, **_kwargs):
+    def slow_title(_model, _prompt):
         title_started.set()
         release_title.wait(5)
-        return {"content": "Original Chat Title"}
+        return "Original Chat Title"
 
     def fake_turn(message, **_kwargs):
         replies.append(message)
         yield Message("done", {})
 
     old_id = gw.session["id"]
-    monkeypatch.setattr(gw.engine.client, "chat", slow_title)
+    monkeypatch.setattr(gw.engine.client, "short_answer", slow_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
     turn = threading.Thread(target=gw.run_turn, args=("First message", lambda *_args: None))
     turn.start()
@@ -368,8 +368,10 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     turn.join(2)
     assert not turn.is_alive()
     assert replies == []
-    # A turn stopped before its reply leaves no empty chat behind.
-    assert sessions.load(old_id) is None
+    # What was typed is still there, in a chat named after it.
+    kept = sessions.load(old_id)
+    assert kept["messages"] == [{"role": "user", "content": "First message"}]
+    assert kept["title"] == "First message"
     release_title.set()
 
     # And the stop does not carry over into the next turn.

@@ -167,6 +167,21 @@ class MagnitudeClient(OpenAIClient):
                 raise OpenAIError(_reason(r))
         raise OllamaUnreachableError(NOT_RUNNING)
 
+    def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
+        """A few words for the app itself, such as a chat's name. Like `OllamaClient`'s."""
+        body = self._body(
+            model,
+            [{"role": "user", "content": prompt}],
+            None,
+            {"temperature": 0.2, "num_predict": limit},
+        )
+        body["enable_thinking"] = False  # or it reasons about a name first, limit and all
+        try:
+            message = self._post(body, stream=False).json()["choices"][0]["message"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            return ""
+        return str(message.get("content") or "")
+
     @staticmethod
     def _calls(raw: list[dict]) -> list[dict]:
         calls = []
