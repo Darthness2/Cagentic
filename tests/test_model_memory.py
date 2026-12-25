@@ -482,6 +482,33 @@ def test_load_takes_an_unload_back() -> None:
     assert _states(memory) == {"m": "loaded"} and fake.unloads == []
 
 
+def test_a_load_does_not_overtake_the_unload_before_it() -> None:
+    # Ollama stood still for a few seconds. Unload, then Load: it got both at once when it went on
+    # and did the unload last, so nothing was in memory and nobody said why.
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake)
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+    fake.awake.clear()
+    memory.unload("m")
+    _until(lambda: fake.unloads)
+    memory.load("m")
+    time.sleep(0.2)
+    fake.awake.set()
+    _until(lambda: not _loading_threads())
+    time.sleep(0.1)
+    assert _states(memory) == {"m": "loaded"} and fake.asked == ["m"]
+
+    # Cancelled while it waits, it is never asked for.
+    fake.awake.clear()
+    memory.unload("m")
+    _until(lambda: len(fake.unloads) == 2)
+    memory.load("m")
+    memory.unload("m")
+    fake.awake.set()
+    _until(lambda: _states(memory) == {})
+    assert fake.asked == ["m"]
+
+
 def test_only_a_reply_by_that_model_holds_up_its_unload(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
