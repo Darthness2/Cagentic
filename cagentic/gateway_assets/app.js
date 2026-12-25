@@ -4257,6 +4257,7 @@ function memApply(r){
     const now=mem.rows.get(key);
     if(was.state==='loading'&&now&&now.state==='loaded') toast(modelTitle(was.name)+' is ready');
     else if(was.state==='loading'&&now&&now.state==='error') toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true);
+    else if(was.state==='unloading'&&now&&now.state==='loaded'&&now.error) toast(modelTitle(was.name)+' is still in memory. '+now.error,true);
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
   }
   memPaint(); syncWait(); paintModelState();
@@ -4266,7 +4267,7 @@ function memDetail(row){
   if(!row) return '';
   if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':isBig(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
   if(row.state==='unloading') return 'Freeing its memory…';
-  if(row.state==='error') return row.error||'It could not be loaded.';
+  if(row.state==='error'||row.error) return row.error||'It could not be loaded.';
   if(row.state!=='loaded') return '';
   // One line: how long it stays, or, when part of it is on the processor, why it is slow.
   return ['In memory',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
@@ -4302,7 +4303,7 @@ function memPaint(){
   document.querySelectorAll('[data-mem-detail]').forEach(el=>{
     const row=memCan(el.dataset.memDetail)?memRow(el.dataset.memDetail):null, text=memDetail(row);
     el.textContent=text; el.title=memTip(row)||text; el.classList.toggle('hidden',!text);
-    el.classList.toggle('is-bad',!!row&&row.state==='error');
+    el.classList.toggle('is-bad',!!row&&(row.state==='error'||!!row.error));
     el.classList.toggle('is-in',!!row&&row.state==='loaded');
   });
   const inside=[...mem.rows.values()].filter(r=>r.state==='loaded'), total=inside.reduce((a,r)=>a+r.size,0);
@@ -4367,6 +4368,15 @@ document.addEventListener('visibilitychange',lookAtModels);
 window.addEventListener('focus',lookAtModels);
 async function memAct(path,body){
   clearTimeout(mem.timer); ++mem.seq;
+  // Shown the moment it is pressed. What the engine makes of it follows, and a busy one takes its time.
+  const into=path==='/api/models/load';
+  for(const key of body.all?[...mem.rows.keys()]:[mbKey(body.model)]){
+    const row=mem.rows.get(key);
+    if(into) mem.rows.set(key,{name:body.model,state:'loading',size:0});
+    else if(row&&row.state==='loading') mem.rows.delete(key);
+    else if(row) mem.rows.set(key,{...row,state:'unloading',error:''});
+  }
+  memPaint(); paintModelState();
   try{ memApply(await api(path,body)); }
   catch(e){ mbToast(e.message||'That didn’t work. Try again.',true); }
   memPoll();

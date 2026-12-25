@@ -1825,7 +1825,7 @@ class Gateway:
         writing = self.agent.state.active_model_spec if self._active_emit is not None else ""
         with self._actors_lock:
             others = [a["model_spec"] for a in self._actors.values() if a["lock"].locked()]
-        others += [errand.model for errand in list(self._errands)]
+        others += [errand.model for errand in list(self._errands) if not errand.ended]
         return self._model_id(spec) in [self._model_id(m) for m in (writing, *others) if m]
 
     def _in_use(self, spec: str) -> bool:
@@ -1878,21 +1878,16 @@ class Gateway:
             else:
                 errand.hang_up()  # its next request would push this model out again
 
-    def _end_errands(self, why: str, spec: str = "") -> None:
-        """Somebody has decided about the memory, or about *spec* alone, so what goes on unseen
-        there is over. Waits until it is, because it can be in the middle of a tool."""
+    def _end_errands(self, why: str, only: str = "", but: str = "") -> None:
+        """Somebody has decided about the memory, so what goes on unseen there is over: all of it,
+        what *only* one model does, or all *but* what that one does."""
         self._stop_learning()
-        ended = [
-            errand
-            for errand in list(self._errands)
-            if not spec or self._model_id(errand.model) == self._model_id(spec)
-        ]
-        for errand in ended:
+        for errand in list(self._errands):
+            same = self._model_id(errand.model) == self._model_id(only or but)
+            if (only and not same) or (but and same):
+                continue
             errand.why = why
             errand.hang_up()
-        patience = time.monotonic() + 2
-        while any(errand in self._errands for errand in ended) and time.monotonic() < patience:
-            time.sleep(0.02)
 
     def list_chats(self) -> list[dict]:
         self._flush()
@@ -3140,13 +3135,14 @@ class Gateway:
             return {"error": "That model runs in the cloud, so there is nothing to load."}, 400
         if not (magnitude.valid_model(name) if big else model_hub.valid_model_name(name)):
             return {"error": "That isn't a valid model name."}, 400
-        self._end_errands("Another model was loaded meanwhile.")
+        self._end_errands("Another model was loaded meanwhile.", but=model)
         (self.big_memory if big else self.model_memory).load(name)
-        return self.memory_status(), 200
+        return self.memory_status(wait=False), 200
 
-    def memory_status(self) -> dict:
-        """What is in memory, whichever engine put it there. `available` is about Ollama."""
-        status = self.model_memory.status()
+    def memory_status(self, wait: bool = True) -> dict:
+        """What is in memory, whichever engine put it there. `available` is about Ollama. The
+        answer to a click doesn't *wait* for it: see `ModelMemory.status`."""
+        status = self.model_memory.status(wait)
         if magnitude.executable() is None:
             return {**status, "big": False}
         rows = [*status["models"], *self.big_memory.rows()]
@@ -3159,16 +3155,15 @@ class Gateway:
             provider != "ollama" or not model_hub.valid_model_name(name)
         ):
             return {"error": "That isn't a model on this computer."}, 400
-        self._end_errands("Its model was unloaded meanwhile.", "" if everything else model)
+        self._end_errands("Its model was unloaded meanwhile.", only="" if everything else model)
+        if everything or not big:
+            self.model_memory.unload_all() if everything else self.model_memory.unload(name)
         try:
-            if everything:
-                self.big_memory.unload_all()
-                self.model_memory.unload_all()
-            else:
-                (self.big_memory if big else self.model_memory).unload(name)
+            if everything or big:
+                self.big_memory.unload_all() if everything else self.big_memory.unload(name)
         except (OllamaError, RuntimeError) as exc:
             return {"error": str(exc)}, 502
-        return self.memory_status(), 200
+        return self.memory_status(wait=False), 200
 
     def _make_room(self, engine: str, hold: Callable[[str], bool] = lambda why: True) -> None:
         """Before a load by *engine*: have the other one free what it holds, as Ollama does among
@@ -3181,9 +3176,9 @@ class Gateway:
         """
         other: Any = self.model_memory if engine == "magnitude" else self.big_memory
         asked: set[str] = set()
-        answering = False
+        why = ""  # nothing yet: only looking whether there is anything to free
         patience = time.monotonic() + model_memory.UNLOAD_GRACE
-        while hold("reply" if answering else "room"):
+        while hold(why):
             inside = answering = False
             for row in other.rows():
                 needed = self._at_work(row["name"])
@@ -3203,6 +3198,7 @@ class Gateway:
                 patience = time.monotonic() + model_memory.UNLOAD_GRACE
             if not inside or time.monotonic() > patience:
                 return
+            why = "reply" if answering else "room"
             time.sleep(0.1)
 
     def delete_local_model(self, model: str) -> tuple[dict, int]:
@@ -3263,7 +3259,7 @@ class Gateway:
                     return busy, 409
                 for chat_id in mine:
                     del self._actors[chat_id]
-            self._end_errands("Its model was deleted meanwhile.", spec)
+            self._end_errands("Its model was deleted meanwhile.", only=spec)
             remove()
             if not selected:
                 return {}, 200

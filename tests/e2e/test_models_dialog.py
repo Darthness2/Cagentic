@@ -33,6 +33,7 @@ SEARCH = "/api/models/hf/search"
 FILES = "/api/models/hf/files"
 LOADED = "/api/models/loaded"
 LOAD = "/api/models/load"
+UNLOAD = "/api/models/unload"
 RECOMMENDED = "/api/models/recommended"
 PULLS = "/api/models/pulls"
 PULL = "/api/models/pull"
@@ -779,6 +780,36 @@ def test_choosing_a_model_leads_to_the_composer(dialog: Dialog) -> None:
     # The header names it, so no message says it again. Choosing is loading, as in the model menu.
     assert dialog.page.inner_text("#msName") == "Llama 3.2 3B"
     assert {asked["model"] for path, asked in dialog.asked if path == LOAD} == {"llama3.2:3b"}
+
+
+def test_load_and_unload_show_the_moment_they_are_pressed(dialog: Dialog) -> None:
+    """On a busy computer nothing changed for three seconds, so people pressed again. And a model
+    that stayed in memory after all was simply there again, without a word."""
+
+    def memory(state: str, **more: Any) -> dict:
+        row = {"name": "llama3.2:3b", "state": state, "size": 2 * GB, "error": "", **more}
+        return {"available": True, "ollama": "running", "big": False, "models": [row]}
+
+    dialog.open("Installed")
+    button = dialog.page.locator('#mbList [data-mem="llama3.2:3b"]')
+    sync_api.expect(button).to_have_text("Load")
+    dialog.hold(LOAD)
+    button.click()
+    sync_api.expect(button).to_have_text("Cancel")
+    dialog.wait_held(LOAD)
+    dialog.says[LOADED] = memory("loaded")
+    dialog.let_go(LOAD, memory("loading"))
+    sync_api.expect(button).to_have_text("Unload")
+
+    dialog.hold(UNLOAD)
+    button.click()
+    sync_api.expect(button).to_have_text("Unloading")
+    dialog.wait_held(UNLOAD)
+    why = "Another program is using this model, so it stays in memory."
+    dialog.says[LOADED] = memory("loaded", error=why)
+    dialog.let_go(UNLOAD, memory("unloading"))
+    sync_api.expect(button).to_have_text("Unload")
+    sync_api.expect(dialog.page.locator("#mbList [data-mem-detail]")).to_have_text(why)
 
 
 def test_a_switch_that_fails_leaves_the_dialog_open_and_the_button_usable(dialog: Dialog) -> None:
