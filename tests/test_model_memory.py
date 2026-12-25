@@ -306,10 +306,17 @@ def test_only_a_reply_by_that_model_holds_up_its_unload(tmp_path, monkeypatch) -
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
     agent = Agent(OllamaClient("http://127.0.0.1:1"), "Qwen3", tmp_path)
     gw = Gateway(agent, {"gateway": {"port": 19534}}, port=19534)
-    assert not gw._answering_with("qwen3")
     with gw._turn_lock:
+        # Held for a moment by much else, a delete of this very model among it.
+        assert not gw._answering_with("qwen3")
+        gw._begin_reply(lambda *_: None)
         assert gw._answering_with("qwen3:latest") and not gw._answering_with("other")
         assert not gw._answering_with("magnitude:qwen3")
+        # Chosen meanwhile, it answers from the next message on.
+        gw._activate_model("other")
+        assert gw._answering_with("qwen3") and not gw._answering_with("other")
+        gw._end_reply()
+        assert not gw._answering_with("qwen3")
     lock = threading.Lock()
     gw._actors["x"] = {"lock": lock, "model_spec": "magnitude:Big"}
     with lock:

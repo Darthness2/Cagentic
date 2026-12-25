@@ -571,6 +571,7 @@ class Gateway:
         # routine never makes chat answer "still working" (see
         # _run_proactive_routine), but still visible to is_busy.
         self._routine_lock = threading.Lock()
+        self._routine_model = ""  # the one it runs on
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
         self._thread_context = threading.local()
@@ -1243,15 +1244,22 @@ class Gateway:
             actors = list(self._actors.values())
         return any(a["lock"].locked() for a in actors)
 
+    def _at_work(self, spec: str) -> str:
+        """What this very model is needed for right now: "reply", "routine", or "" for nothing."""
+        key = self._model_id(spec)
+        # The one the reply began with; another can have been chosen for the next message.
+        writing = self.agent.state.active_model_spec if self._active_emit is not None else ""
+        with self._actors_lock:
+            others = [a["model_spec"] for a in self._actors.values() if a["lock"].locked()]
+        if key in [self._model_id(m) for m in (writing, *others) if m]:
+            return "reply"
+        if self._routine_lock.locked() and key == self._model_id(self._routine_model):
+            return "routine"
+        return ""
+
     def _answering_with(self, spec: str) -> bool:
         """Is this very model writing a reply? The other ones can leave memory meanwhile."""
-        model = self._model_id(spec)
-        if self._turn_lock.locked() or self._routine_lock.locked():
-            if self._model_id(self._model_spec) == model:
-                return True
-        with self._actors_lock:
-            actors = list(self._actors.values())
-        return any(a["lock"].locked() and self._model_id(a["model_spec"]) == model for a in actors)
+        return bool(self._at_work(spec))
 
     def list_chats(self) -> list[dict]:
         self._save_current()
@@ -1838,6 +1846,7 @@ class Gateway:
                 # cloud clients' requests.Session) — a chat may start mid-run.
                 client = subagent._client_for(self.engine, None)
                 model = self.engine.model
+                self._routine_model = str(self.agent.state.active_model_spec or "")
                 tools_enabled = self.engine.state.tools_enabled
             run = routine_agent.run_routine(
                 routines.build_prompt(routine),

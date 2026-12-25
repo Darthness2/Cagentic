@@ -894,7 +894,7 @@ def installed(monkeypatch):
         store.order.append(("delete", name))
         store.names.remove(name)
 
-    def unload(_self, name):
+    def unload(_self, name, **_k):
         store.order.append(("unload", name))
         store.loaded.remove(name)
         return True
