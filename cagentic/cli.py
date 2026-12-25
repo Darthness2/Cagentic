@@ -1245,7 +1245,7 @@ def repl(
                     continue
                 print()
                 ui.heading("What I remember")
-                for mem_kind, mem_label in _memory.KINDS.items():
+                for mem_kind, mem_label in _memory.KIND_LABELS.items():
                     mem_group = [m for m in remembered if m.kind == mem_kind]
                     if not mem_group:
                         continue

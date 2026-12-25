@@ -2977,7 +2977,7 @@ class Gateway:
                     "id": m.id,
                     "text": m.text,
                     "kind": m.kind,
-                    "kind_label": _memory.KINDS.get(m.kind, m.kind),
+                    "kind_label": _memory.KIND_LABELS.get(m.kind, m.kind),
                     "folder": m.scope,
                     "source": m.source,
                     "updated_at": m.updated_at,

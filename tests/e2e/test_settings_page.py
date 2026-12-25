@@ -180,3 +180,33 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
     assert "direction below" in pg.inner_text(".j-empty")
     pg.evaluate("setPref('starters',false)")
     assert "direction below" not in pg.inner_text(".j-empty")
+
+
+def test_the_memory_list_talks_to_the_person_it_is_about(gw, pg):
+    memory.remember("Sam drinks tea")
+    pg.evaluate("openSettings('personalization')")
+    pg.wait_for_selector("#stMemList:has-text('About you')", timeout=5000)
+    # Finding is for a long list. The box was marked hidden and drawn anyway.
+    assert not pg.is_visible("#stMemFilter")
+    for n in range(7):
+        memory.remember(f"Sam knows someone called {'ABCDEFG'[n] * 4}", "people")
+    pg.evaluate("stLoadMemory()")
+    pg.wait_for_selector("#stMemFilter", state="visible", timeout=5000)
+
+
+def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
+    from cagentic import paired_devices
+
+    paired_devices.pair("Phone")
+    paired_devices.pair("Tablet")
+    pg.evaluate("openSettings('devices')")
+    pg.wait_for_selector("#stDevices button")
+    inside = "$('#settingsModal').contains(document.activeElement)"
+    pg.click("#stDevices button >> nth=0")
+    pg.click("#confirmCancel")
+    until(lambda: pg.evaluate("document.activeElement.dataset.act") == "remove")
+    for left in (1, 0):
+        pg.click("#stDevices button >> nth=0")
+        pg.click("#confirmOk")
+        until(lambda n=left: pg.locator("#stDevices button").count() == n)
+        until(lambda: pg.evaluate(inside))

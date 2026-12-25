@@ -2937,6 +2937,7 @@ div.mb-row { cursor: default; }
 .st-mem-empty { padding: var(--s-4); color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; }
 .st-mem-row.leaving { opacity: 0; transform: translateX(6px); transition: opacity var(--t-slow) var(--ease), transform var(--t-slow) var(--ease); }
 .st-mem-filter { position: relative; display: flex; align-items: center; }
+.st-mem-filter[hidden] { display: none; }
 .st-mem-filter > .ico { position: absolute; left: var(--s-3); color: var(--text-dim); pointer-events: none; }
 .st-mem-filter > input { width: 100%; padding-left: calc(var(--s-3) + 22px); }
 .st-mem-filter > input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }

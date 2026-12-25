@@ -487,15 +487,15 @@ function closeDialog(target){
   modal.classList.add('hidden');
   const opener=_dialogReturnFocus.get(modal); _dialogReturnFocus.delete(modal);
   syncSidebarUI();
-  if(_visibleDialog()) return;
   // The opener is often gone by now (a sidebar row that was re-rendered, a menu
   // item that closed), which used to leave focus on <body>. The composer is the
-  // place a keyboard user most likely wants next.
+  // place a keyboard user most likely wants next. A question that was asked on top of
+  // another dialog hands focus back into that one; it used to drop it behind both.
   requestAnimationFrame(()=>{
-    if(_visibleDialog()) return;
-    const el=document.activeElement;
+    const under=_visibleDialog(), el=document.activeElement;
     if(el&&el!==document.body&&el.isConnected&&!el.closest('.modal.hidden')) return;
-    if(opener&&opener.isConnected&&opener.getClientRects().length) opener.focus();
+    if(opener&&opener.isConnected&&opener.getClientRects().length&&(!under||under.contains(opener))) opener.focus();
+    else if(under) (_focusableIn(under)[0]||under).focus();
     else if(input&&!input.disabled) input.focus();
   });
 }
@@ -4878,6 +4878,7 @@ $('#stDevices').addEventListener('click',e=>{
     try{ _devices=(await api('/api/devices/remove',{id:d.id})).devices||[]; toast('Device removed'); }
     catch(e){ toast(e.message||'That device could not be removed.',true); }
     stRenderDevices();
+    ($('#stDevices button')||$('#setGwPort')).focus();  // the button that was used is gone
   },{title:'Remove “'+d.name+'”?',ok:'Remove device'});
 });
 $('#stDevicesRemoveAll').onclick=()=>{
@@ -4886,6 +4887,7 @@ $('#stDevicesRemoveAll').onclick=()=>{
     try{ _devices=(await api('/api/devices/remove',{all:true})).devices||[]; toast('All devices removed'); }
     catch(e){ toast(e.message||'Devices could not be removed.',true); }
     stRenderDevices();
+    ($('#stDevices button')||$('#setGwPort')).focus();
   },{title:'Remove all '+n+' devices?',ok:'Remove all'});
 };
 
@@ -5011,6 +5013,7 @@ $('#stSkillList').addEventListener('click',e=>{
       try{ _memData=await api('/api/skills/delete',{name}); toast('Skill removed'); }
       catch(e){ toast(e.message||'That skill could not be removed.',true); }
       stRenderMemory();
+      ($('#stSkillList button')||$('#setMemory')).focus();
     });
   },{title:'Remove the skill “'+name+'”?',ok:'Remove skill'});
 });
