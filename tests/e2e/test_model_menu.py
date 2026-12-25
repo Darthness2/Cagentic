@@ -19,7 +19,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import providers  # noqa: E402
+from cagentic import providers, sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.ollama_client import OllamaClient, OllamaUnreachableError  # noqa: E402
@@ -142,6 +142,10 @@ def ticked(pg) -> list[str]:
     )
 
 
+def marked(pg) -> str:
+    return pg.evaluate("document.querySelector('#mmList .mm-item.is-marked').dataset.m")
+
+
 def until(pg, condition: str, seconds: float = 5.0) -> None:
     """Wait for a JavaScript expression. `wait_for_function` needs eval, which the page forbids."""
     deadline = time.monotonic() + seconds
@@ -193,7 +197,7 @@ def test_a_model_has_its_short_name_from_the_first_moment(gw, pg) -> None:
         )
 
 
-def test_two_files_of_one_model_can_be_told_apart(gw, pg, ollama) -> None:
+def test_two_files_of_one_model_can_be_told_apart_everywhere(gw, pg, ollama) -> None:
     # Both were called "Qwen3-0.6B" in the header, and nothing there said which one answered.
     big, other = QWEN.replace("Q4_K_M", "Q8_0"), QWEN.replace("unsloth", "bartowski")
     ollama.names = [QWEN, big, other]
@@ -203,3 +207,115 @@ def test_two_files_of_one_model_can_be_told_apart(gw, pg, ollama) -> None:
     pg.click(f'#mmList [data-m="{big}"]')
 
     expect(pg.locator("#msName")).to_have_text("Qwen3-0.6B \u00b7 Q8_0")
+    pg.evaluate("openSettings('models')")
+    names = pg.locator("#setModel option")
+    expect(names).to_have_count(3)
+    assert sorted(names.all_text_contents()) == [
+        "Qwen3-0.6B \u00b7 Q8_0",
+        "Qwen3-0.6B \u00b7 bartowski",
+        "Qwen3-0.6B \u00b7 unsloth",
+    ]
+
+
+def test_the_last_of_two_quick_choices_is_the_one_in_use(gw, pg) -> None:
+    # The first answer came late and put its own model in the header, while the second answered.
+    slowly(pg, "**/api/model", 0.6)
+    pg.evaluate(
+        "([a, b]) => { switchModel(a); setTimeout(() => switchModel(b), 100); }", [LLAMA, GEMMA]
+    )
+
+    # Shown at once, not when the gateway is done.
+    expect(pg.locator("#msName")).to_have_text("gemma3:4b", timeout=500)
+    pg.wait_for_timeout(1200)  # both answers are in
+
+    assert gw._model_spec == GEMMA
+    assert pg.inner_text("#msName") == "gemma3:4b"
+    assert pg.evaluate("state.settings.model") == GEMMA
+
+
+def test_a_choice_that_fails_goes_back_and_says_why(gw, pg, monkeypatch) -> None:
+    pg.evaluate("switchModel('openai:gpt-5')")  # no key
+
+    expect(pg.locator("#appToast.show")).to_contain_text("OpenAI")
+    expect(pg.locator("#msName")).to_have_text("Qwen3-0.6B")
+    assert gw._model_spec == QWEN
+
+
+def test_the_page_follows_a_switch_made_somewhere_else(gw, pg) -> None:
+    # Another window, a paired device, or the terminal of the same app. Header and tick kept the
+    # old model, and choosing the shown one did nothing, because the page thought it had it.
+    gw.set_model(LLAMA)
+    pg.click("#modelSwitch")
+
+    expect(pg.locator("#msName")).to_have_text("llama3.2:3b")
+    assert ticked(pg) == [LLAMA]
+    assert marked(pg) == LLAMA  # what Enter would choose
+    pg.click(f'#mmList [data-m="{QWEN}"]')
+    expect(pg.locator("#msName")).to_have_text("Qwen3-0.6B")
+    assert gw._model_spec == QWEN
+
+    gw.set_model(GEMMA)
+    pg.fill("#input", "hi there")
+    pg.press("#input", "Enter")
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+    expect(pg.locator("#msName")).to_have_text("gemma3:4b")
+
+
+def test_deleting_the_open_chat_brings_the_next_ones_model_along(gw, pg) -> None:
+    # The gateway opens the next chat, and with it that chat's model. The header kept the old one.
+    ids = []
+    for model in (LLAMA, QWEN):
+        chat = sessions.make(model, title=f"with {model}")
+        chat["messages"] = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ho"},
+        ]
+        sessions.save(chat)
+        ids.append(chat["id"])
+    pg.evaluate("id => loadChat(id)", ids[1])
+    expect(pg.locator("#msName")).to_have_text("Qwen3-0.6B")
+
+    pg.evaluate("id => deleteChat(id)", ids[1])
+
+    expect(pg.locator("#msName")).to_have_text("llama3.2:3b")
+    assert gw._model_spec == LLAMA
+
+
+def test_the_settings_choose_a_model_like_the_menu_does(gw, pg, monkeypatch) -> None:
+    pg.evaluate("openSettings('models')")
+    expect(pg.locator("#setModel option")).to_have_count(3)
+    pg.select_option("#setModel", LLAMA)
+    expect(pg.locator("#settingsStatus")).to_have_text("Saved")
+    expect(pg.locator("#msName")).to_have_text("llama3.2:3b")
+    assert gw._model_spec == LLAMA
+
+    # A list that has the focus kept showing the model that was refused.
+    monkeypatch.setattr(gw, "set_model", lambda _m: {"error": "That model is gone."})
+    pg.select_option("#setModel", GEMMA)
+    expect(pg.locator("#settingsStatus.error")).to_have_text("That model is gone.")
+    assert pg.input_value("#setModel") == LLAMA
+    expect(pg.locator("#msName")).to_have_text("llama3.2:3b")
+
+
+# -- the menu stays put under somebody's hands -------------------------------------------------
+
+
+def test_the_list_arriving_late_leaves_the_marked_row_alone(gw, pg, ollama) -> None:
+    # With a slow Ollama the menu opens from the last known list. The new one put the mark back
+    # on the model in use, so arrow down, arrow down, Enter chose the wrong model.
+    pg.click("#modelSwitch")
+    until(pg, "document.querySelectorAll('#mmList .mm-item').length === 3")
+    pg.keyboard.press("Escape")
+    ollama.names = [QWEN, "aaa:1b", LLAMA, GEMMA]
+    slowly(pg, "**/api/models/catalog", 0.5)
+    pg.click("#modelSwitch")
+    pg.wait_for_timeout(100)
+    pg.keyboard.press("ArrowDown")
+    before = marked(pg)
+
+    until(pg, "document.querySelectorAll('#mmList .mm-item').length === 4")
+
+    assert before != QWEN and marked(pg) == before
+    pg.keyboard.press("Enter")
+    until(pg, "!mm.switching && document.querySelector('#modelMenu').classList.contains('hidden')")
+    assert gw._model_spec == before

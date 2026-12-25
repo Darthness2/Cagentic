@@ -2625,10 +2625,10 @@ class Gateway:
             return None
 
         if data.get("model"):
-            error = self._activate_model(str(data["model"]))
-            if error:
-                return {**self.get_settings(), "error": error}
-            cfg["model"] = self._model_spec
+            # The menu's own switch: it also frees what the other local engine still holds.
+            switched = self.set_model(str(data["model"]))
+            if switched.get("error"):
+                return {**self.get_settings(), "error": switched["error"]}
         if "temperature" in data:
             try:
                 raw_temperature = data["temperature"]

@@ -116,6 +116,24 @@ def test_one_field_can_change_without_touching_the_others(gw) -> None:
         assert after[key] == before[key]
 
 
+def test_the_model_in_the_settings_is_switched_like_in_the_menu(gw, monkeypatch) -> None:
+    # Settings had a way of its own, without what the menu's does: from Magnitude to Ollama the
+    # model left behind stayed in memory, and the next one was sized to what was over.
+    asked = []
+
+    def switch(model):
+        asked.append(model)
+        return {"error": "That model is gone.", "model": "test"} if model == "gone" else {}
+
+    monkeypatch.setattr(gw, "set_model", switch)
+
+    assert "error" not in gw.update_settings({"model": "other"})
+    refused = gw.update_settings({"model": "gone"})
+
+    assert asked == ["other", "gone"]
+    assert refused["error"] == "That model is gone." and refused["model"] == "test"
+
+
 def test_a_change_that_cant_be_written_to_disk_is_not_called_saved(gw, monkeypatch) -> None:
     # The write failed, a line went to the log, and Settings said "Saved": the change was gone
     # after the next start.

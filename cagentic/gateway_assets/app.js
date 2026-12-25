@@ -3092,6 +3092,7 @@ window.addEventListener('pagehide',saveDraft);
 function setCurrent(cur){
   switchDraft(cur);
   state.currentId=cur.id;
+  adoptModel(cur.model);
   _userMsgIdx=0;
   setConversationTitle(cur.title);
   const s=$('#jSession'); if(s) s.textContent=(cur.id||'--------').slice(0,8).toUpperCase();
@@ -3203,6 +3204,23 @@ function modelLabel(m){
   return repo?repo[1].replace(/[-_.]gguf$/i,'')||repo[1]:name;
 }
 function setModelBadge(m){ const n=$('#msName'); if(!n) return; n.textContent=m?modelShortName(m):'Choose a model'; const sw=$('#modelSwitch'); if(sw) sw.title=m?'Model: '+m:'Switch model'; }
+// Which model answers is the gateway's to say: an opened chat brings its own along, another window
+// or /model changes it, a deleted one is replaced. Every answer that names it ends here, so the
+// header, the menu and the settings can't each believe something else. *since* is mm.changes from
+// before the request was sent: an answer from before the last change is out of date.
+function adoptModel(spec,since=mm.changes){
+  if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
+  if(spec!==state.settings.model){ mm.changes++; refreshContextMeter(); }
+  state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
+  setModelBadge(spec); refreshModelMenu();
+}
+// The gateway's settings, as a request sent at *since* got them.
+function adoptSettings(settings,since){
+  const model=state.settings&&state.settings.model;
+  state.settings={...settings,model:model===undefined?settings.model:model};
+  if(mm.catalog&&settings.effort) mm.catalog.effort=settings.effort;
+  adoptModel(settings.model,since);
+}
 async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
@@ -3211,9 +3229,7 @@ async function boot(){
     if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'Bootstrap response is incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
     state.userName=b.user_name||''; state.commands=b.commands||[];
-    setModelBadge(b.model);
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
-    renderModelMenu();
     setBootReady(true);
     setCurrent(b.current); renderSessions(); setConnectionState('online');
     loadModelCatalog();
@@ -3234,7 +3250,6 @@ async function newChat(){
     // This avoids the intermittent lock conflict users saw from a direct swap.
     if(state.busy) await abortGeneration({announce:false,refresh:false});
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
-    if(current.model){state.settings.model=current.model;setModelBadge(current.model);renderModelMenu();}
     clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
   }catch(e){
     if(e&&e.isNetworkError){
@@ -3251,7 +3266,7 @@ async function newChat(){
 async function loadChat(id){
   if(!state.bootReady) return;
   try{
-    const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); if(current.model){state.settings.model=current.model;setModelBadge(current.model);renderModelMenu();} closeSessions(false,false);
+    const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
   }catch(e){ setConnectionState('offline'); addNote('That chat could not be opened. Try again.',true); }
 }
@@ -3263,8 +3278,10 @@ async function deleteChat(id){
   }catch(e){ setConnectionState('offline'); addNote('The chat could not be deleted. Try again.',true); }
 }
 async function refreshChats(){
+  const since=mm.changes;
   try{
     const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
+    adoptModel(b.model,since);
     renderSessions(); setConversationTitle(current.title); setOrbLabel(current.title||'New Chat');
     setConnectionState('online');
   }catch(e){ setConnectionState('offline'); }
@@ -3273,7 +3290,7 @@ async function refreshChats(){
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,seq:0,at:0,rows:[]};
+const mm={catalog:null,seq:0,at:0,rows:[],changes:0,switching:false,wish:''};
 const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -3285,12 +3302,13 @@ function fallbackCatalog(){
     groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
 }
 async function loadModelCatalog(){
-  const seq=++mm.seq;
+  const seq=++mm.seq, since=mm.changes;
   try{
     const c=await api('/api/models/catalog');
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
-    mm.catalog=c; setModelBadge(state.settings.model);
-    if(!$('#modelMenu').classList.contains('hidden')) renderModelMenu();
+    mm.catalog=c;
+    state.settings.effort=c.effort||state.settings.effort;
+    adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels();
   }catch(e){}
 }
 // -- what is in memory --
@@ -3439,16 +3457,39 @@ function modelMenuMark(i,scroll){
   $('#mmSearch').setAttribute('aria-activedescendant',mm.rows[mm.at].id);
   if(scroll) mm.rows[mm.at].scrollIntoView({block:'nearest'});
 }
+// Draws the list again while somebody may be in it: the row they had moved to stays marked.
+function refreshModelMenu(){
+  if($('#modelMenu').classList.contains('hidden')) return;
+  const at=mm.rows[mm.at], kept=at&&at.getAttribute('aria-selected')!=='true'?at.dataset.m:'', top=$('#mmList').scrollTop;
+  renderModelMenu();
+  const row=kept?mm.rows.findIndex(it=>it.dataset.m===kept):-1;
+  if(row>=0){ modelMenuMark(row,false); $('#mmList').scrollTop=top; }
+}
+// Asks the gateway for another model and answers with what went wrong, if anything did. The
+// header shows the choice at once. One made while another is on its way is sent after it, never
+// beside it, so that the last choice is the one that stands.
+async function chooseModel(spec){
+  mm.wish=spec; setModelBadge(spec);
+  if(mm.switching) return null;
+  mm.switching=true;
+  let sent, model, error;
+  do{
+    sent=mm.wish; error=null;
+    try{ model=(await api('/api/model',{model:sent})).model; setConnectionState('online'); }
+    catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
+  }while(mm.wish!==sent);
+  if(error) try{ model=(await api('/api/settings')).model; }catch(e){}
+  mm.switching=false; mm.changes++;
+  adoptModel(model===undefined?state.settings.model:model);
+  return {error};
+}
 async function switchModel(m){
   if(!state.bootReady) return;
-  closeModelMenu();
-  if(m===state.settings.model) return;
-  try{
-    const r=await api('/api/model',{model:m});
-    state.settings.model=r.model; if(mm.catalog) mm.catalog.active=r.model;
-    setModelBadge(r.model); renderModelMenu(); refreshContextMeter();
-    toast('Now using '+modelShortName(r.model)); setConnectionState('online'); input.focus();
-  }catch(e){ toast(e.message||'The model could not be switched.',true); }
+  closeModelMenu(); input.focus();
+  if(m===state.settings.model&&!mm.switching) return;
+  const r=await chooseModel(m); if(!r) return;
+  if(r.error) toast(r.error.message||'The model could not be switched.',true);
+  else toast('Now using '+modelShortName(state.settings.model));
 }
 async function setMenuEffort(level){
   const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
@@ -3715,7 +3756,7 @@ async function send(text,presentation={}){
       const d=await r.json();
       if(!r.ok||d.error) throw new Error(d.error||('Command failed ('+r.status+').'));
       if(d.current){ if(d.current.error) throw new Error(d.current.error); setCurrent(d.current); }
-      if(d.model) { state.settings.model=d.model; setModelBadge(d.model); renderModelMenu(); }
+      if(d.model) adoptModel(d.model);
       if(d.ok && d.action && d.action.type==='retry'){
         clearThinking(); setBusy(false);
         const rows=[...getThread().querySelectorAll('.msg-row.user')];
@@ -4173,14 +4214,14 @@ function stFieldError(field,message){
 // One request per change. On failure the control goes back to what the gateway
 // last confirmed, so the page never shows a value that was not saved.
 async function saveSetting(patch){
-  stStatus('Saving…');
+  stStatus('Saving…'); const since=mm.changes;
   try{
-    state.settings=await api('/api/settings',patch);
+    adoptSettings(await api('/api/settings',patch),since);
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
     stStatus(e.message||'Settings could not be saved. Try again.',true);
-    try{ state.settings=await api('/api/settings'); }catch(_){}
+    try{ const at=mm.changes; adoptSettings(await api('/api/settings'),at); }catch(_){}
     stFill();
     return false;
   }
@@ -4188,7 +4229,7 @@ async function saveSetting(patch){
 function stAfterSave(){
   const s=state.settings;
   state.userName=s.user_name||'';
-  setModelBadge(s.model); renderModelMenu(); refreshContextMeter();
+  refreshModelMenu(); refreshContextMeter();
   const title=document.querySelector('.j-empty-title');
   if(title){ const who=state.userName.trim().split(/\s+/)[0]; title.textContent='What should we work on'+(who?', '+who:'')+'?'; }
   stFill();
@@ -4207,13 +4248,7 @@ function stFill(){
   const set=(id,value)=>{ const el=$('#'+id); if(el&&el!==active) el.value=value; };
   const check=(id,on)=>{ const el=$('#'+id); if(el) el.checked=!!on; };
   set('setName',s.user_name||'');
-  const sel=$('#setModel');
-  if(sel&&sel!==active){
-    sel.innerHTML='';
-    (s.models&&s.models.length?s.models:[s.model]).forEach(m=>{
-      const o=document.createElement('option'); o.value=m; o.textContent=modelShortName(m); if(m===s.model) o.selected=true; sel.appendChild(o);
-    });
-  }
+  stFillModels();
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
   check('setStream',s.stream); check('setYolo',s.yolo);
   check('setPanels',s.panels!==false);
@@ -4249,6 +4284,13 @@ function stFill(){
     : 'Turn on network access above and restart Cagentic first.';
   stLoadDevices();
   stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill();
+}
+function stFillModels(){
+  const s=state.settings||{}, sel=$('#setModel'); if(!sel||sel===document.activeElement) return;
+  sel.innerHTML='';
+  mmModels().map(m=>m.spec).forEach(m=>{
+    const o=document.createElement('option'); o.value=m; o.textContent=modelShortName(m); if(m===s.model) o.selected=true; sel.appendChild(o);
+  });
 }
 function stPromptCount(){
   const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
@@ -4336,7 +4378,8 @@ function openSettings(pane,opts={}){
   if(target) requestAnimationFrame(()=>target.scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'}));
   // Providers and model counts change outside this page (a download finishing,
   // Ollama starting), so ask again rather than showing what boot saw.
-  api('/api/settings').then(s=>{ state.settings=s; stFill(); }).catch(()=>{});
+  const since=mm.changes;
+  api('/api/settings').then(s=>{ adoptSettings(s,since); stFill(); loadModelCatalog(); }).catch(()=>{});
 }
 function closeSettings(){
   // A prompt still inside its typing pause is saved rather than dropped.
@@ -4392,7 +4435,13 @@ document.querySelectorAll('#settingsModal input[type="checkbox"][data-setting]')
   c.onchange=()=>saveSetting({[c.dataset.setting]:c.checked});
 });
 $('#setName').addEventListener('change',e=>saveSetting({user_name:e.target.value}));
-$('#setModel').addEventListener('change',e=>saveSetting({model:e.target.value}));
+$('#setModel').addEventListener('change',async e=>{
+  stStatus('Saving\u2026');
+  const r=await chooseModel(e.target.value); if(!r) return;
+  // By hand, because filling the pane leaves the control in use alone.
+  e.target.value=state.settings.model;
+  if(r.error) stStatus(r.error.message||'The model could not be switched.',true); else stStatus('Saved');
+});
 $('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target.value).toFixed(2); });
 $('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));
 $('#setGwPort').addEventListener('change',e=>{
@@ -4819,7 +4868,7 @@ function paletteActions(){
     {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
     {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
   ];
-  (state.settings.models||[]).forEach(m=>{
+  mmModels().map(m=>m.spec).forEach(m=>{
     if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelShortName(m),group:'Models',run:()=>switchModel(m)});
   });
   return acts.map(a=>({group:'Actions',...a}));
