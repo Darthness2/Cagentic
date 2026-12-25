@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import requests
 
-from cagentic import model_memory, ollama_client
+from cagentic import desktop, model_memory, ollama_client
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hang_up import Call
@@ -204,10 +204,10 @@ def test_a_load_starts_an_ollama_that_went_away() -> None:
     # Its tray app quits, or restarts to update itself. Downloads already brought it back.
     fake, starts = FakeOllama(), []
 
-    def start() -> bool:
+    def start() -> str:
         starts.append(memory.status()["models"][0]["waits_for"])
         fake.up = True
-        return True
+        return ""
 
     memory = ModelMemory(lambda: fake, start_ollama=start)
     fake.up = False
@@ -216,10 +216,68 @@ def test_a_load_starts_an_ollama_that_went_away() -> None:
     assert starts == ["engine"]
 
 
+def test_a_load_says_why_ollama_could_not_be_started() -> None:
+    # "Ollama isn't running. Start it, then try again" was the answer to everything, also where
+    # there is no Ollama to start.
+    fake, why = FakeOllama(), "Ollama isn't installed on this computer."
+    fake.up = False
+    memory = ModelMemory(lambda: fake, start_ollama=lambda: why)
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
+    assert memory.status()["models"][0]["error"] == why
+    fake.up = True
+    assert _states(memory) == {}, "it is there now, so the sentence is wrong"
+
+
+def test_an_ollama_that_leaves_again_is_not_started_for_ever() -> None:
+    fake, starts = FakeOllama(), []
+    fake.up = False
+    memory = ModelMemory(lambda: fake, start_ollama=lambda: starts.append(1) or "")
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
+    assert starts == [1]
+    assert memory.status()["models"][0]["error"].startswith("Ollama isn't running")
+
+
+def test_the_page_hears_that_ollama_is_being_started(monkeypatch) -> None:
+    # It read "Ollama is off" beside a button to start it while the app was starting it already.
+    fake, starting = FakeOllama(), {"http://localhost:11434"}
+    monkeypatch.setattr(desktop, "ollama_is_starting", starting.__contains__)
+    fake.up = False
+    memory = ModelMemory(lambda: fake)
+    status = memory.status()
+    assert (status["ollama"], status["available"]) == ("starting", False)
+    fake.up = True
+    assert memory.status()["ollama"] == "running", "what Ollama says counts for more"
+    fake.up = False
+    starting.clear()
+    assert memory.status()["ollama"] == "stopped"
+
+
+@pytest.mark.parametrize(
+    "host, command, problem",
+    [
+        ("http://localhost:11434", ["ollama", "serve"], ""),
+        ("http://localhost:11434", None, "Ollama isn't installed on this computer."),
+        ("http://192.168.1.5:11434", ["ollama", "serve"], "Ollama can't be reached at http://192."),
+        ("http://192.168.1.5:11434", None, "Ollama can't be reached at http://192."),
+    ],
+)
+def test_starting_ollama_is_only_offered_where_it_can_help(monkeypatch, host, command, problem):
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: command)
+    fake = FakeOllama()
+    fake.host = host
+    memory = ModelMemory(lambda: fake)
+    assert memory.status()["problem"] == ""
+    fake.up = False
+    said = memory.status()["problem"]
+    assert said.startswith(problem) and bool(said) == bool(problem)
+
+
 def test_no_ollama_is_only_said_while_there_is_none() -> None:
     fake = FakeOllama()
     fake.up = False
-    memory = ModelMemory(lambda: fake, start_ollama=lambda: False)
+    memory = ModelMemory(lambda: fake)
     memory.load("m")
     _until(lambda: _states(memory) == {"m": "error"})
     row = memory.status()["models"][0]
@@ -360,6 +418,24 @@ def test_ollama_gone_is_not_ollama_slow() -> None:
     fake.up = False
     status = memory.status()
     assert (status["ollama"], status["available"], status["models"]) == ("stopped", False, [])
+
+
+def test_windows_takes_two_seconds_to_say_that_ollama_is_off(monkeypatch) -> None:
+    # Longer than a look waits, so there an Ollama that wasn't running was "slow" for good.
+    monkeypatch.setattr(model_memory, "PATIENCE", 0.05)
+    fake = FakeOllama()
+    fake.up = False
+    fake.awake.clear()
+    memory = ModelMemory(lambda: fake)
+    status = memory.status()
+    assert (status["ollama"], status["available"]) == ("slow", False), "nothing is known yet"
+    fake.awake.set()
+    _until(lambda: not memory.still_asking())
+    fake.awake.clear()
+    assert memory.status()["ollama"] == "stopped"
+    fake.host = "http://192.168.1.5:11434"
+    assert memory.status()["ollama"] == "slow", "that answer was about another address"
+    fake.awake.set()
 
 
 def test_a_loaded_model_is_never_missing_for_a_moment() -> None:

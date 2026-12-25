@@ -380,6 +380,19 @@ def test_an_impossible_ollama_address_is_named_until_it_is_corrected(tmp_path):
         assert app.gateway.start_problem == ""
 
 
+def test_ollama_can_be_started_from_the_page(tmp_path, monkeypatch):
+    # The button was there before the route: "Start Ollama" answered "not found".
+    write_config(model="qwen3:8b")
+    with the_app(tmp_path) as app:
+        status, answer = app.ask("/api/ollama/start", {})
+        assert (status, answer) == (502, {"error": "Ollama isn't installed on this computer."})
+        now = app.ask("/api/models/loaded")[1]
+        assert (now["ollama"], now["problem"]) == ("stopped", answer["error"])
+
+        monkeypatch.setattr(desktop, "wake_ollama", lambda client: "")
+        assert app.ask("/api/ollama/start", {}) == (200, {"ok": True})
+
+
 def test_ports_that_cannot_be_used_do_not_keep_the_app_from_opening(tmp_path, monkeypatch):
     """Windows keeps blocks of 100 ports for itself (Hyper-V, WSL), and says "access denied"
     about them. Only "in use" was tried again on the next port."""

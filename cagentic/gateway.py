@@ -775,7 +775,7 @@ class Gateway:
             self._ollama_client,
             make_room=lambda hold: self._make_room("ollama", hold),
             answering=self._in_use,
-            start_ollama=self._ensure_ollama_running,
+            start_ollama=self.start_ollama,
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
         self.big_pulls = local_models.Downloads(
@@ -2332,6 +2332,15 @@ class Gateway:
         from . import desktop
 
         return desktop.wake_ollama(_build_client(self.config, "ollama")) == ""
+
+    def start_ollama(self) -> str:
+        """Start the Ollama this chat uses, for a load, a message or the button on the page.
+
+        Returns "" once it answers, else why it doesn't, as a sentence for a person.
+        """
+        from . import desktop
+
+        return desktop.wake_ollama(self._ollama_client())
 
     def _refresh_model_list(self) -> None:
         """Re-ask every provider for its models, so a fresh download shows up."""
@@ -4795,13 +4804,26 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass
 
+    _unread = 0  # bytes of the request's body that no route has read yet
+
     def handle_one_request(self) -> None:
         try:
             super().handle_one_request()
+            # What a route had no use for is still on the connection, in front of the next request.
+            # The page sends "{}" with Stop, and whatever it asked next was refused as "{}GET".
+            while self._unread > 0:
+                part = self.rfile.read(min(self._unread, 64 * 1024))
+                self._unread -= len(part) or self._unread
         except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
             # Windows often aborts connections when the browser navigates away
             # or cancels a request.  Silently ignore rather than printing a traceback.
             self.close_connection = True
+
+    def parse_request(self) -> bool:
+        parsed = super().parse_request()
+        length = (self.headers.get("Content-Length") or "").strip() if parsed else ""
+        self._unread = int(length) if length.isdecimal() else 0
+        return parsed
 
     # Conservative CSP. The UI is built from inline <script>/<style>, so we
     # keep 'unsafe-inline' for those, but lock everything else down so a
@@ -4943,11 +4965,10 @@ class _Handler(BaseHTTPRequestHandler):
     _MAX_UPLOAD_BODY = MAX_UPLOAD_BYTES * 4 // 3 + 64 * 1024
 
     def _body(self, max_bytes: int | None = None) -> dict:
-        limit = max_bytes or self._MAX_JSON_BODY
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > limit:
+        if self._unread > (max_bytes or self._MAX_JSON_BODY):
             return {}
-        raw = self.rfile.read(length) if length else b"{}"
+        raw = self.rfile.read(self._unread)
+        self._unread = 0
         try:
             data = json.loads(raw or b"{}")
         except ValueError:  # bad JSON, or bytes that aren't UTF-8
@@ -5322,6 +5343,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/models/pull/dismiss":
             self._json(self._gw().dismiss_pull(str(self._body().get("model") or "")))
+            return
+        if path == "/api/ollama/start":
+            problem = gw.start_ollama()
+            self._json({"error": problem} if problem else {"ok": True}, 502 if problem else 200)
             return
         if path == "/api/models/load":
             result, status = gw.load_model(str(self._body().get("model") or ""))

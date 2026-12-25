@@ -9,6 +9,7 @@ hangs up on whom, and when, is most of the point.
 
 from __future__ import annotations
 
+import http.client
 import json
 import select
 import socket
@@ -18,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from cagentic import desktop
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -871,15 +873,50 @@ def test_ollama_is_started_for_a_message(gw, ollama, monkeypatch) -> None:
     running = ollama.url
     gw.engine.client.host = "http://127.0.0.1:1"
 
-    def start() -> bool:
+    def wake(client) -> str:
         time.sleep(0.3)
         gw.engine.client.host = running
-        return True
+        return ""
 
-    monkeypatch.setattr(gw.model_memory, "_start_ollama", start)
+    monkeypatch.setattr(desktop, "wake_ollama", wake)
     turn = Turn(gw)
     assert turn.ends_within(10)
     told = [d for k, d in turn.events if k == "model"]
     assert "engine" in [d["waits_for"] for d in told]
     assert told[-1]["state"] == "ready"
     assert turn.text("delta") == "Hello there."
+
+
+@pytest.mark.parametrize(
+    "path, body, token",
+    [
+        ("/api/abort", "{}", True),
+        ("/api/pair/cancel", "{}", True),
+        ("/api/not-there", "{}", True),
+        ("/api/settings", "{}", False),
+        ("/api/settings", " " * (5 * 1024 * 1024), True),
+    ],
+)
+def test_the_request_after_stop_is_answered(gw, path, body, token) -> None:
+    # The page sends "{}" with every press of Stop, and nothing read it. It stayed on the
+    # connection, so the next thing the page asked began with it and was refused: "{}GET".
+    assert gw.start()
+    page = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+    try:
+        signed = {"X-Cagentic-Token": gw.token}
+        page.request("POST", path, body, signed if token else {})
+        page.getresponse().read()
+        page.request("GET", "/api/models/pulls", headers=signed)
+        assert page.getresponse().status == 200
+    finally:
+        page.close()
+        gw.stop()
+
+
+def test_a_message_says_why_ollama_cannot_be_started(gw, monkeypatch) -> None:
+    monkeypatch.setattr(desktop, "_starts", {})
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    gw.engine.client.host = "http://127.0.0.1:1"
+    turn = Turn(gw)
+    assert turn.ends_within(10)
+    assert "Ollama isn't installed on this computer." in turn.text("error")
