@@ -795,6 +795,40 @@ def test_window_preferences_round_trip():
     assert desktop.resolve_theme(prefs) == "light"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"width": "wide", "height": null, "x": "left", "y": []}',
+        '{"width": NaN, "height": 1e999, "x": Infinity, "y": NaN}',
+        '{"width": [1], "height": {"px": 900}, "x": true, "y": 100}',
+        '{"width": 1000000000, "height": -5, "x": 100}',
+        '["width", 900]',
+        '{"width": 14',
+        "",
+    ],
+)
+def test_no_saved_window_size_keeps_the_app_from_opening(text):
+    (desktop._desktop_dir() / "window.json").write_text(text, encoding="utf-8")
+    assert desktop.window_box(desktop.load_prefs()) == {
+        "width": 1280,
+        "height": 840,
+        "x": None,
+        "y": None,
+    }
+
+
+def test_the_window_opens_where_it_was_unless_it_was_minimised(tmp_path):
+    """Quit from the tray with the window minimised: its real size and place are still known."""
+    app, _window = make_app(tmp_path)
+    app.on_resized(1500, 900)
+    app.on_moved(200, 120)
+    app.on_moved(-32000, -32000)  # what Windows says of a minimised window
+    app.on_resized(160, 28)
+    app._remember_geometry()
+    where = {"width": 1500, "height": 900, "x": 200, "y": 120}
+    assert desktop.window_box(desktop.load_prefs()) == where
+
+
 # ---------------------------------------------------------------- the cli hook -------------
 
 
