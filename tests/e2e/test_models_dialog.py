@@ -1132,6 +1132,31 @@ def test_a_download_that_waits_says_for_what_and_can_go_on_now(dialog: Dialog) -
     assert row.get_by_role("button").all_inner_texts() == ["Cancel"]
 
 
+def test_a_model_that_is_still_being_tried_out_can_be_used_already(dialog: Dialog) -> None:
+    """It is installed then, and trying out a big one takes a minute. All its row had was Cancel, for
+    which it was too late, and the file list went on saying 100%."""
+    page, name = dialog.page, "hf.co/acme/Tiny-GGUF:Q4_K_M"
+    busy = pull(name, status="Downloaded. Checking the files…", total=GB, completed=GB)
+    dialog.says[PULLS] = {"pulls": [busy]}
+    dialog.open("Hf")
+    page.click('#mbList [data-row="acme/Tiny-GGUF"]')
+    row, file_row = page.locator("#mbDownloads .mb-dl"), page.locator("#mbDetail .mb-quant")
+    sync_api.expect(file_row.get_by_role("progressbar")).to_be_visible()
+    assert row.get_by_role("button").all_inner_texts() == ["Cancel"]
+    both = [model("llama3.2:3b"), model(name)]
+    dialog.says[INSTALLED] = {"available": True, "reason": "", "models": both}
+    tried = {**busy, "status": "Downloaded. Making sure it runs…", "usable": True}
+    dialog.says[PULLS] = {"pulls": [tried]}
+    sync_api.expect(row.get_by_role("button")).to_have_text(["Use now"])
+    sync_api.expect(file_row.get_by_role("button", name="Use")).to_be_visible()
+    sync_api.expect(page.locator("#mbTabInstalled")).to_contain_text("2")
+    dialog.says[USE] = lambda asked: {"model": asked["model"]}
+    dialog.says[LOAD] = {"models": []}
+    row.get_by_role("button", name="Use now").click()
+    page.wait_for_selector("#modelsModal", state="hidden")
+    assert page.inner_text("#msName") == "Tiny"
+
+
 def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -> None:
     """Closing the window left nothing to see of a download that goes on for half an hour."""
     row = pull("qwen3:8b", total=8 * GB, completed=2 * GB, status="Downloading…")

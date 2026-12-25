@@ -6658,11 +6658,11 @@ function mbBack(){
 function mbCantRun(why){ return '<span class="mb-state-pill" title="'+esc(why)+'">Can’t run</span>'; }
 function mbActionButton(model,opts={}){
   const pull=mbPull(model), name=modelTitle(model);
-  if(pull&&(pull.state==='running'||mb.settling.has(mbKey(model)))){
+  if(pull&&!pull.usable&&(pull.state==='running'||mb.settling.has(mbKey(model)))){
     const pct=mbPercent(pull);
     return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+mbShort(pull)+'</b></span>';
   }
-  if(mbInstalledSet().has(mbKey(model))) return mbUseButton(model);
+  if(mbInstalledSet().has(mbKey(model))||pull&&pull.usable) return mbUseButton(model);
   return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
 // For a model that is on this computer: Use, or why there is nothing to press.
@@ -7014,11 +7014,12 @@ function mbTakePulls(pulls,asked=''){
     for(const p of mb.said){
       const key=mbKey(p.model), was=before.find(b=>mbKey(b.model)===key);
       if(p.state!=='running'&&(key===asked||was&&was.state==='running')) mbEnded(p);
+      else if(p.usable&&p.state==='running'&&!(was&&was.usable)){ mbRefreshInstalled(); mbRefreshSettings(); } // in every list from here on
     }
     mb.pulls=mb.pulls.filter(mbPullStands);
     // Re-render only when a download starts, ends or says something new after it ended; while one
     // runs its bar is moved in place, so a 700ms poll never steals focus or hover.
-    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?[!!p.stopping,!!p.waiting].join():p.status,p.error,p.warning].join('\u0000')).join('\u0001');
+    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?[!!p.stopping,!!p.waiting,!!p.usable].join():p.status,p.error,p.warning].join('\u0000')).join('\u0001');
     if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); mbRecheckFiles(); }
     else { mbUpdateProgress(); mbPaintPulls(); }
     mbTellInterrupted(); mbLookAgain();
@@ -7119,8 +7120,9 @@ function mbDownloadRow(p){
   const running=p.state==='running', name=modelTitle(p.model), of='="'+esc(p.model)+'" aria-label="';
   const button=(act,text,cls='')=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(text+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
   // Downloaded, but Ollama can't start it (a model newer than its llama.cpp): say why and offer
-  // Delete, rather than a button whose first reply would fail.
-  const action=running?(p.stopping?'':(p.waiting?button('pull','Try now'):'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
+  // Delete, rather than a button whose first reply would fail. While that is being found out, a minute
+  // with a big model, it is installed: too late to cancel, and good to use.
+  const action=running?(p.stopping?'':p.usable?mbUseButton(p.model,'Use now',true):(p.waiting?button('pull','Try now'):'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
     :p.blocked?button('pull','Download anyway'):p.can_retry===false?'':button('pull','Try again');
   return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
     '<span class="mb-dl-meta">'+esc(running?mbProgress(p):p.state==='error'?(p.error||p.status):(p.warning||p.status))+'</span>'+
