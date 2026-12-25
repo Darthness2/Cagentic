@@ -135,11 +135,12 @@ class Agent:
         self.pending_input = None
         self.pending_partial = ""
         active_ta = typeahead if (typeahead is not None and typeahead.can_run) else None
-        pre_ctx = sum(len(str(m.get("content") or "")) // 4 for m in self.engine.messages)
         # The echo row must live outside the scroll region, or streamed output
         # scrolls straight over what the user is typing.
         bar = ui.StatusBar(
-            ctx_tokens=pre_ctx,
+            # The engine's figure: a count of the message texts left out the tool definitions,
+            # so the bar said 9% while the model had read 18%.
+            ctx_tokens=self.engine.context_usage()["used"],
             extra_reserved_rows=1 if active_ta else 0,
             # Read per turn, not once: `/model` can move the window mid-session.
             ctx_limit=self.engine.context_window(),
@@ -155,11 +156,8 @@ class Agent:
             for msg in gen:
                 if msg.kind == "delta" or msg.data.get("delta"):
                     bar.on_delta(msg.data.get("text", ""))
-                elif msg.kind == "done":
-                    post_ctx = sum(
-                        len(str(m.get("content") or "")) // 4 for m in self.engine.messages
-                    )
-                    bar.on_done(post_ctx)
+                elif msg.kind in ("context", "done"):
+                    bar.on_done(self.engine.context_usage()["used"])
                 render_event(msg, rs)
                 # POSIX Ctrl-C reaches the reader thread as \x03 rather than a
                 # signal (the reader disables ISIG), so the loop has to poll.
@@ -458,8 +456,11 @@ def render_event(event: Message, rs: _RenderState) -> None:
         rs.failed = True
         ui.error(d["text"])
     elif k == "compact":
-        strategy = d.get("strategy", "compact")
-        ui.info(f"context {strategy}: {d['before']} → {d['after']} approx tokens")
+        # `turn` is None when a longer context length gave the model the older messages back.
+        if d.get("turn") is not None:
+            ui.info(
+                "this chat got long, so the model now works from a summary of the older messages"
+            )
     elif k == "tool_denied":
         if rs.pending_tool_call is not None:
             pname, psummary, plabels = rs.pending_tool_call

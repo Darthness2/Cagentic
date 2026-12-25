@@ -435,9 +435,10 @@ def test_context_compact_is_hidden_persistent_and_idempotent(tmp_path, monkeypat
     assert result["after"] < result["before"]
     assert result["usage"]["input"] == result["after"]
     assert all(SUMMARY_MARKER not in m.get("content", "") for m in result["messages"])
-    assert [m["content"] for m in result["messages"] if m["role"] == "user"] == [
-        m["content"] for m in original if m["role"] == "user"
-    ][-6:]
+    # The person keeps the whole chat; a line shows where the model's own view begins.
+    users = [m for m in result["messages"] if m["role"] == "user"]
+    assert [m["content"] for m in users] == [m["content"] for m in original if m["role"] == "user"]
+    assert sum(1 for m in users if m.get("summary_above")) == 1
     stored = sessions.load(session_id)
     summaries = [
         m

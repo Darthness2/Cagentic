@@ -13,7 +13,7 @@ import unittest
 
 from cagentic import command_utils
 from cagentic.config import _DEFAULTS, set_model_capability
-from cagentic.engine import COMPACT_FRACTION, COMPACT_MIN_TOKENS
+from cagentic.engine import COMPACT_FRACTION
 from cagentic.providers import context_window_for
 from cagentic.tools import TOOL_GROUPS
 
@@ -118,13 +118,14 @@ class TestCompactThreshold(unittest.TestCase):
         engine = self._engine("llama3:8b", cfg)
         threshold = engine.compact_threshold()
         self.assertLess(threshold, 8192, "would overflow the model's own window")
-        self.assertGreaterEqual(threshold, COMPACT_MIN_TOKENS)
+        self.assertGreater(threshold, 4096)
 
-    def test_tiny_window_does_not_produce_a_thrashing_threshold(self) -> None:
+    def test_a_tiny_window_still_leaves_room_for_the_reply(self) -> None:
         cfg = _cfg()
         cfg["ollama"]["num_ctx"] = 512
         engine = self._engine("llama3:8b", cfg)
-        self.assertEqual(engine.compact_threshold(), COMPACT_MIN_TOKENS)
+        # A flat minimum of 4,000 tokens was eight times what this model can read.
+        self.assertEqual(engine.compact_threshold(), 512 * 3 // 4)
 
 
 class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):

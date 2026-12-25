@@ -869,6 +869,7 @@ def test_agent_marks_error_only_turn_as_failed(capsys):
         # show pressure rather than a bare token count.
         context_window=lambda: 200_000,
         compact_threshold=lambda: 120_000,
+        context_usage=lambda: {"used": 0},
     )
     agent.on_turn_complete = None
     agent.last_turn_failed = False

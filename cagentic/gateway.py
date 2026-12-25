@@ -75,7 +75,14 @@ from .providers import resolve_model_selector as _resolve_model_selector
 from .providers import (
     warm_model_cache as _warm_model_cache,
 )
-from .services.compact import SUMMARY_MARKER, auto_compact
+from .services.compact import (
+    SUMMARY_MARKER,
+    chat_before,
+    digest,
+    is_turn_start,
+    manage_context,
+    summarised_turn,
+)
 from .token_count import count_messages
 from .tools import DEFAULT_GROUPS, TOOL_GROUPS
 from .workspaces import WorkspaceError, WorkspacePolicy
@@ -240,24 +247,9 @@ def _gateway_usage(name: str) -> str:
     return f"usage: /{name}{f' {args}' if args else ''}"
 
 
-_HIDDEN_USER_PREFIXES = (
-    "Tool result for ",
-    "[background] ",
-    "STOP. ",
-    "You called ",
-    "[older context, compacted]",
-)
-
-
 def _visible_user_indices(messages: list[dict]) -> list[int]:
     """Indices whose user messages are actually rendered in the web chat."""
-    return [
-        index
-        for index, message in enumerate(messages)
-        if message.get("role") == "user"
-        and bool(str(message.get("content") or "").strip())
-        and not str(message.get("content") or "").strip().startswith(_HIDDEN_USER_PREFIXES)
-    ]
+    return [index for index, message in enumerate(messages) if is_turn_start(message)]
 
 
 class _GatewayHTTPServer(ThreadingHTTPServer):
@@ -1277,7 +1269,8 @@ class Gateway:
     def render_messages(self, messages: list[dict]) -> list[dict]:
         """Turn stored messages into display items for the web UI."""
         out: list[dict] = []
-        visible_users = set(_visible_user_indices(messages))
+        visible_users = _visible_user_indices(messages)
+        summarised = summarised_turn(messages)
         for i, m in enumerate(messages):
             role = m.get("role")
             if role == "system":
@@ -1286,6 +1279,11 @@ class Gateway:
             if role == "user":
                 if i in visible_users:
                     out.append({"role": "user", "content": _display_user_content(m)})
+                    if summarised is not None and visible_users.index(i) == summarised:
+                        # The page draws a line above it: what comes before reaches the model
+                        # as a summary. On the message, so clients that don't know it lose
+                        # nothing.
+                        out[-1]["summary_above"] = True
             elif role == "assistant":
                 tool_calls = m.get("tool_calls") or []
                 tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]
@@ -3360,14 +3358,18 @@ class Gateway:
             target_model = str(target.get("model") or self._model_spec)
             context_window = command_utils.context_window(self.config, model_spec=target_model)
             max_tokens = max(1, int(context_window * threshold_value))
-            before = count_messages(working, target_model)
-            report = auto_compact(
+            before = count_messages(normalize_messages_for_api(working), target_model)
+            report = manage_context(
                 working,
                 max_tokens=max_tokens,
                 keep_recent=6,
                 summarize_with_model=lambda older: self._summarize_compaction(older, target_model),
             )
-            after = count_messages(working, target_model) if report.triggered else before
+            after = (
+                count_messages(normalize_messages_for_api(working), target_model)
+                if report.triggered
+                else before
+            )
 
             if report.triggered:
                 persisted = [
@@ -3407,7 +3409,10 @@ class Gateway:
             if model_spec == self._model_spec
             else _build_client(self.config, provider)
         )
-        transcript = json.dumps(normalize_messages_for_api(older), ensure_ascii=False, default=str)
+        # Within the model's own window: sent whole, a chat too long to continue was also too
+        # long to sum up.
+        window = command_utils.context_window(self.config, model_spec=model_spec)
+        transcript = digest(older, max(500, window // 2))
         prompt = (
             "Create a compact but complete hidden context summary of the conversation below. "
             "Preserve requirements, decisions and rationale, changed files, exact identifiers, "
@@ -3610,7 +3615,7 @@ class Gateway:
                 return {"error": f"invalid message index {index}"}
             target = user_indices[index]
             # Truncate everything from this user message onward
-            self.engine.messages = self.engine.messages[:target]
+            self.engine.messages = chat_before(self.engine.messages, target)
             self._save_current()
             return self.current_chat()
         finally:
