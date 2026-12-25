@@ -4752,13 +4752,26 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass
 
+    _unread = 0  # bytes of the request's body that no route has read yet
+
     def handle_one_request(self) -> None:
         try:
             super().handle_one_request()
+            # What a route had no use for is still on the connection, in front of the next request.
+            # The page sends "{}" with Stop, and whatever it asked next was refused as "{}GET".
+            while self._unread > 0:
+                part = self.rfile.read(min(self._unread, 64 * 1024))
+                self._unread -= len(part) or self._unread
         except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
             # Windows often aborts connections when the browser navigates away
             # or cancels a request.  Silently ignore rather than printing a traceback.
             self.close_connection = True
+
+    def parse_request(self) -> bool:
+        parsed = super().parse_request()
+        length = (self.headers.get("Content-Length") or "").strip() if parsed else ""
+        self._unread = int(length) if length.isdecimal() else 0
+        return parsed
 
     # Conservative CSP. The UI is built from inline <script>/<style>, so we
     # keep 'unsafe-inline' for those, but lock everything else down so a
@@ -4900,11 +4913,10 @@ class _Handler(BaseHTTPRequestHandler):
     _MAX_UPLOAD_BODY = MAX_UPLOAD_BYTES * 4 // 3 + 64 * 1024
 
     def _body(self, max_bytes: int | None = None) -> dict:
-        limit = max_bytes or self._MAX_JSON_BODY
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > limit:
+        if self._unread > (max_bytes or self._MAX_JSON_BODY):
             return {}
-        raw = self.rfile.read(length) if length else b"{}"
+        raw = self.rfile.read(self._unread)
+        self._unread = 0
         try:
             data = json.loads(raw or b"{}")
         except ValueError:  # bad JSON, or bytes that aren't UTF-8
