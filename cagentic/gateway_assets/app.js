@@ -1897,7 +1897,7 @@ async function reconcileCurrent(message){
 async function streamEdit(idx,text){
   const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
   resetLive(); live.userRow=target;
-  showThinking(); setOrbLabel(_curVerb+'\u2026'); setBusy(true); compactOrb(true); input.focus({preventScroll:true});
+  showThinking(); setBusy(true); compactOrb(true); input.focus({preventScroll:true});
   _abortCtrl=new AbortController();
   try{
     if(target&&!target._id) adoptIds(requireCurrent(await api('/api/bootstrap')));
@@ -2145,17 +2145,32 @@ function addCompactMark(d){
   n.textContent='Older messages condensed'+(freed>0?', '+fmtTokens(freed)+' tokens freed':'');
   getThread().appendChild(n); scrollDown();
 }
-function addNote(text, isErr){
+// A line about the chat itself. `how` is true for a problem, or {bad, actions:[{label, run}]}:
+// a problem with a known way out carries the button for it, so nobody has to go looking.
+function addNote(text, how){
+  const {bad=false,actions=[]}=how&&typeof how==='object'?how:{bad:!!how};
   text=String(text||'').trim();
   // Engine notes are written lowercase for the terminal ("the 54 enabled
   // tools take…"); in the chat they read as sentences.
   if(text) text=text.charAt(0).toUpperCase()+text.slice(1);
   // The context-size warning arrived on every turn, so a chat grew one
   // identical paragraph per message. Say a note once per chat.
-  if(!isErr&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.textContent===text)) return;
-  const n=document.createElement('div'); n.className='note-row'+(isErr?' err':'');
-  n.setAttribute('role',isErr?'alert':'status');
-  n.textContent=text; getThread().appendChild(n); scrollDown();
+  if(!bad&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
+  const n=document.createElement('div'); n.className='note-row'+(bad?' err':'');
+  n.setAttribute('role',bad?'alert':'status');
+  const p=document.createElement('div'); p.className='note-text'; p.textContent=text; n.append(p);
+  if(actions.length){
+    const row=document.createElement('div'); row.className='note-acts';
+    actions.forEach(a=>{
+      const b=document.createElement('button'); b.type='button'; b.className='note-act'; b.textContent=a.label;
+      // Once used, the way out is taken: a second "Try again" would send the message twice.
+      b.onclick=()=>{ if(a.keep!==true) row.remove(); a.run(); };
+      row.append(b);
+    });
+    n.append(row);
+  }
+  getThread().appendChild(n); scrollDown();
+  return n;
 }
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
@@ -2415,34 +2430,114 @@ function settleLiveBody(discard=false){
   }
   live.body=null; live.raw='';
 }
-let _thinkTimer=null;
-// One verb. It used to be picked at random from four, so a "hello" could be
-// answered with "Reviewing…" — a claim about work that was not happening.
-const _VERBS=['Thinking'];
-let _curVerb='Thinking';
-function randomVerb(){ return _VERBS[0]; }
-function showThinking(){
-  _curVerb=randomVerb();
+// ---- WAITING FOR THE MODEL ----------------------------------------------------
+// The wait before a local model's first word is mostly not thinking: a 21 GB model takes a minute
+// to come off the disk, then it reads the chat. The line said "Thinking 51s" through all of it, so
+// a model that was loading looked stuck, or slow. It names what is happening now: Ollama lists a
+// model only once it is in memory, so "not listed yet" is loading and "listed, but silent" is
+// reading. Each label is something that is really going on (see `showThinking`'s old verbs:
+// "hello" was answered with "Reviewing…").
+const wait={phase:'',spec:'',since:0,timer:0,again:false};
+const LOAD_TIMES_KEY='cagentic_load_times';
+function loadTimes(){ try{ return JSON.parse(localStorage.getItem(LOAD_TIMES_KEY))||{}; }catch(e){ return {}; } }
+function noteLoadTime(spec,seconds){
+  if(!spec||seconds<2) return;
+  const all=loadTimes(), key=mbKey(spec.replace(/^ollama:/,'')); all[key]=Math.round(seconds);
+  const keys=Object.keys(all); if(keys.length>30) delete all[keys[0]];
+  try{ localStorage.setItem(LOAD_TIMES_KEY,JSON.stringify(all)); }catch(e){}
+}
+function usualLoadTime(spec){ return loadTimes()[mbKey(String(spec||'').replace(/^ollama:/,''))]||0; }
+function waitLabel(){
+  if(wait.phase==='loading') return 'Loading '+modelParts(wait.spec).title+' into memory';
+  if(wait.phase==='reading') return wait.again?'Reading the result':'Reading your message';
+  return 'Thinking';
+}
+function waitHint(seconds){
+  if(wait.phase==='loading'&&seconds>=4) return seconds>=60&&!usualLoadTime(wait.spec)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
+  if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
+    ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
+  return '';
+}
+function paintWait(){
+  const row=live.thinking; if(!row) return;
+  const seconds=(Date.now()-wait.since)/1000, usual=wait.phase==='loading'?usualLoadTime(wait.spec):0;
+  const label=row.querySelector('.thinking-label'), text=waitLabel();
+  if(label.textContent!==text){ label.textContent=text; const busy=$('#busyLabel'); if(busy) busy.textContent=text+'…'; }
+  row.querySelector('.thinking-timer').textContent=seconds<1?'':fmtSeconds(seconds*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
+  const hint=row.querySelector('.thinking-hint'), more=waitHint(seconds);
+  if(hint.textContent!==more){ hint.textContent=more; if(more) scrollDown(); }
+}
+function setWaitPhase(phase,since){
+  if(wait.phase===phase) return;
+  if(wait.phase==='loading') noteLoadTime(wait.spec,(Date.now()-wait.since)/1000);
+  wait.phase=phase; wait.since=since||Date.now();
+  paintWait(); paintModelState();
+}
+// What the last look at the engines says about the model being waited for.
+function syncWait(){
+  if(!wait.phase||wait.phase==='thinking') return;
+  const row=memRow(wait.spec);
+  if(row&&row.state==='loaded') setWaitPhase('reading');
+  else if(memCan(wait.spec)&&mem.known) setWaitPhase('loading',memSince(wait.spec));
+}
+function stopWaiting(){
+  if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
+  if(!wait.phase) return;
+  setWaitPhase(''); wait.again=false;
+}
+function showThinking(again){
   const t=document.createElement('div'); t.className='thinking-row';
   t.setAttribute('role','status'); t.setAttribute('aria-live','polite');
-  /* One quiet line in the reply's own column: the mark, a shimmering verb and
-     the seconds. It used to add three bouncing dots and live token arrows
-     (an estimate, counted as characters / 4), which read as a debug panel. */
-  t.innerHTML=avatarHTML()+'<span class="thinking-label">'+_curVerb+'</span><span class="thinking-timer" id="thinkTimer"></span>';
+  // In the reply's own column: the mark, what is happening, for how long, and, once it takes a
+  // while, one line on why.
+  t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
   getThread().appendChild(t); scrollDown(); live.thinking=t;
-  live.turnStart=Date.now(); live.tokensIn=0; live.tokensOut=0;
-  const timerEl=t.querySelector('#thinkTimer');
-  _thinkTimer=setInterval(()=>{ if(!live.turnStart){clearInterval(_thinkTimer);_thinkTimer=null;return;} const s=Math.floor((Date.now()-live.turnStart)/1000); if(timerEl) timerEl.textContent=s>=1?s+'s':''; },250);
+  if(!live.turnStart) live.turnStart=Date.now();
+  const spec=state.settings.model, row=memRow(spec);
+  wait.spec=spec; wait.again=!!again; wait.phase='';
+  const local=spec&&!isCloudModel(spec)&&(!mem.known||memCan(spec));
+  setWaitPhase(!local?'thinking':row&&row.state==='loaded'?'reading':'loading',local?memSince(spec):0);
+  clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
+  if(local) memPoll();
 }
-function clearThinking(){ if(live.thinking){live.thinking.remove();live.thinking=null;} if(_thinkTimer){clearInterval(_thinkTimer);_thinkTimer=null;} }
+function clearThinking(){ stopWaiting(); if(live.thinking){live.thinking.remove();live.thinking=null;} }
 // A note ("Compacting context…") is not the model answering. It used to
 // dismiss the indicator, so the slowest part of a turn showed nothing at all.
 function keepThinkingLast(){ if(live.thinking&&live.thinking.isConnected) getThread().appendChild(live.thinking); }
+// What the line under a reply is for: which model wrote it, and how fast. The speed counts writing
+// only. It used to divide by the whole wait, loading included, so a 28 tokens/s model read
+// "↓7.3k ↑82 · 28.4s · 3 tok/s" the first time anyone tried it.
+function statsRow(s){
+  const out=+s.output||0, writing=(+s.write_ms||0)/1000, speed=out>=20&&writing>=.2?out/writing:0;
+  const parts=[], facts=[];
+  if(s.model) parts.push(modelTitle(s.model));
+  if(speed) parts.push((speed<10?speed.toFixed(1):Math.round(speed))+' tokens/s');
+  if(s.seconds>=1) parts.push(fmtSeconds(s.seconds*1000));
+  /* spent is null when the model has no known rate — show nothing rather than implying the
+     turn was free. */
+  if(s.cost&&s.cost.spent>0) parts.push(fmtCost(s.cost.spent)+(s.cost.saved>=0.005?' (saved '+fmtCost(s.cost.saved)+')':''));
+  const read=(+s.input||0)+(+s.cache_read||0);
+  if(read) facts.push('Read '+read.toLocaleString()+' tokens'+(s.cache_read?', '+(+s.cache_read).toLocaleString()+' of them from the cache':''));
+  if(out) facts.push('Wrote '+out.toLocaleString()+' tokens'+(writing>=.2?' in '+writing.toFixed(1)+' s':''));
+  if(s.load_ms>=1000) facts.push('Loading the model took '+fmtSeconds(s.load_ms));
+  if(s.model) facts.push(s.model.replace(/^ollama:/,''));
+  if(!parts.length) return null;
+  const row=document.createElement('div'); row.className='done-stats'; row.title=facts.join('\n');
+  row.innerHTML=parts.map(esc).join('<span class="ds-sep">·</span>');
+  return row;
+}
+function placeStats(reply,stats){
+  const actions=reply&&reply.querySelector('.msg-actions.reply');
+  if(actions) actions.append(stats); else (reply||getThread()).appendChild(stats);
+}
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
   if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
+  // Every step of a turn starts with one. After a tool has run, a local model reads the result for
+  // seconds or minutes, and the screen showed nothing at all.
+  if(k==='context'&&state.busy&&!live.thinking&&live.row) showThinking(true);
   if(k!=='thinking'&&k!=='context'&&k!=='chat_titled') finishThinking();
   if(k==='user'){
     if(d.id&&live.userRow) live.userRow._id=d.id;
@@ -2507,34 +2602,10 @@ function handle(ev){
   } else if(k==='done'){
     flushLiveBody(); stashLiveRaw(); live.raw='';
     if(live.body) live.body.classList.remove('cursor'); live.body=null;
-    if(_thinkTimer){clearInterval(_thinkTimer);_thinkTimer=null;}
-    /* turn_usage is this turn alone; usage is the session running total, which
-       read like a per-turn cost while silently growing every turn. */
-    const usage=d.turn_usage||d.usage||{};
-    const hasStats=usage.input||usage.output||usage.ms;
-    if(hasStats||live.turnStart){
-      const row=document.createElement('div'); row.className='done-stats';
-      let parts=[];
-      if(usage.input||usage.output) parts.push('\u2193'+fmtTokens(usage.input)+' \u2191'+fmtTokens(usage.output));
-      if(usage.cache_read) parts.push(fmtTokens(usage.cache_read)+' cached');
-      /* spent is null when the model has no known rate \u2014 show nothing rather
-         than implying the turn was free. */
-      if(d.cost&&d.cost.spent!=null&&d.cost.spent>0){
-        let money=fmtCost(d.cost.spent);
-        if(d.cost.saved>=0.005) money+=' (saved '+fmtCost(d.cost.saved)+')';
-        parts.push(money);
-      }
-      if(live.turnStart){
-        const seconds=(Date.now()-live.turnStart)/1000;
-        parts.push(seconds.toFixed(1)+'s');
-        // Speed is the number people compare local models by.
-        if(usage.output>=20&&seconds>=1) parts.push(Math.round(usage.output/seconds)+' tok/s');
-      }
-      row.innerHTML=parts.map(esc).join('<span class="ds-sep">\u00b7</span>');
-      const actions=live.row&&live.row.querySelector('.msg-actions.reply');
-      if(actions) actions.before(row); else getThread().appendChild(row);
-      scrollDown();
-    }
+    // `stats` is this turn alone; `usage` is the session's running total, which read like a
+    // per-turn cost while silently growing every turn.
+    const stats=statsRow(d.stats||{...(d.turn_usage||{}),cost:d.cost});
+    if(stats) placeStats(live.row,stats);
     live.turnStart=null;
   }
   scrollDown();
@@ -3128,7 +3199,10 @@ function setCurrent(cur){
       // Use that same shape as the live SSE renderer; falling back to names
       // keeps older saved chats compatible.
       const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]);
-      if(hasContent){ row=withThinks(addAssistant(html,pendingTools.concat(tools),m.content)); pendingTools=[]; renderPanels(m.content); idx++; }
+      if(hasContent){
+        row=withThinks(addAssistant(html,pendingTools.concat(tools),m.content)); pendingTools=[]; renderPanels(m.content); idx++;
+        const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(row,stats);
+      }
       else pendingTools.push(...tools);
     }
     if(row) row.style.setProperty('--i',Math.min(idx-1,5));
@@ -3140,19 +3214,19 @@ function setCurrent(cur){
 
 // ---- NETWORK ----------------------------------------------------------------
 function setConnectionState(kind){
+  // "Local gateway ready" sat in the corner all day beside a green dot: a word nobody outside the
+  // code uses, saying that nothing is wrong. Now it speaks up only when something is.
   const states={
-    loading:{label:'Connecting\u2026',title:'Connecting to the local gateway'},
-    online:{label:'Local gateway ready',title:'Connected to the local gateway'},
-    offline:{label:'Gateway unavailable',title:'The local gateway is unavailable'},
+    loading:{label:'Starting\u2026',title:'Cagentic is starting'},
+    online:{label:'',title:''},
+    offline:{label:'Cagentic isn’t responding',title:'The window lost touch with the app behind it. If this stays, quit Cagentic and open it again.'},
   };
-  const next=states[kind]||states.offline;
-  const status=$('.gateway-status'); if(status) status.title=next.title;
+  if(!states[kind]) kind='offline';
+  state.connection=kind;
+  const next=states[kind], status=$('.gateway-status'); if(status) status.title=next.title;
   const text=$('#gatewayStatusText'); if(text) text.textContent=next.label;
-  for(const dot of [$('#gatewayStatusDot'),$('#msDot')]){
-    if(!dot) continue;
-    dot.classList.remove('loading','online','offline','off');
-    dot.classList.add(kind);
-  }
+  const dot=$('#gatewayStatusDot'); if(dot) dot.className='gateway-status-dot '+kind;
+  paintModelState();
 }
 function showBootState(kind){
   clearLog(); setEmptyMode(false);
@@ -3199,8 +3273,99 @@ function setBootReady(ready){
   }
   syncComposerState();
 }
-function modelLabel(m){ const big=/^magnitude:(?:hf:[^/]+\/([^/]+?)(?:[-_.]gguf)?\/.*|local:(.+?):[^:]*)$/i.exec(m||''); if(big) return big[1]||big[2]; return (m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
-function setModelBadge(m){ const n=$('#msName'); if(!n) return; n.textContent=m?modelShortName(m):'Choose a model'; const sw=$('#modelSwitch'); if(sw) sw.title=m?'Model: '+m:'Switch model'; }
+// ---- MODEL NAMES AND SIZES ----------------------------------------------------
+// One model used to go by five names, depending on the screen: "unsloth/Qwen4-35B-A3…" in the
+// header until the menu had been opened once, "Qwen4-35B-A3B" in the menu, the whole Hugging Face
+// path under Installed, "qwen4:35b-a3b" beside it. And by two sizes, 21.6 GB here and 20.1 GB there,
+// because one screen divided by 1000s and the next by 1024s. Whatever a person reads now goes
+// through modelTitle() and fmtSize(); the exact tag is the tooltip.
+const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',vl:'VL',ocr:'OCR',moe:'MoE',qwq:'QwQ',
+  smollm:'SmolLM',smollm2:'SmolLM2',smollm3:'SmolLM3',minicpm:'MiniCPM',codellama:'Code Llama',llava:'LLaVA',
+  olmo:'OLMo',olmo2:'OLMo 2',starcoder:'StarCoder',starcoder2:'StarCoder2',exaone:'EXAONE',tinyllama:'TinyLlama',
+  // Every model offered for chat is tuned to follow instructions; Google spells that "-it".
+  it:'',latest:'',gguf:'',i1:''};
+// Families written with a space before the version ("Gemma 3"), unlike "Qwen3".
+const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi)(\d.*)$/i;
+const _MODEL_BUILD=/(?:^|[-_.:])((?:ud-)?(?:i?q\d+(?:_[a-z0-9]+)*|(?:bf|fp?)(?:16|32)|mxfp\d\w*|int[48]|[48]bit))$/i;
+function _modelWord(word){
+  const low=word.toLowerCase();
+  if(low in _MODEL_WORDS) return _MODEL_WORDS[low];
+  if(/^\d+(\.\d+)?[bmk]$/i.test(word)||/^[ae]\d+b$/i.test(word)) return word.toUpperCase();
+  if(/^\d+x\d+b$/i.test(word)) return word.slice(0,-1).toLowerCase()+'B';
+  const spaced=_MODEL_SPACED.exec(word);
+  if(spaced) return _modelWord(spaced[1])+' '+spaced[2];
+  return /[A-Z]/.test(word)||!word?word:word[0].toUpperCase()+word.slice(1);
+}
+function _modelWords(text){ return text.split(/[-_\s]+/).map(_modelWord).filter(Boolean).join(' ').replace(/\bGPT OSS\b/,'GPT-OSS'); }
+const _modelParts=new Map();
+// What a spec says about itself: a readable title, who published it, and which build of it.
+function modelParts(spec){
+  spec=String(spec||'');
+  const known=_modelParts.get(spec); if(known) return known;
+  const parts={title:'',owner:'',build:'',provider:''};
+  const cloud=/^(openai|anthropic):(.*)$/.exec(spec);
+  if(cloud){
+    parts.provider=cloud[1];
+    const dated=/^(.*?)-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/.exec(cloud[2]), id=dated?dated[1]:cloud[2];
+    if(dated&&dated[2]!=='latest') parts.build=dated[2];
+    parts.title=cloud[1]==='anthropic'
+      // claude-haiku-4-5 is Claude Haiku 4.5, and claude-3-5-sonnet is Claude 3.5 Sonnet.
+      ?id.replace(/(\d)-(\d)(?!\d)/g,'$1.$2').split('-').map(w=>w?w[0].toUpperCase()+w.slice(1):w).join(' ')
+      :id.replace(/^(chat)?gpt-/i,(m,chat)=>chat?'ChatGPT-':'GPT-').replace(/^(\S*?\d\w*(?:\.\d+)?)-(.*)$/,(m,head,rest)=>head+' '+rest.replace(/-/g,' '));
+  } else {
+    let name=spec.replace(/^ollama:/,''), tag='';
+    const big=/^magnitude:hf:([^/]+)\/([^/]+)(?:\/(.*))?$/i.exec(name), found=/^magnitude:local:(.+):[^:]*$/i.exec(name);
+    const hub=/^(?:hf\.co|huggingface\.co)\/([^/]+)\/([^/:]+)(?::(.*))?$/i.exec(name);
+    if(big||hub){
+      parts.owner=(big||hub)[1]; name=(big||hub)[2]; tag=(big||hub)[3]||'';
+      const file=big?_MODEL_BUILD.exec(tag.replace(/(-\d{5}-of-\d{5})?\.gguf$/i,'')):null;
+      parts.build=big?(file?file[1]:''):tag; tag='';
+      // bartowski names a repository after both: "Qwen_Qwen3-0.6B", "google_gemma-3-12b-it".
+      const both=/^([A-Za-z0-9-]+)_(.+)$/.exec(name);
+      if(both&&(parts.owner==='bartowski'||both[2].toLowerCase().startsWith(both[1].toLowerCase()))) name=both[2];
+    } else if(found) name=found[1];
+    else {
+      const at=name.replace(/^magnitude:/,'').split('/'), last=at.pop(), colon=last.indexOf(':');
+      parts.owner=at.length&&at[at.length-1]!=='library'?at[at.length-1]:'';
+      name=colon<0?last:last.slice(0,colon); tag=colon<0?'':last.slice(colon+1);
+      const build=_MODEL_BUILD.exec(tag); if(build){ parts.build=build[1]; tag=tag.slice(0,build.index); }
+    }
+    const build=parts.build?null:_MODEL_BUILD.exec(name); if(build&&build.index){ parts.build=build[1]; name=name.slice(0,build.index); }
+    // A name somebody typed ("My model") is already written for people.
+    parts.title=/\s/.test(name)?name:_modelWords(name.replace(/[-_.]gguf$/i,'')+' '+tag)||name;
+    // "UD" says who squeezed it, which is not what tells two builds apart.
+    parts.build=/^latest$/i.test(parts.build)?'':parts.build.replace(/^ud-/i,'').toUpperCase();
+  }
+  _modelParts.set(spec,parts);
+  return parts;
+}
+// Every model that can be chosen, so that two builds of one model can be told apart by name.
+function _knownModels(){
+  const specs=new Set((state.settings&&state.settings.models)||[]);
+  ((mm.catalog&&mm.catalog.groups)||[]).forEach(g=>g.models.forEach(m=>specs.add(m.spec)));
+  return [...specs];
+}
+function modelTitle(spec){
+  if(!spec) return '';
+  const me=modelParts(spec), bare=mbKey(spec.replace(/^ollama:/,''));
+  const twins=_knownModels().filter(s=>mbKey(s.replace(/^ollama:/,''))!==bare&&modelParts(s).title===me.title&&modelParts(s).provider===me.provider);
+  if(!twins.length) return me.title;
+  const sameBuild=twins.some(s=>modelParts(s).build===me.build);
+  const apart=[me.build,sameBuild?me.owner:''].filter(Boolean).join(', ');
+  return apart?me.title+' ('+apart+')':me.title;
+}
+// Thousands, as Ollama, Hugging Face and LM Studio count, so a file has the size its download page says.
+function fmtSize(n){
+  n=+n||0;
+  if(n>=1e11) return Math.round(n/1e9)+' GB';
+  if(n>=1e9) return (n/1e9).toFixed(1)+' GB';
+  if(n>=1e6) return Math.round(n/1e6)+' MB';
+  return n>0?Math.max(1,Math.round(n/1e3))+' KB':'';
+}
+function setModelBadge(m){
+  const n=$('#msName'); if(!n) return;
+  n.textContent=m?modelTitle(m):'Choose a model'; paintModelState();
+}
 async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
@@ -3214,6 +3379,9 @@ async function boot(){
     renderModelMenu();
     setBootReady(true);
     setCurrent(b.current); renderSessions(); setConnectionState('online');
+    // What the model is doing, and which of the known ones are really installed: the header shows
+    // both, so neither can wait until the menu is opened.
+    memPoll(); loadModelCatalog();
     // Ready to type on launch, like every chat app; the skip link stays first in
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
@@ -3276,7 +3444,7 @@ function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
   (state.settings.models||[]).forEach(m=>{
     const p=/^(openai|anthropic):/.exec(m);
-    by[p?p[1]:'local'].push({spec:m,name:modelLabel(m),owner:'',source:'',size:0,params:'',quant:''});
+    by[p?p[1]:'local'].push({spec:m,name:modelTitle(m),owner:modelParts(m).owner,source:'',size:0,params:'',quant:''});
   });
   return {active:state.settings.model,effort:state.settings.effort||'',local_available:true,
     groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
@@ -3295,29 +3463,79 @@ async function loadModelCatalog(){
 // asked again while anything on screen shows it, and every second while one is on its way in or
 // out. Rows are painted in place: redrawing them would drop keyboard focus from the button just
 // pressed and reset the marked row.
-const mem={available:false,big:false,unified:false,rows:new Map(),timer:0,seq:0};
+const mem={known:false,available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0};
 function memRow(name){ return mem.rows.get(mbKey(String(name||'').replace(/^ollama:/,''))); }
 // Two engines run local models: Ollama, and Magnitude for the ones bigger than the graphics card.
 // Only the start of a model's name tells them apart here.
 function isBig(name){ return /^magnitude:/.test(name||''); }
 function memCan(name){ return isBig(name)?mem.big:mem.available; }
+function memSince(name){ return mem.since.get(mbKey(String(name||'').replace(/^ollama:/,'')))||0; }
+// -- what the model in use is doing --
+// The dot beside its name was green whenever this page could reach Cagentic: with the model not
+// loaded, during a minute of loading, after it was deleted, and with Ollama stopped. It is about the
+// model now, in the same words and colours wherever a model is shown.
+function catalogRow(spec){
+  for(const g of (mm.catalog&&mm.catalog.groups)||[]){ const hit=g.models.find(m=>m.spec===spec); if(hit) return hit; }
+  return null;
+}
+function isCloudModel(spec){ return !!modelParts(spec).provider||!!(catalogRow(spec)||{}).remote; }
+function modelState(spec){
+  if(!spec) return {kind:'none'};
+  if(isCloudModel(spec)) return {kind:'cloud'};
+  if((catalogRow(spec)||{}).missing) return {kind:'missing'};
+  const row=memRow(spec);
+  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)) return {kind:row.state,row,since:memSince(spec)};
+  // A message loads its model too, and Ollama says nothing about that until it is done.
+  if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',since:wait.since};
+  if(mem.known&&!memCan(spec)) return {kind:'off'};
+  return {kind:'idle'};
+}
+const PROVIDER_NAMES={openai:'OpenAI',anthropic:'Anthropic'};
+function describeModel(spec){
+  const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
+  if(st.kind==='none') return {dot:'',text:'',tip:'Choose a model to chat with'};
+  if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'someone else')+'’s servers. Your messages are sent there.'};
+  if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
+  if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':'Ollama runs the models on this computer, and it isn’t running.'};
+  if(st.kind==='loading') return {dot:'busy',text:'Loading'+(secs>=2?' '+fmtSeconds(secs*1000):'…'),tip:name+' is being put into memory.'};
+  if(st.kind==='unloading') return {dot:'busy',text:'Freeing memory…',tip:name+' is leaving memory.'};
+  if(st.kind==='loaded') return {dot:'ready',text:'',tip:name+' is in memory and ready.'};
+  return {dot:'idle',text:'',tip:name+' isn’t in memory yet. Your next message loads it.'};
+}
+function paintModelState(){
+  const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
+  const spec=state.settings.model, lost=state.connection==='offline';
+  const now=lost?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
+  dot.className='ms-dot '+now.dot; dot.classList.toggle('hidden',!now.dot);
+  if(text.textContent!==now.text) text.textContent=now.text;
+  text.classList.toggle('hidden',!now.text); text.classList.toggle('is-bad',now.dot==='bad');
+  sw.title=now.tip+(spec?'\n'+spec.replace(/^ollama:/,''):'');
+  sw.setAttribute('aria-label',(spec?'Model: '+modelTitle(spec):'Choose a model')+(now.text?', '+now.text:''));
+}
 function memPending(){ return [...mem.rows.values()].some(r=>r.state==='loading'||r.state==='unloading'); }
 function memWatched(){
   return !$('#modelMenu').classList.contains('hidden')||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed');
 }
-function memLabel(name){ return modelShortName(String(name).replace(/^ollama:/,'')).replace(/^(hf\.co|huggingface\.co)\//,''); }
 function memApply(r){
   if(!r||!Array.isArray(r.models)) return;
   const before=mem.rows;
-  mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
+  mem.known=true; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
   mem.rows=new Map(r.models.map(m=>[mbKey(m.name),m]));
-  for(const [key,was] of before){
-    const now=mem.rows.get(key);
-    if(was.state==='loading'&&now&&now.state==='loaded') mbToast(memLabel(was.name)+' is loaded and ready');
-    else if(was.state==='loading'&&now&&now.state==='error') mbToast(now.error||'The model could not be loaded.',true);
-    else if(was.state==='unloading'&&!now&&memCan(was.name)) mbToast(memLabel(was.name)+' unloaded');
+  for(const [key,m] of mem.rows){
+    if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.elapsed||0)*1000);
+    if(m.state==='loaded'&&mem.since.has(key)) noteLoadTime(m.name,(Date.now()-mem.since.get(key))/1000);
   }
-  memPaint();
+  for(const key of [...mem.since.keys()]) if((mem.rows.get(key)||{}).state!=='loading') mem.since.delete(key);
+  // Anything on screen that already shows it needs no message on top of it: they used to land on
+  // the menu's own search box, repeating the row below.
+  const seen=!$('#modelMenu').classList.contains('hidden')||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed')||!!wait.phase;
+  if(!seen) for(const [key,was] of before){
+    const now=mem.rows.get(key);
+    if(was.state==='loading'&&now&&now.state==='loaded') toast(modelTitle(was.name)+' is ready');
+    else if(was.state==='loading'&&now&&now.state==='error') toast(now.error||'The model could not be loaded.',true);
+    else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
+  }
+  memPaint(); syncWait(); paintModelState();
 }
 function memDetail(row){
   if(!row) return '';
@@ -3326,13 +3544,13 @@ function memDetail(row){
   if(row.state==='error') return 'Couldn’t load. '+(row.error||'');
   if(row.state!=='loaded') return '';
   const min=row.expires_in==null?0:Math.max(1,Math.round(row.expires_in/60));
-  return ['In memory',mmSize(row.size),
+  return ['In memory',fmtSize(row.size),
     row.cpu_percent>0&&!mem.unified?row.cpu_percent+'% on CPU':'',
     min?(min>=90?Math.round(min/60)+' h':min+' min')+' left':''].filter(Boolean).join(' · ');
 }
 function memPaint(){
   document.querySelectorAll('[data-mem]').forEach(b=>{
-    const row=memRow(b.dataset.mem), state=row?row.state:'', name=memLabel(b.dataset.mem);
+    const row=memRow(b.dataset.mem), state=row?row.state:'', name=modelTitle(b.dataset.mem);
     const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':'Load';
     b.classList.toggle('hidden',!memCan(b.dataset.mem));
     b.classList.toggle('is-in',!!state&&state!=='error');
@@ -3352,16 +3570,23 @@ function memPaint(){
   const inside=[...mem.rows.values()].filter(r=>r.state==='loaded'), total=inside.reduce((a,r)=>a+r.size,0);
   document.querySelectorAll('[data-mem-total]').forEach(el=>{
     el.classList.toggle('hidden',!inside.length);
-    if(inside.length) el.querySelector('span').textContent=inside.length+(inside.length===1?' model':' models')+' in memory'+(total?' · '+mmSize(total):'');
+    if(inside.length) el.querySelector('span').textContent=inside.length+(inside.length===1?' model':' models')+' in memory'+(total?' · '+fmtSize(total):'');
   });
 }
 async function memPoll(){
   clearTimeout(mem.timer); const seq=++mem.seq;
   // An older gateway has no such route, and Ollama can stop: either way the buttons just go.
   try{ const r=await api('/api/models/loaded'); if(seq===mem.seq) memApply(r); }
-  catch(e){ if(seq===mem.seq){ mem.available=mem.big=false; memPaint(); } }
-  if(seq===mem.seq&&(memPending()||memWatched())) mem.timer=setTimeout(memPoll,memPending()?1000:4000);
+  catch(e){ if(seq===mem.seq){ mem.available=mem.big=false; memPaint(); paintModelState(); } }
+  if(seq===mem.seq) mem.timer=setTimeout(memPoll,memEvery());
 }
+// Every second while something is moving, a few seconds while a list of models is open, and now and
+// then for the header, so that it notices Ollama stopping or a model timing out by itself.
+function memEvery(){
+  if(memPending()||(wait.phase&&wait.phase!=='thinking')) return 1000;
+  return memWatched()?4000:document.hidden?120000:20000;
+}
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bootReady) memPoll(); });
 async function memAct(path,body){
   clearTimeout(mem.timer); ++mem.seq;
   try{ memApply(await api(path,body)); }
@@ -3384,12 +3609,6 @@ function modelMenuFilter(catalog,query){
     return terms.every(t=>hay.includes(t));
   })})).filter(g=>g.models.length);
 }
-function mmSize(n){ return n>=1e9?(n/1e9).toFixed(1)+' GB':n>=1e6?Math.round(n/1e6)+' MB':''; }
-function modelShortName(spec){
-  const groups=(mm.catalog&&mm.catalog.groups)||[];
-  for(const g of groups){ const hit=g.models.find(m=>m.spec===spec); if(hit) return hit.name; }
-  return modelLabel(spec);
-}
 function renderModelMenu(){
   const list=$('#mmList'); if(!list) return;
   const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value;
@@ -3401,7 +3620,7 @@ function renderModelMenu(){
     g.models.forEach(m=>{
       const on=m.spec===active;
       const sub=[m.owner,m.source==='huggingface'?'Hugging Face':''].filter(Boolean).join(' · ');
-      const meta=[m.params,m.quant,mmSize(m.size)].filter(Boolean).join(' · ');
+      const meta=[m.params,m.quant,fmtSize(m.size)].filter(Boolean).join(' · ');
       const local=g.id==='local'&&!m.remote;
       html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+'" type="button" role="option" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(m.spec)+'">'+
         '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
@@ -3438,7 +3657,7 @@ async function switchModel(m){
     const r=await api('/api/model',{model:m});
     state.settings.model=r.model; if(mm.catalog) mm.catalog.active=r.model;
     setModelBadge(r.model); renderModelMenu(); refreshContextMeter();
-    toast('Now using '+modelShortName(r.model)); setConnectionState('online'); input.focus();
+    toast('Now using '+modelTitle(r.model)); setConnectionState('online'); input.focus();
   }catch(e){ toast(e.message||'The model could not be switched.',true); }
 }
 async function setMenuEffort(level){
@@ -3627,7 +3846,7 @@ function setBusy(on){
   // The in-thread indicator already says "Thinking…" with a timer; saying it a
   // second time under the composer was noise. The label stays for screen readers.
   const bl=$('#busyLabel');
-  if(bl){ bl.textContent=on?_curVerb+'\u2026':''; }
+  if(bl){ bl.textContent=on&&live.thinking?waitLabel()+'…':''; }
   syncHint();
   sendBtn.classList.toggle('hidden',on);
   $('#stopBtn').classList.toggle('hidden',!on); syncComposerState(); _syncWorkspacePane();
@@ -3700,7 +3919,7 @@ async function send(text,presentation={}){
     const cmd=parts[0].slice(1);
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
-    showThinking(); setOrbLabel(_curVerb+'\u2026'); setBusy(true);
+    setBusy(true);
     try{
       const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2})});
       const d=await r.json();
@@ -3724,7 +3943,7 @@ async function send(text,presentation={}){
   if(log.querySelector('.j-empty')) clearLog();
   const optimistic=addUser(text,presentation);
   resetLive(); live.userRow=optimistic;
-  showThinking(); setOrbLabel(_curVerb+'\u2026'); setBusy(true); compactOrb(true);
+  showThinking(); setBusy(true); compactOrb(true);
   _abortCtrl=new AbortController();
   let res;
   try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text}),signal:_abortCtrl.signal}); }
@@ -4203,7 +4422,7 @@ function stFill(){
   if(sel&&sel!==active){
     sel.innerHTML='';
     (s.models&&s.models.length?s.models:[s.model]).forEach(m=>{
-      const o=document.createElement('option'); o.value=m; o.textContent=modelLabel(m); if(m===s.model) o.selected=true; sel.appendChild(o);
+      const o=document.createElement('option'); o.value=m; o.textContent=modelTitle(m); if(m===s.model) o.selected=true; sel.appendChild(o);
     });
   }
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
@@ -4812,7 +5031,7 @@ function paletteActions(){
     {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
   ];
   (state.settings.models||[]).forEach(m=>{
-    if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelLabel(m),group:'Models',run:()=>switchModel(m)});
+    if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelTitle(m),group:'Models',run:()=>switchModel(m)});
   });
   return acts.map(a=>({group:'Actions',...a}));
 }
@@ -4949,11 +5168,6 @@ const mb={
   files:{}, installed:[], ollamaUp:true, ollamaReason:'', pulls:[], pollTimer:null,
   searchTimer:null, seq:0, shape:null, loading:false, error:'', narrowDetail:false, lastDone:new Set(),
 };
-function mbBytes(n){
-  n=+n||0; if(!n) return '';
-  const u=['B','KB','MB','GB','TB']; let i=0; while(n>=1024&&i<u.length-1){ n/=1024; i++; }
-  return (n>=100||i===0?Math.round(n):n.toFixed(1))+' '+u[i];
-}
 function mbCount(n){
   n=+n||0;
   if(n>=1e6) return (n/1e6).toFixed(n>=1e7?0:1).replace(/\.0$/,'')+'M';
@@ -5052,12 +5266,12 @@ function mbRenderRecommended(){
   const role={big:'Bigger and more capable',best:'Best fit',alt:'Also a good fit',fast:'Faster',code:'For code',vision:'For images'};
   let lead;
   if(!hw.known) lead='This computer’s memory couldn’t be read, so these are models that run almost anywhere.';
-  else if(hw.comfortable>=1e9) lead='Models up to about '+mbBytes(hw.comfortable)+' run well here'+(hw.dedicated?'':', on the processor')+'. Bigger ones may still load, slowly.';
+  else if(hw.comfortable>=1e9) lead='Models up to about '+fmtSize(hw.comfortable)+' run well here'+(hw.dedicated?'':', on the processor')+'. Bigger ones may still load, slowly.';
   else lead='This computer is short on memory for local models. The smallest ones are your best bet.';
   const facts=(hw.facts||[]).map(f=>'<span>'+esc(f)+'</span>').join('');
   const cards=(r.picks||[]).map((p,i)=>'<div class="mb-pick'+(i===0?' lead':'')+'">'+
     '<div class="mb-pick-head"><span class="mb-pick-role">'+esc(role[p.role]||'')+'</span>'+mbFit(p.fit)+'</div>'+
-    '<div class="mb-pick-name"><code title="'+esc(p.model)+'">'+esc(p.title||p.model)+'</code><span class="mb-pick-size">'+(p.size?'about '+esc(mbBytes(p.size)):'')+'</span></div>'+
+    '<div class="mb-pick-name"><code title="'+esc(p.model)+'">'+esc(p.title||p.model)+'</code><span class="mb-pick-size">'+(p.size?'about '+esc(fmtSize(p.size)):'')+'</span></div>'+
     '<p class="mb-pick-why">'+esc([p.why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
     '<div class="mb-pick-foot"><span class="mb-caps">'+mbCaps(p.caps)+'</span>'+mbActionButton(p.model,p.title||p.model,{primary:i===0,fit:p.fit})+'</div></div>').join('');
   box.innerHTML='<div class="mb-rec-page">'+
@@ -5209,7 +5423,7 @@ function mbRenderQuants(repo){
     const rec=q.model===info.recommended&&!info.unsupported;
     return '<div class="mb-quant'+(rec?' recommended':'')+'">'+
       '<span class="mb-quant-name"><code>'+esc(q.label)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+(q.split?'<span class="mb-cap" title="Stored in several files. Cagentic downloads them all.">'+q.files.length+' files</span>':'')+'</span>'+
-      '<span class="mb-quant-size">'+(info.unsupported?'':mbFit(q.fit,true))+esc(mbBytes(q.size))+'</span>'+
+      '<span class="mb-quant-size">'+(info.unsupported?'':mbFit(q.fit,true))+esc(fmtSize(q.size))+'</span>'+
       // Files that share a label but aren't the parts of one model: a Download button
       // there only leads to a failed row in Downloads.
       '<span class="mb-quant-action">'+(q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))?'<span class="mb-state-pill" title="These files don’t add up to one model, so there is nothing to download.">Can’t download</span>':mbActionButton(q.model,name+' '+q.label,{primary:rec,fit:q.fit,blocked:!!info.unsupported}))+'</span></div>';
@@ -5296,7 +5510,7 @@ function mbTitle(m){ return m.title||m.name.replace(/^(hf\.co|huggingface\.co)\/
 // What a model is called on screen. A bigger model's own name is a path to a file.
 function mbName(name){
   const m=mb.installed.find(x=>x.name===name), p=mbPull(name);
-  return m?mbTitle(m):isBig(name)?(p&&p.label)||modelLabel(name):name.replace(/^(hf\.co|huggingface\.co)\//,'');
+  return m?mbTitle(m):isBig(name)?(p&&p.label)||modelTitle(name):name.replace(/^(hf\.co|huggingface\.co)\//,'');
 }
 function mbRenderInstalled(){
   const list=$('#mbList'), q=($('#mbSearch').value||'').trim().toLowerCase();
@@ -5315,10 +5529,10 @@ function mbRenderInstalled(){
   }
   const total=mb.installed.reduce((a,m)=>a+(m.size||0),0);
   list.innerHTML=(mb.ollamaUp?'':'<div class="mb-callout warn mb-down"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>Ollama isn’t running, so the models it runs aren’t listed.</span>'+down+'</div>')+
-    '<div class="mb-installed-summary">'+mb.installed.length+' model'+(mb.installed.length===1?'':'s')+' · '+esc(mbBytes(total))+' on disk'+
+    '<div class="mb-installed-summary">'+mb.installed.length+' model'+(mb.installed.length===1?'':'s')+' · '+esc(fmtSize(total))+' on disk'+
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+rows.map(m=>{
     const active=mbKey(state.settings.model)===mbKey(m.name);
-    const meta=[m.params,m.quant,mbBytes(m.size),m.modified?'added '+mbAgo(m.modified):''].filter(Boolean).join(' · ');
+    const meta=[m.params,m.quant,fmtSize(m.size),m.modified?'added '+mbAgo(m.modified):''].filter(Boolean).join(' · ');
     const label=mbTitle(m);
     return '<div class="mb-row mb-installed'+(active?' active':'')+'">'+mbAvatar(label)+
       '<span class="mb-row-main"><span class="mb-row-title" title="Runs with '+(isBig(m.name)?'Magnitude':'Ollama')+'">'+esc(label)+'</span><span class="mb-row-sub">'+esc(meta)+'</span>'+
@@ -5345,7 +5559,7 @@ async function mbStartPull(model,label,anyway,setup){
     const r=await api('/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
     if(r.needs_setup){
       showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
-        ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelLabel(model))+'?',ok:'Install and download',danger:false});
+        ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
       return;
     }
     mb.pulls=r.pulls||mb.pulls; mb.shape=null; mbRenderDownloads(); mbRerender(); mbPoll();
@@ -5367,7 +5581,7 @@ async function mbSwitched(done,model){
   state.settings.model=model; setModelBadge(model); refreshContextMeter();
   await Promise.all([mbRefreshSettings(),loadModelCatalog()]);
   mbRerender(); mbRenderDownloads();
-  mbToast(done+(model?' Now using '+modelShortName(model):' Choose another model to keep chatting.'));
+  mbToast(done+(model?' Now using '+modelTitle(model):' Choose another model to keep chatting.'));
 }
 function mbDelete(model){
   const label=mbName(model);
@@ -5442,7 +5656,7 @@ function mbUpdateProgress(){
       el.classList.toggle('indeterminate',!p.total);
       const label=el.querySelector('b'); if(label) label.textContent=p.total?pct+'%':'Starting';
       const meta=el.closest('.mb-dl')?.querySelector('.mb-dl-meta');
-      if(meta) meta.textContent=p.status+(p.total?' \u00b7 '+mbBytes(p.completed)+' of '+mbBytes(p.total):'');
+      if(meta) meta.textContent=p.status+(p.total?' \u00b7 '+fmtSize(p.completed)+' of '+fmtSize(p.total):'');
     });
   }
 }
@@ -5453,7 +5667,7 @@ function mbRenderDownloads(){
   box.innerHTML='<div class="mb-dl-head">Downloads</div>'+mb.pulls.map(p=>{
     const pct=p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0;
     const running=p.state==='running';
-    const sizes=p.total?mbBytes(p.completed)+' of '+mbBytes(p.total):'';
+    const sizes=p.total?fmtSize(p.completed)+' of '+fmtSize(p.total):'';
     const name=(p.label||p.model).replace(/^(hf\.co|huggingface\.co)\//,'');
     let action='';
     if(running) action='<button class="icon-btn mb-dl-x" type="button" data-cancel="'+esc(p.model)+'" aria-label="Cancel download of '+esc(name)+'" title="Cancel"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';

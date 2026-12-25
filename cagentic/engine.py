@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import tempfile
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -54,6 +55,17 @@ from .tools import ToolContext, all_tool_schemas, dispatch
 
 _log = logging.getLogger(__name__)
 
+# What one model call adds to the running totals. `ms` is the whole call, `load_ms` the part
+# spent putting the model into memory, `write_ms` the part spent writing.
+_NO_USAGE = {
+    "input": 0,
+    "output": 0,
+    "ms": 0,
+    "cache_read": 0,
+    "cache_write": 0,
+    "load_ms": 0,
+    "write_ms": 0,
+}
 
 # How many identical tool-call/result repeats to tolerate before steering
 # the model. Was 2 — far too eager: any innocent duplicate tripped a steer.
@@ -1167,8 +1179,9 @@ class QueryEngine:
         # Why the last non-streaming retry failed, so the chat can say so.
         self._last_retry_error = ""
         self._nudge = ""
-        self._usage = {"input": 0, "output": 0, "ms": 0, "cache_read": 0, "cache_write": 0}
+        self._usage = dict(_NO_USAGE)
         self._usage_at_turn_start: dict = dict(self._usage)
+        self._turn_started = time.monotonic()
         self._read_cache: dict = {}
 
     def turn_usage(self) -> dict:
@@ -1179,6 +1192,20 @@ class QueryEngine:
         """
         base = self._usage_at_turn_start
         return {k: int(v) - int(base.get(k, 0)) for k, v in self._usage.items()}
+
+    def _reply_stats(self) -> dict:
+        """What the line under a reply says: which model wrote it, how fast, what it cost.
+
+        Kept with the message, because the line used to be gone the next time the chat was
+        opened, and after a switch nothing on screen told two models' answers apart.
+        """
+        usage = self.turn_usage()
+        return {
+            "model": self.state.active_model_spec or self.model,
+            "seconds": round(time.monotonic() - self._turn_started, 1),
+            **{k: v for k, v in usage.items() if v},
+            "cost": self.cost_report(usage),
+        }
 
     def context_window(self) -> int:
         """The active model's input window, in tokens."""
@@ -1365,7 +1392,7 @@ class QueryEngine:
         self.maybe_learn(ending=True)
         self.messages = [{"role": "system", "content": self._system_content()}]
         self.learner.restart(self.messages)
-        self._usage = {"input": 0, "output": 0, "ms": 0, "cache_read": 0, "cache_write": 0}
+        self._usage = dict(_NO_USAGE)
 
     def _record_transcript(self, role: str, content: Any, **extra: Any) -> None:
         if not self.state.dry_run:
@@ -1468,6 +1495,7 @@ class QueryEngine:
         # to be a delta against this snapshot. Without it the "tokens ... in"
         # line reported the running total while reading like a per-turn cost.
         self._usage_at_turn_start = dict(self._usage)
+        self._turn_started = time.monotonic()
         self._plan_shown_this_turn = False
         self._recent_calls = []
         self._recent_results = []
@@ -1642,6 +1670,7 @@ class QueryEngine:
                     spinner.start()
                     watchdog = ui.SilenceWatchdog()
                     got_first = False
+                    first_at = 0.0
                     splitter = reasoning.Splitter()
                     clock = reasoning.Clock()
                     try:
@@ -1663,6 +1692,7 @@ class QueryEngine:
                                     spinner.stop()
                                     watchdog.start()
                                     got_first = True
+                                    first_at = time.monotonic()
                                 else:
                                     watchdog.ping()
                                 yield from _reply_events(
@@ -1767,6 +1797,13 @@ class QueryEngine:
                             "ms": final_msg.get("total_duration_ns", 0) // 1_000_000,
                             "cache_read": final_msg.get("cache_read_count", 0),
                             "cache_write": final_msg.get("cache_write_count", 0),
+                            "load_ms": final_msg.get("load_duration_ns", 0) // 1_000_000,
+                            # Time spent writing, without loading the model and reading the
+                            # chat. A 28 tokens/s model used to be shown as "3 tok/s" on its
+                            # first reply because the wait was counted as writing. Ollama
+                            # reports it; for the others it runs from the first piece to the last.
+                            "write_ms": final_msg.get("eval_duration_ns", 0) // 1_000_000
+                            or (int((time.monotonic() - first_at) * 1000) if first_at else 0),
                         }
             except ToolsUnsupportedError:
                 yield Message(
@@ -1790,11 +1827,8 @@ class QueryEngine:
                 return
 
             self._nudge = ""
-            self._usage["input"] += usage.get("input", 0)
-            self._usage["output"] += usage.get("output", 0)
-            self._usage["ms"] += usage.get("ms", 0)
-            self._usage["cache_read"] += usage.get("cache_read", 0)
-            self._usage["cache_write"] += usage.get("cache_write", 0)
+            for key in _NO_USAGE:
+                self._usage[key] += usage.get(key, 0)
 
             had_fakes, cleaned = _strip_fakes(msg.get("content") or "")
             thinking, cleaned = reasoning.split(cleaned, msg.pop("thinking", None) or "")
@@ -1849,13 +1883,15 @@ class QueryEngine:
                 else:
                     yield Message("warn", {"text": NO_ANSWER})
                 _poke_browser(self.state, activity="idle")
+                stats = msg["stats"] = self._reply_stats()
                 yield Message(
                     "done",
                     {
                         "text": narration,
                         "usage": dict(self._usage),
                         "turn_usage": self.turn_usage(),
-                        "cost": self.cost_report(self.turn_usage()),
+                        "cost": stats["cost"],
+                        "stats": stats,
                         "session_id": self.session_id,
                     },
                 )
