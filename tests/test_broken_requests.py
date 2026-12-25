@@ -190,3 +190,18 @@ def test_the_page_only_asks_for_what_the_gateway_answers() -> None:
     asked = set(re.findall(r"/api/[a-z_/-]+", page))
     assert len(asked) > 40
     assert asked <= served, sorted(asked - served)
+
+
+def test_two_windows_opening_at_once_all_get_their_connection() -> None:
+    # Nobody answers yet, as while the app is busy. The seventh had to try again a second later;
+    # on Windows it is turned away.
+    server = gateway_module._GatewayHTTPServer(("127.0.0.1", 0), gateway_module._Handler)
+    waiting = []
+    try:
+        for _ in range(24):
+            waiting.append(socket.create_connection(server.server_address[:2], timeout=0.5))
+    finally:
+        for connection in waiting:
+            connection.close()
+        server.server_close()
+    assert len(waiting) == 24

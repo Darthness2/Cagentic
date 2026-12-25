@@ -340,6 +340,9 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
     # it for that, and there it means that a port somebody else listens on counts as free: the
     # window then opened the other program's page instead of moving on to the next port.
     allow_reuse_address = os.name != "nt"
+    # Connections that may wait to be answered. It was five: with two windows opening at once some
+    # waited a whole second, and Windows turns away what doesn't fit.
+    request_queue_size = 128
 
 
 class _ClientGone(Exception):
