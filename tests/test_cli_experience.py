@@ -164,7 +164,7 @@ def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, caps
     monkeypatch.setattr(cli, "_activate_model", activate)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
-    monkeypatch.setattr(cli.sessions, "save", lambda _session: None)
+    monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
     monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/model qwen 27b", "/quit"))
 
     assert cli.repl(agent, {}) == 0
@@ -725,7 +725,7 @@ def test_clear_persists_the_empty_conversation(tmp_path, monkeypatch):
         ]
     )
     saved: list[dict] = []
-    monkeypatch.setattr(cli.sessions, "save", lambda data: saved.append(dict(data)))
+    monkeypatch.setattr(cli.sessions, "save", lambda data, **_: saved.append(dict(data)))
     monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/clear", "/quit"))
 
     assert cli.repl(agent, {}) == 0
@@ -998,11 +998,12 @@ def test_gateway_cli_tools_notes_clear_and_group_validation(tmp_path, monkeypatc
     assert "release-checklist" in notes_result["text"]
 
     gateway.engine.messages.append({"role": "user", "content": "temporary"})
+    gateway._save_current()
     saved: list[dict] = []
     monkeypatch.setattr(
         gateway_module.sessions,
         "save",
-        lambda data: saved.append({**data, "messages": list(data.get("messages", []))}),
+        lambda data, **_: saved.append({**data, "messages": list(data.get("messages", []))}),
     )
     clear_result = gateway.handle_cmd("clear")
     assert clear_result["ok"] is True
@@ -1182,7 +1183,7 @@ def test_new_title_belongs_only_to_the_new_session(tmp_path, monkeypatch):
         ]
     )
     saved: list[dict] = []
-    monkeypatch.setattr(cli.sessions, "save", lambda data: saved.append(copy.deepcopy(data)))
+    monkeypatch.setattr(cli.sessions, "save", lambda data, **_: saved.append(copy.deepcopy(data)))
     monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/new New Project", "/quit"))
 
     assert cli.repl(agent, {}) == 0
@@ -1209,7 +1210,7 @@ def test_resume_saves_current_session_before_switching_models(tmp_path, monkeypa
     saved: list[dict] = []
     monkeypatch.setattr(cli.sessions, "list_all", lambda: [target])
     monkeypatch.setattr(cli.sessions, "load", lambda _session_id: copy.deepcopy(loaded))
-    monkeypatch.setattr(cli.sessions, "save", lambda data: saved.append(copy.deepcopy(data)))
+    monkeypatch.setattr(cli.sessions, "save", lambda data, **_: saved.append(copy.deepcopy(data)))
 
     def activate(a, _cfg, model):
         assert saved and saved[-1]["model"] == "test-model"
@@ -1288,16 +1289,19 @@ def test_session_write_failures_do_not_crash_command_surfaces(tmp_path, monkeypa
     monkeypatch.setattr(
         cli.sessions,
         "save",
-        lambda _session: (_ for _ in ()).throw(OSError("disk full")),
+        lambda _session, **_: (_ for _ in ()).throw(OSError("disk full")),
     )
     monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/save", "/quit"))
     assert cli.repl(agent, {}) == 0
 
+    monkeypatch.undo()
     gateway = _gateway(tmp_path, monkeypatch)
+    gateway.engine.messages.append({"role": "user", "content": "something to clear"})
+    gateway._save_current()
     monkeypatch.setattr(
         gateway_module.sessions,
         "save",
-        lambda _session: (_ for _ in ()).throw(OSError("disk full")),
+        lambda _session, **_: (_ for _ in ()).throw(OSError("disk full")),
     )
     result = gateway.handle_cmd("clear")
     assert result["ok"] is False
@@ -1364,7 +1368,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
 
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
-    monkeypatch.setattr(cli.sessions, "save", lambda _session: None)
+    monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
     monkeypatch.setattr(cli.sessions, "list_all", lambda: [])
     monkeypatch.setattr(cli.sessions, "search", lambda _query: [])
     monkeypatch.setattr(cli._notes, "list_all", lambda: [])
@@ -1414,7 +1418,7 @@ def test_gateway_catalog_help_and_handlers_stay_in_sync(tmp_path, monkeypatch):
     gateway = _gateway(tmp_path, monkeypatch, client=_CommandClient())
     gateway.agent.state.update(mcp=_MCPStub())
     monkeypatch.setattr(gateway_module._config, "save", lambda _cfg: None)
-    monkeypatch.setattr(gateway_module.sessions, "save", lambda _session: None)
+    monkeypatch.setattr(gateway_module.sessions, "save", lambda _session, **_: None)
     monkeypatch.setattr(gateway, "new_chat", lambda: {"id": "new-chat"})
     probes = {
         "help": (),
