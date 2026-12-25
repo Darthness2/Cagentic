@@ -32,6 +32,7 @@ from collections import Counter
 from functools import cache
 from itertools import islice
 from typing import Any, Callable
+from urllib.parse import quote
 
 import requests
 
@@ -396,16 +397,25 @@ def _name_words(path: str) -> list[str]:
     return words
 
 
+def _is_table_file(path: str) -> bool:
+    """Whether a file's name says that it holds only the table of n-grams of some model."""
+    *folders, name = path.lower().split("/")
+    if any(_words(folder)[:1] == [w] for folder in folders for w in _TABLE_WORDS):
+        return True
+    words = _name_words(name)
+    return any(w in _TABLE_WORDS and before != "no" for before, w in zip(["", *words], words))
+
+
 def _is_helper_file(path: str) -> bool:
     """Whether a file's name says that it goes with a model and isn't one."""
     *folders, name = path.lower().split("/")
-    if _HELPER_DIRS.intersection(folders) or name.startswith(_HELPER_PREFIXES):
-        return True
-    if any(_words(folder)[:1] == [w] for folder in folders for w in ("patch", *_TABLE_WORDS)):
-        return True
-    words = _name_words(name)
-    table = any(w in _TABLE_WORDS and before != "no" for before, w in zip(["", *words], words))
-    return table or bool(_HELPER_WORDS.intersection(_words(_stem(name))))
+    return bool(
+        _HELPER_DIRS.intersection(folders)
+        or name.startswith(_HELPER_PREFIXES)
+        or any(folder.startswith("patch-") for folder in folders)
+        or _HELPER_WORDS.intersection(_words(_stem(name)))
+        or _is_table_file(path)
+    )
 
 
 def _parameters(model: dict, unlabelled: float = 16) -> float:
@@ -574,7 +584,7 @@ def _models(files: list[dict]) -> list[dict]:
         sets = split.setdefault(name, {}) if shard else whole
         entry = sets.setdefault(
             shard[2] if shard else name,
-            {"quant": quant_of(f["path"]), "size": 0, "files": []},
+            {"quant": quant_of(f["path"]), "size": 0, "files": [], "shared": False},
         )
         entry["size"] += f["size"]
         entry["files"].append(f["path"])
@@ -585,7 +595,54 @@ def _models(files: list[dict]) -> list[dict]:
             whole[name] = max(
                 sets.values(), key=lambda s: (_is_complete_set(s["files"]), s["size"])
             )
+    for model in whole.values():
+        model["files"].sort()
     return list(whole.values())
+
+
+def _part_number(repo: str, path: str) -> tuple[int, int]:
+    """Which part of how many a GGUF file on Hugging Face says it is; (0, 0) if it doesn't."""
+    from . import __version__
+
+    url = f"{HF_API.removesuffix('/api')}/{repo}/resolve/main/{quote(path)}"
+    headers = {"User-Agent": f"cagentic/{__version__}", "Range": "bytes=0-65535"}
+    try:
+        with requests.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
+            head = next(r.iter_content(65536), b"") if r.status_code == 206 else b""
+    except requests.RequestException as exc:
+        raise HubError(
+            "Hugging Face could not be reached. Check your internet connection."
+        ) from exc
+    # llama.cpp writes both as 16-bit numbers (type 2), and counts the parts from 0.
+    found = [
+        re.search(rb"split\.%s\x02\0\0\0(..)" % key, head, re.DOTALL) for key in (b"no", b"count")
+    ]
+    if not all(found):
+        return 0, 0
+    number, count = (int.from_bytes(m[1], "little") for m in found if m)
+    return number + 1, count
+
+
+def _add_shared_part(repo: str, models: list[dict], tables: list[dict]) -> None:
+    """Complete the *models* whose last part is one file that serves all of them.
+
+    Models with a table of n-grams keep that in the last part, and it is the same for every
+    quantization. ISTA-DASLab's builds of Qwen4 35B, the most used GGUF repository of all in
+    Dec 2026, therefore have it once, in a folder, and tell people to rename a copy. The file
+    itself says which part it is. Where there are several, the smallest will do.
+    """
+    says = cache(lambda path: _part_number(repo, path))
+    for model in models:
+        parts = [m for path in model["files"] if (m := _SHARD_RX.search(path))]
+        total = int(parts[0][2]) if parts else 0
+        if [int(m[1]) for m in parts] != list(range(1, total)):
+            continue
+        for table in sorted(tables, key=lambda f: f["size"]):
+            if says(table["path"]) == (total, total):
+                model["files"].append(table["path"])
+                model["size"] += table["size"]
+                model["shared"] = True
+                break
 
 
 def _shared_start(names: list[str]) -> str:
@@ -677,7 +734,7 @@ def split_files(model: str) -> dict | None:
             }
     if any(path not in files for path in group["files"]):
         raise HubError("The files of this model changed on Hugging Face. Open its page again.")
-    parts = [files[path] for path in sorted(group["files"])]
+    parts = [files[path] for path in group["files"]]
     projector = _pick_projector(
         [f for path, f in files.items() if "mmproj" in path.lower().rsplit("/", 1)[-1]]
     )
@@ -696,6 +753,7 @@ def hf_files(repo: str) -> dict:
         if not isinstance(tree, list):
             raise HubError("Hugging Face returned an unexpected file list.")
         files: list[dict] = []
+        tables: list[dict] = []
         paths: list[str] = []
         projector = False
         for entry in tree:
@@ -711,12 +769,15 @@ def hf_files(repo: str) -> dict:
                 continue
             # Hugging Face hands out the helpers too, if a tag happens to name one first.
             paths.append(path)
-            if _is_helper_file(path):
-                continue
             raw_lfs = entry.get("lfs")
             lfs: dict = raw_lfs if isinstance(raw_lfs, dict) else {}
-            files.append({"path": path, "size": int(entry.get("size") or lfs.get("size") or 0)})
+            file = {"path": path, "size": int(entry.get("size") or lfs.get("size") or 0)}
+            if _is_table_file(path):
+                tables.append(file)
+            elif not _is_helper_file(path):
+                files.append(file)
         models = _without_parts(_models(files))
+        _add_shared_part(repo, models, tables)
         _label(models)
         target = _tag_targets(paths)
         for model in models:
@@ -727,7 +788,7 @@ def hf_files(repo: str) -> dict:
             # Whether Ollama can fetch it by itself. What it can't, Cagentic does: models in
             # parts, and files in folders that no tag reaches (`split_files`).
             model["direct"] = bool(tag)
-            model["downloadable"] = not sharded or _is_complete_set(parts)
+            model["downloadable"] = not sharded or model["shared"] or _is_complete_set(parts)
             model["model"] = tag
         taken = {m["model"].lower() for m in models if m["model"]}
         for model in models:

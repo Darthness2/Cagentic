@@ -441,6 +441,53 @@ def test_no_download_name_is_longer_than_ollama_takes(monkeypatch):
     assert [q["direct"] for q in rows.values()] == [True, True, False]
 
 
+def _shared_table_repo(monkeypatch, says):
+    """ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF. *says*: which part each table's header claims."""
+    asked = []
+
+    def part_number(repo, path):
+        asked.append(path)
+        return says.get(path, (0, 0))
+
+    monkeypatch.setattr(model_hub, "_part_number", part_number)
+    rows, recommended = _rows(
+        monkeypatch,
+        "a/Qwen4-GGUF",
+        ("Qwen4-35B-IQ2_S-00001-of-00002.gguf", 13 * GB),
+        ("Qwen4-35B-Q4_K_M-00001-of-00002.gguf", 20 * GB),
+        ("ngram/Qwen4-35B-ngram-BF16.gguf", 41 * GB),
+        ("ngram/Qwen4-35B-ngram-Q8_0.gguf", 22 * GB),
+    )
+    return rows, recommended, asked
+
+
+def test_a_last_part_shared_by_all_sizes_completes_each_of_them(monkeypatch):
+    # The most used GGUF repository of all (7 million downloads in Dec 2026) keeps the second
+    # half of every size once, in a folder. Each size was "Can't download".
+    small, large = "ngram/Qwen4-35B-ngram-Q8_0.gguf", "ngram/Qwen4-35B-ngram-BF16.gguf"
+    rows, recommended, _ = _shared_table_repo(monkeypatch, {small: (2, 2), large: (2, 2)})
+
+    assert {label: (q["size"], q["files"][1:]) for label, q in rows.items()} == {
+        "IQ2_S": (35 * GB, [small]),
+        "Q4_K_M": (42 * GB, [small]),
+    }
+    assert all(q["downloadable"] and not q["direct"] and q["split"] for q in rows.values())
+    assert recommended == rows["Q4_K_M"]["model"]
+    parts = model_hub.split_files(rows["IQ2_S"]["model"])["parts"]
+    assert [p["path"] for p in parts] == ["Qwen4-35B-IQ2_S-00001-of-00002.gguf", small]
+
+
+def test_a_table_that_is_not_the_last_part_completes_nothing(monkeypatch):
+    # Tables for other programs look the same by name. Only the file itself can tell.
+    small, large = "ngram/Qwen4-35B-ngram-Q8_0.gguf", "ngram/Qwen4-35B-ngram-BF16.gguf"
+    rows, recommended, asked = _shared_table_repo(monkeypatch, {small: (1, 1)})
+    assert not any(q["downloadable"] for q in rows.values()) and recommended == ""
+    assert sorted(asked) == [large, small]  # each once, not once per size
+
+    rows, _, _ = _shared_table_repo(monkeypatch, {large: (2, 2)})
+    assert rows["IQ2_S"]["files"][1:] == [large]
+
+
 def test_only_a_set_with_a_missing_part_cannot_be_downloaded(monkeypatch):
     rows, recommended = _rows(
         monkeypatch,

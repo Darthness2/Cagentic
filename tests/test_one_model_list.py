@@ -180,6 +180,18 @@ def test_one_file_list_sends_each_size_where_it_runs(gateway, monkeypatch):
     assert not any(local_models.is_big(q["model"]) for q in gateway.hub_files(REPO)["quants"])
 
 
+def test_a_model_completed_with_a_shared_part_stays_with_ollama(gateway, monkeypatch):
+    # Magnitude finds the parts of a model by the first one's name, and the last one has another
+    # (see `model_hub._add_shared_part`).
+    files(monkeypatch)
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    info = model_hub.hf_files(REPO)
+    for quant in info["quants"]:
+        quant.update({"shared": True, "files": [quant["files"][1], "ngram/Qwen4-ngram-Q8_0.gguf"]})
+    quants = gateway.hub_files(REPO)["quants"]
+    assert [q["model"] for q in quants] == [q["model"] for q in info["quants"]]
+
+
 def test_bigger_models_are_suggested_beside_the_rest(gateway, engine):
     picks = gateway.model_recommendations()["picks"]
     assert picks[0]["role"] == "best"
