@@ -925,7 +925,7 @@ def test_malformed_nested_config_does_not_break_command_surfaces(tmp_path, monke
     }
     client = build_client(cfg, "ollama")
     assert client.host == "http://localhost:11434"
-    assert client.num_ctx == 8192
+    assert client.num_ctx == 32768  # automatic, as in a new install
     gateway = _gateway(tmp_path, monkeypatch, client=_CommandClient(), cfg=cfg)
     assert gateway.handle_cmd("diag")["ok"] is True
     assert gateway.handle_cmd("mcp") == {"ok": True, "text": "no MCP servers configured"}

@@ -58,8 +58,9 @@ def validate_config_key(key: str) -> str | None:
     return None
 
 
-def validate_config_value(key: str, value: Any) -> str | None:
-    """Validate settings whose runtime contract Cagentic knows."""
+def validate_config_value(key: str, value: Any, cfg: dict | None = None) -> str | None:
+    """Validate settings whose runtime contract Cagentic knows. Some limits depend on the others
+    in *cfg*."""
     if key in _BOOLEAN_SETTINGS and not isinstance(value, bool):
         return f"{key} must be true or false"
     if key == "temperature":
@@ -70,9 +71,6 @@ def validate_config_value(key: str, value: Any) -> str | None:
     if key in _PORT_SETTINGS:
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
             return f"{key} must be an integer between 1 and 65535"
-    if key == "ollama.num_ctx":
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            return "ollama.num_ctx must be a positive integer"
     if key in {
         "ollama.connect_timeout",
         "ollama.read_timeout",
@@ -89,6 +87,14 @@ def validate_config_value(key: str, value: Any) -> str | None:
         return "ollama.num_predict must be an integer"
     if key in tuning.BY_KEY and (wrong := tuning.problem(tuning.BY_KEY[key], value)):
         return wrong
+    if key == "ollama.num_thread" and value and cfg is not None:
+        from .providers import most_threads
+
+        if 0 < (most := most_threads(cfg)) < value:
+            return (
+                f"This computer runs {most} threads at once. "
+                "With more than that, a model never finishes loading."
+            )
     if key == "proactive.interval":
         if isinstance(value, bool) or not isinstance(value, int) or not 30 <= value <= 3600:
             return "proactive.interval must be an integer between 30 and 3600 seconds"
@@ -123,7 +129,7 @@ def apply_runtime_setting(state: Any, engine: Any, key: str, value: Any) -> bool
         engine.temperature = float(value)
         return True
     if key == "ollama.num_ctx" and hasattr(engine.client, "num_ctx"):
-        engine.client.num_ctx = int(value)
+        engine.client.num_ctx = int(value or tuning.AUTO_CONTEXT)
         return True
     timeout_attributes = {
         "ollama.connect_timeout": "connect_timeout",
@@ -207,13 +213,7 @@ def context_window(config: dict, default: int = 8192, model_spec: str | None = N
 
         return context_window_for(spec, config, default=default)
 
-    ollama = config.get("ollama")
-    raw = ollama.get("num_ctx", default) if isinstance(ollama, dict) else default
-    try:
-        value = 0 if isinstance(raw, bool) else int(raw)
-    except (TypeError, ValueError):
-        value = 0
-    return value if value > 0 else default
+    return tuning.context_length(config) if isinstance(config.get("ollama"), dict) else default
 
 
 def mcp_server_config(config: dict) -> dict:

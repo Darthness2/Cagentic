@@ -46,14 +46,7 @@ _DEFAULTS: dict[str, Any] = {
     "user_name": None,  # how the assistant addresses you
     "tool_groups": None,  # None = cagentic.tools.DEFAULT_GROUPS
     "ollama": {
-        # Was 8192, which was wired for 2024-era models and is no longer a
-        # workable default: the tool schemas plus the system prompt are a fixed
-        # ~10k tokens that every request carries and no amount of compaction can
-        # shrink, so an 8k window left *negative* room for the conversation and
-        # tripped the engine's own "little fits in this context" warning on the
-        # very first turn. 32k clears the floor with room to work and is well
-        # within what current local coding models handle.
-        "num_ctx": 32768,
+        "num_ctx": None,  # automatic: tuning.AUTO_CONTEXT, or less if the model can't do that
         "keep_alive": "30m",
         "stream": True,
     },

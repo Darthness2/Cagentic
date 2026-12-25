@@ -3020,7 +3020,7 @@ class Gateway:
             if dial is None:
                 errors.append(f"unknown tuning setting: {name}")
                 continue
-            wrong = command_utils.validate_config_value(dial.key, value)
+            wrong = command_utils.validate_config_value(dial.key, value, self.config)
             if wrong:
                 errors.append(wrong)
                 continue
@@ -4516,7 +4516,7 @@ class Gateway:
             if key_error:
                 return {"ok": False, "text": key_error}
             value = command_utils.parse_config_value(arg2)
-            value_error = command_utils.validate_config_value(arg1, value)
+            value_error = command_utils.validate_config_value(arg1, value, cfg)
             if value_error:
                 return {"ok": False, "text": value_error}
             if arg1 == "tool_groups" and value is not None:

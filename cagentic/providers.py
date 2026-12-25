@@ -160,9 +160,11 @@ def context_window_for(model_spec: str, cfg: dict, default: int = 8192) -> int:
     provider, name = parse_model(model_spec)
 
     if provider == "ollama":
+        from . import tuning
+
         # A local model's usable window is whatever Ollama was told to
         # allocate, not whatever the weights theoretically support.
-        return _integer(cfg, "ollama.num_ctx", default, positive=True)
+        return tuning.context_length(cfg)
 
     if provider == "magnitude":
         from .magnitude_client import known_context
@@ -283,6 +285,32 @@ class MissingKeyError(RuntimeError):
     """No API key for this provider. The message is for a terminal; the app words its own."""
 
 
+def ollama_host(cfg: dict) -> str:
+    from .ollama_client import _normalize_host
+
+    raw_host = os.environ.get("OLLAMA_HOST") or cfg.get("host", "http://localhost:11434")
+    try:
+        if not isinstance(raw_host, str):
+            raise ValueError("not text")
+        return _normalize_host(raw_host)
+    except ValueError as exc:
+        # One wrong digit in a saved port and the app didn't start any more, so nothing in it
+        # could put the setting right. Ollama itself falls back on its own port, too.
+        _log.warning("ignoring invalid host=%r (%s); using localhost", raw_host, exc)
+        return "http://localhost:11434"
+
+
+def most_threads(cfg: dict) -> int:
+    """How many threads a model can use in the chosen Ollama; 0 when that is another computer.
+
+    With one more than the processor runs at once, loading a model never ends (seen with 5 on 4
+    cores, Ollama 0.40.25), and the settings took any number up to 512 until Dec 2026.
+    """
+    from .desktop import _is_local_host
+
+    return (os.cpu_count() or 0) if _is_local_host(ollama_host(cfg)) else 0
+
+
 def build_client(cfg: dict, provider: str = "ollama") -> Any:
     """Return an instantiated client for *provider*.
 
@@ -324,33 +352,26 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
 
     if provider == "ollama":
         from . import tuning
-        from .ollama_client import OllamaClient, _normalize_host
+        from .ollama_client import OllamaClient
 
-        raw_host = os.environ.get("OLLAMA_HOST") or cfg.get("host", "http://localhost:11434")
-        try:
-            if not isinstance(raw_host, str):
-                raise ValueError("not text")
-            host = _normalize_host(raw_host)
-        except ValueError as exc:
-            # One wrong digit in a saved port and the app didn't start any more, so nothing in it
-            # could put the setting right. Ollama itself falls back on its own port, too.
-            _log.warning("ignoring invalid host=%r (%s); using localhost", raw_host, exc)
-            host = "http://localhost:11434"
         keep_alive = _config.get_value(cfg, "ollama.keep_alive", "30m")
         if isinstance(keep_alive, bool) or not isinstance(
             keep_alive, (str, int, float, type(None))
         ):
             _log.warning("ignoring invalid ollama.keep_alive=%r; using 30m", keep_alive)
             keep_alive = "30m"
+        load_options = tuning.load_options(cfg)
+        if 0 < most_threads(cfg) < load_options.get("num_thread", 0):
+            del load_options["num_thread"]
         return OllamaClient(
-            host=host,
+            host=ollama_host(cfg),
             connect_timeout=_positive_float(cfg, "ollama.connect_timeout", 15.0),
             read_timeout=_positive_float(cfg, "ollama.read_timeout", 1800.0),
             nonstream_read_timeout=_positive_float(cfg, "ollama.nonstream_read_timeout", 1800.0),
             keep_alive=keep_alive,
-            num_ctx=_integer(cfg, "ollama.num_ctx", 8192, positive=True),
+            num_ctx=tuning.context_length(cfg),
             num_predict=_integer(cfg, "ollama.num_predict", -1),
-            load_options=tuning.load_options(cfg),
+            load_options=load_options,
             think=tuning.read(cfg, "think"),
         )
 
