@@ -88,7 +88,8 @@ CASES: dict[str, list[tuple]] = {
             [],
         )
     ],
-    # Years, amounts and lists where the panels expect words, and JSON with a comma too many.
+    # Years, amounts and lists where the panels expect words, JSON with a comma too many, and one
+    # with nothing in it.
     "panels": [
         (
             "",
@@ -96,7 +97,8 @@ CASES: dict[str, list[tuple]] = {
             '```hud\n{"panel":"table","title":"Sales","columns":["Shop",2026],"rows":[["Izmir",14]]}\n```\n'
             '```hud\n{"panel":"bar","title":"Won","labels":[2025,2026],"values":["1,200","42%"]}\n```\n'
             '```hud\n{"panel":"choices","title":"Which year?","options":[2025,2026]}\n```\n'
-            '```hud\n{"panel":"list","title":"Lost","items":["two",]}\n```\n\nPick one.',
+            '```hud\n{"panel":"list","title":"Won","items":["two",]}\n```\n'
+            '```hud\n{"panel":"list","title":"Lost"}\n```\n\nPick one.',
             [],
         )
     ],
@@ -421,35 +423,177 @@ def test_a_panel_shows_what_the_model_put_in_it(page) -> None:
     say(page, "panels")
     finish(page)
     for _ in ("live", "opened again"):
-        table, chart = page.eval_on_selector_all(
+        table, chart, mended = page.eval_on_selector_all(
             ".hud-win-body", "all => all.map(e => e.innerText)"
         )
         assert table.split() == ["Shop", "2026", "Izmir", "14"]
-        assert {"1200", "42"} <= set(chart.split()) and "NaN" not in chart
+        # The words of the model, and not our reading of them.
+        assert {"1,200", "42%"} <= set(chart.split()) and "NaN" not in chart
+        assert mended.strip() == "two"  # a comma too many
         assert page.eval_on_selector_all(".ix-choice", "all => all.map(e => e.innerText)") == [
             "2025",
             "2026",
         ]
         # What can't be drawn is there as it was written.
-        assert page.inner_text(".msg-row.assistant pre") == (
-            '{"panel":"list","title":"Lost","items":["two",]}'
-        )
+        assert page.inner_text(".msg-row.assistant pre") == '{"panel":"list","title":"Lost"}'
         assert page.query_selector(".note-row") is None
         reloaded(page)
 
 
+def show(pg, *panels: dict) -> list[str]:
+    """Each panel drawn in an empty pane: what its card says."""
+    pg.evaluate("clearViewport()")
+    for panel in panels:
+        pg.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", panel)
+    seen = "all => all.map(e => e.innerText.replace(/\\s+/g, ' ').trim())"
+    return pg.eval_on_selector_all(".hud-win-body", seen)
+
+
 def test_a_chart_never_makes_up_a_number(page) -> None:
-    # "n/a" in the second place was drawn as 1, its place in the list.
+    # "n/a" in the second place was drawn as 1, its place in the list. Later one such word took the
+    # whole chart with it. It is a gap with its word in it.
     values = [5, "n/a", 7]
-    for panel in (
+    drawn = show(
+        page,
         {"panel": "bar", "values": values},
         {"panel": "pie", "values": values},
         {"panel": "line", "datasets": [{"values": values}]},
+    )
+    assert len(drawn) == 3 and all("n/a" in text for text in drawn)
+    marks = "[...document.querySelectorAll('.hud-win-body')].map((b,i) => b.querySelectorAll(%s[i]).length)"
+    assert page.evaluate(marks % "['path','circle','circle']") == [2, 2, 2]
+    # Nothing at all to draw: the way it was written.
+    assert show(page, {"panel": "bar", "labels": ["A"], "values": ["soon"]}) == []
+    assert '"soon"' in page.inner_text(".j-thread pre")
+
+
+NUMBERS = [
+    ("$1,200", 1200),
+    ("241,30 \u20ac", 241.3),
+    ("1.200,50", 1200.5),
+    ("1.200 \u20ba", 1200),
+    ("1 200", 1200),
+    ("+1,2%", 1.2),
+    ("\u22123", -3),
+    ("-$5", -5),
+    ("3.5M", 3.5e6),
+    ("4 Mrd. \u20ac", 4e9),
+    ("7h 30m", 7.5),
+    ("5 m", 5),
+    # A date, a score, a quarter and nothing at all are no numbers.
+    ("2026-12-26", None),
+    ("2-1", None),
+    ("Q3 2026", None),
+    ("", None),
+    (None, None),
+    (True, None),
+]
+
+
+def test_a_number_is_read_the_way_it_is_written(page) -> None:
+    """241,30 euros were shown as 24,130.00."""
+    read = page.evaluate("all => all.map(v => asNumber(v, null))", [v for v, _ in NUMBERS])
+    assert read == [pytest.approx(n) if n is not None else None for _, n in NUMBERS]
+
+
+def test_a_chart_is_read_in_every_shape_it_is_written_in(page) -> None:
+    """All but the first were an empty chart with an axis from 0 to 1."""
+    two = [{"label": "Mon", "value": 3}, {"label": "Tue", "value": 5}]
+    shapes = [
+        {"labels": ["Mon", "Tue"], "values": [3, 5]},
+        {"items": two},
+        {"data": two},
+        {"labels": ["Mon", "Tue"], "datasets": [{"data": [3, 5]}]},
+        {"data": {"labels": ["Mon", "Tue"], "datasets": [{"data": [3, 5]}]}},
+        {"values": {"Mon": 3, "Tue": 5}},
+        {"rows": [["Mon", 3], ["Tue", 5]]},
+        {"points": [{"x": "Mon", "y": 3}, {"x": "Tue", "y": 5}]},
+    ]
+    read = "p => { const d = chartData(p); return [d.names, d.sets.map(s => s.n)]; }"
+    for shape in shapes:
+        assert page.evaluate(read, shape) == [["Mon", "Tue"], [[3, 5]]], shape
+    kinds = "all => all.map(panelKind)"
+    named = [{"panel": "donut"}, {"panel": "chart", "type": "area"}, {"type": "bar_chart"}]
+    assert page.evaluate(kinds, named) == ["pie", "line", "bar"]
+
+
+def test_a_bar_below_zero_is_there(page) -> None:
+    [text] = show(page, {"panel": "bar", "labels": ["Jan", "Feb"], "values": [-200, 300]})
+    assert "-200" in text
+    down, up, zero = page.evaluate(
+        "[...document.querySelectorAll('.pn-svg path, .pn-svg .zero')]"
+        ".map(e => e.getBBox()).sort((a,b) => (b.height>0)-(a.height>0)).map(b => [b.y, b.y+b.height])"
+    )
+    assert down[0] == zero[0] == up[1] and down[1] > zero[0] > up[0]
+
+
+def test_nothing_is_on_a_card_that_the_model_did_not_give(page) -> None:
+    # "NYSE" for every short name, "● OPEN" by this computer's clock, tabs that did nothing.
+    [shares] = show(page, {"panel": "stocks", "symbol": "AAPL", "price": 231.4, "change": 2.1})
+    assert shares == "AAPL 231.40 \u25b2 +2.10"
+    # A low that nobody gave was 0 degrees, and a wind without a unit blew in miles.
+    [weather] = show(
+        page,
+        {
+            "panel": "weather",
+            "current": {"temp": "31\u00b0C", "wind": 12},
+            "forecast": [{"day": "2026-12-26", "high": 30}],
+        },
+    )
+    assert weather == "31\u00b0C Wind 12 Sat 30\u00b0"
+    # The time of a game that is still to come was left out.
+    [game] = show(
+        page,
+        {
+            "panel": "sports",
+            "games": [{"home": "A", "away": "B", "status": "scheduled", "time": "18:30"}],
+        },
+    )
+    assert game == "18:30 A B"
+    # A share of 75% was a bar of 0%.
+    [done] = show(page, {"panel": "progress", "items": [{"label": "Run", "pct": "75%"}]})
+    assert done == "Run 75%"
+
+
+def test_the_same_panel_again_comes_back(page) -> None:
+    """ "Show me that chart again": the answer said here it is, and nothing came."""
+    chart = {"panel": "bar", "title": "Votes", "labels": ["Yes", "No"], "values": [12, 3]}
+    show(page, chart)
+    page.click(".hud-win-close")
+    assert page.is_hidden("#workspacePane")
+    page.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", chart)
+    assert page.is_visible(".hud-window") and page.locator(".hud-window").count() == 1
+    assert page.is_hidden("#restorePill")
+
+
+def test_a_few_panels_keep_their_height(page) -> None:
+    """They shared the height of the window: with four, the lower half of each chart was cut off."""
+    charts = [{"panel": "bar", "title": f"No. {n}", "values": [1, 2, n]} for n in range(5)]
+    show(page, *charts)
+    cut = "all => all.filter(e => e.scrollHeight > e.clientHeight + 1).length"
+    assert page.eval_on_selector_all(".hud-win-body", cut) == 0
+    # The newest is the one in view.
+    last = page.locator(".hud-window").last.bounding_box()
+    assert last["y"] + last["height"] <= page.viewport_size["height"]
+
+
+def test_what_a_panel_shows_can_be_copied(page) -> None:
+    # A tab between the cells, so that it is a table again in a spreadsheet.
+    page.evaluate(
+        "navigator.clipboard.writeText = t => { window.copied = t; return Promise.resolve(); }"
+    )
+    for panel, text in (
+        ({"panel": "bar", "labels": ["Yes", "No"], "values": [12, 3]}, "Yes\t12\nNo\t3"),
+        (
+            {"panel": "table", "columns": ["A", "B"], "rows": [["1", ""], ["", "**2**"]]},
+            "A\tB\n1\t\n\t2",
+        ),
+        ({"panel": "stats", "items": {"Files": 12}}, "Files\t12"),
+        ({"panel": "list", "items": ["Bread", "Milk"]}, "Bread\nMilk"),
     ):
-        page.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", panel)
-    assert page.locator(".hud-window").count() == 0
-    written = page.eval_on_selector_all(".j-thread pre", "all => all.map(e => e.innerText)")
-    assert len(written) == 3 and all('"n/a"' in text for text in written)
+        show(page, panel)
+        page.click(".hud-win-copy")
+        assert page.evaluate("window.copied") == text
 
 
 HOSTILE = [
