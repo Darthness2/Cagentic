@@ -3190,6 +3190,10 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .pal-sub { color: var(--text-dim); font-size: var(--fs-xs); }
 .pal-hint { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); font: var(--fs-xs) var(--ui); }
 .pal-item mark, .pal-sub mark { background: transparent; color: var(--text); font-weight: 600; }
+/* Where the search found it. */
+.msg-body .found { background: var(--surface-2); box-shadow: 0 0 0 6px var(--surface-2); border-radius: 2px; }
+.msg-row.user .bubble.found { box-shadow: 0 0 0 2px var(--text-dim); border-radius: var(--r-card); }
+.msg-row :is(p, li, pre, td, th, h1, h2, h3, h4, h5, h6, blockquote, .bubble) { transition: background var(--t-slow) var(--ease), box-shadow var(--t-slow) var(--ease); }
 .pal-empty { padding: var(--s-6) var(--s-4); text-align: center; color: var(--text-dim); font-size: var(--fs-sm); }
 .pal-foot { display: flex; gap: var(--s-4); padding: var(--s-2) var(--s-4); border-top: 1px solid var(--border); color: var(--text-dim); font-size: var(--fs-xs); }
 .pal-foot span { display: inline-flex; align-items: center; gap: var(--s-1); }

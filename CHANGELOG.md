@@ -84,6 +84,7 @@ publishes a release.
   was last used. The box in the sidebar and that window used to find different things.
 - What was found in messages is added at the end, so nothing moves under the pointer, and Enter
   waits for it when nothing else matches.
+- **A chat found by what was said opens at that place**, lit up for a moment, instead of at its end.
 - **A row in the chat list opens wherever you click it.** Only the words reacted, with 11 pixels
   above and below them that lit up and did nothing.
 - A project's chats are indented under it, with "New chat" one click away, and opening one from

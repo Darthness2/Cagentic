@@ -111,6 +111,29 @@ def test_what_was_said_is_found_too_and_opening_it_shows_where_it_is(page) -> No
     expect(active).to_be_hidden()  # and it can be closed again
 
 
+@pytest.mark.parametrize(
+    "words, found",
+    [("south wall canes", "Plant the raspberry canes along the south wall."), ("the fence", None)],
+)
+def test_a_long_chat_opens_where_the_words_are(page, words, found) -> None:
+    messages = []
+    for week in range(30):
+        said = "Plant the **raspberry canes** along the south wall." if week == 9 else "Water it."
+        asked = "And next to the fence?" if week == 4 else f"What about week {week}?"
+        messages.append({"role": "user", "content": asked})
+        messages.append({"role": "assistant", "content": f"Week {week}:\n\n{said}"})
+    chat = sessions.make("test-model", title="The garden")
+    sessions.save({**chat, "messages": messages})
+    page.keyboard.press("Control+k")
+    page.keyboard.type(words)
+    page.keyboard.press("Enter")
+    place = page.locator(".found")
+    expect(place).to_have_text(found or "And next to the fence?")
+    expect(place).to_be_in_viewport()
+    expect(page.locator("#jumpBtn")).to_be_visible()  # the end is one click away
+    expect(place).to_have_count(0)  # lit up for a moment only
+
+
 def test_enter_waits_for_the_answer_instead_of_doing_nothing(page) -> None:
     page.keyboard.press("Control+k")
     page.keyboard.type("heating")

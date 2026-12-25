@@ -6007,8 +6007,28 @@ function paletteCompute(q,found){
   }
   const titled=chats.filter(c=>hit(plainTitle(c.title))), known=new Set(titled.map(c=>c.id));
   const said=(found||[]).filter(r=>!known.has(r.id))
-    .map(r=>({group:'In messages',...row({...r,...chats.find(c=>c.id===r.id)}),sub:r.snippet?plainTitle(r.snippet):''}));
+    .map(r=>({group:'In messages',...row({...r,...chats.find(c=>c.id===r.id)}),sub:r.snippet?plainTitle(r.snippet):'',run:()=>openFound(r.id,needle)}));
   return [...titled.slice(0,40).map(c=>({group:'Chats',...row(c)})),...actions,...said];
+}
+// A chat opens at its end, and what was found is somewhere above it. It opens there instead, with the
+// paragraph lit up for a moment. The words are looked for the way sessions.snippets does it.
+async function openFound(id,q){
+  await loadChat(id);
+  if(state.currentId!==id) return;
+  const words=foldText(q).split(/\s+/).filter(Boolean), flat=el=>foldText(el.textContent).replace(/\s+/g,' ');
+  const places=[...getThread().querySelectorAll('.user-message-text, .msg-row.assistant :is(p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote)')]
+    .filter(el=>!el.closest('details,.msg-actions'));
+  let place=null;
+  for(const wanted of [words.join(' '),...[...words].sort((a,b)=>b.length-a.length)]){
+    // The last of several that hold one another is the innermost.
+    place=places.find((el,i)=>flat(el).includes(wanted)&&!(places[i+1]&&el.contains(places[i+1])&&flat(places[i+1]).includes(wanted)));
+    if(place) break;
+  }
+  if(!place) return;
+  if(place.classList.contains('folded')) place.parentElement.querySelector('.fold-btn')?.click();
+  _stick=false; place.scrollIntoView({block:'center'}); _lastTop=log.scrollTop; syncJump();
+  const lit=place.closest('.bubble')||place;
+  lit.classList.add('found'); setTimeout(()=>lit.classList.remove('found'),2500);
 }
 function paletteRender(){
   const list=$('#paletteList'), q=$('#paletteInput').value;
