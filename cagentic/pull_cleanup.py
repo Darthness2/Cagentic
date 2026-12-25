@@ -243,6 +243,11 @@ def _delete(folder: Path, digest: str, earlier: dict[Path, int]) -> bool | None:
     return bool(doomed)
 
 
+def drop(folder: Path, digest: str) -> None:
+    """Delete a finished file that Ollama has just written, unless an installed model uses it."""
+    _delete(folder, digest, {})
+
+
 def _is_used(folder: Path, digest: str) -> bool:
     """Whether an installed model lists this file. Raises OSError when that can't be read."""
     needle = digest.encode()

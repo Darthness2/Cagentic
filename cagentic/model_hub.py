@@ -1253,7 +1253,7 @@ class _Run:
         self.here = 0  # bytes that have arrived and would be lost
         self.problem: PullProblem | None = None  # what it is waiting out
         self.failures = 0  # in a row, without anything new arriving
-        self.damaged = 0
+        self.damaged: Counter[str] = Counter()  # by file, how often it arrived damaged
         self.next_try = 0.0
         self.woke_ollama = False
         # Whether the model was installed before this download; None if Ollama can't say.
@@ -1645,7 +1645,8 @@ class PullManager:
                 # Magnitude's failures come with their meaning (`local_models.Downloads`).
                 problem = getattr(exc, "problem", None) or pull_problem(raw, run.model)
             run.failures += 1
-            run.damaged += problem.passes == DAMAGED
+            if problem.passes == DAMAGED:  # both of Ollama's wordings name the right file first
+                run.damaged.update(re.findall(r"sha256:[0-9a-f]{64}", raw)[:1] or [""])
             if run.failures <= len(self._delays) or not run.failures % 100:  # it may be days
                 _log.warning("pull of %s failed (attempt %d): %s", run.model, attempt, raw)
             if self._repair is not None and not repaired and pull_repair.is_damaged_leftover(raw):
@@ -1672,7 +1673,7 @@ class PullManager:
         """Whether to wait and try again. To end here is to delete what has arrived."""
         more = run.failures <= len(self._delays)
         if problem.passes == DAMAGED:
-            return run.damaged < 3
+            return max(run.damaged.values()) < 3
         if problem.passes == STAYS:
             # A model that is half here and suddenly "not found": the server's slip, most likely.
             return bool(run.here) and not problem.can_retry and more

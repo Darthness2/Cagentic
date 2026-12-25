@@ -321,6 +321,34 @@ def test_cancel_hangs_up_on_a_file_server_that_says_nothing(hub, monkeypatch, tm
         line.close()
 
 
+def test_cancelled_and_started_again_at_once_only_one_of_them_writes(hub, monkeypatch, tmp_path):
+    # The first one went on writing for half a second. The second had begun to add to the same
+    # file by then, and 40 GB came out as damaged.
+    monkeypatch.setattr(split_models, "_TICK", 0.5)
+    flowing = threading.Event()
+
+    def slowly(self, _size):
+        for i in range(0, len(self._body), 500):
+            flowing.set()
+            time.sleep(0.02)
+            yield self._body[i : i + 500]
+
+    monkeypatch.setattr(_Answer, "iter_content", slowly)
+    ollama = _Ollama()
+    given, real = [], ollama.put_blob_file
+    ollama.put_blob_file = lambda d, path, c: (given.append(path.read_bytes()), real(d, path, c))
+    manager = _manager(ollama)
+    for _ in range(3):
+        manager.start(MODEL)
+        assert flowing.wait(5)
+        time.sleep(0.05)
+        manager.cancel(MODEL)
+        flowing.clear()
+    manager.start(MODEL)
+    _until(lambda: manager.list()[0]["state"] == "done")
+    assert sorted(given) == sorted(d for p, d in PARTS.items() if "F32" not in p)
+
+
 @pytest.mark.parametrize("asks", ["a copy of a part", "the model itself"])
 def test_cancel_hangs_up_on_an_ollama_that_says_nothing(tmp_path, asks):
     # It was only noted, and looked at again when Ollama answered or ten minutes had passed.
@@ -424,20 +452,40 @@ def test_two_cagentics_do_not_write_the_same_file(hub, monkeypatch, tmp_path):
     _until(lambda: manager.list()[0]["state"] == "done")
 
 
-def test_a_damaged_part_is_fetched_again(hub):
-    first = list(PARTS)[0]
-    good = hub.files[first]
-    hub.files[first] = b"x" * len(good)
+def test_damaged_parts_are_fetched_again_and_leave_nothing(hub, monkeypatch, tmp_path):
+    # Ollama refuses such a file, but keeps it under the name its content really has. And each of
+    # these is damaged for the first time: counted together, the third one ended the download.
+    models = tmp_path / "models"
+    (models / "blobs").mkdir(parents=True)
+    good = dict(hub.files)
+    for path, data in good.items():
+        hub.files[path] = path.encode()[-9:] + data[9:]
     ollama = _Ollama()
-    real = ollama.put_blob_file
+    ollama.host, ollama.models_folder = "http://127.0.0.1:11434", lambda: models
+    kept = []
 
     def put(digest, path, cancel):
-        hub.files[first] = good
-        real(digest, path, cancel)
+        data = path.read_bytes()
+        real = f"sha256:{_sha(data)}"
+        (models / "blobs" / real.replace(":", "-")).write_bytes(data)
+        if real != digest:
+            kept.append(real)
+            hub.files.update({p: d for p, d in good.items() if f"sha256:{_sha(d)}" == digest})
+            said = f'digest mismatch, expected "{digest}", got "{real}"'
+            raise RuntimeError(f"HTTP 400: {said}")
+        ollama.blobs[digest] = data
 
     ollama.put_blob_file = put
-    assert _run(ollama)["state"] == "done"
-    assert hub.ranges.count((first, 0)) == 2
+    assert _run(ollama)["state"] == "done" and len(kept) == 3
+    left = {p.name.replace("-", ":") for p in (models / "blobs").iterdir()}
+    assert left == set(ollama.blobs)
+    # One file that is damaged each time does end it.
+    monkeypatch.setattr(ollama, "blobs", {})
+    good.update(dict.fromkeys(good, b""))
+    first = list(PARTS)[0]
+    hub.files[first] = b"x" * len(PARTS[first])
+    entry = _run(ollama)
+    assert entry["state"] == "error" and "damaged" in entry["error"] and len(kept) == 6
 
 
 @pytest.mark.parametrize(

@@ -37,7 +37,7 @@ from urllib.parse import quote
 
 import requests
 
-from . import hang_up, model_hub, pull_repair, storage
+from . import hang_up, model_hub, pull_cleanup, pull_repair, storage
 from .config import config_dir
 
 _log = logging.getLogger(__name__)
@@ -145,6 +145,34 @@ def discard(model: str) -> bool | None:
         if folder.exists():
             return None
     return found
+
+
+_writers: dict[Path, threading.Lock] = {}  # by the folder they write in
+
+
+@contextlib.contextmanager
+def _alone(folder: Path, cancel: threading.Event) -> Iterator[None]:
+    """Wait for a download that was cancelled a moment ago to let go of its files.
+
+    Pressed right after Cancel, Download began to add to a part that the last run was still
+    writing. All 40 GB of it had to be fetched again, once Ollama had found it damaged.
+    """
+    lock = _writers.setdefault(folder, threading.Lock())
+    while not lock.acquire(timeout=_TICK):
+        if cancel.is_set():
+            raise _Stopped
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _drop_refused(folder: Path, said: str) -> None:
+    """Delete a part that Ollama found damaged. It keeps what it refuses, named for what is in it,
+    until it is started the next time."""
+    got = re.search(r'got "?sha256:([0-9a-f]{64})', said)
+    if got and folder.parent.name == _FOLDER:
+        pull_cleanup.drop(folder.parent.parent / "blobs", got[1])
 
 
 # ------------------------------------------------------------------- one part --
@@ -270,10 +298,15 @@ class Parts:
         version = client.version()
         if (0, 0) < version[:2] < MIN_OLLAMA:
             raise SplitDownloadError("a split model requires a newer version of Ollama")
-        parts = self.parts
         if self._folder is None or not self._folder.is_dir():
             self._folder = _staging_folder(client, self.model)
-        folder = self._folder
+        with contextlib.suppress(_Stopped), _alone(self._folder, cancel):
+            yield from self._download(client, cancel, taken, self._folder)
+
+    def _download(
+        self, client: Any, cancel: threading.Event, taken: int, folder: Path
+    ) -> Iterator[dict]:
+        parts = self.parts
         files = [folder / f"{i:05d}.part" for i in range(len(parts))]
         stored = [bool(p["sha256"]) and client.has_blob(f"sha256:{p['sha256']}") for p in parts]
 
@@ -334,6 +367,7 @@ class Parts:
                     except Exception as exc:
                         if "digest mismatch" in str(exc).lower():
                             files[i].unlink(missing_ok=True)  # damaged: fetch it again
+                            _drop_refused(folder, str(exc))
                         raise
                 parts[i]["sha256"], stored[i] = sha, True
                 if not spare:
@@ -353,8 +387,6 @@ class Parts:
                 elif not event.get("error"):
                     event = {"status": "writing manifest"}
                 yield event
-        except _Stopped:
-            return
         finally:
             stop.set()
             for call in calls:
