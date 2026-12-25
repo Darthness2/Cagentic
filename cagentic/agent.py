@@ -67,6 +67,7 @@ class Agent:
         # Text the user was mid-typing when a turn ended — pre-fills the next
         # prompt so an unfinished line isn't silently thrown away.
         self.pending_partial: str = ""
+        self._unconfined_said = False
 
         if on_tools_disabled is not None:
 
@@ -162,6 +163,8 @@ class Agent:
                     bar.on_delta(msg.data.get("text", ""))
                 elif msg.kind in ("context", "done"):
                     bar.on_done(self.engine.context_usage()["used"])
+                elif msg.kind == "tool_call":
+                    self._say_unconfined(msg.data.get("name", ""), rs)
                 render_event(msg, rs)
                 # POSIX Ctrl-C reaches the reader thread as \x03 rather than a
                 # signal (the reader disables ISIG), so the loop has to poll.
@@ -211,6 +214,18 @@ class Agent:
                 except Exception:
                     pass
         return rs.final_text
+
+    def _say_unconfined(self, tool: str, rs: _RenderState) -> None:
+        """Before the first command of a session, say so if nothing confines it to the folder."""
+        from . import sandbox
+        from .permissions import SHELL_TOOLS
+
+        if self._unconfined_said or tool not in SHELL_TOOLS:
+            return
+        self._unconfined_said = True
+        if note := sandbox.unconfined(self.engine.config):
+            _end_stream_line(rs)
+            ui.meta(note)
 
     def stream(self, user_input: str) -> Iterator[Message]:
         return self.engine.submit_message(user_input)

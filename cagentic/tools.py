@@ -3063,10 +3063,20 @@ TIMED_OUT_NOTE = (
 )
 
 
-def _confinement_note(note: str) -> list[str]:
+def _confinement_note(ctx: ToolContext) -> list[str]:
     # Never let a missing sandbox be silent: the user's safety expectation
-    # depends on knowing whether one is actually in place.
-    return [f"NOTE: {note}"] if note.startswith("NOT sandboxed") else []
+    # depends on knowing whether one is actually in place. Once in a chat, though: under
+    # every single result people stopped seeing it, and the model kept repeating it.
+    from . import sandbox
+
+    engine = getattr(ctx, "engine", None)
+    note = sandbox.unconfined(getattr(engine, "config", None) or {})
+    chat = getattr(engine, "session_id", "")
+    if not note or getattr(engine, "unconfined_told", None) == chat:
+        return []
+    if engine is not None:
+        engine.unconfined_told = chat
+    return [f"NOTE: {note}"]
 
 
 def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> str | None:
@@ -3094,7 +3104,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
     # A chat has a shell of its own, or one chat's `cd` moved the next one's commands.
     chat = getattr(engine, "session_id", "")
     key = f"{Path(ctx.root).resolve()}|{enabled}|{network}|{chat}"
-    argv, use_shell, note = _sandbox.wrap(
+    argv, use_shell, _note = _sandbox.wrap(
         ["/bin/sh"], False, workspace=Path(ctx.root), network=network, enabled=enabled
     )
     if use_shell or not isinstance(argv, list):
@@ -3125,7 +3135,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         [("output", output)],
         ended=ended,
         network=network,
-        notes=[*notes, *_confinement_note(note)],
+        notes=[*notes, *_confinement_note(ctx)],
     )
 
 
@@ -3152,7 +3162,7 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
             # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
             # bubblewrap) or a launch inside the Windows AppContainer.
-            proc, note = _sandbox.run(
+            proc, _note = _sandbox.run(
                 run_cmd,
                 use_shell,
                 cwd=Path(ctx.root),
@@ -3181,7 +3191,7 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         proc.returncode,
         [("stdout", proc.stdout), ("stderr", proc.stderr)],
         network=network,
-        notes=_confinement_note(note),
+        notes=_confinement_note(ctx),
     )
 
 
@@ -3215,7 +3225,8 @@ def t_bash_async(args: dict, ctx: ToolContext) -> str:
         config=getattr(getattr(ctx, "engine", None), "config", None),
         chat=getattr(getattr(ctx, "engine", None), "session_id", None) or "",
     )
-    return f"OK: started {job_id}  (task_status shows its output, task_stop ends it)"
+    started = f"OK: started {job_id}  (task_status shows its output, task_stop ends it)"
+    return "\n".join([started, *_confinement_note(ctx)])
 
 
 # ============================================================================
