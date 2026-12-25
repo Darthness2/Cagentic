@@ -259,7 +259,7 @@ def test_missing_folder_project_load_does_not_switch_session(tmp_path, monkeypat
     current_id = gw.new_chat()["id"]
     folder.rmdir()
     result = gw.load_chat(folder_id)
-    assert "cannot load chat project" in result["error"]
+    assert "folder" in result["error"] and str(folder) in result["error"]
     assert gw.session["id"] == current_id
 
 
@@ -299,35 +299,31 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
         return "**Gateway Reliability Fixes**"
 
     def fake_turn(message, **_kwargs):
+        gw.engine.messages.append({"role": "user", "content": message, "_id": message})
+        yield Message("user", {"text": message, "id": message})
         order.append("reply")
-        gw.engine.messages.extend(
-            [
-                {"role": "user", "content": message},
-                {"role": "assistant", "content": "Done."},
-            ]
-        )
+        gw.engine.messages.append({"role": "assistant", "content": "Done."})
         yield Message("assistant", {"text": "Done."})
         yield Message("done", {})
 
     monkeypatch.setattr(gw.engine.client, "short_answer", fake_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
 
-    events = []
+    titled = []
 
     def emit(kind, data):
-        events.append((kind, data))
         if kind == "chat_titled":
             order.append("titled")
+            titled.append(data["title"])
+            assert data["id"] == gw.session["id"]
             # The chat is listed, under its title, while the reply is still to come.
             listed = {c["id"]: c["title"] for c in sessions.list_all()}
-            assert listed.get(gw.session["id"]) == "Gateway Reliability Fixes"
+            assert listed.get(gw.session["id"]) == data["title"]
 
     gw.run_turn("Please improve gateway reliability", emit)
-    assert order == ["title-call", "titled", "reply"]
-    assert events[0] == (
-        "chat_titled",
-        {"id": gw.session["id"], "title": "Gateway Reliability Fixes"},
-    )
+    # Listed the moment it is sent, under its first words, and named before the reply.
+    assert order == ["titled", "title-call", "titled", "reply"]
+    assert titled == ["Please improve gateway reliability", "Gateway Reliability Fixes"]
     # Asked from the user's words alone: there is no reply yet.
     assert "Please improve gateway reliability" in title_requests[0]
     assert "assistant:" not in title_requests[0]
@@ -350,13 +346,13 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
         release_title.wait(5)
         return "Original Chat Title"
 
-    def fake_turn(message, **_kwargs):
-        replies.append(message)
-        yield Message("done", {})
+    def reply(messages=(), **_kwargs):
+        replies.append(messages[-1]["content"])
+        yield ("done", {"message": {"role": "assistant", "content": "Done."}})
 
     old_id = gw.session["id"]
     monkeypatch.setattr(gw.engine.client, "short_answer", slow_title)
-    monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
+    monkeypatch.setattr(gw.engine.client, "chat_stream_assembled", reply)
     turn = threading.Thread(target=gw.run_turn, args=("First message", lambda *_args: None))
     turn.start()
     assert title_started.wait(1)

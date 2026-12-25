@@ -2175,16 +2175,6 @@ class QueryEngine:
             self.learner.note_turn(tool_calls)
             self.maybe_learn()
 
-    def stopped_unanswered(
-        self, prompt: str, display_prompt: str | None = None, page_context: str = ""
-    ) -> None:
-        """Keep a message whose turn was stopped before the model was asked anything."""
-        if self.messages[-1].get("role") != "user":
-            shown = prompt if display_prompt is None else display_prompt
-            self.messages.append(self.user_message(prompt, shown, page_context)[0])
-        self._partial.forget()
-        self._settle(STOPPED)
-
     def _settle(self, ending: dict) -> None:
         """Leave the chat in order after a turn that did not reach its end.
 

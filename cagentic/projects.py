@@ -124,18 +124,22 @@ def list_all() -> list[dict]:
     storage.migrate_json_files("projects", projects_dir().glob("*.json"))
     out = []
     for data in storage.list_values("projects"):
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not data.get("id"):
             continue
+        # `or`, not a default: a null in one record (edited by hand, cut off by a full disk) kept
+        # the whole app from opening.
+        chats = data.get("chats") or []
+        updated_at = data.get("updated_at")
         out.append(
             {
-                "id": data.get("id", ""),
-                "name": data.get("name", "Untitled Project"),
-                "color": data.get("color", "#858585"),
-                "system_prompt": data.get("system_prompt", ""),
-                "context": data.get("context", ""),
-                "updated_at": data.get("updated_at", 0),
-                "chat_count": len(data.get("chats", [])),
-                "chats": data.get("chats", []),
+                "id": data["id"],
+                "name": data.get("name") or "Untitled Project",
+                "color": data.get("color") or "#858585",
+                "system_prompt": data.get("system_prompt") or "",
+                "context": data.get("context") or "",
+                "updated_at": updated_at if isinstance(updated_at, (int, float)) else 0,
+                "chat_count": len(chats),
+                "chats": chats,
             }
         )
     out.sort(key=lambda p: p["updated_at"], reverse=True)
@@ -146,8 +150,8 @@ def add_chat(project_id: str, chat_id: str) -> dict | None:
     proj = load(project_id)
     if proj is None:
         return None
-    if chat_id not in proj.get("chats", []):
-        proj.setdefault("chats", []).append(chat_id)
+    if chat_id not in (proj.get("chats") or []):
+        proj["chats"] = [*(proj.get("chats") or []), chat_id]
         save(proj)
     return proj
 
@@ -156,7 +160,7 @@ def remove_chat(project_id: str, chat_id: str) -> dict | None:
     proj = load(project_id)
     if proj is None:
         return None
-    if chat_id in proj.get("chats", []):
+    if chat_id in (proj.get("chats") or []):
         proj["chats"].remove(chat_id)
         save(proj)
     return proj

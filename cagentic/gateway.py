@@ -126,6 +126,12 @@ NOT_IN_CHAT = (
     "Write a new message instead."
 )
 
+# Said under a reply that is on the screen and in no file.
+NOT_SAVED = (
+    "This chat can't be saved right now, so closing Cagentic would lose it. Check that your disk "
+    "isn't full, and copy what you want to keep."
+)
+
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
 
@@ -302,6 +308,12 @@ def _name_user_messages(messages: list[dict]) -> None:
             message["_id"] = hashlib.sha256(seed).hexdigest()[:32]
 
 
+def _load(engine, messages: list[dict]) -> None:
+    """Go on from a saved chat, with a name for each of the user's messages."""
+    engine.load_messages(messages)
+    _name_user_messages(engine.messages)
+
+
 def _find_user_message(messages: list[dict], index: int, message_id: str = "") -> int | None:
     """Where the message a client means sits, or None when the chat no longer has it.
 
@@ -376,21 +388,6 @@ def _safe_upload_name(name: str) -> str:
     return base if len(base) <= 120 else base[:100].rstrip() + base[-20:]
 
 
-def _search_snippet(messages: list, needle: str, width: int = 90) -> str:
-    """A short window of text around the first match, for the search results."""
-    for m in messages:
-        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
-            continue
-        content = str(m.get("content") or "")
-        at = content.lower().find(needle)
-        if at < 0:
-            continue
-        lo = max(0, at - width // 3)
-        text = " ".join(content[lo : lo + width].split())
-        return ("…" if lo else "") + text + ("…" if lo + width < len(content) else "")
-    return ""
-
-
 def _upload_kind(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in _IMAGE_SUFFIXES:
@@ -409,15 +406,6 @@ def _as_title(text: str) -> str:
     # Asked for 3-6 words. A template that ignores "don't think" answers with the start of its
     # reasoning, unmarked: "Okay, the user is asking for the capital of France. I need t".
     return line if len(line.split()) <= 10 and len(line) <= 80 else ""
-
-
-def _exported(message: dict) -> str:
-    """What a person would call this message's text: "" for tool results and the like."""
-    if message.get("role") == "user":
-        return str(message.get("content") or "")
-    if message.get("role") == "assistant":
-        return reasoning.answer_of(str(message.get("_shown", message.get("content")) or ""))
-    return ""
 
 
 class _ReplyRecord:
@@ -842,6 +830,13 @@ class Gateway:
         # The current chat is a session record (shared store with the REPL).
         self.session = sessions.make(self._model_spec)
         self.engine.session_id = self.session["id"]
+        # The record and the engine's messages are one chat and have to change together. The list
+        # is refreshed from other threads: one of those in the middle of a switch filed the old
+        # chat's messages under the new one, and the chat was there twice.
+        self._chat_lock = threading.RLock()
+        self._saved_mark = self._chat_mark()
+        # The engine is part-way through a reply in the open chat, on some thread.
+        self._in_turn = False
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -1310,7 +1305,9 @@ class Gateway:
         normalised = self.chat_config(data)
         data["chat_config"] = normalised
         if target is None:
-            sessions.save(data)
+            sessions.save(data, touch=False)
+        else:
+            self._save_current()
         return {"ok": True, "chat_config": normalised}
 
     def _rebuild_suffix(self) -> None:
@@ -1376,17 +1373,114 @@ class Gateway:
 
     # -- chats --------------------------------------------------------------
 
-    def _save_current(self, *, allow_empty: bool = False) -> None:
-        msgs = [
+    @staticmethod
+    def _stored_messages(engine) -> list[dict]:
+        """An engine's conversation without the system prompt, which is built anew each time."""
+        return [
             m
-            for m in self.engine.messages
+            for m in engine.messages
             if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
         ]
-        if not msgs and not allow_empty:
-            return  # don't persist empty chats
-        self.session["model"] = self._model_spec
-        self.session["messages"] = msgs
-        sessions.save(self.session)
+
+    def _chat_mark(self) -> tuple[list[str], str]:
+        """What was said in the open chat, and everything else that is stored with it."""
+        messages = self._stored_messages(self.engine)
+        setup = [self.session.get(k) for k in ("title", "project_id", "project", "chat_config")]
+        rest = json.dumps([self._model_spec, *setup, messages], default=str)
+        return sessions.said(messages), rest
+
+    def _save_current(self, *, allow_empty: bool = False) -> None:
+        """Store the open chat if anything in it has changed.
+
+        Every switch and every refresh of the list comes through here. Writing it each time gave
+        an old chat today's date for being looked at, brought back one that had been deleted in
+        the terminal, and put this copy over what the terminal had added.
+
+        During a turn the engine is in the middle of that list of messages, so what somebody else
+        added to the chat has to wait until the turn is over.
+        """
+        with self._chat_lock:
+            messages = self._stored_messages(self.engine)
+            if not messages and not allow_empty:
+                return  # don't persist empty chats
+            mark = self._chat_mark()
+            if mark == self._saved_mark or (self._in_turn and sessions.newer(self.session)):
+                return
+            self.session["model"] = self._model_spec
+            self.session["messages"] = messages
+            sessions.save(self.session, touch=mark[0] != self._saved_mark[0])
+            if self.session["messages"] is not messages:
+                _load(self.engine, self.session["messages"])  # somebody else added to it
+            self._saved_mark = self._chat_mark()
+
+    def _save_actor(self, actor: dict, *, mid_turn: bool = False) -> None:
+        """_save_current for a chat that is answered without being the open one."""
+        session, engine = actor["session"], actor["engine"]
+        if mid_turn and sessions.newer(session):
+            return
+        session["model"] = actor["model_spec"]
+        session["messages"] = messages = self._stored_messages(engine)
+        sessions.save(session)
+        if session["messages"] is not messages:
+            _load(engine, session["messages"])
+
+    def _save_step(self) -> None:
+        """Store the open chat in the middle of a turn.
+
+        A turn can run for many minutes, and what the app is closed or killed in the middle of was
+        only stored at its end: the question and all the work so far were gone. A step begins with
+        every message complete and every tool call answered."""
+        try:
+            self._save_current()
+        except Exception:
+            _log.warning("failed to save chat during a turn", exc_info=True)
+
+    def _save_after_turn(self, save: Callable[[], None], emit) -> None:
+        """Store a chat at the end of a turn. A reply that can't be kept (a full disk) is on the
+        screen all the same, so the person has to hear that it will be gone when it is closed."""
+        try:
+            save()
+        except Exception:
+            _log.warning("failed to save chat after turn", exc_info=True)
+            try:
+                emit("warn", {"text": NOT_SAVED})
+            except _ClientGone:
+                pass
+
+    def _catch_up(self) -> None:
+        """Take in what the terminal or another window has done to the open chat since."""
+        with self._chat_lock:
+            try:
+                newer = sessions.newer(self.session)
+                if newer is None:
+                    return
+                if self._chat_mark() != self._saved_mark:
+                    self._save_current()  # joins the two
+                    return
+            except Exception:
+                # A turn starts with this, holding the lock that every later message needs.
+                _log.warning("could not read the open chat again", exc_info=True)
+                return
+            self.session = newer
+            _load(self.engine, newer["messages"])
+            try:
+                self._activate_session_project()
+            except WorkspaceError:
+                _log.warning("the open chat's folder is gone", exc_info=True)
+            self._saved_mark = self._chat_mark()
+
+    def _flush(self) -> None:
+        """Bring the store and the open chat together before something reads the store.
+
+        Not during a turn: that one saves its own steps, and may be halfway through one."""
+        if self._turn_lock.locked():
+            return
+        try:
+            self._catch_up()
+            self._save_current()
+        except Exception:
+            # The list has to come up all the same; the app doesn't open without it.
+            _log.warning("could not save the open chat", exc_info=True)
 
     def _detach_current_session(self) -> None:
         """Drop the loaded chat without persisting it.
@@ -1495,7 +1589,7 @@ class Gateway:
         return bool(self._at_work(spec))
 
     def list_chats(self) -> list[dict]:
-        self._save_current()
+        self._flush()
         out = []
         for s in sessions.list_all():
             out.append(
@@ -1618,17 +1712,15 @@ class Gateway:
         except Exception:
             _log.warning("chat search failed", exc_info=True)
             return {"query": query, "results": []}
-        needle = query.lower()
         results = []
         for data in found:
-            if not isinstance(data, dict) or not data.get("id"):
-                continue
+            around = sessions.snippets(data["messages"], query)
             results.append(
                 {
-                    "id": data.get("id"),
-                    "title": data.get("title") or "Untitled",
+                    "id": data["id"],
+                    "title": data["title"] if data["title"] != "untitled" else "New chat",
                     "project_id": data.get("project_id"),
-                    "snippet": _search_snippet(data.get("messages") or [], needle),
+                    "snippet": around[0][1] if around else "",
                 }
             )
         return {"query": query, "results": results}
@@ -1763,12 +1855,14 @@ class Gateway:
         self._save_current()
         if project is not None:
             project = self.validate_project(project)
-        self.session = sessions.make(self._model_spec, project=project)
-        self.engine.project_system_prompt = ""
-        self.engine.project_context = ""
-        self.engine.reset()
-        self.engine.session_id = self.session["id"]
-        self._activate_session_project()
+        with self._chat_lock:
+            self.session = sessions.make(self._model_spec, project=project)
+            self.engine.project_system_prompt = ""
+            self.engine.project_context = ""
+            self.engine.reset()
+            self.engine.session_id = self.session["id"]
+            self._activate_session_project()
+            self._saved_mark = self._chat_mark()
         if project is not None:
             sessions.save(self.session)
         return self.current_chat()
@@ -1809,31 +1903,71 @@ class Gateway:
         workspace = self._default_workspace
         repository = None
         boundary = None
-        context_parts = []
-        pid = self.session.get("project_id")
-        if pid:
-            local_project = projects.load(pid)
-            if local_project and local_project.get("context"):
-                context_parts.append(local_project["context"])
         if project and project.get("kind") == "gatewayFolder":
             workspace = self.workspace_policy.validate(project.get("value"))
             boundary = workspace
-            context_parts.append(
-                f"Pinned gateway folder project: {workspace}. Use it as the working directory."
-            )
         elif project and project.get("kind") == "repository":
             repository = project.get("value")
-            context_parts.append(
-                f"Pinned GitHub repository project: {repository}. Use it as the default repository for GitHub operations."
-            )
         self.agent.state.update(
             workspace=workspace,
             default_repository=repository,
             workspace_boundary=boundary,
             worktree_stack=[],
         )
-        self.engine.project_context = "\n\n".join(context_parts)
-        self.engine.refresh_system_prompt()
+        self._apply_project_text(self.engine, self.session)
+
+    @staticmethod
+    def _apply_project_text(engine, session: dict) -> None:
+        """Give the engine that answers in this chat its project's instructions and background.
+
+        Every way in and out of a project goes through here. A chat answered from a phone had
+        neither, and a deleted project's instructions went on being sent until another chat was
+        opened."""
+        project = projects.load(session.get("project_id") or "") or {}
+        context = [project.get("context") or ""]
+        pinned = session.get("project") or {}
+        if pinned.get("kind") == "gatewayFolder":
+            context.append(
+                f"Pinned gateway folder project: {pinned.get('value')}. Use it as the working "
+                "directory."
+            )
+        elif pinned.get("kind") == "repository":
+            context.append(
+                f"Pinned GitHub repository project: {pinned.get('value')}. Use it as the default "
+                "repository for GitHub operations."
+            )
+        engine.project_system_prompt = project.get("system_prompt") or ""
+        engine.project_context = "\n\n".join(text for text in context if text)
+        engine.refresh_system_prompt()
+
+    def open_shown_chat(self, chat_id: str, empty: bool = False) -> str:
+        """Open the chat a window is showing, before that window does something in it.
+
+        Every window of the app works on one open chat: the desktop app, a browser tab, the side
+        panel in Chrome. What was typed in one went into whatever another had opened last, and
+        Regenerate there deleted messages from it. `empty` means the window shows a new chat,
+        which is in no file yet. Returns why it can't be opened, or "".
+        """
+        if not chat_id or chat_id == self.session.get("id"):
+            return ""
+        if not self._turn_lock.acquire(blocking=False):
+            return "Cagentic is still writing a reply in another window."
+        try:
+            if empty and sessions.load(chat_id) is None:
+                self._new_chat_unlocked()
+                if re.fullmatch(r"[0-9a-f]{12}", chat_id):  # the window goes on under its own id
+                    self.session["id"] = self.engine.session_id = chat_id
+                    for project in projects.list_all():
+                        if chat_id in project["chats"]:
+                            self.session["project_id"] = project["id"]
+                    self._apply_project_text(self.engine, self.session)
+                return ""
+            error = self._load_chat_unlocked(chat_id).get("error")
+            if error and sessions.load(chat_id) is None:
+                return "This chat was deleted in another window."
+            return error or ""
+        finally:
+            self._turn_lock.release()
 
     def load_chat(self, chat_id: str) -> dict:
         locked = self._interrupt_turn()
@@ -1852,33 +1986,28 @@ class Gateway:
                 return {"error": _CHAT_BUSY}
         data = sessions.load(chat_id)
         if not data:
-            return {"error": "It isn't there any more. Was it deleted in another window?"}
+            return {"error": "It has been deleted."}
         if data.get("project") is not None:
             try:
                 data["project"] = self.validate_project(data["project"])
             except WorkspaceError as exc:
-                return {"error": f"cannot load chat project: {exc}"}
+                folder = (data["project"] or {}).get("value")
+                return {
+                    "error": f"Its folder can't be used: {folder} ({exc}). Put the folder back, "
+                    "then open the chat again."
+                }
         chat_model = self._model_for_chat(data.get("model") or "")
         model_error = self._activate_model(chat_model) if chat_model else None
         if model_error:
-            return {"error": f"cannot load chat model: {model_error}"}
-        self.session = data
-        self.engine.load_messages(data.get("messages", []))
-        self.engine.session_id = self.session["id"]
-        # Apply project config if chat belongs to a project
-        pid = data.get("project_id", "")
-        if pid:
-            proj = projects.load(pid)
-            if proj:
-                self.engine.project_system_prompt = proj.get("system_prompt", "")
-                self.engine.project_context = proj.get("context", "")
-            else:
-                self.engine.project_system_prompt = ""
-                self.engine.project_context = ""
-        else:
-            self.engine.project_system_prompt = ""
-            self.engine.project_context = ""
-        self._activate_session_project()
+            # Its provider has no key any more. The selected model stays, as for a chat whose model
+            # was deleted: refusing here locked every chat ever made with that provider.
+            _log.warning("chat %s opens with the selected model: %s", chat_id, model_error)
+        with self._chat_lock:
+            self.session = data
+            _load(self.engine, data.get("messages", []))
+            self.engine.session_id = self.session["id"]
+            self._activate_session_project()
+            self._saved_mark = self._chat_mark()
         return self.current_chat()
 
     def delete_chat(self, chat_id: str) -> dict:
@@ -1891,7 +2020,15 @@ class Gateway:
                 if actor is not None and actor["lock"].locked():
                     return {"error": _CHAT_BUSY}
                 self._actors.pop(chat_id, None)
-            sessions.delete(chat_id)
+            try:
+                sessions.delete(chat_id)
+            except OSError:
+                # Windows won't delete a file another program has open, a backup for instance.
+                _log.warning("could not delete chat %s", chat_id, exc_info=True)
+                return {
+                    "error": "The chat could not be deleted: another program is using its file. "
+                    "Try again in a moment."
+                }
             # Remove from any project
             for proj in projects.list_all():
                 if chat_id in proj.get("chats", []):
@@ -1914,10 +2051,7 @@ class Gateway:
             self._turn_lock.release()
 
     @staticmethod
-    def _needs_autotitle(session: dict, messages: list[dict]) -> bool:
-        """Return True only before the first authored turn in an unnamed chat."""
-        if session.get("title") not in (None, "", "untitled", "New chat"):
-            return False
+    def _is_first_message(messages: list[dict]) -> bool:
         return not any(m.get("role") == "user" for m in messages)
 
     def _generate_chat_title(
@@ -1956,7 +2090,7 @@ class Gateway:
                 session["title"] = latest_title
                 return latest_title
             latest["title"] = title
-            sessions.save(latest)
+            sessions.save(latest, touch=False)
         else:
             sessions.save({**session, "title": title})
         session["title"] = title
@@ -1970,7 +2104,8 @@ class Gateway:
         convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
         prompt = (
             "Give this conversation a short title: 3-6 plain words, no "
-            "quotes, no trailing punctuation. Reply with the title only.\n\n" + convo
+            "quotes, no trailing punctuation. Reply with the title only, in "
+            "the same language as the conversation.\n\n" + convo
         )
         try:
             # A new chat is named before its first reply starts, so this call is time the user
@@ -1986,19 +2121,33 @@ class Gateway:
                 _log.warning("autotitle: model call failed, falling back", exc_info=True)
             return ""
 
-    def _title_before_reply(self, engine, session: dict, message: str, emit, call) -> bool:
-        """Name a new chat and put it in the sidebar before its first reply.
+    def _name_chat(self, engine, session: dict, message: str, emit, call, save) -> None:
+        """Put a new chat in the sidebar and name it, before its first reply.
 
         Mete's call (Dec 21): the title used to be written after the reply, and
         before the stream ended, so on a large local model a finished reply kept
         Stop up for minutes. Now it comes first, from the user's message alone.
         Not every client's request can be hung up on, so it runs on its own thread while
         this waits for Stop: New chat still answers at once.
-        Returns False when the turn was stopped while waiting.
+
+        The chat is listed before that call, under its first words. The call takes as long as the
+        model takes to load, and leaving the chat in that time, or closing the app, lost the
+        message for good: it was in no list, in no file and no longer in the box.
         """
+        first = [{"role": "user", "content": message}]
+        named = session.get("title") not in (None, "", "untitled", "New chat")
+        words = session["title"] = session["title"] if named else sessions.derive_title(first)
+
+        def listed() -> None:
+            save()
+            about = {k: session.get(k) for k in ("id", "title", "project_id")}
+            emit("chat_titled", about)
+
+        listed()
+        if named:
+            return  # with "/new My title"
         result: dict[str, str] = {}
         client, model = engine.client, engine.model
-        first = [{"role": "user", "content": message}]
 
         def work() -> None:
             with hang_up.on(call):
@@ -2008,17 +2157,20 @@ class Gateway:
         worker.start()
         while worker.is_alive():
             if call.ended:
-                return False
+                return
             worker.join(0.1)
-        if call.ended:
-            return False
-        title = result.get("title") or sessions.derive_title(first)
-        session["title"] = title
-        # Saved with the user's message so the sidebar lists it; the save after
-        # the turn replaces this copy with the whole conversation.
-        sessions.save({**session, "messages": list(session.get("messages") or []) or first})
-        emit("chat_titled", {"id": session.get("id"), "title": title})
-        return True
+        if not call.ended and result.get("title") and not self._named_by_hand(session, words):
+            session["title"] = result["title"]
+            listed()
+
+    @staticmethod
+    def _named_by_hand(session: dict, given: str) -> bool:
+        """Whether the person has named this chat since it was called *given*, here or elsewhere.
+        That name is never replaced by one a model thought of."""
+        elsewhere = sessions.newer(session)
+        if elsewhere is not None and elsewhere["title"] != given:
+            session["title"] = elsewhere["title"]
+        return session["title"] != given
 
     def autotitle_chat(self) -> dict:
         """Ask the active model for a short title for the current chat."""
@@ -2034,7 +2186,7 @@ class Gateway:
             data = sessions.load(chat_id)
             if data:
                 data["title"] = title or "New chat"
-                sessions.save(data)
+                sessions.save(data, touch=False)
         return {"chats": self.list_chats()}
 
     # -- projects ------------------------------------------------------------
@@ -2048,6 +2200,7 @@ class Gateway:
 
     def delete_project(self, project_id: str) -> dict:
         projects.delete(project_id)
+        self._apply_project_text(self.engine, self.session)
         return {"projects": self.list_projects()}
 
     def rename_project(self, project_id: str, name: str) -> dict:
@@ -2069,17 +2222,14 @@ class Gateway:
         data = sessions.load(chat_id)
         if data:
             data["project_id"] = project_id
-            sessions.save(data)
+            sessions.save(data, touch=False)
         # If this is the current chat, apply project config
         if self.session.get("id") == chat_id:
             # The open chat lives in memory, and every list/switch flushes that
             # copy back to disk (`_save_current`) — so without this the write
             # above was overwritten at once and filing the open chat did nothing.
             self.session["project_id"] = project_id
-            if proj:
-                self.engine.project_system_prompt = proj.get("system_prompt", "")
-                self.engine.project_context = proj.get("context", "")
-            self.engine.refresh_system_prompt()
+            self._apply_project_text(self.engine, self.session)
         return {
             "project": proj,
             "projects": self.list_projects(),
@@ -2091,16 +2241,14 @@ class Gateway:
         data = sessions.load(chat_id)
         if data and data.get("project_id") == project_id:
             data["project_id"] = ""
-            sessions.save(data)
+            sessions.save(data, touch=False)
         # If this is the current chat, clear project config
         if self.session.get("id") == chat_id:
             # Same in-memory copy as in add_chat_to_project: clear it too, or
             # the next flush files the chat straight back.
             if self.session.get("project_id") == project_id:
                 self.session["project_id"] = ""
-            self.engine.project_system_prompt = ""
-            self.engine.project_context = ""
-            self.engine.refresh_system_prompt()
+            self._apply_project_text(self.engine, self.session)
         return {
             "project": proj,
             "projects": self.list_projects(),
@@ -2109,11 +2257,9 @@ class Gateway:
 
     def update_project_config(self, project_id: str, system_prompt: str, context: str) -> dict:
         proj = projects.update_config(project_id, system_prompt, context)
-        # If the current chat belongs to this project, refresh the system prompt
-        if self.session.get("project_id") == project_id:
-            self.engine.project_system_prompt = system_prompt
-            self.engine.project_context = context
-            self.engine.refresh_system_prompt()
+        if proj is None:
+            return {"error": "That project no longer exists."}
+        self._apply_project_text(self.engine, self.session)
         return {"project": proj, "projects": self.list_projects()}
 
     # -- personal OS --------------------------------------------------------
@@ -3368,8 +3514,12 @@ class Gateway:
             removed = 0
             for entry in sessions.list_all():
                 chat_id = entry["id"]
-                if sessions.delete(chat_id):
-                    removed += 1
+                try:
+                    removed += sessions.delete(chat_id)
+                except OSError:
+                    # In use by another program (Windows). The rest can still go.
+                    _log.warning("could not delete chat %s", chat_id, exc_info=True)
+                    continue
                 for proj in projects.list_all():
                     if chat_id in proj.get("chats", []):
                         projects.remove_chat(proj["id"], chat_id)
@@ -3384,8 +3534,12 @@ class Gateway:
             self._turn_lock.release()
 
     def export_chats(self) -> dict:
-        """Every saved chat as one JSON document, for the settings page's export."""
-        self._save_current()
+        """Every saved chat as one JSON document, for the settings page's export.
+
+        As the page shows them. The export held what the model was sent instead: the whole text
+        of every attached file inside the person's messages, and the app's own notes to it.
+        """
+        self._flush()
         chats = []
         for entry in sessions.list_all():
             session = sessions.load(entry["id"])
@@ -3400,9 +3554,9 @@ class Gateway:
                     "updated_at": session.get("updated_at"),
                     "project": session.get("project"),
                     "messages": [
-                        {"role": m["role"], "content": text}
-                        for m in session.get("messages") or []
-                        if (text := _exported(m))
+                        {"role": m["role"], "content": m["content"]}
+                        for m in self.render_messages(session["messages"])
+                        if m["content"]
                     ],
                 }
             )
@@ -3428,7 +3582,7 @@ class Gateway:
         from . import notes as _notes
         from . import storage as _storage
 
-        self._save_current()
+        self._flush()
 
         def scrub(value):
             if isinstance(value, dict):
@@ -3625,12 +3779,14 @@ class Gateway:
     def _begin_reply(self, emit: Any) -> None:
         with self._model_lock:
             self._active_emit = emit
+            self._in_turn = True
             self._use_chosen_model()
         self._thread_context.emit = emit
 
     def _end_reply(self) -> str:
         """Returns the model that wrote it if another one has been chosen meanwhile."""
         with self._model_lock:
+            self._in_turn = False
             self._active_emit = None
             self._thread_context.emit = None
             return self._use_chosen_model()
@@ -3980,6 +4136,7 @@ class Gateway:
         if not prelocked and not self._interrupt_turn():
             emit("error", {"text": STILL_WORKING, "refused": True})
             return
+        self._catch_up()
         target = _find_user_message(self.engine.messages, index, message_id)
         if target is None:
             self._turn_lock.release()
@@ -4042,6 +4199,7 @@ class Gateway:
         if not locked:
             return {"error": STILL_WORKING}
         try:
+            self._catch_up()
             target = _find_user_message(self.engine.messages, index, message_id)
             if target is None:
                 return {"error": "This message is no longer in the saved chat."}
@@ -4058,6 +4216,7 @@ class Gateway:
         if not prelocked and not self._turn_lock.acquire(blocking=False):
             emit("error", {"text": STILL_WORKING, "refused": True})
             return
+        self._catch_up()
         page = self._consume_pending_context(message).removesuffix(message).strip()
         self._run_on_main(message, emit, panels, page)
 
@@ -4076,15 +4235,14 @@ class Gateway:
         """
         self._begin_reply(emit)
         try:
-            self._answer(self.engine, self.session, message, emit, panels, page)
+            # An edit is stored when it is done: until then the chat as it was is the one to keep.
+            save = (lambda: None) if replaces else self._save_step
+            self._answer(self.engine, self.session, message, emit, save, panels, page)
         finally:
             wrote_it = self._end_reply()
             if replaces:
                 self._settle_edit(*replaces)
-            try:
-                self._save_current()
-            except Exception:
-                _log.warning("failed to save chat after turn", exc_info=True)
+            self._save_after_turn(self._save_current, emit)
             self._turn_lock.release()
             if wrote_it:
                 self._hand_over_memory(wrote_it)
@@ -4095,13 +4253,15 @@ class Gateway:
         session: dict,
         message: str,
         emit,
+        save: Callable[[], None],
         panels: bool | None = None,
         page: str = "",
     ) -> None:
         """One message and its reply, the same whichever way it was sent.
 
         *page* is the text of the web pages added to the message. However this ends, the engine
-        leaves the message and what was written of the reply in the chat.
+        leaves the message and what was written of the reply in the chat. *save* stores the chat
+        as it stands: when the message is in it, and before each step of the reply.
         """
         # Going on from this version is the choice between the two (see _settle_edit).
         for earlier in engine.messages:
@@ -4112,20 +4272,21 @@ class Gateway:
                 if engine is self.engine:
                     # Refresh the user's live goals/calendar context before every turn.
                     self._rebuild_suffix()
-                nameless = self._needs_autotitle(session, engine.messages)
+                is_first = self._is_first_message(engine.messages)
                 # Inside the turn lock, so the chat's own profile and approval mode apply to this
                 # turn and are put back before anything else uses the shared engine.
                 with self._chat_settings_applied(session, engine, engine.state, panels=panels):
-                    if nameless and not self._title_before_reply(
-                        engine, session, message, emit, call
-                    ):
-                        engine.stopped_unanswered(message, page_context=page)
-                        return
                     for ev in engine.submit_message(
                         message, display_prompt=message, page_context=page
                     ):
                         record.note(ev.kind, ev.data)
+                        # With "user" the message has joined the chat, unless a hook refused it.
+                        asked = ev.kind == "user" and "id" in ev.data
+                        if ev.kind == "context" or (asked and not is_first):
+                            save()
                         emit(ev.kind, ev.data)
+                        if asked and is_first:
+                            self._name_chat(engine, session, message, emit, call, save)
             except _ClientGone:
                 raise
             except Exception as e:
@@ -4175,14 +4336,11 @@ class Gateway:
                 active_model_spec=model_spec,
             )
             project = data.get("project")
-            context = ""
             if project and project.get("kind") == "gatewayFolder":
                 folder = self.workspace_policy.validate(project.get("value"))
                 state.update(workspace=folder, workspace_boundary=folder)
-                context = f"Pinned gateway folder project: {folder}."
             elif project and project.get("kind") == "repository":
                 state.update(default_repository=project.get("value"))
-                context = f"Pinned GitHub repository project: {project.get('value')}."
             engine = QueryEngine(
                 client=client,
                 state=state,
@@ -4195,8 +4353,7 @@ class Gateway:
             engine.executor.widget_action = self.engine.executor.widget_action
             engine.executor.ask_user = self.ask_user
             engine.system_suffix = self._composed_suffix(engine=engine)
-            engine.project_context = context
-            engine.load_messages(data.get("messages", []))
+            _load(engine, data.get("messages", []))
             engine.session_id = session_id
             actor = {
                 "lock": threading.Lock(),
@@ -4224,28 +4381,40 @@ class Gateway:
     def run_session_turn(
         self, session_id: str, message: str, emit, panels: bool | None = None
     ) -> None:
-        actor = self._session_actor(session_id)
+        try:
+            actor = self._session_actor(session_id)
+        except WorkspaceError as exc:
+            emit("error", {"text": f"This chat's folder can't be used: {exc}.", "refused": True})
+            return
         if actor is None or not actor["lock"].acquire(blocking=False):
             emit("error", {"text": "session is busy or unavailable", "refused": True})
             return
         engine = actor["engine"]
+        newer = sessions.newer(actor["session"])
+        if newer is not None:
+            # Said in the window or the terminal since this copy was made. Going on without it
+            # answered from an old conversation and then saved that one over the new messages.
+            actor["session"] = newer
+            _load(engine, newer["messages"])
         data = actor["session"]
         self._thread_context.emit = emit
         self._thread_context.engine = engine
+
+        def save_step() -> None:
+            try:
+                self._save_actor(actor, mid_turn=True)
+            except Exception:
+                _log.warning("failed to save chat during a turn", exc_info=True)
+
         try:
+            self._apply_project_text(engine, data)  # it may have been filed or changed since
             # A saved-session actor has its own engine and state, so its chat's profile and mode
             # apply here without touching the primary engine at all.
-            self._answer(engine, data, message, emit, panels)
+            self._answer(engine, data, message, emit, save_step, panels)
         finally:
             self._thread_context.emit = None
             self._thread_context.engine = None
-            data["model"] = actor["model_spec"]
-            data["messages"] = [
-                item
-                for item in engine.messages
-                if item.get("role") != "system" or SUMMARY_MARKER in str(item.get("content") or "")
-            ]
-            sessions.save(data)
+            self._save_after_turn(lambda: self._save_actor(actor), emit)
             actor["lock"].release()
 
     # -- slash command handler for web UI -----------------------------------
@@ -4997,6 +5166,8 @@ class _Handler(BaseHTTPRequestHandler):
             message = str(b.get("message") or b.get("prompt") or "").strip()
             prelocked = False
             session_id = str(b.get("id") or "")
+            if self._refuse_other_chat(b):
+                return
             if b.get("client") == "collama":
                 if session_id and session_id != gw.session.get("id"):
                     result, status = gw.validate_session_turn(session_id, b.get("project"))
@@ -5042,6 +5213,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chat/edit":
             b = self._body()
+            if self._refuse_other_chat(b):
+                return
             message_id = str(b.get("id") or "")
             # The turn first: an edit that was stopped puts the old message back as it ends.
             if not gw._interrupt_turn():
@@ -5057,7 +5230,10 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/chat/swap":
-            self._json(gw.swap_version(str(self._body().get("id") or "")))
+            b = self._body()
+            if self._refuse_other_chat(b):
+                return
+            self._json(gw.swap_version(str(b.get("id") or "")))
             return
         if path == "/api/chat/delete-msg":
             b = self._body()
@@ -5294,6 +5470,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/cmd":
             b = self._body()
+            if self._refuse_other_chat(b):
+                return
             self._json(
                 gw.handle_cmd(
                     str(b.get("cmd", "")),
@@ -5311,6 +5489,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
         else:
             self._json({"error": "This was no longer waiting for an answer."}, status=409)
+
+    def _refuse_other_chat(self, body: dict) -> bool:
+        """Open the chat the window shows (see `open_shown_chat`). When that isn't possible the
+        request is answered here, and nothing is done in another chat instead."""
+        error = self._gw().open_shown_chat(str(body.get("chat") or ""), bool(body.get("empty")))
+        if error:
+            self._json({"error": error}, status=409)
+        return bool(error)
 
     def _begin_sse(self):
         """Set up SSE response headers and return an emit callback."""

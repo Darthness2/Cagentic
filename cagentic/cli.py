@@ -677,13 +677,32 @@ def _activate_model(agent: Agent, cfg: dict, model_spec: str) -> None:
 
 
 def _autosave(session: dict, agent: Agent) -> None:
-    session["model"] = agent.state.active_model_spec or agent.model
-    session["messages"] = [
+    messages = [
         m
         for m in agent.messages
         if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
     ]
-    sessions.save(session)
+    # A new name, or leaving a chat that was only read, doesn't make it today's.
+    talked = messages != session.get("messages")
+    session["model"] = agent.state.active_model_spec or agent.model
+    session["messages"] = messages
+    sessions.save(session, touch=talked)
+    if session["messages"] is not messages:
+        agent.load_messages(session["messages"])  # the app had added to this chat
+
+
+def _catch_up(session: dict, agent: Agent) -> None:
+    """Take in what was said in this chat in the app since the last turn here.
+
+    Both can have one chat open. Without this the model answered an older conversation, as if
+    the messages written in the app had never been."""
+    newer = None if agent.state.dry_run else sessions.newer(session)
+    if newer is None:
+        return
+    session.clear()
+    session.update(newer)
+    agent.load_messages(newer["messages"])
+    ui.meta("this chat was continued in the app; what was said there is included")
 
 
 def _print_sessions(active_id: str | None = None) -> list[dict]:
@@ -1008,6 +1027,7 @@ def repl(
                     line = rendered
                     # Fall through to the normal turn path below.
                     if not (line.startswith("/") and line.split(maxsplit=1)[0].lower() == "/retry"):
+                        _catch_up(session, agent)
                         retry_messages = _retry_snapshot(agent)
                     last_user_input = line
                     try:
@@ -2194,10 +2214,13 @@ def repl(
                 if session_target["id"] == session.get("id"):
                     ui.warn("can't delete the active session — use /new first")
                     continue
-                if sessions.delete(session_target["id"]):
-                    ui.info(f"deleted {session_target['id']}")
-                else:
-                    ui.warn("delete failed")
+                try:
+                    if sessions.delete(session_target["id"]):
+                        ui.info(f"deleted {session_target['id']}")
+                    else:
+                        ui.warn("delete failed")
+                except OSError as exc:
+                    ui.error(f"could not delete {session_target['id']}: {exc}")
                 continue
             if cmd == "accept":
                 on = command_utils.switch_value(arg1, agent.state.approval_mode == "accept_edits")
@@ -2298,6 +2321,7 @@ def repl(
                 continue
 
         if not (line.startswith("/") and line.split(maxsplit=1)[0].lower() == "/retry"):
+            _catch_up(session, agent)
             retry_messages = _retry_snapshot(agent)
         last_user_input = line
         try:
