@@ -729,6 +729,30 @@ def test_one_model_under_two_names_is_one_row() -> None:
     assert [(g["downloads"], len(g["variants"])) for g in grouped] == [(9, 3), (5, 0)]
 
 
+def test_a_known_packagers_build_stands_for_the_others() -> None:
+    # A stranger's was at the front, because it had been downloaded a little more.
+    grouped = model_hub.group_repos(
+        [
+            _repo("ljingjing/deepseek-v4-gguf", 334, "deepseek-ai/DeepSeek-V4-Flash"),
+            _repo("unsloth/DeepSeek-V4-Flash-GGUF", 310, "deepseek-ai/DeepSeek-V4-Flash"),
+        ]
+    )
+    assert [g["id"] for g in grouped] == ["unsloth/DeepSeek-V4-Flash-GGUF"]
+
+
+def test_a_model_called_after_who_trained_it_is_one_of_its_own() -> None:
+    grouped = model_hub.group_repos(
+        [
+            _repo("bartowski/Llama-3.1-8B-GGUF", 9, "meta-llama/Llama-3.1-8B"),
+            _repo("sam-llm-dev/Llama-3.1-8B-SAM-GGUF", 8, "meta-llama/Llama-3.1-8B"),
+            # Files that go with it and how the original was kept don't make another model.
+            _repo("magnitudedev/Llama-3.1-8B-GGUF", 7, "RadixArk/Llama-3.1-8B-Dflash2"),
+            _repo("lmstudio-community/Llama-3.1-8B-GGUF", 6, "meta-llama/Llama-3.1-8B-INT4"),
+        ]
+    )
+    assert [(g["downloads"], len(g["variants"])) for g in grouped] == [(9, 2), (8, 0)]
+
+
 def test_a_build_nobody_can_download_does_not_stand_for_the_others() -> None:
     # A gated repository is refused to Ollama, which has no account there.
     grouped = model_hub.group_repos(
@@ -790,10 +814,10 @@ def test_the_gateway_reports_the_machine_and_its_picks(gw) -> None:
 def test_search_results_arrive_grouped(gw, monkeypatch) -> None:
     monkeypatch.setattr(
         model_hub,
-        "search_hf",
-        lambda query, sort, limit=100: [
-            _repo("a/Phi-4-GGUF", 9, "microsoft/phi-4"),
-            _repo("b/phi-4-GGUF", 3, "microsoft/phi-4"),
+        "_hf_get",
+        lambda path, params=None: [
+            {"id": name, "downloads": n, "tags": ["base_model:quantized:microsoft/phi-4"]}
+            for name, n in (("a/Phi-4-GGUF", 9), ("b/phi-4-GGUF", 3))
         ],
     )
     results = gw.hub_search("phi", "trending")["results"]

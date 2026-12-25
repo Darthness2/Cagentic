@@ -8,6 +8,7 @@ under test.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -667,12 +668,14 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
             "name": "Qwen-GGUF",
             "downloads": 12,
             "likes": 3,
+            "created": "",
             "updated": "",
             "pipeline": "image-text-to-text",
             "gated": False,
             "params": 7_600_000_000,
             "architecture": "",
             "context_length": 32768,
+            "completes": False,
             "vision": True,
             "cannot_chat": "",
         }
@@ -691,7 +694,7 @@ def _found(repo, *files, purpose="", tags=(), context=0, downloads=0, **gguf):
     }
 
 
-def _hub(monkeypatch, *repos, asked=None):
+def _hugging_face(monkeypatch, *repos, asked=None):
     """Hugging Face with these repositories, which answers as it did in December 2026.
 
     Every word that is asked for has to be somewhere in the name, whatever stands between them; a
@@ -712,7 +715,7 @@ def _hub(monkeypatch, *repos, asked=None):
         found = [
             repo
             for repo in repos
-            if all(need in repo["tags"] for need in needs)
+            if all(need in repo["tags"] or need == repo["pipeline_tag"] for need in needs)
             and all(word in repo["id"].lower() for word in words)
         ]
         by = ask["sort"] if ask["sort"] != "trendingScore" else "trend"
@@ -742,6 +745,9 @@ CANNOT_CHAT = [
     (_found("a/Qwen3-TTS-GGUF", "t-Q8_0.gguf", architecture="qwen3tts", context=9), "speech"),
     (_found("a/Z3", "z.gguf", purpose="any-to-any", tags=["text-to-speech"], context=9), "speech"),
     (_found("a/YuE2-GGUF", "y-Q8_0.gguf", architecture="mert2", tags=["music"]), "sound"),
+    # These two are written down like language models.
+    (_found("a/MiniMax-Music3-GGUF", "m-Q8_0.gguf", architecture="qwen3", context=9), "sound"),
+    (_found("a/ACE-Step", "step-Q8_0.gguf", architecture="acestep-lm", context=9), "sound"),
     (_found("a/Qwen-Image-GGUF", "i-Q4_K_M.gguf", purpose="text-to-image"), "pictures"),
     (_found("a/MiniMax-H3-GGUF", "h-Q4_K_M.gguf", purpose="image-text-to-video"), "pictures"),
     (_found("a/FLUX.1-schnell-gguf", "flux1-q4_0.gguf", tags=["stable-diffusion.cpp"]), "pictures"),
@@ -761,6 +767,28 @@ CANNOT_CHAT = [
         "part",
     ),
     (_found("a/X-loom", purpose="text-generation"), "no GGUF"),
+    # What guesses the next words for a larger model has that one's name, and its template.
+    (
+        _found(
+            "a/gemma-4-12B-it-qat-MTP-GGUF",
+            *("gemma-4-12B-it-qat-MTP-Q4_0.gguf", "gemma-4-12B-it-qat-MTP-Q8_0.gguf"),
+            tags=["conversational"],
+            architecture="gemma4-assistant",
+            context=9,
+        ),
+        "part",
+    ),
+    # An adapter that somebody uploaded as the model.
+    (
+        _found(
+            "a/llama-3-8b-bot",
+            "llama-3-8b-bot-F16.gguf",
+            architecture="llama",
+            total=4e7,
+            bos_token="<s>",
+        ),
+        "too small",
+    ),
 ]
 
 
@@ -777,11 +805,163 @@ def test_only_models_to_chat_with_are_found(monkeypatch):
 
 @pytest.mark.parametrize(("repo", "why"), CANNOT_CHAT)
 def test_a_model_that_cannot_chat_is_found_by_its_full_name_and_says_so(monkeypatch, repo, why):
-    _hub(monkeypatch, repo)
+    _hugging_face(monkeypatch, repo)
     (found,) = model_hub.find(repo["id"].upper())["results"]
     assert why in found["cannot_chat"]
     by_name = model_hub.find(repo["id"].partition("/")[2])
     assert by_name == {"results": [], "left_out": 1}
+
+
+def _build(repo, thousands, of="", born="2026-06", talks=True, **more):
+    """A repository with a build of *of*, downloaded so many thousand times in a month."""
+    tags = [f"base_model:quantized:{of}"] if of else []
+    return {
+        **_found(
+            repo,
+            f"{repo.partition('/')[2].removesuffix('-GGUF')}-Q4_K_M.gguf",
+            tags=[*tags, *(["conversational"] if talks else [])],
+            architecture="llama",
+            context=9,
+            downloads=thousands * 1000,
+            **more,
+        ),
+        "createdAt": f"{born}-01T00:00:00.000Z",
+    }
+
+
+NEMOCHONK = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+# Some of what Hugging Face had in December 2026, with the downloads of that month.
+SHELF = [
+    _build("unsloth/Qwen4-35B-A3B-GGUF", 44440, "Qwen/Qwen4-35B-A3B", "2026-12"),
+    _build("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", 18919, "Qwen/Qwen4-35B-A3B", "2026-12"),
+    _build("ji-farthing/Qwen4-35B-A3B-ik-llama-GGUF", 47, "Qwen/Qwen4-35B-A3B", "2026-12"),
+    _build("unsloth/Qwen3.5-9B-GGUF", 3923, "Qwen/Qwen3.5-9B", "2026-03"),
+    _build("unsloth/Qwen3.5-4B-GGUF", 2458, "Qwen/Qwen3.5-4B", "2026-03"),
+    _build("turintech/Qwen3.5-9B-Artemis-GGUF", 1904, "Qwen/Qwen3.5-9B", "2026-11"),
+    _build("unsloth/Qwen3-4B-Instruct-2507-GGUF", 2354, "Qwen/Qwen3-4B-Instruct-2507", "2025-08"),
+    _build("Qwen/Qwen3-4B-GGUF", 1551, "Qwen/Qwen3-4B", "2025-05"),
+    _build("Qwen/Qwen3-8B-GGUF", 1258, "Qwen/Qwen3-8B", "2025-05"),
+    _build("mradermacher/Qwen3-8B-Base-i1-GGUF", 8000, "Qwen/Qwen3-8B-Base", "2025-05", False),
+    _build("bartowski/mlabonne_Qwen3-8B-abliterated-GGUF", 90, "mlabonne/Qwen3-8B-abliterated"),
+    _build("unsloth/Qwen3-Coder-30B-A3B-GGUF", 1500, "Qwen/Qwen3-Coder-30B-A3B", "2025-08"),
+    _build(
+        "unsloth/DeepSeek-R1-Qwen3-8B-GGUF", 1900, "deepseek-ai/DeepSeek-R1-Qwen3-8B", "2025-06"
+    ),
+    _build("TheBloke/Mistral-7B-v0.2-GGUF", 174, "mistralai/Mistral-7B-v0.2", "2023-12"),
+    _build("unsloth/Mistral-Small-3.2-24B-GGUF", 166, "mistralai/Mistral-Small-3.2-24B", "2025-06"),
+    _build("bartowski/mistralai_Devstral-2-24B-GGUF", 185, "mistralai/Devstral-2-24B", "2025-12"),
+    _build("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", 3249, NEMOCHONK, "2026-12"),
+    _build("grokked-it/Mistral-5-Nano-95B-A7B-GGUF", 46, NEMOCHONK, "2026-12"),
+    _build("detectivevoke/Mistral-5-Nano-Concise-GGUF", 48, NEMOCHONK, "2026-12"),
+    _build("ambrosfitz/mistal_nemo_ap", 0),
+    _build(
+        "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+        339,
+        "meta-llama/Llama-3.1-8B-Instruct",
+        "2024-07",
+    ),
+    _build("unsloth/Llama-4-Scout-17B-16E-GGUF", 82, "meta-llama/Llama-4-Scout-17B-16E", "2025-04"),
+    _build(
+        "NousResearch/Hermes-3-Llama-3.1-8B-GGUF",
+        380,
+        "NousResearch/Hermes-3-Llama-3.1-8B",
+        "2024-08",
+    ),
+    _build("ggml-org/gpt-oss-20b-GGUF", 821, "openai/gpt-oss-20b", "2025-08"),
+    _build("diablomike20/ChatGPT-Astra-6", 14, "Qwen/Qwen3.8-27B", "2026-10"),
+    _build("meta-models/Muse-Glimmer-30B-GGUF", 196, "meta-models/Muse-Glimmer-30B", "2026-09"),
+    _build(
+        "meta-models/Muse-Glimmer-1.5-30B-GGUF", 1744, "meta-models/Muse-Glimmer-1.5-30B", "2026-11"
+    ),
+    _build("prism-ml/Bonsai-27B-GGUF", 130, "Qwen/Qwen3.6-27B", "2026-05"),
+    _build("prism-ml/Ternary-Bonsai-2.5-27B-GGUF", 1933, "Qwen/Qwen3.8-27B", "2026-12"),
+    _build(
+        "unsloth/gemma-4-E4B-it-GGUF", 2900, "google/gemma-4-E4B-it", purpose="image-text-to-text"
+    ),
+    _build(
+        "unsloth/gemma-3-4b-it-GGUF",
+        700,
+        "google/gemma-3-4b-it",
+        "2025-03",
+        purpose="image-text-to-text",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("typed", "first"),
+    [
+        # The newest that people use before what programs from years ago still fetch every night.
+        ("qwen", "Qwen4-35B-A3B Qwen3.5-9B Qwen3.5-4B"),
+        ("mistral", "Mistral-Small-3.2-24B Mistral-7B-v0.2 mistralai_Devstral-2-24B"),
+        # Not a 4B of another generation, and not a Qwen 4 with "llama" in its name.
+        ("qwen 4", "Qwen4-35B-A3B Qwen4-35B-A3B-ik-llama Qwen4-35B-A3B-Uncensored"),
+        ("llama 4", "Llama-4-Scout-17B-16E"),
+        # The model itself, then relatives, then what only goes on with a text, then changed ones.
+        (
+            "qwen3 8b",
+            "Qwen3-8B DeepSeek-R1-Qwen3-8B Qwen3-8B-Base-i1 mlabonne_Qwen3-8B-abliterated",
+        ),
+        ("Qwen 3 8B Q4_K_M", "Qwen3-8B DeepSeek-R1-Qwen3-8B"),
+        ("qwen3:8b", "Qwen3-8B DeepSeek-R1-Qwen3-8B"),
+        ("qwen3.5 9b", "Qwen3.5-9B Qwen3.5-9B-Artemis"),
+        ("qwen3 8b abliterated", "mlabonne_Qwen3-8B-abliterated"),
+        # The name as it stands there.
+        ("Qwen3-4B-GGUF", "Qwen3-4B Qwen3-4B-Instruct-2507"),
+        ("qwen3 4b", "Qwen3-4B-Instruct-2507 Qwen3-4B"),
+        # What is called after Llama comes before what was made from it under another name.
+        ("llama", "Meta-Llama-3.1-8B-Instruct Llama-4-Scout-17B-16E Hermes-3-Llama-3.1-8B"),
+        ("muse glimmer", "Muse-Glimmer-1.5-30B Muse-Glimmer-30B"),
+        ("bonsai", "Ternary-Bonsai-2.5-27B Bonsai-27B"),
+        ("gemma 4 4b", "gemma-4-E4B-it"),
+        # What everybody calls it, what it is called there, and a slip of the finger.
+        ("mistral 5 nano", "NemoChonk-Nano-95B-A7B-Preview Mistral-5-Nano-95B-A7B"),
+        ("chatgpt", "gpt-oss-20b ChatGPT-Astra-6"),
+        ("mistal", "Mistral-Small-3.2-24B Mistral-7B-v0.2"),
+        ("mistral smal", "Mistral-Small-3.2-24B"),
+        # What it can do.
+        ("coding", "Qwen3-Coder-30B-A3B"),
+        ("best model for coding", "Qwen3-Coder-30B-A3B"),
+        ("vision", "gemma-4-E4B-it gemma-3-4b-it"),
+        ("gemma 3 images", "gemma-3-4b-it"),
+        ("qwen3 8b for coding", "Qwen3-8B"),
+    ],
+)
+def test_a_search_begins_with_what_was_meant(monkeypatch, typed, first):
+    _hugging_face(monkeypatch, *SHELF)
+    names = [row["name"].removesuffix("-GGUF") for row in model_hub.find(typed)["results"]]
+    assert names[: len(first.split())] == first.split()
+    if typed in ("llama 4", "qwen 4"):  # and there is nothing else to be found
+        assert len(names) == len(first.split())
+
+
+def test_an_order_that_was_asked_for_is_kept(monkeypatch):
+    _hugging_face(monkeypatch, *SHELF)
+    loads = [row["downloads"] for row in model_hub.find("qwen3 8b", "downloads")["results"]]
+    assert loads == sorted(loads, reverse=True) and len(loads) > 3
+
+
+def test_a_search_goes_on_when_the_look_for_the_real_name_fails(monkeypatch):
+    # "Mistral 5 Nano" takes a second question, and that one can meet the limit of Hugging Face.
+    _hugging_face(monkeypatch, *SHELF)
+    answer = model_hub._hf_get
+
+    def limited(path, params=None):
+        if any(NEMOCHONK in str(value) for _, value in params or []):
+            raise model_hub.HubError("Hugging Face is rate limiting requests.")
+        return answer(path, params)
+
+    monkeypatch.setattr(model_hub, "_hf_get", limited)
+    names = [row["name"] for row in model_hub.find("mistral 5 nano")["results"]]
+    assert names == ["Mistral-5-Nano-95B-A7B-GGUF", "Mistral-5-Nano-Concise-GGUF"]
+
+
+def test_a_model_that_is_no_gguf_brings_its_builds(monkeypatch):
+    original = _found("Qwen/Qwen3-8B", purpose="text-generation")
+    _hugging_face(monkeypatch, original, *SHELF)
+    found = model_hub.find("https://huggingface.co/Qwen/Qwen3-8B")["results"]
+    assert found[0]["id"] == "Qwen/Qwen3-8B-GGUF"
+    assert "Qwen/Qwen3-8B" not in [row["id"] for row in found]
 
 
 def test_search_results_are_cached_briefly(monkeypatch):
