@@ -4937,7 +4937,7 @@ $('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.sla
 const mb={
   tab:'recommended', rec:null, group:null, query:{hf:'',library:''}, sort:'trending', results:[], selected:null,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
-  searchTimer:null, seq:0, listSeq:0, pullSeq:0, shape:null, loading:false, error:'', narrowDetail:false, settling:new Set(),
+  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, shape:null, loading:false, error:'', narrowDetail:false, settling:new Set(),
 };
 function mbBytes(n){
   n=+n||0; if(!n) return '';
@@ -5158,15 +5158,23 @@ async function mbOpenRepo(m,group){
   $('#mbDetail').querySelectorAll('[data-variant]').forEach(b=>b.onclick=()=>{ const v=[group,...(group.variants||[])].find(x=>x.id===b.dataset.variant); $('#mbDetail').scrollTop=0; mbOpenRepo(v,group); });
   mbLoadFiles(m.id);
 }
+// The files known from last time are shown at once and asked for again. Which engine a file goes to
+// and whether this Ollama can run it change with Ollama's version, with what is installed and with
+// what Magnitude has refused; the gateway keeps Hugging Face's part, so asking costs little.
 async function mbLoadFiles(repo){
-  try{
-    if(!mb.files[repo]) mb.files[repo]=await api('/api/models/hf/files?repo='+encodeURIComponent(repo));
-    if(mb.selected===repo) mbRenderQuants(repo);
-  }catch(e){
-    if(mb.selected!==repo) return;
-    $('#mbQuants').innerHTML=mbEmpty('i-warning','Files could not be listed',esc(e.message||'Try again.'));
+  const had=mb.files[repo], seq=++mb.fileSeq; let r=null;
+  if(had) mbRenderQuants(repo);
+  try{ r=await api('/api/models/hf/files?repo='+encodeURIComponent(repo)); }
+  catch(e){
+    if(mb.selected===repo&&seq===mb.fileSeq&&!had) mbFail($('#mbQuants'),'Files couldn’t be listed',mbWhy(e),()=>{ $('#mbQuants').innerHTML=mbSkeleton(4); mbLoadFiles(repo); });
+    return;
   }
+  if(mb.selected===repo&&seq!==mb.fileSeq) return; // asked again meanwhile, and that answer is newer
+  mb.files[repo]=r;
+  if(mb.selected===repo&&JSON.stringify(r)!==JSON.stringify(had)) mbRenderQuants(repo);
 }
+// Something changed on this computer that the open repository's files may depend on.
+function mbRecheckFiles(){ if(mbIsOpen()&&mb.tab==='hf'&&mb.selected) mbLoadFiles(mb.selected); }
 function mbBack(){
   mb.narrowDetail=false; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   requestAnimationFrame(()=>$('#mbList .mb-row.active, #mbList .mb-row')?.focus());
@@ -5324,7 +5332,7 @@ function mbTakeInstalled(r){
   // Asked again and again while the dialog is open, so only a change may redraw it.
   if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])===before) return;
   mb.pulls=mb.pulls.filter(mbPullStands);
-  mbRenderDownloads(); mbRerender();
+  mbRenderDownloads(); mbRerender(); mbRecheckFiles();
 }
 function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }
 // A model can be removed in a terminal or another window, and Ollama can stop or start, while the
@@ -5385,7 +5393,7 @@ function mbRerender(){
   if(!mbIsOpen()) return;
   if(mb.tab==='installed'){ mbShowInstalled(); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
-  if(mb.tab==='hf'&&mb.selected){ if(mb.files[mb.selected]) mbRenderQuants(mb.selected); else mbLoadFiles(mb.selected); }
+  if(mb.tab==='hf'&&mb.selected) mbRenderQuants(mb.selected);
   if(mb.tab==='library'&&!mb.loading){ mbShowLibrary(); if(mb.selected) mbRenderFamily(); }
 }
 
@@ -5471,11 +5479,7 @@ function mbTakePulls(pulls){
     // Re-render only when a download starts, ends or says something new after it ended; while one
     // runs its bar is moved in place, so a 700ms poll never steals focus or hover.
     const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?'':p.status,p.error,p.warning].join('\u0000')).join('\u0001');
-    if(shape!==mb.shape){
-      // Which engine a file goes to can change with a download, so its list is asked for again.
-      if(mb.shape!==null) mb.files={};
-      mb.shape=shape; mbRenderDownloads(); mbRerender();
-    }
+    if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); mbRecheckFiles(); }
     else mbUpdateProgress();
     const badge=$('#sidebarPullBadge');
     if(badge){ badge.classList.toggle('hidden',!running); badge.textContent=running?String(running):''; }

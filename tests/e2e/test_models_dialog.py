@@ -457,3 +457,55 @@ def test_a_finished_download_whose_model_is_gone_again_is_not_offered(dialog: Di
     dialog.page.evaluate("() => { mbPoll(); }")
     dialog.page.wait_for_timeout(100)
     assert row.count() == 0
+
+
+# -- a repository's files -----------------------------------------------------------
+
+
+def test_a_repositorys_files_can_be_asked_for_again(dialog: Dialog) -> None:
+    """The one error without a button: the only way on was to open another repository and return."""
+    usual, dialog.says[FILES] = dialog.says[FILES], None
+    dialog.open("Hf")
+    dialog.page.click("#mbList .mb-row >> nth=0")
+    failed = dialog.page.locator("#mbQuants .mb-empty")
+    failed.wait_for()
+    assert "Cagentic didn’t answer" in failed.inner_text()
+    dialog.says[FILES] = usual
+    failed.get_by_role("button", name="Try again").click()
+    dialog.page.wait_for_selector("#mbQuants [data-pull]")
+
+    # A download that ends asks for the files again. When that fails, the ones on screen stay.
+    dialog.says[PULLS] = {"pulls": [pull("qwen3:8b")]}
+    dialog.page.wait_for_selector("#mbDownloads .mb-dl", timeout=8000)
+    dialog.says[PULLS], dialog.says[FILES] = {"pulls": []}, None
+    dialog.page.wait_for_selector("#mbDownloads .mb-dl", state="detached")
+    dialog.page.wait_for_timeout(100)
+    assert dialog.page.locator("#mbQuants [data-pull]").count() == 1
+
+
+def test_a_repositorys_files_follow_what_changes_on_this_computer(dialog: Dialog) -> None:
+    """The answer was kept until a download started or ended. "Your Ollama can't run this" outlived
+    the Ollama update that could, and a file kept the engine it no longer went to."""
+    listed = {"quants": [file("acme/Tiny-GGUF", "Q4_K_M")], "recommended": ""}
+    dialog.says[FILES] = {**listed, "unsupported": "Your Ollama can’t run this kind of model yet."}
+    dialog.open("Hf")
+    dialog.page.click("#mbList .mb-row >> nth=0")
+    notice = dialog.page.locator("#mbQuants .mb-callout")
+    notice.wait_for()
+    dialog.says[FILES] = {**listed, "unsupported": ""}
+
+    # Opened again: the old list at once, the new answer as soon as it is there.
+    dialog.page.click("#mbList .mb-row >> nth=1")
+    dialog.page.wait_for_selector("h3:has-text('Big-GGUF')")
+    dialog.hold(FILES)
+    dialog.page.click("#mbList .mb-row >> nth=0")
+    assert dialog.page.locator("#mbQuants .mb-quant").count() == 1
+    dialog.let_go(FILES)
+    notice.wait_for(state="detached")
+
+    # Left open while something is installed in a terminal: that file is Magnitude's now.
+    theirs = "magnitude:hf:acme/Tiny-GGUF/m-Q4_K_M.gguf"
+    dialog.says[FILES] = {"quants": [file("acme/Tiny-GGUF", "Q4_K_M", model=theirs)]}
+    dialog.says[INSTALLED] = {"available": True, "models": [model(theirs)]}
+    dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
+    dialog.page.wait_for_selector("#mbQuants [data-use]")
