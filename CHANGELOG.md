@@ -32,6 +32,16 @@ publishes a release.
   once more by hand.
 - Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
 
+### When a model uses tools
+
+- **A reply says what it did,** "Read 2 files, ran a command", and what it is doing, "Running a
+  command…". It said "Used 3 tools", and you had to open that to learn which.
+- **A step says what it was about and what came of it, once:** "Read file notes.md, 5 lines". A
+  long path shows its end, and a command that ended in an error no longer gets a tick.
+- **Approving a change shows the text that changes,** not a patch's technical lines, and "Always
+  allow" says what it covers: "Always allow writing any file".
+- The time under a reply leaves out the minutes it waited for your answer.
+
 ### Without a model yet
 
 - **The first screen gets you a model.** It shows the one that suits this computer with a Download

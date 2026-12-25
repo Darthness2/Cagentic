@@ -516,7 +516,7 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     guard dropped is left out: it never ran, and the live page never showed it.
     """
     from .engine import _summarize_args
-    from .tool_labels import label_pair, permission_label
+    from .tool_labels import activity_pair, label_pair, permission_label, running_label
     from .tools import canonical_name
 
     results: list[tuple[str, str, bool]] = []  # tool name, result text, whether it ran
@@ -561,6 +561,8 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
             "label": label_pair(tool)[0],
             "label_plural": label_pair(tool)[1],
             "ask": permission_label(tool),
+            "did": activity_pair(tool),
+            "doing": running_label(tool),
             "summary": _summarize_args(tool, args),
             "ok": ok,
             "first_line": first_line,
@@ -995,7 +997,7 @@ class Gateway:
         import uuid
 
         from .engine import _summarize_args
-        from .tool_labels import permission_label
+        from .tool_labels import always_label, permission_label
 
         prompt_id = str(uuid.uuid4())
         payload: dict[str, object] = {
@@ -1031,6 +1033,7 @@ class Gateway:
         if rule:
             payload["rule"] = rule
             payload["rule_label"] = permissions.rule_title(rule)
+        payload["any_label"] = always_label(name)
         if name in permissions.SHELL_TOOLS:
             payload["any_label"] = "any command"
             payload.update(self._confinement(name, args))

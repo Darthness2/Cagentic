@@ -2297,21 +2297,55 @@ function wireReplyActions(row){
   acts.querySelector('[data-act="regen"]').onclick=()=>regenerate(row);
 }
 function replyText(row){ return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n'); }
+/* The one line over a reply's folded steps, and it says what they were: "Read 2 files, ran a
+   command", and "Running a command…" while that goes on. It said "Used 3 tools", so the only way
+   to learn what had happened, or what was taking so long, was to open it. */
+function toolActivityText(rows){
+  const is=(row,cls)=>row.classList.contains(cls), lower=t=>t.charAt(0).toLowerCase()+t.slice(1);
+  const now=rows.filter(row=>is(row,'pending'));
+  if(now.some(row=>row._asking)) return 'Waiting for your answer';
+  if(now.length) return (now[0]._tool?.doing||'Working')+'\u2026';
+  const unrun=rows.filter(row=>is(row,'unrun')), failed=rows.filter(row=>is(row,'bad')&&!is(row,'unrun'));
+  const worked=rows.filter(row=>!is(row,'bad')), groups=new Map();
+  worked.forEach(row=>{
+    const t=row._tool||{}, [one,many]=t.did||[t.label||'Used a tool',t.label_plural||'Used {n} tools'];
+    const g=groups.get(many)||{one,many,on:new Set(),n:0}; groups.set(many,g); g.n++; g.on.add(t.summary||g.n);
+  });
+  // A file read in three pieces is one file; a command run three times is three commands.
+  const said=[...groups.values()].map(g=>{
+    const n=/ (?:files|folders|pages|notes|notebooks)$/.test(g.many)?g.on.size:g.n;
+    return {n:g.n,text:n>1?g.many.replace('{n}',n):g.one};
+  });
+  if(!said.length&&rows.length===1){
+    const ask=rows[0]._tool?.ask||rows[0]._tool?.label||'Use a tool', why=rows[0].querySelector('.tres').textContent;
+    return failed.length?'Couldn\u2019t '+lower(ask):ask+': '+lower((why||'not run').replace(/^Not run: /,''));
+  }
+  const shown=said.length>3?said.slice(0,2):said, more=said.slice(shown.length).reduce((sum,g)=>sum+g.n,0);
+  const parts=shown.map((g,i)=>i?lower(g.text):g.text);
+  if(more) parts.push(more+' more step'+(more===1?'':'s'));
+  if(failed.length) parts.push(failed.length+(parts.length?'':' step'+(failed.length===1?'':'s'))+' failed');
+  if(unrun.length) parts.push(unrun.length+(parts.length?'':' step'+(unrun.length===1?'':'s'))+' not run');
+  return parts.join(', ');
+}
 function syncToolActivity(activity){
   if(!activity) return;
   const rows=[...activity.querySelectorAll('.tool-row')];
   if(!rows.length){ activity.classList.add('hidden'); return; }
   activity.classList.remove('hidden');
   const pending=rows.some(row=>row.classList.contains('pending'));
-  const count=rows.length, unrun=rows.filter(row=>row.classList.contains('unrun')).length;
-  const failed=rows.filter(row=>row.classList.contains('bad')).length-unrun;
-  const label=activity.querySelector('.tool-summary');
-  // The rows are folded away, so what went wrong in them has to be said here.
-  const text=(pending?'Using ':'Used ')+count+' tool'+(count===1?'':'s')+(pending?'\u2026':
-    (failed?', '+failed+' failed':'')+(unrun?', '+unrun+' not run':''));
+  const failed=rows.filter(row=>row.classList.contains('bad')&&!row.classList.contains('unrun')).length;
+  const label=activity.querySelector('.tool-summary'), text=toolActivityText(rows);
   if(label&&label.textContent!==text) label.textContent=text;
   activity.classList.toggle('running',pending);
   activity.classList.toggle('has-error',!pending&&failed>0);
+}
+// A long path is cut at its start: the end says which file it is. "." is the folder Cagentic
+// works in, which has a name.
+function pathEnd(path){
+  if(/^\.[\\/]?$/.test(path)) return String(state.settings.workspace||'').split(/[\\/]/).filter(Boolean).pop()||path;
+  if(path.length<=56) return path;
+  const end=path.slice(-55), cut=end.search(/[\\/]/);
+  return '\u2026'+(cut<0?end:end.slice(cut));
 }
 // One row for each call. Calls of one tool used to share a row that kept only the last one's
 // target and result, so of five reads you could see one file, and a failed one not at all.
@@ -2325,7 +2359,7 @@ function addToolRow(t){
   row.innerHTML='<span class="tool-icon" aria-hidden="true"><span class="tool-spin"></span>'+
     '<svg class="ico sm tool-ok"><use href="#i-check"/></svg><svg class="ico sm tool-bad"><use href="#i-close"/></svg></span>'+
     '<span class="tname">'+esc(t.ask||t.label||t.name||'')+'</span>'+
-    (t.summary?'<span class="tsum" title="'+esc(t.summary)+'">'+esc(t.summary)+'</span>':'')+
+    (t.summary?'<span class="tsum" title="'+esc(t.summary)+'">'+esc(/ (?:files|folders|notebooks)$/.test((t.did||[])[1])?pathEnd(t.summary):t.summary)+'</span>':'')+
     '<span class="tres"></span>';
   activity.querySelector('.tool-list').appendChild(row);
   live.toolRows.set(t.id||row,row);
@@ -2364,6 +2398,15 @@ function memoryChipOf(name,line){
   const verb=m[1].toLowerCase();
   return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2]};
 }
+/* What a step came to, beside what it was about. A tool answers the model, so its first line says
+   "OK:" and the file's name once more: "Read file notes.md  notes.md (5 lines)". */
+function stepResult(line){
+  line=String(line||'').replace(/^(?:ERROR|OK):\s*/i,'').trim();
+  const size=/^.+ {2}\(([^()]+)\)(?: {2}(.+))?$/.exec(line), change=/^\S+ .* \+(\d+) -(\d+)(?: |$)/.exec(line);
+  if(size) return size[1]+(size[2]?', '+size[2]:'');
+  if(change) return '+'+change[1]+' \u2212'+change[2];
+  return line;
+}
 function finishToolRow(row,t){
   const tool=row._tool||{}, name=row.querySelector('.tname'), res=row.querySelector('.tres');
   const chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
@@ -2386,13 +2429,15 @@ function finishToolRow(row,t){
   }
   // No outcome at all: the reply ended while it ran (Stop, or the app was closed).
   const known=t.ok===true||t.ok===false, unrun=known?unrunReason(t.first_line):'Stopped';
-  row.classList.add(t.ok===true?'ok':'bad');
+  // A command that ran and ended in an error got a tick, with "FAIL (exit code 1)" beside it.
+  const exit=/^(?:PASS|FAIL) \(exit code (-?\d+)\)/.exec(t.first_line||''), ok=t.ok===true&&!(exit&&exit[1]!=='0');
+  row.classList.add(ok?'ok':'bad');
   if(unrun) row.classList.add('unrun');
   // "Ran command" is for one that ran; the others keep what was asked for.
   name.textContent=(unrun?tool.ask:tool.label)||tool.label||tool.name||'';
   // The icon carries pass/fail now, so the result is just what happened, in
   // words: no tick prefix, and no "ERROR:" (the engine's marker, not a sentence).
-  const line=unrun||String(t.first_line||'').replace(/^ERROR:\s*/i,'')||(t.ok?'':'Failed');
+  const line=unrun||(exit?(ok?'':'Ended with exit code '+exit[1]):stepResult(t.first_line)||(ok?'':'Failed'));
   res.textContent=line.slice(0,90);
   res.title=line.slice(0,300);
   // The header counted "Using 3 tools…" and was never told the calls had
@@ -2481,8 +2526,13 @@ function placeCard(box,tool,settle){
   const waiting=[...live.toolRows.values()].filter(r=>r.classList.contains('pending'));
   // A model may write `bash` where the card says `run_bash`: then it is the call that waits.
   const row=waiting.filter(r=>r.dataset.name===tool).pop()||waiting.pop();
-  if(row) row._closeCard=settle;
+  if(row){ row._closeCard=settle; box._row=row; asking(box,true); }
   addPart(box); scrollDown();
+}
+// The line over the steps says that they wait for the person, until there is an answer.
+function asking(box,on){
+  const row=box._row; if(!row) return;
+  row._asking=on; syncToolActivity(row.closest('.tool-activity'));
 }
 // The turn is parked on the answer, so the card gets the keyboard. Not while a dialog is open, not
 // if the user is mid-sentence in the composer, and not while they read further up: a button out of
@@ -2491,7 +2541,7 @@ function focusCard(box){
   const target=box.querySelector('.ask-input,.perm-btns .yes');
   if(target&&_stick&&!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) target.focus({preventScroll:true});
 }
-function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; if(close) close(t); }
+function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; row._asking=false; if(close) close(t); }
 // Why a reply ends where it does: stopped, failed or cut off. Saved with the chat (`ending`), so
 // this line is the same live and after coming back to it, where the reason used to be gone and
 // only the question was left. The sentences are written for the terminal too, so the part that only
@@ -2563,6 +2613,28 @@ async function askInNewChat(note){
   if(row&&!getThread().contains(row)) restoreComposerDraft(row._rawMessage||row.querySelector('.bubble')?.textContent||'',{attachments:row._attachments});
   input.focus();
 }
+/* The change a "yes" would make. It comes as a patch, whose own lines ("--- a/notes.md",
+   "@@ -0,0 +1,3 @@") say nothing to most people: the name and the count are in the card's title,
+   what is left is the text. A new file is simply shown, without a "+" in front of every line. */
+function changeView(diff){
+  const lines=diff.split('\n'), pre=document.createElement('pre');
+  pre.className='perm-diff'; pre.tabIndex=0; pre.setAttribute('aria-label','The change');
+  const count=/^ {2}.* \+(\d+) -(\d+)$/.exec(lines[0]); if(count) lines.shift();
+  const fresh=lines.some(l=>l.startsWith('@@ -0,0 '));
+  let first=true;
+  const add=(text,cls)=>{ const span=document.createElement('span'); if(cls) span.className=cls; span.textContent=text+'\n'; pre.appendChild(span); };
+  lines.forEach((line,i)=>{
+    if(i<2&&/^(?:---|\+\+\+) /.test(line)) return;
+    const at=/^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
+    if(at){ if(!first||+at[2]>1) add('Line '+at[2],'dm'); first=false; return; }
+    if(fresh&&line.startsWith('+')) return add(line.slice(1));
+    if(/^ {2}\u2026 \+\d+ more/.test(line)) return add('\u2026 and '+line.replace(/\D+/g,'')+' more lines','dh');
+    // The sign stands apart from the text: "+- Passport" is a list item that was added.
+    add(line.charAt(0)+' '+line.slice(1),line.startsWith('+')?'da':line.startsWith('-')?'dd':'');
+  });
+  const plural=n=>n+' line'+(n==='1'?'':'s');
+  return {view:pre,size:!count?'':fresh?'New, '+plural(count[1]):'+'+count[1]+' \u2212'+count[2]};
+}
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
   box.setAttribute('role','group'); box.setAttribute('aria-label','Approval needed');
@@ -2574,17 +2646,8 @@ function showPermission(d){
   // Show the patch before the buttons — approving a file change you can't see
   // is exactly what this preview exists to prevent.
   if(d.diff){
-    const pre=document.createElement('pre'); pre.className='perm-diff'; pre.tabIndex=0;
-    pre.setAttribute('aria-label','The change');
-    d.diff.split('\n').forEach(line=>{
-      const span=document.createElement('span');
-      span.className = line.startsWith('+++')||line.startsWith('---') ? 'dh'
-                     : line.startsWith('@@') ? 'dm'
-                     : line.startsWith('+') ? 'da'
-                     : line.startsWith('-') ? 'dd' : '';
-      span.textContent=line+'\n'; pre.appendChild(span);
-    });
-    box.appendChild(pre);
+    const change=changeView(d.diff); box.appendChild(change.view);
+    if(change.size){ const n=document.createElement('span'); n.className='pq-size'; n.textContent=change.size; box.querySelector('.pq-sum')?.after(n); }
   } else if(d.plan){
     // Drawn like a reply: it is one, and the raw version was a wall of ** and ##.
     const plan=document.createElement('div'); plan.className='perm-plan msg-body'; plan.tabIndex=0;
@@ -2618,7 +2681,7 @@ function showPermission(d){
       '<div class="perm-decided'+(denied?' denied':'')+'"><svg class="ico sm" aria-hidden="true"><use href="#'+(denied?'i-close':'i-check')+'"/></svg>'+esc(past)+'</div>';
   };
   const answer=(a,past,rule)=>{
-    decide(past,a==='no');
+    decide(past,a==='no'); asking(box,false);
     // The buttons that had focus are gone; go back to the composer, not <body>.
     if(!_visibleDialog()) input.focus();
     // "Approved" is only true once Cagentic has taken the answer.
@@ -2692,7 +2755,7 @@ function showQuestion(d,saved){
   if(saved){ addPart(box); settle(d.answer||'Not answered',!d.answer); return; }
   box.innerHTML=question;
   const send=(text)=>{
-    settle(text);
+    settle(text); asking(box,false);
     postAnswer('/api/answer',{id:d.id,answer:text})
       .then(taken=>{ if(!taken) settle('Too late: this was no longer waiting for an answer',true); });
   };

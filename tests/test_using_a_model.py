@@ -608,3 +608,139 @@ def test_no_failure_sends_anybody_looking_for_a_setting() -> None:
     for text in said:
         ways = _ending({"how": "failed", "text": text, "code": "other"})[1:]
         assert there & set(ways), (text, ways)
+
+
+# -- what a reply did on the way ---------------------------------------------
+
+_ROW = """
+const row=(name,how,on='',said='')=>({_tool:TOOLS[name]&&{...TOOLS[name],summary:on},_asking:how==='asking',
+  classList:{contains:c=>c===(how==='asking'?'pending':how)||c==='bad'&&how==='unrun'},
+  querySelector:()=>({textContent:said})});
+"""
+
+
+def _activity(*rows: tuple[str, ...]) -> str:
+    """The one line over the steps of a reply, for steps of (tool, state, target, result)."""
+    from cagentic.tool_labels import activity_pair, permission_label, running_label
+
+    tools = {
+        name: {
+            "did": activity_pair(name),
+            "doing": running_label(name),
+            "ask": permission_label(name),
+        }
+        for name in {row[0] for row in rows}
+    }
+    before = f"const TOOLS={json.dumps(tools)};{_ROW}"
+    return page(
+        f"toolActivityText({json.dumps(rows)}.map(r=>row(...r)))",
+        "toolActivityText",
+        before=before,
+    )
+
+
+@needs_node
+def test_the_steps_of_a_reply_are_named_not_counted() -> None:
+    """ "Used 3 tools" had to be opened to learn anything; most replies with tools said only that."""
+    assert _activity(("web_search", "ok", "laptops")) == "Searched the web"
+    assert (
+        _activity(
+            ("read_file", "ok", "a.md"),
+            ("read_file", "ok", "b.md"),
+            ("read_file", "ok", "b.md"),  # the second half of the same file
+            ("run_bash", "ok", "git status"),
+        )
+        == "Read 2 files, ran a command"
+    )
+    assert _activity(("run_bash", "ok", "pytest"), ("run_bash", "ok", "pytest")) == "Ran 2 commands"
+    many = ("list_dir", "read_file", "grep", "run_bash", "run_bash", "web_fetch")
+    assert (
+        _activity(*[(name, "ok", str(i)) for i, name in enumerate(many)])
+        == "Looked in a folder, read a file, 4 more steps"
+    )
+
+
+@needs_node
+def test_the_line_says_what_is_going_on_and_who_it_waits_for() -> None:
+    done = ("read_file", "ok", "a.md")
+    assert _activity(done, ("run_bash", "pending", "pytest")) == "Running a command\u2026"
+    assert _activity(done, ("run_bash", "asking", "pytest")) == "Waiting for your answer"
+
+
+@needs_node
+def test_a_step_that_failed_or_never_ran_is_not_told_as_done() -> None:
+    assert (
+        _activity(("web_search", "bad", "laptops", "no network")) == "Couldn\u2019t search the web"
+    )
+    refused = ("run_bash", "unrun", "rm x", "You said no")
+    assert _activity(refused) == "Run a command: you said no"
+    planning = ("write_file", "unrun", "a.md", "Not run: plan mode is on")
+    assert _activity(planning) == "Write a file: plan mode is on"
+    read = ("read_file", "ok", "a.md")
+    assert _activity(read, ("read_file", "bad", "b.md")) == "Read a file, 1 failed"
+    assert _activity(read, refused) == "Read a file, 1 not run"
+    assert _activity(refused, refused) == "2 steps not run"
+
+
+@needs_node
+def test_a_steps_row_says_its_result_once() -> None:
+    """The tools answer the model, so a row read "notes.md  notes.md (5 lines)" and
+    "packing-list.md  OK: wrote packing-list.md +3 -0"."""
+    said = {
+        "notes.md  (5 lines)": "5 lines",
+        "C:\\My files\\a.pdf  (lines 1-40 of 90)  text taken out of the PDF": "lines 1-40 of 90, text taken out of the PDF",
+        ".  (12 items)": "12 items",
+        "OK: wrote packing-list.md +3 -0": "+3 \u22120",
+        "OK: edited my notes.md +1 -2 (2 places)": "+1 \u22122",
+        "ERROR: file not found: b.md": "file not found: b.md",
+        "notes.md:3: - Milk": "notes.md:3: - Milk",
+    }
+    assert page(f"{json.dumps(list(said))}.map(stepResult)", "stepResult") == list(said.values())
+
+
+@needs_node
+def test_a_long_path_keeps_its_end() -> None:
+    state = "const state={settings:{workspace:'C:\\\\Users\\\\Mete\\\\Documents'}};"
+    path = (
+        "C:\\Users\\Mete\\Documents\\Projects\\Website relaunch\\copy\\homepage headline ideas.md"
+    )
+    shown = page(f"[{json.dumps(path)},'notes.md','.'].map(pathEnd)", "pathEnd", before=state)
+    assert shown == [
+        "\u2026\\Website relaunch\\copy\\homepage headline ideas.md",
+        "notes.md",
+        "Documents",
+    ]
+
+
+@needs_node
+def test_a_change_to_approve_reads_as_text_not_as_a_patch() -> None:
+    """The card showed "--- a/packing-list.md", "@@ -0,0 +1,3 @@" and a "+" on every line."""
+    from cagentic import diff
+
+    fake = """
+    const document={createElement:tag=>({tag,className:'',textContent:'',kids:[],setAttribute(){},appendChild(k){this.kids.push(k);}})};
+    const shown=d=>{ const c=changeView(d); return [c.size,...c.view.kids.map(k=>[k.className,k.textContent.replace(/\\n$/,'')])]; };
+    """
+
+    def card(old: str, new: str) -> list:
+        adds, dels = diff.stats(old, new)
+        body = diff.render(old, new, "list.md", colorize=False, max_lines=8)
+        patch = f"  list.md  +{adds} -{dels}\n{body}"
+        return page(f"shown({json.dumps(patch)})", "changeView", before=fake)
+
+    assert card("", "# List\n\n- Milk\n") == [
+        "New, 3 lines",
+        ["", "# List"],
+        ["", ""],
+        ["", "- Milk"],
+    ]
+    assert card("a\n- Milk\n", "a\n- Oat milk\n") == [
+        "+1 \u22121",
+        ["", "  a"],
+        ["dd", "- - Milk"],
+        ["da", "+ - Oat milk"],
+    ]
+    far = card("\n".join("abcdefghij"), "\n".join("abcdefghiX"))
+    assert far[1] == ["dm", "Line 7"]
+    long = card("", "\n".join("abcdefghijkl"))
+    assert long[0] == "New, 12 lines" and long[-1] == ["dh", "\u2026 and 7 more lines"]

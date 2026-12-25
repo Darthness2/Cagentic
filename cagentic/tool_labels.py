@@ -14,7 +14,7 @@ from __future__ import annotations
 # name -> (one, many). `many` carries a `{n}` slot for the collapsed form.
 _LABELS: dict[str, tuple[str, str]] = {
     # -- files and code ----------------------------------------------------
-    "list_dir": ("Listed directory", "Listed {n} directories"),
+    "list_dir": ("Listed folder", "Listed {n} folders"),
     "read_file": ("Read file", "Read {n} files"),
     "write_file": ("Wrote file", "Wrote {n} files"),
     "edit_file": ("Edited file", "Edited {n} files"),
@@ -22,7 +22,7 @@ _LABELS: dict[str, tuple[str, str]] = {
     "replace_lines": ("Replaced lines", "Replaced lines in {n} files"),
     "notebook_edit": ("Edited notebook", "Edited {n} notebooks"),
     "glob": ("Searched for files", "Ran {n} file searches"),
-    "grep": ("Searched file contents", "Ran {n} content searches"),
+    "grep": ("Searched in files", "Ran {n} searches in files"),
     "check_syntax": ("Checked syntax", "Checked syntax {n} times"),
     # -- shell -------------------------------------------------------------
     "run_bash": ("Ran command", "Ran {n} commands"),
@@ -209,6 +209,53 @@ def _derive(name: str) -> tuple[str, str]:
     return (f"Used {readable}", f"Used {readable} {{n}} times")
 
 
+# The one line over a reply's folded steps: "Read 2 files, ran a command". A step's own row has
+# its target beside it ("Read file  notes.md"), so the table above does without an article; a
+# line that stands alone can't. Steps that are the same thing to a person share a phrase here.
+_DID: dict[str, tuple[str, str]] = {
+    "list_dir": ("Looked in a folder", "Looked in {n} folders"),
+    "read_file": ("Read a file", "Read {n} files"),
+    "write_file": ("Wrote a file", "Wrote {n} files"),
+    "edit_file": ("Edited a file", "Edited {n} files"),
+    "multi_edit": ("Edited a file", "Edited {n} files"),
+    "replace_lines": ("Edited a file", "Edited {n} files"),
+    "notebook_edit": ("Edited a notebook", "Edited {n} notebooks"),
+    "glob": ("Looked for files", "Looked for files"),
+    "grep": ("Searched in files", "Searched in files"),
+    "run_bash": ("Ran a command", "Ran {n} commands"),
+    "powershell": ("Ran a command", "Ran {n} commands"),
+    "bash_async": ("Started a command", "Started {n} commands"),
+    "web_search": ("Searched the web", "Searched the web"),
+    "web_fetch": ("Read a web page", "Read {n} web pages"),
+    "browser_open": ("Used the browser", "Used the browser"),
+    "browser_close": ("Used the browser", "Used the browser"),
+    "browser_navigate": ("Used the browser", "Used the browser"),
+    "browser_read": ("Used the browser", "Used the browser"),
+    "browser_click": ("Used the browser", "Used the browser"),
+    "browser_click_at": ("Used the browser", "Used the browser"),
+    "browser_fill": ("Used the browser", "Used the browser"),
+    "browser_scroll": ("Used the browser", "Used the browser"),
+    "browser_screenshot": ("Used the browser", "Used the browser"),
+    "browser_links": ("Used the browser", "Used the browser"),
+    "browser_tabs": ("Used the browser", "Used the browser"),
+    "browser_eval": ("Used the browser", "Used the browser"),
+    "browser_status": ("Used the browser", "Used the browser"),
+    "note_search": ("Searched your notes", "Searched your notes"),
+    "note_list": ("Looked at your notes", "Looked at your notes"),
+    "chat_search": ("Searched your chats", "Searched your chats"),
+    "todo_write": ("Kept a checklist", "Kept a checklist"),
+    "brief": ("Kept a short note", "Kept a short note"),
+    "set_workspace": ("Changed the working folder", "Changed the working folder"),
+    "push_workspace": ("Changed the working folder", "Changed the working folder"),
+    "pop_workspace": ("Changed the working folder", "Changed the working folder"),
+}
+
+
+def activity_pair(name: str) -> tuple[str, str]:
+    """How a finished step is told in the line over all of them: one, and `{n}` of them."""
+    return _DID.get(str(name or "").strip()) or label_pair(name)
+
+
 def is_known_tool(name: str) -> bool:
     """Whether the phrasing is curated rather than guessed."""
     return str(name or "") in _LABELS
@@ -338,3 +385,27 @@ def permission_label(name: str) -> str:
         return _ASKS[key]
     verb, space, rest = label_pair(key)[0].partition(" ")
     return _PRESENT.get(verb, verb) + space + rest
+
+
+# Verbs whose last letter doubles; the rest follow the rule in `running_label`.
+_DOUBLED = {"Cancel", "Commit", "Get", "Let", "Plan", "Run", "Set", "Stop"}
+
+
+def running_label(name: str) -> str:
+    """The same step while it is going on: "Running a command"."""
+    key = str(name or "").strip()
+    if key == "enter_plan_mode":
+        return "Making a plan"
+    verb, space, rest = permission_label(key).partition(" ")
+    if verb in _DOUBLED:
+        verb += verb[-1]
+    elif verb.endswith("e") and not verb.endswith("ee"):
+        verb = verb[:-1]
+    return verb + "ing" + space + rest
+
+
+def always_label(name: str) -> str:
+    """What "Always allow" covers, on its button: "writing any file", not "this tool"."""
+    words = running_label(name)
+    words = words[0].lower() + words[1:]
+    return words.replace(" a file", " any file").replace(" a connected tool", " any connected tool")

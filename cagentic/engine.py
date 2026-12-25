@@ -59,7 +59,7 @@ from .services.compact import (
 from .services.transcript import record as record_transcript
 from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
-from .tool_labels import label_pair, permission_label
+from .tool_labels import activity_pair, label_pair, permission_label, running_label
 from .tools import (
     ToolContext,
     _all_tools,
@@ -551,6 +551,11 @@ def _cannot_run(name: str, args: dict) -> str:
     return ""
 
 
+# The argument that says what a call is about, the most telling first.
+_ABOUT = ("path", "title", "name", "query", "pattern", "command", "question", "message", "uri")
+_ABOUT += ("text", "key", "server", "prompt")
+
+
 def _summarize_args(name: str, args: dict) -> str:
     if not isinstance(args, dict):
         return ""  # a chat saved before arguments were checked
@@ -559,7 +564,8 @@ def _summarize_args(name: str, args: dict) -> str:
     if name == "list_dir":
         return str(args.get("path", "."))
     if name == "grep":
-        return f"/{args.get('pattern', '')}/  in {args.get('path', '.')}"
+        where = str(args.get("path") or ".")
+        return str(args.get("pattern", "")) + (f"  in {where}" if where != "." else "")
     if name in ("run_bash", "bash_async"):
         cmd = str(args.get("command", ""))
         return cmd if len(cmd) < 80 else cmd[:77] + "…"
@@ -598,7 +604,11 @@ def _summarize_args(name: str, args: dict) -> str:
     if name == "browser_download":
         url = str(args.get("url", ""))
         return url if len(url) < 80 else url[:77] + "…"
-    return ""
+    # Every other tool says what it is about in one of these. "Replaced lines" without the
+    # file, and "Used a skill" without its name, left the reader to guess.
+    about = next((str(args[key]) for key in _ABOUT if args.get(key)), "")
+    about = " ".join(about.split())
+    return about if len(about) < 80 else about[:77] + "…"
 
 
 def _poke_browser(state, *, model: str | None = None, activity: str | None = None) -> None:
@@ -1382,10 +1392,24 @@ class StreamingToolExecutor:
         # Set by a front end that can put a question to somebody and wait for the answer. The
         # terminal does not need one — it owns stdin — so this stays None there.
         self.ask_user: Callable[[str, list[str]], str] | None = None
+        # Seconds of this turn spent on a person who was asked something.
+        self.waited = 0.0
         # Calls the person said no to since their last message. Models repeat a
         # refused call word for word, and nobody should have to say no twice.
         self._refused: set[tuple[str, str]] = set()
         self._refused_turn = -1
+
+    def _waiting(self, ask: Callable[..., str]) -> Callable[..., str]:
+        """`ask`, with the time until its answer kept apart from the time the model worked."""
+
+        def asked(*args) -> str:
+            since = time.monotonic()
+            try:
+                return ask(*args)
+            finally:
+                self.waited += time.monotonic() - since
+
+        return asked
 
     def execute(self, calls):
         if not calls:
@@ -1456,6 +1480,10 @@ class StreamingToolExecutor:
                 # The same thing not done yet ("Run a command"), for a row that is still
                 # running, waiting for approval, or was never allowed to run.
                 "ask": permission_label(tool),
+                # For the one line that stands for all the steps of a reply: what was done,
+                # and what is being done right now.
+                "did": activity_pair(tool),
+                "doing": running_label(tool),
             },
             task_id=tid,
         )
@@ -1507,7 +1535,7 @@ class StreamingToolExecutor:
             if problem := change_problem(name, args, ToolContext(state.workspace, state=state)):
                 impossible.append(problem)
                 return "no"
-            return self.resolver(name, args, state)
+            return self._waiting(self.resolver)(name, args, state)
 
         # Asked and refused in this very turn: the answer still stands.
         signature = (tool, json.dumps(args, sort_keys=True, default=str))
@@ -1543,7 +1571,7 @@ class StreamingToolExecutor:
             teams=self.teams,
             read_cache=getattr(self.engine, "_read_cache", None),
             widget_action=self.widget_action,
-            ask_user=self.ask_user,
+            ask_user=self.ask_user and self._waiting(self.ask_user),
         )
 
         def run() -> Iterator[str]:
@@ -1726,9 +1754,11 @@ class QueryEngine:
         opened, and after a switch nothing on screen told two models' answers apart.
         """
         usage = self.turn_usage()
+        # A command that waited for a yes over lunch made a five-second reply "1h 2m".
+        took = time.monotonic() - self._turn_started - self.executor.waited
         return {
             "model": self.state.active_model_spec or self.model,
-            "seconds": round(time.monotonic() - self._turn_started, 1),
+            "seconds": round(max(0.0, took), 1),
             **{k: v for k, v in usage.items() if v},
             "cost": self.cost_report(usage),
         }
@@ -2278,6 +2308,7 @@ class QueryEngine:
         # line reported the running total while reading like a per-turn cost.
         self._usage_at_turn_start = dict(self._usage)
         self._turn_started = time.monotonic()
+        self.executor.waited = 0.0
         self._plan_shown_this_turn = False
         self._recent_calls = []
         self._recent_results = []

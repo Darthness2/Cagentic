@@ -235,7 +235,7 @@ def test_every_call_of_one_message_gets_its_own_result(page) -> None:
         (False, False),
         (True, False),
     ]
-    assert page.inner_text(".tool-summary") == "Used 3 tools, 1 failed"
+    assert page.inner_text(".tool-summary") == "Read a file, 1 failed"
 
 
 def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> None:
@@ -247,7 +247,7 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     assert page.inner_text(".note-row") == "This reply was stopped."
     until(lambda: not app[0].is_busy())
     after = reloaded(page)
-    assert "Reading" in after and "This reply was stopped." in after and "Listed directory" in after
+    assert "Reading" in after and "This reply was stopped." in after and "Listed folder" in after
 
 
 @pytest.mark.parametrize("case", ["approve", "alias"])
@@ -257,7 +257,8 @@ def test_stop_closes_an_open_approval(app, page, case) -> None:
     page.click("#stopBtn")
     page.wait_for_selector(".note-row")
     assert page.query_selector(".perm-box") is None
-    assert page.inner_text(".tool-summary") == "Used 1 tool, 1 not run"
+    what = "Write a file" if case == "approve" else "Run a command"
+    assert page.inner_text(".tool-summary") == f"{what}: stopped"
     assert page.text_content(".tool-row .tres") == "Stopped"
 
 

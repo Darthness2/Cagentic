@@ -147,3 +147,41 @@ def test_a_template_marker_on_a_tool_name_is_not_part_of_it(engine) -> None:
     )
 
     assert "notes.txt" in results(engine)[0]
+
+
+# -- what a call is about -----------------------------------------------------
+
+
+def test_every_tool_says_what_its_call_is_about() -> None:
+    """ "Replaced lines" had no file beside it, and "Used a skill" no name."""
+    said = {
+        ("replace_lines", "path"): "notes.md",
+        ("glob", "pattern"): "*.pdf",
+        ("skill", "name"): "tidy-photos",
+        ("agent_call", "prompt"): "Look for\n\n  duplicates",
+        ("set_workspace", "path"): "~/work",
+    }
+    for (name, key), value in said.items():
+        assert _summarize_args(name, {key: value}) == " ".join(value.split())
+    assert _summarize_args("grep", {"pattern": "Milk"}) == "Milk"
+    assert _summarize_args("grep", {"pattern": "Milk", "path": "src"}) == "Milk  in src"
+    assert len(_summarize_args("agent_call", {"prompt": "x" * 500})) < 80
+
+
+def test_the_time_of_a_reply_leaves_out_the_wait_for_a_yes(engine, monkeypatch) -> None:
+    """Approving a command a minute later made a five-second reply "1m 5s"."""
+    import cagentic.engine as engine_module
+
+    now = [100.0]
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: now[0])
+
+    def approve(name, args, state) -> str:
+        now[0] += 60
+        return "yes"
+
+    engine.executor.resolver = approve
+    call = ("call", ("write_file", {"path": "new.txt", "content": "hi"}))
+    run(engine, "write it", [call], [("delta", "Written.")])
+
+    assert (engine.state.workspace / "new.txt").read_text(encoding="utf-8") == "hi"
+    assert engine._reply_stats()["seconds"] < 5
