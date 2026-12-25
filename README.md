@@ -211,8 +211,10 @@ Persistent reminders work the same way but live in `~/.config/cagentic/reminders
 ```
 › remind me to renew my passport in 2 weeks
   → Added reminder  renew my passport @ in 2 weeks
-    ✓ added: [ ] r1a2b3c4d  renew my passport  (in 14d)
+    ✓ the reminder is set: renew my passport (on Friday 8 January at 17:27)
 ```
+
+Times are read the way people say them, in English, German and Turkish: "tomorrow at 9", "every weekday at 8:30", "morgen um 9", "yarın 9'da". What isn't clear is asked back, never guessed. Reminders ring while the desktop app is running, also in the tray, and one that was missed comes when the app is back, with the time it was due.
 
 When you launch Cagentic, overdue reminders are surfaced in the greeting so they don't get lost.
 
@@ -309,7 +311,7 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | | |
 |---|---|
 | `/tools` | list every tool the model can call |
-| `/groups [enable\|disable <name>]` | manage which tool groups are sent (default: files, web, mcp, shell, tasks, interaction, planning, system, coding, workspace, git, subagent, widgets; opt-in: life, browser, notes, reminders, teams, github) |
+| `/groups [enable\|disable <name>]` | manage which tool groups are sent (default: files, web, mcp, shell, tasks, interaction, planning, system, coding, workspace, git, subagent, memory, reminders, widgets; opt-in: life, browser, notes, teams, github) |
 | `/plan on\|off` | read-only mode |
 | `/effort low\|medium\|high` | how hard the model works per turn |
 | `/todo [add <text>\|done <n>\|clear]` | manage the per-session todo list |

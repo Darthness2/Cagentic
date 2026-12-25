@@ -1635,7 +1635,25 @@ def t_reminder_add(args: dict, ctx: ToolContext) -> str:
         return _unclear(e)
     if not r.due_at:
         return f"OK: saved without a time, so it will not ring: {r.text} [{r.id}]"
-    return f"OK: the reminder is set: {r.text} ({r.due()}) [{r.id}]"
+    return f"OK: the reminder is set: {r.text} ({r.due()}) [{r.id}]{_kept_silent(ctx)}"
+
+
+def _kept_silent(ctx: ToolContext) -> str:
+    """What keeps a reminder from being heard, so that nobody counts on one that stays silent."""
+    from .config import get_value
+
+    cfg = getattr(getattr(ctx, "engine", None), "config", None) or {}
+    if get_value(cfg, "proactive.enabled", True) is False:
+        return (
+            '\nIt will NOT ring: "Watch my schedule and deadlines" is off in Settings > '
+            "Notifications. Tell the user."
+        )
+    if get_value(cfg, "proactive.desktop_notifications", True) is False:
+        return (
+            "\nIt only shows inside Cagentic: desktop notifications are off in Settings > "
+            "Notifications. Tell the user."
+        )
+    return ""
 
 
 def _reminder_status(raw: Any) -> str | None:
@@ -5715,11 +5733,14 @@ TOOL_GROUPS: dict[str, list[str]] = {
 # it put the uncompactable floor at ~10k tokens, more than the whole context of
 # the model the README told people to install.
 #
-# The big absentees (`life`, `browser`, `notes`, `reminders`, `widgets`) are the
+# The big absentees (`life`, `browser`, `notes`) are the
 # assistant surface, and they are worth roughly three quarters of that cost
 # while being irrelevant to most turns. They are not gone: `tool_search` lets
 # the model find and ask for tools outside its schema set, and `/groups enable
 # life browser` turns them back on wholesale for anyone who came for them.
+#
+# `reminders` is the exception, about 400 tokens of the 5,000: "remind me tomorrow at nine" is
+# among the first things asked of an assistant, and a fresh install answered with a settings page.
 DEFAULT_GROUPS: set[str] = {
     "files",
     "web",
@@ -5734,13 +5755,14 @@ DEFAULT_GROUPS: set[str] = {
     "git",
     "subagent",
     "memory",
+    "reminders",
     # Stays enabled, but costs nothing here: `show_widget` is withheld unless
     # something is actually able to draw the result (see AppState.panels_enabled
     # and QueryEngine._tool_schemas), which in practice means the web UI.
     "widgets",
 }
 
-# The assistant surface, off by default and switched back on wholesale with
+# The assistant surface, switched on wholesale with
 # `/groups enable life browser notes reminders`. Named rather than re-listed so
 # `/groups` and the docs have one thing to point at.
 ASSISTANT_GROUPS: frozenset[str] = frozenset({"life", "browser", "notes", "reminders"})

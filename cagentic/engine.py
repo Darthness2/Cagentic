@@ -726,7 +726,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Reminders
     (
         "reminders",
-        '- **Reminders** (reminder_add, reminder_list, reminder_done, reminder_delete,\n  reminder_update): persistent to-dos. Always use reminder_add when the user\n  says "remind me to X" — never let it live only in chat history.',
+        '- **Reminders** (reminder_add, reminder_list, reminder_done, reminder_delete,\n  reminder_update): always use reminder_add when the user says "remind me to\n  X", with the time in their words. It rings while the Cagentic app is running,\n  also in the tray, once or on days of the week. Tell them the time it is set for.',
     ),
     # Personal OS
     (
@@ -881,7 +881,7 @@ _ABILITIES: tuple[tuple[str, str], ...] = (
     ("web", "looking things up on the web"),
     ("notes", "keeping notes"),
     ("reminders", "setting reminders"),
-    ("life", "keeping goals and a calendar"),
+    ("life", "keeping goals and a calendar, running a task every morning or week"),
     ("files", "working with files"),
     ("shell", "opening apps and running commands"),
     ("browser", "using their Chrome browser"),

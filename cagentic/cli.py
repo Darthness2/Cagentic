@@ -806,7 +806,8 @@ def _settle_in(agent: Agent) -> None:
         rems, notes_n = [], 0
     import time as _t
 
-    overdue = [r for r in rems if r.due_at and r.due_at < _t.time() and r.status == "pending"]
+    # Not one that comes back every day: nobody ticks off each time it rang.
+    overdue = [r for r in rems if r.due_at and r.due_at < _t.time() and not r.repeat]
 
     bits = []
     if rems:
@@ -815,14 +816,14 @@ def _settle_in(agent: Agent) -> None:
         bits.append(f"{notes_n} note{'s' if notes_n != 1 else ''} I remember")
     if bits:
         ui.info("I've got " + " and ".join(bits) + ".")
-        # The assistant tool groups are off by default because their schemas cost
-        # roughly three quarters of the context floor. Someone who already has
-        # notes and reminders saved came here for them, so say plainly that the
-        # data is still there but the model cannot reach it yet — otherwise this
-        # line reads as a promise the next turn quietly fails to keep.
-        from .tools import ASSISTANT_GROUPS, active_groups
+        # The tools for them can be switched off, and those for notes are at first. Someone who
+        # has some saved came here for them, so say plainly that the model can't reach them yet:
+        # otherwise this line reads as a promise the next turn quietly fails to keep.
+        from .tools import active_groups
 
-        missing = sorted(ASSISTANT_GROUPS - active_groups(agent.state.tool_groups))
+        saved = {"reminders"} if rems else set()
+        saved |= {"notes"} if notes_n else set()
+        missing = sorted(saved - active_groups(agent.state.tool_groups))
         if missing:
             ui.meta(f"ask me to use them with /groups enable {' '.join(missing)}")
     else:

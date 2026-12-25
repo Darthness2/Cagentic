@@ -2481,7 +2481,7 @@ class Gateway:
         "memory": ("Memory", "Remember things about you between chats"),
         "notes": ("Notes", "Save and search notes and past chats"),
         "reminders": ("Reminders", "Set and manage reminders"),
-        "life": ("Goals and calendar", "Goals, deadlines and calendar events"),
+        "life": ("Goals and calendar", "Goals, events, scheduled routines and your inbox"),
         "browser": ("Browser", "See and act in Chrome through the extension"),
         "mcp": ("MCP servers", "Tools from the MCP servers you configured"),
         "interaction": ("Questions", "Ask you a question when a choice is yours"),

@@ -9,6 +9,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -175,6 +176,21 @@ def test_a_time_that_is_not_understood_saves_nothing_and_says_how():
 
 def test_a_reminder_without_a_time_says_that_it_will_not_ring():
     assert "will not ring" in _call("reminder_add", text="Buy milk")
+
+
+def test_a_fresh_install_can_set_a_reminder():
+    """The tools for it were switched off at first: "remind me tomorrow" got a settings page."""
+    assert "reminders" in tools.DEFAULT_GROUPS
+
+
+def test_a_reminder_that_will_stay_silent_says_so():
+    def answer(**settings) -> str:
+        ctx = SimpleNamespace(engine=SimpleNamespace(config={"proactive": settings}))
+        return tools.dispatch("reminder_add", {"text": "Tea", "when": "in 2 hours"}, ctx)
+
+    assert "will NOT ring" in answer(enabled=False)
+    assert "only shows inside Cagentic" in answer(desktop_notifications=False)
+    assert "ring" not in answer() and "only shows" not in answer()
 
 
 def test_the_time_is_found_where_a_small_model_puts_it():
