@@ -8,6 +8,7 @@ purpose, and Unload pressed while a model is still loading has to win.
 
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -450,6 +451,26 @@ def test_changed_memory_settings_are_known_to_reload_the_model(monkeypatch) -> N
     assert again("big", 32768, load_options={"num_gpu": 30}) and again("big", 32768)
 
 
+def test_quitting_can_free_what_this_run_loaded_and_nothing_else(monkeypatch) -> None:
+    # Only the chosen model was freed: one used before a switch stayed for half an hour, and one
+    # that another program had loaded was thrown out although this app never sent it anything.
+    monkeypatch.setattr(ollama_client, "_LAST_ASKED", {})
+    monkeypatch.setattr(requests, "post", lambda url, **kw: _Answer(200))
+    monkeypatch.setattr(Call, "post", lambda _, url, **kw: _Answer(200))
+    here, there = OllamaClient("http://h:1"), OllamaClient("http://h:2")
+    here.load("Qwen3:latest")
+    here.short_answer("hf.co/A/B:Q4", "name this")
+    there.load("qwen3")
+    here.load_check("just-downloaded")  # gone by itself, and nobody has asked it anything
+    asked = [("http://h:1", "qwen3"), ("http://h:1", "hf.co/a/b:q4"), ("http://h:2", "qwen3")]
+    assert ollama_client.models_asked_for() == asked
+    assert here.unload("qwen3")
+    assert ollama_client.models_asked_for() == asked[1:]
+    monkeypatch.setattr(requests, "post", lambda url, **kw: _Answer(500))
+    assert not here.unload("hf.co/A/B:Q4")
+    assert ollama_client.models_asked_for() == asked[1:]
+
+
 def test_every_way_to_write_a_name_is_the_same_model() -> None:
     key = model_memory.model_key
     assert len({key(n) for n in ("qwen3", "Qwen3:latest", "library/qwen3")}) == 1
@@ -504,6 +525,9 @@ def test_ollamas_nanosecond_times_are_read_on_every_python() -> None:
 class _Answer:
     def __init__(self, status: int = 200, text: str = "{}") -> None:
         self.status_code, self.text = status, text
+
+    def json(self) -> dict:
+        return json.loads(self.text)
 
 
 @pytest.mark.parametrize(("keep", "sent"), [("1h", "1h"), (0, "30m"), ("0", "30m"), (-1, -1)])
