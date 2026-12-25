@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from cagentic.agent import Agent
-from cagentic.gateway import GATEWAY_COMMANDS, Gateway
+from cagentic.gateway import GATEWAY_COMMANDS, Gateway, _as_title
 from cagentic.ollama_client import OllamaClient
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -75,8 +75,14 @@ def test_a_local_reply_does_not_claim_to_have_cost_nothing() -> None:
 
 def test_titles_lose_their_markdown() -> None:
     assert "function plainTitle(t)" in _JS
-    source = (_ROOT / "cagentic" / "gateway.py").read_text(encoding="utf-8")
-    assert 're.sub(r"[*_`#]+", "", lines[0])' in source
+    assert _as_title('"**Binary search**"') == "Binary search"
+    assert _as_title("\n# Trip to Rome.\nwhy I chose it") == "Trip to Rome"
+
+
+def test_a_model_thinking_out_loud_is_not_a_chat_title() -> None:
+    """Mete's sidebar, Dec 25: a template that ignores "don't think" answers with the start of
+    its reasoning, cut at the length limit."""
+    assert _as_title("Okay, the user is asking for the capital of France. I need t") == ""
 
 
 def test_message_actions_keep_an_accessible_name_when_icon_only() -> None:

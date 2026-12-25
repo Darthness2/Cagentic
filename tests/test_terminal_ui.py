@@ -53,6 +53,7 @@ _MD_CORPUS = {
         "* **Star bullet** — the other marker\n"
     ),
     "headers": "# Big\n\n## Medium\n\n### Small\n\nbody text after\n",
+    "a long header": "## A heading longer than a streamed fragment\n\nbody text after\n",
     "inline code": "Run `pip install -e .` then `pytest -q` to check.\n",
     "links": "See [the docs](https://example.com/a) and [more](https://x.y/z).\n",
     "nested indent": "  - indented bullet **bold** here\n    - deeper one\n",

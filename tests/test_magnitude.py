@@ -124,7 +124,7 @@ def _delta(finish=None, **delta):
 ASK = [{"role": "user", "content": "hi"}]
 
 
-def test_reasoning_is_wrapped_and_tool_calls_are_assembled(server):
+def test_reasoning_stays_apart_and_tool_calls_are_assembled(server):
     part = {"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": '{"path":'}}
     rest = {"index": 0, "function": {"arguments": '"a.txt"}'}}
     server.reply = _stream(
@@ -144,8 +144,9 @@ def test_reasoning_is_wrapped_and_tool_calls_are_assembled(server):
     )
     events = list(_client(server).chat_stream_assembled(MODEL, ASK))
     done = events[-1][1]
-    text = "<think>Look first.</think>Reading."
-    assert "".join(v for k, v in events if k == "delta") == text == done["message"]["content"]
+    message = done["message"]
+    assert "".join(v for k, v in events if k == "delta") == "Reading." == message["content"]
+    assert "".join(v for k, v in events if k == "thinking") == "Look first." == message["thinking"]
     assert done["message"]["tool_calls"] == [
         {"id": "c1", "function": {"name": "read_file", "arguments": {"path": "a.txt"}}}
     ]

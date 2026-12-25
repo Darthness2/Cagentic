@@ -516,67 +516,63 @@ function extractHud(text){
   }
   return out;
 }
-const THINK_RX=/<think(?:ing)?>([\s\S]*?)<\/think(?:ing)?>/gi;
-/* Local reasoning models (DeepSeek-R1, QwQ, ...) wrap their reasoning in
-   <think> tags inside the ordinary content stream. Nothing here handled them,
-   so the tags were escaped and rendered as literal text in the answer body.
-   The terminal has shown this as dim italic since day one; the web UI showed
-   the raw markup. */
-function stripThink(text){ return (text||'').replace(THINK_RX,'').trim(); }
-function extractThink(text){
-  const out=[]; let m; THINK_RX.lastIndex=0;
-  while((m=THINK_RX.exec(text||''))!==null){ const t=(m[1]||'').trim(); if(t) out.push(t); }
-  return out;
-}
-/* A streaming reply is open-ended: until </think> arrives the reasoning has no
-   closing tag, so THINK_RX matched nothing and "<think>The user wants..." was
-   painted into the answer as text (Dec 20 chat review). While streaming, an
-   unclosed block is reasoning still being written, and a half-typed tag at the
-   very end is held back for the frame it takes the rest to arrive. */
-const THINK_OPEN_RX=/<think(?:ing)?>([\s\S]*)$/i;
-const THINK_PARTIAL_RX=/<\/?(?:t|th|thi|thin|think|thinki|thinkin|thinking)?$/i;
-function stripThinkLive(text,final){
-  let s=stripThink(text).replace(THINK_OPEN_RX,'');
-  if(!final) s=s.replace(THINK_PARTIAL_RX,'');
-  return s.trim();
-}
-function openThink(text){
-  const m=THINK_OPEN_RX.exec((text||'').replace(THINK_RX,''));
-  return m?m[1].replace(THINK_PARTIAL_RX,'').trim():null;
-}
-/* Reasoning belongs to the reply it explains. It used to be appended to the
-   thread wherever the stream happened to be: below the finished answer while
-   streaming, outside the avatar column on reload. Now each reply has at most
-   one "Thought process" disclosure at the top of its content, above the tools,
-   the way the other assistants show it. Reasoning from later steps of the same
-   reply is added to that one block rather than stacking new ones. */
+// ---- REASONING --------------------------------------------------------------
+/* The gateway sends a model's reasoning in its own events, never inside the
+   answer (cagentic/reasoning.py says why), so this only has to draw it. Each
+   reply has at most one block, at the top of its content and above the tools,
+   the way the other assistants show it. Later steps of the same reply (think,
+   use a tool, think again) add to that block and to its time. */
 function rowThinkBox(row){
   const content=row&&row.querySelector('.assistant-content'); if(!content) return null;
   let box=content.querySelector(':scope > .think-box');
   if(!box){
     box=document.createElement('details'); box.className='think-box';
     box.innerHTML='<summary><svg class="ico sm think-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="think-label">Thought process</span></summary><div class="think-body"></div>';
+    box._text=document.createTextNode(''); box.lastElementChild.appendChild(box._text);
+    box._ms=0; box._from=0; box._ended=0;
     content.insertBefore(box,content.firstChild);
   }
   return box;
 }
-function addThinkingBlock(text,row){
-  text=(text||'').trim(); if(!text) return null;
-  row=row||ensureLiveAssistant();
-  const box=rowThinkBox(row); if(!box) return null;
-  const body=box.querySelector('.think-body');
-  const prev=(body.textContent||'').trim();
-  if(prev) body.insertAdjacentHTML('beforeend','\n\n'+esc(text));
-  else body.outerHTML='<div class="think-body">'+esc(text)+'</div>';
-  box._prev=box.querySelector('.think-body').textContent;
-  scrollDown(); return box;
+function fmtSeconds(ms){
+  const s=Math.max(1,Math.round(ms/1000));
+  return s<60?s+'s':Math.floor(s/60)+'m'+(s%60?' '+(s%60)+'s':'');
 }
-function setThinkLabel(box,text){ const l=box&&box.querySelector('.think-label'); if(l) l.textContent=text; }
-function finishThinkBox(box){
-  if(!box||!box.classList.contains('live')) return;
-  box.classList.remove('live');
-  const secs=box._start?Math.max(1,Math.round((Date.now()-box._start)/1000)):0;
-  setThinkLabel(box,secs?'Thought for '+secs+'s':'Thought process');
+function labelThinkBox(box){
+  const running=box._from>0, ms=box._ms+(running?Date.now()-box._from:0);
+  const text=running?'Thinking'+(ms>=1000?' '+fmtSeconds(ms):''):(ms>0?'Thought for '+fmtSeconds(ms):'Thought process');
+  const label=box.querySelector('.think-label');
+  if(label.textContent!==text) label.textContent=text;
+}
+function addThinking(row,text,ms){
+  const box=text?rowThinkBox(row):null; if(!box) return null;
+  const body=box.lastElementChild, follow=body.scrollHeight-body.scrollTop-body.clientHeight<24;
+  // A text node: what a model thinks is never read as markup.
+  box._text.appendData(text);
+  box._ms+=ms||0; labelThinkBox(box);
+  if(follow) body.scrollTop=body.scrollHeight;
+  return box;
+}
+function liveThinking(d){
+  const row=ensureLiveAssistant();
+  let text=d.text||''; if(!text) return;
+  const box=rowThinkBox(row);
+  if(d.reclaim){
+    // What this step had shown as its answer was still the model thinking, and so was the
+    // time it took.
+    if(live.body){
+      if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
+      live.body.remove(); live.body=null; live.raw='';
+    }
+    if(box._ended) box._ms+=Date.now()-box._ended;
+  } else if(!box._from&&box._text.length&&!/^\n/.test(text)) text='\n\n'+text;
+  if(d.delta&&!box._from){ box._from=Date.now(); box.classList.add('live'); live.thinkBox=box; }
+  addThinking(row,text,0);
+}
+function finishThinking(){
+  const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
+  box._ended=Date.now(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
+  box.classList.remove('live'); labelThinkBox(box);
 }
 function addPlanBlock(steps){
   if(!steps||!steps.length) return null;
@@ -584,20 +580,6 @@ function addPlanBlock(steps){
   p.innerHTML='<div class="ph">Plan</div><ol>'+steps.map(s=>'<li>'+esc(s)+'</li>').join('')+'</ol>';
   getThread().appendChild(p); scrollDown(); return p;
 }
-/* Reasoning arrives incrementally on the delta stream, so the live block is
-   rewritten in place rather than appended once per token. */
-function syncThinking(raw){
-  const blocks=extractThink(raw), open=openThink(raw);
-  if(!blocks.length&&open===null) return;
-  if(!live.thinkBox||!live.thinkBox.isConnected) live.thinkBox=rowThinkBox(ensureLiveAssistant());
-  const box=live.thinkBox; if(!box) return;
-  const cur=blocks.concat(open?[open]:[]).join('\n\n');
-  box.querySelector('.think-body').textContent=[box._prev||'',cur].filter(Boolean).join('\n\n');
-  if(open!==null){
-    if(!box.classList.contains('live')){ box._start=box._start||Date.now(); box.classList.add('live'); setThinkLabel(box,'Thinking'); }
-  } else finishThinkBox(box);
-}
-
 function stripHud(text){ return (text||'').replace(HUD_RX,'').trim(); }
 
 // Panel types that render inline in the chat and the user can act on.
@@ -1976,7 +1958,7 @@ function wireReplyActions(row){
     // their fences, everything else loses its markup.
     // The reply's own markdown is the faithful copy: lists keep their numbers
     // and line breaks, which reading the rendered blocks back ran together.
-    const raw=(row._rawParts||[]).map(t=>stripThink(stripHud(t)).trim()).filter(Boolean).join('\n\n');
+    const raw=(row._rawParts||[]).map(t=>stripHud(t)).filter(Boolean).join('\n\n');
     if(raw) return raw;
     const bodies=[...row.querySelectorAll('.msg-body')]; if(!bodies.length) return '';
     const parts=[];
@@ -2314,21 +2296,13 @@ function ensureLiveBody(){
   live.body=body; live.raw=''; return body;
 }
 // Keep each finished stretch of the live reply as markdown, for Copy.
-// A reply's reasoning can come in several steps (think, use a tool, think
-// again). Each finished step is kept so the next one adds to it.
-function settleLiveThink(){
-  const box=live.thinkBox; if(!box||!box.isConnected) return;
-  finishThinkBox(box); box._prev=box.querySelector('.think-body').textContent;
-}
 function stashLiveRaw(){
   if(live.row&&live.raw) (live.row._rawParts=live.row._rawParts||[]).push(live.raw);
 }
 function settleLiveSegment(){
   stashLiveRaw();
   if(live.body){ flushLiveBody(); live.body.classList.remove('cursor'); live.body.dataset.settled='true'; }
-  // After the last paint: settling first and painting after added this
-  // step's reasoning to the block a second time.
-  settleLiveThink();
+  finishThinking();
   live.body=null; live.raw='';
 }
 // md() parses a whole document, so running it on a half-arrived reply makes the
@@ -2374,8 +2348,7 @@ function completeStreamingMarkdown(src,final){
 function paintLiveBody(final){
   _liveRenderFrame=0; _liveLastPaint=Date.now();
   if(!live.body||!live.body.isConnected) return;
-  syncThinking(live.raw);
-  live.body.innerHTML=md(completeStreamingMarkdown(stripThinkLive(stripHud(live.raw),final===true),final===true));
+  live.body.innerHTML=md(completeStreamingMarkdown(stripHud(live.raw),final===true));
   live.body.classList.add('cursor'); scrollDown();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
@@ -2393,13 +2366,14 @@ function flushLiveBody(){
   paintLiveBody(true);
 }
 function settleLiveBody(discard=false){
+  finishThinking();
   if(!live.body) return;
   if(discard){
     if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
     _liveRenderFrame=0;
     live.body.closest('.msg-row.assistant')?.remove();
   } else {
-    flushLiveBody(); stashLiveRaw(); settleLiveThink();
+    flushLiveBody(); stashLiveRaw();
     live.body.classList.remove('cursor');
   }
   live.body=null; live.raw='';
@@ -2432,6 +2406,7 @@ function handle(ev){
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
   if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
+  if(k!=='thinking'&&k!=='context'&&k!=='chat_titled') finishThinking();
   if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.row.classList.remove('tool-only');
@@ -2440,18 +2415,13 @@ function handle(ev){
     scheduleLiveBody();
   } else if(k==='assistant'){
     const txt=(d.text||'');
-    if(!live.body&&stripThink(stripHud(txt)).trim()){ensureLiveBody();live.body.innerHTML=md(stripThink(stripHud(txt)));live.raw=txt;live.row.classList.remove('tool-only');}
+    if(!live.body&&stripHud(txt)){ensureLiveBody();live.body.innerHTML=md(stripHud(txt));live.raw=txt;live.row.classList.remove('tool-only');}
     else if(live.body){ live.raw=txt; flushLiveBody(); }
-    syncThinking(txt);
     if(live.body) live.body.classList.remove('cursor');
     renderPanels(txt);
     if(state.voiceOut){ const p=plain(txt); if(p) speak(p); }
   } else if(k==='thinking'){
-    /* The engine emits this for models that wrap reasoning in <think> tags.
-       Nothing rendered it before, so on the web the reasoning was either lost
-       (non-streaming) or dumped raw into the answer body (streaming). */
-    addThinkingBlock(d.text||'',ensureLiveAssistant());
-    settleLiveSegment();
+    liveThinking(d);
   } else if(k==='plan'){
     addPlanBlock(d.steps||[]); settleLiveSegment();
   } else if(k==='tool_call'){
@@ -2496,7 +2466,7 @@ function handle(ev){
     api('/api/bootstrap').then(b=>{ if(b&&Array.isArray(b.chats)){ state.chats=b.chats; state.projects=b.projects||state.projects; renderSessions(); } }).catch(()=>{});
     return;
   } else if(k==='done'){
-    flushLiveBody(); stashLiveRaw(); settleLiveThink(); live.raw='';
+    flushLiveBody(); stashLiveRaw(); live.raw='';
     if(live.body) live.body.classList.remove('cursor'); live.body=null;
     if(_thinkTimer){clearInterval(_thinkTimer);_thinkTimer=null;}
     /* turn_usage is this turn alone; usage is the session running total, which
@@ -3100,9 +3070,9 @@ function setCurrent(cur){
   hideContextMeter();
   if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); return; }
   compactOrb(true);
-  let idx=0, pendingTools=[], pendingThinks=[];
+  let idx=0, pendingTools=[], pendingThinks=[], pendingMs=0;
   // Reasoning is shown inside the reply it led to, so it waits for that row.
-  const withThinks=row=>{ if(pendingThinks.length){ addThinkingBlock(pendingThinks.join('\n\n'),row); pendingThinks=[]; } return row; };
+  const withThinks=row=>{ if(pendingThinks.length){ addThinking(row,pendingThinks.join('\n\n'),pendingMs); pendingThinks=[]; pendingMs=0; } return row; };
   _stick=true;
   cur.messages.forEach(m=>{
     let row;
@@ -3111,9 +3081,9 @@ function setCurrent(cur){
       row=addUser(m.content); idx++;
     }
     else {
-      pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim()));
+      pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim())); pendingMs+=m.thinking_ms||0;
       addPlanBlock(m.plan||[]);
-      const html=md(stripThink(stripHud(m.content)));
+      const html=md(stripHud(m.content));
       const hasContent=html&&html.trim();
       // The backend pairs persisted calls with their summaries and results.
       // Use that same shape as the live SSE renderer; falling back to names
@@ -4028,7 +3998,7 @@ function syncHeaderMenu(){
 function conversationText(){
   return [...getThread().querySelectorAll('.msg-row')].map(row=>{
     if(row.classList.contains('user')) return 'You:\n'+(row._displayMessage||row.querySelector('.bubble').textContent||'').trim();
-    const raw=(row._rawParts||[]).map(t=>stripThink(stripHud(t)).trim()).filter(Boolean).join('\n\n');
+    const raw=(row._rawParts||[]).map(t=>stripHud(t)).filter(Boolean).join('\n\n');
     const text=raw||[...row.querySelectorAll('.msg-body')].map(b=>(b.textContent||'').trim()).filter(Boolean).join('\n\n');
     return text?'Cagentic:\n'+text:'';
   }).filter(Boolean).join('\n\n');

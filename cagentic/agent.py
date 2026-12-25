@@ -153,7 +153,7 @@ class Agent:
         interrupt_check = active_ta.make_interrupt_check() if active_ta else None
         try:
             for msg in gen:
-                if msg.kind == "delta":
+                if msg.kind == "delta" or msg.data.get("delta"):
                     bar.on_delta(msg.data.get("text", ""))
                 elif msg.kind == "done":
                     post_ctx = sum(
@@ -340,7 +340,9 @@ def _stream_emit(s: str) -> None:
 def render_event(event: Message, rs: _RenderState) -> None:
     k, d = event.kind, event.data
 
-    if k != "delta":
+    # Reasoning that arrives in pieces is part of the same running reply.
+    streams = k == "delta" or (k == "thinking" and bool(d.get("delta")))
+    if not streams:
         _end_stream_line(rs)
 
     # Any event that prints something else closes the in-place tool run —
@@ -348,13 +350,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
     if k not in ("tool_call", "tool_result"):
         rs.run = None
 
-    if k == "thinking":
-        ui.thinking(d["text"])
-    elif k == "plan":
-        ui.plan(d["steps"])
-    elif k == "narration":
-        ui.meta(d["text"])
-    elif k == "delta":
+    if streams:
         if not rs.streaming:
             rs.md = ui.StreamMarkdown(
                 emit=_stream_emit,
@@ -365,8 +361,19 @@ def render_event(event: Message, rs: _RenderState) -> None:
             )
             rs.streaming = True
         if rs.md is not None:
-            rs.md.feed(d["text"])
+            if d.get("reclaim"):
+                # Already printed as the answer, and a terminal can't take it back.
+                rs.md.end_reasoning()
+                ui.meta("↑ that was the model thinking; its answer starts here")
+            else:
+                rs.md.feed(d["text"], dim=k == "thinking")
         rs.streamed_any = True
+    elif k == "thinking":
+        ui.thinking(d["text"])
+    elif k == "plan":
+        ui.plan(d["steps"])
+    elif k == "narration":
+        ui.meta(d["text"])
     elif k == "assistant":
         rs.final_text = d["text"]
         if rs.streamed_any and rs.streamed_visible:

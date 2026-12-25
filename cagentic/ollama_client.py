@@ -946,27 +946,25 @@ class OllamaClient:
         think: bool | None = None,
     ) -> Iterator[tuple[str, Any]]:
         """Higher-level streaming: yields ('delta', text) events as content
-        arrives, then a single ('done', payload) with the fully assembled
-        message and usage counters.
+        arrives and ('thinking', text) events as reasoning does, then a single
+        ('done', payload) with the fully assembled message and usage counters.
 
             payload = {
-                'message': {'role','content','tool_calls'},
+                'message': {'role','content','thinking','tool_calls'},
                 'eval_count': int,
                 'prompt_eval_count': int,
                 'total_duration_ns': int,
             }
         """
-        full = ""
+        full = thinking = ""
         # Tool calls can arrive in ANY chunk — not necessarily the final
         # `done` one. Accumulate them across the whole stream; reading only
         # the done chunk silently drops calls and the turn renders nothing.
         tool_calls: list[dict] = []
         role = "assistant"
-        # Ollama returns reasoning in its own `thinking` field rather than inline. Wrapping it in
-        # <think> tags puts it on the path every consumer already has: the engine extracts it, the
-        # terminal renders it, and the web page and phone both split it out of the answer. Without
-        # this the field was simply dropped, which is why reasoning was invisible on the gateway.
-        thinking_open = False
+        # Ollama returns reasoning in its own `thinking` field, and it stays apart from the answer.
+        # It used to be wrapped in <think> tags inside the answer, which broke as soon as a model
+        # mentioned those tags while thinking (see `reasoning`).
         try:
             stream = self.chat_stream(model, messages, tools, options, think=think)
             first = next(stream, None)
@@ -978,34 +976,25 @@ class OllamaClient:
             msg = chunk.get("message") or {}
             if msg.get("role"):
                 role = msg["role"]
-            reasoning = msg.get("thinking") or ""
-            if reasoning:
-                piece = ("<think>" if not thinking_open else "") + reasoning
-                thinking_open = True
-                full += piece
-                yield ("delta", piece)
+            thought = msg.get("thinking") or ""
+            if thought:
+                thinking += thought
+                yield ("thinking", thought)
             delta = msg.get("content") or ""
             if delta:
-                if thinking_open:
-                    delta = "</think>" + delta
-                    thinking_open = False
                 full += delta
                 yield ("delta", delta)
             tc = msg.get("tool_calls")
             if tc:
                 tool_calls.extend(tc)
             if chunk.get("done"):
-                # A model that reasoned but then said nothing would leave the tag open.
-                if thinking_open:
-                    full += "</think>"
-                    yield ("delta", "</think>")
-                    thinking_open = False
                 yield (
                     "done",
                     {
                         "message": {
                             "role": role,
                             "content": full,
+                            "thinking": thinking,
                             "tool_calls": tool_calls,
                         },
                         "eval_count": int(chunk.get("eval_count") or 0),
@@ -1026,6 +1015,7 @@ class OllamaClient:
                 "message": {
                     "role": role,
                     "content": full,
+                    "thinking": thinking,
                     "tool_calls": tool_calls,
                 },
                 "eval_count": 0,

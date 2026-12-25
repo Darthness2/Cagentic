@@ -5,8 +5,8 @@ experts there, the next ones in RAM and the rest on the SSD. It speaks the OpenA
 so this builds on `OpenAIClient`'s message rules and changes what differs for a local engine:
 
 - nothing leaves the computer, so there is no key, and proxy settings are ignored;
-- reasoning arrives in `reasoning_content` and is wrapped in <think> tags, the one shape every
-  front end already draws (`OllamaClient` does the same);
+- reasoning arrives in `reasoning_content` and is handed on apart from the answer, as
+  `OllamaClient` does;
 - the first message can spend minutes loading a 40 GB model, so the read timeout is long;
 - errors are the engine's own sentence, not "400 Client Error" and a URL;
 - when nothing answers, `ensure` gets one chance to start the engine before the chat fails.
@@ -198,13 +198,11 @@ class MagnitudeClient(OpenAIClient):
             message = data["choices"][0]["message"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise OpenAIError("Magnitude sent an answer that couldn't be read.") from exc
-        content = message.get("content") or ""
-        if message.get("reasoning_content"):
-            content = f"<think>{message['reasoning_content']}</think>{content}"
         usage = _usage(data.get("usage"))
         return {
             "role": "assistant",
-            "content": content,
+            "content": message.get("content") or "",
+            "thinking": message.get("reasoning_content") or "",
             "tool_calls": self._calls(message.get("tool_calls") or []),
             "usage": {
                 "input": usage["prompt_eval_count"],
@@ -224,8 +222,8 @@ class MagnitudeClient(OpenAIClient):
         body["stream"] = True
         body["stream_options"] = {"include_usage": True}
         started = time.monotonic()
-        full = ""
-        thinking = finished = False
+        full = thinking = ""
+        finished = False
         calls: dict[int, dict] = {}
         usage: dict = {}
         with self._post(body, stream=True) as r:
@@ -248,16 +246,12 @@ class MagnitudeClient(OpenAIClient):
                     usage = chunk.get("usage") or usage
                     choice = (chunk.get("choices") or [{}])[0]
                     delta = choice.get("delta") or {}
-                    piece = ""
                     if delta.get("reasoning_content"):
-                        piece = ("" if thinking else "<think>") + delta["reasoning_content"]
-                        thinking = True
+                        thinking += delta["reasoning_content"]
+                        yield ("thinking", delta["reasoning_content"])
                     if delta.get("content"):
-                        piece += ("</think>" if thinking else "") + delta["content"]
-                        thinking = False
-                    if piece:
-                        full += piece
-                        yield ("delta", piece)
+                        full += delta["content"]
+                        yield ("delta", delta["content"])
                     for tc in delta.get("tool_calls") or []:
                         acc = calls.setdefault(
                             tc.get("index", 0),
@@ -270,15 +264,13 @@ class MagnitudeClient(OpenAIClient):
                     finished = finished or bool(choice.get("finish_reason"))
             except requests.RequestException as exc:
                 raise OpenAIError("Magnitude stopped in the middle of the reply.") from exc
-        if thinking:
-            full += "</think>"
-            yield ("delta", "</think>")
         yield (
             "done",
             {
                 "message": {
                     "role": "assistant",
                     "content": full,
+                    "thinking": thinking,
                     # Half a call from a cut stream must not run with arguments it guessed.
                     "tool_calls": self._calls([calls[i] for i in sorted(calls)])
                     if finished

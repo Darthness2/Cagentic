@@ -70,7 +70,14 @@ def _approx_message_tokens(m: dict) -> int:
 
 
 def _approx_tokens(messages: list[dict]) -> int:
-    return sum(_approx_message_tokens(m) for m in messages)
+    total = sum(_approx_message_tokens(m) for m in messages)
+    # Reasoning goes back to the model only while it works on the same request
+    # (engine.normalize_messages_for_api), so older reasoning costs nothing.
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            break
+        total += len(str(m.get("thinking") or "")) // 4
+    return total
 
 
 # Public alias — the engine and agent shim import this so the token estimate
@@ -114,14 +121,13 @@ def messages_after_boundary(messages: list[dict]) -> list[dict]:
 
 # --------- snipCompact ---------------------------------------------------
 
-_SNIP_THINK_RX = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.DOTALL | re.IGNORECASE)
 
+def snip_compact(messages: list[dict]) -> int:
+    """Drop empty / duplicate-consecutive messages. Returns the number dropped.
 
-def snip_compact(messages: list[dict], keep_recent_think: int = 2) -> int:
-    """Drop empty / duplicate-consecutive messages AND strip <think>…</think>
-    blocks from assistant messages older than the last `keep_recent_think`
-    assistant turns. Thinking is reasoning, not decisions — keeping it forever
-    just bloats the context. Returns the number of changes made.
+    It used to strip old reasoning too. That is not what the model is sent any more, and doing it
+    here emptied the "Thought" blocks of a saved chat two replies back and announced the few
+    hundred characters as "Older messages condensed" (Mete's screenshot, Dec 25 2026).
     """
     kept: list[dict] = []
     removed = 0
@@ -129,8 +135,9 @@ def snip_compact(messages: list[dict], keep_recent_think: int = 2) -> int:
         role = m.get("role")
         content = (m.get("content") or "").strip()
         tool_calls = m.get("tool_calls") or []
-        # Empty assistant messages with no tool_calls are zombies.
-        if role == "assistant" and not content and not tool_calls:
+        # Empty assistant messages with no tool_calls are zombies. One with reasoning is a reply
+        # the user stopped, or a model that thought and then said nothing.
+        if role == "assistant" and not content and not tool_calls and not m.get("thinking"):
             removed += 1
             continue
         # Drop exact-duplicate consecutive user/system frames.
@@ -153,17 +160,6 @@ def snip_compact(messages: list[dict], keep_recent_think: int = 2) -> int:
             removed += 1
             continue
         kept.append(m)
-    # Strip <think> blocks from older assistant messages.
-    asst_idxs = [i for i, m in enumerate(kept) if m.get("role") == "assistant"]
-    cutoff = len(asst_idxs) - keep_recent_think
-    if cutoff > 0:
-        for i in asst_idxs[:cutoff]:
-            c = kept[i].get("content") or ""
-            if "<think" in c.lower():
-                new_c = _SNIP_THINK_RX.sub("", c).strip()
-                if new_c != c:
-                    kept[i]["content"] = new_c
-                    removed += 1
     if removed:
         messages.clear()
         messages.extend(kept)

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
-from . import hooks, tuning, ui
+from . import hooks, reasoning, tuning, ui
 from .background import BackgroundExecutor
 from .config import set_model_capability
 from .learn import Learner
@@ -139,12 +139,16 @@ def _context_overflow(text: str) -> tuple[int, int] | None:
     return None
 
 
+# For a model that ended its turn without writing anything. Asked once per turn.
+_ANSWER_NUDGE = "You stopped before writing a reply. Write your reply to me now."
+_PLAN_NUDGE = "You wrote the plan and stopped. Carry it out now."
+NO_ANSWER = "The model stopped without writing an answer. Try again, or pick another model."
+
 # Tools that only make sense when something renders their output.
 _PANEL_TOOLS = frozenset({"show_widget"})
 
 _TOOL_TAG_RX = re.compile(r"<tool>\s*(\{.*?\})\s*</tool>", re.DOTALL)
 _PLAN_RX = re.compile(r"<plan>(.*?)</plan>", re.DOTALL | re.IGNORECASE)
-_THINK_RX = re.compile(r"<think(?:ing)?>(.*?)</think(?:ing)?>", re.DOTALL | re.IGNORECASE)
 _FENCE_RX = re.compile(r"```(?:json|JSON)?\s*\n?(.*?)\n?\s*```", re.DOTALL)
 _DS_BAR = r"[｜|]"
 _DEEPSEEK_CALL_RX = re.compile(
@@ -240,17 +244,6 @@ def _extract_plan(text: str) -> tuple[list[str], str]:
             steps.append(s)
     cleaned = (text[: m.start()] + text[m.end() :]).strip()
     return steps, cleaned
-
-
-def _extract_thinking(text: str) -> tuple[list[str], str]:
-    blocks: list[str] = []
-
-    def _consume(m):
-        blocks.append(m.group(1).strip())
-        return ""
-
-    cleaned = _THINK_RX.sub(_consume, text).strip()
-    return blocks, cleaned
 
 
 def _strip_fakes(text: str) -> tuple[bool, str]:
@@ -609,7 +602,6 @@ Working principles:
 - ACT, don't narrate. If the user asks for something you have a tool for, call
   it. Don't write paragraphs about how you're going to.
 - One step at a time: call a tool, look at the result, decide the next move.
-- Wrap private reasoning in <think>...</think>. The user sees it dimmed.
 - For complex multi-step requests, emit a <plan>step\\nstep\\nstep</plan>
   ONCE at the start of your first reply, then just execute.
 - Don't re-read a note or file you just read this turn. The content is still
@@ -830,13 +822,37 @@ def event_payload(event: "Message") -> dict:
 def normalize_messages_for_api(messages: list[dict]) -> list[dict]:
     # 'images' carries inline screenshots through to vision-capable models.
     keep_keys = {"role", "content", "tool_calls", "name", "tool_call_id", "images"}
+    # A model that is part-way through a request (it called a tool) picks up where its reasoning
+    # left off. For an answered request the reasoning is spent: chat templates drop it, and
+    # sending it anyway fills a small window with thoughts about old questions. A client whose
+    # provider has no field for it leaves it out.
+    request = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
     out: list[dict] = []
-    for m in messages:
+    for i, m in enumerate(messages):
         cleaned = {k: v for k, v in m.items() if k in keep_keys}
         if cleaned.get("role") == "system" and BOUNDARY_MARKER in (cleaned.get("content") or ""):
             continue
+        if m.get("role") == "assistant":
+            if m.get("thinking") and i > request:
+                cleaned["thinking"] = m["thinking"]
+            elif not str(m.get("content") or "").strip() and not m.get("tool_calls"):
+                # Only reasoning, or nothing at all. It is kept for the person to read, but
+                # Anthropic refuses an empty message.
+                continue
         out.append(cleaned)
     return out
+
+
+def _separate_reasoning(message: dict) -> dict:
+    """A saved reply in today's shape: chats from before Dec 25 2026 hold the reasoning in the
+    text, in tags, some of them cut in the wrong place (see `reasoning`)."""
+    content = message.get("content")
+    if message.get("role") != "assistant" or "thinking" in message or not isinstance(content, str):
+        return message
+    thinking, answer = reasoning.split(content)
+    if not thinking:
+        return message
+    return {**message, "content": answer, "thinking": thinking}
 
 
 def _call_is_concurrent_safe(call, messages: list | None = None) -> bool:
@@ -1147,6 +1163,7 @@ class QueryEngine:
         self._plan_shown_this_turn = False
         # Why the last non-streaming retry failed, so the chat can say so.
         self._last_retry_error = ""
+        self._nudge = ""
         self._usage = {"input": 0, "output": 0, "ms": 0, "cache_read": 0, "cache_write": 0}
         self._usage_at_turn_start: dict = dict(self._usage)
         self._read_cache: dict = {}
@@ -1222,7 +1239,7 @@ class QueryEngine:
 
         # A copy: the gateway asks from another thread while a turn may be appending.
         parts = {"instructions": 0, "tools": 0, "conversation": 0, "results": 0}
-        for message in list(self.messages):
+        for message in normalize_messages_for_api(list(self.messages)):
             role = message.get("role")
             content = str(message.get("content") or "")
             if role == "tool" or (role == "user" and content.startswith("Tool result for ")):
@@ -1361,7 +1378,7 @@ class QueryEngine:
         ):
             messages = [{"role": "system", "content": self._system_content()}] + list(messages)
         self.maybe_learn(ending=True)
-        self.messages = list(messages)
+        self.messages = [_separate_reasoning(m) for m in messages]
         # What was already said in a loaded chat was learned from (or not) when
         # it happened; only what comes next is new.
         self.learner.restart(self.messages)
@@ -1558,6 +1575,8 @@ class QueryEngine:
                 )
 
         max_steps = tuning.read(self.config, "max_steps")
+        self._nudge = ""
+        nudged = False
         for _ in range(max_steps):
             for note in self.background.drain_notifications():
                 inject = (
@@ -1582,6 +1601,9 @@ class QueryEngine:
                     "tools": len(self._tool_schemas()) if self.state.tools_enabled else 0,
                 },
             )
+            # Whether the screen has the reply already, piece by piece.
+            streamed = False
+            thought_ms = 0
             try:
                 msg, usage = self._chat_once(yield_deltas=self.stream)
                 if isinstance(msg, _StreamGen):
@@ -1597,6 +1619,8 @@ class QueryEngine:
                     spinner.start()
                     watchdog = ui.SilenceWatchdog()
                     got_first = False
+                    splitter = reasoning.Splitter()
+                    clock = reasoning.Clock()
                     try:
                         stream_iter = msg.iter()
                         for kind, payload in stream_iter:
@@ -1611,16 +1635,22 @@ class QueryEngine:
                                 if close is not None:
                                     close()
                                 return
-                            if kind == "delta":
+                            if kind in ("delta", "thinking"):
                                 if not got_first:
                                     spinner.stop()
                                     watchdog.start()
                                     got_first = True
                                 else:
                                     watchdog.ping()
-                                yield Message("delta", {"text": payload})
+                                yield from _reply_events(
+                                    splitter.reasoned(payload)
+                                    if kind == "thinking"
+                                    else splitter.feed(payload),
+                                    clock,
+                                )
                             elif kind == "done":
                                 final_msg = payload
+                        yield from _reply_events(splitter.close(), clock)
                     except (ModelLoadError, ModelCrashError) as e:
                         # Not a broken connection: Ollama can't start this model, or its runner
                         # crashed on the graphics card. A non-streaming retry loads the same
@@ -1706,6 +1736,8 @@ class QueryEngine:
                                 },
                             )
                         msg = final_msg["message"]
+                        thought_ms = max(1, clock.stop())
+                        streamed = True
                         usage = {
                             "input": final_msg.get("prompt_eval_count", 0),
                             "output": final_msg.get("eval_count", 0),
@@ -1734,16 +1766,20 @@ class QueryEngine:
                 yield Message("error", {"text": str(e)})
                 return
 
+            self._nudge = ""
             self._usage["input"] += usage.get("input", 0)
             self._usage["output"] += usage.get("output", 0)
             self._usage["ms"] += usage.get("ms", 0)
             self._usage["cache_read"] += usage.get("cache_read", 0)
             self._usage["cache_write"] += usage.get("cache_write", 0)
 
-            raw = msg.get("content") or ""
-            had_fakes, cleaned = _strip_fakes(raw)
-            cleaned = cleaned.strip()
+            had_fakes, cleaned = _strip_fakes(msg.get("content") or "")
+            thinking, cleaned = reasoning.split(cleaned, msg.pop("thinking", None) or "")
             msg["content"] = cleaned
+            if thinking:
+                msg["thinking"] = thinking
+                if thought_ms:
+                    msg["thinking_ms"] = thought_ms
             self.messages.append(msg)
 
             self._record_transcript(
@@ -1767,12 +1803,9 @@ class QueryEngine:
                 )
                 continue
 
-            thinks, content = _extract_thinking(cleaned)
-            if not self.stream:
-                for t in thinks:
-                    if t:
-                        yield Message("thinking", {"text": t})
-            steps, content = _extract_plan(content)
+            if thinking and not streamed:
+                yield Message("thinking", {"text": thinking})
+            steps, content = _extract_plan(cleaned)
             content = content.strip()
             if steps and not self._plan_shown_this_turn:
                 yield Message("plan", {"steps": steps})
@@ -1780,9 +1813,18 @@ class QueryEngine:
 
             calls, narration = self._extract_calls(msg, content)
 
+            if not calls and not narration and not nudged:
+                # Small and heavily quantised models do this: a minute of reasoning, or a tool
+                # result, and then nothing. The user saw an empty reply and had to ask again.
+                nudged = True
+                self._nudge = _PLAN_NUDGE if steps else _ANSWER_NUDGE
+                continue
+
             if not calls:
                 if narration:
                     yield Message("assistant", {"text": narration})
+                else:
+                    yield Message("warn", {"text": NO_ANSWER})
                 _poke_browser(self.state, activity="idle")
                 yield Message(
                     "done",
@@ -1830,8 +1872,15 @@ class QueryEngine:
         reaches the next reply, sub-agents included. Cloud clients take what they know."""
         return {**tuning.sample_options(self.config), "temperature": self.temperature}
 
+    def _request_messages(self) -> list[dict]:
+        messages = normalize_messages_for_api(self.messages)
+        if self._nudge:
+            # Said to the model, not by the user, so it is never part of the chat.
+            messages.append({"role": "user", "content": self._nudge})
+        return messages
+
     def _chat_once(self, *, yield_deltas: bool):
-        api_messages = normalize_messages_for_api(self.messages)
+        api_messages = self._request_messages()
         tools = self._tool_schemas() if self.state.tools_enabled else None
 
         if yield_deltas and hasattr(self.client, "chat_stream_assembled"):
@@ -1857,7 +1906,7 @@ class QueryEngine:
         return msg, dict(msg.pop("usage", None) or {})
 
     def _chat_nonstream(self) -> dict | None:
-        api_messages = normalize_messages_for_api(self.messages)
+        api_messages = self._request_messages()
         tools = self._tool_schemas() if self.state.tools_enabled else None
         self._last_retry_error = ""
         try:
@@ -1893,7 +1942,7 @@ class QueryEngine:
                 tools=None,
                 options={"temperature": 0.0},
             )
-            return (res.get("content") or "").strip() or None
+            return reasoning.answer_of(res.get("content") or "") or None
         except Exception:
             return None
 
@@ -1960,8 +2009,7 @@ class QueryEngine:
             if m.get("role") != "assistant":
                 continue
             content = (m.get("content") or "").strip()
-            content = _PLAN_RX.sub("", content)
-            content = _THINK_RX.sub("", content).strip()
+            content = _PLAN_RX.sub("", content).strip()
             if not content:
                 continue
             if content.startswith("{") and content.endswith("}"):
@@ -2120,6 +2168,22 @@ class QueryEngine:
                             ),
                         }
                     )
+
+
+def _reply_events(pieces: list[reasoning.Event], clock: reasoning.Clock) -> Iterator[Message]:
+    """The pieces of a streamed reply, as events.
+
+    `reclaim` on a `thinking` event says that what this message has shown as its answer so far
+    was reasoning: `text` is that text, to be moved, not added to.
+    """
+    for kind, text in pieces:
+        clock.note(kind)
+        if kind == reasoning.TEXT:
+            yield Message("delta", {"text": text})
+        elif kind == reasoning.RECLAIM:
+            yield Message("thinking", {"text": text, "delta": True, "reclaim": True})
+        else:
+            yield Message("thinking", {"text": text, "delta": True})
 
 
 class _StreamGen:

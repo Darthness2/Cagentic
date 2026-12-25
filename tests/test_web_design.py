@@ -260,7 +260,7 @@ class TestHistoryParity(unittest.TestCase):
         self.assertIn("typeof t==='string'?{name:t}:t", _JS)
 
     def test_reasoning_and_plans_share_live_and_reload_renderers(self) -> None:
-        self.assertGreaterEqual(_JS.count("addThinkingBlock("), 3)
+        self.assertGreaterEqual(_JS.count("addThinking("), 3)
         self.assertGreaterEqual(_JS.count("addPlanBlock("), 3)
 
 

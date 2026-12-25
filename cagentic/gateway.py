@@ -54,6 +54,7 @@ from . import (
     projects,
     pull_cleanup,
     pull_repair,
+    reasoning,
     routines,
     sessions,
     split_models,
@@ -268,7 +269,7 @@ class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
 
-from .engine import _PLAN_RX, _THINK_RX, _extract_plan, _extract_thinking
+from .engine import _PLAN_RX, _extract_plan, normalize_messages_for_api
 
 _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 
@@ -321,9 +322,69 @@ def _upload_kind(path: Path) -> str:
     return "text"
 
 
+def _as_title(text: str) -> str:
+    """The chat title in a model's reply; "" when what it wrote isn't one."""
+    line = next((ln for ln in text.splitlines() if ln.strip()), "")
+    # A model often answers in Markdown even when asked for plain words, and
+    # "**Binary search**" then sat in the sidebar with its asterisks.
+    line = re.sub(r"[*_`#]+", "", line).strip().strip("\"'“”").rstrip(".,;:").strip()
+    # Asked for 3-6 words. A template that ignores "don't think" answers with the start of its
+    # reasoning, unmarked: "Okay, the user is asking for the capital of France. I need t".
+    return line if len(line.split()) <= 10 and len(line) <= 80 else ""
+
+
+def _exported(message: dict) -> str:
+    """What a person would call this message's text: "" for tool results and the like."""
+    if message.get("role") == "user":
+        return str(message.get("content") or "")
+    if message.get("role") == "assistant":
+        return reasoning.answer_of(str(message.get("content") or ""))
+    return ""
+
+
+class _PartialReply:
+    """What has reached the screen of a reply that the engine has not recorded yet.
+
+    The engine appends a reply only once its stream completes, so a stopped turn left the user's
+    message with nothing after it: the half-written answer vanished on reload, and the next
+    message sat directly after the first, where context collapse merged the two into one bubble.
+    """
+
+    def __init__(self) -> None:
+        self._forget()
+
+    def _forget(self) -> None:
+        self._thinking = self._answer = ""
+        self._clock = reasoning.Clock()
+
+    def note(self, event) -> None:
+        text = str(event.data.get("text") or "")
+        if event.kind == "delta":
+            self._answer += text
+            self._clock.note(reasoning.TEXT)
+        elif event.kind == "thinking" and event.data.get("delta"):
+            self._thinking += text
+            if event.data.get("reclaim"):
+                self._answer = ""
+            self._clock.note(reasoning.RECLAIM if event.data.get("reclaim") else reasoning.THINKING)
+        elif event.kind in ("assistant", "tool_call", "context", "done"):
+            self._forget()  # the engine has recorded it itself, or starts the next step
+
+    def keep(self, messages: list[dict]) -> None:
+        """Add it to a stopped chat. Only when the user's message is still the last one: a turn
+        stopped between a tool call and its result must keep the engine's own pairing."""
+        thinking, answer = self._thinking.strip(), self._answer.strip()
+        if not (thinking or answer) or not messages or messages[-1].get("role") != "user":
+            return
+        message: dict[str, Any] = {"role": "assistant", "content": answer}
+        if thinking:
+            message["thinking"] = thinking
+            message["thinking_ms"] = max(1, self._clock.stop())
+        messages.append(message)
+
+
 def _clean(text: str) -> str:
-    text = _THINK_RX.sub("", text)
-    text = _PLAN_RX.sub("", text)
+    text = _PLAN_RX.sub("", reasoning.answer_of(text))
     text = _STEP_RX.sub("", text)
     return text.strip()
 
@@ -1228,8 +1289,8 @@ class Gateway:
             elif role == "assistant":
                 tool_calls = m.get("tool_calls") or []
                 tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]
-                thinking, without_thinking = _extract_thinking(content)
-                plan, _without_plan = _extract_plan(without_thinking)
+                thinking, content = reasoning.split(content, m.get("thinking") or "")
+                plan, _without_plan = _extract_plan(content)
                 cleaned = _clean(content)
                 if cleaned or tools or thinking or plan:
                     msg = {
@@ -1238,7 +1299,9 @@ class Gateway:
                         "tools": tools,
                     }
                     if thinking:
-                        msg["thinking"] = thinking
+                        msg["thinking"] = [thinking]
+                        if m.get("thinking_ms"):
+                            msg["thinking_ms"] = m["thinking_ms"]
                     if plan:
                         msg["plan"] = plan
                     if tool_calls:
@@ -1625,10 +1688,7 @@ class Gateway:
                 extra["think"] = False
                 options["num_predict"] = 32
             reply = client.chat(model, ask, options=options, **extra)
-            lines = _clean(reply.get("content") or "").strip().strip("\"'").splitlines()
-            # A model often answers in Markdown even when asked for plain words, and
-            # "**Binary search**" then sat in the sidebar with its asterisks.
-            return re.sub(r"[*_`#]+", "", lines[0]).strip()[:60] if lines else ""
+            return _as_title(_clean(reply.get("content") or ""))
         except Exception:
             _log.warning("autotitle: model call failed, falling back", exc_info=True)
             return ""
@@ -2990,9 +3050,9 @@ class Gateway:
                     "updated_at": session.get("updated_at"),
                     "project": session.get("project"),
                     "messages": [
-                        {"role": m.get("role"), "content": m.get("content")}
+                        {"role": m["role"], "content": text}
                         for m in session.get("messages") or []
-                        if m.get("role") in ("user", "assistant") and m.get("content")
+                        if (text := _exported(m))
                     ],
                 }
             )
@@ -3345,7 +3405,7 @@ class Gateway:
             if model_spec == self._model_spec
             else _build_client(self.config, provider)
         )
-        transcript = json.dumps(older, ensure_ascii=False, default=str)
+        transcript = json.dumps(normalize_messages_for_api(older), ensure_ascii=False, default=str)
         prompt = (
             "Create a compact but complete hidden context summary of the conversation below. "
             "Preserve requirements, decisions and rationale, changed files, exact identifiers, "
@@ -3359,7 +3419,7 @@ class Gateway:
             tools=None,
             options={"temperature": 0.0},
         )
-        return str(result.get("content") or "").strip() or None
+        return reasoning.answer_of(str(result.get("content") or "")) or None
 
     def set_effort(self, level: str) -> dict:
         from .engine import EFFORT_LEVELS
@@ -3568,7 +3628,7 @@ class Gateway:
         self.engine._abort_turn = False
         should_autotitle = self._needs_autotitle(self.session, self.engine.messages)
         completed = False
-        partial: list[str] = []
+        partial = _PartialReply()
         try:
             # Refresh the user's live goals/calendar context before every turn.
             self._rebuild_suffix()
@@ -3589,11 +3649,7 @@ class Gateway:
                 ):
                     if ev.kind == "done":
                         completed = True
-                    elif ev.kind == "delta":
-                        partial.append(str(ev.data.get("text") or ""))
-                    elif ev.kind in ("assistant", "tool_call"):
-                        # The engine has recorded this text itself.
-                        partial.clear()
+                    partial.note(ev)
                     emit(ev.kind, ev.data)
         except _ClientGone:
             raise
@@ -3608,28 +3664,12 @@ class Gateway:
             self._active_emit = None
             self._thread_context.emit = None
             if not completed:
-                self._keep_stopped_reply("".join(partial))
+                partial.keep(self.engine.messages)
             try:
                 self._save_current()
             except Exception:
                 _log.warning("failed to save chat after turn", exc_info=True)
             self._turn_lock.release()
-
-    def _keep_stopped_reply(self, text: str) -> None:
-        """Record what the model had written when the user pressed Stop.
-
-        The engine appends a reply only once its stream completes, so a stopped
-        turn left the user's message with nothing after it: the half-written
-        answer vanished on reload, and the next message sat directly after the
-        first, where context collapse merged the two into one bubble. Only a
-        turn whose last message is still the user's is touched — a turn stopped
-        between a tool call and its result must keep the engine's own pairing.
-        """
-        text = text.strip()
-        messages = self.engine.messages
-        if not text or not messages or messages[-1].get("role") != "user":
-            return
-        messages.append({"role": "assistant", "content": text})
 
     def _session_actor(self, session_id: str) -> dict | None:
         """Build an isolated engine/runtime for a saved-session API actor."""
@@ -3726,6 +3766,8 @@ class Gateway:
         should_autotitle = self._needs_autotitle(data, engine.messages)
         engine._abort_turn = False
         self._thread_context.emit = emit
+        completed = False
+        partial = _PartialReply()
         try:
             # A saved-session actor has its own engine and state, so its chat's profile and mode
             # apply here without touching the primary engine at all.
@@ -3733,6 +3775,8 @@ class Gateway:
                 if should_autotitle and not self._title_before_reply(engine, data, message, emit):
                     return
                 for event in engine.submit_message(message):
+                    completed = completed or event.kind == "done"
+                    partial.note(event)
                     emit(event.kind, event.data)
         except _ClientGone:
             raise
@@ -3740,6 +3784,8 @@ class Gateway:
             emit("error", {"text": f"{type(exc).__name__}: {exc}"})
         finally:
             self._thread_context.emit = None
+            if not completed:
+                partial.keep(engine.messages)
             data["model"] = actor["model_spec"]
             data["messages"] = [
                 item

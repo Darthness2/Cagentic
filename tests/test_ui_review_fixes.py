@@ -197,11 +197,26 @@ def test_a_stop_between_a_tool_call_and_its_result_is_left_alone(gw) -> None:
         ]
     )
     before = list(gw.engine.messages)
-    gw._keep_stopped_reply("partial text")
+    partial = gateway_module._PartialReply()
+    partial.note(Message("delta", {"text": "partial text"}))
+    partial.keep(gw.engine.messages)
     assert gw.engine.messages == before
     gw.engine.messages[:] = [{"role": "user", "content": "hi"}]
-    gw._keep_stopped_reply("   ")
+    blank = gateway_module._PartialReply()
+    blank.note(Message("delta", {"text": "   "}))
+    blank.keep(gw.engine.messages)
     assert len(gw.engine.messages) == 1
+
+
+def test_a_reply_stopped_while_the_model_was_thinking_keeps_the_thoughts(gw) -> None:
+    gw.engine.messages.append({"role": "user", "content": "hi"})
+    partial = gateway_module._PartialReply()
+    partial.note(Message("context", {}))
+    partial.note(Message("thinking", {"text": "Let me ", "delta": True}))
+    partial.note(Message("thinking", {"text": "see", "delta": True}))
+    partial.keep(gw.engine.messages)
+    saved = gw.engine.messages[-1]
+    assert (saved["role"], saved["content"], saved["thinking"]) == ("assistant", "", "Let me see")
 
 
 def test_stop_settles_the_live_reply_and_escape_closes_dialogs_first() -> None:

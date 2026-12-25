@@ -26,6 +26,8 @@ from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
 PORT = 18984
+# A model thinking about its own instructions, markup and all.
+QUOTED_RULE = "Rule: <i>wrap</i> it in <think>...</think>, user sees dimmed. So I greet them."
 
 
 class ScriptedClient:
@@ -73,6 +75,15 @@ class ScriptedClient:
                 "content": "<think>Check the folder first.</think>",
                 "tool_calls": [{"function": {"name": "list_dir", "arguments": {"path": "."}}}],
             }
+        if "quote the rules" in str(last_user):
+            return {
+                "role": "assistant",
+                "thinking": QUOTED_RULE,
+                "content": "Hello! <b>How</b> can I help?",
+            }
+        if "stop reading early" in str(last_user):
+            before, after = QUOTED_RULE.split("</think>")
+            return {"role": "assistant", "thinking": before, "content": f"{after}</think>Hello!"}
         if "reason" in str(last_user) and tool_done:
             return {"role": "assistant", "content": "The folder is empty."}
         if "picture" in str(last_user):
@@ -100,9 +111,9 @@ class ScriptedClient:
         msg = self._reply(messages)
         # Small pieces, so the page sees reasoning whose closing tag has not
         # arrived yet, the way a real model streams it.
-        text = msg["content"]
-        for i in range(0, len(text), 7):
-            yield ("delta", text[i : i + 7])
+        for kind, text in (("thinking", msg.get("thinking") or ""), ("delta", msg["content"])):
+            for i in range(0, len(text), 7):
+                yield (kind, text[i : i + 7])
         yield (
             "done",
             {"message": msg, "eval_count": 5, "prompt_eval_count": 5, "total_duration_ns": 1},
@@ -214,6 +225,32 @@ def test_reasoning_and_tools_fold_into_the_reply_they_belong_to(page):
     assert "<think" not in row.inner_text()
     assert "list_dir" not in row.query_selector(".tname").text_content()
     assert row.query_selector(".tool-summary").text_content() == "Used 1 tool"
+    assert errors == []
+
+
+@pytest.mark.parametrize("ask", ["quote the rules", "stop reading early"])
+def test_a_model_that_mentions_the_tags_does_not_think_out_loud(page, ask):
+    """Mete, Dec 25: "why is the model thinking while its talking?" The reply began mid-sentence
+    (", user sees dimmed"), kept reasoning, and showed a bare closing tag before the answer.
+    In the second case the model's engine cut the reasoning at the quoted tag itself."""
+    pg, errors = page
+    send(pg, ask)
+    pg.wait_for_selector(".msg-body:has-text('Hello!')", timeout=15000)
+    pg.wait_for_selector("#stopBtn", state="hidden", timeout=15000)
+
+    def check() -> None:
+        row = pg.query_selector_all(".msg-row.assistant")[-1]
+        said = row.query_selector(".msg-body").inner_text().strip()
+        assert said == ("Hello! <b>How</b> can I help?" if ask == "quote the rules" else "Hello!")
+        thought = row.query_selector(".think-body").text_content()
+        # An engine that cut at the tag swallowed the tag; everything around it is there.
+        assert thought.replace("</think>", "") == QUOTED_RULE.replace("</think>", "")
+        assert row.query_selector(".think-label").inner_text() == "Thought for 1s"
+
+    check()
+    pg.reload()
+    pg.wait_for_selector(".msg-body:has-text('Hello!')", timeout=15000)
+    check()
     assert errors == []
 
 

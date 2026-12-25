@@ -30,10 +30,11 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import threading
 from pathlib import Path
 from typing import Any
+
+from .reasoning import answer_of
 
 _log = logging.getLogger(__name__)
 
@@ -113,8 +114,7 @@ def excerpt(messages: list[dict], limit: int = EXCERPT_CHARS) -> str:
             if text:
                 lines.append(f"USER: {text[:2000]}")
         elif role == "assistant":
-            text = _text_of(m.get("content")).strip()
-            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+            text = answer_of(_text_of(m.get("content")))
             calls = m.get("tool_calls") or []
             names = [
                 str((c.get("function") or {}).get("name") or "")
@@ -132,7 +132,7 @@ def excerpt(messages: list[dict], limit: int = EXCERPT_CHARS) -> str:
 
 def _parse(text: str) -> dict | None:
     """The first JSON object in a reply that may wrap it in prose or fences."""
-    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
+    text = answer_of(text)
     start = text.find("{")
     while start != -1:
         depth = 0

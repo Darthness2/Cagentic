@@ -34,6 +34,13 @@ _BUILTIN_MODELS = [
 ]
 
 
+def _reasoning_in(message: dict) -> str:
+    """Reasoning, for the servers that send it: DeepSeek, llama.cpp and older vLLM call the field
+    `reasoning_content`, OpenRouter and newer vLLM `reasoning`. OpenAI itself sends none."""
+    text = message.get("reasoning_content") or message.get("reasoning")
+    return text if isinstance(text, str) else ""
+
+
 def _make_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:12]}"
 
@@ -219,6 +226,7 @@ class OpenAIClient:
         return {
             "role": msg.get("role", "assistant"),
             "content": msg.get("content") or "",
+            "thinking": _reasoning_in(msg),
             "tool_calls": tcs,
         }
 
@@ -262,7 +270,7 @@ class OpenAIClient:
                 pass
             raise OpenAIError(f"OpenAI streaming error: {e}") from e
 
-        full = ""
+        full = thinking = ""
         tc_acc: dict[int, dict] = {}  # index -> partial call
 
         # `with r` guarantees the streaming response (and its socket) is closed
@@ -284,6 +292,10 @@ class OpenAIClient:
                     continue
 
                 delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+                thought = _reasoning_in(delta)
+                if thought:
+                    thinking += thought
+                    yield ("thinking", thought)
                 text = delta.get("content") or ""
                 if text:
                     full += text
@@ -322,6 +334,7 @@ class OpenAIClient:
                 "message": {
                     "role": "assistant",
                     "content": full,
+                    "thinking": thinking,
                     "tool_calls": tcs,
                 },
                 "eval_count": 0,

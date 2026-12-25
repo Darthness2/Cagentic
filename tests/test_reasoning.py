@@ -96,57 +96,22 @@ class TestRequestBody(unittest.TestCase):
 
 
 class TestWebUIReasoning(unittest.TestCase):
-    """The terminal has rendered reasoning since day one; the browser showed
-    raw markup. Checked against the shipped asset because there is no JS test
-    runner in this repo — the assertions target behaviour, not formatting."""
+    """The terminal has rendered reasoning since day one; the browser showed raw markup.
+
+    What the page does with it is tested in a real browser (tests/e2e); this only pins what a
+    browser test can't see."""
 
     def setUp(self) -> None:
         self.js = _APP_JS.read_text(encoding="utf-8")
 
-    def test_the_thinking_event_is_handled(self) -> None:
-        self.assertIn("k==='thinking'", self.js)
-        self.assertIn("addThinkingBlock", self.js)
+    def test_the_page_never_looks_for_reasoning_in_the_answer(self) -> None:
+        """Two readers of the same tags is how they came to disagree. The gateway sends reasoning
+        apart from the answer, so markup in an answer is the answer."""
+        self.assertNotIn("think(?:ing)?>", self.js)
 
-    def test_think_tags_are_stripped_from_every_answer_render(self) -> None:
-        """One missed call site puts raw <think> markup back in the answer."""
-        self.assertNotIn("md(stripHud(", self.js)
-        self.assertIn("stripThink", self.js)
-
-    def test_streamed_reasoning_updates_in_place(self) -> None:
-        """Appending per delta would produce one block per token."""
-        self.assertIn("syncThinking", self.js)
-        self.assertIn("live.thinkBox", self.js)
-
-    def test_the_live_block_is_reset_between_turns(self) -> None:
-        """Otherwise turn 2's reasoning is written into turn 1's block."""
-        reset = self.js[
-            self.js.index("function resetLive()") : self.js.index("function ensureLiveAssistant")
-        ]
-        self.assertIn("thinkBox:null", reset)
-        self.assertGreaterEqual(self.js.count("resetLive();"), 2)
-
-    def test_reasoning_is_escaped_not_injected(self) -> None:
-        """Model output is untrusted; the renderer is careful elsewhere and
-        this path must match."""
-        self.assertIn("esc(text)+'</div>'", self.js)
-
-    def test_unclosed_reasoning_never_reaches_the_answer(self) -> None:
-        """A streaming reply has no </think> until the reasoning ends; the
-        live render must treat the open block as reasoning, not as answer."""
-        self.assertIn("stripThinkLive(stripHud(live.raw)", self.js)
-        self.assertIn("THINK_OPEN_RX", self.js)
-
-    def test_reasoning_lives_inside_its_reply(self) -> None:
-        """Appending to the thread put it below the answer, or outside the
-        avatar column on reload."""
-        box = self.js[
-            self.js.index("function rowThinkBox(") : self.js.index("function addThinkingBlock(")
-        ]
-        self.assertIn(".assistant-content", box)
-        add = self.js[
-            self.js.index("function addThinkingBlock(") : self.js.index("function setThinkLabel(")
-        ]
-        self.assertNotIn("getThread()", add)
+    def test_reasoning_is_added_as_text_not_markup(self) -> None:
+        """Model output is untrusted; the renderer is careful elsewhere and this must match."""
+        self.assertIn("box._text.appendData(text)", self.js)
 
     def test_the_reasoning_block_has_styling(self) -> None:
         css = (_APP_JS.parent / "app.css").read_text(encoding="utf-8")
@@ -154,29 +119,50 @@ class TestWebUIReasoning(unittest.TestCase):
         self.assertIn(".think-body", css)
 
 
-class TestTerminalReasoningUnchanged(unittest.TestCase):
-    """The terminal path already worked — this phase must not regress it."""
+class TestTerminalReasoning(unittest.TestCase):
+    def _draw(self, *events) -> str:
+        """What the terminal shows, colours aside: "·" is reasoning, "●" the reply."""
+        import io
+        from contextlib import redirect_stdout
 
-    def test_the_stream_renderer_still_dims_think_blocks(self) -> None:
-        from cagentic.ui import StreamMarkdown
+        from cagentic import agent, ui
+        from cagentic.engine import Message
 
-        modes = {open_tag: mode for open_tag, _close, mode in StreamMarkdown.SUPPRESS_PAIRS}
-        self.assertEqual(modes.get("<think>"), "dim")
-        self.assertEqual(modes.get("<thinking>"), "dim")
+        out = io.StringIO()
+        state = agent._RenderState()
+        write = ui.sync_write
+        ui.sync_write = out.write
+        try:
+            with redirect_stdout(out):
+                for kind, data in events:
+                    agent.render_event(Message(kind, data), state)
+        finally:
+            ui.sync_write = write
+        return ui.sanitize(out.getvalue())
 
-    def test_plan_blocks_are_still_elided_rather_than_dimmed(self) -> None:
+    def test_reasoning_and_answer_are_drawn_apart(self) -> None:
+        shown = self._draw(
+            ("thinking", {"text": "Let me ", "delta": True}),
+            ("thinking", {"text": "see.\nYes.", "delta": True}),
+            ("delta", {"text": "It is "}),
+            ("delta", {"text": "4."}),
+            ("assistant", {"text": "It is 4."}),
+        )
+        lines = [line.rstrip() for line in shown.splitlines() if line.strip()]
+        self.assertEqual(lines, ["  · Let me see.", "    Yes.", "  ● It is 4."])
+
+    def test_a_reply_that_only_thought_does_not_hide_the_answer_that_follows(self) -> None:
+        shown = self._draw(
+            ("thinking", {"text": "hm", "delta": True}),
+            ("assistant", {"text": "It is 4."}),
+        )
+        self.assertIn("It is 4.", shown)
+
+    def test_plan_blocks_are_elided(self) -> None:
         """Plans render as their own panel; showing both would duplicate."""
-        from cagentic.ui import StreamMarkdown
-
-        modes = {open_tag: mode for open_tag, _close, mode in StreamMarkdown.SUPPRESS_PAIRS}
-        self.assertEqual(modes.get("<plan>"), "elide")
-
-    def test_the_thinking_event_kind_still_exists(self) -> None:
-        import inspect
-
-        from cagentic import agent as agent_mod
-
-        self.assertIn('k == "thinking"', inspect.getsource(agent_mod.render_event))
+        shown = self._draw(("delta", {"text": "Sure.\n<plan>\n1. look\n</plan>\nGo"}), ("done", {}))
+        self.assertNotIn("look", shown)
+        self.assertIn("Go", shown)
 
 
 if __name__ == "__main__":
