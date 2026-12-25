@@ -552,8 +552,9 @@ def _cannot_run(name: str, args: dict) -> str:
 
 
 # The argument that says what a call is about, the most telling first.
-_ABOUT = ("path", "title", "name", "query", "pattern", "command", "question", "message", "uri")
-_ABOUT += ("text", "key", "server", "prompt")
+_ABOUT = tuple(
+    "path title name query pattern command question message uri text key server prompt".split()
+)
 
 
 def _summarize_args(name: str, args: dict) -> str:
