@@ -47,7 +47,7 @@ from .services.compact import (
 from .services.transcript import record as record_transcript
 from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
-from .tool_labels import label_pair
+from .tool_labels import label_pair, permission_label
 from .tools import ToolContext, all_tool_schemas, dispatch
 
 _log = logging.getLogger(__name__)
@@ -939,11 +939,17 @@ class StreamingToolExecutor:
                     j += 1
                 group = calls[i:j]
                 if len(group) > 1:
+                    # Announce them all before running any. Each call used to be
+                    # announced together with its own result, so three slow page
+                    # fetches showed nothing at all until the first one was back.
+                    runs = [self._run_one(c) for c in group]
+                    for run in runs:
+                        yield next(run)
                     with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
                         # Submit in order; collect results in submission order so
                         # output ordering within the group is deterministic
                         # rather than completion-order.
-                        futures = [pool.submit(self._run_one_collect, c) for c in group]
+                        futures = [pool.submit(list, run) for run in runs]
                         for fut in futures:
                             yield from fut.result()
                 else:
@@ -971,6 +977,9 @@ class StreamingToolExecutor:
                 # both forms travel so a client can collapse repeats without asking again.
                 "label": _labels[0],
                 "label_plural": _labels[1],
+                # The same thing not done yet ("Run a command"), for a row that is still
+                # running, waiting for approval, or was never allowed to run.
+                "ask": permission_label(name),
             },
             task_id=tid,
         )
@@ -1089,9 +1098,6 @@ class StreamingToolExecutor:
             },
             task_id=tid,
         )
-
-    def _run_one_collect(self, call):
-        return list(self._run_one(call))
 
 
 class QueryEngine:
@@ -1698,7 +1704,9 @@ class QueryEngine:
                             yield Message(
                                 "warn",
                                 {
-                                    "text": f"the streamed reply failed ({e}); trying once more without streaming."
+                                    "text": f"the streamed reply failed ({e}); trying once more without streaming.",
+                                    # What this step has shown is thrown away with it.
+                                    "discard": True,
                                 },
                             )
                             msg = self._chat_nonstream()
@@ -1713,7 +1721,8 @@ class QueryEngine:
                                     "text": (
                                         f"the conversation needs ~{prompt_tokens:,} tokens but "
                                         f"{self.model} allows {limit:,}; compacting and retrying."
-                                    )
+                                    ),
+                                    "discard": True,
                                 },
                             )
                             msg = (
@@ -1823,9 +1832,13 @@ class QueryEngine:
             )
 
             if had_fakes:
+                msg["_retracted"] = True  # nor does a chat opened again show it
                 yield Message(
                     "warn",
-                    {"text": "model fabricated tool outputs — asking it to retry."},
+                    {
+                        "text": "model fabricated tool outputs — asking it to retry.",
+                        "discard": True,
+                    },
                 )
                 self.messages.append(
                     {
@@ -2101,14 +2114,10 @@ class QueryEngine:
         """
         text = f"ERROR: {reason}"
         if role == "tool":
-            self.messages.append({"role": "tool", "name": name, "content": text})
+            result = {"role": "tool", "name": name, "content": text}
         else:
-            self.messages.append(
-                {
-                    "role": "user",
-                    "content": f"Tool result for {name}:\n{text}",
-                }
-            )
+            result = {"role": "user", "content": f"Tool result for {name}:\n{text}"}
+        self.messages.append({**result, "_unrun": True})
 
     def _execute_and_record(self, calls):
         # New assistant turn → reset the per-turn dedup sets so a repeated

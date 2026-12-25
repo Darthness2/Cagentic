@@ -322,7 +322,7 @@ function _renderList(items, depth, cur){
 }
 // strip plain text of markdown/HUD for speech
 function plain(text){
-  return stripHud(text).replace(/```[\s\S]*?```/g,' code block ')
+  return shownText(text).replace(/```[\s\S]*?```/g,' code block ')
     .replace(/[#*`>_]/g,'').replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/\s+/g,' ').trim();
 }
 // Pin-to-bottom, but only when the user is already there. Unconditionally
@@ -508,6 +508,24 @@ document.addEventListener('keydown',e=>{
 
 // ---- HUD --------------------------------------------------------------------
 const HUD_RX = /```hud\s*\n?([\s\S]*?)```/g;
+// What a reply carries for the app rather than for the reader: a chart's JSON, the plan, step
+// markers, a tool call written out by a model without tool support. The page draws each of them
+// itself. One function for the live text, the saved text and Copy: each used to strip its own
+// share, so the plan was shown twice and raw JSON came back after a reload.
+const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?```|<plan>[\s\S]*?<\/plan>|<step\s+\d+(?:\s*\/\s*\d+)?\s*>|<tool>[\s\S]*?<\/tool>/gi;
+// The same while it is still being typed, from a whole opening mark down to "<pl" or "```h".
+const OPEN_DIRECTIVE_RX=/(?:```hud|<plan>|<tool>|<step\s|<[\uFF5C|]tool\u2581)[\s\S]*$/i;
+const STARTED_DIRECTIVE_RX=/(?:<(?:p(?:l(?:an?)?)?|t(?:o(?:ol?)?)?|s(?:t(?:ep?)?)?)?|```h(?:ud?)?)$/i;
+function shownText(text,arriving){
+  let t=String(text||'').replace(DIRECTIVES_RX,'');
+  if(arriving) t=t.replace(OPEN_DIRECTIVE_RX,'').replace(STARTED_DIRECTIVE_RX,'').replace(/^\s*\n/,'');
+  return arriving?t:t.trim();
+}
+// The steps of a plan that is still arriving; the gateway sends the finished list.
+function planSteps(text){
+  const m=/<plan>([\s\S]*?)(?:<\/plan>|$)/i.exec(text||''); if(!m) return [];
+  return m[1].split('\n').map(l=>l.trim().replace(/^(?:[-*\u2022]|\d+[.)])\s*/,'')).filter(l=>l&&!/^<\/?\w*$/.test(l));
+}
 function extractHud(text){
   const out=[]; let m;
   HUD_RX.lastIndex=0;
@@ -522,9 +540,10 @@ function extractHud(text){
    reply has at most one block, at the top of its content and above the tools,
    the way the other assistants show it. Later steps of the same reply (think,
    use a tool, think again) add to that block and to its time. */
+function thinkBoxOf(row){ return row.querySelector(':scope > .assistant-content > .think-box'); }
 function rowThinkBox(row){
   const content=row&&row.querySelector('.assistant-content'); if(!content) return null;
-  let box=content.querySelector(':scope > .think-box');
+  let box=thinkBoxOf(row);
   if(!box){
     box=document.createElement('details'); box.className='think-box';
     box.innerHTML='<summary><svg class="ico sm think-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="think-label">Thought process</span></summary><div class="think-body"></div>';
@@ -554,33 +573,45 @@ function addThinking(row,text,ms){
   return box;
 }
 function liveThinking(d){
-  const row=ensureLiveAssistant();
-  let text=d.text||''; if(!text) return;
-  const box=rowThinkBox(row);
+  let text=d.text||'';
+  const old=live.row&&thinkBoxOf(live.row), more=!!(old&&(old._from||d.reclaim));
+  // Each step's thoughts are a paragraph of their own, without the blank lines models wrap
+  // them in: those were on screen while it streamed and gone in the saved chat.
+  if(!more) text=text.replace(/^\s+/,'');
+  if(!text) return;
+  if(!more&&old&&old._text.length) text='\n\n'+text;
+  const row=ensureLiveAssistant(), box=rowThinkBox(row);
+  if(!more&&!live.stepThoughts) live.stepThoughts={length:box._text.length,ms:box._ms};
   if(d.reclaim){
     // What this step had shown as its answer was still the model thinking, and so was the
     // time it took.
-    if(live.body){
-      if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
-      live.body.remove(); live.body=null; live.raw='';
-    }
+    dropLiveBody();
     if(box._ended) box._ms+=Date.now()-box._ended;
-  } else if(!box._from&&box._text.length&&!/^\n/.test(text)) text='\n\n'+text;
+  }
   if(d.delta&&!box._from){ box._from=Date.now(); box.classList.add('live'); live.thinkBox=box; }
-  addThinking(row,text,0);
+  addThinking(row,text,d.ms);
 }
 function finishThinking(){
   const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
   box._ended=Date.now(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
+  box._text.data=box._text.data.trimEnd();
   box.classList.remove('live'); labelThinkBox(box);
 }
-function addPlanBlock(steps){
-  if(!steps||!steps.length) return null;
-  const p=document.createElement('div'); p.className='plan-box';
-  p.innerHTML='<div class="ph">Plan</div><ol>'+steps.map(s=>'<li>'+esc(s)+'</li>').join('')+'</ol>';
-  getThread().appendChild(p); scrollDown(); return p;
+// The plan of a reply, above the text it came with. One per reply, like the gateway's: a model
+// that repeats it in every step does not get a second box.
+function addPlanBlock(steps,done){
+  if(live.planned||!steps||!steps.length) return;
+  let box=live.planBox;
+  if(!box){
+    box=live.planBox=document.createElement('div'); box.className='plan-box';
+    box.innerHTML='<div class="ph">Plan</div><ol></ol>';
+    ensureLiveAssistant();
+    if(live.body) live.body.before(box); else addPart(box);
+  }
+  const html=steps.map(s=>'<li>'+_inline(s)+'</li>').join('');
+  if(box._html!==html) box.lastElementChild.innerHTML=box._html=html;
+  live.planned=done===true;
 }
-function stripHud(text){ return (text||'').replace(HUD_RX,'').trim(); }
 
 // Panel types that render inline in the chat and the user can act on.
 const INTERACTIVE_TYPES=new Set(['actions','choices','form','checklist']);
@@ -593,14 +624,13 @@ function renderPanels(text){
   found.forEach(({raw,obj})=>{
     const type=(obj.panel||'').toLowerCase();
     if(type==='clear') return;
-    if(state.renderedPanels.has(raw)) return;
-    // Interactive panels live inline in the conversation thread.
+    // Interactive panels live inline in the conversation, in the reply that asked.
     if(INTERACTIVE_TYPES.has(type)){
       const el=buildInteractive(obj); if(!el) return;
-      state.renderedPanels.add(raw);
-      getThread().appendChild(el); scrollDown();
+      addPart(el); scrollDown();
       return;
     }
+    if(state.renderedPanels.has(raw)) return;
     // Durable visual output belongs in the workspace beside the conversation.
     const inner=buildPanelInner(obj); if(!inner) return;
     state.renderedPanels.add(raw);
@@ -1848,6 +1878,10 @@ function truncateAfter(row, includeSelf){
   _userMsgIdx=thread.querySelectorAll('.msg-row.user').length;
 }
 
+// Refused before the turn began, so the page shows a message the saved chat does not have. Any
+// other failure is part of the chat, saved with its reason where it happened: drawing the chat
+// again and adding the reason below it said the same thing twice.
+function turnRefused(reason){ return /still working|session is busy|busy or unavailable|invalid message index|no model is selected/i.test(reason||''); }
 // reconcileCurrent() re-renders the chat from the saved session, which wipes the
 // error note the stream already showed. Carry the reason into the note it adds, or
 // a model that fails to load (Mac, Dec 2026) reads only as "could not be completed".
@@ -1886,8 +1920,9 @@ async function streamEdit(idx,text){
     setConnectionState('online');
     const outcome=await readSSE(response,handle);
     clearThinking();
-    if(state.busy) finishTurn(!outcome.hadError,!outcome.hadError);
-    if(outcome.hadError) await reconcileCurrent(withReason('The edited turn could not be completed.',outcome.errorText));
+    const refused=outcome.hadError&&turnRefused(outcome.errorText);
+    if(state.busy) finishTurn(!outcome.hadError,!refused);
+    if(refused) await reconcileCurrent(withReason('The edited turn could not be completed.',outcome.errorText));
   }catch(e){
     if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false,false); return; }
     setConnectionState('offline'); clearThinking();
@@ -1938,102 +1973,87 @@ function editMsg(idx,row,origText){
     if(e.key==='Escape'){e.preventDefault();cancel();}
   });
 }
-function addAssistant(html, tools, raw){
-    const r=document.createElement('div'); r.className='msg-row assistant';
-    if(raw) r._rawParts=[raw];
-    if(!html) r.classList.add('tool-only');
-    r.innerHTML=avatarHTML()+'<div class="assistant-content">'+
-      '<details class="tool-activity hidden"><summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary">Used tools</span></summary><div class="tool-list"></div></details>'+
-      '<div class="msg-body">'+(html||'')+'</div>'+
-      '<div class="msg-actions reply">'+REPLY_ACTIONS_HTML+'</div></div>';
-    wireReplyActions(r);
-    getThread().appendChild(r);
-    (tools||[]).forEach(t=>addToolRow(typeof t==='string'?{name:t}:t,true,r));
-    trimThread(); scrollDown(); return r;
-  }
+/* A reply is one row, whatever it took: the mark, then the reasoning and the tools folded at the
+   top, then what happened in the order it happened (text, plan, notes, a question), the numbers
+   and the buttons. Live and saved replies are both drawn by handle(), event by event. The page
+   had a second renderer for saved chats that made a row out of every step, and whatever was added
+   to the first was missing there. */
+function addAssistant(){
+  const r=document.createElement('div'); r.className='msg-row assistant tool-only';
+  r.innerHTML=avatarHTML()+'<div class="assistant-content">'+
+    '<details class="tool-activity hidden"><summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary">Used tools</span></summary><div class="tool-list"></div></details>'+
+    '<div class="msg-actions reply">'+REPLY_ACTIONS_HTML+'</div></div>';
+  wireReplyActions(r);
+  getThread().appendChild(r);
+  trimThread(); scrollDown(); return r;
+}
+// Add something to the reply being drawn, after everything that came before it.
+function addPart(el){
+  const row=ensureLiveAssistant();
+  (row.querySelector('.done-stats')||row.querySelector('.msg-actions.reply')).before(el);
+  keepThinkingLast(); return el;
+}
 function wireReplyActions(row){
   const acts=row.querySelector('.msg-actions.reply'); if(!acts) return;
-  _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>{
-    // Copy the reply as text the user can paste elsewhere — code blocks keep
-    // their fences, everything else loses its markup.
-    // The reply's own markdown is the faithful copy: lists keep their numbers
-    // and line breaks, which reading the rendered blocks back ran together.
-    const raw=(row._rawParts||[]).map(t=>stripHud(t)).filter(Boolean).join('\n\n');
-    if(raw) return raw;
-    const bodies=[...row.querySelectorAll('.msg-body')]; if(!bodies.length) return '';
-    const parts=[];
-    bodies.forEach(body=>body.childNodes.forEach(n=>{
-        if(n.nodeType===1&&n.classList&&n.classList.contains('codeblock')){
-          const lang=(n.querySelector('.cb-lang')||{}).textContent||'';
-          parts.push('```'+lang+'\n'+(n.dataset.raw||'')+'\n```');
-        } else if(n.nodeType===1&&(n.tagName==='OL'||n.tagName==='UL')){
-          parts.push([...n.children].map((li,i)=>(n.tagName==='OL'?(i+1)+'. ':'- ')+(li.textContent||'').trim()).join('\n'));
-        } else parts.push((n.textContent||'').trim());
-      }));
-    return parts.filter(Boolean).join('\n\n');
-  });
+  // The reply's own markdown is the faithful copy: lists keep their numbers and line breaks,
+  // which reading the rendered blocks back ran together.
+  _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>replyText(row));
   acts.querySelector('[data-act="regen"]').onclick=()=>regenerate(row);
 }
+function replyText(row){ return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n'); }
 function syncToolActivity(activity){
   if(!activity) return;
   const rows=[...activity.querySelectorAll('.tool-row')];
   if(!rows.length){ activity.classList.add('hidden'); return; }
   activity.classList.remove('hidden');
   const pending=rows.some(row=>row.classList.contains('pending'));
-  const count=rows.reduce((total,row)=>total+(parseInt(row.dataset.cnt)||1),0);
+  const count=rows.length, unrun=rows.filter(row=>row.classList.contains('unrun')).length;
+  const failed=rows.filter(row=>row.classList.contains('bad')).length-unrun;
   const label=activity.querySelector('.tool-summary');
-  if(label) label.textContent=(pending?'Using ':'Used ')+count+' tool'+(count===1?'':'s')+(pending?'\u2026':'');
+  // The rows are folded away, so what went wrong in them has to be said here.
+  const text=(pending?'Using ':'Used ')+count+' tool'+(count===1?'':'s')+(pending?'\u2026':
+    (failed?', '+failed+' failed':'')+(unrun?', '+unrun+' not run':''));
+  if(label&&label.textContent!==text) label.textContent=text;
   activity.classList.toggle('running',pending);
-  activity.classList.toggle('has-error',!pending&&rows.some(row=>row.classList.contains('bad')));
+  activity.classList.toggle('has-error',!pending&&failed>0);
 }
-// The gateway sends both a singular phrase and a plural template with every tool
-// event, so a collapsed run reads "Listed 4 directories" rather than "list_dir x4".
-// Falling back to the raw name keeps an older gateway working.
-function toolLabel(t, count){
-  const one=t.label||t.name||'';
-  if(!count||count<=1) return one;
-  const many=t.label_plural;
-  if(many) return many.replace('{n}', count);
-  return one+' \u00d7'+count;
-}
-function addToolRow(t, done, hostRow){
-  // Collapse same-name tool calls, skipping over non-tool-row elements
-  // (info notes, assistant text, etc.) so that calls across iterations
-  // of the tool loop still collapse into one row.
-  const activity=hostRow&&hostRow.querySelector('.tool-activity');
-  const thread=activity?activity.querySelector('.tool-list'):getThread();
-  let prev=null;
-  for(let el=thread.lastElementChild; el; el=el.previousElementSibling){
-    if(el.classList.contains('tool-row')){ prev=el; break; }
-  }
-  if(prev && prev.dataset.name===t.name){
-    let cnt=prev.dataset.cnt ? parseInt(prev.dataset.cnt)+1 : 2;
-    prev.dataset.cnt=cnt;
-    const nameEl=prev.querySelector('.tname');
-    if(nameEl) nameEl.textContent=toolLabel(t,cnt);
-    if(t.summary){
-      const sumEl=prev.querySelector('.tsum');
-      if(sumEl) sumEl.textContent=t.summary;
-    }
-    if(!done){ prev.classList.remove('ok','bad'); prev.classList.add('pending'); }
-    else finishToolRow(prev,t);
-    syncToolActivity(activity);
-    scrollDown(); return prev;
-  }
-  const outcome=done?(t.ok===false?' bad':' ok'):' pending';
-  const row=document.createElement('div'); row.className='tool-row'+outcome;
-  row.setAttribute('role','status'); row.setAttribute('aria-live','polite');
-  row.dataset.name=t.name||'';
+// One row for each call. Calls of one tool used to share a row that kept only the last one's
+// target and result, so of five reads you could see one file, and a failed one not at all.
+function addToolRow(t){
+  const activity=ensureLiveAssistant().querySelector('.tool-activity');
+  const row=document.createElement('div'); row.className='tool-row pending';
+  row.dataset.name=t.name||''; row._tool=t;
   /* One status mark per row: a spinner while it runs, a check when it worked,
      a cross when it failed. It used to be a check from the start (and a
      chevron for commands), so a running or failed call looked done. */
   row.innerHTML='<span class="tool-icon" aria-hidden="true"><span class="tool-spin"></span>'+
     '<svg class="ico sm tool-ok"><use href="#i-check"/></svg><svg class="ico sm tool-bad"><use href="#i-close"/></svg></span>'+
-    '<span class="tname">'+esc(toolLabel(t,1))+'</span>'+
-    (t.summary?'<span class="tsum">'+esc(t.summary)+'</span>':'')+
+    '<span class="tname">'+esc(t.ask||t.label||t.name||'')+'</span>'+
+    (t.summary?'<span class="tsum" title="'+esc(t.summary)+'">'+esc(t.summary)+'</span>':'')+
     '<span class="tres"></span>';
-  if(done) finishToolRow(row,t);
-  thread.appendChild(row); syncToolActivity(activity); scrollDown(); return row;
+  activity.querySelector('.tool-list').appendChild(row);
+  live.toolRows.set(t.id||row,row);
+  syncToolActivity(activity); scrollDown(); return row;
+}
+// Results arrive with the id of their call. The page used to keep only the last row it had
+// drawn, so with several calls in one message a row span for ever or showed another's result.
+function toolRowFor(d){
+  const row=live.toolRows.get(d.id); if(row) return row;
+  return [...live.toolRows.values()].find(r=>r.classList.contains('pending')&&r.dataset.name===(d.name||''));
+}
+// Why a call never ran, as words for a person, or '' when it did run.
+function unrunReason(line){
+  const m=/^ERROR:\s*(?:permission denied|blocked by hook) \((.*)\)\s*$/i.exec(String(line||'')); if(!m) return '';
+  const why=m[1];
+  if(/^user denied/i.test(why)) return 'You said no';
+  if(/^nobody answered/i.test(why)) return 'Not run: nobody answered in time';
+  if(/^the reply was stopped/i.test(why)) return 'Stopped';
+  if(/^permission cache: never/i.test(why)) return 'Not run: you said never for this tool';
+  if(/^plan mode/i.test(why)) return 'Not run: plan mode is on';
+  if(/^dry run/i.test(why)) return 'Not run: dry run is on';
+  if(/^denied by rule/i.test(why)) return 'Not run: your rule '+why.replace(/^denied by rule\s*/i,'')+' forbids it';
+  if(/not in an enabled tool group/i.test(why)) return 'Not run: this tool is turned off in Settings';
+  return 'Not run: '+why;
 }
 // What a successful memory or skill_save call says, as words for a person:
 // "OK: remembered [m_3f2a]: Prefers tabs" -> {title:'Memory updated', text:'Prefers tabs'}.
@@ -2048,14 +2068,16 @@ function memoryChipOf(name,line){
   return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2]};
 }
 function finishToolRow(row,t){
+  const tool=row._tool||{}, name=row.querySelector('.tname'), res=row.querySelector('.tres');
   const chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
+  row.classList.remove('pending','ok','bad','unrun');
+  closeCard(row,t);
   if(chip){
     // Saving something about you is worth seeing, the way other assistants say
     // "Memory updated", with a way straight to the list to check or undo it.
-    row.classList.remove('pending','bad'); row.classList.add('ok','memory-row');
-    const n=row.querySelector('.tname'); if(n) n.textContent=chip.title;
+    row.classList.add('ok','memory-row');
+    name.textContent=chip.title;
     const sum=row.querySelector('.tsum'); if(sum) sum.remove();
-    let res=row.querySelector('.tres'); if(!res){ res=document.createElement('span'); res.className='tres'; row.appendChild(res); }
     res.textContent=chip.text.slice(0,120);
     if(!row.querySelector('.memory-manage')){
       const b=document.createElement('button'); b.type='button'; b.className='memory-manage';
@@ -2065,18 +2087,17 @@ function finishToolRow(row,t){
     syncToolActivity(row.closest('.tool-activity'));
     return;
   }
-  row.classList.remove('pending','ok','bad');
-  if(t.ok===true) row.classList.add('ok');
-  else if(t.ok===false) row.classList.add('bad');
-  let res=row.querySelector('.tres');
-  if(t.ok===true||t.ok===false){
-    if(!res){res=document.createElement('span');res.className='tres';row.appendChild(res);}
-    // The icon carries pass/fail now, so the result is just what happened, in
-    // words: no tick prefix, and no "ERROR:" (the engine's marker, not a sentence).
-    const line=String(t.first_line||'').replace(/^ERROR:\s*/i,'');
-    res.textContent=line?line.slice(0,90):(t.ok?'':'Failed');
-    res.title=line;
-  } else if(res) res.textContent='';
+  // No outcome at all: the reply ended while it ran (Stop, or the app was closed).
+  const known=t.ok===true||t.ok===false, unrun=known?unrunReason(t.first_line):'Stopped';
+  row.classList.add(t.ok===true?'ok':'bad');
+  if(unrun) row.classList.add('unrun');
+  // "Ran command" is for one that ran; the others keep what was asked for.
+  name.textContent=(unrun?tool.ask:tool.label)||tool.label||tool.name||'';
+  // The icon carries pass/fail now, so the result is just what happened, in
+  // words: no tick prefix, and no "ERROR:" (the engine's marker, not a sentence).
+  const line=unrun||String(t.first_line||'').replace(/^ERROR:\s*/i,'')||(t.ok?'':'Failed');
+  res.textContent=line.slice(0,90);
+  res.title=line.slice(0,300);
   // The header counted "Using 3 tools…" and was never told the calls had
   // finished, so it said "Using" under a completed answer.
   syncToolActivity(row.closest('.tool-activity'));
@@ -2106,19 +2127,31 @@ function addCompactMark(d){
   const n=document.createElement('div'); n.className='compact-mark'; n.setAttribute('role','status');
   const freed=(+d.before||0)-(+d.after||0);
   n.textContent='Older messages condensed'+(freed>0?', '+fmtTokens(freed)+' tokens freed':'');
-  getThread().appendChild(n); scrollDown();
+  placeNote(n); return n;
+}
+// What a note of this kind looks like, live or saved.
+function showNote(kind,d){
+  if(kind==='compact') return addCompactMark(d);
+  // A warning about the window's size arrives with every message; those are said once.
+  return addNote(d.text||'Something went wrong. Try again.',{bad:kind==='error',once:kind==='info'||kind==='warn'});
+}
+// A note stands where it happened: inside the reply once there is one, above it until then. All
+// of them used to go to the end of the chat, below a reply that went on growing above them.
+function placeNote(n){
+  if(live.row&&live.row.isConnected) addPart(n); else { getThread().appendChild(n); keepThinkingLast(); }
+  scrollDown();
 }
 // A line about the chat itself. `how` is true for a problem, or {bad, actions:[{label, run}]}:
 // a problem with a known way out carries the button for it, so nobody has to go looking.
 function addNote(text, how){
-  const {bad=false,actions=[]}=how&&typeof how==='object'?how:{bad:!!how};
+  const {bad=false,actions=[],once=false}=how&&typeof how==='object'?how:{bad:!!how};
   text=String(text||'').trim();
   // Engine notes are written lowercase for the terminal ("the 54 enabled
   // tools take…"); in the chat they read as sentences.
   if(text) text=text.charAt(0).toUpperCase()+text.slice(1);
   // The context-size warning arrived on every turn, so a chat grew one
-  // identical paragraph per message. Say a note once per chat.
-  if(!bad&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
+  // identical paragraph per message. Those are said once per chat.
+  if(once&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
   const n=document.createElement('div'); n.className='note-row'+(bad?' err':'');
   n.setAttribute('role',bad?'alert':'status');
   const p=document.createElement('div'); p.className='note-text'; p.textContent=text; n.append(p);
@@ -2132,8 +2165,18 @@ function addNote(text, how){
     });
     n.append(row);
   }
-  getThread().appendChild(n); scrollDown();
-  return n;
+  placeNote(n); return n;
+}
+// Approval and question cards sit in the reply, below what led to them, and belong to the row of
+// their tool call. Once that call has a result the row says how it went and the card is done.
+function placeCard(box,tool,settle){
+  const row=[...live.toolRows.values()].filter(r=>r.classList.contains('pending')&&(!tool||r.dataset.name===tool)).pop();
+  if(row) row._closeCard=settle;
+  addPart(box); scrollDown(true);
+}
+function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; if(close) close(t); }
+function postAnswer(path,body){
+  return fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).catch(()=>{});
 }
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
@@ -2142,11 +2185,18 @@ function showPermission(d){
   // know it. The id alone meant nothing to anyone who had not read the source.
   const what=d.label||('Use '+String(d.tool||'a tool').replace(/_/g,' '));
   box.innerHTML='<div class="pq"><span class="pq-kicker">Approval needed</span><strong class="pq-what">'+esc(what)+'</strong>'+
-    (d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
+    (d.summary&&!d.request?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
+  // All of it. The summary ends in "…" after 77 characters, so a long command was approved
+  // without its last step ever having been on screen.
+  if(d.request){
+    const pre=document.createElement('pre'); pre.className='perm-request'; pre.textContent=d.request; pre.tabIndex=0;
+    pre.setAttribute('aria-label','What it will do'); box.appendChild(pre);
+  }
   // Show the patch before the buttons — approving a file change you can't see
   // is exactly what this preview exists to prevent.
   if(d.diff){
-    const pre=document.createElement('pre'); pre.className='perm-diff';
+    const pre=document.createElement('pre'); pre.className='perm-diff'; pre.tabIndex=0;
+    pre.setAttribute('aria-label','The change');
     d.diff.split('\n').forEach(line=>{
       const span=document.createElement('span');
       span.className = line.startsWith('+++')||line.startsWith('---') ? 'dh'
@@ -2160,7 +2210,7 @@ function showPermission(d){
   // What the user needs to know before deciding, not after: which sandbox a
   // command will run under, and whether it asked for network access.
   const facts=[];
-  if(d.sandbox) facts.push({text:d.sandbox, warn:/unconfined/.test(d.sandbox)});
+  if(d.sandbox) facts.push({text:d.sandbox, warn:/unconfined|not confined/.test(d.sandbox)});
   if(d.network) facts.push({text:'requests network access', warn:true});
   if(d.note) facts.push({text:d.note, warn:true});
   if(facts.length){
@@ -2180,14 +2230,14 @@ function showPermission(d){
       '<div class="perm-decided'+(denied?' denied':'')+'"><svg class="ico sm" aria-hidden="true"><use href="#'+(denied?'i-close':'i-check')+'"/></svg>'+esc(past)+'</div>';
     // The buttons that had focus are gone; go back to the composer, not <body>.
     if(!_visibleDialog()) input.focus();
-    fetch('/api/permission',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})});
+    postAnswer('/api/permission',rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id});
   };
   const choices=[['yes','Approve','Approved',null]];
   // Offer the narrow standing grant ahead of the blanket one — "always allow
   // git status" is a far smaller decision than "always allow every command".
-  if(d.rule) choices.push(['rule','Always allow '+d.rule,'Always allowed: '+d.rule,d.rule]);
-  choices.push(['always','Always allow this tool','Always allowed',null]);
+  if(d.rule) choices.push(['rule','Always allow '+(d.rule_label||d.rule),'Always allowed: '+(d.rule_label||d.rule),d.rule]);
+  // `once`: a call that hands out permission itself is asked about every time.
+  if(!d.once) choices.push(['always','Always allow this tool','Always allowed',null]);
   choices.push(['no','Deny','Denied',null]);
   choices.forEach(([a,l,p,rule])=>{
     const b=document.createElement('button'); b.type='button';
@@ -2201,7 +2251,12 @@ function showPermission(d){
   box.addEventListener('keydown',e=>{
     if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); answer('no','Denied',null); }
   });
-  box.appendChild(btns); getThread().appendChild(box); scrollDown(true);
+  box.appendChild(btns);
+  placeCard(box,d.tool,()=>{
+    // Answered on another screen, or the reply was stopped: buttons nobody waits for go too.
+    const focused=box.contains(document.activeElement); box.remove();
+    if(focused&&!_visibleDialog()) input.focus();
+  });
   // The turn is parked on this answer, so the answer gets the keyboard: Enter
   // approves at once. It used to need the mouse or a long Shift+Tab. Not while a
   // dialog is open, and not if the user is mid-sentence in the composer.
@@ -2212,24 +2267,26 @@ function showPermission(d){
 // permission, and the turn is parked on the answer exactly the same way. Before this the tool
 // was terminal-only, so on the web the model was told to ask in its reply instead — which turned
 // a question with defined options into prose somebody had to answer in prose.
-function showQuestion(d){
+function showQuestion(d,saved){
   const box=document.createElement('div'); box.className='perm-box ask-box';
   box.setAttribute('role','group'); box.setAttribute('aria-label','Question');
-  box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>';
-
-  const send=(text)=>{
+  const question='<div class="pq">'+esc(d.question||'')+'</div>';
+  // The question stays in the chat with its answer: what follows makes no sense without them.
+  const settle=(text,denied)=>{
+    const focused=box.contains(document.activeElement);
     box.classList.add('decided');
-    box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>'
-      +'<div class="perm-decided">'+esc(text)+'</div>';
-    fetch('/api/answer',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({id:d.id,answer:text})});
+    box.innerHTML=question+'<div class="perm-decided'+(denied?' denied':'')+'">'+esc(text)+'</div>';
+    if(focused&&!_visibleDialog()) input.focus();
   };
+  if(saved){ addPart(box); settle(d.answer||'Not answered',!d.answer); return; }
+  box.innerHTML=question;
+  const send=(text)=>{ settle(text); postAnswer('/api/answer',{id:d.id,answer:text}); };
 
   const options=Array.isArray(d.options)?d.options.filter(Boolean):[];
   if(options.length){
     const btns=document.createElement('div'); btns.className='perm-btns';
     options.forEach(opt=>{
-      const b=document.createElement('button');
+      const b=document.createElement('button'); b.type='button';
       b.className='yes'; b.textContent=opt;
       b.onclick=()=>send(opt); btns.appendChild(b);
     });
@@ -2247,11 +2304,14 @@ function showQuestion(d){
   go.type='button'; go.className='yes'; go.textContent='Answer';
   const submit=()=>{ const v=field.value.trim(); if(v) send(v); };
   go.onclick=submit;
-  field.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); submit(); } });
+  field.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); submit(); } });
   row.appendChild(field); row.appendChild(go); box.appendChild(row);
 
-  getThread().appendChild(box); scrollDown(true);
-  field.focus();
+  placeCard(box,'ask_user_question',t=>{
+    if(!box.classList.contains('decided')) settle(t.ok?t.result||t.first_line:'Not answered',!t.ok);
+  });
+  // Not if the user is mid-sentence in the composer: their words went into the answer.
+  if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) field.focus({preventScroll:true});
 }
 
 // ---- SSE STREAM READER (shared) -------------------------------------------
@@ -2285,40 +2345,27 @@ async function readSSE(response, onEvent){
 }
 
 // ---- LIVE TURN --------------------------------------------------------------
-let live={row:null,body:null,raw:'',toolRow:null,thinking:null,thinkBox:null,turnStart:null,tokensIn:0,tokensOut:0};
+// The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is final.
+const newLive=()=>({row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,turnStart:null,tokensIn:0,tokensOut:0});
+let live=newLive();
 let _liveRenderFrame=0;
 let _liveLastPaint=0;
 function resetLive(){
   if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
   _liveRenderFrame=0;
-  live={row:null,body:null,raw:'',toolRow:null,thinking:null,thinkBox:null,turnStart:null,tokensIn:0,tokensOut:0};
+  live=newLive();
 }
 function ensureLiveAssistant(){
   if(live.row&&live.row.isConnected) return live.row;
-  live.row=addAssistant('');
+  live.row=addAssistant();
   // Copy and Regenerate appear when the reply is finished: while it streamed
   // they looked ready, but Regenerate did nothing and Copy took half a reply.
   live.row.classList.add('live');
   return live.row;
 }
 function ensureLiveBody(){
-  const row=ensureLiveAssistant();
-  let body=row.querySelector('.msg-body:not([data-settled])');
-  if(!body){
-    body=document.createElement('div'); body.className='msg-body';
-    row.querySelector('.msg-actions.reply').before(body);
-  }
-  live.body=body; live.raw=''; return body;
-}
-// Keep each finished stretch of the live reply as markdown, for Copy.
-function stashLiveRaw(){
-  if(live.row&&live.raw) (live.row._rawParts=live.row._rawParts||[]).push(live.raw);
-}
-function settleLiveSegment(){
-  stashLiveRaw();
-  if(live.body){ flushLiveBody(); live.body.classList.remove('cursor'); live.body.dataset.settled='true'; }
-  finishThinking();
-  live.body=null; live.raw='';
+  const body=document.createElement('div'); body.className='msg-body';
+  addPart(body); live.body=body; live.raw=''; return body;
 }
 // md() parses a whole document, so running it on a half-arrived reply makes the
 // block structure flicker frame to frame: an unterminated ``` fence renders as
@@ -2363,7 +2410,11 @@ function completeStreamingMarkdown(src,final){
 function paintLiveBody(final){
   _liveRenderFrame=0; _liveLastPaint=Date.now();
   if(!live.body||!live.body.isConnected) return;
-  live.body.innerHTML=md(completeStreamingMarkdown(stripHud(live.raw),final===true));
+  if(!final&&!live.planned) addPlanBlock(planSteps(live.raw));
+  const text=shownText(live.raw,final!==true);
+  // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
+  if(text.trim()) live.row.classList.remove('tool-only');
+  live.body.innerHTML=md(completeStreamingMarkdown(text,final===true));
   live.body.classList.add('cursor'); scrollDown();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
@@ -2380,18 +2431,38 @@ function flushLiveBody(){
   if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
   paintLiveBody(true);
 }
-function settleLiveBody(discard=false){
+// The stretch of text being written is finished: a tool runs, a card opens, the reply ends.
+function settleLiveBody(){
   finishThinking();
-  if(!live.body) return;
-  if(discard){
-    if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
-    _liveRenderFrame=0;
-    live.body.closest('.msg-row.assistant')?.remove();
-  } else {
-    flushLiveBody(); stashLiveRaw();
-    live.body.classList.remove('cursor');
-  }
+  const body=live.body; if(!body) return;
+  flushLiveBody();
+  body.classList.remove('cursor');
+  // Kept as markdown for Copy. What held only a plan or a tool call has nothing to show.
+  if(shownText(live.raw)) (live.row._rawParts=live.row._rawParts||[]).push(live.raw); else body.remove();
   live.body=null; live.raw='';
+}
+function dropLiveBody(){
+  if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
+  if(live.body) live.body.remove();
+  live.body=null; live.raw='';
+  if(live.row&&!live.row.querySelector('.msg-body')) live.row.classList.add('tool-only');
+}
+// The engine asked this step again and here is the new answer. Only the step goes: the whole reply
+// used to be removed, with the tools it had already used and the thoughts that led to them.
+function dropStep(){
+  live.retrying=false; finishThinking(); dropLiveBody();
+  const row=live.row, box=row&&thinkBoxOf(row), before=live.stepThoughts; live.stepThoughts=null;
+  if(box&&before){
+    box._text.data=box._text.data.slice(0,before.length); box._ms=before.ms;
+    if(before.length) labelThinkBox(box); else box.remove();
+  }
+  if(row&&!row.querySelector('.tool-row')&&row.querySelector('.assistant-content').children.length===2){ row.remove(); live.row=null; }
+}
+// The finished text of one step, live or saved, and the panels it asked for below it.
+function showAnswer(text){
+  if(!live.body&&shownText(text)) ensureLiveBody();
+  if(live.body){ live.raw=text; settleLiveBody(); }
+  renderPanels(text);
 }
 // ---- WAITING FOR THE MODEL ----------------------------------------------------
 // The wait before a local model's first word is mostly not thinking: a 21 GB model takes a minute
@@ -2495,64 +2566,52 @@ function placeStats(reply,stats){
 }
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
+  if(k==='ping') return;
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
   if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
   // Every step of a turn starts with one. After a tool has run, a local model reads the result for
   // seconds or minutes, and the screen showed nothing at all.
   if(k==='context'&&state.busy&&!live.thinking&&live.row) showThinking(true);
-  if(k!=='thinking'&&k!=='context'&&k!=='chat_titled') finishThinking();
+  if(k!=='thinking'&&k!=='chat_titled') finishThinking();
+  if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='delta'){
     if(!live.body) ensureLiveBody();
-    live.row.classList.remove('tool-only');
     live.raw+=d.text||'';
     live.tokensOut+=Math.round((d.text||'').length/4);
     scheduleLiveBody();
   } else if(k==='assistant'){
     const txt=(d.text||'');
-    if(!live.body&&stripHud(txt)){ensureLiveBody();live.body.innerHTML=md(stripHud(txt));live.raw=txt;live.row.classList.remove('tool-only');}
-    else if(live.body){ live.raw=txt; flushLiveBody(); }
-    if(live.body) live.body.classList.remove('cursor');
-    renderPanels(txt);
+    showAnswer(txt);
     if(state.voiceOut){ const p=plain(txt); if(p) speak(p); }
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
-    addPlanBlock(d.steps||[]); settleLiveSegment();
+    addPlanBlock(d.steps||[],true);
   } else if(k==='tool_call'){
-    // The engine sends the plain-words label with every call. Dropping it here showed
-    // "read_file" while a reply streamed, and "Read a file" only after a reload.
-    const row=ensureLiveAssistant(); settleLiveSegment(); live.toolRow=addToolRow({name:d.name,label:d.label,label_plural:d.label_plural,summary:d.summary},false,row);
+    // Text still open here was the call itself, written out by a model without tool support:
+    // anything meant for the reader has arrived as `assistant` by now.
+    dropLiveBody(); addToolRow(d);
   } else if(k==='tool_result'){
-    if(live.toolRow){
-      // Live and reloaded tool rows deliberately share one finalizer so their
-      // status, result excerpt, and error treatment cannot drift again.
-      finishToolRow(live.toolRow,{ok:d.ok,first_line:d.first_line});
-      // The group's heading counts pending rows; without this it kept saying
-      // "Using 1 tool…" after the tool had finished and the reply was written.
-      syncToolActivity(live.toolRow.closest('.tool-activity'));
-      live.toolRow=null;
-    }
-  } else if(k==='permission'){ settleLiveSegment(); showPermission(d);
-  } else if(k==='question'){ settleLiveSegment(); showQuestion(d);
+    const row=toolRowFor(d); if(row) finishToolRow(row,d);
+  } else if(k==='permission'){ showPermission(d);
+  } else if(k==='question'){ showQuestion(d);
   } else if(k==='context'){
     // Used to arrive as an `info` message reading "sending ~N tokens to <model>", which this
     // had to recognise by its wording to keep out of the transcript. It is a number now.
-    live.tokensIn=+d.used||0;
+    live.tokensIn=+d.used||0; live.stepThoughts=null;
     showContextMeter(d);
-  } else if(k==='compact'){
-    // One quiet line where it happened. The terminal's "compacting context (~96,412 \u2192
-    // \u226496,000 tokens)\u2026" used to be printed into the chat, and what it freed never was.
-    settleLiveBody(false); addCompactMark(d); keepThinkingLast();
-  } else if(k==='info'){
+  } else if(k==='compact'||k==='info'||k==='warn'||k==='error'){
     if(d.topic==='compact') return;
-    addNote(d.text,false); settleLiveBody(false); keepThinkingLast();
-  } else if(k==='warn'){ settleLiveBody(true); addNote(d.text,false); keepThinkingLast();
-  } else if(k==='error'){ settleLiveBody(false); addNote(d.text||'Something went wrong. Try again.',true);
+    // `discard`: this step is being asked again. What it wrote stays until the new answer
+    // arrives; when that fails too, half an answer is better than none.
+    if(d.discard){ live.retrying=true; finishThinking(); }
+    else { live.retrying=false; settleLiveBody(); }
+    const note=showNote(k,d);
+    if(note&&d.discard&&live.body) live.body.before(note);
   } else if(k==='widget'){
     // show_widget SSE event — render a dedicated specialty card in the output
     // workspace, using the same renderer as fenced visual-output directives.
-    live.body=null;
     renderWidget(d);
   } else if(k==='chat_titled'){
     // A new chat is named before its first reply, so it joins the sidebar now
@@ -2561,8 +2620,9 @@ function handle(ev){
     api('/api/bootstrap').then(b=>{ if(b&&Array.isArray(b.chats)){ state.chats=b.chats; state.projects=b.projects||state.projects; renderSessions(); } }).catch(()=>{});
     return;
   } else if(k==='done'){
-    flushLiveBody(); stashLiveRaw(); live.raw='';
-    if(live.body) live.body.classList.remove('cursor'); live.body=null;
+    settleLiveBody();
+    // The gateway's own count of the reasoning: a chat opened again shows that number.
+    const box=live.row&&thinkBoxOf(live.row); if(box&&d.thinking_ms){ box._ms=d.thinking_ms; labelThinkBox(box); }
     // `stats` is this turn alone; `usage` is the session's running total, which read like a
     // per-turn cost while silently growing every turn.
     const stats=statsRow(d.stats||{...(d.turn_usage||{}),cost:d.cost});
@@ -3130,6 +3190,34 @@ function switchDraft(cur){
 }
 window.addEventListener('pagehide',saveDraft);
 
+// A saved chat goes through the code that draws the live one, step by step, so the two cannot
+// drift apart.
+function drawSaved(messages){
+  let i=0;
+  const endReply=()=>{ if(live.row) live.row.classList.remove('live'); resetLive(); };
+  endReply();
+  messages.forEach(m=>{
+    if(m.role==='user'){
+      endReply();
+      addUser(m.content,{attachments:m.attachments}).style.setProperty('--i',Math.min(i++,5));
+    } else {
+      liveThinking({text:(m.thinking||[]).join('\n\n'),ms:m.thinking_ms});
+      addPlanBlock(m.plan,true);
+      if(m.content) showAnswer(m.content);
+      // Chats from before the results were kept have only the names of their tools.
+      const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]).map(t=>typeof t==='string'?{name:t,ok:true}:t);
+      tools.forEach(t=>{
+        const row=addToolRow(t);
+        if(t.question) showQuestion(t.question,true);
+        finishToolRow(row,t);
+        if(t.widget) renderWidget(t.widget);
+      });
+    }
+    (m.notes||[]).forEach(n=>showNote(n.kind,n));
+    const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(live.row,stats);
+  });
+  endReply();
+}
 function setCurrent(cur){
   switchDraft(cur);
   state.currentId=cur.id;
@@ -3141,34 +3229,8 @@ function setCurrent(cur){
   hideContextMeter();
   if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); return; }
   compactOrb(true);
-  let idx=0, pendingTools=[], pendingThinks=[], pendingMs=0;
-  // Reasoning is shown inside the reply it led to, so it waits for that row.
-  const withThinks=row=>{ if(pendingThinks.length){ addThinking(row,pendingThinks.join('\n\n'),pendingMs); pendingThinks=[]; pendingMs=0; } return row; };
   _stick=true;
-  cur.messages.forEach(m=>{
-    let row;
-    if(m.role==='user'){
-      if(pendingTools.length||pendingThinks.length){ const toolsRow=withThinks(addAssistant('',pendingTools)); toolsRow.style.setProperty('--i',Math.min(idx++,5)); pendingTools=[]; }
-      row=addUser(m.content); idx++;
-    }
-    else {
-      pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim())); pendingMs+=m.thinking_ms||0;
-      addPlanBlock(m.plan||[]);
-      const html=md(stripHud(m.content));
-      const hasContent=html&&html.trim();
-      // The backend pairs persisted calls with their summaries and results.
-      // Use that same shape as the live SSE renderer; falling back to names
-      // keeps older saved chats compatible.
-      const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]);
-      if(hasContent){
-        row=withThinks(addAssistant(html,pendingTools.concat(tools),m.content)); pendingTools=[]; renderPanels(m.content); idx++;
-        const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(row,stats);
-      }
-      else pendingTools.push(...tools);
-    }
-    if(row) row.style.setProperty('--i',Math.min(idx-1,5));
-  });
-  if(pendingTools.length||pendingThinks.length){ const row=withThinks(addAssistant('',pendingTools)); row.style.setProperty('--i',Math.min(idx,5)); }
+  drawSaved(cur.messages);
   scrollDown(true);
   refreshContextMeter();
 }
@@ -3812,25 +3874,10 @@ function setBusy(on){
   sendBtn.classList.toggle('hidden',on);
   $('#stopBtn').classList.toggle('hidden',!on); syncComposerState(); _syncWorkspacePane();
 }
-// A turn that ends early (Stop, an error, a dropped connection) can leave an
-// approval card with live buttons and a tool row that says "Running…" forever.
-// The gateway has already answered "no" for the card, so a click would only post
-// an answer nobody is waiting for. Close them as what they are: not run.
+// A turn that ends early (Stop, an error, a dropped connection) can leave a tool row that says
+// "Running…" for ever, and a card with live buttons that nobody is waiting for any more.
 function settleStaleTurnUI(){
-  getThread().querySelectorAll('.perm-box:not(.decided)').forEach(box=>{
-    box.classList.add('decided');
-    box.querySelectorAll('.perm-btns,.ask-row').forEach(el=>el.remove());
-    const note=document.createElement('div'); note.className='perm-decided denied';
-    note.textContent='Not answered: the reply stopped';
-    box.appendChild(note);
-  });
-  getThread().querySelectorAll('.tool-row.pending').forEach(row=>{
-    row.classList.remove('pending'); row.classList.add('bad');
-    let res=row.querySelector('.tres'); if(!res){ res=document.createElement('span'); res.className='tres'; row.appendChild(res); }
-    res.textContent='Stopped';
-    syncToolActivity(row.closest('.tool-activity'));
-  });
-  live.toolRow=null;
+  [...live.toolRows.values()].forEach(row=>{ if(row.classList.contains('pending')) finishToolRow(row,{}); });
 }
 function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI();
@@ -3857,8 +3904,8 @@ async function abortGeneration({announce=true,refresh=true}={}){
   if(_abortCtrl) try{ _abortCtrl.abort(); }catch(e){}
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
-  clearThinking(); settleLiveBody(false);
-  if(announce) addNote('Stopped.',false); finishTurn(false,refresh);
+  clearThinking(); settleLiveBody(); settleStaleTurnUI();
+  if(announce) addNote('Stopped.'); finishTurn(false,refresh);
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
@@ -3924,16 +3971,16 @@ async function send(text,presentation={}){
     const outcome=await readSSE(res, handle);
     clearThinking();
     if(outcome.hadError){
-      const rejected=/still working|session is busy|busy or unavailable/i.test(outcome.errorText||'');
-      if(rejected){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
-      if(state.busy) finishTurn(false,false);
-      await reconcileCurrent(rejected?'Your message was not sent because the previous response was still finishing. Your draft was restored.':withReason('The response could not be completed.',outcome.errorText));
+      const refused=turnRefused(outcome.errorText);
+      if(refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
+      if(state.busy) finishTurn(false,!refused);
+      if(refused) await reconcileCurrent('Your message was not sent because the previous response was still finishing. Your draft was restored.');
       return;
     }
     if(state.busy) finishTurn(true);
   }catch(e){
     if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false); return; }
-    setConnectionState('offline'); settleLiveBody(false); clearThinking();
+    setConnectionState('offline'); settleLiveBody(); clearThinking();
     if(state.busy) finishTurn(false,false);
     await reconcileCurrent('The response was interrupted. The conversation was restored to the gateway state.');
   }
@@ -4217,8 +4264,7 @@ function syncHeaderMenu(){
 function conversationText(){
   return [...getThread().querySelectorAll('.msg-row')].map(row=>{
     if(row.classList.contains('user')) return 'You:\n'+(row._displayMessage||row.querySelector('.bubble').textContent||'').trim();
-    const raw=(row._rawParts||[]).map(t=>stripHud(t)).filter(Boolean).join('\n\n');
-    const text=raw||[...row.querySelectorAll('.msg-body')].map(b=>(b.textContent||'').trim()).filter(Boolean).join('\n\n');
+    const text=replyText(row);
     return text?'Cagentic:\n'+text:'';
   }).filter(Boolean).join('\n\n');
 }

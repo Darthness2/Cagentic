@@ -105,6 +105,11 @@ LAN_PAUSED = (
     "the same network could read the key. It comes back, encrypted, with the phone app."
 )
 
+# Why a saved reply ends in the middle.
+STOPPED = "Stopped."
+LEFT_CHAT = "Stopped when you left this chat."
+PAGE_CLOSED = "Stopped when the page was closed or reloaded."
+
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
 
@@ -269,7 +274,7 @@ class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
 
-from .engine import _PLAN_RX, _extract_plan, normalize_messages_for_api
+from .engine import _PLAN_RX, _extract_plan, _extract_tool_call, normalize_messages_for_api
 
 _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 
@@ -281,6 +286,8 @@ MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 MAX_PAGE_CONTEXT = 8000
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 _UNSAFE_NAME_RX = re.compile(r"[^A-Za-z0-9._-]+")
+# An @path in a message, quoted when it holds spaces: the pattern the page writes and reads.
+_MENTION_RX = re.compile(r'(?<!\S)@(?:"([^"]+)"|(\S+))')
 
 
 def _safe_upload_name(name: str) -> str:
@@ -371,16 +378,88 @@ class _PartialReply:
             self._forget()  # the engine has recorded it itself, or starts the next step
 
     def keep(self, messages: list[dict]) -> None:
-        """Add it to a stopped chat. Only when the user's message is still the last one: a turn
-        stopped between a tool call and its result must keep the engine's own pairing."""
+        """Add it to a stopped chat, after the user's message or the result of a tool. Never after
+        a message of the model's own: that one is this text already recorded, or a tool call whose
+        result has to come next."""
         thinking, answer = self._thinking.strip(), self._answer.strip()
-        if not (thinking or answer) or not messages or messages[-1].get("role") != "user":
+        if not (thinking or answer) or not messages or messages[-1].get("role") == "assistant":
             return
         message: dict[str, Any] = {"role": "assistant", "content": answer}
         if thinking:
             message["thinking"] = thinking
             message["thinking_ms"] = max(1, self._clock.stop())
         messages.append(message)
+
+
+class _ReplyRecord:
+    """What a reply put on screen beside the model's own words, kept with the chat.
+
+    Notes ("Stopped.", why a model would not load), the condensed mark and the numbers under a
+    reply were drawn from the stream and lived only in the open page. A chat opened again had
+    lost them, so a turn that failed read as a question nobody had answered. They are stored on
+    the message they followed, under keys normalize_messages_for_api drops: no model reads them.
+    """
+
+    def __init__(self, engine) -> None:
+        self._engine = engine
+        self._arriving = False  # part of a message is on screen, and not in the chat yet
+        self._held: list[dict] = []
+        self._before = self._last()
+        self._before_text = (self._before or {}).get("content")
+        self._finished = False
+        self._ended = ""
+
+    def _last(self) -> dict | None:
+        # System messages are not saved with the chat, so nothing can be kept on one.
+        return next((m for m in reversed(self._engine.messages) if m.get("role") != "system"), None)
+
+    def _latest(self) -> dict | None:
+        """This turn's latest message. None when nothing of it is in the chat (a hook refused
+        the message): what is kept must not land on the reply before it."""
+        last = self._last()
+        if last is self._before and (last or {}).get("content") == self._before_text:
+            return None
+        return last
+
+    def _keep(self, *notes: dict) -> None:
+        latest = self._latest()
+        if notes and latest is not None:
+            latest.setdefault("_notes", []).extend(notes)
+
+    def _release(self) -> None:
+        self._arriving, held, self._held = False, self._held, []
+        self._keep(*held)
+
+    def note(self, kind: str, data: dict) -> None:
+        """Take one event of the turn, before the page gets it."""
+        if kind in ("info", "warn", "error", "compact"):
+            if data.get("topic"):
+                return  # for the terminal; the page draws the event that follows it
+            note = {"kind": kind, **{k: data[k] for k in ("text", "before", "after") if k in data}}
+            if self._arriving and not data.get("discard"):
+                self._held.append(note)  # it belongs below the message still arriving
+            else:
+                self._keep(note)
+        elif kind == "user" or kind == "delta" or (kind == "thinking" and data.get("delta")):
+            self._arriving = True
+        elif kind == "done":
+            self._release()
+            messages = self._engine.messages
+            asked = next(iter(_visible_user_indices(messages)[-1:]), 0)
+            data["thinking_ms"] = sum(m.get("thinking_ms") or 0 for m in messages[asked:])
+            self._finished = not self._ended
+        else:
+            self._release()
+
+    def ending(self, why: str) -> None:
+        """The turn was told to stop. The first reason is the one that counts."""
+        self._ended = self._ended or why
+
+    def close(self) -> None:
+        """The turn is over. Say so in the chat when it did not run to its end."""
+        self._release()
+        if self._ended and not self._finished:
+            self._keep({"kind": "stopped", "text": self._ended})
 
 
 def _clean(text: str) -> str:
@@ -412,6 +491,21 @@ def _display_user_content(message: dict) -> str:
     return content
 
 
+def _attachments(text: str, uploads: dict) -> list[dict]:
+    """The files a message was sent with, by the names and sizes they had when it was sent.
+
+    The path holds only a name that is safe on disk: "Ödev taslağı.docx" came back from a
+    reload as "_dev_tasla__.docx".
+    """
+    found = []
+    for match in _MENTION_RX.finditer(text):
+        path = match.group(1) or match.group(2)
+        if f"{UPLOAD_DIR}/" in path:
+            upload = uploads.get(path) or {"name": path.rsplit("/", 1)[-1]}
+            found.append({"path": path, "size": 0, "kind": "file", **upload})
+    return found
+
+
 def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> list[dict]:
     """Pair an assistant message's stored tool_calls with the result
     messages recorded right after it, in call order.
@@ -419,20 +513,22 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     Results are stored as {"role": "tool", "name": ..., "content": ...} or
     user messages of the form "Tool result for <name>:\\n<result>". Returns
     one {name, summary, ok, first_line} dict per call; ok is None when no
-    result was found (e.g. the turn was aborted mid-call).
+    result was found (e.g. the turn was aborted mid-call). A call the loop
+    guard dropped is left out: it never ran, and the live page never showed it.
     """
     from .engine import _summarize_args
-    from .tool_labels import label_pair
+    from .tool_labels import label_pair, permission_label
 
-    results: list[tuple[str, str]] = []  # (tool name, result text)
+    results: list[tuple[str, str, bool]] = []  # tool name, result text, whether it ran
     for m in messages[start : start + len(tool_calls) * 2]:
         role = m.get("role")
         content = m.get("content") or ""
+        ran = not m.get("_unrun")
         if role == "tool":
-            results.append((m.get("name", "?"), content))
+            results.append((m.get("name", "?"), content, ran))
         elif role == "user" and content.startswith("Tool result for "):
             header, _, rest = content.partition("\n")
-            results.append((header[len("Tool result for ") :].rstrip(":"), rest))
+            results.append((header[len("Tool result for ") :].rstrip(":"), rest, ran))
         elif role == "system":
             continue  # loop-steering notes interleave with results
         else:
@@ -449,24 +545,54 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
             except json.JSONDecodeError:
                 args = {}
         ok = None
-        first_line = ""
-        for j, (rname, result) in enumerate(results):
+        first_line = result = ""
+        ran = True
+        for j, (rname, result, ran) in enumerate(results):
             if rname == name:
                 ok = not result.startswith("ERROR")
-                first_line = result.splitlines()[0][:120] if result else ""
+                first_line = result.splitlines()[0][:300] if result else ""
                 results.pop(j)
                 break
-        details.append(
-            {
-                "name": name,
-                "label": label_pair(name)[0],
-                "label_plural": label_pair(name)[1],
-                "summary": _summarize_args(name, args),
-                "ok": ok,
-                "first_line": first_line,
+        if ok is not None and not ran:
+            continue
+        detail: dict[str, Any] = {
+            "name": name,
+            "label": label_pair(name)[0],
+            "label_plural": label_pair(name)[1],
+            "ask": permission_label(name),
+            "summary": _summarize_args(name, args),
+            "ok": ok,
+            "first_line": first_line,
+        }
+        # What these two put on the page besides their row. The stream sends it as an event of
+        # its own; a chat opened again has only the call to rebuild it from.
+        if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
+            detail["widget"] = {k: args.get(k) for k in ("type", "title", "data")}
+        elif name == "ask_user_question" and not first_line.startswith("ERROR: no terminal"):
+            detail["question"] = {
+                "question": str(args.get("question") or args.get("prompt") or args.get("q") or ""),
+                "answer": result if ok else "",
             }
-        )
+        details.append(detail)
     return details
+
+
+def _written_call(messages: list[dict], start: int, content: str) -> tuple[list[dict], str]:
+    """The tool call a model without tool support wrote into its text, and the rest of the text.
+
+    Only when the next message is a result: the same JSON in an answer is part of the answer.
+    """
+    following = next((m for m in messages[start:] if m.get("role") != "system"), {})
+    if following.get("role") == "user" and str(following.get("content") or "").startswith(
+        "Tool result for "
+    ):
+        call = _extract_tool_call(content)
+        if call:
+            name, args, begin, end = call
+            return [{"function": {"name": name, "arguments": args}}], content[:begin] + content[
+                end:
+            ]
+    return [], content
 
 
 # Taught to the gateway's engine only — lets the model create visual output by
@@ -622,6 +748,7 @@ class Gateway:
         self._actors: dict[str, dict] = {}
         self._thread_context = threading.local()
         self._active_emit = None
+        self._record: _ReplyRecord | None = None
         self._default_workspace = agent.state.workspace.resolve()
         self.workspace_policy = WorkspacePolicy.from_config(config, self._default_workspace)
         self.proactive_monitor = proactive.ProactiveMonitor(
@@ -1218,6 +1345,10 @@ class Gateway:
         self.engine.reset()
         self.session["messages"] = []
 
+    def _ending(self, why: str) -> None:
+        if self._record is not None:
+            self._record.ending(why)
+
     def _interrupt_turn(self, timeout: float = 15.0) -> bool:
         """Abort any in-flight turn and wait for it to finish saving into the
         current session. Chat switching must hold the turn lock — otherwise a
@@ -1227,6 +1358,7 @@ class Gateway:
         Returns True when the lock was acquired (caller must release)."""
         if self._turn_lock.acquire(blocking=False):
             return True  # no turn running
+        self._ending(LEFT_CHAT)
         self.engine._abort_turn = True
         # Unblock a pending permission wait too, or the lock acquisition
         # below would time out against its 300s wait.
@@ -1278,6 +1410,7 @@ class Gateway:
         """Turn stored messages into display items for the web UI."""
         out: list[dict] = []
         visible_users = set(_visible_user_indices(messages))
+        uploads = (getattr(self, "session", None) or {}).get("uploads") or {}
         for i, m in enumerate(messages):
             role = m.get("role")
             if role == "system":
@@ -1285,12 +1418,19 @@ class Gateway:
             content = (m.get("content") or "").strip()
             if role == "user":
                 if i in visible_users:
-                    out.append({"role": "user", "content": _display_user_content(m)})
-            elif role == "assistant":
-                tool_calls = m.get("tool_calls") or []
-                tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]
+                    text = _display_user_content(m)
+                    shown = {"role": "user", "content": text}
+                    attachments = _attachments(text, uploads)
+                    if attachments:
+                        shown["attachments"] = attachments
+                    out.append(shown)
+            elif role == "assistant" and not m.get("_retracted"):
                 thinking, content = reasoning.split(content, m.get("thinking") or "")
-                plan, _without_plan = _extract_plan(content)
+                plan, without_plan = _extract_plan(content)
+                tool_calls = m.get("tool_calls") or []
+                if not tool_calls:
+                    tool_calls, content = _written_call(messages, i + 1, without_plan)
+                tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]
                 cleaned = _clean(content)
                 if cleaned or tools or thinking or plan:
                     msg = {
@@ -1311,6 +1451,10 @@ class Gateway:
                         # clients can re-render tool chips after a reload.
                         msg["tool_details"] = _tool_details(tool_calls, messages, i + 1)
                     out.append(msg)
+            # What the page said beside the text (see _ReplyRecord). A tool's result has no
+            # item of its own, so what followed one goes with the message that called it.
+            if out and m.get("_notes"):
+                out[-1].setdefault("notes", []).extend(m["_notes"])
         return out
 
     def add_page_context(self, text: str) -> dict:
@@ -1427,12 +1571,19 @@ class Gateway:
             mention = str(target.relative_to(workspace.resolve())).replace("\\", "/")
         except ValueError:  # pragma: no cover - _resolve_contained guarantees it
             mention = str(target)
+        kind = _upload_kind(target)
+        original = str(name).replace("\\", "/").rsplit("/", 1)[-1].strip()
+        self.session.setdefault("uploads", {})[mention] = {
+            "name": original,
+            "size": len(raw),
+            "kind": kind,
+        }
         return {
             "ok": True,
             "name": target.name,
             "path": mention,
             "size": len(raw),
-            "kind": _upload_kind(target),
+            "kind": kind,
         }, 200
 
     def context_status(self) -> dict:
@@ -2647,6 +2798,7 @@ class Gateway:
 
     def abort_generation(self) -> None:
         """Abort the current streaming generation."""
+        self._ending(STOPPED)
         self.engine._abort_turn = True
         # A turn blocked in a permission wait holds the turn lock for up to
         # 300s — answer "no" so it wakes up and winds down immediately.
@@ -3578,21 +3730,34 @@ class Gateway:
         self._active_emit = emit
         self._thread_context.emit = emit
         self.engine.model = self.agent.model
+        completed = False
+        partial = _PartialReply()
+        record = self._record = _ReplyRecord(self.engine)
         try:
             self._rebuild_suffix()
             # A re-run is still a turn in this chat, so it runs under the chat's own profile and
             # approval mode. Without this an edited message quietly ignored both.
             with self._chat_settings_applied(self.session, self.engine, self.agent.state):
                 for ev in self.engine.submit_message(message):
+                    completed = completed or ev.kind == "done"
+                    partial.note(ev)
+                    record.note(ev.kind, ev.data)
                     emit(ev.kind, ev.data)
         except _ClientGone:
+            record.ending(PAGE_CLOSED)
             raise
         except Exception as e:
             _log.warning("gateway edit_and_resend turn failed", exc_info=True)
-            emit("error", {"text": f"{type(e).__name__}: {e}"})
+            failure = {"text": f"{type(e).__name__}: {e}"}
+            record.note("error", failure)
+            emit("error", failure)
         finally:
             self._active_emit = None
             self._thread_context.emit = None
+            if not completed:
+                partial.keep(self.engine.messages)
+            record.close()
+            self._record = None
             try:
                 self._save_current()
             except Exception:
@@ -3631,6 +3796,7 @@ class Gateway:
         should_autotitle = self._needs_autotitle(self.session, self.engine.messages)
         completed = False
         partial = _PartialReply()
+        record = self._record = _ReplyRecord(self.engine)
         try:
             # Refresh the user's live goals/calendar context before every turn.
             self._rebuild_suffix()
@@ -3652,8 +3818,10 @@ class Gateway:
                     if ev.kind == "done":
                         completed = True
                     partial.note(ev)
+                    record.note(ev.kind, ev.data)
                     emit(ev.kind, ev.data)
         except _ClientGone:
+            record.ending(PAGE_CLOSED)
             raise
         except Exception as e:
             # The emit callback may discard this (a headless caller, a dead SSE
@@ -3661,12 +3829,16 @@ class Gateway:
             # failure into an "error" event once hid a broken submit_message call
             # signature behind a test that failed on a missing chat title instead.
             _log.warning("gateway turn failed", exc_info=True)
-            emit("error", {"text": f"{type(e).__name__}: {e}"})
+            failure = {"text": f"{type(e).__name__}: {e}"}
+            record.note("error", failure)
+            emit("error", failure)
         finally:
             self._active_emit = None
             self._thread_context.emit = None
             if not completed:
                 partial.keep(self.engine.messages)
+            record.close()
+            self._record = None
             try:
                 self._save_current()
             except Exception:
@@ -3770,6 +3942,7 @@ class Gateway:
         self._thread_context.emit = emit
         completed = False
         partial = _PartialReply()
+        record = _ReplyRecord(engine)
         try:
             # A saved-session actor has its own engine and state, so its chat's profile and mode
             # apply here without touching the primary engine at all.
@@ -3779,15 +3952,20 @@ class Gateway:
                 for event in engine.submit_message(message):
                     completed = completed or event.kind == "done"
                     partial.note(event)
+                    record.note(event.kind, event.data)
                     emit(event.kind, event.data)
         except _ClientGone:
+            record.ending(PAGE_CLOSED)
             raise
         except Exception as exc:
-            emit("error", {"text": f"{type(exc).__name__}: {exc}"})
+            failure = {"text": f"{type(exc).__name__}: {exc}"}
+            record.note("error", failure)
+            emit("error", failure)
         finally:
             self._thread_context.emit = None
             if not completed:
                 partial.keep(engine.messages)
+            record.close()
             data["model"] = actor["model_spec"]
             data["messages"] = [
                 item
@@ -4889,8 +5067,8 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if not self._gw()._model_spec:
                 emit("error", {"text": NO_MODEL})
-                return
-            self._gw().edit_and_resend(index, message, emit)
+            else:
+                self._gw().edit_and_resend(index, message, emit)
             emit("end", {})
         except _ClientGone:
             return

@@ -16,7 +16,7 @@ import pytest
 from cagentic import gateway as gateway_module
 from cagentic import projects, sessions, tool_labels
 from cagentic.agent import Agent
-from cagentic.engine import Message
+from cagentic.engine import Message, normalize_messages_for_api
 from cagentic.gateway import GATEWAY_COMMANDS, Gateway
 from cagentic.ollama_client import OllamaClient
 
@@ -147,12 +147,61 @@ def test_a_stopped_reply_is_kept(gw, monkeypatch) -> None:
     with pytest.raises(gateway_module._ClientGone):
         gw.run_turn("write something long", emit)
 
-    assert gw.engine.messages[-1] == {
-        "role": "assistant",
-        "content": "Half an answer that is never sent",
-    }
+    kept = gw.engine.messages[-1]
+    assert (kept["role"], kept["content"]) == ("assistant", "Half an answer that is never sent")
     stored = sessions.load(gw.session["id"]) or {}
     assert stored["messages"][-1]["role"] == "assistant"
+
+
+def test_the_chat_keeps_why_a_reply_ended_and_the_model_never_reads_it(gw, monkeypatch) -> None:
+    # An error and "Stopped." were drawn from the stream and lived only in the open page, so a
+    # chat opened again ended on a question nobody had answered.
+    def fake_submit(message, display_prompt=None):
+        gw.engine.messages.append({"role": "user", "content": message})
+        yield Message("delta", {"text": "Half"})
+        yield Message("error", {"text": "the model crashed"})
+
+    monkeypatch.setattr(gw.engine, "submit_message", fake_submit)
+    gw.run_turn("hi", lambda *_: None)
+
+    shown = gw.render_messages((sessions.load(gw.session["id"]) or {})["messages"])
+    assert [m["role"] for m in shown] == ["user", "assistant"]
+    assert shown[-1]["content"] == "Half"
+    assert shown[-1]["notes"] == [{"kind": "error", "text": "the model crashed"}]
+    sent = normalize_messages_for_api(gw.engine.messages)
+    assert "crashed" not in str(sent) and all("_notes" not in m for m in sent)
+
+    def stopped_submit(message, display_prompt=None):
+        gw.engine.messages.append({"role": "user", "content": message})
+        yield Message("delta", {"text": "Half"})
+        gw.abort_generation()
+
+    monkeypatch.setattr(gw.engine, "submit_message", stopped_submit)
+    gw.run_turn("again", lambda *_: None)
+    assert gw.render_messages(gw.engine.messages)[-1]["notes"][-1]["text"] == "Stopped."
+
+
+def test_a_reply_stopped_after_a_tool_ran_keeps_its_last_words(gw) -> None:
+    # Only a reply that had used no tool was kept: after one, what was on screen was gone.
+    gw.engine.messages.extend(
+        [
+            {"role": "user", "content": "read it"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+            {"role": "tool", "name": "read_file", "content": "one"},
+        ]
+    )
+    partial = gateway_module._PartialReply()
+    partial.note(Message("delta", {"text": "The file says"}))
+    partial.keep(gw.engine.messages)
+    assert gw.engine.messages[-1] == {"role": "assistant", "content": "The file says"}
+
+
+def test_a_file_keeps_its_name_when_the_chat_is_opened_again(gw) -> None:
+    # The name on disk is made safe: "Ödev taslağı.txt" came back as "_dev_tasla__.txt".
+    saved, _status = gw.save_upload("Ödev taslağı.txt", "aGk=")
+    gw.engine.messages.append({"role": "user", "content": f"look @{saved['path']}"})
+    (shown,) = gw.render_messages(gw.engine.messages)
+    assert [(a["name"], a["size"]) for a in shown["attachments"]] == [("Ödev taslağı.txt", 2)]
 
 
 def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
@@ -220,7 +269,7 @@ def test_a_reply_stopped_while_the_model_was_thinking_keeps_the_thoughts(gw) -> 
 
 
 def test_stop_settles_the_live_reply_and_escape_closes_dialogs_first() -> None:
-    assert "settleLiveBody(false);" in _function("abortGeneration")
+    assert "settleLiveBody();" in _function("abortGeneration")
     keys = _JS[_JS.index("if(e.key==='Escape'){") :]
     keys = keys[: keys.index("// ---- SETTINGS")]
     # Stop is the last resort, after every dialog and menu has had its turn.
@@ -231,19 +280,18 @@ def test_stop_settles_the_live_reply_and_escape_closes_dialogs_first() -> None:
 def test_a_finished_tool_says_used_and_is_named_in_plain_words() -> None:
     # Live tool rows dropped the label the engine sends, so they read "read_file" until a
     # reload, and the group heading kept saying "Using 1 tool…" after the tool was done.
-    handler = _function("handle")
-    call = handler[handler.index("k==='tool_call'") : handler.index("k==='tool_result'")]
-    assert "label:d.label" in call and "label_plural:d.label_plural" in call
-    result = handler[handler.index("k==='tool_result'") : handler.index("k==='permission'")]
-    assert "syncToolActivity(" in result
+    assert "addToolRow(d);" in _function("handle") and "t.label" in _function("addToolRow")
+    finish = _function("finishToolRow")
+    assert "tool.label" in finish and "syncToolActivity(" in finish
 
 
 def test_a_stopped_turn_closes_its_approval_card_and_running_tools() -> None:
     # After Stop the gateway has already answered "no", but the card kept live Approve
     # buttons (Enter still pointed at one) and the tool row said "Running…" for good.
     assert "settleStaleTurnUI();" in _function("finishTurn")
-    settle = _function("settleStaleTurnUI")
-    assert ".perm-box:not(.decided)" in settle and ".tool-row.pending" in settle
+    # The card belongs to its tool row and goes with it (tests/e2e/test_transcript.py).
+    assert "finishToolRow(row,{})" in _function("settleStaleTurnUI")
+    assert "closeCard(row,t);" in _function("finishToolRow")
     # An answered question has to count as decided, or it would be closed as unanswered.
     assert "box.classList.add('decided');" in _function("showQuestion")
 
@@ -268,8 +316,9 @@ def test_copying_code_keeps_the_buttons_icon() -> None:
 
 
 def test_copying_a_reply_copies_its_markdown() -> None:
-    assert "row._rawParts" in _function("wireReplyActions")
-    assert "addAssistant(html,pendingTools.concat(tools),m.content)" in _JS
+    assert "row._rawParts" in _function("replyText")
+    assert "replyText(row)" in _function("wireReplyActions")
+    assert "_rawParts" in _function("settleLiveBody")
 
 
 def test_the_sidebar_comes_before_the_conversation_in_tab_order() -> None:
@@ -333,7 +382,12 @@ def test_an_approval_prompt_says_what_it_is_asking_in_plain_words() -> None:
     assert tool_labels.permission_label("run_bash") == "Run a command"
     assert tool_labels.permission_label("edit_file") == "Edit a file"
     # A tool nobody listed (an MCP server's, say) still reads as words.
-    assert tool_labels.permission_label("calendar_sync") == "Use calendar sync"
+    assert tool_labels.permission_label("calendar_sync") == "Sync calendar"
+    assert tool_labels.permission_label("goal_delete") == "Delete a goal"
+    # Nothing asks permission for what it says it has already done.
+    done = {label.split()[0] for label, _ in tool_labels._LABELS.values()} - {"Read", "Set"}
+    for name in tool_labels._LABELS:
+        assert tool_labels.permission_label(name).split()[0] not in done, name
     assert tool_labels.permission_label("") == "Use a tool"
     prompt = _function("showPermission")
     assert "d.label" in prompt and "btns.querySelector('.yes').focus(" in prompt

@@ -217,7 +217,7 @@ def is_known_tool(name: str) -> bool:
 # What an approval prompt is asking to do. The table above is past tense
 # ("Ran command") because it labels finished work; a prompt is asked before the
 # tool runs, so it needs the request form. Only the tools that actually prompt
-# often are spelled out — the rest fall back to a readable form of the name.
+# often are spelled out; the rest turn their label around, see _PRESENT.
 _ASKS: dict[str, str] = {
     "run_bash": "Run a command",
     "bash_async": "Run a command in the background",
@@ -243,6 +243,32 @@ _ASKS: dict[str, str] = {
     "mcp_call": "Use a connected tool",
     "agent_call": "Start a helper agent",
     "agent_call_async": "Start a helper agent",
+    "exit_plan_mode": "Leave plan mode and start making changes",
+}
+
+# "Deleted a goal" is asked as "Delete a goal". It used to be "Use goal delete".
+_PRESENT = {past: verb.capitalize() for verb, past in _PAST_TENSE.items()} | {
+    "Asked": "Ask",
+    "Changed": "Change",
+    "Clicked": "Click",
+    "Committed": "Commit",
+    "Completed": "Complete",
+    "Downloaded": "Download",
+    "Filled": "Fill",
+    "Finished": "Finish",
+    "Loaded": "Load",
+    "Looked": "Look",
+    "Prepared": "Prepare",
+    "Replaced": "Replace",
+    "Restarted": "Restart",
+    "Returned": "Return",
+    "Reviewed": "Review",
+    "Scrolled": "Scroll",
+    "Showed": "Show",
+    "Switched": "Switch",
+    "Took": "Take",
+    "Used": "Use",
+    "Waited": "Wait",
 }
 
 
@@ -251,6 +277,5 @@ def permission_label(name: str) -> str:
     key = str(name or "").strip()
     if key in _ASKS:
         return _ASKS[key]
-    words = key.replace("__", "_").replace("-", "_").split("_")
-    readable = " ".join(w for w in words if w)
-    return ("Use " + readable) if readable else "Use a tool"
+    verb, space, rest = label_pair(key)[0].partition(" ")
+    return _PRESENT.get(verb, verb) + space + rest

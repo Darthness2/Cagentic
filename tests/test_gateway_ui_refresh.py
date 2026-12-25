@@ -79,7 +79,7 @@ def test_streams_require_a_terminal_event_and_keep_handler_failures_visible() ->
     assert "if(!ended) throw new Error('Response stream ended before completion.')" in _JS
     assert "onEvent(event);" in _JS
     assert "try{onEvent" not in _JS
-    assert "settleLiveBody(true)" in _JS
+    assert "if(d.discard){ live.retrying=true;" in _JS
     assert "return {hadError,errorText}" in _JS
 
 
@@ -140,9 +140,8 @@ def test_tool_activity_is_nested_inside_the_assistant_response() -> None:
     assistant = _JS[_JS.index("function addAssistant") : _JS.index("function wireReplyActions")]
     assert 'class="assistant-content"' in assistant
     assert 'class="tool-activity hidden"' in assistant
-    assert "addToolRow(typeof t==='string'?{name:t}:t,true,r)" in assistant
+    assert "ensureLiveAssistant().querySelector('.tool-activity')" in _JS
     assert "function syncToolActivity" in _JS
-    assert "const row=ensureLiveAssistant()" in _JS
     sync = _JS[_JS.index("function syncToolActivity") : _JS.index("function addToolRow")]
     assert ".open=pending" not in sync
     assert ".tool-activity" in _CSS

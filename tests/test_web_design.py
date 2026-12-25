@@ -251,17 +251,29 @@ class TestReducedMotion(unittest.TestCase):
 
 
 class TestHistoryParity(unittest.TestCase):
-    def test_reloaded_tools_use_the_persisted_live_details(self) -> None:
-        self.assertIn("m.tool_details&&m.tool_details.length", _JS)
-        self.assertIn("finishToolRow(row,t)", _JS)
-        self.assertIn("finishToolRow(live.toolRow,{ok:d.ok,first_line:d.first_line})", _JS)
+    """A saved chat is drawn by the functions that draw the live one. That the two look the same
+    is checked in a browser, tests/e2e/test_transcript.py."""
+
+    def setUp(self) -> None:
+        self.saved = _JS[_JS.index("function drawSaved(") : _JS.index("function setCurrent(")]
+        self.live = _JS[_JS.index("function handle(ev)") : _JS.index("function copyText(")]
+
+    def test_live_and_saved_replies_share_every_renderer(self) -> None:
+        for renderer in (
+            "liveThinking(",
+            "addPlanBlock(",
+            "showAnswer(",
+            "addToolRow(",
+            "finishToolRow(",
+            "showNote(",
+            "renderWidget(",
+            "showQuestion(",
+        ):
+            self.assertIn(renderer, self.live)
+            self.assertIn(renderer, self.saved)
 
     def test_old_name_only_tool_history_still_loads(self) -> None:
-        self.assertIn("typeof t==='string'?{name:t}:t", _JS)
-
-    def test_reasoning_and_plans_share_live_and_reload_renderers(self) -> None:
-        self.assertGreaterEqual(_JS.count("addThinking("), 3)
-        self.assertGreaterEqual(_JS.count("addPlanBlock("), 3)
+        self.assertIn("typeof t==='string'?{name:t,ok:true}:t", self.saved)
 
 
 if __name__ == "__main__":

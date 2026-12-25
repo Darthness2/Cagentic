@@ -225,8 +225,8 @@ class TestUploads(_GatewayCase):
 
         rendered = self.gw.render_messages([msg])
 
-        self.assertEqual(rendered, [{"role": "user", "content": prompt}])
-        self.assertNotIn("provider-only attachment body", rendered[0]["content"])
+        self.assertEqual([m["content"] for m in rendered], [prompt])
+        self.assertNotIn("provider-only attachment body", str(rendered))
 
     def test_legacy_attachment_expansion_is_not_exposed_after_reload(self) -> None:
         prompt = "summarise @.cagentic/uploads/notes.txt"
@@ -241,7 +241,8 @@ class TestUploads(_GatewayCase):
 
         rendered = self.gw.render_messages([legacy])
 
-        self.assertEqual(rendered, [{"role": "user", "content": prompt}])
+        self.assertEqual([m["content"] for m in rendered], [prompt])
+        self.assertNotIn("private historical content", str(rendered))
 
 
 class TestPageContext(_GatewayCase):
@@ -343,6 +344,7 @@ class TestPersistedTranscriptRendering(_GatewayCase):
                     # never open while the turn ran still reads the same as one that was.
                     "label": "Read file",
                     "label_plural": "Read {n} files",
+                    "ask": "Read file",
                     "summary": "notes.txt",
                     "ok": True,
                     "first_line": "OK: notes.txt (2 lines)",
