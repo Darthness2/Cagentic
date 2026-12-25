@@ -77,6 +77,7 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(magnitude, "engine", magnitude.Engine())
     monkeypatch.setattr(magnitude_client, "_contexts", {})
     monkeypatch.setattr(magnitude_client, "_always_think", set())
+    monkeypatch.setattr(magnitude_client, "_sees", {})
 
 
 # -- the chat protocol ------------------------------------------------------
@@ -253,6 +254,53 @@ def test_a_load_that_failed_says_the_same(cli):
     crashed, full = magnitude.engine.rows()
     assert crashed["error"].startswith("The model crashed") and crashed["code"] == "crashed"
     assert "it needs 30 GB and 12 GB is free" in full["error"] and full["code"] == "no_memory"
+
+
+def test_a_picture_goes_along(server):
+    # It was left out without a word, and the model described a picture it had never seen.
+    call = {"id": "c1", "function": {"name": "look", "arguments": {}}}
+    server.reply = _stream(_delta("stop", content="Red."))
+    chat = [
+        {"role": "user", "content": "And this?", "images": ["/9j/abc", "iVBORdef"]},
+        {"role": "user", "content": "Be brief."},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "name": "look", "content": "taken", "images": ["iVBORxyz"]},
+    ]
+    list(_client(server).chat_stream_assembled(MODEL, chat))
+    asked, _call, taken, shown = server.bodies[-1]["messages"]
+    jpeg, png = (part["image_url"]["url"] for part in asked["content"][1:])
+    assert asked["content"][0] == {"type": "text", "text": "And this?\nBe brief."}
+    assert (jpeg, png) == ("data:image/jpeg;base64,/9j/abc", "data:image/png;base64,iVBORdef")
+    assert taken["content"] == "taken" and shown["role"] == "user"
+    assert shown["content"][0]["image_url"]["url"].endswith("iVBORxyz")
+
+
+def test_a_picture_is_never_mistaken_for_text_that_a_tool_read(server):
+    # What a Windows program writes as UTF-16 has a zero byte on either side of every digit.
+    read = "a5b".encode("utf-16-le").decode("latin-1")
+    calls = [{"id": f"c{n}", "function": {"name": "look", "arguments": {}}} for n in range(2)]
+    server.reply = _stream(_delta("stop", content="Red."))
+    chat = [
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        {"role": "tool", "name": "look", "content": read},
+        {"role": "tool", "name": "look", "content": "taken", "images": ["iVBORxyz"]},
+        {"role": "user", "content": "And now?"},
+    ]
+    list(_client(server).chat_stream_assembled(MODEL, chat))
+    _calls, first, second, asked = server.bodies[-1]["messages"]
+    assert (first["content"], second["content"]) == (read, "taken")
+    words, picture = asked["content"]
+    assert words["text"] == "And now?" and picture["image_url"]["url"].endswith("iVBORxyz")
+    list(_client(server).chat_stream_assembled(MODEL, [*chat[:2], chat[3]]))
+    assert server.bodies[-1]["messages"][1]["content"] == read
+
+
+@pytest.mark.parametrize(
+    "takes, sees", [(["text"], False), (["text", "image"], True), (None, None)]
+)
+def test_whether_a_model_can_see_is_known_from_its_listing(server, takes, sees):
+    server.models = [{"id": MODEL, "architecture": {"input_modalities": takes}}]
+    assert _client(server).model_limits(MODEL).get("vision") is sees
 
 
 def test_dials_are_sent_under_magnitudes_names(server):

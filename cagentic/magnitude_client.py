@@ -9,9 +9,8 @@ so this builds on `OpenAIClient`'s message rules and changes what differs for a 
   `OllamaClient` does;
 - the first message can spend minutes loading a 40 GB model, so the read timeout is long;
 - errors are the engine's own sentence, not "400 Client Error" and a URL;
-- when nothing answers, `ensure` gets one chance to start the engine before the chat fails.
-
-Images in a conversation are not sent yet: `OpenAIClient._normalize` has no form for them.
+- when nothing answers, `ensure` gets one chance to start the engine before the chat fails;
+- a picture goes along for a model that has eyes, which Magnitude says of each.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -49,6 +49,8 @@ _contexts: dict[str, int] = {}
 # left out, instead of answering it with them: with thinking off in Settings that was every message,
 # and always the one for the chat's name (LFM2.5, Dec 2026).
 _always_think: set[str] = set()
+# Whether each model can look at a picture.
+_sees: dict[str, bool] = {}
 _CANT_STOP_THINKING = re.compile(r"reasoning cannot be disabled", re.IGNORECASE)
 # How many tokens such a model may think before a short answer, whose own limit is for a few words.
 _THOUGHTS = 512
@@ -166,6 +168,12 @@ def note_model(model: str, context: Any, always_thinks: bool = False) -> None:
         _always_think.add(model)
 
 
+def _picture(encoded: str) -> dict:
+    kinds = {"/9j/": "jpeg", "R0lG": "gif", "UklG": "webp"}
+    address = f"data:image/{kinds.get(encoded[:4], 'png')};base64,{encoded}"
+    return {"type": "image_url", "image_url": {"url": address}}
+
+
 def _why_not() -> str:
     from . import magnitude  # not at the top, because it imports this file
 
@@ -254,6 +262,9 @@ class MagnitudeClient(OpenAIClient):
             thoughts = m.get("reasoning")
             mandatory = isinstance(thoughts, dict) and thoughts.get("mandatory") is True
             note_model(m["id"], m.get("context_length"), mandatory)
+            takes = (m.get("architecture") or {}).get("input_modalities")
+            if isinstance(takes, list):
+                _sees[m["id"]] = "image" in takes
         return rows
 
     def _learn(self) -> None:
@@ -264,7 +275,47 @@ class MagnitudeClient(OpenAIClient):
     def list_models(self) -> list[str]:
         return sorted(PREFIX + m["id"] for m in self.models())
 
+    def model_limits(self, model: str) -> dict[str, Any]:
+        """As `OllamaClient`'s: `vision`, absent while nobody has said (`QueryEngine.sees_pictures`)."""
+        if model not in _sees:
+            self._learn()
+        return {"vision": _sees[model]} if model in _sees else {}
+
     # -- chat -----------------------------------------------------------------
+
+    def _normalize(self, messages: list[dict]) -> list[dict]:
+        """`OpenAIClient`'s, with the pictures, which it leaves out without a word."""
+        if not any(m.get("images") for m in messages):
+            return super()._normalize(messages)
+        # It joins and drops messages, so every picture leaves a mark in its text and is put
+        # back there. The mark is a new one each time: no text that a tool read can contain it.
+        mark = uuid.uuid4().hex
+        pictures: list[str] = []
+        marked = []
+        for m in messages:
+            text = m.get("content") or ""
+            for picture in m.get("images") or ():
+                text = f"{text}<{mark}{len(pictures)}>"
+                pictures.append(picture)
+            marked.append({**m, "content": text})
+        out: list[dict] = []
+        shown: list[dict] = []  # by tools, whose answers can only be text
+        for m in super()._normalize(marked):
+            text, *rest = re.split(rf"<{mark}(\d+)>", str(m["content"]))
+            parts = [_picture(pictures[int(n)]) for n in rest[::2]]
+            text += "".join(rest[1::2])
+            if m["role"] == "tool":
+                shown += parts
+            elif m["role"] != "user" and shown:
+                out.append({"role": "user", "content": shown})
+                shown = []
+            elif shown or parts:
+                words = [{"type": "text", "text": text}] if text.strip() else []
+                out.append({**m, "content": [*words, *shown, *parts]})
+                shown = []
+                continue
+            out.append({**m, "content": text})
+        return [*out, {"role": "user", "content": shown}] if shown else out
 
     def _body(
         self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None
