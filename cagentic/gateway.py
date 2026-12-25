@@ -5026,6 +5026,9 @@ class _Handler(BaseHTTPRequestHandler):
         "img-src 'self' data: blob: https:; "
         "connect-src 'self'; "
         "object-src 'none'; "
+        # These two don't fall back to default-src.
+        "base-uri 'none'; "
+        "form-action 'none'; "
         "frame-ancestors 'none'"
     )
 
@@ -5041,6 +5044,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", csp or self._CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        # Any website could load the icon or the script, and so find out that Cagentic is running.
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
 
     def _host_is_local(self) -> bool:
         """Reject requests whose Host header isn't loopback (anti DNS-rebind)."""
@@ -5062,10 +5067,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not origin:
             return True
         try:
-            parsed = urlparse(origin)
+            host = (urlparse(origin).hostname or "").lower()
         except ValueError:
             return False
-        return (parsed.hostname or "").lower() in _LOCAL_HOSTS
+        # "null", which has no host, is what a sandboxed frame on any website sends. It counted as
+        # this computer: such a frame could read which models are here and try pairing codes.
+        return bool(host) and host in _LOCAL_HOSTS
 
     def _authorized(self) -> bool:
         """Gate every /api/* request against DNS-rebinding, cross-origin
@@ -5380,7 +5387,7 @@ class _Handler(BaseHTTPRequestHandler):
         # check as everything else — a page in a browser must not be able to
         # walk codes on the user's behalf.
         if path == "/api/pair":
-            if not self._origin_ok():
+            if not self._origin_ok() or not (self._gw().lan or self._host_is_local()):
                 self._deny()
                 return
             body = self._body()
