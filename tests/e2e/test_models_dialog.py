@@ -421,3 +421,39 @@ def test_the_same_model_downloaded_again_in_another_window_is_noticed(dialog: Di
         dialog.page.wait_for_selector("#mbToast.show:has-text('is ready to use')")
         dialog.says[PULLS] = {"pulls": []}
         dialog.page.clock.run_for(5_000)
+
+
+# -- the downloads bar --------------------------------------------------------------
+
+
+def test_a_finished_row_says_the_newest_thing_the_server_said(dialog: Dialog) -> None:
+    """A stopped download stayed at "Removing what had arrived…" long after it had been removed:
+    only a change of state redrew the bar, not a change of words."""
+    name = "qwen3:8b"
+    row = pull(name, "cancelled", status="Cancelled. Removing what had arrived…")
+    dialog.says[PULLS] = {"pulls": [row]}
+    dialog.page.clock.install()
+    dialog.open("Hf")
+    said = dialog.page.locator("#mbDownloads .mb-dl-meta")
+    said.wait_for()
+    dialog.says[PULLS] = {"pulls": [{**row, "status": "Cancelled. Nothing was kept."}]}
+    dialog.page.clock.run_for(4_000)
+    dialog.until(lambda: said.inner_text() == "Cancelled. Nothing was kept.", "the last word")
+
+
+def test_a_finished_download_whose_model_is_gone_again_is_not_offered(dialog: Dialog) -> None:
+    """ "Ready to use · Use now" stayed for five minutes after the model had been deleted, and
+    pressing it chose a model that wasn't there."""
+    name = "llama3.2:3b"
+    dialog.says[PULLS] = {"pulls": [pull(name, "done", status="Ready to use")]}
+    dialog.open("Installed")
+    row = dialog.page.locator("#mbDownloads .mb-dl")
+    row.wait_for()
+    assert row.get_by_role("button", name="Use now").count() == 1
+    dialog.says["/api/models/delete"] = dialog.says[INSTALLED] = {"available": True, "models": []}
+    dialog.page.click("[data-delete]")
+    dialog.page.click("#confirmOk")
+    row.wait_for(state="detached")
+    dialog.page.evaluate("() => { mbPoll(); }")
+    dialog.page.wait_for_timeout(100)
+    assert row.count() == 0

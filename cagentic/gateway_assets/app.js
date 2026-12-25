@@ -5322,7 +5322,9 @@ function mbTakeInstalled(r){
   mb.known=true; mb.listError='';
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
   // Asked again and again while the dialog is open, so only a change may redraw it.
-  if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])!==before) mbRerender();
+  if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])===before) return;
+  mb.pulls=mb.pulls.filter(mbPullStands);
+  mbRenderDownloads(); mbRerender();
 }
 function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }
 // A model can be removed in a terminal or another window, and Ollama can stop or start, while the
@@ -5465,9 +5467,10 @@ function mbTakePulls(pulls){
       const was=before.find(b=>mbKey(b.model)===mbKey(p.model));
       if(was&&was.state==='running'&&p.state!=='running') mbEnded(p);
     }
-    // Re-render only when a download starts, ends or changes state; between those
-    // the bars are moved in place, so a 700ms poll never steals focus or hover.
-    const shape=mb.pulls.map(p=>p.model+'\u0000'+p.state).join('\u0001');
+    mb.pulls=mb.pulls.filter(mbPullStands);
+    // Re-render only when a download starts, ends or says something new after it ended; while one
+    // runs its bar is moved in place, so a 700ms poll never steals focus or hover.
+    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?'':p.status,p.error,p.warning].join('\u0000')).join('\u0001');
     if(shape!==mb.shape){
       // Which engine a file goes to can change with a download, so its list is asked for again.
       if(mb.shape!==null) mb.files={};
@@ -5480,6 +5483,11 @@ function mbTakePulls(pulls){
   }finally{
     if(running||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
   }
+}
+// "Ready to use" stops being true when the model is deleted, here or in a terminal; the server
+// lists the finished download for a few minutes more.
+function mbPullStands(p){
+  return p.state!=='done'||!mb.known||!mb.ollamaUp||mb.settling.has(mbKey(p.model))||mbInstalledSet().has(mbKey(p.model));
 }
 async function mbEnded(p){
   if(p.state==='error'){ mbToast(p.error||'A download failed.',true); return; }
