@@ -866,8 +866,13 @@ def _without_a_model(dialog: Dialog) -> None:
         body["current"].update(model=now, messages=[])
         route.fulfill(json={**body, "model": now})
 
+    def settings(route: Any) -> None:
+        now = dialog.says[CATALOG]["active"]
+        route.fulfill(json={**route.fetch().json(), "model": now, "models": [now] if now else []})
+
     dialog.says[CATALOG] = {"active": "", "groups": [], "local_available": True, "effort": ""}
     dialog.page.route("**/api/bootstrap", bootstrap)
+    dialog.page.route("**/api/settings", settings)
     dialog.says[INSTALLED] = {"available": True, "reason": "", "models": []}
     dialog.says[RECOMMENDED]["picks"] = [
         {"model": "qwen3:30b", "role": "best", "caps": [], "fit": "good", "size": 19 * GB},

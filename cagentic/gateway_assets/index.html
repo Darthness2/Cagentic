@@ -139,7 +139,7 @@
               <button type="button" role="radio" data-value="medium" data-effort="medium">Medium</button>
               <button type="button" role="radio" data-value="high" data-effort="high">High</button>
             </div>
-            <span class="mm-sub">How hard the model works before it answers. Higher is slower.</span>
+            <span class="mm-sub">How thoroughly it plans and checks its work. Higher is slower.</span>
           </div>
           <div class="mm-foot">
             <button type="button" class="mm-link" id="mmBrowse">Get models</button>
@@ -455,7 +455,7 @@
               <select id="setModel" class="st-select" data-setting="model"></select>
             </div>
             <div class="st-row">
-              <div class="st-label"><span id="lblEffort">Effort</span><small>How hard the model works before it answers. Higher is slower.</small></div>
+              <div class="st-label"><span id="lblEffort">Effort</span><small>How thoroughly it plans and checks its work. Higher is slower.</small></div>
               <div class="seg" role="radiogroup" aria-labelledby="lblEffort" data-setting="effort">
                 <button type="button" role="radio" data-value="low">Low</button>
                 <button type="button" role="radio" data-value="medium">Medium</button>
@@ -485,6 +485,7 @@
                   <input id="setOllamaHost" class="st-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="http://localhost:11434" />
                   <button class="st-btn" type="button" data-act="save-host">Save</button>
                 </div>
+                <div class="st-provider-note hidden" data-ollama-off><button class="st-btn" type="button" data-ollama-start>Start Ollama</button></div>
                 <small class="st-provider-note">Runs local models, including the ones you download from Hugging Face.</small>
               </div>
             </div>
@@ -501,12 +502,13 @@
                   <button class="st-btn" type="button" data-act="save-key">Save</button>
                   <button class="st-btn quiet" type="button" data-act="remove-key">Remove</button>
                 </div>
+                <small class="st-provider-note st-problem" role="status"></small>
                 <label class="st-mini-label" for="setOpenaiBase">API address</label>
                 <div class="st-inline">
                   <input id="setOpenaiBase" class="st-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.openai.com/v1" />
                   <button class="st-btn" type="button" data-act="save-base">Save</button>
                 </div>
-                <small class="st-provider-note">Point the address at any OpenAI-compatible service to use it here, such as Hugging Face's router (<code>https://router.huggingface.co/v1</code>) with a Hugging Face token as the key.</small>
+                <small class="st-provider-note"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">Get a key from OpenAI</a>. It is paid by use, apart from a ChatGPT subscription. Another service that speaks the same language works too, with its own address and key, such as Hugging Face's router (<code>https://router.huggingface.co/v1</code>).</small>
               </div>
             </div>
             <div class="st-provider" data-provider="anthropic">
@@ -522,6 +524,8 @@
                   <button class="st-btn" type="button" data-act="save-key">Save</button>
                   <button class="st-btn quiet" type="button" data-act="remove-key">Remove</button>
                 </div>
+                <small class="st-provider-note st-problem" role="status"></small>
+                <small class="st-provider-note"><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">Get a key from Anthropic</a>. It is paid by use, apart from a Claude subscription.</small>
               </div>
             </div>
           </div>
@@ -532,10 +536,12 @@
           <div class="st-group">
             <div class="st-row">
               <div class="st-label"><span id="tnModel">Local model</span><small id="tnLoaded" aria-live="polite">Checking how it is loaded&#8230;</small></div>
-              <button id="tnReset" class="st-btn" type="button">Reset all</button>
             </div>
           </div>
-          <p class="st-note">These apply to every model that runs through Ollama. Leave a box empty for automatic, which uses the model's own value.</p>
+          <div class="st-note-row">
+            <p class="st-note">These apply to every model that runs with Ollama. An empty box is automatic. A new context length, and anything under Memory and speed, loads the model again with your next message, so that reply starts later.</p>
+            <button id="tnReset" class="st-btn" type="button">Reset this page</button>
+          </div>
           <div class="st-section-head"><h4>Context</h4></div>
           <div class="st-group">
             <div class="st-row">
@@ -562,7 +568,7 @@
               <div class="st-range"><input id="setTemp" type="range" min="0" max="2" step="0.05" data-setting="temperature" /><output id="tempVal" for="setTemp">0.40</output></div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="tn-think">Think before answering</label><small>Reasoning models work through the problem first. Off answers sooner. Models without reasoning ignore this.</small></div>
+              <div class="st-label"><label for="tn-think">Think before answering</label><small>For models that can reason: they think first, and you can read it above the reply. Off answers sooner.</small></div>
               <label class="toggle"><input id="tn-think" type="checkbox" data-tune="think" /><span></span></label>
             </div>
             <div class="st-row">
@@ -636,7 +642,6 @@
               <input id="tn-seed" class="st-input narrow" type="number" inputmode="numeric" min="0" max="2147483647" step="1" placeholder="Auto" autocomplete="off" data-tune="seed" />
             </div>
           </div>
-          <p class="st-note">Anything under Memory and speed, and the context length, reloads the model with your next message, so that reply starts slower.</p>
         </section>
 
         <section class="st-pane" id="stPane-tools" role="tabpanel" aria-labelledby="stTab-tools" data-pane="tools" hidden>

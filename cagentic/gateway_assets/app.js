@@ -1732,19 +1732,20 @@ const QUICK=[
 // these are the other ways.
 const NO_MODEL=[
   {icon:'i-cube',title:'See other models',sub:'From the Ollama library and Hugging Face',run:()=>openModels('recommended')},
-  {icon:'i-plus',title:'Use ChatGPT or Claude',sub:'With your own OpenAI or Anthropic key',run:()=>openSettings('models',{focus:'#stProviders'})},
+  {icon:'i-plus',title:'Use ChatGPT or Claude',sub:'With your own OpenAI or Anthropic key',run:()=>openSettings('models',{focus:'#setOpenaiKey'})},
 ];
 let _fileQuestion=false;
 function startWith(text){ input.value=text; autoGrow(); syncComposerState(); input.focus(); input.setSelectionRange(text.length,text.length); }
+function greeting(){ const who=(state.userName||'').trim().split(/\s+/)[0]; return 'What should we work on'+(who?', '+who:'')+'?'; }
 function showEmpty() {
   clearLog();
   setEmptyMode(true);
   const wrap=document.createElement('div'); wrap.className='j-empty';
-  const who=(state.userName||'').trim().split(/\s+/)[0], none=!state.settings.model;
+  const none=!state.settings.model;
   $('#app').classList.toggle('no-model',none);
   wrap.innerHTML=none
     ?'<h1 class="j-empty-title"></h1><p class="j-empty-sub"></p><div id="firstModel" class="first-model"></div>'
-    :'<h1 class="j-empty-title">What should we work on'+(who?', '+esc(who):'')+'?</h1>'+
+    :'<h1 class="j-empty-title">'+esc(greeting())+'</h1>'+
       '<p class="j-empty-sub">Ask anything, or start with one of these.</p>';
   log.appendChild(wrap);
   syncModelNeed(); drawFirstModel();
@@ -3689,6 +3690,7 @@ function paintOllamaStrip(){
     el.classList.toggle('hidden',!off);
     if(!off){ loadModelCatalog(); if(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed') mbRefreshInstalled(); }
   });
+  if(!$('#settingsModal').classList.contains('hidden')) stRenderProviders();
 }
 async function startOllama(){
   const all=document.querySelectorAll('[data-ollama-start]');
@@ -4645,6 +4647,8 @@ function stSelectPane(name,{focus=false}={}){
   document.querySelectorAll('.st-pane').forEach(p=>{ p.hidden=p.dataset.pane!==name; });
   $('#stPaneTitle').textContent=ST_PANES[name];
   $('#stBody').scrollTop=0;
+  // In the strip on a phone the chosen section could be out of sight.
+  requestAnimationFrame(()=>$('.st-tab.active').scrollIntoView({block:'nearest',inline:'center'}));
   if(name==='tuning') tnLoadStatus();
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
 }
@@ -4678,7 +4682,7 @@ function stAfterSave(){
   state.userName=s.user_name||'';
   refreshModelMenu(); refreshContextMeter();
   const title=document.querySelector('.j-empty-title');
-  if(title){ const who=state.userName.trim().split(/\s+/)[0]; title.textContent='What should we work on'+(who?', '+who:'')+'?'; }
+  if(title&&s.model) title.textContent=greeting();
   stFill();
 }
 function stSetRadio(group,value){
@@ -4751,7 +4755,8 @@ function stRenderProviders(){
     const count=p.models?p.models+' model'+(p.models===1?'':'s'):'';
     let label, on, saved=false;
     if(name==='ollama'){
-      on=p.models>0; label=on?count:'No models found';
+      const off=ollamaOff();
+      on=p.models>0&&!off; label=off?'Not running':on?count:'No models yet';
       const host=$('#setOllamaHost');
       if(host!==document.activeElement) host.value=p.host||'';
       host.disabled=!!p.host_from_env;
@@ -4761,9 +4766,10 @@ function stRenderProviders(){
       // A saved key that lists no models is most often a wrong key, so it does not
       // get the green dot a working one does.
       saved=!!p.configured; on=saved&&p.models>0;
-      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count)
-        :'Key saved, but no models came back. Check the key.';
-      const key=card.querySelector('input[type="password"]');
+      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count):'Not working';
+      const key=card.querySelector('input[type="password"]'), wrong=card.querySelector('.st-problem');
+      wrong.textContent=saved&&!on?'No models came back with this key. Check that you copied all of it.':'';
+      key.toggleAttribute('aria-invalid',saved&&!on);
       key.placeholder=p.from_env?'Set by an environment variable':(saved?'Enter a new key to replace it':(name==='openai'?'sk-...':'sk-ant-...'));
       key.disabled=!!p.from_env;
       card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
@@ -4823,7 +4829,11 @@ function openSettings(pane,opts={}){
   // A link to one part of a pane ("Manage" on a memory chip) lands on it
   // rather than at the top of a long page.
   const target=opts&&opts.focus&&$(opts.focus);
-  if(target) requestAnimationFrame(()=>target.scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'}));
+  if(target) requestAnimationFrame(()=>{
+    const field=target.tagName==='INPUT'; // the box to paste a key into: ready to paste
+    (field?target.closest('.st-provider,.st-row'):target).scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'});
+    if(field) target.focus({preventScroll:true});
+  });
   // Providers and model counts change outside this page (a download finishing,
   // Ollama starting), so ask again rather than showing what boot saw.
   const since=mm.changes;
@@ -4927,7 +4937,14 @@ $('#stProviders').addEventListener('click',async e=>{
   btn.disabled=false;
   // Clear the field either way: a key is never left sitting in the page.
   if(key&&(act==='save-key'||act==='remove-key')) key.value='';
-  if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
+  const works=((state.settings.providers||{})[provider]||{}).models>0;
+  if(ok&&act==='save-key'&&!works){ stStatus(''); key.focus(); } // the line under it says what is wrong
+  else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
+  // Somebody without a model came for this one's, so the next step is to choose it.
+  if(ok&&act==='save-key'&&!state.settings.model&&works){
+    await loadModelCatalog(); closeSettings();
+    requestAnimationFrame(()=>toggleModelMenuSoon()); // after the closing window gave the focus back
+  }
 });
 $('#stProviders').addEventListener('keydown',e=>{
   if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
@@ -5026,7 +5043,6 @@ $('#stDeleteAll').onclick=()=>{
 // pane opens rather than on every settings read, because it talks to Ollama.
 let _tuneStatus=null, _tuneAsk=0;
 const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
-const tnGB=b=>(b/1073741824).toFixed(1)+' GB';
 const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString();
 // The slider stops at what the model supports; the box beside it takes any number.
 function tnStops(){
@@ -5073,16 +5089,17 @@ function tnFill(){
   range.setAttribute('aria-valuetext',tnK(t.num_ctx)+' tokens');
   tnCtxHint(t.num_ctx);
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
-  $('#tnModel').textContent=st&&st.model?st.model:'Local model';
+  $('#tnModel').textContent=st&&st.model?modelTitle(state.settings.model||st.model):'Local model';
   const now=$('#tnLoaded'); now.classList.remove('pending');
   if(!st) now.textContent='Ollama\u2019s status isn\u2019t available right now.';
-  else if(!st.local) now.textContent='This is a cloud model. Only temperature, steps and the summary settings affect it.';
+  else if(!state.settings.model) now.textContent='No model is chosen yet.';
+  else if(!st.local) now.textContent=(isBig(state.settings.model)?'Magnitude runs this one and manages its memory itself.':'This is a cloud model.')+' Only temperature, steps and how the chat is shortened affect it.';
   else if(!st.loaded) now.textContent='Not loaded right now. Your next message loads it with these settings.';
   else {
     // Apple silicon shares one memory, so "on the processor" means nothing there.
     const l=st.loaded, cpu=st.unified?0:Math.round(l.cpu_percent||0), ctx=l.context?' with '+tnK(l.context)+' context':'';
     now.classList.toggle('pending',cpu>0);
-    now.textContent='Loaded'+ctx+', using '+tnGB(l.size)+(cpu>0
+    now.textContent='Loaded'+ctx+', using '+fmtSize(l.size)+(cpu>0
       ?'. '+cpu+'% of it is on the processor, which is slower. A shorter context leaves more room on the graphics card.'
       :st.unified?' of memory.':', all of it on the graphics card.');
   }
@@ -5112,7 +5129,7 @@ $('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent
 $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
 $('#tnReset').onclick=()=>showConfirm('Every setting on this page, temperature included, goes back to how Cagentic came.',
-  ()=>{ saveSetting({tuning_reset:true}); },{title:'Reset tuning?',ok:'Reset all'});
+  ()=>{ saveSetting({tuning_reset:true}); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };

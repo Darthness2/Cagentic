@@ -60,9 +60,19 @@ publishes a release.
 - The message box grows to two fifths of the window, and a long message you sent folds.
 - Opening a chat puts the cursor in the message box. Esc in the two "⋮" menus closes the menu
   without also stopping the reply. Enter waits for a file that is still uploading.
-- The first screen suggests things anybody would ask, and says how to get a model if there is none.
+- The first screen suggests things anybody would ask.
 - "Older messages condensed" no longer appears in new chats where nothing was condensed.
 - The sidebar has one left edge, and the first line of code blocks is no longer indented.
+
+### Settings
+
+- **Every section is in reach in a small window.** The list became a row that was cut off after
+  "Tools", with nothing to show that there was more.
+- Connecting OpenAI or Anthropic links to the page where you get a key and says that it is paid by
+  use. A key that doesn't work says so under its field, and after a good one you choose a model.
+- Tuning has one "Reset this page" button at the top, and names the model as the rest of the app
+  does. A model that Magnitude runs is no longer called a cloud model there.
+- Models says when Ollama isn't running, with a button to start it. It said "No models found".
 
 ### One place for all local models
 
