@@ -11,6 +11,8 @@ from typing import Any, Iterator
 
 import requests
 
+from .hang_up import Call
+
 _log = logging.getLogger(__name__)
 
 
@@ -686,12 +688,13 @@ class OllamaClient:
         if r.status_code != 200:
             raise OllamaError(_explain_http_error(r.status_code, r.text[:500]))
 
-    def load(self, model: str) -> None:
+    def load(self, model: str, call: Call | None = None) -> None:
         """Load *model* into memory and leave it there. Returns once it is ready.
 
         A request with no prompt is how Ollama is asked to load without replying.
         It carries the same options a chat does, because Ollama reloads a model
         whose options differ from the last request, which would undo the point.
+        Hanging up *call* is how a load is cancelled; Ollama has no other way.
         Raises OllamaError with a plain reason when the model can't be loaded.
         """
         payload: dict[str, Any] = {"model": model, "stream": False}
@@ -699,15 +702,18 @@ class OllamaClient:
         if str(self.keep_alive).strip() in ("0", "0.0", "0s", "0m", "0h"):
             payload["keep_alive"] = "30m"
         self._apply_keep_alive(payload)
+        call = call or Call()
         try:
-            r = requests.post(
+            r = call.post(
                 f"{self.host}/api/generate",
                 json=payload,
                 timeout=(self.connect_timeout, self.nonstream_read_timeout),
             )
-        except requests.ConnectionError as e:
-            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
         except requests.RequestException as e:
+            if call.ended:
+                raise OllamaError("Loading was cancelled.") from e
+            if isinstance(e, requests.ConnectionError):
+                raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
             raise OllamaError(_explain_connection_error(self.host, e)) from e
         if r.status_code == 200:
             return
