@@ -8,6 +8,7 @@ serve-mode hook it relies on in cli.py.
 
 from __future__ import annotations
 
+import http.server
 import json
 import socket
 import subprocess
@@ -336,6 +337,96 @@ def test_a_port_that_windows_refuses_slowly_is_an_ollama_that_is_off(monkeypatch
     assert desktop.ollama_state(OllamaClient()) == "stopped"
     times_out(requests.ReadTimeout)
     assert desktop.ollama_state(OllamaClient()) == "slow"
+
+
+@pytest.fixture
+def listening():
+    """The port of a program that answers like an Ollama with nothing in memory, at 127.0.0.1."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_POST = do_GET  # noqa: N815
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_proxy_is_not_asked_for_an_ollama_on_this_computer(listening, monkeypatch):
+    """With a proxy set on the computer the requests to Ollama went there too, and an Ollama that
+    was running counted as switched off. A browser never does that."""
+    import requests
+
+    from cagentic.gateway import Gateway
+    from cagentic.ollama_client import OllamaClient
+
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        proxy = f"http://127.0.0.1:{closed.getsockname()[1]}"
+    for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, proxy)
+    for name in ("127.0.0.1", "localhost"):
+        assert desktop.ollama_state(OllamaClient(f"http://{name}:{listening}")) == "running"
+    # The terminal's /token asks the running app, with the key to it.
+    assert Gateway.open_pairing_on_running_gateway(listening, "key") == ({}, None)
+    asked_for = requests.utils.get_environ_proxies
+    for elsewhere in ("http://192.168.1.20:11434", "http://example.com"):
+        assert asked_for(elsewhere)["http"] == proxy, "that one is for the proxy to reach"
+
+
+def test_localhost_is_looked_for_where_ollama_listens(monkeypatch):
+    """ "localhost" is ::1 before it is 127.0.0.1, where Ollama is, and Windows takes two seconds to
+    find out that nobody is at the first. They were in front of every request to Ollama."""
+    from cagentic import loopback
+
+    there = {("127.0.0.1", 11434), ("::1", 5000), ("192.168.1.20", 11434)}
+    tried = []
+
+    def connect(address, *a, **k):
+        tried.append(address)
+        if address not in there:
+            raise ConnectionRefusedError(address)
+        return "a connection"
+
+    monkeypatch.setattr(loopback, "_create_connection", connect)
+    monkeypatch.setattr(loopback, "_answers_at", {})
+    for _ in range(2):
+        assert loopback.create_connection(("localhost", 11434), 5) == "a connection"
+    assert tried == [("127.0.0.1", 11434)] * 2
+
+    tried.clear()  # a server in WSL can be at ::1 only, and is found there from then on
+    for _ in range(2):
+        assert loopback.create_connection(("localhost", 5000), 5) == "a connection"
+    assert tried == [("127.0.0.1", 5000), ("::1", 5000), ("::1", 5000)]
+
+    tried.clear()
+    loopback.create_connection(("192.168.1.20", 11434), 5)
+    with pytest.raises(ConnectionRefusedError):
+        loopback.create_connection(("localhost", 1), 5)
+    assert tried == [("192.168.1.20", 11434), ("127.0.0.1", 1), ("::1", 1)]
+
+
+def test_a_request_to_localhost_does_not_take_seconds(listening):
+    # Says something on Windows only: everywhere else a closed port refuses at once.
+    from cagentic.ollama_client import OllamaClient
+
+    client = OllamaClient(f"http://localhost:{listening}")
+    client.loaded_models(strict=True)
+    start = time.monotonic()
+    client.loaded_models(strict=True)
+    assert time.monotonic() - start < 1
 
 
 def test_ollama_behind_a_proxy_is_not_ours_to_start(monkeypatch):
@@ -704,6 +795,40 @@ def test_window_preferences_round_trip():
     assert desktop.resolve_theme(prefs) == "light"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"width": "wide", "height": null, "x": "left", "y": []}',
+        '{"width": NaN, "height": 1e999, "x": Infinity, "y": NaN}',
+        '{"width": [1], "height": {"px": 900}, "x": true, "y": 100}',
+        '{"width": 1000000000, "height": -5, "x": 100}',
+        '["width", 900]',
+        '{"width": 14',
+        "",
+    ],
+)
+def test_no_saved_window_size_keeps_the_app_from_opening(text):
+    (desktop._desktop_dir() / "window.json").write_text(text, encoding="utf-8")
+    assert desktop.window_box(desktop.load_prefs()) == {
+        "width": 1280,
+        "height": 840,
+        "x": None,
+        "y": None,
+    }
+
+
+def test_the_window_opens_where_it_was_unless_it_was_minimised(tmp_path):
+    """Quit from the tray with the window minimised: its real size and place are still known."""
+    app, _window = make_app(tmp_path)
+    app.on_resized(1500, 900)
+    app.on_moved(200, 120)
+    app.on_moved(-32000, -32000)  # what Windows says of a minimised window
+    app.on_resized(160, 28)
+    app._remember_geometry()
+    where = {"width": 1500, "height": 900, "x": 200, "y": 120}
+    assert desktop.window_box(desktop.load_prefs()) == where
+
+
 # ---------------------------------------------------------------- the cli hook -------------
 
 
@@ -928,6 +1053,25 @@ def test_nothing_is_asked_when_nothing_is_lost(tmp_path, monkeypatch):
     app.gateway.quit_warning = lambda: ""
     app.quit()
     assert app.window.destroyed and not app.window.scripts and not app.window.boxes
+
+
+def test_closing_the_window_on_the_question_is_no_yes_to_it(tmp_path, monkeypatch):
+    """The question stayed behind the hidden window, and an hour later, with the download through,
+    the app in the tray ended out of nowhere."""
+    app = downloading_app(tmp_path, monkeypatch, answers=[])
+    quitting = threading.Thread(target=app.quit)
+    quitting.start()
+    assert app.window.asked.wait(5)
+    assert app.on_closing() is False
+    quitting.join(5)
+    app.gateway.quit_warning = lambda: ""  # the download ends
+    assert not quitting.is_alive() and not app._stop.is_set() and app._window_hidden
+    for _ in range(100):
+        if app.window.scripts[-1].endswith("cagenticUpdate.ask(null) : false"):
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("the question is still on the page")
 
 
 def test_a_download_that_ends_meanwhile_ends_the_question(tmp_path, monkeypatch):

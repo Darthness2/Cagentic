@@ -3007,8 +3007,10 @@ class Gateway:
             headers={"Content-Type": "application/json", "X-Cagentic-Token": str(token)},
             method="POST",
         )
+        # Not through a proxy, which can't reach this computer, and would be handed the token.
+        straight = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(request, timeout=5) as response:
+            with straight.open(request, timeout=5) as response:
                 return _json.loads(response.read() or b"{}"), None
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):

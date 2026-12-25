@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import atexit
 import errno
-import ipaddress
 import json
 import logging
 import os
@@ -131,14 +130,9 @@ OLLAMA_PATIENCE = 90.0
 
 
 def _is_local_host(host: str) -> bool:
-    name = (urlparse(host if "://" in host else f"http://{host}").hostname or "").lower()
-    if name in ("localhost", ""):
-        return True
-    try:
-        address = ipaddress.ip_address(name)
-    except ValueError:
-        return False
-    return address.is_loopback or address.is_unspecified
+    from .loopback import is_this_computer
+
+    return is_this_computer(urlparse(host if "://" in host else f"http://{host}").hostname or "")
 
 
 def _can_start(host: str) -> bool:
@@ -329,6 +323,31 @@ def save_prefs(prefs: dict) -> None:
         os.replace(tmp, path)
     except OSError:
         _log.debug("could not save window preferences", exc_info=True)
+
+
+# The smallest window the page is laid out for.
+MIN_SIZE = (760, 520)
+
+
+def window_box(prefs: dict) -> dict[str, int | None]:
+    """Where the window opens: where it was last, as far as the file still makes sense.
+
+    A saved position is only reused when it names somewhere on a screen; a monitor that was
+    unplugged would otherwise open the window out of reach. And nothing that got into the file may
+    keep the app from opening.
+    """
+
+    def number(name: str, above: int, below: int) -> int | None:
+        value: Any = prefs.get(name)
+        return int(value) if type(value) in (int, float) and above < value < below else None
+
+    x, y = number("x", -50, 10_000), number("y", -50, 10_000)
+    return {
+        "width": max(number("width", 0, 20_000) or 1280, MIN_SIZE[0]),
+        "height": max(number("height", 0, 20_000) or 840, MIN_SIZE[1]),
+        "x": None if y is None else x,
+        "y": None if x is None else y,
+    }
 
 
 def os_prefers_dark() -> bool:
@@ -922,11 +941,15 @@ class DesktopApp:
         if self._agrees("Restart Cagentic?", "Restart anyway"):
             self.updates.do_not_wait()
 
+    # Windows reports a minimised window as well: 160 by 28 pixels, 32000 to the left of the screen.
+    # Quit from the tray in that state, and the next start had forgotten the window's size.
     def on_resized(self, width: int, height: int) -> None:
-        self._geometry.update(width=int(width), height=int(height))
+        if width >= MIN_SIZE[0] and height >= MIN_SIZE[1]:
+            self._geometry.update(width=int(width), height=int(height))
 
     def on_moved(self, x: int, y: int) -> None:
-        self._geometry.update(x=int(x), y=int(y))
+        if x > -10_000 and y > -10_000:
+            self._geometry.update(x=int(x), y=int(y))
 
     def on_closing(self) -> bool:
         """Closing the window hides it while the tray can bring it back; Quit is in the tray.
@@ -943,7 +966,9 @@ class DesktopApp:
             threading.Thread(target=self.quit, name="cagentic-quit", daemon=True).start()
             return False
         self._remember_geometry()
-        threading.Thread(target=self._hide, name="cagentic-hide", daemon=True).start()
+        threading.Thread(
+            target=self._hide, args=(self._asking.locked(),), name="cagentic-hide", daemon=True
+        ).start()
         if not self.prefs.get("tray_hint_shown"):
             # Once, the first time: a window that vanishes without a word reads as a crash.
             self.prefs["tray_hint_shown"] = True
@@ -955,12 +980,17 @@ class DesktopApp:
             )
         return False
 
-    def _hide(self) -> None:
+    def _hide(self, asked: bool = False) -> None:
         self._window_hidden = True
         try:
             self.window.hide()
         except Exception:
             _log.debug("could not hide the window", exc_info=True)
+        if asked:
+            # Closed on "Quit Cagentic?", which is no yes to it. Left open behind the hidden window
+            # it would have ended the app out of nowhere, when the download was through.
+            self.answer_quit(False)
+            self._ask_page(None)
         if sys.platform == "darwin":
             # Out of the Dock while hidden, as a tray app leaves the Windows taskbar.
             from . import desktop_macos
@@ -1490,15 +1520,6 @@ def main(argv: list[str] | None = None) -> int:
     # After the single-instance check, so only the copy that actually runs rewrites it.
     desktop_background.repair_autostart()
 
-    prefs = app.prefs
-    width = max(int(prefs.get("width") or 1280), 760)
-    height = max(int(prefs.get("height") or 840), 520)
-    # A saved position is only reused when it still names somewhere on a screen; a monitor
-    # that was unplugged would otherwise open the window out of reach.
-    x, y = prefs.get("x"), prefs.get("y")
-    if not (isinstance(x, int) and isinstance(y, int) and -50 < x < 10000 and -50 < y < 10000):
-        x = y = None
-
     splash_url = splash_page_url(app.theme)
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
     webview.settings["ALLOW_DOWNLOADS"] = True
@@ -1506,11 +1527,8 @@ def main(argv: list[str] | None = None) -> int:
         "Cagentic",
         url=splash_url,
         js_api=DesktopApi(app),
-        width=width,
-        height=height,
-        x=x,
-        y=y,
-        min_size=(760, 520),
+        **window_box(app.prefs),
+        min_size=MIN_SIZE,
         background_color=BACKGROUND[app.theme],
         text_select=True,
         # A sign-in launch starts the gateway with no window; the tray or a second launch
