@@ -25,6 +25,8 @@ _log = logging.getLogger(__name__)
 # The memory options each model was last asked for with, by server and name. /api/ps tells only
 # the context length, and any of them being different makes Ollama load the model again.
 _LAST_ASKED: dict[tuple[str, str], dict[str, Any]] = {}
+# The stay of a load that only finds out whether a model can be loaded; see `load_check`.
+_PASSING = "1s"
 # The longest context a model file allows, by digest: too much to ask at every look.
 _LONGEST: dict[str, int] = {}
 # Under "Unload right away" a model stays this long after each request, and `reply_over` frees
@@ -38,6 +40,14 @@ def model_key(name: str) -> str:
     name = (name or "").strip().lower().removeprefix("https://")
     name = name.removeprefix("registry.ollama.ai/").removeprefix("library/")
     return name.removesuffix(":latest")
+
+
+def models_asked_for() -> list[tuple[str, str]]:
+    """(server, model) of every model this run had Ollama load and hasn't freed since.
+
+    Quitting frees these and no others: whatever else is in memory, another program put there.
+    """
+    return list(_LAST_ASKED)
 
 
 def _is_apple_silicon() -> bool:
@@ -509,6 +519,8 @@ class OllamaClient:
         # reasonable cap on cloud providers.
         if isinstance(self.num_predict, int) and self.num_predict > 0 and opts is not None:
             opts.setdefault("num_predict", self.num_predict)
+        if payload.get("keep_alive") == _PASSING:
+            return
         asked = payload.get("options") or {}
         _LAST_ASKED[self.host, model_key(str(payload.get("model")))] = {
             name: asked[name] for name in MEMORY_OPTIONS if name in asked
@@ -1006,9 +1018,11 @@ class OllamaClient:
                 json={"model": model, "keep_alive": 0},
                 timeout=timeout,
             )
-            return r.status_code == 200
         except requests.RequestException:
             return False
+        if r.status_code == 200:
+            _LAST_ASKED.pop((self.host, model_key(model)), None)
+        return r.status_code == 200
 
     def chat(
         self,
