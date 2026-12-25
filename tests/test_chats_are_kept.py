@@ -590,6 +590,44 @@ def test_the_first_words_make_a_readable_name(message, title):
     assert sessions.derive_title([{"role": "user", "content": message}]) == title
 
 
+# -- projects ------------------------------------------------------------------------
+
+
+def test_a_projects_instructions_reach_the_model_while_the_chat_is_in_it(home, monkeypatch):
+    client = ScriptedClient()
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, _provider: client)
+    gw = make_gateway(home, client)
+    chat_id, other = seed("one", "1"), seed("two", "2")
+    project = gw.create_project("Thesis")["project"]["id"]
+
+    def told(chat: str) -> tuple[bool, bool]:
+        say(gw, "hi", chat)
+        system = client.asked[-1][0]["content"]
+        return "IN RHYME" in system, "ABOUT BEES" in system
+
+    gw.load_chat(other)
+    assert told(chat_id) == (False, False)  # answered from a phone, with another chat open
+    gw.add_chat_to_project(project, chat_id)
+    gw.update_project_config(project, "Answer IN RHYME", "It is ABOUT BEES")
+    assert told(chat_id) == (True, True)
+    assert told(other) == (False, False)
+
+    gw.load_chat(chat_id)
+    assert told(chat_id) == (True, True)
+    gw.delete_project(project)
+    assert told(chat_id) == (False, False)
+    assert "error" in gw.update_project_config(project, "x", "y")
+
+
+def test_one_damaged_project_does_not_keep_the_app_from_opening(home):
+    storage.put("projects", "p1", {"id": "p1", "name": None, "chats": None, "updated_at": None})
+    storage.put("projects", "p2", {"chats": []})
+    gw = make_gateway(home)
+    chat_id = seed("one", "1")
+    assert [p["name"] for p in gw.bootstrap()["projects"]] == ["Untitled Project"]
+    assert gw.add_chat_to_project("p1", chat_id)["project"]["chats"] == [chat_id]
+
+
 # -- when something a chat used is gone ----------------------------------------------
 
 

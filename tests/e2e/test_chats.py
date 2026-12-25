@@ -173,3 +173,24 @@ def test_a_chat_that_cannot_be_opened_says_why(app, window):
     assert note.inner_text() == "That chat could not be opened. It has been deleted."
     assert listed(page) == ["About two"]
     assert page.inner_text("#gatewayStatusText") == ""
+
+
+def test_selecting_text_past_the_edge_does_not_close_the_dialog(app, window):
+    """Letting go of the mouse outside the dialog counts as a click there, and closed it."""
+    page = window()
+    project = app.create_project("Thesis")["project"]["id"]
+    page.reload()
+    page.click("[aria-label='Open menu for Thesis']")
+    page.click("[data-action='proj-config']")
+    page.fill("#projConfigPrompt", "five minutes of writing")
+    box = page.locator("#projConfigPrompt").bounding_box()
+    page.mouse.move(box["x"] + 100, box["y"] + 15)
+    page.mouse.down()
+    page.mouse.move(20, box["y"] + 15, steps=5)
+    page.mouse.up()
+    page.mouse.click(20, 20)  # and a click beside it doesn't throw unsaved text away
+    assert page.input_value("#projConfigPrompt") == "five minutes of writing"
+    page.click("#projConfigSave")
+    page.wait_for_selector("#projConfigModal", state="hidden")
+    saved = {p["id"]: p["system_prompt"] for p in app.list_projects()}
+    assert saved == {project: "five minutes of writing"}

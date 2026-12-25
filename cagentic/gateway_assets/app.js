@@ -480,6 +480,11 @@ function openDialog(target, initialSelector, returnFocus){
     (initial||_focusableIn(modal)[0]||modal).focus();
   });
 }
+// Letting go of the mouse outside a dialog, at the end of selecting text in it, arrives as a click
+// on the dark area around it. That closed the dialog and took what had been typed along.
+let _pressedOn=null;
+document.addEventListener('mousedown',e=>{ _pressedOn=e.target; },true);
+document.addEventListener('click',e=>{ if(e.target.classList?.contains('modal')&&_pressedOn!==e.target) e.stopPropagation(); },true);
 function closeDialog(target){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
   modal.classList.add('hidden');
@@ -2795,9 +2800,11 @@ document.addEventListener('click',e=>{
     else if(action==='proj-delete'){
       const p=state.projects.find(p=>p.id===projId);
       showConfirm('Its chats are kept and move back to Chats. The project\u2019s instructions are deleted.',async()=>{
-        const r=await api('/api/projects/delete',{id:projId});
-        state.projects=r.projects; state.activeProjectId=null; renderSessions();
-        toast('Project deleted');
+        try{
+          const r=await api('/api/projects/delete',{id:projId});
+          state.projects=r.projects; state.activeProjectId=null; renderSessions();
+          toast('Project deleted');
+        }catch(e){ toast('The project could not be deleted. Try again.',true); }
       },{title:'Delete \u201c'+(p?p.name:'this project')+'\u201d?',ok:'Delete project'});
     }
     else if(action==='proj-config'){ showProjectConfig(projId); }
@@ -2830,8 +2837,9 @@ async function removeFromProject(chatId){
 }
 // A project had no way to start a chat inside it: you made a chat, then filed it.
 async function newChatInProject(projectId){
-  await newChat();
-  const p=state.projects.find(p=>p.id===projectId); if(!p||!state.currentId) return;
+  const p=state.projects.find(p=>p.id===projectId);
+  // Without a new chat it was the old one, still open, that moved into the project.
+  if(!p||!await newChat()) return;
   try{
     const r=await api('/api/projects/add_chat',{project_id:projectId,chat_id:state.currentId});
     state.projects=r.projects; state.chats=r.chats;
@@ -2869,15 +2877,17 @@ $('#renameClose').onclick=closeRename;
 $('#renameCancel').onclick=closeRename;
 $('#renameOk').onclick=async()=>{
   const val=$('#renameInput').value.trim(); if(!val||!_renameId) return;
-  if(_renameMode==='project'){
-    const r=await api('/api/projects/rename',{id:_renameId,name:val});
-    state.projects=r.projects; renderSessions(); closeRename();
-  } else {
-    const r=await api('/api/chats/rename',{id:_renameId,title:val});
-    state.chats=r.chats;
-    if(_renameId===state.currentId) setConversationTitle(val);
+  try{
+    if(_renameMode==='project'){
+      const r=await api('/api/projects/rename',{id:_renameId,name:val});
+      state.projects=r.projects;
+    } else {
+      const r=await api('/api/chats/rename',{id:_renameId,title:val});
+      state.chats=r.chats;
+      if(_renameId===state.currentId) setConversationTitle(val);
+    }
     renderSessions(); closeRename();
-  }
+  }catch(e){ toast(e.status?e.message:'The new name could not be saved. Try again.',true); }
 };
 $('#renameInput').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#renameOk').click(); });
 $('#renameModal').addEventListener('click',e=>{ if(e.target.id==='renameModal') closeRename(); });
@@ -2939,15 +2949,22 @@ function showProjectConfig(projectId){
 function closeProjectConfig(){ closeDialog('#projConfigModal'); _projConfigId=null; }
 $('#projConfigClose').onclick=closeProjectConfig;
 $('#projConfigCancel').onclick=closeProjectConfig;
-$('#projConfigModal').addEventListener('click',e=>{ if(e.target.id==='projConfigModal') closeProjectConfig(); });
+$('#projConfigModal').addEventListener('click',e=>{
+  if(e.target.id!=='projConfigModal') return;
+  // Clicking beside it closes a dialog, but not over instructions that aren't saved yet.
+  const p=state.projects.find(p=>p.id===_projConfigId)||{};
+  if($('#projConfigPrompt').value===(p.system_prompt||'')&&$('#projConfigContext').value===(p.context||'')) closeProjectConfig();
+});
 $('#projConfigSave').onclick=async()=>{
   if(!_projConfigId) return;
-  const r=await api('/api/projects/config',{
-    id:_projConfigId,
-    system_prompt:$('#projConfigPrompt').value,
-    context:$('#projConfigContext').value
-  });
-  state.projects=r.projects; closeProjectConfig();
+  try{
+    const r=await api('/api/projects/config',{
+      id:_projConfigId,
+      system_prompt:$('#projConfigPrompt').value,
+      context:$('#projConfigContext').value
+    });
+    state.projects=r.projects; closeProjectConfig(); toast('Project settings saved');
+  }catch(e){ toast(e.status?e.message:'The project settings could not be saved. Try again.',true); }
 };
 
 // ---- SESSIONS ---------------------------------------------------------------
@@ -3389,6 +3406,7 @@ async function newChat(){
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
     if(current.model){state.settings.model=current.model;setModelBadge(current.model);renderModelMenu();}
     clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
+    return true;
   }catch(e){
     state.sendInNewChat=false;
     // Still in the old chat, so its box comes back, unless something has been typed since.

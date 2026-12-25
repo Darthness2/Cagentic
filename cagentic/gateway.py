@@ -1584,30 +1584,42 @@ class Gateway:
         workspace = self._default_workspace
         repository = None
         boundary = None
-        context_parts = []
-        local_project = projects.load(self.session.get("project_id") or "") or {}
-        if local_project.get("context"):
-            context_parts.append(local_project["context"])
         if project and project.get("kind") == "gatewayFolder":
             workspace = self.workspace_policy.validate(project.get("value"))
             boundary = workspace
-            context_parts.append(
-                f"Pinned gateway folder project: {workspace}. Use it as the working directory."
-            )
         elif project and project.get("kind") == "repository":
             repository = project.get("value")
-            context_parts.append(
-                f"Pinned GitHub repository project: {repository}. Use it as the default repository for GitHub operations."
-            )
         self.agent.state.update(
             workspace=workspace,
             default_repository=repository,
             workspace_boundary=boundary,
             worktree_stack=[],
         )
-        self.engine.project_system_prompt = local_project.get("system_prompt") or ""
-        self.engine.project_context = "\n\n".join(context_parts)
-        self.engine.refresh_system_prompt()
+        self._apply_project_text(self.engine, self.session)
+
+    @staticmethod
+    def _apply_project_text(engine, session: dict) -> None:
+        """Give the engine that answers in this chat its project's instructions and background.
+
+        Every way in and out of a project goes through here. A chat answered from a phone had
+        neither, and a deleted project's instructions went on being sent until another chat was
+        opened."""
+        project = projects.load(session.get("project_id") or "") or {}
+        context = [project.get("context") or ""]
+        pinned = session.get("project") or {}
+        if pinned.get("kind") == "gatewayFolder":
+            context.append(
+                f"Pinned gateway folder project: {pinned.get('value')}. Use it as the working "
+                "directory."
+            )
+        elif pinned.get("kind") == "repository":
+            context.append(
+                f"Pinned GitHub repository project: {pinned.get('value')}. Use it as the default "
+                "repository for GitHub operations."
+            )
+        engine.project_system_prompt = project.get("system_prompt") or ""
+        engine.project_context = "\n\n".join(text for text in context if text)
+        engine.refresh_system_prompt()
 
     def open_shown_chat(self, chat_id: str, empty: bool = False) -> str:
         """Open the chat a window is showing, before that window does something in it.
@@ -1626,6 +1638,10 @@ class Gateway:
                 self._new_chat_unlocked()
                 if re.fullmatch(r"[0-9a-f]{12}", chat_id):  # the window goes on under its own id
                     self.session["id"] = self.engine.session_id = chat_id
+                    for project in projects.list_all():
+                        if chat_id in project["chats"]:
+                            self.session["project_id"] = project["id"]
+                    self._apply_project_text(self.engine, self.session)
                 return ""
             error = self._load_chat_unlocked(chat_id).get("error")
             if error and sessions.load(chat_id) is None:
@@ -1883,6 +1899,7 @@ class Gateway:
 
     def delete_project(self, project_id: str) -> dict:
         projects.delete(project_id)
+        self._apply_project_text(self.engine, self.session)
         return {"projects": self.list_projects()}
 
     def rename_project(self, project_id: str, name: str) -> dict:
@@ -1911,10 +1928,7 @@ class Gateway:
             # copy back to disk (`_save_current`) — so without this the write
             # above was overwritten at once and filing the open chat did nothing.
             self.session["project_id"] = project_id
-            if proj:
-                self.engine.project_system_prompt = proj.get("system_prompt", "")
-                self.engine.project_context = proj.get("context", "")
-            self.engine.refresh_system_prompt()
+            self._apply_project_text(self.engine, self.session)
         return {
             "project": proj,
             "projects": self.list_projects(),
@@ -1933,9 +1947,7 @@ class Gateway:
             # the next flush files the chat straight back.
             if self.session.get("project_id") == project_id:
                 self.session["project_id"] = ""
-            self.engine.project_system_prompt = ""
-            self.engine.project_context = ""
-            self.engine.refresh_system_prompt()
+            self._apply_project_text(self.engine, self.session)
         return {
             "project": proj,
             "projects": self.list_projects(),
@@ -1944,11 +1956,9 @@ class Gateway:
 
     def update_project_config(self, project_id: str, system_prompt: str, context: str) -> dict:
         proj = projects.update_config(project_id, system_prompt, context)
-        # If the current chat belongs to this project, refresh the system prompt
-        if self.session.get("project_id") == project_id:
-            self.engine.project_system_prompt = system_prompt
-            self.engine.project_context = context
-            self.engine.refresh_system_prompt()
+        if proj is None:
+            return {"error": "That project no longer exists."}
+        self._apply_project_text(self.engine, self.session)
         return {"project": proj, "projects": self.list_projects()}
 
     # -- personal OS --------------------------------------------------------
@@ -3858,14 +3868,11 @@ class Gateway:
                 active_model_spec=model_spec,
             )
             project = data.get("project")
-            context = ""
             if project and project.get("kind") == "gatewayFolder":
                 folder = self.workspace_policy.validate(project.get("value"))
                 state.update(workspace=folder, workspace_boundary=folder)
-                context = f"Pinned gateway folder project: {folder}."
             elif project and project.get("kind") == "repository":
                 state.update(default_repository=project.get("value"))
-                context = f"Pinned GitHub repository project: {project.get('value')}."
             engine = QueryEngine(
                 client=client,
                 state=state,
@@ -3878,7 +3885,6 @@ class Gateway:
             engine.executor.widget_action = self.engine.executor.widget_action
             engine.executor.ask_user = self.ask_user
             engine.system_suffix = self._composed_suffix()
-            engine.project_context = context
             engine.load_messages(data.get("messages", []))
             engine.session_id = session_id
             actor = {
@@ -3907,7 +3913,11 @@ class Gateway:
     def run_session_turn(
         self, session_id: str, message: str, emit, panels: bool | None = None
     ) -> None:
-        actor = self._session_actor(session_id)
+        try:
+            actor = self._session_actor(session_id)
+        except WorkspaceError as exc:
+            emit("error", {"text": f"This chat's folder can't be used: {exc}."})
+            return
         if actor is None or not actor["lock"].acquire(blocking=False):
             emit("error", {"text": "session is busy or unavailable"})
             return
@@ -3919,6 +3929,7 @@ class Gateway:
             actor["session"] = newer
             engine.load_messages(newer["messages"])
         data = actor["session"]
+        self._apply_project_text(engine, data)  # it may have been filed or changed since
         is_first = self._is_first_message(engine.messages)
         engine._abort_turn = False
         self._thread_context.emit = emit
