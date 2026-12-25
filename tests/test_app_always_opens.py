@@ -166,7 +166,7 @@ def test_the_page_does_not_wait_for_a_list_of_models(tmp_path, monkeypatch):
     # Asked five times, two seconds apart, before the page: every start with a model of
     # Magnitude's, which isn't running yet at that moment, stood on an empty screen for 8 s.
     monkeypatch.setattr(
-        cli, "_list_models_with_retry", lambda client: pytest.fail("the page is there first")
+        cli.OllamaClient, "list_models", lambda _self: pytest.fail("the page is there first")
     )
     write_config(model="qwen3:8b")
     with the_app(tmp_path, "qwen3:8b") as app:

@@ -53,6 +53,12 @@ class Ollama:
         self.models: list[dict] = []
         self.down: Exception | None = None
         self.asked = 0  # how often its list was asked for
+        # What the cloud providers list; nothing for a key they refuse.
+        self.cloud = {"openai": ["gpt-5.6"], "anthropic": ["claude-opus-5-6"]}
+
+    def cloud_models(self, cfg: dict, provider: str) -> list[str]:
+        providers.build_client(cfg, provider)  # which raises without a key
+        return [f"{provider}:{name}" for name in self.cloud[provider]]
 
     def rows(self) -> list[dict]:
         self.asked += 1
@@ -80,6 +86,7 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr(desktop, "_starts", {})
+    monkeypatch.setattr(model_choice, "_cloud_models", fake.cloud_models)
     monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
     return fake
@@ -257,6 +264,36 @@ def test_a_current_model_that_is_gone_is_pointed_out(chat, ollama) -> None:
     ollama.models = [tag("qwen3:8b")]
     said, _ = chat("/models", model="llama3.2:3b")
     assert "llama3.2:3b, the current model, isn't installed" in said
+
+
+def test_a_cloud_model_in_use_is_listed_even_when_its_provider_does_not(chat, ollama) -> None:
+    """With a preview, or one that came out today, `/models` said that "the current model isn't
+    installed"."""
+    ollama.models = [tag("qwen3:8b")]
+    cfg = {"providers": {"openai": {"api_key": "sk"}}}
+    said, _ = chat("/models", model="openai:gpt-6-preview", cfg=cfg)
+    assert "OpenAI ● 2 gpt-6-preview current 3 gpt-5.6" in said
+    assert "installed" not in said
+
+
+def test_a_key_that_is_refused_is_said(chat, ollama) -> None:
+    ollama.cloud["openai"] = []
+    said, _ = chat("/models", cfg={"providers": {"openai": {"api_key": "sk-old"}}})
+    assert "OpenAI doesn't accept the saved key. · put in a new one with /login openai" in said
+
+
+def test_a_start_does_not_ask_for_the_models_twice(ollama, monkeypatch, capsys, tmp_path) -> None:
+    """After the model was settled, the start listed everything once more. With a cloud model it
+    then said "model 'gpt-6-preview' not found in provider list. Available: … whisper-1"."""
+    config.save({**config.load(), "model": "openai:gpt-6-preview"})
+    config.save(config.load() | {"providers": {"openai": {"api_key": "sk"}}})
+    monkeypatch.setattr(
+        OllamaClient, "list_models_detailed", lambda _self: pytest.fail("it isn't one of Ollama's")
+    )
+    monkeypatch.setattr(cli, "repl", lambda agent, _cfg, **_kw: print(agent.model) or 0)
+    options = cli.RuntimeOptions(mode="chat", cwd=tmp_path)
+    assert cli._run_terminal(options) == 0
+    assert capsys.readouterr().out.split() == ["gpt-6-preview"]
 
 
 # -- the first question ------------------------------------------------------------------------

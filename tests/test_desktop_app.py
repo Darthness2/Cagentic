@@ -849,7 +849,6 @@ def test_desktop_mode_hands_the_window_its_gateway(tmp_path, monkeypatch):
     )
     (tmp_path / "work").mkdir()
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "work"))
-    monkeypatch.setattr(cli, "_list_models_with_retry", lambda client: ["llama3.2"])
 
     stop = threading.Event()
     got = {}

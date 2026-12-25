@@ -37,7 +37,7 @@ from . import hardware, local_models, magnitude, model_hub, ollama_support, term
 from .model_hub import clean_model_name
 from .model_memory import model_key
 from .ollama_client import can_chat
-from .providers import build_client, on_this_computer, parse_model
+from .providers import _cloud_models, build_client, on_this_computer, parse_model
 from .terminal_models import display_name, size_text
 
 _LIST = "/models shows what there is"
@@ -197,16 +197,32 @@ def _listed(client: Any, rows: list[dict]) -> list[Model]:
     return models
 
 
-def cloud(cfg: dict) -> list[Model]:
-    """The models of every provider there is a key for."""
-    models = []
-    for provider, label in CLOUD.items():
-        try:
-            listed = build_client(cfg, provider).list_models()
-        except RuntimeError:  # no key
-            continue
-        models += [Model(spec, parse_model(spec)[1], group=label) for spec in listed]
-    return models
+def cloud(cfg: dict) -> tuple[list[Model], list[Unusable]]:
+    """The chat models of every provider there is a key for, and each key that isn't accepted."""
+    models, refused = [], []
+    with ui.Spinner("looking at your cloud providers"):
+        for provider, label in CLOUD.items():
+            try:
+                listed = _cloud_models(cfg, provider)
+            except RuntimeError:  # no key
+                continue
+            models += [Model(spec, parse_model(spec)[1], group=label) for spec in listed]
+            if not listed:
+                refused.append(
+                    Unusable(
+                        f"{label} doesn't accept the saved key.",
+                        in_chat=f"put in a new one with /login {provider}",
+                        outside=f"put in a new one with: cagentic --login {provider}",
+                    )
+                )
+    return models, refused
+
+
+def everything(cfg: dict, *, wake: bool = False) -> tuple[list[Model], list[Unusable]]:
+    """The whole list, and what is missing from it and why."""
+    models, trouble = local(cfg, wake=wake)
+    clouds, refused = cloud(cfg)
+    return models + clouds, [trouble, *refused] if trouble else refused
 
 
 def show(models: list[Model], current: str = "") -> list[str]:
@@ -214,6 +230,13 @@ def show(models: list[Model], current: str = "") -> list[str]:
 
     Answers the specs in the order shown, so that a number keeps meaning the row it stood beside.
     """
+    label = CLOUD.get(parse_model(current)[0], "")
+    if label and not any(same(m.spec, current) for m in models):
+        # A provider's newest models aren't always in its list, and this one is being used.
+        ours = Model(current, parse_model(current)[1], group=label)
+        others = [m.group for m in models]
+        models = list(models)
+        models.insert(others.index(label) if label in others else len(models), ours)
     columns = ui.width()
     unfit = [m for m in models if m.cant]
     models = [m for m in models if not m.cant]
@@ -315,13 +338,13 @@ def resolve(
     else:
         models, trouble = local(cfg, wake=wake)
     if number is not None:
-        listed = [m.spec for m in [*models, *_clouds(cfg)] if not m.cant]
+        listed = [m.spec for m in [*models, *cloud(cfg)[0]] if not m.cant]
         if not listed and trouble:
             raise trouble
         return resolve(_row(number, listed), cfg, wake=wake)
     found = [m for m in find(typed, models) if not exact or same(m.spec, typed)]
     if not found and not exact:
-        found = find(typed, _clouds(cfg))
+        found = find(typed, cloud(cfg)[0])
     if len(found) > 1:
         found = [m for m in found if not m.cant] or found[:1]
     if len(found) > 1:
@@ -376,11 +399,6 @@ def _not_installed(typed: str, models: list[Model]) -> Unusable:
     )
 
 
-def _clouds(cfg: dict) -> list[Model]:
-    with ui.Spinner("looking at your cloud providers"):
-        return cloud(cfg)
-
-
 def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> Model:
     label = CLOUD[provider]
     try:
@@ -433,12 +451,14 @@ def choose(
     from . import desktop
 
     models = among or []
+    refused: list[Unusable] = []
     if not among:
         if trouble:
             models = _magnitudes(set())
         else:
             models, trouble = local(cfg, wake=True)
-        models += _clouds(cfg)
+        clouds, refused = cloud(cfg)
+        models += clouds
     usable = [m for m in models if not m.cant]
     if not usable and trouble:
         raise trouble
@@ -449,8 +469,8 @@ def choose(
         return usable[0]
     print()
     ui.heading("Choose a model")
-    if trouble:
-        ui.warn(str(trouble))
+    for exc in [trouble, *refused] if trouble else refused:
+        ui.warn(str(exc))
     offers = [] if usable else _suggested()
     if not usable:
         ui.info("There is no model here to chat with yet, so the first step is a download.")

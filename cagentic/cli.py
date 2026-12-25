@@ -272,47 +272,6 @@ def _print_context(
     return 0
 
 
-def _pick_model_interactive(client: OllamaClient) -> str | None:
-    try:
-        with ui.Spinner("connecting to Ollama"):
-            models = _list_models_with_retry(client)
-    except OllamaError as e:
-        ui.error(str(e))
-        ui.warn("Is `ollama serve` running?")
-        return None
-
-    print()
-    ui.heading("Choose a model")
-    ui.info("Select the Ollama model Cagentic should use.")
-    if models:
-        print()
-        for i, m in enumerate(models, 1):
-            prefix = f"  {i:>2}  "
-            print(
-                ui.color(prefix, ui.DUSK)
-                + ui.color(ui.truncate(ui.single_line(m), ui.width() - 6), ui.SURFACE)
-            )
-        print()
-        prompt = "Model number or name"
-    else:
-        ui.warn("No models installed locally.")
-        ui.warn("Suggested: qwen3-coder:30b (~18 GB) · qwen3:14b (~9 GB) · qwen3:8b (~5 GB)")
-        prompt = "Model name"
-
-    try:
-        ans = ui.input_prompt(prompt).strip()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return None
-    if not ans:
-        return None
-    if ans.isdigit() and models:
-        idx = int(ans) - 1
-        if 0 <= idx < len(models):
-            return models[idx]
-    return ans
-
-
 def print_help(workspace: Path | None = None) -> None:
     """Render the shared command catalog as a responsive reference.
 
@@ -1819,13 +1778,10 @@ def repl(
                 ui.info(f"switched to {picked.spec} (saved){suffix}")
                 continue
             if cmd == "models":
+                provider, _name = _parse_model_provider(_active_spec())
                 try:
                     # Somebody who talks to one of Ollama's models needs it running anyway.
-                    models, trouble = model_choice.local(
-                        cfg, wake=_client_provider(agent.client) == "ollama"
-                    )
-                    with ui.Spinner("looking for models"):
-                        models += model_choice.cloud(cfg)
+                    models, troubles = model_choice.everything(cfg, wake=provider == "ollama")
                 except KeyboardInterrupt:
                     print()
                     continue
@@ -1833,11 +1789,12 @@ def repl(
                 ui.heading("Models")
                 shown_models = model_choice.show(models, _active_spec())
                 print()
-                if trouble:
+                for trouble in troubles:
                     ui.warn(str(trouble))
                     if trouble.in_chat:
                         ui.meta(trouble.in_chat)
-                elif not any(model_choice.same(m.spec, _active_spec()) for m in models):
+                here = provider in ("ollama", "magnitude") and not troubles
+                if here and not any(model_choice.same(m.spec, _active_spec()) for m in models):
                     ui.warn(f"{_active_spec()}, the current model, isn't installed.")
                 if models:
                     ui.meta("switch with /model <number or name>")
@@ -2613,35 +2570,6 @@ def _resume_session(agent: Agent, args: RuntimeOptions) -> dict | None:
     return loaded
 
 
-def _list_models_with_retry(client, attempts: int = 5, delay: float = 2.0):
-    """List models, retrying briefly on *connection* failures only.
-
-    The Ollama desktop app (tray/service) takes a few seconds to bind
-    11434 after login. Launching cagentic in that window used to hard-fail
-    instantly with "Is `ollama serve` running?" even though Ollama was
-    seconds away from being ready. Retry connection-refused / connect-
-    timeout a handful of times so a startup race doesn't look like a
-    missing install. HTTP errors (404/500) are NOT retried — reconnecting
-    won't fix a broken server.
-    """
-    import requests
-
-    last_err: OllamaError | None = None
-    for i in range(attempts):
-        try:
-            return client.list_models()
-        except OllamaError as e:
-            last_err = e
-            # Only the connection-level failures are worth retrying.
-            cause = e.__cause__
-            if not isinstance(cause, requests.ConnectionError):
-                raise
-            if i < attempts - 1:
-                time.sleep(delay)
-    assert last_err is not None
-    raise last_err
-
-
 def _settings_put_right(cfg: dict, *, damaged: bool) -> list[str]:
     """Replace what the app can't use in its settings, and say what that was, in sentences.
 
@@ -2830,46 +2758,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     # The app opens without a model, too: the first one is chosen in there.
     model = model_raw or ""
     if not model and not desktop_mode:
-        if args.mode != "chat":
-            ui.error("no model configured; pass --model MODEL or run `cagentic --setup`")
-            return 1
-        chosen = _pick_model_interactive(client)
-        if not chosen:
-            ui.error("No model selected. Exiting.")
-            return 1
-        model = chosen
-        cfg["model"] = model
-        if args.dry_run:
-            ui.info(f"dry run: would save model '{model}' · no settings changed")
-        else:
-            try:
-                config.save(cfg)
-            except (OSError, TypeError, ValueError) as exc:
-                ui.error(f"could not save selected model: {exc}; no settings were changed")
-                return 1
-            ui.info(f"saved model '{model}' to {config.config_path()}")
-
-    models: list[str] = []
-    try:
-        # Not in the app, which asks for its lists once the page is there. An Ollama that is
-        # still coming up, or a Magnitude that isn't running yet, held its window back for 8 s.
-        if not desktop_mode:
-            with ui.Spinner("checking available models"):
-                models = _list_models_with_retry(client)
-    except OllamaError as e:
-        ui.error(str(e))
-        if isinstance(client, OllamaClient):
-            ui.warn("Is `ollama serve` running?")
+        ui.error("No model is chosen yet. Choose one with: cagentic --setup, or name one with -m")
         return 1
-    available_names = {_parse_model_provider(item)[1] for item in models}
-    if model not in available_names and models:
-        if isinstance(client, OllamaClient):
-            ui.warn(f"model '{model}' not installed locally. Available: {', '.join(models[:8])}")
-            ui.warn(f"Pull it with:  ollama pull {model}")
-        else:
-            ui.warn(
-                f"model '{model}' not found in provider list. Available: {', '.join(m.split(':', 1)[-1] for m in models[:8])}"
-            )
 
     if args.temperature is not None:
         temperature = args.temperature
