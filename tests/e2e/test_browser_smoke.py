@@ -133,6 +133,7 @@ def app(tmp_path, monkeypatch):
     workspace.mkdir()
     (workspace / "notes.txt").write_text("one\ntwo\n")
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:1")  # not the one this computer may run
     agent = Agent(ScriptedClient(), "test-model", workspace, stream=True)
     gw = Gateway(agent, {"gateway": {"port": PORT}}, port=PORT)
     assert gw.start()
