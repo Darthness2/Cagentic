@@ -155,6 +155,45 @@ def test_something_that_is_not_a_key_is_refused(gw) -> None:
     assert result["providers"]["openai"]["configured"] is False
 
 
+def test_a_corrected_key_reaches_the_model_in_use(gw) -> None:
+    # Dec 2026: its client kept the mistyped key, so every message was still refused after the
+    # right one had been saved, until the app was restarted.
+    gw.update_settings({"openai_api_key": "sk-mistyped-0123456789"})
+    assert "error" not in gw.set_model("openai:gpt-4o")
+    gw.update_settings({"openai_api_key": "sk-right-0123456789"})
+    assert gw.engine.client.api_key == gw.agent.client.api_key == "sk-right-0123456789"
+    gw.update_settings({"openai_base_url": "http://localhost:1234/v1"})
+    assert gw.engine.client.base_url == "http://localhost:1234/v1"
+    assert gw._model_spec == gw.config["model"] == "openai:gpt-4o"
+
+
+def test_a_removed_key_is_not_used_again(gw, monkeypatch) -> None:
+    gw.update_settings({"anthropic_api_key": "sk-ant-0123456789abcdef"})
+    gw.update_settings({"openai_api_key": "sk-openai-0123456789"})
+    gw.set_model("openai:gpt-4o")
+    here = [{"name": "nomic-embed-text:latest"}, {"name": "qwen3:8b"}]
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: here)
+    # On to a model on this computer, and not to the other company's.
+    assert gw.update_settings({"openai_api_key": ""})["model"] == "qwen3:8b"
+    assert isinstance(gw.engine.client, OllamaClient) and gw.engine.model == "qwen3:8b"
+    assert gw.config["model"] == "qwen3:8b"
+
+    gw.set_model("anthropic:claude-sonnet-4-6")
+    here.clear()
+    assert gw.update_settings({"anthropic_api_key": ""})["model"] == ""
+    assert gw.engine.model == gw.config["model"] == ""
+
+
+def test_a_model_without_a_key_says_where_to_add_one(gw) -> None:
+    # It used to be told in commands for a terminal.
+    for spec, name in (("openai:gpt-4o", "OpenAI"), ("anthropic:claude-opus-4-8", "Anthropic")):
+        result = gw.set_model(spec)
+        assert result == {
+            "error": f"{name} needs an API key. Add it in Settings > Models.",
+            "model": "test",
+        }
+
+
 def test_the_openai_address_can_point_at_a_compatible_service(gw) -> None:
     result = gw.update_settings({"openai_base_url": "https://router.huggingface.co/v1/"})
 

@@ -275,6 +275,10 @@ def cost_without_cache(usage: dict, model_spec: str, cfg: dict) -> float | None:
     return (uncached * inp + int(usage.get("output", 0) or 0) * out) / 1_000_000.0
 
 
+class MissingKeyError(RuntimeError):
+    """No API key for this provider. The message is for a terminal; the app words its own."""
+
+
 def build_client(cfg: dict, provider: str = "ollama") -> Any:
     """Return an instantiated client for *provider*.
 
@@ -288,7 +292,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             cfg, "providers.openai.api_key"
         )
         if not isinstance(api_key, str) or not api_key.strip():
-            raise RuntimeError(
+            raise MissingKeyError(
                 "OpenAI API key not set.\n"
                 "  Option 1: export OPENAI_API_KEY=sk-...\n"
                 "  Option 2: run cagentic --login openai"
@@ -306,7 +310,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             cfg, "providers.anthropic.api_key"
         )
         if not isinstance(api_key, str) or not api_key.strip():
-            raise RuntimeError(
+            raise MissingKeyError(
                 "Anthropic API key not set.\n"
                 "  Option 1: export ANTHROPIC_API_KEY=sk-ant-...\n"
                 "  Option 2: run cagentic --login anthropic"

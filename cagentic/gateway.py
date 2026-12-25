@@ -63,6 +63,9 @@ from . import config as _config
 from . import learn as _learn
 from .ollama_client import can_chat
 from .providers import (
+    MissingKeyError,
+)
+from .providers import (
     build_client as _build_client,
 )
 from .providers import (
@@ -183,6 +186,7 @@ _MODEL_GROUP_LABELS = (
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic"),
 )
+_PROVIDER_NAMES = dict(_MODEL_GROUP_LABELS[1:])  # the ones that need a key
 _HF_PREFIXES = ("hf.co/", "huggingface.co/")
 
 
@@ -2397,8 +2401,9 @@ class Gateway:
         """The last model is gone. An empty choice also lets the app's first-run screen offer
         a model at the next start, where the deleted one's name would only fail."""
         with self._model_lock:
-            self._model_spec = self.agent.model = self.engine.model = ""
-            self.agent.state.update(active_model_spec="")
+            self._model_spec = self.agent.model = ""
+            if self._active_emit is None:
+                self._use_chosen_model()
         self.config["model"] = ""
         self._persist_command_config()
 
@@ -2775,6 +2780,7 @@ class Gateway:
             # Ask every provider again, so a new key's models are in the picker by
             # the time this request returns rather than a minute later.
             self._refresh_model_list()
+            self._use_new_key()
         try:
             _config.save(cfg)
         except Exception:
@@ -3168,6 +3174,8 @@ class Gateway:
             return "model name is required"
         try:
             new_client = _build_client(self.config, provider)
+        except MissingKeyError:
+            return f"{_PROVIDER_NAMES[provider]} needs an API key. Add it in Settings > Models."
         except RuntimeError as exc:
             return str(exc)
         with self._model_lock:
@@ -3177,6 +3185,23 @@ class Gateway:
             if self._active_emit is None:
                 self._use_chosen_model()
         return None
+
+    def _use_new_key(self) -> None:
+        """Give the chosen cloud model the key and address that were just saved.
+
+        Its client kept the ones it was made with until the app was restarted: a corrected key
+        went on being refused, and a removed one went on being used (Dec 2026).
+        """
+        with self._actors_lock:  # these hold a client of their own
+            self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
+        if _parse_model(self._model_spec)[0] not in _PROVIDER_NAMES:
+            return
+        if self._activate_model(self._model_spec) is None:
+            return
+        # Without a key none of its models can answer, as if this one had been deleted.
+        following = self._model_after(self._model_spec)
+        if not following or self.set_model(following).get("error"):
+            self._select_no_model()
 
     def _use_chosen_model(self) -> str:
         """Give the chat's engine the chosen model. Returns the one it had, or "" if that is it.
