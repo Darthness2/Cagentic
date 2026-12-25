@@ -5174,8 +5174,15 @@ async function mbLoadFiles(repo){
     return;
   }
   if(mb.selected===repo&&seq!==mb.fileSeq) return; // asked again meanwhile, and that answer is newer
+  r.quants=mbOrdered(r);
   mb.files[repo]=r;
   if(mb.selected===repo&&JSON.stringify(r)!==JSON.stringify(had)) mbRenderQuants(repo);
+}
+// By size, except that the recommended file comes first. It could be the 16th of 23 and out of sight,
+// and somebody who doesn't know the names takes the first one they see, which is the worst.
+function mbOrdered(info){
+  const first=q=>q.model===info.recommended&&!info.unsupported?0:1;
+  return [...(info.quants||[])].sort((a,b)=>first(a)-first(b));
 }
 // Something changed on this computer that the open repository's files may depend on.
 function mbRecheckFiles(){ if(mbIsOpen()&&mb.tab==='hf'&&mb.selected) mbLoadFiles(mb.selected); }

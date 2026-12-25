@@ -511,6 +511,20 @@ def test_a_repositorys_files_follow_what_changes_on_this_computer(dialog: Dialog
     dialog.page.wait_for_selector("#mbQuants [data-use]")
 
 
+def test_the_recommended_file_comes_first(dialog: Dialog) -> None:
+    """It was the 16th of 23, below the edge of the window, and the first one in view was the worst."""
+    labels = ["Q2_K", "Q3_K_M", "Q4_K_M", "Q8_0"]
+    dialog.says[FILES] = lambda q: {
+        "quants": [file(q["repo"], label) for label in labels],
+        "recommended": f"hf.co/{q['repo']}:Q4_K_M",
+    }
+    dialog.open("Hf")
+    dialog.page.click("#mbList .mb-row >> nth=0")
+    names = dialog.page.locator("#mbQuants .mb-quant code")
+    names.first.wait_for()
+    assert names.all_inner_texts() == ["Q4_K_M", "Q2_K", "Q3_K_M", "Q8_0"]
+
+
 # -- one model, written two ways ----------------------------------------------------
 
 
