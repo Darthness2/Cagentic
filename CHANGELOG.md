@@ -19,6 +19,13 @@ publishes a release.
   that writes 28 tokens a second showed 3. The line also names the model that wrote the reply, and
   it is still there when a chat is opened again.
 - "Local gateway ready" is gone from the corner. It speaks up only when something is wrong.
+- **Choosing a model loads it.** One click selects it and puts it into memory, and choosing another
+  stops the first. It took Use and then Load before. A model also starts loading while you type
+  your first words, so less of the wait is left when you send.
+- **A clearer model menu:** the whole name on its own line, then the size and whether it runs well on
+  this computer, the model in use on top, and Load only where it means something. If Ollama is off
+  there is a button to start it, and a name you don't have leads to its download.
+- Ctrl+Shift+M (Cmd on a Mac), "Switch model" in the Ctrl+K window and `/model` open the menu.
 
 ### One place for all local models
 

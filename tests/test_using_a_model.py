@@ -33,15 +33,15 @@ const [src, names, before, expr] = JSON.parse(require('fs').readFileSync(0, 'utf
 const lines = src.split('\n');
 const even = text => (text.match(/[([{]/g) || []).length === (text.match(/[)\]}]/g) || []).length;
 const cut = name => {
-  const at = lines.findIndex(l => l.startsWith('function ' + name + '(') || l.startsWith('const ' + name + '='));
+  const at = lines.findIndex(l => l.replace(/^async /, '').startsWith('function ' + name + '(') || l.startsWith('const ' + name + '='));
   if (at < 0) throw new Error('not in app.js: ' + name);
   let end = at;
-  if (lines[at].startsWith('function')) { if (!even(lines[at])) while (lines[++end] !== '}'); }
+  if (/^(async )?function/.test(lines[at])) { if (!even(lines[at])) while (lines[++end] !== '}'); }
   else while (!even(lines.slice(at, end + 1).join('\n'))) end++;
   return lines.slice(at, end + 1).join('\n');
 };
 const run = new Function(before + '\n' + names.map(cut).join('\n') + '\nreturn (' + expr + ');');
-process.stdout.write(JSON.stringify(run()));
+Promise.resolve(run()).then(v => process.stdout.write(JSON.stringify(v)));
 """
 
 
@@ -127,13 +127,14 @@ def test_two_builds_of_one_model_can_be_told_apart() -> None:
 @needs_node
 def test_a_model_has_one_size() -> None:
     """21.6 GB in the menu was 20.1 GB in the Models window: one divided by 1000s, one by 1024s."""
-    sizes = [0, 900, 484e6, 1.9e9, 21.6e9, 226e9]
+    sizes = [0, 900, 484e6, 1.9e9, 21.6e9, 36e9, 226e9]
     assert page(f"{json.dumps(sizes)}.map(fmtSize)", "fmtSize") == [
         "",
         "1 KB",
         "484 MB",
         "1.9 GB",
         "21.6 GB",
+        "36 GB",
         "226 GB",
     ]
     assert "function mbBytes" not in JS and "function mmSize" not in JS
@@ -305,3 +306,99 @@ def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
     states = JS[JS.index("function setConnectionState") : JS.index("function showBootState")]
     assert "online:{label:'',title:''}" in states
     assert ".gateway-status-dot.online { display: none; }" in CSS
+
+
+# ------------------------------------------------------------ choosing a model --
+
+_CHOOSE = r"""
+const asked=[], said=[], input={value:TYPED,focus(){}};
+const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
+const mm={catalog:null}, wait={phase:'',spec:'',since:0};
+const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map()};
+let _warmed='';
+const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
+const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
+const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, renderModelMenu=()=>{},
+  refreshContextMeter=()=>{}, setConnectionState=()=>{};
+"""
+
+
+def _choosing(expr: str, *, typed: str = "", busy: bool = False, rows=()) -> dict:
+    setup = (
+        _CHOOSE.replace("TYPED", json.dumps(typed))
+        .replace("BUSY", json.dumps(busy))
+        .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
+    )
+    wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
+    return page(wrapped, *_STATES, "loadModel", "warmModel", "switchModel", before=setup)
+
+
+@needs_node
+def test_choosing_a_model_also_loads_it() -> None:
+    """It took "Use", then "Load", and nothing said what the difference was."""
+    chosen = _choosing("await switchModel('llama3.2:latest')")
+    assert chosen["asked"] == ["model llama3.2:latest", "load llama3.2:latest"]
+    # The header shows the name and "Loading"; a message on top of that says it twice.
+    assert chosen["said"] == []
+    # The one already chosen is only loaded, and one that is in memory is left alone.
+    assert _choosing("await switchModel('gemma3:12b')")["asked"] == ["load gemma3:12b"]
+    there = [{"name": "gemma3:12b", "state": "loaded"}]
+    assert _choosing("await switchModel('gemma3:12b')", rows=there)["asked"] == []
+    cloud = _choosing("await switchModel('anthropic:claude-opus-5-6')")
+    assert cloud["asked"] == ["model anthropic:claude-opus-5-6"]
+
+
+@needs_node
+def test_changing_your_mind_stops_the_first_load() -> None:
+    loading = [{"name": "gemma3:12b", "state": "loading"}]
+    assert _choosing("await switchModel('llama3.2:latest')", rows=loading)["asked"] == [
+        "model llama3.2:latest",
+        "unload gemma3:12b",
+        "load llama3.2:latest",
+    ]
+
+
+@needs_node
+def test_choosing_a_model_during_a_reply_waits_for_the_next_message() -> None:
+    chosen = _choosing("await switchModel('llama3.2:latest')", busy=True)
+    assert chosen["asked"] == ["model llama3.2:latest"]
+    assert chosen["said"] == ["Llama 3.2 will answer your next message"]
+
+
+@needs_node
+def test_the_model_loads_while_the_message_is_written() -> None:
+    assert _choosing("warmModel(); warmModel()", typed="What is")["asked"] == ["load gemma3:12b"]
+    assert _choosing("warmModel()", typed="/mod")["asked"] == []
+    assert _choosing("warmModel()", typed=" ")["asked"] == []
+    assert _choosing("warmModel()", typed="hi", busy=True)["asked"] == []
+    there = [{"name": "gemma3:12b", "state": "loaded"}]
+    assert _choosing("warmModel()", typed="hi", rows=there)["asked"] == []
+
+
+def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) -> None:
+    from cagentic import hardware
+
+    GB = 1024**3
+    monkeypatch.setattr(
+        hardware, "detect", lambda *a, **k: hardware.Hardware(32 * GB, "Card", 8 * GB, False)
+    )
+    engine_state = AppState(workspace=home, home=home)
+    rows = {"gemma3:12b": 8 * GB, "qwen4:35b": 21 * GB, "huge:200b": 120 * GB}
+
+    class _Client:
+        def list_models_detailed(self):
+            return [{"name": n, "size": s} for n, s in rows.items()]
+
+    monkeypatch.setattr("cagentic.gateway._build_client", lambda *_a, **_k: _Client())
+    monkeypatch.setattr("cagentic.gateway._all_models", lambda *_a, **_k: {"ollama": list(rows)})
+    monkeypatch.setattr("cagentic.gateway.local_models.installed", lambda *_a, **_k: [])
+    gateway = Gateway.__new__(Gateway)
+    gateway.config = {}
+    gateway._model_spec = "gemma3:12b"
+    gateway.agent = type("A", (), {"state": engine_state})()
+    local = Gateway.model_catalog(gateway)["groups"][0]["models"]
+    assert {m["spec"]: m["fit"] for m in local} == {
+        "gemma3:12b": "good",
+        "qwen4:35b": "slow",
+        "huge:200b": "no",
+    }

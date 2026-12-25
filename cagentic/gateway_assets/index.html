@@ -126,8 +126,9 @@
         <div class="model-menu hidden" id="modelMenu" role="dialog" aria-label="Choose a model">
           <label class="mm-search">
             <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
-            <input id="mmSearch" type="text" placeholder="Search models" aria-label="Search models" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="mmList" aria-autocomplete="list">
+            <input id="mmSearch" type="text" placeholder="Find a model" aria-label="Find a model" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="mmList" aria-autocomplete="list">
           </label>
+          <div class="mm-strip hidden" data-ollama-off role="status"><span>Ollama isn’t running, so the models on this computer can’t answer.</span><button type="button" class="mm-mem" data-ollama-start>Start Ollama</button></div>
           <div class="mm-list" id="mmList" role="listbox" aria-label="Models"></div>
           <div class="mm-memory mem-total hidden" data-mem-total><span></span><button type="button" class="mm-mem is-in" data-mem-all>Unload all</button></div>
           <div class="mm-effort">
@@ -137,11 +138,12 @@
               <button type="button" role="radio" data-value="medium" data-effort="medium">Medium</button>
               <button type="button" role="radio" data-value="high" data-effort="high">High</button>
             </div>
+            <span class="mm-sub">How hard the model works before it answers. Higher is slower.</span>
           </div>
           <div class="mm-foot">
-            <button type="button" class="mm-link" id="mmBrowse"><svg class="ico sm" aria-hidden="true"><use href="#i-cube"/></svg>Get models</button>
-            <button type="button" class="mm-link" id="mmTuning"><svg class="ico sm" aria-hidden="true"><use href="#i-gauge"/></svg>Tune</button>
-            <button type="button" class="mm-link" id="mmProviders"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg>Add a provider</button>
+            <button type="button" class="mm-link" id="mmBrowse">Get models</button>
+            <button type="button" class="mm-link" id="mmTuning">Model settings</button>
+            <button type="button" class="mm-link" id="mmProviders">Use ChatGPT or Claude</button>
           </div>
         </div>
       </div>

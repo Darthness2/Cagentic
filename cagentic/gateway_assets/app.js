@@ -3319,7 +3319,7 @@ function modelTitle(spec){
 function fmtSize(n){
   n=+n||0;
   if(n>=1e11) return Math.round(n/1e9)+' GB';
-  if(n>=1e9) return (n/1e9).toFixed(1)+' GB';
+  if(n>=1e9) return (n/1e9).toFixed(1).replace('.0','')+' GB';
   if(n>=1e6) return Math.round(n/1e6)+' MB';
   return n>0?Math.max(1,Math.round(n/1e3))+' KB':'';
 }
@@ -3460,6 +3460,7 @@ function describeModel(spec){
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':'Ollama runs the models on this computer, and it isn’t running.'};
   if(st.kind==='loading') return {dot:'busy',text:'Loading'+(secs>=2?' '+fmtSeconds(secs*1000):'…'),tip:name+' is being put into memory.'};
   if(st.kind==='unloading') return {dot:'busy',text:'Freeing memory…',tip:name+' is leaving memory.'};
+  if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||name+' could not be loaded.'};
   if(st.kind==='loaded') return {dot:'ready',text:'',tip:name+' is in memory and ready.'};
   return {dot:'idle',text:'',tip:name+' isn’t in memory yet. Your next message loads it.'};
 }
@@ -3500,20 +3501,33 @@ function memApply(r){
 }
 function memDetail(row){
   if(!row) return '';
-  if(row.state==='loading') return isBig(row.name)?'Loading. Takes minutes the first time.':'Loading into memory…';
+  if(row.state==='loading') return isBig(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
   if(row.state==='unloading') return 'Freeing its memory…';
-  if(row.state==='error') return 'Couldn’t load. '+(row.error||'');
+  if(row.state==='error') return row.error||'It could not be loaded.';
   if(row.state!=='loaded') return '';
-  const min=row.expires_in==null?0:Math.max(1,Math.round(row.expires_in/60));
-  return ['In memory',fmtSize(row.size),
-    row.cpu_percent>0&&!mem.unified?row.cpu_percent+'% on CPU':'',
-    min?(min>=90?Math.round(min/60)+' h':min+' min')+' left':''].filter(Boolean).join(' · ');
+  // One line: how long it stays, or, when part of it is on the processor, why it is slow.
+  return ['In memory',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
+}
+function memSlow(row){ return row.cpu_percent>0&&!mem.unified?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
+function memStays(row){
+  if(row.expires_in==null) return '';
+  const min=Math.max(1,Math.round(row.expires_in/60));
+  return 'unloads in '+(min>=90?Math.round(min/60)+' h':min+' min');
+}
+function memTip(row){
+  if(!row||row.state!=='loaded') return '';
+  const slow=memSlow(row), stays=memStays(row);
+  return [slow?row.cpu_percent+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.':'',
+    stays?'It '+stays+' if you don’t use it. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
 }
 function memPaint(){
+  const chosen=mbKey(String(state.settings.model||'').replace(/^ollama:/,''));
   document.querySelectorAll('[data-mem]').forEach(b=>{
     const row=memRow(b.dataset.mem), state=row?row.state:'', name=modelTitle(b.dataset.mem);
     const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':'Load';
-    b.classList.toggle('hidden',!memCan(b.dataset.mem));
+    // In the menu a click on a model already loads it, so only the one in use offers Load.
+    const spare=b.classList.contains('mm-mem')&&(!state||state==='error')&&mbKey(b.dataset.mem.replace(/^ollama:/,''))!==chosen;
+    b.classList.toggle('hidden',!memCan(b.dataset.mem)||spare);
     b.classList.toggle('is-in',!!state&&state!=='error');
     // aria-disabled, not disabled: a disabled button loses the keyboard focus it was pressed with.
     b.setAttribute('aria-disabled',state==='unloading'?'true':'false');
@@ -3524,16 +3538,40 @@ function memPaint(){
   });
   document.querySelectorAll('[data-mem-detail]').forEach(el=>{
     const row=memCan(el.dataset.memDetail)?memRow(el.dataset.memDetail):null, text=memDetail(row);
-    el.textContent=text; el.title=text; el.classList.toggle('hidden',!text);
+    el.textContent=text; el.title=memTip(row)||text; el.classList.toggle('hidden',!text);
     el.classList.toggle('is-bad',!!row&&row.state==='error');
     el.classList.toggle('is-in',!!row&&row.state==='loaded');
   });
   const inside=[...mem.rows.values()].filter(r=>r.state==='loaded'), total=inside.reduce((a,r)=>a+r.size,0);
   document.querySelectorAll('[data-mem-total]').forEach(el=>{
-    el.classList.toggle('hidden',!inside.length);
-    if(inside.length) el.querySelector('span').textContent=inside.length+(inside.length===1?' model':' models')+' in memory'+(total?' · '+fmtSize(total):'');
+    // One model in memory has its own Unload right there; a second button for it is only a puzzle.
+    el.classList.toggle('hidden',inside.length<2);
+    if(inside.length>1) el.querySelector('span').textContent=inside.length+' models in memory'+(total?' · '+fmtSize(total):'');
+  });
+  paintOllamaStrip();
+}
+// -- Ollama itself --
+// "Some models may be missing" said nothing about why or what to do. One line, one button, and it
+// goes away by itself when Ollama is back.
+function ollamaOff(){ return mem.known&&!mem.available; }
+function paintOllamaStrip(){
+  const off=ollamaOff();
+  document.querySelectorAll('[data-ollama-off]').forEach(el=>{
+    if(el.classList.contains('hidden')===!off) return;
+    el.classList.toggle('hidden',!off);
+    if(!off){ loadModelCatalog(); if(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed') mbRefreshInstalled(); }
   });
 }
+async function startOllama(){
+  const all=document.querySelectorAll('[data-ollama-start]');
+  all.forEach(b=>{ b.disabled=true; b.textContent='Starting…'; });
+  try{ await api('/api/ollama/start',{}); }
+  catch(e){ toast(e.message||'Ollama could not be started. Open it yourself, then try again.',true); }
+  all.forEach(b=>{ b.disabled=false; b.textContent='Start Ollama'; });
+  await memPoll();
+  return mem.available;
+}
+document.addEventListener('click',e=>{ if(e.target.closest&&e.target.closest('[data-ollama-start]')) startOllama(); },true);
 async function memPoll(){
   clearTimeout(mem.timer); const seq=++mem.seq;
   // An older gateway has no such route, and Ollama can stop: either way the buttons just go.
@@ -3554,6 +3592,11 @@ async function memAct(path,body){
   catch(e){ mbToast(e.message||'That didn’t work. Try again.',true); }
   memPoll();
 }
+// Into memory now, so that the first reply doesn't wait for it. Nothing happens for a cloud model or
+// one that is already there.
+function loadModel(spec){
+  if(/^(idle|error|off)$/.test(modelState(spec).kind)) memAct('/api/models/load',{model:spec.replace(/^ollama:/,'')});
+}
 // One listener for every Load and Unload button, in the menu and in the Models dialog.
 document.addEventListener('click',e=>{
   const b=e.target.closest&&e.target.closest('[data-mem],[data-mem-all]'); if(!b) return;
@@ -3570,35 +3613,45 @@ function modelMenuFilter(catalog,query){
     return terms.every(t=>hay.includes(t));
   })})).filter(g=>g.models.length);
 }
+// The line under a name says what the model asks of this computer, in words. The codes (35B, Q4_K_M)
+// stood beside the name and pushed it out of sight ("unsloth/Qwen4-35B-A3…"); they are in the tooltip.
+const FIT_WORDS={good:'Runs well',slow:'Runs slowly',no:'Too big for this computer',big:'Should run',maybe:'Might run'};
+function modelFacts(m){
+  if(m.missing) return 'Not installed';
+  return [m.remote?'':fmtSize(m.size),FIT_WORDS[m.fit]||'',m.owner].filter(Boolean).join(' · ');
+}
 function renderModelMenu(){
   const list=$('#mmList'); if(!list) return;
-  const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value;
+  const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
   const groups=modelMenuFilter(catalog,query);
   let html='', n=0;
-  if(catalog.local_available===false&&!query.trim()) html+='<div class="mm-note">Ollama isn’t running, so some models on this computer may be missing.</div>';
   groups.forEach(g=>{
     html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';
-    g.models.forEach(m=>{
-      const on=m.spec===active;
-      const sub=[m.owner,m.source==='huggingface'?'Hugging Face':''].filter(Boolean).join(' · ');
-      const meta=[m.params,m.quant,fmtSize(m.size)].filter(Boolean).join(' · ');
-      const local=g.id==='local'&&!m.remote;
-      html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+'" type="button" role="option" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(m.spec)+'">'+
+    // The one in use leads its group: it is what most visits here are about.
+    [...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active)).forEach(m=>{
+      const on=m.spec===active, local=g.id==='local'&&!m.remote, facts=modelFacts(m);
+      const tip=[m.spec.replace(/^ollama:/,''),m.params?m.params+' parameters':'',m.quant].filter(Boolean).join('\n');
+      html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+'" type="button" role="option" tabindex="-1" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(tip)+'">'+
         '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
-        '<span class="mm-text"><span class="mm-name">'+esc(m.name)+'</span>'+(sub?'<span class="mm-sub">'+esc(sub)+'</span>':'')+
-        (local?'<span class="mm-sub mem-detail hidden" data-mem-detail="'+esc(m.spec)+'"></span>':'')+'</span>'+
-        (meta?'<span class="mm-meta">'+esc(meta)+'</span>':'')+'</button>'+
-        (local?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
+        '<span class="mm-text"><span class="mm-name">'+esc(modelTitle(m.spec))+'</span>'+
+        (local&&!m.missing?'<span class="mm-sub mem-detail hidden" data-mem-detail="'+esc(m.spec)+'"></span>':'')+
+        (facts?'<span class="mm-sub mm-facts'+(m.missing?' is-bad':'')+'">'+esc(facts)+'</span>':'')+'</span></button>'+
+        (m.missing?'<button class="mm-mem" type="button" data-mm-get="'+esc(m.spec)+'">Download</button>'
+          :local?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
       n++;
     });
   });
-  if(!n) html+='<div class="mm-empty">'+(query.trim()?'No models match “'+esc(query.trim())+'”.':'No models yet. Download one, or add a provider.')+'</div>';
+  if(!n) html=query
+    ?'<div class="mm-empty">Not on this computer<button type="button" class="mm-mem" data-mm-find>Search for “'+esc(query)+'” to download</button></div>'
+    :'<div class="mm-empty">No models yet<button type="button" class="mm-mem" data-mm-first>See what runs well here</button></div>';
   list.innerHTML=html;
   mm.rows=[...list.querySelectorAll('.mm-item')];
   mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.parentElement.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
   memPaint();
   const current=mm.rows.findIndex(it=>it.dataset.m===active);
-  modelMenuMark(query.trim()||current<0?0:current,true);
+  modelMenuMark(query||current<0?0:current,true);
+  const cloud=catalog.groups.some(g=>g.id==='openai'||g.id==='anthropic');
+  $('#mmProviders').textContent=cloud?'Cloud models':'Use ChatGPT or Claude';
   stSetRadio($('#mmEffort'),catalog.effort||state.settings.effort||'');
 }
 function modelMenuMark(i,scroll){
@@ -3610,16 +3663,34 @@ function modelMenuMark(i,scroll){
   $('#mmSearch').setAttribute('aria-activedescendant',mm.rows[mm.at].id);
   if(scroll) mm.rows[mm.at].scrollIntoView({block:'nearest'});
 }
+// Reading a model from the disk is the longest wait there is, and it only began when a message was
+// sent. It begins with the first words typed now, so much of it is over by then. Once per model and
+// message: someone who cancels or unloads it while writing doesn't get it back at the next key.
+let _warmed='';
+function warmModel(){
+  const spec=state.settings.model, text=input.value.trim();
+  if(!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||modelState(spec).kind!=='idle'||!mem.known) return;
+  _warmed=spec; loadModel(spec);
+}
+// Choosing a model means wanting to use it, so it goes into memory at once and the first message
+// doesn't wait for it. (It took two clicks, Use and then Load, and the difference was a riddle.)
 async function switchModel(m){
   if(!state.bootReady) return;
+  const before=state.settings.model;
   closeModelMenu();
-  if(m===state.settings.model) return;
-  try{
-    const r=await api('/api/model',{model:m});
-    state.settings.model=r.model; if(mm.catalog) mm.catalog.active=r.model;
-    setModelBadge(r.model); renderModelMenu(); refreshContextMeter();
-    toast('Now using '+modelTitle(r.model)); setConnectionState('online'); input.focus();
-  }catch(e){ toast(e.message||'The model could not be switched.',true); }
+  if(m!==before){
+    try{
+      const r=await api('/api/model',{model:m});
+      if(r.error) throw new Error(r.error);
+      state.settings.model=r.model; if(mm.catalog) mm.catalog.active=r.model;
+      setModelBadge(r.model); renderModelMenu(); refreshContextMeter(); setConnectionState('online');
+    }catch(e){ toast(e.message||'The model could not be switched.',true); return; }
+  }
+  input.focus();
+  // Two models at once would fight over the memory in the middle of a reply.
+  if(state.busy){ if(m!==before) toast(modelTitle(m)+' will answer your next message'); return; }
+  if(m!==before&&modelState(before).kind==='loading') await memAct('/api/models/unload',{model:before.replace(/^ollama:/,'')});
+  loadModel(state.settings.model);
 }
 async function setMenuEffort(level){
   const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
@@ -3629,8 +3700,9 @@ async function setMenuEffort(level){
     state.settings.effort=r.effort; if(mm.catalog) mm.catalog.effort=r.effort;
   }catch(e){ stSetRadio(group,before); toast(e.message||'Effort could not be changed.',true); }
 }
-function toggleModelMenu(){
-  const menu=$('#modelMenu'), opening=menu.classList.contains('hidden');
+function toggleModelMenu(open){
+  if(!state.bootReady) return;
+  const menu=$('#modelMenu'), opening=open===true||menu.classList.contains('hidden');
   if(!opening){ closeModelMenu(); return; }
   closeHeaderMenu();
   $('#mmSearch').value='';
@@ -3659,7 +3731,10 @@ $('#mmSearch').addEventListener('keydown',e=>{
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); modelMenuMark(mm.at+(e.key==='ArrowDown'?1:-1),true); }
   else if(e.key==='Home'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(0,true); }
   else if(e.key==='End'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(mm.rows.length-1,true); }
-  else if(e.key==='Enter'){ e.preventDefault(); const it=mm.rows[mm.at]; if(it) switchModel(it.dataset.m); }
+  else if(e.key==='Enter'){
+    e.preventDefault();
+    const it=mm.rows[mm.at]||$('#mmList .mm-empty button'); if(it) it.click();
+  }
 });
 $('#modelMenu').addEventListener('keydown',e=>{
   if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); $('#modelSwitch').focus(); }
@@ -3673,9 +3748,16 @@ $('#mmEffort').addEventListener('keydown',e=>{
   const next=all[(at+(e.key==='ArrowRight'?1:-1)+all.length)%all.length];
   e.preventDefault(); next.focus(); setMenuEffort(next.dataset.effort);
 });
+$('#mmList').addEventListener('click',e=>{
+  const get=e.target.closest('[data-mm-get]'), first=e.target.closest('[data-mm-first]'), find=e.target.closest('[data-mm-find]');
+  if(!get&&!first&&!find) return;
+  const query=$('#mmSearch').value.trim();
+  closeModelMenu();
+  if(first) openModels(); else findModel(get?get.dataset.mmGet:query);
+});
 $('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
 $('#mmTuning').onclick=()=>{ closeModelMenu(); openSettings('tuning'); };
-$('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models'); };
+$('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models',{focus:'#stProviders'}); };
 
 // ---- COMPACT HEADER ACTIONS -------------------------------------------------
 function closeHeaderMenu(restoreFocus=false){
@@ -3833,7 +3915,7 @@ function settleStaleTurnUI(){
   live.toolRow=null;
 }
 function finishTurn(announce=true, refresh=true){
-  settleStaleTurnUI();
+  settleStaleTurnUI(); _warmed='';
   setBusy(false); refreshContextMeter();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
@@ -3878,6 +3960,8 @@ async function send(text,presentation={}){
   if(text.startsWith('/')){
     const parts=text.split(/\s+/);
     const cmd=parts[0].slice(1);
+    // Without a name it printed the model's tag into the chat; the menu shows it and can change it.
+    if(/^models?$/.test(cmd)&&!parts[1]){ setTimeout(()=>toggleModelMenu(true),0); return; }
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
     setBusy(true);
@@ -4175,7 +4259,7 @@ function submit(){
   input.value=''; autoGrow(); syncComposerState(); saveDraft();
   send(outgoing.message,{displayText:typed,attachments:outgoing.attachments});
 }
-input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); });
+input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); warmModel(); });
 input.addEventListener('focus',()=>syncHint());
 input.addEventListener('blur',()=>syncHint());
 input.addEventListener('keydown', e=>{
@@ -4271,6 +4355,7 @@ document.addEventListener('keydown',e=>{
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='m'){ e.preventDefault(); toggleMic(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='m'&&!_visibleDialog()){ e.preventDefault(); toggleModelMenu(); return; }
   // Ctrl+S used to open Settings too; it means "save" everywhere else, and
   // Ctrl+, is the settings key people already know.
   if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
@@ -4477,6 +4562,7 @@ function stRenderKeys(){
     ['Stop a response',['Esc']],
     ['Search and commands',[MOD_KEY,'K']],
     ['New chat',[MOD_KEY,'Shift','O']],
+    ['Switch model',[MOD_KEY,'Shift','M']],
     ['Search chats in the sidebar',[MOD_KEY,'F']],
     ['Show or hide the sidebar',[MOD_KEY,'B']],
     ['Jump to the message box',['/']],
@@ -4978,8 +5064,10 @@ function paletteActions(){
   const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
   const acts=[
     {icon:'i-plus',label:'New chat',hint:MOD_KEY+' ⇧ O',run:()=>newChat()},
+    // Once the palette has closed: closing hands focus back, and the menu's search box wants it.
+    {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' ⇧ M',run:()=>setTimeout(()=>toggleModelMenu(true),60)},
     {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
-    {icon:'i-cube',label:'Browse and download models',run:()=>openModels()},
+    {icon:'i-download',label:'Get models',run:()=>openModels()},
     {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
     {icon:'i-sidebar',label:'Show or hide the sidebar',hint:MOD_KEY+' B',run:()=>toggleSessions()},
     {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
@@ -5111,8 +5199,8 @@ input.addEventListener('keydown',e=>{
     slash.at=(slash.at+(e.key==='ArrowDown'?1:-1)+slash.items.length)%slash.items.length; slashUpdate();
   } else if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey)){
     const c=slash.items[slash.at];
-    // Enter on a fully typed, argument-free command just sends it.
-    if(e.key==='Enter'&&c&&!c.args&&input.value==='/'+c.name){ slashClose(); return; }
+    // Enter on a fully typed command sends it, unless it can't do without the rest ("<key>").
+    if(e.key==='Enter'&&c&&!/^</.test(c.args||'')&&input.value==='/'+c.name){ slashClose(); return; }
     e.preventDefault(); e.stopImmediatePropagation(); slashPick(slash.at);
   } else if(e.key==='Escape'){ e.preventDefault(); e.stopImmediatePropagation(); slashClose(); }
 },true);
@@ -5171,6 +5259,13 @@ function openModels(tab){
   if(mb.tab==='recommended') requestAnimationFrame(()=>$('#mbTabRec').focus());
   mbRefreshInstalled();
   mbPoll(); memPoll();
+}
+// Looks for a model by whatever is known of it: the name of one that was deleted, or what somebody
+// typed into the model menu.
+function findModel(text){
+  const repo=/^(?:hf\.co|huggingface\.co)\/([^/]+\/[^:]+)/.exec(text);
+  const tab=repo?'hf':'library', query=repo?repo[1]:text.replace(/^ollama:/,'').split(':')[0];
+  mb.query[tab]=query; openModels(tab);
 }
 function closeModels(){ closeDialog('#modelsModal'); }
 function mbSelectTab(tab,{focus=true}={}){

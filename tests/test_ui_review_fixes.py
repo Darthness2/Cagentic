@@ -300,7 +300,8 @@ def test_enter_during_a_reply_queues_the_message() -> None:
 
 def test_app_status_is_a_toast_not_a_line_in_the_conversation() -> None:
     assert "function toast(text,isErr" in _JS
-    assert "toast('Now using '" in _function("switchModel")
+    # The header shows the new model at once, so only what it can't show gets a toast.
+    assert "will answer your next message" in _function("switchModel")
     assert "addNote('Model switched" not in _JS
     assert ".mb-toast.app-toast" in _CSS
 
