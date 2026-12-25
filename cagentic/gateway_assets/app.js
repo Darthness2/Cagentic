@@ -2462,8 +2462,15 @@ function toast(text,isErr,action){
     t.appendChild(b);
   }
   // Restart the timer bar when one toast replaces another.
+  const time=toastTime(t,action?6400:3200);
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),time);
+}
+// Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
+function toastTime(t,least){
+  const time=Math.max(least,Math.min(15000,t.firstChild?t.firstChild.textContent.length*60:0));
+  t.style.setProperty('--toast-time',time+'ms');
+  return time;
 }
 // Where the model's own view of a long chat begins, above *row*. It said "Older messages condensed,
 // 35 tokens freed" over reply after reply, which told nobody what had happened to their chat.
@@ -2546,7 +2553,7 @@ function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; row.
 // this line is the same live and after coming back to it, where the reason used to be gone and
 // only the question was left. The sentences are written for the terminal too, so the part that only
 // says what a button here does is left out.
-const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Turn thinking off, or raise|Then send your message again\.$|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
+const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Delete the model and download it again|Turn thinking off, or raise|Then send your message again\.$|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
 function endingText(text,ways){
   if(!ways.length) return text;
   return text.replace(SAID_BY_BUTTON,'').replace(/^"([^"]+)"(?= isn't installed)/,(all,name)=>modelTitle(name));
@@ -2595,9 +2602,12 @@ function waysOut({how,code,text},note){
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
+    :note.looked&&mem.problem?[['Try again',()=>regenerate(note)],other] // not installed, or a service: nothing to start from here
     :[['Start Ollama',async()=>{ if(await startOllama()){ note.busy=false; regenerate(note); } },'Starting…'],other];
   if(code==='not_installed') return note.looked&&modelState(spec).kind!=='missing'?[again,other]:[other,['Download it',()=>findModel(spec,true)]];
+  if(code==='cant_run'&&/download it again/.test(text)&&!isBig(spec)) return [['Download it again',()=>fetchAgain(spec.replace(/^ollama:/,''))],other];
   if(code==='cant_run'||says('Pick another model.')) return [other];
+  if(code==='no_memory'&&memOthers(spec).length) return [['Unload the others',async()=>{ await memAlone(spec); note.busy=false; regenerate(note); },'Freeing memory…'],other,tune('Lower the context length','num_ctx')];
   if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
   if(code==='no_memory') return [other,tune('Lower the context length','num_ctx'),again];
   if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],...(says('context length')&&_ctxUsage?.adjustable?[tune('Raise the context length','num_ctx')]:[])];
@@ -4276,7 +4286,9 @@ function memApply(r){
   if(!seen) for(const [key,was] of before){
     const now=mem.rows.get(key);
     if(was.state==='loading'&&now&&now.state==='loaded') toast(modelTitle(was.name)+' is ready');
-    else if(was.state==='loading'&&now&&now.state==='error') toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true);
+    else if(was.state==='loading'&&now&&now.state==='error'){
+      const fix=loadFix(now); toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true,fix?{label:fix[0],run:fix[1]}:null);
+    }
     else if(was.state==='unloading'&&now&&now.state==='loaded'&&now.error) toast(modelTitle(was.name)+' is still in memory. '+now.error,true);
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
   }
@@ -4309,24 +4321,52 @@ function memTip(row){
   return [slow?memWhy(row.cpu_percent):'',
     stays?'It '+stays+' if you don’t use it. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
 }
+// What helps with a model that couldn’t be loaded, by the `code` of its row: [what the button says,
+// what it does], or null when nothing here does. "Try again" stood beside every reason, also beside a
+// file that can’t be read, and the way out was a sentence about another window.
+function loadFix(row){
+  const name=row.name, big=isBig(name), again=()=>memAct('/api/models/load',{model:name});
+  if(row.code==='not_running'&&!big) return mem.problem?null:['Start Ollama',again]; // a load starts it by itself
+  if(row.code==='not_installed') return ['Download it',()=>{ closeModelMenu(); findModel(name,true); }];
+  if(row.code==='no_memory'&&memOthers(name).length) return ['Unload the others',()=>memAlone(name).then(again)];
+  if(row.code==='no_memory'&&!big) return ['Lower the context length',()=>{ closeModelMenu(); closeModels(); openSettings('tuning',{focus:'#tn-num_ctx'}); }];
+  if(row.code==='cant_run') return /download it again/.test(row.error)&&!big?['Download it again',()=>fetchAgain(name)]:null;
+  return ['Try again',again];
+}
+function memOthers(name){ return [...mem.rows.values()].filter(r=>/^(?:loaded|loading|unloading)$/.test(r.state)&&mbKey(r.name)!==mbKey(String(name||'').replace(/^ollama:/,''))); }
+// Frees every other model, and waits until they are gone or it is clear that one stays.
+async function memAlone(name){
+  await memAct('/api/models/unload',{all:true});
+  for(let i=0;i<40&&memOthers(name).some(r=>r.state==='unloading');i++) await new Promise(r=>setTimeout(r,500));
+}
+// A download over a damaged file finds that file and leaves it, so it is deleted first.
+function fetchAgain(name){
+  const row=mbInstalledRow(name)||catalogRow(name)||{}, title=modelTitle(name);
+  closeModelMenu();
+  showConfirm('Its file on this computer is damaged, so it is deleted first'+(row.size?'. The download is '+fmtSize(row.size):'')+'.',async()=>{
+    try{ mbTakeInstalled(await api('/api/models/delete',{model:name})); }catch(e){ mbToast(mbWhy(e),true); return; }
+    mbRefreshSettings(); mbStartPull(name,title);
+  },{title:'Download '+title+' again?',ok:'Download again',danger:false});
+}
 function memPaint(){
   const chosen=mbKey(String(state.settings.model||'').replace(/^ollama:/,''));
   document.querySelectorAll('[data-mem]').forEach(b=>{
     const row=memRow(b.dataset.mem), state=row?row.state:'', name=modelTitle(b.dataset.mem);
-    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':state==='error'?'Try again':'Load';
+    const fix=state==='error'?loadFix(row):null;
+    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':state==='error'?fix?fix[0]:'':'Load';
     // Choosing a model already loads it, so only the one in use offers Load.
     const spare=(!state||state==='error')&&mbKey(b.dataset.mem.replace(/^ollama:/,''))!==chosen;
-    b.classList.toggle('hidden',!memCan(b.dataset.mem)||spare);
+    b.classList.toggle('hidden',!memCan(b.dataset.mem)&&!fix||spare||!text);
     b.classList.toggle('is-in',!!state&&state!=='error');
     // aria-disabled, not disabled: a disabled button loses the keyboard focus it was pressed with.
     b.setAttribute('aria-disabled',state==='unloading'?'true':'false');
     b.setAttribute('aria-label',text+' '+name);
     b.title=state==='loaded'?'Free the memory this model is using. It loads again when you message it.'
-      :state==='loading'?'Stop loading this model':state==='unloading'?'':'Put this model in memory now, so its first reply is quick';
+      :state==='loading'?'Stop loading this model':state==='unloading'||fix?'':'Put this model in memory now, so its first reply is quick';
     if(b.textContent!==text) b.textContent=text;
   });
   document.querySelectorAll('[data-mem-detail]').forEach(el=>{
-    const row=memCan(el.dataset.memDetail)?memRow(el.dataset.memDetail):null, text=memDetail(row);
+    const has=memRow(el.dataset.memDetail), row=memCan(el.dataset.memDetail)||has&&has.state==='error'?has:null, text=memDetail(row);
     el.textContent=text; el.title=memTip(row)||text; el.classList.toggle('hidden',!text);
     el.classList.toggle('is-bad',!!row&&(row.state==='error'||!!row.error));
     el.classList.toggle('is-in',!!row&&row.state==='loaded');
@@ -4457,6 +4497,7 @@ document.addEventListener('click',e=>{
   if(b.hasAttribute('data-mem-all')){ memAct('/api/models/unload',{all:true}); return; }
   if(b.getAttribute('aria-disabled')==='true') return;
   const row=memRow(b.dataset.mem), inside=!!row&&(row.state==='loaded'||row.state==='loading');
+  const fix=row&&row.state==='error'&&loadFix(row); if(fix){ fix[1](); return; }
   memAct(inside?'/api/models/unload':'/api/models/load',{model:b.dataset.mem.replace(/^ollama:/,'')});
 },true);
 function modelMenuFilter(catalog,query){
@@ -7012,8 +7053,9 @@ function mbToast(text,isErr){
   let t=$('#mbToast');
   // In the panel, not the window: at the window's bottom edge it lay over the downloads.
   if(!t){ t=document.createElement('div'); t.id='mbToast'; t.className='mb-toast'; t.setAttribute('role','status'); t.setAttribute('aria-live','polite'); $('#mbPanel').appendChild(t); }
-  t.textContent=text; t.classList.toggle('err',!!isErr); t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),3200);
+  t.textContent=text; const time=toastTime(t,3200);
+  t.classList.toggle('err',!!isErr); t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),time);
 }
 
 // The field's own clear button, in place of the browser's (which was the one

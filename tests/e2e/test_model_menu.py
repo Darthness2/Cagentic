@@ -24,6 +24,8 @@ from cagentic import providers, sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.ollama_client import (  # noqa: E402
+    ModelLoadError,
+    ModelMemoryError,
     ModelMissingError,
     OllamaClient,
     OllamaError,
@@ -454,6 +456,104 @@ def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw
     expect(pg.locator(".msg-row.user")).to_have_count(1)
     expect(pg.locator(".ending")).to_have_count(0)
     assert gw._model_spec == GEMMA
+
+
+TOO_BIG = "This model ran out of memory. Lower the context length in Settings > Tuning, or use a smaller model."
+DAMAGED = (
+    "Ollama can't open this model, because its file isn't complete. Delete the model and "
+    "download it again, or pick another file of it."
+)
+
+
+@pytest.mark.parametrize(
+    ("error", "help_with_it"),
+    [
+        (ModelMemoryError(TOO_BIG), "Lower the context length"),
+        (ModelLoadError(DAMAGED), "Download it again"),
+        (ModelLoadError("Ollama can't run this model yet: it is too new."), ""),
+        (ModelMissingError(f'"{QWEN}" isn\'t installed.'), "Download it"),
+        (OllamaError("Ollama ran into a problem (nope)."), "Try again"),
+    ],
+)
+def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
+    gw, pg, ollama, monkeypatch, error, help_with_it
+) -> None:
+    """Beside every reason stood "Try again", also beside a file that can't be read. What does help
+    was a sentence about another window."""
+
+    def load(*_a, **_k):
+        raise error
+
+    monkeypatch.setattr(ollama, "load", load)
+    pg.evaluate("m => loadModel(m)", QWEN)
+    notice = pg.locator("#appToast.show")
+    expect(notice).to_contain_text("couldn\u2019t be loaded")
+    expect(notice.locator(".toast-act")).to_have_text([help_with_it] if help_with_it else [])
+
+    pg.click("#modelSwitch")
+    row = pg.locator("#mmList .mm-row", has=pg.locator(".mm-item.active"))
+    expect(row.locator(".mem-detail")).to_have_text(str(error))
+    button = row.locator("[data-mem]")
+    if help_with_it:
+        expect(button).to_have_text(help_with_it)
+    else:
+        expect(button).to_be_hidden()
+    if help_with_it.startswith("Lower"):
+        button.click()
+        expect(pg.locator("#stPane-tuning")).to_be_visible()
+        expect(pg.locator("#tn-num_ctx")).to_be_focused()
+
+
+def test_a_model_that_doesnt_fit_beside_the_others_can_have_the_room(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    really = ollama.load
+
+    def load(model, *_a, **_k):
+        if ollama.inside:
+            raise ModelMemoryError(
+                "This model ran out of memory. Unload other models, lower the context length in "
+                "Settings > Tuning, or use a smaller model."
+            )
+        really(model)
+
+    monkeypatch.setattr(ollama, "load", load)
+    really(GEMMA)
+    pg.fill("#input", "hello there")
+    pg.press("#input", "Enter")
+    ways = pg.locator(".ending .note-act")
+    expect(ways.first).to_have_text("Unload the others", timeout=15000)
+    expect(pg.locator(".ending .note-text")).to_have_text("This model ran out of memory.")
+
+    ways.first.click()
+
+    pg.wait_for_selector(".msg-row.assistant:has-text('Hello from the fake model')")
+    expect(pg.locator(".msg-row.user")).to_have_count(1)
+    assert list(ollama.inside) == [QWEN]
+
+
+def test_a_damaged_model_is_downloaded_again_in_one_go(gw, pg, ollama, monkeypatch) -> None:
+    """Ollama leaves a file alone that is there, also a damaged one, so it has to go first."""
+    pulled = []
+    monkeypatch.setattr(
+        gw.pulls, "start", lambda model, *_a, **_k: pulled.append((model, list(ollama.names)))
+    )
+    monkeypatch.setattr(
+        ollama, "load", lambda *_a, **_k: (_ for _ in ()).throw(ModelLoadError(DAMAGED))
+    )
+    pg.fill("#input", "hello there")
+    pg.press("#input", "Enter")
+    ways = pg.locator(".ending .note-act")
+    expect(ways).to_have_text(["Download it again", "Try another model"], timeout=15000)
+    expect(pg.locator(".ending .note-text")).to_have_text(DAMAGED.split(" Delete")[0])
+
+    ways.first.click()
+    pg.get_by_role("button", name="Download again", exact=True).click()
+
+    deadline = time.monotonic() + 5
+    while not pulled and time.monotonic() < deadline:
+        pg.wait_for_timeout(50)
+    assert pulled == [(QWEN, [LLAMA, GEMMA])]
 
 
 def test_a_model_that_runs_on_ollamas_servers_is_not_on_this_computer(gw, pg, ollama) -> None:
