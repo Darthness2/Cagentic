@@ -792,6 +792,10 @@ class DesktopApi:
 
         open_folder(config.config_dir())
 
+    def zoom(self, step: int) -> int | None:
+        """Ctrl with + (1), - (-1) or 0: the size in percent, where the window can do it."""
+        return self._app.zoom(step) if step in (-1, 0, 1) else None
+
     def theme_changed(self, theme: str) -> None:
         """The app reports its resolved theme so the title bar (and next launch) can follow."""
         if theme in ("dark", "light"):
@@ -924,6 +928,37 @@ class DesktopApp:
         self._apply_chrome()
         if sys.platform == "win32":
             self._let_windows_end()
+            # pywebview gives the title bar Windows' own theme again whenever something is changed
+            # in Windows' settings, a new wallpaper for one.
+            if (native := getattr(self.window, "native", None)) is not None:
+                native.update_title_bar_theme = self._apply_chrome
+
+    def _set_up_page(self) -> None:
+        """Before the app's page is opened."""
+        native = getattr(self.window, "native", None)
+        if sys.platform == "win32" and native is not None:
+            desktop_windows.set_up_page(native, self._zoom(), self._page_lost)
+
+    def _page_lost(self) -> None:
+        if not self._stop.is_set():
+            message = (
+                "Cagentic's window has stopped working. Quit Cagentic with a right click on its "
+                "icon next to the clock, then open it again."
+            )
+            threading.Thread(target=_show_fatal, args=(message,), daemon=True).start()
+
+    def _zoom(self) -> float:
+        zoom = self.prefs.get("zoom")
+        return zoom if zoom in desktop_windows.ZOOMS else 1.0
+
+    def zoom(self, step: int) -> int | None:
+        if sys.platform != "win32":
+            return None
+        zoom = desktop_windows.next_zoom(self._zoom(), step)
+        if not desktop_windows.set_zoom(self.window.native, zoom):
+            return None
+        self._keep(zoom=zoom)
+        return round(zoom * 100)
 
     def _let_windows_end(self) -> None:
         """Don't hold up a shutdown, a restart or a sign-out of Windows, or a setup program.
@@ -1404,6 +1439,7 @@ class DesktopApp:
             gateway.desktop_shell_eval = True
         self.gateway = gateway
         _log.info("gateway ready on port %s", gateway.port)
+        self._set_up_page()
         self.window.load_url(url)
         self.updates.start()
         threading.Thread(

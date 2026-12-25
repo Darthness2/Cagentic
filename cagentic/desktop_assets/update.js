@@ -346,5 +346,26 @@
     }
   }
 
+  // The window has no Back. The button that many mice have on their side led there all the same: to
+  // the start screen, where "Starting…" stayed until the app was opened again.
+  ['mousedown', 'mouseup'].forEach(function (kind) {
+    window.addEventListener(kind, function (e) { if (e.button > 2) e.preventDefault(); }, true);
+  });
+
+  // A browser's keys are off in this window on Windows, and these with them.
+  function zoom(step) {
+    var a = api();
+    if (!a || !a.zoom) return;
+    a.zoom(step).then(function (percent) {
+      if (percent && typeof toast === 'function') toast('Zoom ' + percent + '%');
+    });
+  }
+  window.addEventListener('keydown', function (e) {
+    var step = { '+': 1, '=': 1, '-': -1, _: -1, '0': 0 }[e.key];
+    if (step === undefined || !e.ctrlKey || e.altKey) return; // Alt with it is AltGr, for a sign
+    e.preventDefault();
+    zoom(step);
+  });
+
   window.cagenticUpdate = { render: render, notice: notice, ask: ask };
 })();

@@ -998,6 +998,142 @@ def test_windows_says_how_a_window_is_and_gives_it_back():
     assert desktop_windows.work_area(-15_000, 100, 1280) == main, "there is no screen that far out"
 
 
+# ---------------------------------------------------------------- the page's browser -------
+
+
+class Event:
+    """A .NET event, as far as `+=` and raising it go."""
+
+    def __init__(self) -> None:
+        self.handlers: list = []
+
+    def __iadd__(self, handler):
+        self.handlers.append(handler)
+        return self
+
+    def __call__(self, *args) -> None:
+        for handler in self.handlers:
+            handler(*args)
+
+
+class MenuEntries(list):
+    """WebView2's IList of what the menu for a right click holds."""
+
+    def __init__(self, *entries: str) -> None:
+        super().__init__(
+            SimpleNamespace(Name="" if e == "-" else e, Kind="Separator" if e == "-" else "Command")
+            for e in entries
+        )
+
+    Count = property(len)
+    RemoveAt = list.pop
+
+    def names(self) -> list[str]:
+        return [entry.Name or "-" for entry in self]
+
+
+@pytest.fixture
+def webview2(monkeypatch):
+    """The window of pywebview on Windows, with the browser in it."""
+    generic = {"Func": {"Type": lambda do: do}, "Type": "Type"}
+    monkeypatch.setitem(sys.modules, "System", SimpleNamespace(**generic))
+    core = SimpleNamespace(
+        ProcessFailed=Event(),
+        ContextMenuRequested=Event(),
+        Settings=SimpleNamespace(AreDefaultContextMenusEnabled=False),
+        reloads=[],
+    )
+    core.Reload = lambda: core.reloads.append(True)
+    view = SimpleNamespace(CoreWebView2=core, ZoomFactor=1.0)
+    return SimpleNamespace(browser=SimpleNamespace(webview=view), Invoke=lambda do: do())
+
+
+@pytest.mark.parametrize(
+    ("there", "left"),
+    [
+        # A misspelt word in the message box.
+        (
+            "spellCheck spellCheck addToDictionary - emoji - undo redo - cut copy paste "
+            "pasteAsPlainText selectAll - webCapture - print - inspectElement",
+            "spellCheck spellCheck addToDictionary - emoji - undo redo - cut copy paste "
+            "pasteAsPlainText selectAll",
+        ),
+        ("copy - print - share", "copy"),
+        ("openLinkInNewWindow - saveLinkAs copyLink - inspectElement", "copyLink"),
+        ("back reload - saveAs print - share", ""),  # beside everything
+        ("", ""),
+    ],
+)
+def test_a_right_click_offers_what_is_for_text_and_not_a_browsers_menu(webview2, there, left):
+    """It offered nothing at all: no pasting with the mouse, and no help with a misspelt word."""
+    from cagentic import desktop_windows
+
+    desktop_windows.set_up_page(webview2, 1.25, lambda: pytest.fail("lost"))
+    core = webview2.browser.webview.CoreWebView2
+    assert (
+        core.Settings.AreDefaultContextMenusEnabled and webview2.browser.webview.ZoomFactor == 1.25
+    )
+    asked = SimpleNamespace(MenuItems=MenuEntries(*there.split()), Handled=None)
+    core.ContextMenuRequested(core, asked)
+    assert asked.MenuItems.names() == left.split()
+    assert asked.Handled is (not left), "nothing to offer, so no empty box either"
+    broken = SimpleNamespace(MenuItems=None, Handled=None)
+    core.ContextMenuRequested(core, broken)
+    assert broken.Handled is True, "rather none than one with Back in it"
+
+
+def test_a_page_whose_process_ended_is_opened_again(webview2):
+    from cagentic import desktop_windows
+
+    lost: list[bool] = []
+    desktop_windows.set_up_page(webview2, 1.0, lambda: lost.append(True))
+    core = webview2.browser.webview.CoreWebView2
+    for kind, reloads, gone in (
+        ("GpuProcessExited", 0, 0),
+        ("RenderProcessExited", 1, 0),
+        ("BrowserProcessExited", 1, 1),
+    ):
+        core.ProcessFailed(core, SimpleNamespace(ProcessFailedKind=kind))
+        assert (len(core.reloads), len(lost)) == (reloads, gone), kind
+
+
+def test_the_size_of_the_page_is_kept(tmp_path, monkeypatch, webview2):
+    from cagentic import desktop_windows
+
+    app, window = make_app(tmp_path)
+    assert app.zoom(1) is None, "only where the window can do it"
+    window.native = webview2
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(app, "_hwnd", lambda: 0)
+    api = desktop.DesktopApi(app)
+    assert [api.zoom(1), api.zoom(1), api.zoom(-1), api.zoom(7)] == [110, 125, 110, None]
+    assert webview2.browser.webview.ZoomFactor == 1.1
+    assert desktop.load_prefs()["zoom"] == 1.1
+    webview2.browser.webview.ZoomFactor = 1.0  # the next start
+    app._set_up_page()
+    assert webview2.browser.webview.ZoomFactor == 1.1
+    assert api.zoom(0) == 100
+    for saved in (0, "big", None, 40.0):
+        app.prefs["zoom"] = saved
+        assert app._zoom() == 1.0
+    assert desktop_windows.next_zoom(2.0, 1) == 2.0 and desktop_windows.next_zoom(0.5, -1) == 0.5
+
+
+def test_the_title_bar_keeps_the_apps_theme(tmp_path, monkeypatch, webview2):
+    """pywebview painted it in Windows' own whenever something changed in Windows' settings."""
+    app, window = make_app(tmp_path)
+    window.native = webview2
+    monkeypatch.setattr(sys, "platform", "win32")
+    painted: list[bool] = []
+    monkeypatch.setattr(desktop, "apply_windows_chrome", lambda hwnd, dark: painted.append(dark))
+    webview2.FormClosing = Event()
+    webview2.update_title_bar_theme = lambda: pytest.fail("Windows' theme")
+    app.theme = "light"
+    app.on_shown()
+    webview2.update_title_bar_theme()
+    assert painted == [False, False]
+
+
 # ---------------------------------------------------------------- the cli hook -------------
 
 

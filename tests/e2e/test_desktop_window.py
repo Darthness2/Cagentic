@@ -1,4 +1,5 @@
-"""What the desktop shell adds to the page, driven in a real browser: the update card so far.
+"""What the desktop shell adds to the page, driven in a real browser: the update card, the zoom
+keys, and no way back out of the page.
 
 The shell itself (pywebview) isn't here. It runs desktop_assets/update.js in the page and calls
 into it, which this does the same way, with a stand-in for `pywebview.api` that notes each call.
@@ -42,7 +43,7 @@ def pg(tmp_path, monkeypatch):
             page.on("pageerror", lambda exc: errors.append(str(exc)))
             page.add_init_script(
                 "window.called = []; window.pywebview = {api: new Proxy({}, {get: (_, name) =>"
-                " (...args) => { called.push([name, ...args]); }})};"
+                " async (...args) => { called.push([name, ...args]); return 110; }})};"
             )
             page.goto(f"http://127.0.0.1:{gateway.port}/")
             page.wait_for_selector("#input")
@@ -129,3 +130,36 @@ def test_settings_say_where_the_update_stands_after_remind_me_later(pg):
     sync_api.expect(row).to_contain_text("downloading 0.8.0")
     pg.click("#cu-settings-btn:has-text('Cancel')")
     assert called(pg) == [["cancel_update"]]
+
+
+def test_the_side_button_of_a_mouse_does_not_leave_the_app(pg):
+    """It led back to the start screen, where "Starting…" stayed until the app was opened again."""
+    app, script = pg.url, desktop._asset_path("update.js").read_text(encoding="utf-8")
+    pg.goto("about:blank")
+    pg.goto(app)
+    mouse = pg.context.new_cdp_session(pg)
+
+    def back() -> None:
+        for kind in ("mousePressed", "mouseReleased"):
+            event = {"type": kind, "x": 600, "y": 300, "button": "back", "clickCount": 1}
+            mouse.send("Input.dispatchMouseEvent", event)
+        pg.wait_for_timeout(500)
+
+    pg.evaluate(script)
+    back()
+    assert pg.url == app
+    pg.reload()  # without what the shell adds, to see that this browser goes back at all
+    back()
+    assert pg.url == "about:blank"
+
+
+def test_the_zoom_keys_reach_the_window(pg):
+    # The browser in the window on Windows has them switched off, with all of a browser's keys.
+    pg.click("#input")
+    for key, step in (("Control+Equal", 1), ("Control+Minus", -1), ("Control+0", 0)):
+        pg.keyboard.press(key)
+        assert called(pg) == [["zoom", step]]
+        sync_api.expect(pg.locator("#appToast.show")).to_have_text("Zoom 110%")
+    pg.keyboard.type("1-0=1")
+    pg.keyboard.press("Control+Alt+0")  # AltGr writes a sign on many keyboards
+    assert called(pg) == [] and pg.input_value("#input").startswith("1-0=1")

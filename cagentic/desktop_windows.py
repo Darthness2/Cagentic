@@ -1,19 +1,22 @@
 """The parts of the desktop app that only make sense on Windows: what pywebview and pystray leave
 to the program there.
 
-pywebview draws the window with WinForms, pystray the tray icon with a window of its own, and
-neither knows of the other or of what Windows asks of an app that lives in the tray:
+pywebview draws the window with WinForms and the page in it with WebView2, pystray the tray icon
+with a window of its own, and neither knows of the other or of what Windows asks of an app that
+lives in the tray:
 
 - sharp text on a display set to 125 % or more, which has to be asked for before the first window
   of the process, and pystray's comes before pywebview's;
 - a window that comes back the way it was: at a place that is on a screen today, in full view, and
   filling the screen if it did;
+- a page that can be right-clicked and made larger, and that comes back when its process ends;
 - a tray icon that is really there after sign-in, that lets Windows end, and whose messages do
   something when they are clicked.
 
-The trade: this talks to Windows directly, through ctypes and without the two libraries' help, so
-each function is small and best effort. What Windows refuses is logged and left; nothing in here
-may keep the app from opening, working or quitting. Everywhere else the functions do nothing.
+The trade: this talks to Windows directly, through ctypes (and to WebView2 through the .NET that
+pywebview has loaded) and without the two libraries' help, so each function is small and best
+effort. What Windows refuses is logged and left; nothing in here may keep the app from opening,
+working or quitting. Everywhere else the functions do nothing.
 """
 
 from __future__ import annotations
@@ -116,6 +119,97 @@ def hand_over_focus() -> None:
             _dll("user32").AllowSetForegroundWindow(wintypes.DWORD(0xFFFFFFFF))  # ASFW_ANY
         except (AttributeError, OSError):
             _log.debug("could not hand over the focus", exc_info=True)
+
+
+# ------------------------------------------------------------------------------ the page ----
+
+# What a right click offers, by the names WebView2 gives its entries: Edge's English labels.
+# pywebview turns the whole menu off, as the rest of it is a browser's (Back, Refresh, Save as,
+# Print), and with it went pasting with the mouse and the suggestions for a misspelt word.
+MENU = frozenset(
+    "undo redo cut copy paste pasteAsPlainText pasteAndMatchStyle selectAll emoji spellCheck "
+    "addToDictionary copyLink copyLinkAddress copyLinkLocation copyImage saveImageAs".split()
+)
+ZOOMS = (0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0)  # a browser's steps
+
+
+def menu_leaves_out(entries: list[tuple[str, str]]) -> list[int]:
+    """Which of the menu's (name, kind) go, and with them the lines that then divide nothing."""
+    out: list[int] = []
+    line: int | None = None  # a line that has nothing below it so far
+    begun = False
+    for i, (name, kind) in enumerate(entries):
+        if kind != "Separator" and name in MENU:
+            begun, line = True, None
+        elif kind == "Separator" and begun and line is None:
+            line = i
+        else:
+            out.append(i)
+    return sorted(out if line is None else [*out, line])
+
+
+def _on_menu(sender: Any, args: Any) -> None:
+    try:
+        menu = args.MenuItems
+        entries = [(str(menu[i].Name), str(menu[i].Kind)) for i in range(menu.Count)]
+        out = menu_leaves_out(entries)
+        for i in reversed(out):
+            menu.RemoveAt(i)
+        args.Handled = len(out) == len(entries)  # else an empty box appears
+    except Exception:
+        _log.warning("no menu for a right click", exc_info=True)
+        args.Handled = True
+
+
+def _in_window(form: Any, do: Callable[[], None]) -> None:
+    """Run it where WinForms and WebView2 want to be talked to: on the window's own thread."""
+    from System import Func, Type  # .NET's, which pywebview has loaded
+
+    form.Invoke(Func[Type](do))
+
+
+def set_up_page(form: Any, zoom: float, on_lost: Callable[[], None]) -> None:
+    """What pywebview leaves out of the browser in its window. WebView2 looks at it when a page is
+    opened, so this comes before the app's. *on_lost* is called when nothing will show any more."""
+    view = form.browser.webview
+
+    def on_failed(sender: Any, args: Any) -> None:
+        kind = str(args.ProcessFailedKind)
+        _log.warning("a process of the window's browser ended: %s", kind)
+        if kind == "RenderProcessExited":
+            sender.Reload()  # or an error page stays, in a window without a button to reload it
+        elif kind == "BrowserProcessExited":
+            on_lost()
+
+    def set_up() -> None:
+        core = view.CoreWebView2
+        core.ProcessFailed += on_failed
+        core.ContextMenuRequested += _on_menu
+        core.Settings.AreDefaultContextMenusEnabled = True
+        view.ZoomFactor = zoom
+
+    try:
+        _in_window(form, set_up)
+    except Exception:
+        _log.warning("could not set up the window's browser", exc_info=True)
+
+
+def next_zoom(zoom: float, step: int) -> float:
+    """One of a browser's steps further in (1) or out (-1), or back to normal (0)."""
+    if step == 0:
+        return 1.0
+    further = [z for z in ZOOMS if (z - zoom) * step > 0.01]
+    return min(further, key=lambda z: abs(z - zoom), default=zoom)
+
+
+def set_zoom(form: Any, zoom: float) -> bool:
+    view = form.browser.webview
+    try:
+        _in_window(form, lambda: setattr(view, "ZoomFactor", zoom))
+        return True
+    except Exception:
+        _log.warning("could not change the size of the page", exc_info=True)
+        return False
 
 
 # -------------------------------------------------------------------------- the tray icon ---
