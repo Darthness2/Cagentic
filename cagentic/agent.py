@@ -170,19 +170,16 @@ class Agent:
                     close = getattr(gen, "close", None)
                     if callable(close):
                         close()
-                    ui.stop_all_spinners()
-                    # Say so. The Windows path below prints this; here the turn
-                    # simply stopped, so an interrupt with an empty type-ahead
-                    # buffer looked exactly like the model going quiet.
-                    print()
-                    ui.warn("turn interrupted — back to prompt")
-                    rs.failed = True
                     break
-            else:
-                if interrupt_check is not None and interrupt_check() and not rs.completed:
-                    print()
-                    ui.warn("turn interrupted — back to prompt")
-                    rs.failed = True
+            # The engine hears it too, and ends by itself while the model is still silent.
+            if interrupt_check is not None and interrupt_check() and not rs.completed:
+                ui.stop_all_spinners()
+                # Say so. The Windows path below prints this; here the turn
+                # simply stopped, so an interrupt with an empty type-ahead
+                # buffer looked exactly like the model going quiet.
+                print()
+                ui.warn("turn interrupted — back to prompt")
+                rs.failed = True
         except KeyboardInterrupt:
             # Windows path: Ctrl-C arrives here as a signal instead. Keep
             # whatever was typed so it isn't lost with the interrupted turn.
