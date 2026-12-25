@@ -1312,9 +1312,9 @@ class PullManager:
     sentence saying what to do. `pull_problem` tells one from the other.
     A download that was cancelled or has failed leaves nothing on the disk.
     `ensure_ollama`, when given, is asked to start Ollama when nothing answers.
-    `plan` says what a model is made of before any of it is fetched, `prepare` runs before
-    every attempt, and `repair` when Ollama trips over its own damaged leftovers (it returns
-    whether it fixed any): see `pull_repair`.
+    `plan` says what a model is made of before any of it is fetched, and `repair` is called when
+    Ollama trips over its own damaged leftovers (it returns whether it fixed any): see
+    `pull_repair`.
     `split` returns the files of a model that Ollama can't pull by itself, because it is stored
     in several, with a `download()` of their own, and None for any other: see `split_models`.
     `check` says why a model can't run here ("" if it can), before gigabytes are spent on
@@ -1351,7 +1351,6 @@ class PullManager:
         retry_delays: tuple[float, ...] | None = None,
         load_check: Callable[[str, threading.Event], str | None] | None = None,
         plan: Callable[[str], pull_repair.Plan | None] | None = None,
-        prepare: Callable[[str, threading.Event], Any] | None = None,
         repair: Callable[[], Any] | None = None,
         split: Callable[[str], Any] | None = None,
         check: Callable[[str], str] | None = None,
@@ -1367,7 +1366,6 @@ class PullManager:
         # given the cancel event, because loading a big model can take longer than anyone waits.
         self._load_check = load_check
         self._plan = plan
-        self._prepare = prepare
         self._repair = repair
         self._split = split
         self._check = check
@@ -2136,11 +2134,8 @@ class PullManager:
             if parts is None and run.plan is None:
                 return "here"  # its registry says nothing, so neither would Ollama
             run.up_to_date = run.before >= set(run.layers)
-        if parts is None and self._prepare is not None and not cancel.is_set():
-            try:
-                self._prepare(model, cancel)
-            except Exception:
-                _log.warning("preparing the pull of %s failed", model, exc_info=True)
+        if run.plan is not None:
+            pull_repair.hand_over_small_files(client, run.plan, cancel)
         began: dict[str, int] = {}  # file -> how much of it was here when this one began
         try:
             if cancel.is_set():
@@ -2246,12 +2241,6 @@ def ollama_downloads(
     """
     from . import ollama_support, split_models  # both import this module
 
-    plans: dict[str, pull_repair.Plan | None] = {}
-
-    def plan(name: str) -> pull_repair.Plan | None:
-        plans[name] = found = pull_repair.plan(name)
-        return found
-
     def repair() -> int:
         ollama = client()
         return pull_repair.clear_damaged_leftovers(ollama.host, folder=ollama.models_folder())
@@ -2283,10 +2272,7 @@ def ollama_downloads(
         load_check=runs,
         # Also what an earlier download of it came to. Nobody should wait for that one twice.
         check=lambda name: ollama_support.installed_problem(client(), name, architecture(name)),
-        plan=plan,
-        prepare=lambda name, cancel: pull_repair.hand_over_small_files(
-            client(), name, cancel, plans.get(name)
-        ),
+        plan=pull_repair.plan,
         repair=repair,
         track=lambda name: pull_cleanup.Unfinished(client(), name),
         split=split_models.find,
