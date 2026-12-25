@@ -1231,6 +1231,7 @@ class Gateway:
         # Unblock a pending permission wait too, or the lock acquisition
         # below would time out against its 300s wait.
         self.deliver_permission("no")
+        self.deliver_answer("ERROR: not answered, because the reply was stopped.")
         got = self._turn_lock.acquire(timeout=timeout)
         if got:
             # We own the lock now, so the turn is finished; clear the flag so
@@ -2654,6 +2655,7 @@ class Gateway:
         # A turn blocked in a permission wait holds the turn lock for up to
         # 300s — answer "no" so it wakes up and winds down immediately.
         self.deliver_permission("no")
+        self.deliver_answer("ERROR: not answered, because the reply was stopped.")
 
     def update_settings(self, data: dict) -> dict:
         cfg = self.config

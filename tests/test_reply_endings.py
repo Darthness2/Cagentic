@@ -375,3 +375,22 @@ def test_a_tool_that_speaks_to_the_person_stays_on_the_turns_own_thread(make) ->
     assert [e.data["ok"] for e in events if e.kind == "tool_result"] == [True, True], events
     assert set(seen.values()) == {threading.current_thread()}
     assert set(seen) == {"ask", "widget"}
+
+
+def test_stop_in_the_app_ends_the_wait_for_an_answer(tmp_path, monkeypatch) -> None:
+    # Only an approval was woken. With a question open, the chat stayed busy for five minutes.
+    from cagentic.agent import Agent
+    from cagentic.gateway import Gateway
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    gw = Gateway(Agent(_Client(), "m", tmp_path), {"gateway": {"port": 19615}}, port=19615)
+    asked = threading.Event()
+    gw._active_emit = lambda kind, data: asked.set()
+    answers: list[str] = []
+    asking = threading.Thread(target=lambda: answers.append(gw.ask_user("Which one?", ["a", "b"])))
+    asking.start()
+    assert asked.wait(5)
+    gw.abort_generation()
+    asking.join(5)
+    assert answers and answers[0].startswith("ERROR: not answered")
