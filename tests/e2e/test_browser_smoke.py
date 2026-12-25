@@ -318,15 +318,21 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
     inside: dict[str, dict] = {}
 
     class Memory:
-        def load(self, model):
+        def load(self, model, call=None):
             time.sleep(0.5)
             inside[model] = {"name": model, "size": 6_000_000_000, "size_vram": 6_000_000_000}
 
-        def unload(self, model):
+        def unload(self, model, timeout=5):
             inside.pop(model, None)
             return True
 
-        def loaded_models(self, strict=False):
+        def list_models_detailed(self):
+            return []
+
+        def loads_again(self, m):
+            return False
+
+        def loaded_models(self, strict=False, timeout=5):
             return list(inside.values())
 
     monkeypatch.setattr(gw.model_memory, "_client", Memory)

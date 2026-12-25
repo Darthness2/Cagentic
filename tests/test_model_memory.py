@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import requests
 
-from cagentic import model_memory
+from cagentic import model_memory, ollama_client
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hang_up import Call
@@ -39,6 +39,7 @@ class FakeOllama:
         self.up = True
         self.awake = threading.Event()  # cleared: the program is there, but answers nothing
         self.awake.set()
+        self.files: list[dict] = []
         self.replying = False
         self.cuts = 0  # so many loads lose their connection
         self.asked: list[str] = []
@@ -66,6 +67,12 @@ class FakeOllama:
         else:
             self.inside.pop(model, None)
         return self.up
+
+    def list_models_detailed(self) -> list[dict]:
+        return self.files
+
+    def loads_again(self, m: dict) -> bool:
+        return False
 
     def loaded_models(self, strict: bool = False, timeout: float = 5) -> list[dict]:
         assert self.awake.wait(5)
@@ -381,6 +388,67 @@ def test_one_question_at_a_time_however_many_ask() -> None:
     assert len(asked) <= 2
     # What was asked before something happened doesn't know about it.
     assert latest.look(5, after=before).number > before
+
+
+def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
+    # "Loading qwen3.5:35b (24 GB), 40 s so far" instead of "Loading into memory" for minutes.
+    fake, room = FakeOllama(), threading.Event()
+    fake.gate.clear()
+    fake.files = [{"name": "big:latest", "size": 24}, {"name": "next", "size": 5}]
+    memory = ModelMemory(lambda: fake, make_room=lambda: room.wait(5) and None)
+    memory.load("big")
+    _until(lambda: memory.status()["models"][0]["waits_for"] == "room")
+    room.set()
+    _until(lambda: fake.asked == ["big"])
+    memory.load("next")
+    _until(lambda: fake.asked == ["big", "next"])
+    memory._ops["big"]["since"] -= 40
+    rows = {m["name"]: m for m in memory.status()["models"]}
+    assert (rows["big"]["file_size"], rows["big"]["since"], rows["big"]["waits_for"]) == (
+        24,
+        40,
+        "",
+    )
+    # Ollama loads one model at a time.
+    assert (rows["next"]["file_size"], rows["next"]["waits_for"]) == (5, "load")
+    memory.unload("big")
+    assert memory.status()["models"][0]["waits_for"] == ""
+    fake.gate.set()
+    _until(lambda: _states(memory) == {"next": "loaded"})
+    assert memory.status()["models"][0]["since"] is None
+
+
+def test_changed_memory_settings_are_known_to_reload_the_model(monkeypatch) -> None:
+    # A 36 GB model reloads for minutes with the next message, and nothing on screen said so.
+    monkeypatch.setattr(ollama_client, "_LAST_ASKED", {})
+    monkeypatch.setattr(ollama_client, "_LONGEST", {})
+    longest = {"small:latest": 8192, "big": 262144}
+    limits = lambda self, name: {"context": longest.get(name, 0)}  # noqa: E731
+    monkeypatch.setattr(OllamaClient, "model_limits", limits)
+
+    def again(name: str, context: int, **settings) -> bool:
+        client = OllamaClient(**{"num_ctx": 32768, **settings})
+        return client.loads_again({"name": name, "digest": name, "context_length": context})
+
+    assert not again("big", 32768)
+    assert again("big", 65536)  # loaded with a longer one, so it has to go down
+    assert again("big", 4096)  # loaded by another program
+    assert not again("small:latest", 8192)  # that is all this one can do
+    assert not again("unknown", 4096)  # maybe its limit, maybe not: nothing is claimed
+    assert not again("big", 0)  # an Ollama too old to say
+    # Ollama doesn't tell the other settings, so what we last asked for has to do.
+    asked = {"model": "BIG"}
+    OllamaClient(num_ctx=32768, load_options={"num_gpu": 20})._apply_keep_alive(asked)
+    assert not again("big", 32768, load_options={"num_gpu": 20})
+    assert again("big", 32768, load_options={"num_gpu": 30}) and again("big", 32768)
+
+
+def test_every_way_to_write_a_name_is_the_same_model() -> None:
+    key = model_memory.model_key
+    assert len({key(n) for n in ("qwen3", "Qwen3:latest", "library/qwen3")}) == 1
+    assert key("registry.ollama.ai/library/qwen3:latest") == "qwen3"
+    assert key("https://hf.co/A/B-GGUF:Q4_K_M") == key("hf.co/a/b-gguf:q4_k_m")
+    assert len({key(n) for n in ("qwen3:8b", "someone/qwen3", "hf.co/library/qwen3")}) == 3
 
 
 def test_latest_is_the_same_model() -> None:

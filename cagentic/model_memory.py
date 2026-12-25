@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .hang_up import Call
-from .ollama_client import OllamaError, OllamaUnreachableError, _is_apple_silicon
+from .ollama_client import OllamaError, OllamaUnreachableError, _is_apple_silicon, model_key
 
 _log = logging.getLogger(__name__)
 
@@ -39,11 +39,6 @@ ERROR_TTL = 30 * 60.0
 PATIENCE = 1.0
 # keep_alive -1 comes back as an expiry centuries away: that is "stays loaded".
 _FOREVER = 365 * 24 * 3600
-
-
-def model_key(name: str) -> str:
-    """One key per model: `/api/ps` says `qwen3:latest` where a person says `qwen3`."""
-    return (name or "").strip().lower().removesuffix(":latest")
 
 
 def _seconds_left(raw: Any) -> float | None:
@@ -149,9 +144,10 @@ class ModelMemory:
         client = self._client()
         host = getattr(client, "host", "")
         try:
-            return host, client.loaded_models(strict=True, timeout=30)
+            listed = client.loaded_models(strict=True, timeout=30)
         except OllamaUnreachableError:
             return host, None
+        return host, [{**m, "reload": client.loads_again(m)} for m in listed]
 
     def load(self, model: str) -> None:
         key = model_key(model)
@@ -169,6 +165,7 @@ class ModelMemory:
         error = ""
         try:
             if self._make_room is not None:
+                op["waits_for"] = "room"
                 self._make_room()
             self._bring_in(op)
             if not op["call"].ended:
@@ -186,6 +183,7 @@ class ModelMemory:
             if current is op:
                 if error:
                     op.update(state="error", error=error, since=time.monotonic(), waits_for="")
+                    op["asked"] = None
                 else:
                     del self._ops[key]
                 return
@@ -202,6 +200,8 @@ class ModelMemory:
         for again in (False, True):
             if op["call"].ended:
                 return
+            op.update(waits_for="", file_size=self._size_on_disk(op["model"]))
+            op["asked"] = time.monotonic()
             try:
                 self._client().load(op["model"], op["call"])
                 return
@@ -220,10 +220,18 @@ class ModelMemory:
                             "again, and restart Ollama if it keeps happening."
                         ) from exc
                     continue
-                op["waits_for"] = "engine"
+                op.update(waits_for="engine", asked=None)
                 if again or not self._start_ollama():
                     raise
-                op["waits_for"] = ""
+
+    def _size_on_disk(self, model: str) -> int:
+        """How much there is to load; 0 when Ollama doesn't say."""
+        try:
+            files = self._client().list_models_detailed()
+        except (OllamaError, RuntimeError, OSError):
+            return 0
+        same = [m for m in files if model_key(str(m.get("name"))) == model_key(model)]
+        return int(same[0].get("size") or 0) if same else 0
 
     def unload(self, model: str) -> None:
         """Free *model*, or stop loading it. Raises OllamaError when Ollama refused at once."""
@@ -340,6 +348,7 @@ class ModelMemory:
             slow = late or answer.error is not None
             rows = {key: _loaded_row(m) for key, m in self._listed(answer).items()}
             now = time.monotonic()
+            loading = [op["asked"] for op in self._ops.values() if op.get("asked")]
             for key, op in list(self._ops.items()):
                 age = now - op["since"]
                 if op["state"] == "error" and (
@@ -355,8 +364,11 @@ class ModelMemory:
                     state=op["state"],
                     since=round(age),
                     waits_for=op.get("waits_for", ""),
+                    file_size=op.get("file_size", 0),
                     error=op.get("error", ""),
                 )
+                if op.get("asked") and op["asked"] > min(loading):
+                    row["waits_for"] = "load"  # Ollama brings in one model at a time
                 if op["state"] == "unloading" and inside:
                     # It is all Ollama waits for too, when another program uses the model.
                     if age > 3 or self._answering(op["model"]):
@@ -385,9 +397,12 @@ def blank_row(name: str) -> dict:
         "name": name,
         "state": "loaded",
         "since": None,  # how many seconds that has been so; None for a model that is simply there
-        # What an in-between state is held up by: "reply", the answer being written, or
-        # "engine", the program that runs the model starting.
+        # What an in-between state is held up by: "reply", the answer being written; "room", the
+        # other engine freeing memory; "engine", the program that runs the model starting; or
+        # "load", another model being loaded first.
         "waits_for": "",
+        "file_size": 0,  # on disk, known while it is loading
+        "reload": False,  # loaded with other memory settings than the next message asks for
         "size": 0,
         "vram": 0,
         "cpu_percent": 0,
@@ -406,4 +421,5 @@ def _loaded_row(m: dict) -> dict:
         "cpu_percent": round(max(0, size - vram) / size * 100) if size else 0,
         "context": int(m.get("context_length") or 0),
         "expires_in": _expires_in(m.get("expires_at")),
+        "reload": bool(m.get("reload")),
     }
