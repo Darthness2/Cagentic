@@ -17,6 +17,7 @@ The trades made here:
 from __future__ import annotations
 
 import contextlib
+import os
 import signal
 import threading
 import time
@@ -243,6 +244,17 @@ def close() -> None:
     ours, _engines = _engines, None
     if ours is not None:
         ours.close()
+
+
+def move_ollama(cfg: dict, typed: str) -> str:
+    """Look for Ollama at another address from now on. Raises ValueError for what can't be one."""
+    from .gateway import ollama_address
+
+    host = cfg["host"] = ollama_address(typed)
+    if os.environ.get("OLLAMA_HOST"):
+        # Asked before the settings, so the next `/model` went back to the old address.
+        os.environ["OLLAMA_HOST"] = host
+    return host
 
 
 def offer_download(name: str, cfg: dict) -> bool:

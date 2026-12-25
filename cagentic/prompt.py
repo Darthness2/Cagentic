@@ -92,7 +92,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         [
             ("/model", "[name]", "show or switch model"),
             ("/models", "", "list available models"),
-            ("/host", "[url]", "show or change the Ollama host"),
+            ("/host", "[address]", "show or change where Ollama runs"),
             ("/stream", "[on|off]", "toggle live token streaming"),
             ("/config", "", "show current config (tokens redacted)"),
             ("/set", "<key> <value>", "set a config value"),

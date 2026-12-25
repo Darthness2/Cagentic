@@ -41,10 +41,13 @@ from . import (
     reminders as _reminders,
 )
 from .agent import Agent
-from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon, _normalize_host
+from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon
 from .prompt import ALL_COMMANDS, Prompt
 from .providers import (
     build_client as _build_client,
+)
+from .providers import (
+    ollama_host as _ollama_host,
 )
 from .providers import (
     parse_model as _parse_model_provider,
@@ -79,24 +82,21 @@ def _model_value(ctx: click.Context, param: click.Parameter, value: str | None) 
     return value
 
 
+# What the person's environment says, which `--host` and `/host` overrule for one run.
+_OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "")
+_NOT_AN_ADDRESS = "That address can't be used. It should look like http://localhost:11434"
+
+
 def _host_value(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
     value = _nonempty(ctx, param, value)
     if value is None:
         return None
-    try:
-        from urllib.parse import urlparse
+    from .gateway import ollama_address
 
-        normalized = _normalize_host(value)
-        parsed = urlparse(normalized)
-        _ = parsed.port
-    except ValueError as exc:
-        raise click.BadParameter(f"must be a valid HTTP(S) host: {exc}", param=param) from None
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or any(char.isspace() for char in normalized)
-    ):
-        raise click.BadParameter("must be a valid HTTP(S) host", param=param)
+    try:
+        ollama_address(value)
+    except ValueError:
+        raise click.BadParameter(_NOT_AN_ADDRESS, param=param) from None
     return value
 
 
@@ -851,6 +851,18 @@ def repl(
             print()
         return None
 
+    def _say_what_is_there() -> None:
+        """Whether Ollama answers at its new address, and has the model that is in use."""
+        models, trouble = model_choice.local(cfg)
+        spec = _active_spec()
+        if trouble:
+            ui.warn(str(trouble))
+        elif _parse_model_provider(spec)[0] == "ollama" and not any(
+            model_choice.same(m.spec, spec) for m in models
+        ):
+            ui.warn(f"{terminal_models.display_name(spec)}, the current model, isn't there.")
+            ui.meta("/models shows what is")
+
     def _persist_config(*keys: str) -> bool:
         if agent.state.dry_run:
             ui.warn("dry run: configuration was not saved")
@@ -1049,7 +1061,7 @@ def repl(
                 "delete": "/delete <id|number>",
                 "diff": "/diff [N]",
                 "effort": "/effort [low|medium|high]",
-                "host": "/host [url]",
+                "host": "/host [address]",
                 "logout": "/logout github|openai|anthropic",
                 "plan": "/plan [on|off]",
                 "resume": "/resume [id|number]",
@@ -1800,35 +1812,28 @@ def repl(
                     ui.meta("switch with /model <number or name>")
                 continue
             if cmd == "host":
-                # Only the Ollama client has a host; the cloud clients don't,
-                # so reading/setting .host on them raised AttributeError (bare
-                # /host) or silently set a dead attribute.
-                if not isinstance(agent.client, OllamaClient):
-                    ui.warn(
-                        f"/host applies to Ollama only — currently on "
-                        f"{_client_provider(agent.client)}. "
-                        f"Switch back with /model <ollama-model> first."
-                    )
-                elif not arg1:
-                    ui.info(f"current host: {agent.client.host}")
-                else:
-                    # The client's host setter normalizes (adds scheme/port,
-                    # rewrites bind-all 0.0.0.0 to a routable loopback).
-                    try:
-                        agent.client.host = arg1
-                    except (TypeError, ValueError) as exc:
-                        ui.error(f"invalid Ollama host: {exc}")
-                        continue
-                    cfg["host"] = agent.client.host
-                    if not _persist_config("host"):
-                        continue
-                    if "0.0.0.0" in arg1 or arg1.strip() in ("::", "[::]", "0"):
-                        ui.info(
-                            f"{arg1!r} is a bind-all address — "
-                            f"using {agent.client.host} (a client can't dial 0.0.0.0)."
-                        )
-                    else:
-                        ui.info(f"host set to {agent.client.host}")
+                if not arg1:
+                    ui.info(f"Ollama's address is {_ollama_host(cfg)}")
+                    if _OLLAMA_HOST and _OLLAMA_HOST == os.environ.get("OLLAMA_HOST"):
+                        ui.meta("it comes from OLLAMA_HOST, not from your settings")
+                    continue
+                try:
+                    host = terminal_models.move_ollama(cfg, arg1)
+                except ValueError:
+                    ui.warn(_NOT_AN_ADDRESS)
+                    continue
+                # Also with a cloud model in use: a wrong address is what keeps somebody there.
+                if isinstance(agent.client, OllamaClient):
+                    agent.client.host = host
+                shown_models = None
+                saved = _persist_config("host")
+                ui.info(f"Ollama's address is {host} now" + (", and saved" if saved else ""))
+                if saved and _OLLAMA_HOST:
+                    ui.meta("OLLAMA_HOST is set, too, and counts again at the next start")
+                try:
+                    _say_what_is_there()
+                except KeyboardInterrupt:
+                    print()
                 continue
             if cmd == "config":
                 import json as _json
@@ -2740,20 +2745,10 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         model_raw, provider = None, "ollama"
         client = _build_client(cfg, provider)
 
-    # Normalize the Ollama host so /config shows the routable address. The app leaves it as it is
-    # saved: Settings has to show what there is to correct.
+    # /config shows the address as it is used. The app leaves it as it is saved: Settings has to
+    # show what there is to correct.
     if isinstance(client, OllamaClient) and not desktop_mode:
-        raw_host = (
-            args.host or os.environ.get("OLLAMA_HOST") or cfg.get("host", "http://localhost:11434")
-        )
-        if not isinstance(raw_host, str):
-            raw_host = client.host
         config.set_for_this_run(cfg, "host", client.host)
-        if "0.0.0.0" in raw_host or raw_host.strip() in ("::", "[::]", "0"):
-            ui.info(
-                f"Ollama host {raw_host!r} is a bind-all address — "
-                f"connecting to {client.host} instead."
-            )
 
     # The app opens without a model, too: the first one is chosen in there.
     model = model_raw or ""

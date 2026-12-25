@@ -296,6 +296,46 @@ def test_a_start_does_not_ask_for_the_models_twice(ollama, monkeypatch, capsys, 
     assert capsys.readouterr().out.split() == ["gpt-6-preview"]
 
 
+# -- where Ollama is -------------------------------------------------------------------------
+
+
+def test_a_new_address_counts_though_a_variable_names_another(chat, ollama, monkeypatch) -> None:
+    """`/host` said "host set to …", and the next `/model` asked the old address again: the
+    variable is read before the settings."""
+    monkeypatch.setenv("OLLAMA_HOST", "http://10.0.0.1:11434")
+    monkeypatch.setattr(cli, "_OLLAMA_HOST", "http://10.0.0.1:11434")
+    ollama.models = [tag("qwen3:8b")]
+    said, agent = chat("/host", "/host 10.0.0.2", "/model qwen3")
+    assert "http://10.0.0.1:11434 · it comes from OLLAMA_HOST" in said
+    assert "OLLAMA_HOST is set, too, and counts again at the next start" in said
+    assert agent.client.host == config.load()["host"] == "http://10.0.0.2:11434"
+
+
+def test_a_wrong_address_can_be_corrected_from_a_cloud_model(chat, ollama) -> None:
+    """ "/host applies to Ollama only — currently on openai. Switch back with /model
+    <ollama-model> first." With a wrong address there was no Ollama model to switch to."""
+    ollama.models = [tag("qwen3:8b")]
+    said, _ = chat("/host http://10.0.0.2:11434/api/tags", model="openai:gpt-5.6")
+    assert "Ollama's address is http://10.0.0.2:11434 now, and saved" in said
+    assert config.load()["host"] == "http://10.0.0.2:11434"
+
+
+def test_what_a_new_address_has_is_said_at_once(chat, ollama) -> None:
+    ollama.models = [tag("llama3.2:3b")]
+    said, _ = chat("/host 10.0.0.2")
+    assert "qwen3:8b, the current model, isn't there. · /models shows what is" in said
+    ollama.down = OllamaUnreachableError("connection refused")
+    said, _ = chat("/host 10.0.0.3")
+    assert "Ollama can't be reached at http://10.0.0.3:11434." in said
+
+
+@pytest.mark.parametrize("typed", ["localhost:not-a-port", "localhost:99999", "ftp://x"])
+def test_what_cannot_be_an_address_is_not_taken(chat, ollama, typed) -> None:
+    said, _ = chat(f"/host {typed}")
+    assert "That address can't be used. It should look like http://localhost:11434" in said
+    assert config.load()["host"] == "http://localhost:11434"
+
+
 # -- the first question ------------------------------------------------------------------------
 
 
