@@ -138,7 +138,10 @@ def gateway(engine, monkeypatch, tmp_path):
     )
     monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_k: [])
     agent = Agent(OllamaClient(), "qwen3:8b", tmp_path, stream=True)
-    return Gateway(agent, {}, port=0)
+    served = Gateway(agent, {}, port=0)
+    yield served
+    for pulls in (served.pulls, served.big_pulls):  # one clearing up would do so in the next test
+        pulls.stop(5)
 
 
 def until(check, seconds=5.0):
