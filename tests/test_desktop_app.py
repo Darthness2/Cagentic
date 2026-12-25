@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import cli, config, desktop
+from cagentic import cli, config, desktop, hardware
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -56,15 +56,64 @@ def make_app(tmp_path) -> tuple[desktop.DesktopApp, FakeWindow]:
     return app, window
 
 
+def listed(*names: str, **facts) -> list[dict]:
+    """Models as Ollama's `/api/tags` lists them."""
+    return [{"name": name, **facts} for name in names]
+
+
+def ollama_lists(monkeypatch, models: list[dict]) -> None:
+    monkeypatch.setattr(
+        "cagentic.ollama_client.OllamaClient.list_models_detailed", lambda self: models
+    )
+
+
 # ---------------------------------------------------------------- choosing a model ----------
 
 
 def test_an_installed_chat_model_is_preferred_over_an_embedding_model():
-    names = ["nomic-embed-text:latest", "phi3:mini", "llama3.2:latest", "qwen3:8b"]
-    assert desktop.pick_installed_model(names) == "qwen3:8b"
-    assert desktop.pick_installed_model(["nomic-embed-text:latest"]) is None
-    assert desktop.pick_installed_model(["phi3:mini"]) == "phi3:mini"
-    assert desktop.pick_installed_model(["hf.co/someone/Qwen3-GGUF:Q4_K_M"]) is not None
+    models = listed("nomic-embed-text:latest", "phi3:mini", "llama3.2:latest", "qwen3:8b")
+    assert desktop.pick_installed_model(models) == "qwen3:8b"
+    assert desktop.pick_installed_model(listed("nomic-embed-text:latest")) is None
+    assert desktop.pick_installed_model(listed("phi3:mini")) == "phi3:mini"
+    assert desktop.pick_installed_model(listed("hf.co/someone/Qwen3-GGUF:Q4_K_M")) is not None
+
+
+def test_an_embedding_model_is_never_chosen_whatever_its_name():
+    # What Ollama 0.40 says about these two. Neither name has "embed" in it, so the app opened
+    # on one of them, beside a model that could have answered.
+    embedding = listed(
+        "bge-m3:latest",
+        "all-minilm:latest",
+        capabilities=["embedding"],
+        details={"family": "nomic-bert"},
+    )
+    chat = listed("hf.co/unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M", capabilities=["completion"])
+    assert desktop.pick_installed_model(embedding + chat) == chat[0]["name"]
+    assert desktop.pick_installed_model(embedding) is None
+
+
+def test_a_cloud_model_in_ollamas_list_is_never_chosen_unasked():
+    cloud = listed("gpt-oss:120b-cloud", remote_host="https://ollama.com", capabilities=["tools"])
+    assert desktop.pick_installed_model(cloud) is None
+    assert desktop.pick_installed_model(cloud + listed("phi3:mini")) == "phi3:mini"
+
+
+def test_the_choice_skips_what_cannot_run_and_prefers_what_can_act(monkeypatch):
+    GB = 1024**3
+    monkeypatch.setattr("cagentic.hardware.detect", lambda: hardware.Hardware(ram=16 * GB))
+    broken = listed("qwen3:4b", size=2 * GB, capabilities=["completion", "tools"])
+    too_big = listed("qwen3:235b", size=142 * GB, capabilities=["completion", "tools"])
+    no_tools = listed("gemma3:4b", size=3 * GB, capabilities=["completion", "vision"])
+    good = listed("mistral:7b", size=4 * GB, capabilities=["completion", "tools"])
+
+    def problem(model: dict) -> str:
+        return "this Ollama is too old for it" if model["name"] == "qwen3:4b" else ""
+
+    pick = desktop.pick_installed_model
+    assert pick(broken + too_big + no_tools + good, problem) == "mistral:7b"
+    assert pick(broken + too_big + no_tools, problem) == "gemma3:4b"
+    assert pick(broken + too_big, problem) == "qwen3:235b", "better than no model at all"
+    assert pick(broken, problem) is None
 
 
 def test_a_small_machine_is_offered_the_small_model_first():
@@ -74,16 +123,14 @@ def test_a_small_machine_is_offered_the_small_model_first():
 
 
 def test_first_run_with_models_installed_saves_one_and_starts(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        "cagentic.ollama_client.OllamaClient.list_models", lambda self: ["llama3.2:latest"]
-    )
+    ollama_lists(monkeypatch, listed("llama3.2:latest"))
     app, window = make_app(tmp_path)
     assert app._prepare() == "llama3.2:latest"
     assert config.load()["model"] == "llama3.2:latest", "the CLI should find the same model"
 
 
 def test_first_run_without_models_offers_the_starters(tmp_path, monkeypatch):
-    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", lambda self: [])
+    ollama_lists(monkeypatch, [])
     app, window = make_app(tmp_path)
     assert app._prepare() is None
     assert window.splash_views()[-1] == "models"
@@ -93,7 +140,7 @@ def test_a_cloud_model_needs_no_ollama(tmp_path, monkeypatch):
     def unreachable(self):
         raise AssertionError("a cloud model must not wait on Ollama")
 
-    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", unreachable)
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", unreachable)
     cfg = config.load()
     cfg["model"] = "anthropic:claude-sonnet-5-5"
     config.save(cfg)
@@ -107,7 +154,7 @@ def test_missing_ollama_shows_the_install_screen(tmp_path, monkeypatch):
     def down(self):
         raise OllamaError("connection refused")
 
-    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", down)
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", down)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr(desktop.DesktopApp, "_watch_for_ollama", lambda self, client: None)
     app, window = make_app(tmp_path)
@@ -124,13 +171,13 @@ def test_an_installed_but_idle_ollama_is_started(tmp_path, monkeypatch):
         calls["n"] += 1
         if calls["started"] is None:
             raise OllamaError("connection refused")
-        return ["llama3.2:latest"]
+        return listed("llama3.2:latest")
 
     def start(command):
         calls["started"] = command
         return True
 
-    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models", comes_up)
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", comes_up)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
     monkeypatch.setattr(desktop, "start_ollama", start)
     monkeypatch.setattr(desktop.time, "sleep", lambda s: None)
