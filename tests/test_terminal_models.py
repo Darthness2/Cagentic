@@ -508,6 +508,8 @@ class Registry:
 
     def __init__(self, ollama: Ollama) -> None:
         self.steps: list = [(1 * GB, 5 * GB), (5 * GB, 5 * GB)]
+        self.row: dict = {}  # what Ollama's list says of the model, beside the usual
+        self.problem: str | None = None  # why it can't be loaded
         self._ollama = ollama
 
     def pull_stream(self, name: str):
@@ -521,7 +523,7 @@ class Registry:
                 "completed": step[0],
                 "total": step[1],
             }
-        self._ollama.models.append(tag(name))
+        self._ollama.models.append(tag(name, **self.row))
         yield {"status": "success"}
 
     def list_models_detailed(self) -> list[dict]:
@@ -535,7 +537,9 @@ def registry(ollama, monkeypatch):
     monkeypatch.setattr(
         model_hub,
         "ollama_downloads",
-        lambda _client, **_kw: model_hub.PullManager(lambda: fake, retry_delays=(0.05,)),
+        lambda _client, **_kw: model_hub.PullManager(
+            lambda: fake, retry_delays=(0.05,), load_check=lambda *_a: fake.problem
+        ),
     )
     monkeypatch.setattr(terminal_models._Line, "EVERY", 0.001)
     yield fake
@@ -682,7 +686,7 @@ def test_pull_finds_out_what_a_name_means(
         "unsloth/Qwen3-8B-GGUF", ("Q2_K", 3), ("Q4_K_M", 5), ("Q8_0", 9)
     )
     asked = answers("y")
-    said, _ = chat(f"/pull {typed}")
+    said, _ = chat(f"/pull {typed}", model="llama3.2:3b")
     assert [label for label, _default in asked] == ([question] if question else [])
     assert ollama.models[-1]["name"] == model
     assert "is ready" in said and "switches to it" in said
@@ -768,8 +772,11 @@ def test_an_embedding_model_is_not_offered(chat, ollama, row) -> None:
     assert config.load()["model"] == "qwen3:8b"
 
 
-def test_a_model_this_ollama_cannot_run_is_not_offered(chat, ollama, monkeypatch) -> None:
-    ollama.models = [tag("hf.co/nvidia/Dory-GGUF:Q4_K_M", digest="dory"), tag(QWEN)]
+@pytest.mark.parametrize("name", ["hf.co/nvidia/Dory-GGUF:Q4_K_M", "dory9:7b"])
+def test_a_model_this_ollama_cannot_run_is_not_offered(chat, ollama, monkeypatch, name) -> None:
+    """One from Ollama's own library was: only those from Hugging Face were looked up, though its
+    download had just ended in "it can't be used"."""
+    ollama.models = [tag(name, digest="dory"), tag(QWEN)]
     monkeypatch.setattr(
         ollama_support,
         "installed_problem",
@@ -780,6 +787,66 @@ def test_a_model_this_ollama_cannot_run_is_not_offered(chat, ollama, monkeypatch
     assert "● 1 Qwen3-0.6B" in said
     assert said.count(CANT_RUN) == 2
     assert agent.model == QWEN
+
+
+@pytest.mark.parametrize(
+    ("name", "question"),
+    [
+        ("nomic-embed-text", "Download it anyway?"),
+        ("mxbai-embed-large", None),  # not among those the app knows, so it is found out after
+    ],
+)
+def test_a_downloaded_model_that_cannot_chat_is_not_one_to_switch_to(
+    chat, ollama, registry, answers, name, question
+) -> None:
+    """ "nomic-embed-text is ready. /model nomic-embed-text switches to it", which it refuses."""
+    registry.row = {"capabilities": ["embedding"]}
+    asked = answers("y")
+    said, _ = chat(f"/pull {name}")
+    assert [label for label, _default in asked] == ([question] if question else [])
+    assert ollama.models[-1]["name"] == name
+    assert said.count("only makes embeddings") == 1
+    assert "switches to it" not in said
+
+
+def test_a_model_that_cannot_chat_is_not_downloaded_for_a_chat(
+    chat, ollama, registry, answers
+) -> None:
+    ollama.models = [tag("llama3.2:3b")]
+    asked = answers("y")
+    said, agent = chat("/model nomic-embed-text", model="llama3.2:3b")
+    assert "only makes embeddings" in said
+    assert asked == []
+    assert agent.model == "llama3.2:3b"
+    assert len(ollama.models) == 1
+
+
+def test_a_first_model_that_cannot_chat_leads_back_to_the_question(
+    ollama, registry, answers, capsys
+) -> None:
+    """The program ended with "mxbai-embed-large can't be used here", downloaded and all."""
+    registry.row = {"capabilities": ["embedding"]}
+    ollama.models = [tag("llama3.2:3b"), tag("qwen3:8b")]
+    answers("mxbai-embed-large:latest", "y", "llama")
+    assert model_choice.prepare({}, ask=True) == ("llama3.2:3b", True)
+    assert "only makes embeddings" in " ".join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize("answer", ["", "n"])
+def test_a_download_that_turns_out_useless_can_go_again(
+    chat, ollama, registry, answers, monkeypatch, answer
+) -> None:
+    """The app offers Delete there. The terminal left 36 GB behind and had no way to remove them."""
+    gone = []
+    monkeypatch.setattr(OllamaClient, "delete_model", lambda _self, name: gone.append(name))
+    registry.problem = CANT_RUN
+    asked = answers(answer)
+    said, _ = chat("/pull qwen3:8b")
+    assert f"qwen3:8b is here, but it can't be used. {CANT_RUN}" in said
+    assert asked == [("Delete it?", "Y/n")]
+    assert gone == ([] if answer else ["qwen3:8b"])
+    assert ("Deleted qwen3:8b." in said) is not bool(answer)
+    assert "switches to it" not in said
 
 
 def test_a_short_name_skips_what_cannot_chat(ollama) -> None:

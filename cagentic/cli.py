@@ -1828,8 +1828,8 @@ def repl(
                 except (EOFError, KeyboardInterrupt):
                     print()
                     continue
-                if fetched:
-                    ui.meta(f"/model {terminal_models.display_name(fetched)} switches to it")
+                if fetched and not model_choice.same(fetched.spec, _active_spec()):
+                    ui.meta(f"/model {fetched.name} switches to it")
                 continue
             if cmd == "host":
                 if not arg1:

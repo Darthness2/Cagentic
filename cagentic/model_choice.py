@@ -51,7 +51,7 @@ from .providers import (
     on_this_computer,
     parse_model,
 )
-from .terminal_models import display_name, size_text
+from .terminal_models import EMBEDS, display_name, size_text
 
 _LIST = "/models shows what there is"
 LOCAL = "On this computer"
@@ -227,14 +227,7 @@ def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
         details: dict = raw if isinstance(raw, dict) else {}
         name, size = str(row["name"]), int(row.get("size") or 0)
         family, away = str(details.get("family") or ""), bool(row.get("remote_host"))
-        if not can_chat(row):
-            cant = "It only makes embeddings, which are for searching, so it can't chat."
-        elif name.startswith(("hf.co/", "huggingface.co/")):
-            # Ollama's own library only has what Ollama runs, so that isn't asked.
-            digest = str(row.get("digest") or "")
-            cant = ollama_support.installed_problem(client, name, family, digest)
-        else:
-            cant = ""
+        cant = ollama_support.listed_problem(client, row) if can_chat(row) else EMBEDS
         models.append(
             _model(
                 name,
@@ -528,17 +521,17 @@ def _found(words: str, cfg: dict) -> list[Model]:
     return found
 
 
-def pull(typed: str, cfg: dict) -> str:
+def pull(typed: str, cfg: dict) -> Model | None:
     """Download what *typed* means. Without a name it is one of the models that suit this computer,
     and with words that are no name one of those they fit.
 
-    Answers the name it can be used by, or "". Ctrl+C and Ctrl+D go through to the caller.
+    Answers the model when it can be used now. Ctrl+C and Ctrl+D go through to the caller.
     """
     if not typed or " " in clean_model_name(typed):
         offers = _found(typed, cfg) if typed else _suggested(cfg)
         if not offers:
             ui.warn(f"Nothing was found for {typed}." if typed else "There is nothing to suggest.")
-            return ""
+            return None
         print()
         ui.heading("Download a model")
         shown = show(offers)
@@ -551,8 +544,15 @@ def pull(typed: str, cfg: dict) -> str:
                 typed = _row(number, shown)
             except Unusable as exc:
                 ui.warn(str(exc))
-                return ""
-    return terminal_models.engines(cfg).fetch(typed, ask=False) if typed else ""
+                return None
+    fetched = typed and terminal_models.engines(cfg).fetch(typed, ask=False)
+    if not fetched:
+        return None
+    try:
+        return resolve(fetched, cfg, exact=True, wake=False)
+    except Unusable as exc:  # what a model is for is only known for sure once it is here
+        ui.warn(str(exc))
+        return None
 
 
 def choose(
@@ -626,7 +626,10 @@ def choose(
         # Asked for a download, a name is an answer. Asked for a model, it may be a slip.
         fetched = missing and terminal_models.engines(cfg).fetch(missing, ask=not offers)
         if fetched:
-            return resolve(fetched, cfg)
+            try:
+                return resolve(fetched, cfg)
+            except Unusable as exc:
+                ui.warn(str(exc))
 
 
 def project_model(workspace: Path) -> str:

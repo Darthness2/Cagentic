@@ -39,7 +39,10 @@ from . import (
     ui,
 )
 from .fmt import fmt_bytes
+from .ollama_client import OllamaError
 from .providers import build_client, list_all_models, ollama_host, on_this_computer
+
+EMBEDS = "It only makes embeddings, which are for searching, so it can't chat."
 
 
 def display_name(spec: str, others: Iterable[str] | None = None) -> str:
@@ -177,6 +180,7 @@ class Offer:
     fit: str = ""  # as `hardware.verdict` has it, "" where nothing is known
     why: str = ""  # the sentence to that
     chosen: str = ""  # why this size, when the name left that open
+    cant: str = ""  # why nobody can chat with it
     here: bool = False  # on this computer already, so this only looks for a newer version
 
     def __str__(self) -> str:
@@ -266,11 +270,15 @@ class Engines:
         except ValueError as exc:
             ui.warn(str(exc))
             return ""
-        return offer.model if self._agreed(offer, ask) and self.download(offer.model) else ""
+        ready = self._agreed(offer, ask) and self.download(offer.model)
+        return offer.model if ready and not offer.cant else ""
 
     def _agreed(self, offer: Offer, ask: bool) -> bool:
         if offer.here:
             return True
+        if offer.cant:
+            ui.warn(f"{display_name(offer.model, ())} can't be used here. {offer.cant}")
+            return not ask and _yes("Download it anyway?")
         if local_models.is_big(offer.model) and magnitude.executable() is None:
             ui.info(
                 "This model is too big to run the usual way, so it needs one more free program: "
@@ -317,7 +325,9 @@ class Engines:
                 chosen = (
                     f"{family} comes in {others + 1} sizes, and this one suits this computer best"
                 )
-        return Offer(name, row["about"][size], row["fits"][size], row["fit_notes"][size], chosen)
+        cant = EMBEDS if "embedding" in row["caps"] else ""
+        fit, why = row["fits"][size], row["fit_notes"][size]
+        return Offer(name, row["about"][size], fit, why, chosen, cant)
 
     def _on_the_hub(self, name: str, repo: str, tag: str, have: set[str]) -> Offer:
         """The file of a repository that *tag* names, or the one that suits this computer best, by
@@ -384,7 +394,11 @@ class Engines:
                 self._watch(model, line)
         except KeyboardInterrupt:
             self._stop(model)
-        return self._say_how_it_ended(self._row(model) or row)
+        row = self._row(model) or row
+        self._say_how_it_ended(row)
+        if row["state"] == "done" and row["warning"]:
+            self._offer_to_delete(row)
+        return bool(row["usable"])
 
     def _watch(self, model: str, line: _Line) -> None:
         told: set[str] = set()
@@ -412,7 +426,25 @@ class Engines:
                 while not pulls.over(model) and time.monotonic() < end:
                     time.sleep(0.05)
 
-    def _say_how_it_ended(self, row: dict) -> bool:
+    def _offer_to_delete(self, row: dict) -> None:
+        """A model that turned out to be no use takes up its gigabytes all the same."""
+        model = row["model"]
+        if not _yes("Delete it?", enter=not row["status"].startswith("Already")):
+            return
+        try:
+            with ui.Spinner("deleting"):
+                if local_models.is_big(model):
+                    magnitude.engine.delete(local_models.bare(model))
+                else:
+                    # Windows won't remove a file that a loaded model still has open.
+                    self.memory.free(model)
+                    self._ollama().delete_model(model)
+        except (OllamaError, RuntimeError) as exc:
+            ui.error(str(exc))
+        else:
+            ui.info(f"Deleted {display_name(model)}.")
+
+    def _say_how_it_ended(self, row: dict) -> None:
         name = display_name(row["model"])
         if row["state"] == "cancelled":
             how, _, rest = row["status"].partition(". ")
@@ -425,7 +457,6 @@ class Engines:
             ui.info(f"{name} is already on this computer.")
         else:
             ui.info(f"{name} is ready.")
-        return bool(row["usable"])
 
     def close(self) -> None:
         """This run is over: what is still on its way is stopped, and removed."""
