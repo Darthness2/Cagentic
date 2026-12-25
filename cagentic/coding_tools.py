@@ -740,6 +740,8 @@ def t_agent_call(args: dict, ctx: ToolContext) -> str:
         title=args.get("title", "subagent"),
         tool_groups=groups,
         on_event=_watch,
+        # It ran on to its own end after Stop, and the chat took no message until then.
+        stop_asked=getattr(engine, "stopping", None),
     )
     parts = [f"[sub-agent answer]\n{answer}"]
     if trace:

@@ -2520,7 +2520,9 @@ function handle(ev){
     live.raw+=d.text||'';
     live.tokensOut+=Math.round((d.text||'').length/4);
     scheduleLiveBody();
-  } else if(k==='assistant'){
+  } else if(k==='assistant'||k==='narration'){
+    // `narration` is what a model says before it uses a tool when replies aren't streamed. It was
+    // left out here, and there after a reload.
     const txt=(d.text||'');
     if(!live.body&&stripHud(txt)){ensureLiveBody();live.body.innerHTML=md(stripHud(txt));live.raw=txt;live.row.classList.remove('tool-only');}
     // Nothing left of it: the text was a tool call the model wrote out.

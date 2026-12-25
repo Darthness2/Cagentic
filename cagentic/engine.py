@@ -1155,6 +1155,11 @@ def _call_is_concurrent_safe(call, messages: list | None = None) -> bool:
     return False
 
 
+# Reading changes nothing, so a stopped turn doesn't wait for it: a web page that never answers
+# held up the next message for half a minute. Everything else is let finish.
+_CAN_BE_LEFT = (CONCURRENT_SAFE | FETCH_TOOLS) - {"agent_call"}
+
+
 class StreamingToolExecutor:
     def __init__(
         self,
@@ -1296,10 +1301,18 @@ class StreamingToolExecutor:
             ask_user=self.ask_user,
         )
 
+        def run() -> Iterator[str]:
+            yield dispatch(name, args, ctx)
+
         spin_label = f"{name}  {summary[:60]}" if summary else name
         with ui.Spinner(spin_label):
             try:
-                result = dispatch(name, args, ctx)
+                if name in _CAN_BE_LEFT and isinstance(self.engine, QueryEngine):
+                    (result,) = self.engine._until_stopped(run())
+                else:
+                    (result,) = run()
+            except _Stopped:
+                raise
             except Exception as e:
                 result = f"ERROR: {type(e).__name__}: {e}"
 
@@ -1429,7 +1442,8 @@ class QueryEngine:
         self._stuck = False
         # What the loop guard has to say to the model once the step's results are in.
         self._steering: list[dict] = []
-        # A front end's own way to say "stop", asked while the model is silent.
+        # Another way to be told to stop, asked while the model is silent: Ctrl-C in the terminal,
+        # and for a sub-agent the turn that is waiting for it.
         self.stop_asked: Callable[[], bool] | None = None
         self._partial = _PartialReply()
         self._turn_open = False
@@ -1778,7 +1792,7 @@ class QueryEngine:
         )
         for call in _calls_of(message)[answered:]:
             self._record_unrun_call(
-                call["function"]["name"], role, "not run, because the reply was stopped first."
+                call["function"]["name"], role, "not finished, because the reply was stopped."
             )
 
     def _submit_message(
@@ -2105,7 +2119,10 @@ class QueryEngine:
                 # Also with nothing left to say: a call written as plain JSON was on screen.
                 yield Message("assistant", {"text": narration})
 
-            yield from self._execute_and_record(calls)
+            try:
+                yield from self._execute_and_record(calls)
+            except _Stopped:
+                return
 
             if self._stuck:
                 yield Message(
@@ -2119,7 +2136,7 @@ class QueryEngine:
                     },
                 )
                 return
-            if self._abort_turn:
+            if self.stopping():
                 return
 
         yield Message(
@@ -2252,6 +2269,10 @@ class QueryEngine:
             end=_reply_end(final.get("stop_reason"), final.get("truncated")),
         )
 
+    def stopping(self) -> bool:
+        """Whether this turn was asked to stop: by its own front end, or by whoever waits for it."""
+        return self._abort_turn or (self.stop_asked is not None and self.stop_asked())
+
     def _until_stopped(self, source: Iterator[Any]) -> Iterator[Any]:
         """What `source` yields, until the turn is asked to stop: then `_Stopped`.
 
@@ -2282,7 +2303,7 @@ class QueryEngine:
         reader.start()
         try:
             while True:
-                if self._abort_turn or (self.stop_asked is not None and self.stop_asked()):
+                if self.stopping():
                     raise _Stopped
                 try:
                     kind, value = pieces.get(timeout=0.1)
@@ -2563,7 +2584,7 @@ class QueryEngine:
                             ),
                         }
                     )
-            if self._abort_turn:
+            if self.stopping():
                 return
         # After the last result: a provider refuses a step whose results aren't together.
         self.messages.extend(self._steering)

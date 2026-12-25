@@ -103,6 +103,7 @@ def fork_subagent(
     role: str | None = None,
     tool_groups: set[str] | None = None,
     on_event: "Callable[[str, dict], None] | None" = None,
+    stop_asked: "Callable[[], bool] | None" = None,
 ) -> str:
     """Run a sub-agent and return its final answer.
 
@@ -113,6 +114,8 @@ def fork_subagent(
     `tool_groups` narrows what the child is offered; None inherits the parent's.
     `on_event` is called with (kind, data) for each of the child's events, so a
     caller can render what it is doing instead of waiting on a silent string.
+    `stop_asked` says when the caller's own turn was stopped. Only for one that is waited for: a
+    child in the background is meant to outlive the turn that started it.
     """
     from .engine import QueryEngine  # local import — avoids circular at module load
 
@@ -164,6 +167,7 @@ def fork_subagent(
     )
     # A helper's transcript is mostly what it read, not what the user said.
     sub.learning = False
+    sub.stop_asked = stop_asked
 
     if role and sub.messages and sub.messages[0].get("role") == "system":
         sub.messages[0]["content"] = sub.messages[0]["content"] + "\n\n=== ROLE ===\n" + role

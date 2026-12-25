@@ -129,7 +129,7 @@ def test_a_stop_between_two_tool_calls_does_not_run_the_second(make) -> None:
             engine._abort_turn = True  # what Stop does
     assert not (engine.state.workspace / "a").exists()
     results = [m["content"] for m in engine.messages if m["role"] == "tool"]
-    assert len(results) == 2 and results[1].startswith("ERROR: not run")
+    assert len(results) == 2 and results[1].startswith("ERROR: not finished")
     assert engine.messages[-1]["ending"]["how"] == "stopped"
 
 
@@ -143,6 +143,40 @@ def test_the_work_of_a_tool_is_kept_when_nobody_is_listening_any_more(make) -> N
             turn.close()
     results = [m["content"] for m in engine.messages if m["role"] == "tool"]
     assert len(results) == 1 and results[0].startswith("OK")
+
+
+def test_a_stop_does_not_wait_for_something_that_is_only_read(make, monkeypatch) -> None:
+    hangs = threading.Event()
+    monkeypatch.setattr(engine_module, "dispatch", lambda *_a: hangs.wait(20) and "late")
+    engine = make([("call", "list_dir", {"path": "."})], HI)
+    threading.Timer(0.2, lambda: setattr(engine, "_abort_turn", True)).start()
+    began = time.monotonic()
+    list(engine.submit_message("go"))
+    hangs.set()
+    assert time.monotonic() - began < 5
+    assert [m["role"] for m in engine.messages[-2:]] == ["tool", "assistant"]
+    assert engine.messages[-1]["ending"]["how"] == "stopped"
+
+
+def test_a_stop_reaches_the_sub_agent_it_waits_for(make) -> None:
+    from cagentic.coding_tools import t_agent_call
+    from cagentic.tools import ToolContext
+
+    parent = make()
+    slow = threading.Event()
+
+    class Slow:
+        def chat(self, **_kwargs):
+            slow.wait(20)
+            return {"role": "assistant", "content": "late"}
+
+    parent.client = Slow()
+    threading.Timer(0.2, lambda: setattr(parent, "_abort_turn", True)).start()
+    began = time.monotonic()
+    context = ToolContext(**parent.state.to_tool_ctx_kwargs(), state=parent.state, engine=parent)
+    t_agent_call({"prompt": "look around"}, context)
+    slow.set()
+    assert time.monotonic() - began < 5
 
 
 def test_a_stopped_plan_and_its_words_are_kept(make) -> None:
