@@ -990,7 +990,8 @@ def find(query: str = "", sort: str = "trending") -> dict:
 
     asks = _look_for(words, sort) if words else []
     if repo:
-        asks += [partial(_builds_of, repo), partial(_summary_of, repo)]
+        builds_of = partial(search_hf, "", "downloads", tag=_QUANTIZED_OF + repo)
+        asks += [builds_of, partial(_summary_of, repo)]
     answers: list[list[dict]] = [
         [] if isinstance(answer, HubError) else answer for answer in _side_by_side(*asks)
     ]

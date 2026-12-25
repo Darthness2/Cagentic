@@ -956,6 +956,18 @@ def test_a_search_goes_on_when_the_look_for_the_real_name_fails(monkeypatch):
     assert names == ["Mistral-5-Nano-95B-A7B-GGUF", "Mistral-5-Nano-Concise-GGUF"]
 
 
+@pytest.mark.parametrize("typed", ["qwen3 8b", "Qwen/Qwen3-8B", "hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M"])
+def test_a_search_without_internet_says_so(monkeypatch, typed):
+    # A full name had "No models found", as if it didn't exist.
+    def unreachable(path, params=None):
+        raise model_hub.HubError("Hugging Face could not be reached.")
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", unreachable)
+    with pytest.raises(model_hub.HubError, match="could not be reached"):
+        model_hub.find(typed)
+
+
 def test_a_model_that_is_no_gguf_brings_its_builds(monkeypatch):
     original = _found("Qwen/Qwen3-8B", purpose="text-generation")
     _hugging_face(monkeypatch, original, *SHELF)
