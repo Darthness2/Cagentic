@@ -1327,6 +1327,7 @@ class QueryEngine:
         self._request_tokens = 0
         self._refusals = 0
         self._warned_window = 0
+        self._said_in_part = False
 
     def turn_usage(self) -> dict:
         """Tokens spent by the CURRENT turn alone.
@@ -1546,6 +1547,7 @@ class QueryEngine:
         learned = self.messages[self.learner.mark - 1 : self.learner.mark]
         budget, limit = self._chat_budget()
         if new_turn:
+            self._said_in_part = False
             forget_small_window(self.messages, budget - estimate_tokens(self.messages[:1]))
         report = manage_context(
             self.messages,
@@ -1567,7 +1569,8 @@ class QueryEngine:
             yield Message(
                 "compact", {"turn": after, "before": report.before, "after": report.after}
             )
-        if report.request_cut:
+        if report.request_cut and not self._said_in_part:
+            self._said_in_part = True
             yield Message("warn", {"text": SENT_IN_PART})
 
     def condense(self) -> bool:

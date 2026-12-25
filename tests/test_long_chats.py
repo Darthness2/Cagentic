@@ -337,6 +337,45 @@ def test_a_refusal_for_length_is_answered_with_a_shorter_request(chat):
     assert engine.context_window() == 8192
 
 
+def test_ollama_is_asked_to_refuse_instead_of_cutting_in_silence(chat, monkeypatch):
+    # Its default is to read half a window of what is too long, and say nothing.
+    from cagentic import ollama_client
+
+    bodies = []
+
+    class Reply:
+        def __init__(self, status, body):
+            self.status_code, self.text = status, json.dumps(body)
+
+        def json(self):
+            return json.loads(self.text)
+
+    def post(url, json=None, **_kwargs):
+        if url.endswith("/api/show"):
+            return Reply(200, {})
+        bodies.append(json)
+        if len(bodies) == 1:
+            refusal = "request (12026 tokens) exceeds the available context size (8192 tokens)"
+            return Reply(400, {"error": refusal + ", try increasing it"})
+        return Reply(200, {"message": {"role": "assistant", "content": "Here you are."}})
+
+    monkeypatch.setattr(ollama_client.requests, "post", post)
+    engine = chat(ollama_client.OllamaClient("http://127.0.0.1:1"))
+    _long(engine)
+    events = ask(engine, "go on")
+    assert [e.kind for e in events][-1] == "done"
+    assert [body["truncate"] for body in bodies] == [False, False]
+    assert len(json.dumps(bodies[1])) < len(json.dumps(bodies[0]))
+
+
+def test_a_paste_that_needs_a_second_cut_is_announced_once(chat):
+    refusal = OllamaError("request (9000 tokens) exceeds the available context size (8192 tokens)")
+    engine = chat(Model(refusal, "Fine."))
+    events = ask(engine, "7 3 " * 30_000)
+    assert [e.data["text"] for e in events if e.kind == "warn"] == [SENT_IN_PART]
+    assert events[-1].kind == "done"
+
+
 def test_a_chat_that_never_fits_ends_in_one_plain_sentence(chat):
     refusal = "request (30000 tokens) exceeds the available context size (8192 tokens)"
     model = Model(*[OllamaError(refusal)] * 9)
