@@ -127,8 +127,10 @@ def _contain(p: Path, root: Path) -> Path:
     root_real = root.resolve()
     target_real = p.resolve()
     if not _is_within(target_real, root_real):
+        leads = "" if str(p) == str(target_real) else f" leads to {target_real}, which"
         raise PathEscapeError(
-            f"path escapes workspace: {p} resolves to {target_real}, which is outside {root_real}"
+            f"path escapes workspace: {p}{leads} is outside {root_real}, and only files in there "
+            "can be used. If the person means that file, set_workspace switches to its folder."
         )
     return target_real
 
@@ -1326,22 +1328,34 @@ def t_glob(args: dict, ctx: ToolContext) -> str:
     return "\n".join(shown) if shown else "(no matches)"
 
 
-def t_set_workspace(args: dict, ctx: ToolContext) -> str:
-    path = args["path"]
-    create = bool(args.get("create", False))
-    p = _resolve(path, ctx.root)
+def folder_to_open(args: dict, ctx: ToolContext) -> Path:
+    """The folder that set_workspace or push_workspace switches to. Raises ToolError."""
+    p = _resolve(args["path"], ctx.root)
     if ctx.workspace_boundary is not None:
         try:
             p = _contain(p, ctx.workspace_boundary)
-        except PathEscapeError as e:
-            return f"ERROR: pinned project boundary: {e}"
+        except PathEscapeError:
+            raise ToolError(
+                "pinned project boundary: this chat belongs to a project and stays in its folder, "
+                f"{ctx.workspace_boundary}. Tell the person: they can copy the file there, or ask "
+                "in a chat outside the project."
+            ) from None
+    if p.is_file():
+        p = p.parent  # the file that is wanted, where its folder is asked for
     if not p.exists():
-        if not create:
-            return f"ERROR: directory does not exist: {p}. Pass create=true to mkdir it."
+        if not args.get("create", False):
+            raise ToolError(f"directory does not exist: {p}. Pass create=true to mkdir it.")
         p.mkdir(parents=True, exist_ok=True)
     elif not p.is_dir():
-        return f"ERROR: not a directory: {p}"
-    ctx.root = p.resolve()
+        raise ToolError(f"not a directory: {p}")
+    return p.resolve()
+
+
+def t_set_workspace(args: dict, ctx: ToolContext) -> str:
+    try:
+        ctx.root = folder_to_open(args, ctx)
+    except ToolError as exc:
+        return f"ERROR: {exc}"
     return f"OK: workspace set to {ctx.root}"
 
 
@@ -3847,7 +3861,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a text file, or extract the text from a PDF or Word (.docx) document. Returns line-numbered content.",
+            "description": (
+                "Read a text, PDF or Word (.docx) file, with line numbers. start_line and "
+                "end_line read a part of a long one."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3863,7 +3880,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Create or overwrite a file with the given content. Asks for approval.",
+            "description": (
+                "Create a file or replace all of its text. Can't make .docx, .xlsx, .pdf "
+                "or pictures: write .html, .md or .csv. Asks for approval."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3878,7 +3898,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Replace an exact string in a file. old_string must be unique unless replace_all=true.",
+            "description": (
+                "Replace old_string by new_string in a file. Copy old_string exactly as "
+                "read_file shows it; it must be there once, or use replace_all."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3895,7 +3918,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "replace_lines",
-            "description": "Surgical line-range replacement (1-indexed, inclusive). Use when edit_file fails on string matching.",
+            "description": (
+                "Replace lines start_line to end_line of a file, both included, by "
+                "new_content. For when edit_file can't find the text."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3912,7 +3938,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_dir",
-            "description": "List entries in a directory (skips dotfiles).",
+            "description": "List the files and folders in one folder, with their sizes.",
             "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
         },
     },
@@ -3921,11 +3947,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "grep",
             "description": (
-                "Recursive regex search. Skips .git, node_modules and gitignored files. "
-                "context=N surrounds each hit with N lines either side (or before=/after= "
-                "separately); glob='*.py' restricts which files are searched; "
-                "mode='files_with_matches' lists just the filenames and mode='count' "
-                "the per-file totals, both far cheaper than reading every hit."
+                "Search inside files with a regex. glob='*.py' limits which files, "
+                "context=2 adds lines around, mode='files_with_matches' lists only names."
             ),
             "parameters": {
                 "type": "object",
@@ -3951,9 +3974,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "glob",
             "description": (
-                "File pattern matching; ** matches at any depth including the top "
-                "level. sort='mtime' returns most-recently-modified first, which is "
-                "what you want for 'what changed lately'."
+                "Find files by name: '**/*.pdf' looks in every folder, '*.pdf' only in "
+                "this one. sort='mtime' lists the last changed first."
             ),
             "parameters": {
                 "type": "object",
@@ -3970,7 +3992,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "set_workspace",
-            "description": "Change the workspace directory used to resolve relative paths.",
+            "description": (
+                "Switch to another folder. The file tools only reach what is inside the "
+                "current one."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

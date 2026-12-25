@@ -48,7 +48,7 @@ from .services.transcript import record as record_transcript
 from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import label_pair
-from .tools import ToolContext, all_tool_schemas, dispatch, tidy_arguments
+from .tools import TOOL_ALIASES, ToolContext, all_tool_schemas, dispatch, tidy_arguments
 
 _log = logging.getLogger(__name__)
 
@@ -449,7 +449,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Files
     (
         "files",
-        "- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): edit\n  any file on disk. Use absolute paths or set_workspace into the right dir.\n  read_file also pulls the text out of PDF and Word (.docx) documents — so\n  you can read résumés, contracts, letters, and reports directly. Just call\n  read_file on the .pdf / .docx path; don't ask the user to convert it.",
+        "- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): for the\n  files in the working folder. For one somewhere else, set_workspace to its\n  folder first. read_file also pulls the text out of PDF and Word (.docx) documents — so\n  you can read résumés, contracts, letters, and reports directly. Just call\n  read_file on the .pdf / .docx path; don't ask the user to convert it.",
     ),
     # Shell
     (
@@ -2149,7 +2149,9 @@ class QueryEngine:
                 result = d["result"]
                 role = d.get("role", "user")
 
-                if name == "set_workspace" and d.get("ok"):
+                # By any of its names: `cd` answered "workspace set" and nothing had changed.
+                tool = TOOL_ALIASES.get(name.lower(), name)
+                if d.get("ok") and tool in ("set_workspace", "push_workspace", "pop_workspace"):
                     new_root = Path(d.get("ctx_root") or self.state.workspace)
                     self.state.update(workspace=new_root)
                     self.refresh_system_prompt()

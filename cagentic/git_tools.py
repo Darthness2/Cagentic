@@ -410,11 +410,8 @@ GIT_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "git_diff",
             "description": (
-                "The actual line-by-line changes in the work tree. Unstaged by "
-                "default; pass staged=true for what is about to be committed, "
-                "stat=true for a summary instead of full text. Read this before "
-                "writing a commit message — describe what the diff does, not what "
-                "you intended."
+                "The changes, line by line: what is not staged yet, or staged=true for "
+                "what a commit would take. stat=true shows only how much per file."
             ),
             "parameters": {
                 "type": "object",
@@ -448,10 +445,8 @@ GIT_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "git_commit",
             "description": (
-                "Commit with `message`. Commits what is already staged; pass "
-                "paths=[...] to stage those first, or all=true for every tracked "
-                "change. Never stages untracked files. Read git_diff first and "
-                "write the message from what actually changed."
+                "Commit with `message` what is staged. paths=[...] stages those files "
+                "first, all=true every tracked change, never new files. Never pushes."
             ),
             "parameters": {
                 "type": "object",

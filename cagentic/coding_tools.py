@@ -24,20 +24,19 @@ from .tools import (
     ToolContext,
     ToolError,
     _blocked,
-    _contain,
     _find_file,
     _loose_note,
     _note_file_version,
     _plan_edit,
     _read_text_robust,
     _record_edit,
-    _resolve,
     _resolve_contained,
     _restore_eol,
     _stale_file_error,
     _truncate,
     _write_text_raw,
     apply_change,
+    folder_to_open,
 )
 
 # ============================================================================
@@ -539,28 +538,18 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
 
 
 def t_push_workspace(args: dict, ctx: ToolContext) -> str:
-    path = args["path"]
-    create = bool(args.get("create", False))
-    p = _resolve(path, ctx.root)
-    if ctx.workspace_boundary is not None:
-        try:
-            p = _contain(p, ctx.workspace_boundary)
-        except PathEscapeError as e:
-            return f"ERROR: pinned project boundary: {e}"
-    if not p.exists():
-        if not create:
-            return f"ERROR: directory not found: {p}. Pass create=true to mkdir it."
-        p.mkdir(parents=True, exist_ok=True)
-    elif not p.is_dir():
-        return f"ERROR: not a directory: {p}"
+    try:
+        p = folder_to_open(args, ctx)
+    except ToolError as exc:
+        return f"ERROR: {exc}"
     state = getattr(ctx, "state", None)
     if state is None:
-        ctx.root = p.resolve()
+        ctx.root = p
         return f"OK: workspace set to {p} (no state for stack)"
     stack = list(getattr(state, "worktree_stack", []) or [])
     stack.append(str(ctx.root))
-    state.update(worktree_stack=stack, workspace=p.resolve())
-    ctx.root = p.resolve()
+    state.update(worktree_stack=stack, workspace=p)
+    ctx.root = p
     return f"OK: workspace now {p}  (stack depth {len(stack)})"
 
 
@@ -1011,11 +1000,8 @@ CODING_TOOL_SCHEMAS = [
         "function": {
             "name": "check_syntax",
             "description": (
-                "Parser-only syntax check for one or more files (or an inline snippet). "
-                "Read-only — never executes the code. Use after edits to confirm the "
-                "file still parses. Languages auto-detected from extension: python, "
-                "json, yaml, javascript, typescript, bash, go, rust, toml, html, xml, "
-                "css. External-tool checkers skip gracefully when the binary is missing."
+                "Check that files (paths) or a snippet (content + language) still parse, "
+                "without running them. Use it after editing code."
             ),
             "parameters": {
                 "type": "object",
@@ -1046,9 +1032,8 @@ CODING_TOOL_SCHEMAS = [
         "function": {
             "name": "multi_edit",
             "description": (
-                "Apply MANY {old_string, new_string} edits to ONE file in a single "
-                "atomic call. Edits apply in order, each against the result of the "
-                "previous one; if any edit fails to match, nothing is written."
+                "Make several edits in one file: a list of {old_string, new_string}, "
+                "applied in order. If one doesn't fit, nothing is written."
             ),
             "parameters": {
                 "type": "object",
@@ -1094,7 +1079,10 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "push_workspace",
-            "description": "Push the current workspace onto a stack and switch to `path`. Changes the working directory only — this is not a git worktree and creates no branch. Pair with pop_workspace.",
+            "description": (
+                "Switch to the folder `path` and remember this one; pop_workspace goes "
+                "back. Only the folder changes: no git worktree, no branch."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

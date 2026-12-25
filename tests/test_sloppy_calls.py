@@ -13,7 +13,14 @@ import pytest
 
 from cagentic.engine import QueryEngine
 from cagentic.state import AppState
-from cagentic.tools import ToolContext, dispatch, preview_change, tidy_arguments
+from cagentic.tools import (
+    TOOL_GROUPS,
+    ToolContext,
+    all_tool_schemas,
+    dispatch,
+    preview_change,
+    tidy_arguments,
+)
 
 PY = "def f():\n    if x:\n        return 1\n    return 2\n"
 
@@ -244,3 +251,41 @@ def test_the_rules_judge_what_the_tool_will_really_get(ctx, tmp_path, monkeypatc
     results = [m.data for m in engine.submit_message("read them") if m.kind == "tool_result"]
     assert [r["ok"] for r in results] == [False, True]
     assert "denied by rule" in results[0]["result"] and "FREE" in results[1]["result"]
+
+
+def test_switching_folders_works_by_any_name_and_with_the_file_itself(ctx, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    (ctx.root / "here").mkdir()
+    (ctx.root / "there").mkdir()
+    wanted = ctx.root / "there" / "a.txt"
+    wanted.write_text("found it\n")
+    ctx.state.update(workspace=ctx.root / "here", yolo=True)
+    calls = [("read_file", {"path": str(wanted)}), ("cd", {"path": str(wanted)})]
+    calls += [("read_file", {"path": "a.txt"})]
+
+    class Client:
+        def chat(self, **_kwargs):
+            if not calls:
+                return {"role": "assistant", "content": "done"}
+            name, args = calls.pop(0)
+            call = {"function": {"name": name, "arguments": args}}
+            return {"role": "assistant", "content": "", "tool_calls": [call]}
+
+    engine = QueryEngine(client=Client(), state=ctx.state, model="m", stream=False, config={})
+    engine.learning = False
+    out = [m.data["result"] for m in engine.submit_message("read it") if m.kind == "tool_result"]
+    assert "set_workspace switches to its folder" in out[0]
+    assert "found it" in out[2], out
+    assert ctx.state.workspace == ctx.root / "there"
+
+
+def test_the_model_reads_every_description_to_the_end():
+    # The model gets the first line of a description, up to 140 characters.
+    groups = ("files", "coding", "workspace", "git")
+    mine = {tool for group in groups for tool in TOOL_GROUPS[group]}
+    cut = [
+        schema["function"]["name"]
+        for schema in all_tool_schemas(set(groups), compact=True)
+        if schema["function"]["name"] in mine and schema["function"]["description"].endswith("…")
+    ]
+    assert not cut
