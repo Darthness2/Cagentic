@@ -848,20 +848,65 @@ def _said(gw) -> dict[str, str]:
     return {row["name"]: row["unsupported"] for row in results}
 
 
-def test_a_search_marks_the_kinds_of_model_this_ollama_has_refused(gw, monkeypatch) -> None:
-    # NVIDIA's Dory2.0 was fourth in Trending, and looked like any other until it was opened.
+def _asked(gw) -> dict[str, str]:
+    """The same once Ollama has said what it can run, which the page looks for a moment later."""
+    deadline = time.monotonic() + 5
+    while gw.hub_search("", "trending")["asking"]:
+        assert time.monotonic() < deadline, "it never said"
+        time.sleep(0.01)
+    return _said(gw)
+
+
+def test_a_search_marks_the_kinds_of_model_this_ollama_cannot_run(gw, monkeypatch) -> None:
+    # NVIDIA's Dory2.0 was sixth in Trending, and looked like any other until it was opened.
     _dory(monkeypatch)
     version = [0, 40, 25]
     monkeypatch.setattr(OllamaClient, "version", lambda self: tuple(version))
-    assert set(_said(gw).values()) == {""}  # nobody has asked yet, and a search doesn't
-    for kind in ("dory2", "qwen4exp", "llama"):
-        ollama_support.can_run(gateway_module._build_client(gw.config, "ollama"), kind)
-    marked = _said(gw)
+    asked: list[str] = []
+
+    def probe(client, kind):
+        asked.append(kind)
+        return version[1] > 40
+
+    monkeypatch.setattr(ollama_support, "_probe", probe)
+    first = gw.hub_search("", "trending")
+    assert first["asking"] and {row["unsupported"] for row in first["results"]} == {""}
+    marked = _asked(gw)
     assert "can't run this model yet" in marked["Dory2.0-4B-GGUF"]
     assert marked["Qwen4-4B-A1B-GGUF"] == ""  # Magnitude may
-    # After an update nothing is known any more.
+    assert _asked(gw) == marked and asked == ["dory2"]  # once is enough
+    # An update can bring support, so it is asked again after one.
     version[1] = 41
-    assert set(_said(gw).values()) == {""}
+    assert set(_asked(gw).values()) == {""} and asked == ["dory2"] * 2
+
+
+@pytest.mark.parametrize("needed", ["reply", "load"])
+def test_nothing_is_asked_about_a_list_while_somebody_needs_ollama(gw, monkeypatch, needed) -> None:
+    _dory(monkeypatch)
+    monkeypatch.setattr(OllamaClient, "version", lambda self: (0, 40, 25))
+    asked: list[str] = []
+    monkeypatch.setattr(ollama_support, "_probe", lambda client, kind: asked.append(kind) or False)
+    status = {"models": [{"state": "loading"}] if needed == "load" else []}
+    monkeypatch.setattr(gw.model_memory, "status", lambda wait=True: status)
+    if needed == "reply":
+        gw._turn_lock.acquire()
+    for _ in range(5):
+        assert gw.hub_search("", "trending")["asking"]  # there is something to know yet
+        time.sleep(0.02)
+    assert asked == []
+    status["models"] = []
+    if needed == "reply":
+        gw._turn_lock.release()
+    assert "can't run" in _asked(gw)["Dory2.0-4B-GGUF"]
+
+
+def test_a_question_without_a_clear_answer_is_not_repeated_at_once(gw, monkeypatch) -> None:
+    _dory(monkeypatch)
+    monkeypatch.setattr(OllamaClient, "version", lambda self: (0, 40, 25))
+    asked: list[str] = []
+    monkeypatch.setattr(ollama_support, "_probe", lambda client, kind: asked.append(kind))
+    assert set(_asked(gw).values()) == {""}
+    assert not gw.hub_search("", "trending")["asking"] and asked == ["dory2"]
 
 
 @pytest.mark.parametrize("fault", ["silent", "off"])
@@ -924,7 +969,7 @@ def test_a_shorter_context_lets_more_models_run_well(gw) -> None:
 def test_an_ollama_on_another_computer_is_not_judged_by_this_one(gw, monkeypatch) -> None:
     monkeypatch.delenv("OLLAMA_HOST", raising=False)
     gw.config["host"] = "http://192.168.1.20:11434"
-    monkeypatch.setattr(gw, "_models_here", lambda: [])
+    monkeypatch.setattr(gw, "_models_here", lambda *_: [])
     family = next(r for r in gw.library_search("llama3.1")["results"] if r["name"] == "llama3.1")
     assert set(family["fits"].values()) == {"unknown"} and family["best"] == ""
     told = gw.model_recommendations()

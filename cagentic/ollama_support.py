@@ -30,7 +30,8 @@ import os
 import re
 import struct
 import threading
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -186,19 +187,79 @@ def can_run(client: Any, architecture: str, *, ask: bool = True) -> bool | None:
     return _answer(client, _ARCH_NAMESPACE, architecture, _probe if ask else None)
 
 
-def refused(client: Any) -> dict[str, str]:
-    """The kinds of model this Ollama has said it doesn't know, each with the reason for the person.
+def known_kinds(client: Any) -> dict[str, str]:
+    """The kinds of model this Ollama has been asked about: why it can't run each, "" if it can.
 
     For a list of a hundred models, where it isn't asked about the others. Raises when Ollama
-    can't be asked for its version, because another one may know them.
+    can't be asked for its version, because another one may give other answers.
     """
     asked = f"{getattr(client, 'host', '')} {_version(client)} "
-    kinds = [
-        key.removeprefix(asked)
+    said = {
+        key.removeprefix(asked): json.loads(answer).get("runs")
         for key, answer in storage.texts(_ARCH_NAMESPACE)
-        if key.startswith(asked) and json.loads(answer).get("runs") is False
-    ]
-    return {kind: explain_unknown_architecture(kind) for kind in kinds}
+        if key.startswith(asked)
+    }
+    return {kind: "" if runs else explain_unknown_architecture(kind) for kind, runs in said.items()}
+
+
+class Asking:
+    """Finds out which kinds of model an Ollama can run, for lists that can't wait for it.
+
+    NVIDIA's Dory2.0 was sixth among the trending models, and nothing said that this Ollama can't
+    run it until somebody had opened it. So what a list shows is asked about on a thread, one kind
+    after the other. *client* is asked for on every use, because the address can change. *rests*
+    says whether nobody needs Ollama right now: a question waits behind a load, and takes a moment
+    of the processor from a reply.
+    """
+
+    # Seconds until a question that Ollama had no clear answer to may be worth asking again.
+    AGAIN = 60.0
+
+    def __init__(self, client: Callable[[], Any], rests: Callable[[], bool]) -> None:
+        self._client, self._rests = client, rests
+        self._news = threading.Condition()
+        self._open: list[str] = []  # what to ask, the next one first
+        self._clear: set[str] = set()
+        self._unclear: dict[str, float] = {}
+        self._at_it = False
+
+    def about(self, kinds: Iterable[str], patience: float = 0.0) -> bool:
+        """Ask about *kinds* that aren't known yet, and wait up to *patience* seconds for that.
+        Whether there may be more to know about them later."""
+        now = time.monotonic()
+        with self._news:
+            again = {kind for kind, then in self._unclear.items() if now - then > self.AGAIN}
+            for kind in again:
+                del self._unclear[kind]
+            wanted = [k for k in dict.fromkeys(kinds) if k not in self._unclear]
+            self._clear.difference_update(wanted)  # known to another version, it seems
+            self._open += [k for k in wanted if k not in self._open]
+            if self._open and not self._at_it:
+                self._at_it = True
+                threading.Thread(target=self._work, name="cagentic-kinds", daemon=True).start()
+            self._news.wait_for(
+                lambda: not self._at_it or not set(wanted) & set(self._open), patience
+            )
+            return any(k not in self._clear and k not in self._unclear for k in wanted)
+
+    def _work(self) -> None:
+        while True:
+            rests = self._rests()
+            with self._news:
+                if not rests or not self._open:
+                    # What is left is asked at the next look at a list.
+                    self._open, self._at_it = [], False
+                    self._news.notify_all()
+                    return
+                kind = self._open[0]
+            answer = can_run(self._client(), kind)
+            with self._news:
+                self._open.remove(kind)
+                if answer is None:
+                    self._unclear[kind] = time.monotonic()
+                else:
+                    self._clear.add(kind)
+                self._news.notify_all()
 
 
 def why_not(client: Any, architecture: str, *, ask: bool = True) -> str:

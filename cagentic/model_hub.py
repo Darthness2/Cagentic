@@ -996,9 +996,10 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         # The kinds differ in the room that a conversation takes, so without one that is left out.
         model["context"] = here.context if kind else 0
         why = here.cannot_run(kind, row["id"]) if kind else ""
+        # What is too big stays that, also when an update of Ollama brings support for its kind.
         fit, note = "unknown", why
         verdict = hardware.verdict(here.hw, least, **model)
-        if verdict["fit"] == "no" and not why:
+        if verdict["fit"] == "no":
             fit, note = "no", re.sub(r"(?<=eeds )about", "at least", verdict["fit_note"])
         guess = "no" if why else hardware.fit(here.hw, likely or known.get(key, 0), **model)
         marks = {"fit": fit, "fit_note": note, "unsupported": why, "fit_guess": guess}
@@ -1498,6 +1499,11 @@ def _is_helper_kind(architecture: str) -> bool:
     kind = architecture.lower()
     ends = r"(assistant|mtp|dfly|draft|engram)$"
     return kind in _HELPER_ARCHITECTURES or bool(re.search(ends, kind))
+
+
+def is_kind(architecture: str) -> bool:
+    """Whether an architecture is known, and that of a model rather than of a part of one."""
+    return bool(architecture) and not _is_helper_kind(architecture)
 
 
 def _described(repo: str) -> dict:

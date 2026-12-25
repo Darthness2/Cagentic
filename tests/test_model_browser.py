@@ -1123,7 +1123,13 @@ def test_what_cannot_run_is_marked_and_comes_last(monkeypatch):
     assert list(names)[0] == "DeepSeek-7B-GGUF"
     marked = names["DeepSeek-Q-14B-GGUF"]
     assert marked["unsupported"] == marked["fit_note"] == "Ollama can't run this model yet: why"
-    assert marked["fit"] == "unknown"  # "Too big" beside "Can't run" would be one too many
+    assert marked["fit"] == "unknown"
+
+    # What is too big stays that, whatever an update of Ollama brings.
+    nothing_runs = BIG_PC._replace(cannot_run=lambda *_: "why")
+    found = model_hub.find("", here=lambda: nothing_runs)["results"]
+    giant = next(row for row in found if row["name"] == "DeepSeek-R1-GGUF")
+    assert (giant["fit"], giant["unsupported"]) == ("no", "why") and "132 GB" in giant["fit_note"]
 
 
 def test_search_results_are_cached_briefly(monkeypatch):
@@ -2930,7 +2936,7 @@ def test_model_routes_need_the_token_and_validate_input(gateway, monkeypatch):
         assert call("/api/models/pull", {"model": "x"}, token=False)[0] == 403
         assert call("/api/models/hf/search?q=qwen&sort=likes") == (
             200,
-            {"results": [], "left_out": 0},
+            {"results": [], "left_out": 0, "asking": False},
         )
         assert call("/api/models/pull", {"model": "../../etc"})[0] == 400
         status, payload = call("/api/models/library?q=gemma")
