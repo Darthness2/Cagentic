@@ -1021,7 +1021,7 @@ function _tickText(ticks){
   let d=0; while(d<10&&ticks.some(t=>Math.abs(+t.toFixed(d)-t)>1e-9*Math.max(1,Math.abs(t)))) d++;
   return ticks.map(t=>t.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}));
 }
-const CHART_W=360, _fix=v=>+v.toFixed(2);
+const CHART_W=330, _fix=v=>+v.toFixed(2);
 const _svg=(h,inner)=>'<svg class="pn-svg" viewBox="0 0 '+CHART_W+' '+_fix(h)+'" aria-hidden="true">'+inner+'</svg>';
 const _text=(x,y,t,at,cls)=>'<text x="'+_fix(x)+'" y="'+_fix(y)+'" text-anchor="'+(at||'middle')+'"'+(cls?' class="'+cls+'"':'')+'>'+esc(t)+'</text>';
 const _told=(d,i)=>[d.names[i],...d.sets.map(s=>(s.name?s.name+': ':'')+(s.text[i]||'\u2013'))].filter(Boolean).join('\n');

@@ -787,7 +787,7 @@ body {
 /* ---- OUTPUT WORKSPACE ------------------------------------------------------ */
 .workspace-pane {
   position: fixed; inset: 0 0 0 auto; z-index: 180;
-  width: var(--workspace-w, 420px); min-width: 340px;
+  width: var(--workspace-w); min-width: 340px;
   display: flex; flex-direction: column;
   background: var(--elev-4); border-left: 1px solid var(--border);
   box-shadow: -12px 0 36px var(--sh-1);
@@ -857,8 +857,8 @@ body {
 .hud-win-body { overflow: auto; padding: var(--s-4); display: flex; flex-direction: column; gap: var(--s-2); flex: 1; }
 
 /* ---- PANELS ------------------------------------------------------------------
-   What the assistant shows beside the conversation. A chart is drawn 360 wide, which is the
-   room it gets, so its text is as large as it says: 12 px and not 8. */
+   What the assistant shows beside the conversation. A chart is drawn 330 wide, which is about the
+   room it gets, so its text is as large as the text around it. It was 8 px. */
 .pn-svg { display: block; width: 100%; height: auto; overflow: visible; }
 .pn-svg text { fill: var(--text-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 .pn-svg .v { fill: var(--text); }
@@ -1070,7 +1070,7 @@ body {
   color: var(--text); font: var(--fs-base)/1.6 var(--ui);
   resize: none; max-height: max(130px, 40vh); padding: var(--s-2) 0;
 }
-.cmd-box textarea::placeholder { color: var(--text-dim); }
+.cmd-box textarea::placeholder { color: var(--text-dim); white-space: nowrap; }
 
 /* Attach / mic. Quiet until hovered so they never compete with Send. */
 .icon-action {
@@ -1667,7 +1667,7 @@ body {
 :root {
   --sidebar-w: 260px;
   --content-w: 768px;
-  --workspace-w: min(420px, 34vw);
+  --workspace-w: clamp(360px, 38vw, 420px);
 }
 
 .hud-header {
@@ -1948,16 +1948,16 @@ body {
 .restore-pill-trigger:hover { background: var(--surface); color: var(--text); }
 .restore-item { display: flex; align-items: center; gap: var(--s-2); }
 
-@media (min-width: 1280px) {
-  body.workspace-open #app { margin-right: var(--workspace-w); }
-  body.workspace-open:not(.sidebar-collapsed) #app {
-    width: calc(100% - var(--sidebar-w) - var(--workspace-w));
-  }
-  body.workspace-open.sidebar-collapsed #app { width: calc(100% - var(--workspace-w)); }
+/* The panels stand beside the chat and never on it: in half a screen (960 px) they lay over the end
+   of every line and the Send button, until they were closed. */
+@media (min-width: 768px) {
+  body.workspace-open #app { width: calc(100% - var(--workspace-w)); margin-right: var(--workspace-w); }
 }
-
-@media (max-width: 1279px) {
-  .workspace-pane { width: min(440px, calc(100vw - var(--s-6))); box-shadow: -18px 0 48px var(--sh-2); }
+@media (min-width: 901px) {
+  body.workspace-open:not(.sidebar-collapsed) #app { width: calc(100% - var(--sidebar-w) - var(--workspace-w)); }
+}
+@media (min-width: 901px) and (max-width: 959px) {
+  body.workspace-open:not(.sidebar-collapsed) #hintText { display: none; }
 }
 
 @media (max-width: 767px) {

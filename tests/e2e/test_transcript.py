@@ -577,6 +577,23 @@ def test_a_few_panels_keep_their_height(page) -> None:
     assert last["y"] + last["height"] <= page.viewport_size["height"]
 
 
+@pytest.mark.parametrize("width", (768, 960, 1100, 1300))
+def test_panels_stand_beside_the_chat_and_not_on_it(page, width) -> None:
+    """In a window of half a screen they lay over the end of every line and the Send button."""
+    page.set_viewport_size({"width": width, "height": 760})
+    show(page, {"panel": "bar", "values": [1, 2]})
+
+    def edges(part: str) -> tuple[int, int]:
+        box = page.locator(part).bounding_box()
+        return round(box["x"]), round(box["x"] + box["width"])
+
+    # The chat glides to its new width.
+    until(lambda: edges("#app")[1] == edges("#workspacePane")[0])
+    left, right = edges(".cmd-box")
+    assert right < edges("#workspacePane")[0] and right - left > 200
+    assert edges("#workspacePane")[1] == width
+
+
 def test_what_a_panel_shows_can_be_copied(page) -> None:
     # A tab between the cells, so that it is a table again in a spreadsheet.
     page.evaluate(
