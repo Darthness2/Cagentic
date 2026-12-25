@@ -194,131 +194,200 @@ function _codeBlockHTML(lang, code){
 function _tableHTML(rows, aligns){
   const cell=(text,i,tag)=>{
     const a=aligns[i]?' style="text-align:'+aligns[i]+'"':'';
-    return '<'+tag+a+'>'+_inline(text.trim())+'</'+tag+'>';
+    return '<'+tag+a+'>'+_inline(text||'')+'</'+tag+'>';
   };
-  let out='<div class="md-table-wrap"><table class="md-table"><thead><tr>';
-  rows[0].forEach((c,i)=>{ out+=cell(c,i,'th'); });
-  out+='</tr></thead><tbody>';
-  rows.slice(1).forEach(r=>{
-    out+='<tr>'; r.forEach((c,i)=>{ out+=cell(c,i,'td'); }); out+='</tr>';
-  });
-  return out+'</tbody></table></div>';
+  // Every row gets the header's columns: a model that drops or adds a "|" must not shift the rest
+  // or lose what it wrote.
+  const last=aligns.length-1, line=(r,tag)=>'<tr>'+aligns.map((_,i)=>cell(i===last?r.slice(i).join(' | '):r[i],i,tag)).join('')+'</tr>';
+  return '<div class="md-table-wrap"><table class="md-table"><thead>'+line(rows[0],'th')+
+    '</thead><tbody>'+rows.slice(1).map(r=>line(r,'td')).join('')+'</tbody></table></div>';
 }
+// A "|" that is escaped or inside `code` belongs to the cell.
 function _splitRow(line){
-  return line.replace(/^\s*\|/,'').replace(/\|\s*$/,'').split('|');
+  const cells=line.trim().replace(/^\|/,'').match(/(?:\\\||`[^`]*`|[^|])*(?:\||$)/g)||[];
+  if(cells.length&&cells[cells.length-1]==='') cells.pop();
+  return cells.map(c=>c.replace(/\|$/,'').replace(/\\\|/g,'|').trim());
 }
-// Inline formatting only — the caller has already escaped and de-blocked.
+const _TABLE_RULE=/^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+// Maths as text: no local model leaves LaTeX out, and "\frac{a}{b} \times 100" was shown as typed.
+// Not typesetting. Takes escaped text, gives escaped text with <sup> and <sub>.
+const _TEX={alpha:'α',beta:'β',gamma:'γ',delta:'δ',epsilon:'ε',varepsilon:'ε',zeta:'ζ',eta:'η',theta:'θ',iota:'ι',kappa:'κ',lambda:'λ',mu:'μ',nu:'ν',xi:'ξ',pi:'π',rho:'ρ',sigma:'σ',tau:'τ',phi:'φ',varphi:'φ',chi:'χ',psi:'ψ',omega:'ω',
+  Gamma:'Γ',Delta:'Δ',Theta:'Θ',Lambda:'Λ',Xi:'Ξ',Pi:'Π',Sigma:'Σ',Phi:'Φ',Psi:'Ψ',Omega:'Ω',
+  times:'×',cdot:'·',div:'÷',pm:'±',mp:'∓',ast:'∗',circ:'∘',bullet:'•',le:'≤',leq:'≤',ge:'≥',geq:'≥',ne:'≠',neq:'≠',approx:'≈',equiv:'≡',sim:'∼',cong:'≅',propto:'∝',ll:'≪',gg:'≫',infty:'∞',
+  partial:'∂',nabla:'∇',sum:'∑',prod:'∏',int:'∫',oint:'∮',sqrt:'√',to:'→',rightarrow:'→',leftarrow:'←',leftrightarrow:'↔',Rightarrow:'⇒',Leftarrow:'⇐',Leftrightarrow:'⇔',implies:'⇒',iff:'⇔',mapsto:'↦',
+  in:'∈',notin:'∉',subset:'⊂',subseteq:'⊆',supset:'⊃',supseteq:'⊇',cup:'∪',cap:'∩',setminus:'∖',emptyset:'∅',varnothing:'∅',forall:'∀',exists:'∃',neg:'¬',land:'∧',wedge:'∧',lor:'∨',vee:'∨',oplus:'⊕',otimes:'⊗',perp:'⊥',parallel:'∥',mid:'|',angle:'∠',
+  ldots:'…',dots:'…',cdots:'⋯',vdots:'⋮',prime:'′',hbar:'ℏ',ell:'ℓ',langle:'⟨',rangle:'⟩',lfloor:'⌊',rfloor:'⌋',lceil:'⌈',rceil:'⌉',therefore:'∴',because:'∵',quad:'  ',qquad:'    ',
+  left:'',right:'',big:'',Big:'',bigg:'',Bigg:'',bigl:'',bigr:'',displaystyle:'',textstyle:'',limits:'',nolimits:''};
+const _TEX_SETS={R:'ℝ',N:'ℕ',Z:'ℤ',Q:'ℚ',C:'ℂ',P:'ℙ',E:'𝔼'};
+function _tex(s){
+  const arg='\\{((?:[^{}]|\\{(?:[^{}]|\\{[^{}]*\\})*\\})*)\\}', part=x=>/^[\w.α-ωΑ-Ω√]*$/.test(x)?x:'('+x+')';
+  const swap=(rx,fn)=>{ for(let i=0,was='';i<8&&was!==s;i++){ was=s; s=s.replace(rx,fn); } };
+  s=s.replace(/\\(?:begin|end)\{[^}]*\}(?:\{[lcr|\s]*\})?/g,'').replace(/\\([{}])/g,(m,c)=>c==='{'?'\x02':'\x03');
+  swap(new RegExp('\\\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathsf|mathcal|operatorname|boxed|overline|vec|hat|bar)\\*?'+arg,'g'),'$1');
+  s=s.replace(/\\mathbb\{(\w)\}/g,(m,c)=>_TEX_SETS[c]||c);
+  swap(new RegExp('\\\\[dt]?frac\\s*'+arg+'\\s*'+arg,'g'),(m,a,b)=>part(_tex(a))+'/'+part(_tex(b)));
+  swap(new RegExp('\\\\sqrt\\s*(?:\\[([^\\]]*)\\])?\\s*'+arg,'g'),(m,n,x)=>(n?'<sup>'+n+'</sup>':'')+'√'+part(_tex(x)));
+  s=s.replace(/\\\\(?:\[[^\]]*\])?/g,'<br>').replace(/\\[,;:! ]/g,' ').replace(/&amp;/g,' ').replace(/~/g,' ');
+  s=s.replace(/\\([A-Za-z]+)/g,(m,name)=>_TEX[name]!==undefined?_TEX[name]:name).replace(/\\([%$#_])/g,'$1');
+  swap(new RegExp('([\\^_])(?:'+arg+'|(&\\w+;|[^\\s{}<]))','g'),(m,k,a,b)=>{ const t=k==='^'?'sup':'sub'; return '<'+t+'>'+(a!==undefined?a:b)+'</'+t+'>'; });
+  return s.replace(/[{}]/g,'').replace(/\x02/g,'{').replace(/\x03/g,'}').replace(/^(?:\s|<br>)+|(?:\s|<br>)+$/g,'');
+}
+// Inline formatting only. Takes escaped text. What must not be read as markup again (code, maths,
+// addresses) is set aside first: `a*b*c` used to lose its stars and go italic inside the code.
 function _inline(s){
-  s=s.replace(/`([^`\n]+)`/g,(m,c)=>'<code>'+c+'</code>');
-  s=s.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
-  s=s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g,'$1<em>$2</em>');
-  s=s.replace(/(^|\s)_([^_\n]+)_(?!\w)/g,'$1<em>$2</em>');
-  s=s.replace(/~~([^~]+)~~/g,'<del>$1</del>');
+  const held=[], hold=h=>'\x01'+(held.push(h)-1)+'\x01';
+  // Inside an attribute only text may stand: markup in there would close it.
+  const plainly=t=>t.replace(/\x01(\d+)\x01/g,(m,n)=>held[+n].replace(/<[^>]*>/g,''));
+  s=s.replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g,(m,t,c)=>hold('<code>'+c.replace(/^ (.*\S.*) $/,'$1')+'</code>'));
+  // C:\Users\me\.config is a path, not escapes.
+  s=s.replace(/(?:\b[A-Za-z]:|%\w+%|(?<![^\s(])(?:~|\.{1,2})|\\\\[\w.$-]+)\\(?:(?!&(?:quot|lt|gt|#39);)[^\s|*?\x01])*/g,m=>hold(m));
+  s=s.replace(/\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]|\$\$([\s\S]+?)\$\$/g,(m,a,b,c)=>hold('<span class="tex">'+_tex(a||b||c)+'</span>'));
+  // One dollar is mostly money. Maths has something a price does not.
+  s=s.replace(/(^|[^\w$\\])\$(?=\S)([^$\n]*?[^\s$\\])\$(?![\w$])/g,(m,p,t)=>/[\\^_=]|^[A-Za-z]$|^[A-Za-z]\W/.test(t)?p+hold('<span class="tex">'+_tex(t)+'</span>'):m);
+  s=s.replace(/\\([\\`*_{}\[\]()#+\-.!|~$])/g,(m,c)=>hold(c));
+  s=s.replace(/&amp;(nbsp|lt|gt|amp|quot|#\d{1,6}|#x[\da-f]{1,6});/gi,'&$1;').replace(/&lt;br\s*\/?&gt;/gi,'<br>');
+  // An address may hold a pair of brackets: …/wiki/Lira_(currency)
+  const to='\\(\\s*((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+(?:&quot;|&#39;)[\\s\\S]*?(?:&quot;|&#39;))?\\s*\\)';
+  const link=(u,t)=>hold('<a href="'+esc(safeUrl(plainly(u).replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">')+t.replace(/https?:\/\/[^\s<\x01]+/g,m=>hold(m))+hold('</a>');
   // Images before links — otherwise the link rule eats the ](…) and leaves a
   // stray "!". safeImgUrl drops anything that isn't http(s) or a data:image.
-  s=s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g,(m,alt,u)=>{
-    return gatedImgHTML(u.replace(/&amp;/g,'&'),alt,'md-img');
+  s=s.replace(new RegExp('!\\[([^\\]]*)\\]'+to,'g'),(m,alt,u)=>hold(gatedImgHTML(plainly(u).replace(/&amp;/g,'&'),plainly(alt),'md-img')));
+  // A link to a file on this computer can't be opened from the page, so its name and place are shown.
+  s=s.replace(new RegExp('\\[((?:[^\\[\\]]|\\[[^\\[\\]]*\\])+)\\]'+to,'g'),(m,t,u)=>/^https?:/i.test(u)?link(u,t):(t===u||held[+t.slice(1,-1)]==='<code>'+u+'</code>'?t:t+' ('+hold(u.replace(/^mailto:/i,''))+')'));
+  s=s.replace(/&lt;(https?:\/\/[^\s<]+?)&gt;/g,(m,u)=>link(u,hold(u)));
+  // The full stop, quote or bracket after an address is the sentence's, not the address's.
+  s=s.replace(/(^|[^\w\/"=])(https?:\/\/[^\s<\x01]+)/g,(m,p,u)=>{
+    let end=''; for(let t;(t=/(?:[.,;:!?*_~'\]]|&quot;|&#39;|&gt;|&lt;.*|\))$/.exec(u))&&!(t[0]===')'&&u.split('(').length>=u.split(')').length);){ end=t[0]+end; u=u.slice(0,-t[0].length); }
+    return p+link(u,hold(u))+end;
   });
-  s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
-    (m,t,u)=>'<a href="'+esc(safeUrl(u.replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">'+t+'</a>');
+  // A marker opens before a letter and closes after one, so 5 * 3 * 2 keeps its stars, and any
+  // script may follow it directly: **kelime**si, **重要**です.
+  s=s.replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g,'<strong><em>$1</em></strong>');
+  s=s.replace(/\*\*(?=[^\s*])([\s\S]*?\S)\*\*/g,'<strong>$1</strong>');
+  s=s.replace(/(^|[^\p{L}\p{N}_])__(?=\S)([^_]*[^\s_]\s[^_]*[^\s_]|[^_]*[^\p{L}\p{N}_\s])__(?![\p{L}\p{N}_])/gu,'$1<strong>$2</strong>');
+  s=s.replace(/(^|[^\p{L}\p{N}_*\\)\]])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\p{N}_*])/gu,'$1<em>$2</em>');
+  s=s.replace(/(^|[^\p{L}\p{N}_])_(?=[^\s_])([^_\n]*?[^\s_])_(?![\p{L}\p{N}_])/gu,'$1<em>$2</em>');
+  s=s.replace(/~~(?=\S)([\s\S]*?\S)~~/g,'<del>$1</del>');
+  for(let i=0;i<4&&s.includes('\x01');i++) s=s.replace(/\x01(\d+)\x01/g,(m,n)=>held[+n]);
   return s;
 }
-// Block-level renderer. Line-oriented rather than one big regex chain, which
-// is what makes nested lists, tables and blockquotes tractable at all.
-function md(src) {
-  const blocks=[];
-  let s=(src||'').replace(/```(\w*)\n?([\s\S]*?)```/g,(m,lang,code)=>{
-    blocks.push(_codeBlockHTML(lang,code));
-    return '\x00B'+(blocks.length-1)+'\x00';
-  });
-  s=esc(s);
-  let html=_mdBlocks(s.split('\n'));
-  html=html.replace(/\x00B(\d+)\x00/g,(m,idx)=>blocks[+idx]);
-  return html;
+// Each block is one element, so a reply that grows is repainted from the block that changed.
+function mdBlocks(src){ return _mdBlocks(_lines(src)); }
+function md(src){ return mdBlocks(src).join(''); }
+const _FENCE=/^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/, _ITEM=/^(\s*)([-*+•]|\d{1,9}[.)])(?:\s+(.*)|)$/;
+const _RULE=/^([-*_])(?:\s*\1){2,}$/;
+// Where the code opened on line i ends: at its closing fence, or with the text. A Markdown file
+// shown as code holds fences of its own.
+function _fenceEnd(lines,i){
+  const f=_FENCE.exec(lines[i]), nested=/^(?:md|markdown)$/i.test(f[3]); let open=1;
+  while(++i<lines.length){
+    const g=_FENCE.exec(lines[i]); if(!g||g[2][0]!==f[2][0]||g[2].length<f[2].length) continue;
+    if(!g[3]&&!--open) break;
+    if(g[3]&&nested) open++;
+  }
+  return i;
 }
-// Takes ALREADY-ESCAPED lines. Blockquotes recurse straight back in here
-// rather than un-escaping and re-running md(), which used to turn a literal
-// "&amp;" in the source into a visible "&amp;".
+// Small models open a fence at the end of a sentence and close it at the end of the last line of
+// code. Each gets a line of its own here.
+function _lines(src){
+  const all=String(src||'').replace(/\r\n?/g,'\n').replace(/[\x00-\x03]/g,'').split('\n'), out=[]; let code='';
+  all.forEach(line=>{
+    const f=_FENCE.exec(line), glued=f?null:(code?/^([^`]*[^\s`])\s*(`{3,})\s*$/:/^([^`]*(?::\s*|[^\s`]\s*(?=`{3,}\w)))(`{3,}[\w+#.-]*)\s*$/).exec(line);
+    if(f) code=!code?f[2]:!f[3]&&f[2].startsWith(code)?'':code;
+    else if(glued&&(!code||glued[2].startsWith(code))){ code=code?'':'```'; out.push(glued[1],glued[2]); return; }
+    out.push(line);
+  });
+  return out;
+}
+const _indent=line=>/^\s*/.exec(line)[0].replace(/\t/g,'    ').length;
+// Line-oriented rather than one big regex chain, which is what makes nested lists, code in lists,
+// tables and blockquotes tractable at all. Quotes and list items come back in here with their own
+// lines, their margin taken off.
 function _mdBlocks(lines) {
   const out=[];
   let para=[];
-  const flushPara=()=>{ if(para.length){ out.push('<p>'+_inline(para.join('<br>'))+'</p>'); para=[]; } };
-
+  const flushPara=()=>{ if(para.length){ out.push('<p>'+_inline(esc(para.join('\n')).replace(/\n/g,'<br>'))+'</p>'); para=[]; } };
   for(let i=0;i<lines.length;i++){
-    const line=lines[i];
-    const bare=line.trim();
-
+    const line=lines[i], bare=line.trim();
     if(!bare){ flushPara(); continue; }
-    if(/^\x00B\d+\x00$/.test(bare)){ flushPara(); out.push(bare); continue; }
 
-    // Table: a header row followed by a |---|---| delimiter.
-    if(bare.includes('|') && i+1<lines.length && /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(lines[i+1]) && lines[i+1].includes('-')){
-      const header=_splitRow(bare);
-      const aligns=_splitRow(lines[i+1].trim()).map(c=>{
-        const t=c.trim();
-        if(t.startsWith(':')&&t.endsWith(':')) return 'center';
-        if(t.endsWith(':')) return 'right';
-        return '';
-      });
-      const rows=[header]; i+=2;
-      while(i<lines.length && lines[i].trim() && lines[i].includes('|')){ rows.push(_splitRow(lines[i].trim())); i++; }
-      i--;
-      flushPara(); out.push(_tableHTML(rows,aligns)); continue;
+    // Code: up to a closing fence of the same kind, at least as long, or the end of the text.
+    const f=_FENCE.exec(line);
+    if(f){
+      const end=_fenceEnd(lines,i), body=lines.slice(i+1,end).map(l=>l.slice(Math.min(f[1].length,/^\s*/.exec(l)[0].length)));
+      i=end; flushPara(); out.push(_codeBlockHTML(f[3],body.join('\n'))); continue;
     }
-
+    // Maths on lines of its own.
+    const m=/^(\\\[|\$\$)(.*)$/.exec(bare);
+    if(m){
+      const end=m[1]==='$$'?'$$':'\\]', body=[m[2]]; let j=i;
+      while(!body[body.length-1].trimEnd().endsWith(end)&&j+1<lines.length&&lines[j+1].trim()) body.push(lines[++j]);
+      const text=body.join('\n').trimEnd();
+      if(text.endsWith(end)){ i=j; flushPara(); out.push('<div class="tex">'+_tex(esc(text.slice(0,-2)))+'</div>'); continue; }
+    }
+    // Table: a header row followed by a |---|---| delimiter with as many columns.
+    if(bare.includes('|')&&i+1<lines.length&&_TABLE_RULE.test(lines[i+1])&&_splitRow(lines[i+1]).length===_splitRow(bare).length){
+      const aligns=_splitRow(lines[i+1]).map(c=>c.endsWith(':')?(c.startsWith(':')?'center':'right'):'');
+      const rows=[_splitRow(esc(bare))]; i+=2;
+      while(i<lines.length&&lines[i].trim()&&lines[i].includes('|')) rows.push(_splitRow(esc(lines[i++])));
+      i--; flushPara(); out.push(_tableHTML(rows,aligns)); continue;
+    }
     // Headings — real levels, not everything flattened to h3.
-    const h=bare.match(/^(#{1,6})\s+(.+)$/);
-    if(h){ flushPara(); const lv=Math.min(6,h[1].length); out.push('<h'+lv+'>'+_inline(h[2])+'</h'+lv+'>'); continue; }
-
-    if(/^(?:---|\*\*\*|___)$/.test(bare)){ flushPara(); out.push('<hr>'); continue; }
-
+    const h=/^(#{1,6})\s+(.+?)(?:\s+#+)?$/.exec(bare);
+    if(h){ flushPara(); const lv=h[1].length; out.push('<h'+lv+'>'+_inline(esc(h[2]))+'</h'+lv+'>'); continue; }
+    if(_RULE.test(bare)){ flushPara(); out.push('<hr>'); continue; }
     // Blockquote — consecutive "> " lines become one quote.
-    if(/^&gt;\s?/.test(bare)){
-      flushPara(); const buf=[];
-      while(i<lines.length && /^\s*&gt;\s?/.test(lines[i])){ buf.push(lines[i].replace(/^\s*&gt;\s?/,'')); i++; }
-      i--;
-      out.push('<blockquote>'+_mdBlocks(buf)+'</blockquote>');
-      continue;
+    if(bare[0]==='>'){
+      const body=[];
+      while(i<lines.length&&/^\s*>/.test(lines[i])) body.push(lines[i++].replace(/^\s*>\s?/,''));
+      i--; flushPara(); out.push('<blockquote>'+_mdBlocks(body).join('')+'</blockquote>'); continue;
     }
-
-    // Lists, with indentation-driven nesting for both bullets and numbers.
-    const li=line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-    if(li){
-      flushPara();
-      const items=[];
-      while(i<lines.length){
-        const m2=lines[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-        if(!m2){
-          // A plain indented line continues the previous item.
-          if(items.length && /^\s{2,}\S/.test(lines[i]) && lines[i].trim()){ items[items.length-1].text+='<br>'+lines[i].trim(); i++; continue; }
-          break;
-        }
-        items.push({depth:Math.floor(m2[1].replace(/\t/g,'  ').length/2), ordered:/\d/.test(m2[2]), text:m2[3]});
-        i++;
-      }
-      i--;
-      out.push(_renderList(items,0,{i:0}));
-      continue;
+    // A number starts a list anywhere but in the middle of a sentence: "in\n1984. Then".
+    const li=_ITEM.exec(line);
+    if(li&&(li[3]||i+1===lines.length||!para.length)&&!(para.length&&/\d/.test(li[2])&&parseInt(li[2])!==1)){
+      flushPara(); const next=_listAt(lines,i); out.push(next.html); i=next.end-1; continue;
     }
-
     para.push(bare);
   }
   flushPara();
-  return out.join('');
+  return out;
 }
-function _renderList(items, depth, cur){
-  const ordered=items[cur.i] && items[cur.i].ordered;
-  let out='<'+(ordered?'ol':'ul')+'>';
-  while(cur.i<items.length){
-    const it=items[cur.i];
-    if(it.depth<depth) break;
-    if(it.depth>depth){ out+=_renderList(items,it.depth,cur); continue; }
-    cur.i++;
-    let inner='<li>'+_inline(it.text);
-    if(cur.i<items.length && items[cur.i].depth>depth) inner+=_renderList(items,items[cur.i].depth,cur);
-    out+=inner+'</li>';
+// One list, from its first item to the line where it ends. Blank lines between items do not end
+// it: "1. … 2. … 3. …" written with room between them came out as 1. 1. 1.
+function _listAt(lines, start){
+  const base=_indent(lines[start]), ordered=/^\s*\d/.test(lines[start]), items=[];
+  const sibling=line=>{ const m=_ITEM.exec(line||''); return m&&_indent(line)<=base+1&&/\d/.test(m[2])===ordered&&!_RULE.test(line.trim())?m:null; };
+  const text=j=>{ while(j<lines.length&&!lines[j].trim()) j++; return j; };
+  let i=start;
+  for(let m;(m=sibling(lines[i]));){
+    // What belongs to the item: everything further in than its marker, and a sentence that goes on
+    // below it. Code inside runs to its own end, whatever its margin.
+    const body=[m[3]||''];
+    for(i++;i<lines.length;i++){
+      const line=lines[i], f=_FENCE.test(line);
+      if(!line.trim()){ if(_indent(lines[text(i)]||'')<=base+1) break; }
+      else if(_indent(line)<=base+1&&(_ITEM.test(line)||!/^\s*\p{Ll}/u.test(line))) break;
+      if(f){ const end=_fenceEnd(lines,i); body.push(...lines.slice(i,end+1)); i=end; }
+      else body.push(line);
+    }
+    items.push({value:ordered?parseInt(m[2]):0,html:_itemHTML(body)});
+    if(sibling(lines[text(i)])) i=text(i);
   }
-  return out+'</'+(ordered?'ol':'ul')+'>';
+  // The numbers are the model's. A list that goes on after a code block starts where it left off,
+  // and only one that writes "1." every time is counted for it.
+  const from=items[0].value, all1=items.every(it=>it.value===1), tag=ordered?'ol':'ul';
+  const html='<'+tag+(ordered&&from!==1?' start="'+from+'"':'')+'>'+items.map((it,n)=>
+    '<li'+(ordered&&!all1&&it.value!==from+n?' value="'+it.value+'"':'')+(it.html.startsWith('<input')?' class="task"':'')+'>'+it.html+'</li>').join('')+'</'+tag+'>';
+  return {html,end:i};
+}
+function _itemHTML(body){
+  const margin=Math.min(...body.slice(1).filter(l=>l.trim()).map(l=>/^\s*/.exec(l)[0].length));
+  const lines=body.map((l,n)=>n&&isFinite(margin)?l.slice(Math.min(margin,/^\s*/.exec(l)[0].length)):l);
+  const task=/^\[([ xX])\]\s+/.exec(lines[0]); if(task) lines[0]=lines[0].slice(task[0].length);
+  const blocks=_mdBlocks(lines), one=blocks.length?/^<p>([\s\S]*)<\/p>$/.exec(blocks[0]):null;
+  // The first line sits beside its marker, without the space of a paragraph.
+  if(one) blocks[0]=blocks.length>1&&blocks[1].startsWith('<p>')?blocks[0]:one[1];
+  return (task?'<input type="checkbox" disabled'+(task[1]===' '?'':' checked')+'> ':'')+blocks.join('');
 }
 // strip plain text of markdown/HUD for speech
 function plain(text){
@@ -639,7 +708,7 @@ function addPlanBlock(steps,done){
     ensureLiveAssistant();
     if(live.body) live.body.before(box); else addPart(box);
   }
-  const html=steps.map(s=>'<li>'+_inline(s)+'</li>').join('');
+  const html=steps.map(s=>'<li>'+_inline(esc(s))+'</li>').join('');
   if(box._html!==html) box.lastElementChild.innerHTML=box._html=html;
   live.planned=done===true;
 }
@@ -2423,36 +2492,43 @@ function ensureLiveBody(){
 // while the viewport is pinned to the bottom, which is what made the page bob
 // as it streamed. Complete the document before rendering it.
 function completeStreamingMarkdown(src,final){
-  let s=src||'';
-  // An odd number of fences means one is still open. Close it so the code
-  // renders as code from its first line rather than reflowing when it ends.
-  if(((s.match(/```/g)||[]).length)%2){ s+=(s.endsWith('\n')?'':'\n')+'```'; }
-  // Hold back a trailing line that is a block marker with nothing after it yet,
-  // or a table row whose delimiter has not arrived. One line of latency buys a
-  // stable layout; the next delta is milliseconds away.
-  if(final) return s;
-  const lines=s.split('\n');
-  // The line still being typed: hold it back while it is nothing but the start
-  // of a block marker. "1" is a paragraph, "1." is a paragraph, "1. go" is a
-  // list item — rendering the first two and then swallowing them is itself a
-  // height change, so nothing is shown until the line means something. Only a
-  // line with no newline after it is still being typed; a terminated one is
-  // final content and must render.
-  if(!s.endsWith('\n')&&lines.length){
-    const last=lines[lines.length-1];
-    if(last.trim()&&/^\s*(?:[-*+>|]+|#{1,6}|\d+[.)]?)\s*$/.test(last)) lines.pop();
+  const s=src||''; if(final) return s;
+  const lines=_lines(s); let last=lines.pop();   // the line still being typed
+  for(let i=0;i<lines.length;i++) if(_FENCE.test(lines[i])&&(i=_fenceEnd(lines,i))>=lines.length)
+    return lines.concat(/^\s*(?:`+|~+)\s*$/.test(last)?[]:last.replace(/`+$/,'')).join('\n');
+  // Hold it back while it is nothing but the start of a block marker or a fence. "1" is a
+  // paragraph, "1." is a paragraph, "1. go" is a list item — rendering the first two and then
+  // swallowing them is itself a height change, so nothing is shown until the line means something.
+  if(/^\s*(?:[-*+>|]+|#{1,6}|\d+[.)]?|``.*|~~~.*|\\\[?|\$\$?)\s*$/.test(last)) last='';
+  // A table is only a table once its |---| line is there in full; until then its header
+  // would be a paragraph.
+  const above=lines[lines.length-1]||'', first=!/^\s*\|/.test(above);
+  if(/^\s*\|/.test(last)&&first) last='';
+  else if(!first&&!/^\s*\|/.test(lines[lines.length-2]||'')&&/^[\s:|-]*$/.test(last)&&!(_TABLE_RULE.test(last)&&_splitRow(last).length===_splitRow(above).length)){ last=''; lines.pop(); }
+  // Close what is open in it, so a phrase is bold, code or a link from its first word and does not
+  // turn into one, with its markers in sight until then.
+  last=last.replace(/(^|[^\\])\\$/,'$1').replace(/\s*`{2,}[\w+#.-]*$/,'');
+  if((last.match(/`/g)||[]).length%2) last=last.endsWith('`')?last.slice(0,-1):last+'`';
+  else{
+    last=last.replace(/!\[[^\]]*(?:\](?:\([^)]*)?)?$/,'').replace(/(^|[^\\])\[([^\]]*)(?:\](?:\([^)]*)?)?$/,'$1$2').replace(/([^*])\*$/,'$1');
+    if((last.match(/\*\*/g)||[]).length%2) last=/\*\*\s*$/.test(last)?last.replace(/\*\*\s*$/,''):last.trimEnd()+'**';
+    else if(/(?:^|[\s(])\*[^\s*][^*]*$/.test(last)) last=last.trimEnd()+'*';
   }
-  // A table is only a table once its |---| delimiter lands; until then every
-  // row it has so far renders as a paragraph. A trailing empty element is the
-  // line that has not started yet, not a blank line, so it cannot end the run.
-  let end=lines.length;
-  while(end>0&&lines[end-1]==='') end--;
-  let cut=end;
-  while(cut>0&&/^\s*\|/.test(lines[cut-1])) cut--;
-  if(cut<end&&!lines.slice(cut,end).some(l=>l.includes('-')&&/^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(l))){
-    lines.length=cut;
-  }
-  return lines.join('\n');
+  // Maths can take several lines.
+  const all=lines.concat(last).join('\n'), from=all.lastIndexOf('\n\n')+1, tail=all.slice(from);
+  const open=[['\\[','\\]'],['\\(','\\)']].find(([a,b])=>tail.lastIndexOf(a)>tail.lastIndexOf(b));
+  if(open) return all.trimEnd()+open[1];
+  return tail.split('$$').length%2?all:all.trimEnd()+'$$';
+}
+// Only from the first block that changed. Drawing the whole reply again for every piece of text
+// threw away the reader's selection and any click on a code block's Copy, and made a long reply
+// slower with every line.
+function paintBlocks(body,blocks){
+  const old=body._blocks||[]; let same=0;
+  while(same<old.length&&same<blocks.length&&old[same]===blocks[same]) same++;
+  while(body.children.length>same) body.lastElementChild.remove();
+  if(blocks.length>same) body.insertAdjacentHTML('beforeend',blocks.slice(same).join(''));
+  body._blocks=blocks;
 }
 function paintLiveBody(final){
   _liveRenderFrame=0; _liveLastPaint=Date.now();
@@ -2461,7 +2537,7 @@ function paintLiveBody(final){
   const text=shownText(live.raw,final!==true);
   // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
   if(text.trim()) live.row.classList.remove('tool-only');
-  live.body.innerHTML=md(completeStreamingMarkdown(text,final===true));
+  paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true)));
   live.body.classList.add('cursor'); scrollDown();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and

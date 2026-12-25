@@ -694,6 +694,13 @@ body {
   border-left: 2px solid var(--border-h); color: var(--text-2);
 }
 .msg-body blockquote p:last-child { margin-bottom: 0; }
+/* Maths as text. It scrolls by itself: a wide formula must not widen the chat. */
+.msg-body div.tex { margin: 10px 0; overflow-x: auto; text-align: center; font-size: 1.05em; line-height: 1.8; }
+.msg-body span.tex { white-space: nowrap; }
+.msg-body sup, .msg-body sub { font-size: .75em; line-height: 0; }
+.msg-body li.task { list-style: none; }
+.msg-body li.task > input { margin: 0 6px 0 -20px; vertical-align: -1px; }
+.msg-body li > p:last-child { margin-bottom: 0; }
 .msg-body hr { border: 0; border-top: 1px solid var(--border); margin: 14px 0; }
 .msg-body ol { margin: 6px 0 6px 18px; }
 .msg-body ol ol, .msg-body ul ul, .msg-body ol ul, .msg-body ul ol { margin: 3px 0 3px 16px; }

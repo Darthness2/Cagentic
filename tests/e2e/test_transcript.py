@@ -95,6 +95,15 @@ CASES: dict[str, list[tuple]] = {
         ("", "Done.", []),
     ],
     "retried": [("", "", [READ]), ("Now the answer.", "The full ans", ConnectionResetError())],
+    "markdown": [
+        (
+            "",
+            "# Title\n\nSome **bold** and `a*b*c`.\n\n```py\nif x < 1:\n    go('é')\n```\n\n"
+            "1. one\n\n2. two\n   - deeper\n\n| a | b |\n|--|--|\n| `x|y` | 2 |\n\n"
+            "<b>not bold</b>, \\(x^2\\)\n\n" + "\n\n".join(f"Line {i}." for i in range(40)),
+            [],
+        )
+    ],
 }
 
 
@@ -246,6 +255,30 @@ def test_stop_closes_an_open_approval(app, page) -> None:
     assert page.query_selector(".perm-box") is None
     assert page.inner_text(".tool-summary") == "Used 1 tool, 1 not run"
     assert page.text_content(".tool-row .tres") == "Stopped"
+
+
+def test_what_is_written_already_stays_put_while_the_reply_goes_on(app, page) -> None:
+    """The whole reply was drawn again for every piece of text: a selection vanished under the
+    mouse, and Copy on a code block did nothing if the next piece came during the click."""
+    app[1].pace = 0.03
+    page.evaluate(
+        "navigator.clipboard.writeText = t => { window.copied = t; return Promise.resolve(); }"
+    )
+    say(page, "markdown")
+    page.wait_for_selector(".msg-row.assistant ol")
+    page.evaluate(
+        "() => { window.block = document.querySelector('.codeblock');"
+        " getSelection().selectAllChildren(document.querySelector('.msg-row.assistant h1')); }"
+    )
+    until(lambda: "Line 5." in page.inner_text(".msg-row.assistant"))
+    assert page.evaluate("getSelection().toString()") == "Title"
+    page.click(".cb-copy")
+    app[1].pace = 0.0
+    finish(page)
+    assert page.evaluate("block.isConnected")
+    assert page.evaluate("window.copied") == "if x < 1:\n    go('é')"
+    page.click(".msg-actions.reply button")
+    until(lambda: page.evaluate("window.copied") == CASES["markdown"][0][1])
 
 
 def view(pg) -> dict:

@@ -10,6 +10,9 @@ was pinned to the bottom. That is what made the page bob.
 The invariant is one-directional: at no point during a stream may the rendered
 height drop. Checked against the real renderer through node, because a Python
 reimplementation of it would only test itself.
+
+Below that, what the renderer makes of the markdown local models really write, and
+that nothing in a reply can become markup of the page.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import json
 import shutil
 import subprocess
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 
 APP_JS = Path(__file__).resolve().parent.parent / "cagentic" / "gateway_assets" / "app.js"
@@ -40,11 +44,10 @@ SAMPLES = {
     "rule": "before\n\n---\n\nafter",
 }
 
-# Pulls the pure renderer out of app.js and replays each sample one character at
-# a time, scoring a crude but monotone-sensitive height for every frame.
-HARNESS = r"""
+# Pulls the pure renderer out of app.js.
+LOAD = r"""
 const fs=require('fs');
-const [APP,SAMPLES]=process.argv.slice(-2);
+const [APP,INPUT]=process.argv.slice(-2);
 const src=fs.readFileSync(APP,'utf8');
 function grab(name){
   const start=src.indexOf('function '+name+'(');
@@ -56,12 +59,20 @@ function grab(name){
   }
   throw new Error('unbalanced '+name);
 }
-const NAMES=['esc','_codeBlockHTML','_inline','_splitRow','_tableHTML','_renderList',
-             '_mdBlocks','md','completeStreamingMarkdown'];
+const NAMES=['esc','escText','safeUrl','safeImgUrl','gatedImgHTML','completeStreamingMarkdown'];
+const from=src.indexOf('// ---- MARKDOWN ---'), to=src.indexOf('// strip plain text of markdown');
+if(from<0||to<from) throw new Error('app.js no longer has its markdown section');
 const api={};
-new Function('exports','highlight','escText',
-  NAMES.map(grab).join('\n')+'\nexports.md=md;exports.complete=completeStreamingMarkdown;'
-)(api,x=>x,x=>x);
+new Function('exports','highlight',
+  NAMES.map(grab).join('\n')+src.slice(from,to)+'\nexports.md=md;exports.complete=completeStreamingMarkdown;'
+)(api,x=>x);
+"""
+
+# Replays each sample one character at a time, scoring a crude but
+# monotone-sensitive height for every frame.
+HARNESS = (
+    LOAD
+    + r"""
 
 function height(html){
   let h=0;
@@ -75,7 +86,7 @@ function height(html){
 }
 
 const out={};
-for(const [name,text] of Object.entries(JSON.parse(SAMPLES))){
+for(const [name,text] of Object.entries(JSON.parse(INPUT))){
   let prev=0, shrinks=0, worst=0;
   for(let n=1;n<=text.length;n++){
     const h=height(api.md(api.complete(text.slice(0,n),false)));
@@ -88,6 +99,49 @@ for(const [name,text] of Object.entries(JSON.parse(SAMPLES))){
 }
 console.log(JSON.stringify(out));
 """
+)
+
+# The finished text of each, and every frame it went through as plain text.
+FRAMES = (
+    LOAD
+    + r"""
+const text=h=>h.replace(/<div class="cb-head">.*?<\/div>/g,'').replace(/<[^>]+>/g,'');
+console.log(JSON.stringify(JSON.parse(INPUT).map(t=>({
+  html:api.md(t),
+  frames:[...t].map((_,n)=>text(api.md(api.complete(t.slice(0,n+1),false)))),
+}))));
+"""
+)
+
+
+def render(*texts: str) -> list[dict]:
+    proc = subprocess.run(
+        ["node", "-e", FRAMES, "--", str(APP_JS), json.dumps(texts)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+class Tags(HTMLParser):
+    """The tags and attributes a browser would see, and the text between them."""
+
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.tags: list[str] = []
+        self.attrs: list[tuple[str, str]] = []
+        self.text = ""
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
+        self.attrs += [(k, v or "") for k, v in attrs]
+
+    def handle_data(self, data):
+        self.text += data
 
 
 @unittest.skipIf(shutil.which("node") is None, "needs node to run the real renderer")
@@ -112,3 +166,93 @@ class TestStreamingHeightIsMonotone(unittest.TestCase):
     def test_every_sample_was_actually_exercised(self) -> None:
         # A harness that silently rendered nothing would pass the two above.
         self.assertEqual(sorted(self.report), sorted(SAMPLES))
+
+
+# markdown -> what must be in the page's HTML for it
+WRITTEN = {
+    "1. one\n\n2. two\n\n3. three": "<ol><li>one</li><li>two</li><li>three</li></ol>",
+    "1. a\n\n```sh\nls\n```\n\n2. b": '<ol start="2"><li>b</li></ol>',
+    "1. a\n1. b": "<ol><li>a</li><li>b</li></ol>",
+    "1. a\n   - b\n     - c\n2. d": (
+        "<ol><li>a<ul><li>b<ul><li>c</li></ul></li></ul></li><li>d</li></ol>"
+    ),
+    "- a\n\n  more\n- b": "<ul><li><p>a</p><p>more</p></li><li>b</li></ul>",
+    "- a\nAfter it.": "<ul><li>a</li></ul><p>After it.</p>",
+    "- run:\n  ```py\n  if x:\n      go()\n  ```\n- b": 'data-raw="if x:\n    go()"',
+    "It was in\n1984. Then": "<p>It was in<br>1984. Then</p>",
+    "- [x] done": '<li class="task"><input type="checkbox" disabled checked> done</li>',
+    "| a | b |\n|--|--:|\n| `x|y` | 1 \\| 2 |": (
+        '<td><code>x|y</code></td><td style="text-align:right">1 | 2</td>'
+    ),
+    "| a | b |\n|--|--|\n| 1 | 2 | 3 |\n| 1 |": (
+        "<tr><td>1</td><td>2 | 3</td></tr><tr><td>1</td><td></td></tr>"
+    ),
+    "Bu **ayar**ı, **重要**です, (**x**).": (
+        "Bu <strong>ayar</strong>ı, <strong>重要</strong>です, (<strong>x</strong>)."
+    ),
+    "my_file_name.py, __init__.py, 5 * 3 * 2, f(x)*g(x)*h": (
+        "<p>my_file_name.py, __init__.py, 5 * 3 * 2, f(x)*g(x)*h</p>"
+    ),
+    "`a*b*c` and ``x`y``": "<code>a*b*c</code> and <code>x`y</code>",
+    "C:\\Users\\me\\.config\\_x and \\*so\\*": "<p>C:\\Users\\me\\.config\\_x and *so*</p>",
+    "[Lira](https://a.b/Lira_(currency)).": '<a href="https://a.b/Lira_(currency)"',
+    "(see https://a.b/c_d_e).": ">https://a.b/c_d_e</a>).</p>",
+    "[https://a.b](https://a.b)": '<p><a href="https://a.b" target="_blank" rel="noopener noreferrer">https://a.b</a></p>',
+    "~~~js\nlet a\n~~~\nb": 'data-raw="let a"',
+    "```C++\nint a;\n```": '<span class="cb-lang">c++</span>',
+    "```markdown\n# T\n```sh\nls\n```\nend\n```\nb": 'data-raw="# T\n```sh\nls\n```\nend"',
+    "Here:```py\nx=1```\nb": '<p>Here:</p><div class="codeblock" data-raw="x=1">',
+    "```py\nx=1\n": 'data-raw="x=1"',
+    "\\[ \\frac{a+b}{2} \\times x^{2} \\]": '<div class="tex">(a+b)/2 × x<sup>2</sup></div>',
+    "It is $5 or $10, and $x_1$.": 'It is $5 or $10, and <span class="tex">x<sub>1</sub></span>.',
+}
+
+HOSTILE = [
+    "<script>alert(1)</script> <img src=x onerror=alert(1)>",
+    '| <script> |\n|--|\n| "><img src=x onerror=alert(1)> |',
+    "- <script>\n\n# <script>\n\n> <script>",
+    '```"><script>\nx</code><script>\n```',
+    "`<script>` $<script>^2$ \\(<script>\\) \\[<script>\\]",
+    "[x](javascript:alert(1)) ![x](javascript:alert(1)) <javascript:alert(1)>",
+    '[x](https://a.b/"onmouseover="alert(1))',
+    # Markup must not land inside another link's address and close it.
+    "[x](https://a.b/$y^2$) ![$y^2$](https://a.b/`c`)",
+    "[x](https://a.b/[y](https://c.d/onmouseover=alert(1)//))",
+    "[x](https://a.b/<https://c.d/onmouseover=alert(1)//>)",
+    "\x010\x01 `a` \x021\x02",
+]
+
+
+@unittest.skipIf(shutil.which("node") is None, "needs node to run the real renderer")
+class TestWhatModelsWrite(unittest.TestCase):
+    def test_it_is_drawn_as_it_was_meant(self) -> None:
+        for (text, expected), got in zip(WRITTEN.items(), render(*WRITTEN)):
+            with self.subTest(text):
+                self.assertIn(expected, got["html"])
+
+    def test_nothing_in_a_reply_becomes_markup_of_the_page(self) -> None:
+        for text, got in zip(HOSTILE, render(*HOSTILE)):
+            page = Tags(got["html"])
+            with self.subTest(text):
+                self.assertNotIn("script", page.tags)
+                for name, value in page.attrs:
+                    self.assertFalse(name.startswith("on"), name)
+                    self.assertRegex(name, r"^[a-z][a-z-]*$")
+                    if name in ("href", "src", "data-src"):
+                        self.assertRegex(value, r"^(#|https://|$)")
+
+    def test_no_marker_shows_while_it_is_being_written(self) -> None:
+        """ "**impor" was plain text with two stars until the closing pair came, then turned bold:
+        every phrase in a reply jumped once."""
+        texts = [
+            "This is **very important** and *slightly so*, `code_here()`.",
+            "See [the docs](https://a.b/c_d) and ![pic](https://a.b/c.png).",
+            "Here:\n\n```python\nx = 1\n```\n\nEnd.",
+            "- **One**: a\n- **Two**: b\n  - `x`: c",
+            "Then \\(x^2\\) and\n\n\\[ a = \\frac{1}{2} \\]\n\ndone",
+            "| a | b |\n|---|---|\n| **x** | `y` |\n\nend",
+        ]
+        for text, got in zip(texts, render(*texts)):
+            for frame in got["frames"]:
+                with self.subTest(text, frame=frame):
+                    self.assertNotRegex(frame, r"[*`|\[\]\\]|---|http")
