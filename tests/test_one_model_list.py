@@ -167,9 +167,14 @@ def test_one_file_list_sends_each_size_where_it_runs(gateway, monkeypatch):
     files(monkeypatch)
     monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
     small, middle, large = gateway.hub_files(REPO)["quants"]
+    # One rule for both engines: these used to be "Runs well", "Should run" and "Might run", and
+    # the last was for 60 GB on a computer with 48.
     assert (small["model"], small["fit"]) == (f"hf.co/{REPO}:UD-Q2_K", "good")
-    assert (middle["model"], middle["fit"]) == (BIG, "big")
-    assert large["model"].startswith("magnitude:") and large["fit"] == "maybe"
+    assert small["fit_note"] == "Fits your graphics card"
+    assert (middle["model"], middle["fit"]) == (BIG, "good")
+    assert "a small part of it works at a time" in middle["fit_note"]
+    assert large["model"].startswith("magnitude:") and large["fit"] == "no"
+    assert "32 GB of memory and 16 GB on the graphics card" in large["fit_note"]
     # One that is already in Ollama stays there, and so does one Magnitude said no to.
     monkeypatch.setattr(
         OllamaClient,
@@ -197,6 +202,7 @@ def test_bigger_models_are_suggested_beside_the_rest(gateway, engine):
     assert picks[0]["role"] == "best"
     big = [p for p in picks if p["role"] == "big"]
     assert big and all(p["model"].startswith("magnitude:hf:") for p in big)
+    assert all(p["fit"] in ("good", "slow") and p["fit_note"] for p in picks)
     # Its own suggestions win once it has some, without the ones that fit the card anyway.
     engine.suggested = [
         {"id": "hf:a/b/small.gguf", "name": "Small", "size": 2 * GB, "desc": "", "speed": 90.0},

@@ -2259,11 +2259,22 @@ class Gateway:
             return magnitude.executable() is None or magnitude.alive(magnitude.base_url())
         return provider == "ollama" and ollama_answered
 
+    def _computer(self) -> tuple[hardware.Hardware, int]:
+        """What `hardware.verdict` needs to know: the computer that runs the models, and how many
+        tokens of context they are loaded with."""
+        from .desktop import _is_local_host
+
+        context = int(tuning.read(self.config, "num_ctx"))
+        # With Ollama on another computer, this one's memory says nothing about what fits.
+        if not _is_local_host(str(_build_client(self.config, "ollama").host)):
+            return hardware.Hardware(elsewhere=True), context
+        return hardware.detect(), context
+
     def model_recommendations(self) -> dict:
         """This machine and the library models picked for it, for the browser's first tab."""
-        hw = hardware.detect()
-        picks = [*model_hub.recommend(hw), *local_models.big_picks(hw)]
-        return {"hardware": hardware.describe(hw), "picks": picks}
+        hw, context = self._computer()
+        picks = [*model_hub.recommend(hw, context), *local_models.big_picks(hw, context=context)]
+        return {"hardware": hardware.describe(hw, context), "picks": picks}
 
     def hub_search(self, query: str, sort: str) -> dict:
         try:
@@ -2276,14 +2287,17 @@ class Gateway:
 
     def hub_files(self, repo: str) -> dict:
         try:
-            hw = hardware.detect()
+            hw, context = self._computer()
             architecture = model_hub.architecture(repo)
             info = local_models.route_quants(
-                model_hub.fit_quants(model_hub.hf_files(repo), hw),
+                model_hub.fit_quants(
+                    model_hub.hf_files(repo), hw, architecture=architecture, context=context
+                ),
                 architecture,
                 hw,
                 {m["name"] for m in self.installed_models()["models"]},
                 self.big_pulls.refused,
+                context=context,
             )
             # What Ollama can't run says nothing about the files Magnitude would.
             ours = [q for q in info["quants"] if not local_models.is_big(q["model"])]
@@ -2292,12 +2306,7 @@ class Gateway:
             return {"error": str(exc), "quants": []}
 
     def library_search(self, query: str) -> dict:
-        hw = hardware.detect()
-        results = []
-        for entry in model_hub.search_library(query):
-            fits, best = model_hub.library_fits(entry, hw)
-            results.append({**entry, "fits": fits, "best": best})
-        return {"results": results}
+        return {"results": model_hub.search_library(query, *self._computer())}
 
     def _unsupported(self, architecture: str) -> str:
         """Why the installed Ollama can't run this kind of model; "" if it can or may."""
