@@ -582,6 +582,19 @@ def _remember_tools_unsupported(cfg: dict, model_spec: str) -> None:
     config.set_model_capability(cfg, model_spec, "tools_supported", False)
 
 
+def _save_settings(cfg: dict, *keys: str) -> None:
+    """Write these settings of *cfg* to the file, and leave the rest there as it is.
+
+    *cfg* is this session's copy. It also holds what was meant for this run only (`-m`, `--host`,
+    a project's own settings), and what the file said when the session began. Saving all of it
+    made `cagentic -m x` the model for good, and undid what the app had saved in the meantime.
+    """
+    saved = config.load()
+    for key in keys:
+        config.set_value(saved, key, copy.deepcopy(config.get_value(cfg, key)))
+    config.save(saved)
+
+
 def _redact(cfg: dict) -> dict:
     # Delegate to the single source of truth so every secret-bearing key
     # (github token, provider api_keys, smtp/email password, mcp env secrets)
@@ -835,12 +848,12 @@ def repl(
     def _active_spec() -> str:
         return agent.state.active_model_spec or agent.model
 
-    def _persist_config() -> bool:
+    def _persist_config(*keys: str) -> bool:
         if agent.state.dry_run:
             ui.warn("dry run: configuration was not saved")
             return False
         try:
-            config.save(cfg)
+            _save_settings(cfg, *keys)
             return True
         except (OSError, TypeError, ValueError) as exc:
             ui.error(f"could not save config: {exc}; any live change lasts only until exit")
@@ -1159,7 +1172,7 @@ def repl(
                     agent.state.update(tool_groups=groups)
                     _refresh_live_prompts()
                     config.set_value(cfg, "tool_groups", sorted(groups))
-                    if not _persist_config():
+                    if not _persist_config("tool_groups"):
                         continue
                     verb = "enabled" if action == "enable" else "disabled"
                     ui.info(f"{verb} '{group}' — {len(groups)} group(s) active")
@@ -1240,7 +1253,8 @@ def repl(
                         ui.info(f"learning from chats is {state_word}  (/memory learn on|off)")
                         continue
                     config.set_value(cfg, "memory.learn", mem_rest.lower() == "on")
-                    config.save(cfg)
+                    if not _persist_config("memory.learn"):
+                        continue
                     ui.info(f"learning from chats {mem_rest.lower()}")
                     continue
                 if mem_action not in {"", "all"}:
@@ -1499,7 +1513,7 @@ def repl(
                     config.set_value(cfg, "gateway.token", pinned)
                     needs_restart = True
                     try:
-                        config.save(cfg)
+                        _save_settings(cfg, "gateway.token")
                     except (OSError, TypeError, ValueError) as exc:
                         ui.error(f"could not save the gateway settings: {exc}")
                         continue
@@ -1552,7 +1566,7 @@ def repl(
                 agent.state.update(effort=level)
                 _refresh_live_prompts()
                 cfg["effort"] = level
-                if not _persist_config():
+                if not _persist_config("effort"):
                     continue
                 ui.info(f"effort: {level}")
                 continue
@@ -1736,7 +1750,7 @@ def repl(
                     continue
                 _apply_live_setting("ollama.stream", stream_enabled)
                 config.set_value(cfg, "ollama.stream", agent.engine.stream)
-                if not _persist_config():
+                if not _persist_config("ollama.stream"):
                     continue
                 ui.info(f"streaming: {'on' if agent.engine.stream else 'off'} (saved)")
                 continue
@@ -1764,7 +1778,7 @@ def repl(
                     ui.error(str(exc))
                     continue
                 cfg["model"] = picked.spec
-                if not _persist_config():
+                if not _persist_config("model"):
                     continue
                 agent.tools_enabled = bool(_tools_supported(cfg, _active_spec()))
                 _refresh_live_prompts()
@@ -1807,7 +1821,7 @@ def repl(
                         ui.error(f"invalid Ollama host: {exc}")
                         continue
                     cfg["host"] = agent.client.host
-                    if not _persist_config():
+                    if not _persist_config("host"):
                         continue
                     if "0.0.0.0" in arg1 or arg1.strip() in ("::", "[::]", "0"):
                         ui.info(
@@ -1847,7 +1861,7 @@ def repl(
                         ui.warn(f"unknown tool group(s): {', '.join(unknown_groups)}")
                         continue
                 config.set_value(cfg, arg1, v)
-                if not _persist_config():
+                if not _persist_config(arg1):
                     continue
                 applied = _apply_live_setting(arg1, v)
                 shown = "••••" if config.is_secret_key(arg1) else v
@@ -1862,7 +1876,7 @@ def repl(
                 full = (arg1 + (" " + arg2 if arg2 else "")).strip()
                 _apply_live_setting("user_name", full)
                 config.set_value(cfg, "user_name", full)
-                if not _persist_config():
+                if not _persist_config("user_name"):
                     continue
                 ui.info(f"got it — I'll call you {full}.")
                 continue
@@ -1890,13 +1904,13 @@ def repl(
                     continue
                 if svc == "github":
                     config.set_value(cfg, "github.token", secret)
-                    if not _persist_config():
+                    if not _persist_config("github.token"):
                         continue
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token saved.")
                 elif svc == "openai":
                     config.set_value(cfg, "providers.openai.api_key", secret)
-                    if not _persist_config():
+                    if not _persist_config("providers.openai.api_key"):
                         continue
                     live = _set_live_provider_key(agent, svc, secret)
                     ui.info(
@@ -1906,7 +1920,7 @@ def repl(
                     )
                 else:
                     config.set_value(cfg, "providers.anthropic.api_key", secret)
-                    if not _persist_config():
+                    if not _persist_config("providers.anthropic.api_key"):
                         continue
                     live = _set_live_provider_key(agent, svc, secret)
                     ui.info(
@@ -1920,13 +1934,13 @@ def repl(
                 svc = arg1.lower() if arg1 else ""
                 if svc == "github":
                     config.set_value(cfg, "github.token", None)
-                    if not _persist_config():
+                    if not _persist_config("github.token"):
                         continue
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token removed.")
                 elif svc == "openai":
                     config.set_value(cfg, "providers.openai.api_key", None)
-                    if not _persist_config():
+                    if not _persist_config("providers.openai.api_key"):
                         continue
                     live = _set_live_provider_key(agent, svc, None)
                     ui.info(
@@ -1935,7 +1949,7 @@ def repl(
                     )
                 elif svc == "anthropic":
                     config.set_value(cfg, "providers.anthropic.api_key", None)
-                    if not _persist_config():
+                    if not _persist_config("providers.anthropic.api_key"):
                         continue
                     live = _set_live_provider_key(agent, svc, None)
                     ui.info(
@@ -2219,7 +2233,7 @@ def repl(
                     if rule not in bucket:
                         bucket.append(rule)
                     agent.state.update(permission_rules=copy.deepcopy(cfg_rules))
-                    if not _persist_config():
+                    if not _persist_config("permissions"):
                         continue
                     ui.info(f"{action}: {rule} (saved)")
                     continue
@@ -2234,7 +2248,7 @@ def repl(
                         ui.warn(f"no such rule: {rule}")
                         continue
                     agent.state.update(permission_rules=copy.deepcopy(cfg_rules))
-                    if not _persist_config():
+                    if not _persist_config("permissions"):
                         continue
                     ui.info(f"removed: {rule} (saved)")
                     continue
@@ -2258,7 +2272,7 @@ def repl(
                     continue
                 agent.state.update(yolo=yolo_enabled)
                 cfg["yolo"] = yolo_enabled
-                if not _persist_config():
+                if not _persist_config("yolo"):
                     continue
                 ui.info(f"yolo: {'ON' if yolo_enabled else 'OFF'} (saved)")
                 continue

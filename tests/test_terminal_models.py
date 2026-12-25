@@ -273,3 +273,32 @@ def test_a_model_this_ollama_cannot_run_is_not_offered(chat, ollama, monkeypatch
 def test_a_short_name_skips_what_cannot_chat(ollama) -> None:
     ollama.models = [tag("qwen3-embedding:0.6b", capabilities=["embedding"]), tag("qwen3:8b")]
     assert model_choice.resolve("qwen", {}).spec == "qwen3:8b"
+
+
+# -- what is saved ----------------------------------------------------------------------------
+
+
+def test_a_model_for_one_run_is_not_saved_with_something_else(chat, ollama) -> None:
+    """`cagentic -m llama3.2:3b --host X`, then `/effort high`: the settings held llama3.2:3b and
+    X from then on, because every command saved everything this run was using."""
+    config.save({**config.load(), "model": "qwen3:8b", "host": "http://localhost:11434"})
+    cfg = {**config.load(), "model": "llama3.2:3b", "host": "http://10.0.0.9:11434"}
+    chat("/effort high", "/stream off", "/name Ada", cfg=cfg, model="llama3.2:3b")
+    saved = config.load()
+    assert (saved["effort"], saved["ollama"]["stream"], saved["user_name"]) == (
+        "high",
+        False,
+        "Ada",
+    )
+    assert (saved["model"], saved["host"]) == ("qwen3:8b", "http://localhost:11434")
+
+
+def test_a_second_window_keeps_what_the_first_one_saved(chat, ollama) -> None:
+    """A model chosen in the app was gone after the next `/name` in a terminal that had been open
+    since before."""
+    config.save({**config.load(), "model": "qwen3:8b"})
+    cfg = config.load()
+    config.save({**config.load(), "model": "llama3.2:3b", "yolo": True})
+    chat("/name Ada", cfg=cfg)
+    saved = config.load()
+    assert (saved["user_name"], saved["model"], saved["yolo"]) == ("Ada", "llama3.2:3b", True)
