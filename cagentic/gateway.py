@@ -1788,7 +1788,8 @@ class Gateway:
                 "role": "user",
                 "content": (
                     "Give this conversation a short title: 3-6 plain words, no "
-                    "quotes, no trailing punctuation. Reply with the title only.\n\n" + convo
+                    "quotes, no trailing punctuation. Reply with the title only, in "
+                    "the same language as the conversation.\n\n" + convo
                 ),
             }
         ]

@@ -194,3 +194,22 @@ def test_selecting_text_past_the_edge_does_not_close_the_dialog(app, window):
     page.wait_for_selector("#projConfigModal", state="hidden")
     saved = {p["id"]: p["system_prompt"] for p in app.list_projects()}
     assert saved == {project: "five minutes of writing"}
+
+
+def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
+    page = window()
+    say(page, "one")
+    shared = sessions.load(app.session["id"])  # opened in the terminal too
+    shared["messages"].append({"role": "user", "content": "asked in the terminal"})
+    sessions.save(shared)
+    sessions.save(
+        {**sessions.make("test-model", title="Terminal chat"), "messages": shared["messages"][:1]}
+    )
+
+    time.sleep(3)  # not again right after the last time
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    until(lambda: listed(page), ["Terminal chat", "About one"])
+    until(
+        lambda: page.locator(".user-message-text").all_inner_texts(),
+        ["one", "asked in the terminal"],
+    )

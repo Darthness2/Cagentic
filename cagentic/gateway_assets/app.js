@@ -3028,8 +3028,10 @@ function wireDisclosure(el,isOpen,label,focusKey,onToggle){
     });
   };
 }
+let _listDay='';   // the day "Today" stood for when the list was drawn
 function renderSessions(){
   const list=$('#sessionList'); if(!list) return; list.innerHTML='';
+  _listDay=new Date().toDateString();
   // Search replaces the tree entirely while active — a filtered tree with
   // half-empty project groups reads worse than a flat ranked list.
   if(_searchResults!==null){ renderSearchResults(list); return; }
@@ -3450,6 +3452,24 @@ async function refreshChats(){
     setConnectionState('online');
   }catch(e){ setConnectionState('offline'); }
 }
+
+// Coming back to the window. It stays open for days in the tray, and the terminal and the side panel
+// in Chrome write chats too: "Today" was yesterday, and their chats showed up only after a message.
+let _caughtUpAt=0;
+async function catchUp(){
+  if(!state.bootReady||state.busy||state.creatingChat||Date.now()-_caughtUpAt<3000) return;
+  _caughtUpAt=Date.now();
+  let b;
+  try{ b=await api('/api/bootstrap'); requireCurrent(b); }catch(e){ return; }
+  if(state.busy||state.creatingChat||!Array.isArray(b.chats)) return;
+  const day=new Date().toDateString(), same=JSON.stringify([b.chats,b.projects])===JSON.stringify([state.chats,state.projects]);
+  if(same&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
+  const turns=list=>(list.find(c=>c.id===state.currentId)||{}).turns, before=turns(state.chats);
+  state.chats=b.chats; state.projects=b.projects||[];
+  if(b.current.id===state.currentId&&turns(state.chats)!==before) setCurrent(b.current);
+  setConversationTitle(currentTitle()); renderSessions();
+}
+window.addEventListener('focus',()=>setTimeout(catchUp,300));
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
