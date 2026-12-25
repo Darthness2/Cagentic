@@ -261,7 +261,13 @@ class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
 
-from .engine import _PLAN_RX, SMALL_WINDOW, _extract_plan, normalize_messages_for_api
+from .engine import (
+    _PLAN_RX,
+    SENT_IN_PART,
+    SMALL_WINDOW,
+    _extract_plan,
+    normalize_messages_for_api,
+)
 
 _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 
@@ -1294,6 +1300,9 @@ class Gateway:
                         # as a summary. On the message, so clients that don't know it lose
                         # nothing.
                         out[-1]["summary_above"] = True
+                    if "content" in (m.get("_sent") or {}):
+                        # Said when it was sent; the message is still only read in part.
+                        out[-1]["note"] = SENT_IN_PART
             elif role == "assistant":
                 tool_calls = m.get("tool_calls") or []
                 tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]

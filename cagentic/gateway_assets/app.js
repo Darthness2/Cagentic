@@ -3156,6 +3156,7 @@ function setCurrent(cur){
       if(pendingTools.length||pendingThinks.length){ const toolsRow=withThinks(addAssistant('',pendingTools)); toolsRow.style.setProperty('--i',Math.min(idx++,5)); pendingTools=[]; }
       row=addUser(m.content); idx++;
       if(m.summary_above) markSummary(row);
+      if(m.note) addNote(m.note,false);
     }
     else {
       pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim())); pendingMs+=m.thinking_ms||0;

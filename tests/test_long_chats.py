@@ -18,7 +18,7 @@ import time
 import pytest
 
 from cagentic import sessions
-from cagentic.engine import QueryEngine, normalize_messages_for_api
+from cagentic.engine import SENT_IN_PART, TOO_LONG, QueryEngine, normalize_messages_for_api
 from cagentic.ollama_client import OllamaError
 from cagentic.services.compact import (
     BOUNDARY_MARKER,
@@ -171,6 +171,18 @@ def test_a_saved_long_chat_opens_whole_and_shows_where_the_summary_begins(tmp_pa
     ]
 
 
+def test_a_message_the_model_read_in_part_still_says_so_after_a_reload(tmp_path, monkeypatch):
+    from tests.test_gateway_projects import make_gateway
+
+    gw = make_gateway(tmp_path, monkeypatch, 19145)
+    paste = "Why?\n" + "INFO all is well\n" * 30_000
+    gw.engine.load_messages([{"role": "user", "content": paste}])
+    list(gw.engine._make_room(new_turn=True))
+    gw._save_current()
+    (shown,) = gw.load_chat(gw.session["id"])["messages"]
+    assert shown["content"] == paste.strip() and shown["note"] == SENT_IN_PART
+
+
 def _turn(question: str, answer: str) -> list[dict]:
     return [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
 
@@ -268,7 +280,7 @@ def test_a_paste_longer_than_the_window_is_sent_in_part_and_says_so(chat):
     assert fits(engine, model.requests[-1])
     assert engine.messages[1]["content"] == log
     notes = [e.data["text"] for e in events if e.kind == "warn"]
-    assert len(notes) == 1 and "longer than m can read at once" in notes[0]
+    assert notes == [SENT_IN_PART]
 
 
 @pytest.mark.parametrize("words", [2600, 9000])
@@ -331,7 +343,7 @@ def test_a_chat_that_never_fits_ends_in_one_plain_sentence(chat):
     engine = chat(model)
     events = ask(engine, "hello")
     errors = [e.data["text"] for e in events if e.kind == "error"]
-    assert len(errors) == 1 and errors[0].startswith("This chat is too long for m")
+    assert errors == [TOO_LONG]
     assert len(model.requests) == 3
 
 

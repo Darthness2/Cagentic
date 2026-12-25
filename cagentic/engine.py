@@ -106,6 +106,14 @@ TINY_WINDOW = 6_000
 SMALL_WINDOW_GROUPS = frozenset({"files", "web", "shell", "memory", "interaction"})
 # How often in a row a request the model refused as too long is shortened and sent again.
 MAX_REFUSALS = 2
+SENT_IN_PART = (
+    "Your message is longer than this model can read at once, so it only gets the beginning and "
+    "the end. Send it in parts, or give the model a longer context length, to have all of it read."
+)
+TOO_LONG = (
+    "This chat is too long for this model, even with the older messages summed up. Give the model "
+    "a longer context length, or start a new chat."
+)
 # The parts of a usage record that add up to the whole request, whether it was read or cached.
 _PROMPT_COUNTS = ("input", "cache_read", "cache_write")
 
@@ -1520,17 +1528,11 @@ class QueryEngine:
             "warn",
             {
                 "text": (
-                    f"{self.model} can only read {window:,} tokens at once, and what Cagentic "
-                    f"tells it about itself takes about {round(fixed):,} of them. Give it a "
+                    f"This model can only read {window:,} tokens at once, and what Cagentic "
+                    f"tells it before the chat takes about {round(fixed):,} of them. Give it a "
                     "longer context length, or pick another model."
                 )
             },
-        )
-
-    def _too_long_text(self) -> str:
-        return (
-            f"This chat is too long for {self.model}, even with the older messages summed up. "
-            "Give the model a longer context length, or start a new chat."
         )
 
     def _make_room(self, *, new_turn: bool = False) -> Iterator[Message]:
@@ -1566,16 +1568,7 @@ class QueryEngine:
                 "compact", {"turn": after, "before": report.before, "after": report.after}
             )
         if report.request_cut:
-            yield Message(
-                "warn",
-                {
-                    "text": (
-                        f"Your message is longer than {self.model} can read at once, so it only "
-                        "gets the beginning and the end. Send it in parts, or give the model a "
-                        "longer context length, to have all of it read."
-                    )
-                },
-            )
+            yield Message("warn", {"text": SENT_IN_PART})
 
     def condense(self) -> bool:
         """Sum up the older messages now, because the person asked (/compact). Returns whether
@@ -1934,7 +1927,7 @@ class QueryEngine:
                             # much too long it was, so the next round sends a shorter one.
                             if self._too_long(e):
                                 continue
-                            yield Message("error", {"text": self._too_long_text()})
+                            yield Message("error", {"text": TOO_LONG})
                             return
                         yield Message(
                             "warn",
@@ -2016,7 +2009,7 @@ class QueryEngine:
                 # file too many.
                 if self._too_long(e):
                     continue
-                yield Message("error", {"text": self._too_long_text()})
+                yield Message("error", {"text": TOO_LONG})
                 return
 
             self._refusals = 0
