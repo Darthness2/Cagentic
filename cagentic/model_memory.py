@@ -26,7 +26,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .hang_up import Call
-from .ollama_client import OllamaError, OllamaUnreachableError, _is_apple_silicon, model_key
+from .ollama_client import (
+    OllamaError,
+    OllamaUnreachableError,
+    _is_apple_silicon,
+    model_key,
+    used_briefly,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -90,6 +96,10 @@ class Latest:
         with self._news:
             return self._last
 
+    def still_asking(self) -> bool:
+        with self._news:
+            return self._asked > self._last.number
+
     def look(self, patience: float, after: int = 0) -> Answer:
         """Ask, and wait up to *patience* seconds for an answer newer than *after*."""
         deadline = time.monotonic() + patience
@@ -120,14 +130,15 @@ class Latest:
 class ModelMemory:
     """Loads, unloads and reports on Ollama's models. *client* is asked for on every
     use, so a changed address or context length applies to the next load. *make_room* runs
-    before each load, to free what the other local engine holds. *answering* tells whether
+    before each load, to free what the other local engine holds; it says what that waits for, and
+    hears whether the load is still wanted. *answering* tells whether
     a reply of ours is being written by a model. *start_ollama* brings an Ollama back that
     isn't running, and says whether it did."""
 
     def __init__(
         self,
         client: Callable[[], Any],
-        make_room: Callable[[], None] | None = None,
+        make_room: Callable[[Callable[[str], bool]], None] | None = None,
         answering: Callable[[str], bool] = lambda model: False,
         start_ollama: Callable[[], bool] = lambda: False,
     ):
@@ -138,6 +149,7 @@ class ModelMemory:
         self._lock = threading.Lock()
         self._ops: dict[str, dict] = {}
         self._ollama = Latest(self._ask)
+        self.still_asking = self._ollama.still_asking
 
     def _ask(self) -> tuple[str, list[dict] | None]:
         """What is loaded, and where that was asked; None when Ollama isn't running."""
@@ -163,10 +175,14 @@ class ModelMemory:
 
     def _load(self, key: str, op: dict) -> None:
         error = ""
+
+        def hold(reason: str) -> bool:
+            op["waits_for"] = reason
+            return not op["call"].ended
+
         try:
-            if self._make_room is not None:
-                op["waits_for"] = "room"
-                self._make_room()
+            if self._make_room is not None and hold("room"):
+                self._make_room(hold)
             self._bring_in(op)
             if not op["call"].ended:
                 self._ollama.look(10, after=self._ollama.mark())
@@ -235,17 +251,31 @@ class ModelMemory:
 
     def unload(self, model: str) -> None:
         """Free *model*, or stop loading it. Raises OllamaError when Ollama refused at once."""
+        op = self._begin_unload(model)
+        if op:
+            op["told"].wait(PATIENCE)
+            if op.get("error"):
+                raise OllamaError(op["error"])
+
+    def reply_over(self) -> None:
+        """Call this when a reply has ended, or is about to: with "Unload right away" its models
+        go as soon as nothing uses them any more. Never waits."""
+        for model in used_briefly(getattr(self._client(), "host", "")):
+            if self._ops.get(model_key(model), {}).get("state") != "loading":
+                self._begin_unload(model)
+
+    def _begin_unload(self, model: str) -> dict | None:
         key = model_key(model)
         with self._lock:
             op = self._ops.get(key)
             if op and op["state"] == "unloading":
-                return
+                return None
             if op and op["state"] == "loading":
                 # Ollama frees nothing that is still on its way in: its answer is "done", and the
                 # model comes in all the same. Hanging up on the load is what makes it stop.
                 del self._ops[key]
                 op["call"].hang_up()
-                return
+                return None
             op = {
                 "model": model,
                 "state": "unloading",
@@ -256,9 +286,7 @@ class ModelMemory:
         threading.Thread(
             target=self._unload, args=(key, op), name="cagentic-model-unload", daemon=True
         ).start()
-        op["told"].wait(PATIENCE)
-        if op.get("error"):
-            raise OllamaError(op["error"])
+        return op
 
     def _unload(self, key: str, op: dict) -> None:
         model = op["model"]
@@ -328,6 +356,9 @@ class ModelMemory:
                 failed = exc
         if failed:
             raise failed
+
+    def rows(self) -> list[dict]:
+        return self.status()["models"]
 
     def _listed(self, answer: Answer) -> dict[str, dict]:
         """What Ollama said about each model; nothing for an answer from another address."""

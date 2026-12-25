@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import Any
 
-from . import tuning
+from . import config, tuning
 
+_NONE = object()  # no standard value: not a setting of a new installation
 _BOOLEAN_SETTINGS = {
     "browser.enabled",
     "gateway.auto_port",
@@ -58,21 +58,17 @@ def validate_config_key(key: str) -> str | None:
     return None
 
 
-def validate_config_value(key: str, value: Any) -> str | None:
-    """Validate settings whose runtime contract Cagentic knows."""
+def validate_config_value(key: str, value: Any, cfg: dict | None = None) -> str | None:
+    """Validate settings whose runtime contract Cagentic knows. Some limits depend on the others
+    in *cfg*."""
     if key in _BOOLEAN_SETTINGS and not isinstance(value, bool):
         return f"{key} must be true or false"
     if key == "temperature":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return "temperature must be a number between 0 and 2"
-        if not math.isfinite(float(value)) or not 0 <= float(value) <= 2:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 2:
             return "temperature must be a number between 0 and 2"
     if key in _PORT_SETTINGS:
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
             return f"{key} must be an integer between 1 and 65535"
-    if key == "ollama.num_ctx":
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            return "ollama.num_ctx must be a positive integer"
     if key in {
         "ollama.connect_timeout",
         "ollama.read_timeout",
@@ -81,26 +77,33 @@ def validate_config_value(key: str, value: Any) -> str | None:
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
-            or float(value) <= 0
+            or not 0 < value <= 1e9  # a socket refuses a timeout much longer than that
         ):
             return f"{key} must be a positive number"
     if key == "ollama.num_predict" and (isinstance(value, bool) or not isinstance(value, int)):
         return "ollama.num_predict must be an integer"
     if key in tuning.BY_KEY and (wrong := tuning.problem(tuning.BY_KEY[key], value)):
         return wrong
+    if key == "ollama.num_thread" and value and cfg is not None:
+        from .providers import most_threads
+
+        if 0 < (most := most_threads(cfg)) < value:
+            return (
+                f"This computer runs {most} threads at once. "
+                "With more than that, a model never finishes loading."
+            )
     if key == "proactive.interval":
         if isinstance(value, bool) or not isinstance(value, int) or not 30 <= value <= 3600:
             return "proactive.interval must be an integer between 30 and 3600 seconds"
-    if key == "effort" and value not in {"low", "medium", "high"}:
+    if key == "effort" and value not in ("low", "medium", "high"):
         return "effort must be low, medium, or high"
-    if key == "shell.sandbox" and value not in {"auto", "off"}:
+    if key == "shell.sandbox" and value not in ("auto", "off"):
         return "shell.sandbox must be auto or off"
-    if key == "shell.network" and value not in {"deny", "allow"}:
+    if key == "shell.network" and value not in ("deny", "allow"):
         return "shell.network must be deny or allow"
-    if key == "shell.windows_sandbox" and value not in {"appcontainer", "off"}:
+    if key == "shell.windows_sandbox" and value not in ("appcontainer", "off"):
         return "shell.windows_sandbox must be appcontainer or off"
-    if key == "shell.session" and value not in {"auto", "off"}:
+    if key == "shell.session" and value not in ("auto", "off"):
         return "shell.session must be auto or off"
     if key == "tool_groups" and not (
         value is None
@@ -117,13 +120,50 @@ def validate_config_value(key: str, value: Any) -> str | None:
     return None
 
 
+def put_right(cfg: dict) -> list[str]:
+    """Give the settings Cagentic can't use their standard values. Returns the names of those.
+
+    For a file somebody edited by hand. Every reader of a setting copes with some wrong values
+    and trips over others, so the app starts from ones that all of them can use. A number or a
+    true/false in quotes is only written differently, and is taken as meant.
+    """
+    standard = config.defaults()
+    wrong: list[str] = []
+
+    def usable(key: str, value: Any, shipped: Any) -> bool:
+        if isinstance(shipped, (dict, list)):
+            return isinstance(value, type(shipped))
+        return validate_config_value(key, value) is None
+
+    def visit(values: dict, prefix: str) -> None:
+        for name, value in list(values.items()):
+            key = prefix + str(name)
+            shipped = config.get_value(standard, key, _NONE)
+            if not usable(key, value, shipped) and isinstance(value, str):
+                value = parse_config_value(value)
+            if usable(key, value, shipped):
+                values[name] = value
+                if isinstance(value, dict):
+                    visit(value, key + ".")
+                continue
+            if value is not None:  # null is how "nothing" is written
+                wrong.append(key)
+            if shipped is _NONE:
+                del values[name]
+            else:
+                values[name] = shipped
+
+    visit(cfg, "")
+    return wrong
+
+
 def apply_runtime_setting(state: Any, engine: Any, key: str, value: Any) -> bool:
     """Apply a validated setting to one live engine when possible."""
     if key == "temperature":
         engine.temperature = float(value)
         return True
     if key == "ollama.num_ctx" and hasattr(engine.client, "num_ctx"):
-        engine.client.num_ctx = int(value)
+        engine.client.num_ctx = int(value or tuning.AUTO_CONTEXT)
         return True
     timeout_attributes = {
         "ollama.connect_timeout": "connect_timeout",
@@ -207,13 +247,7 @@ def context_window(config: dict, default: int = 8192, model_spec: str | None = N
 
         return context_window_for(spec, config, default=default)
 
-    ollama = config.get("ollama")
-    raw = ollama.get("num_ctx", default) if isinstance(ollama, dict) else default
-    try:
-        value = 0 if isinstance(raw, bool) else int(raw)
-    except (TypeError, ValueError):
-        value = 0
-    return value if value > 0 else default
+    return tuning.context_length(config) if isinstance(config.get("ollama"), dict) else default
 
 
 def mcp_server_config(config: dict) -> dict:

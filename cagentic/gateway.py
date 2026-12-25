@@ -29,11 +29,15 @@ import math
 import os
 import re
 import secrets
+import select
+import socket
+import socketserver
 import threading
 import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
@@ -59,11 +63,14 @@ from . import (
 )
 from . import config as _config
 from . import learn as _learn
+from .background import BackgroundExecutor
 from .engine import process_user_input
 from .fmt import fmt_bytes
 from .ollama_client import can_chat
 from .providers import (
     MissingKeyError,
+    abilities,
+    takes_tools,
 )
 from .providers import (
     build_client as _build_client,
@@ -84,7 +91,12 @@ from .providers import (
 from .providers import (
     warm_model_cache as _warm_model_cache,
 )
-from .services.compact import SUMMARY_MARKER, auto_compact
+from .services.compact import (
+    SUMMARY_MARKER,
+    approx_schema_tokens,
+    approx_tokens,
+    auto_compact,
+)
 from .token_count import count_messages
 from .tools import DEFAULT_GROUPS, TOOL_GROUPS
 from .workspaces import WorkspaceError, WorkspacePolicy
@@ -114,8 +126,18 @@ LAN_PAUSED = (
     "the same network could read the key. It comes back, encrypted, with the phone app."
 )
 
+# The events that show that a reply has begun: from then on others get their turn, too.
+_FIRST_WORDS = {"delta", "thinking", "tool_call", "assistant", "done", "error"}
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
+# How many seconds a new chat's first reply waits for the chat's name.
+TITLE_PATIENCE = 5.0
+# And a routine for a model somebody is using to leave the memory.
+ROUTINE_PATIENCE = 2 * 3600.0
+CANNOT_SEE = (
+    "{name} can't see pictures, so it only knows that you attached one. "
+    "Choose a model that can to ask about it."
+)
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
@@ -242,6 +264,7 @@ def ollama_address(typed: str) -> str:
     return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
 
 
+_CHAT_GONE = "This chat isn't there any more. Was it deleted in another window?"
 _CHAT_BUSY = (
     "It is still being answered in another window. Stop it there, or wait until it is done."
 )
@@ -296,12 +319,53 @@ def _visible_user_indices(messages: list[dict]) -> list[int]:
 
 
 class _GatewayHTTPServer(ThreadingHTTPServer):
-    # Makes a quick stop/start reliable when the old listener is in TIME_WAIT.
-    allow_reuse_address = True
+    # Makes a quick stop/start reliable when the old listener is in TIME_WAIT. Windows doesn't need
+    # that, and the option means something else there: two programs may listen on the same port,
+    # and which of them answers the window is left to chance.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if (exclusive := getattr(socket, "SO_EXCLUSIVEADDRUSE", None)) is not None:  # Windows
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        # Not HTTPServer's, which looks this computer up by name first. Where the network's name
+        # server is slow that takes seconds, with the window waiting, for a name nobody uses.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), self.server_address[1]
+
+
+class _Stream:
+    """Server-sent events for one page: call it to send one."""
+
+    def __init__(self, handler: _Handler) -> None:
+        self._handler = handler
+
+    def __call__(self, kind: str, data: dict) -> None:
+        payload = json.dumps({"kind": kind, "data": data})
+        try:
+            self._handler.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+            self._handler.wfile.flush()
+        except OSError:
+            raise _ClientGone()
+
+    def gone(self) -> bool:
+        """Whether the page has closed the connection. It sends nothing after its request, so
+        whatever there is to read is the end of it."""
+        connection = self._handler.connection
+        try:
+            readable, _, _ = select.select([connection], [], [], 0)
+            return bool(readable) and not connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
+        except ValueError:  # select() takes no more than so many connections
+            return False
 
 
 class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
+
+
+class _NoReply(Exception):
+    """There won't be an answer to this message, and why, in words for the person."""
 
 
 from .engine import _PLAN_RX, _extract_plan, normalize_messages_for_api
@@ -577,6 +641,20 @@ def _skill_steps(path: object) -> str:
     return body if len(body) <= _SKILL_STEPS_CHARS else body[:_SKILL_STEPS_CHARS].rstrip() + "\n\n…"
 
 
+def _spec_for(client: Any, model: str) -> str:
+    """A local model as it is chosen, from the client that talks to its engine."""
+    from .magnitude_client import MagnitudeClient
+
+    return f"{local_models.PREFIX}{model}" if isinstance(client, MagnitudeClient) else model
+
+
+def client_problem(provider: str, exc: Exception) -> str:
+    """Why no model of *provider* can be used, as a sentence for the page."""
+    if isinstance(exc, MissingKeyError):
+        return f"{_PROVIDER_NAMES[provider]} needs an API key. Add it in Settings > Models."
+    return str(exc)
+
+
 class Gateway:
     def __init__(self, agent, config: dict, port: int = 8700) -> None:
         self.agent = agent
@@ -585,6 +663,8 @@ class Gateway:
         self.requested_port = port
         self.port_fallback = False
         self.start_notice: str | None = None
+        # What is wrong with the settings this run started with, as a sentence. The window shows it.
+        self.start_problem = ""
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.error: str | None = None
@@ -592,7 +672,7 @@ class Gateway:
         _, configured_name = _parse_model(configured_model)
         self._model_spec = (
             agent.state.active_model_spec
-            or (configured_model if configured_model and configured_name == agent.model else None)
+            or (configured_model if configured_name and configured_name == agent.model else None)
             or agent.model
         )
         _warm_model_cache(config)
@@ -654,13 +734,19 @@ class Gateway:
         # Simple in-memory rate limit for the email-verification endpoint:
         # list of monotonic timestamps of recent sends.
         self._turn_lock = threading.Lock()
-        # The call each engine's turn is on, by id(engine), so that Stop can hang up on it.
+        # The call each turn is on, by the id of the `emit` it talks to the page through.
         self._calls: dict[int, hang_up.Call] = {}
+        # Turns whose model hasn't said a word yet, and what makes way for them: see `_errand`.
+        self._unanswered: set[int] = set()
+        self._errands: set[hang_up.Errand] = set()
+        self._slow_to_name: set[str] = set()  # models that aren't asked for a chat's name
+        # The open chat's turn is waiting for its model to be loaded, so nothing is asked yet.
+        self._waiting = False
         # Held while a scheduled routine runs; separate from the turn lock so a
         # routine never makes chat answer "still working" (see
         # _run_proactive_routine), but still visible to is_busy.
         self._routine_lock = threading.Lock()
-        self._routine_model = ""  # the one it runs on
+        self._routine_waits: dict[str, float] = {}  # since when, by id: see _routine_may_load
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
         self._thread_context = threading.local()
@@ -687,8 +773,8 @@ class Gateway:
         self.pulls.recall()
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
-            make_room=lambda: self._make_room("ollama"),
-            answering=self._answering_with,
+            make_room=lambda hold: self._make_room("ollama", hold),
+            answering=self._in_use,
             start_ollama=self._ensure_ollama_running,
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
@@ -699,7 +785,9 @@ class Gateway:
             closes="Cagentic",
         )
         self.big_pulls.recall()
-        self.big_memory = local_models.Memory(make_room=lambda: self._make_room("magnitude"))
+        self.big_memory = local_models.Memory(
+            make_room=lambda *hold: self._make_room("magnitude", *hold)
+        )
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
         # must echo that id back when answering, so a stale/duplicate answer
@@ -755,6 +843,8 @@ class Gateway:
         # The current chat is a session record (shared store with the REPL).
         self.session = sessions.make(self._model_spec)
         self.engine.session_id = self.session["id"]
+        self._backgrounds: dict[str, BackgroundExecutor] = {}  # by the id of their chat
+        self._own_background()
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -766,7 +856,10 @@ class Gateway:
             or not isinstance(self.requested_port, int)
             or not 1 <= self.requested_port <= 65535
         ):
-            self.error = f"invalid gateway port {self.requested_port!r}; expected 1-65535"
+            self.error = (
+                f"The port in Cagentic's settings, {self.requested_port!r}, isn't one: "
+                "it has to be a number from 1 to 65535."
+            )
             return False
         # Loopback by default — the gateway exposes the full assistant
         # (shell, files, browser, MCP). LAN binding is an explicit opt-in
@@ -779,27 +872,34 @@ class Gateway:
         ports = [self.requested_port]
         if auto_port:
             ports.extend(range(self.requested_port + 1, min(65535, self.requested_port + 20) + 1))
+            # Windows keeps whole blocks of a hundred for itself (Hyper-V, WSL) and refuses all of
+            # them, so in the end whichever one is free.
+            ports.append(0)
         server = None
-        last_error: OSError | None = None
+        taken = False
         for candidate in ports:
             try:
                 server = _GatewayHTTPServer((bind, candidate), _Handler)
                 self.port = int(server.server_address[1])
                 break
             except OSError as e:
-                last_error = e
-                if e.errno not in (errno.EADDRINUSE, 48, 98, 10048):
-                    break
+                _log.info("port %s can't be used: %s", candidate, e)
+                if candidate == self.requested_port:
+                    taken = e.errno in (errno.EADDRINUSE, 48, 98, 10048)
         if server is None:
-            detail = last_error or "no available port"
-            self.error = f"could not bind {bind}:{self.requested_port} ({detail})"
+            self.error = (
+                f"Another program on this computer uses port {self.requested_port}, the only one "
+                "Cagentic may take by its settings. Close that program, then try again."
+                if taken
+                else "Cagentic couldn't open a connection to its own window. A security program "
+                "on this computer may be blocking it. The log file has the details."
+            )
             return False
         self.error = None
         self.port_fallback = self.port != self.requested_port
         if self.port_fallback:
-            self.start_notice = (
-                f"port {self.requested_port} was already in use; started on {self.port} instead"
-            )
+            why = "was already in use" if taken else "can't be used on this computer"
+            self.start_notice = f"port {self.requested_port} {why}; started on {self.port} instead"
         else:
             self.start_notice = None
         server.gateway = self  # type: ignore[attr-defined]
@@ -839,6 +939,9 @@ class Gateway:
             _log.warning("could not advertise the gateway over mDNS", exc_info=True)
 
     def stop(self) -> None:
+        self._stop_learning()
+        for errand in list(self._errands):  # a routine that isn't done is due at the next start
+            errand.hang_up()
         self.proactive_monitor.stop()
         backup_stop = getattr(self, "_backup_stop", None)
         if backup_stop is not None:
@@ -948,9 +1051,9 @@ class Gateway:
                 deadline = time.monotonic() + 300
                 while prompt_id not in self._perm_answers:
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    if remaining <= 0 or self._was_stopped(emit):
                         return "no"
-                    self._perm_cv.wait(remaining)
+                    self._perm_cv.wait(min(remaining, 0.25))
                 return self._perm_answers.pop(prompt_id)
         finally:
             with self._perm_cv:
@@ -988,7 +1091,11 @@ class Gateway:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return "ERROR: no answer — the question timed out."
-                    self._ask_cv.wait(remaining)
+                    if self._was_stopped(emit):
+                        # Stop used to answer permissions only, so a reply stopped at a question
+                        # kept every new message out for the rest of its five minutes.
+                        return "ERROR: the reply was stopped before the question was answered."
+                    self._ask_cv.wait(min(remaining, 0.25))
                 return self._ask_answers.pop(prompt_id)
         finally:
             with self._ask_cv:
@@ -1274,11 +1381,13 @@ class Gateway:
         Returns True when the lock was acquired (caller must release)."""
         if self._turn_lock.acquire(blocking=False):
             return True  # no turn running
-        self._stop(self.engine)
-        # Unblock a pending permission wait too, or the lock acquisition
-        # below would time out against its 300s wait.
-        self.deliver_permission("no")
-        got = self._turn_lock.acquire(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        got = False
+        while not got and time.monotonic() < deadline:
+            # Again and again: a turn that is just beginning has no call to hang up yet, and it
+            # clears the engine's flag, which took this Stop with it.
+            self._stop(self.engine)
+            got = self._turn_lock.acquire(timeout=0.25)
         if got:
             # We own the lock now, so the turn is finished; clear the flag so
             # the next turn can run. If we DIDN'T get the lock the turn is
@@ -1286,6 +1395,22 @@ class Gateway:
             # don't pretend we interrupted it.
             self.engine._abort_turn = False
         return got
+
+    def end_replies(self, timeout: float = 3.0) -> None:
+        """Quitting: stop every reply, and wait until what there is of it is in its chat.
+
+        A process that just ended took along a message whose model was still loading. The locks
+        are kept, because nothing may begin any more: a reply's next step would have the model
+        loaded again for nobody.
+        """
+        deadline = time.monotonic() + timeout
+        with self._actors_lock:
+            actors = list(self._actors.values())
+        for actor in actors:
+            self._stop(actor["engine"])
+        self._interrupt_turn(timeout)
+        for actor in actors:
+            actor["lock"].acquire(timeout=max(0.0, deadline - time.monotonic()))
 
     def _stop(self, engine) -> None:
         """End *engine*'s turn now, also while the model hasn't said anything yet.
@@ -1295,24 +1420,48 @@ class Gateway:
         Ollama went on for nobody and every new message was refused as "still working".
         """
         engine._abort_turn = True
-        call = self._calls.get(id(engine))
+        call = hang_up.turns.get(engine)
         if call is not None:
             call.hang_up()
 
+    def _was_stopped(self, emit) -> bool:
+        """Has the turn that talks through *emit* been stopped? For what it waits for besides a
+        model, whichever thread that is on."""
+        call = self._calls.get(id(emit))
+        return call is not None and call.ended
+
     @contextlib.contextmanager
-    def _stoppable(self, engine) -> Iterator[hang_up.Call]:
-        """Everything *engine*'s turn asks a model goes over one call, which `_stop` hangs up."""
-        session = getattr(engine.client, "_session", None)
-        if session is not None:
-            hang_up.listen(session)
-        call = self._calls[id(engine)] = hang_up.Call()
+    def _stoppable(self, engine, emit) -> Iterator[hang_up.Call]:
+        """Everything *engine*'s turn asks a model goes over one call, which `_stop` hangs up.
+
+        So does the page by closing the connection. That used to be noticed when something was
+        written to it, and a model that is being loaded or reads a long chat writes nothing for
+        minutes: a page that was reloaded meanwhile was told "still working on the previous
+        message" for as long, about an answer nobody would see. It also makes up for a Stop
+        pressed so soon after Send that it got here first, because the page hangs up as well.
+        """
+        call = hang_up.turns[engine] = self._calls[id(emit)] = hang_up.Call()
         # A Stop left over from the last turn would end this one unseen.
         engine._abort_turn = False
+        over = threading.Event()
+        gone: Callable[[], bool] | None = getattr(emit, "gone", None)
+
+        def watch() -> None:
+            while gone is not None and not over.wait(0.5):
+                if gone():
+                    self._stop(engine)
+                    return
+
+        watcher = threading.Thread(target=watch, name="cagentic-page-watch", daemon=True)
+        watcher.start()
         try:
             with hang_up.on(call):
                 yield call
         finally:
-            self._calls.pop(id(engine), None)
+            over.set()
+            watcher.join()  # or it could still stop the turn after this one
+            hang_up.turns.pop(engine, None)
+            self._calls.pop(id(emit), None)
 
     def is_busy(self) -> bool:
         """Is a turn in flight, on the main engine or any saved-session actor?
@@ -1326,28 +1475,90 @@ class Gateway:
         return self._answering() or self.pulls.active() or self.big_pulls.active()
 
     def _answering(self) -> bool:
-        if self._turn_lock.locked() or self._routine_lock.locked():
+        return self._routine_lock.locked() or self._replying()
+
+    def _replying(self) -> bool:
+        """Is somebody waiting for a reply, in whichever chat?"""
+        if self._turn_lock.locked():
             return True
         with self._actors_lock:
             actors = list(self._actors.values())
         return any(a["lock"].locked() for a in actors)
 
-    def _at_work(self, spec: str) -> str:
-        """What this very model is needed for right now: "reply", "routine", or "" for nothing."""
-        key = self._model_id(spec)
+    def _at_work(self, spec: str) -> bool:
+        """Is this very model needed right now, for a reply or for an errand?"""
         # The one the reply began with; another can have been chosen for the next message.
         writing = self.agent.state.active_model_spec if self._active_emit is not None else ""
         with self._actors_lock:
             others = [a["model_spec"] for a in self._actors.values() if a["lock"].locked()]
-        if key in [self._model_id(m) for m in (writing, *others) if m]:
-            return "reply"
-        if self._routine_lock.locked() and key == self._model_id(self._routine_model):
-            return "routine"
-        return ""
+        others += [errand.model for errand in list(self._errands)]
+        return self._model_id(spec) in [self._model_id(m) for m in (writing, *others) if m]
 
-    def _answering_with(self, spec: str) -> bool:
-        """Is this very model writing a reply? The other ones can leave memory meanwhile."""
-        return bool(self._at_work(spec))
+    def _in_use(self, spec: str) -> bool:
+        """At work, or learning from the reply it has just written? Then it isn't freed yet."""
+        learning = [e.learner.using for e in self._engines()]
+        models = [_spec_for(*using) for using in learning if using is not None]
+        return self._at_work(spec) or self._model_id(spec) in map(self._model_id, models)
+
+    def _engines(self) -> list:
+        with self._actors_lock:
+            return [self.engine, *(a["engine"] for a in self._actors.values())]
+
+    def _stop_learning(self) -> None:
+        """What a model learns from a chat never keeps anybody waiting for the model."""
+        for engine in self._engines():
+            engine.learner.stop()
+
+    @contextlib.contextmanager
+    def _errand(self, engine, busy: Callable[[], bool]) -> Iterator[hang_up.Call]:
+        """What *engine* asks its model on this thread is something nobody sits waiting for.
+
+        *busy* says when it has to wait itself: see `hang_up.Errand`. A cloud model answers
+        everybody at once, and there it is an ordinary call.
+        """
+        spec = self._spec_of(engine)
+
+        def ready() -> bool:
+            row, known = self._in_memory(spec)
+            return not known or (row.get("state") == "loaded" and not row.get("reload"))
+
+        if not self._runs_here(engine):
+            with hang_up.on(call := hang_up.Call()):
+                yield call
+            return
+        errand = hang_up.Errand(spec, busy, ready)
+        self._errands.add(errand)
+        try:
+            with hang_up.on(errand):
+                yield errand
+        finally:
+            self._errands.discard(errand)
+            self.model_memory.reply_over()
+
+    def _go_first(self, spec: str) -> None:
+        """A message for a local model is next, before everything that nobody waits for."""
+        self._stop_learning()
+        for errand in list(self._errands):
+            if self._model_id(errand.model) == self._model_id(spec):
+                errand.make_way()
+            else:
+                errand.hang_up()  # its next request would push this model out again
+
+    def _end_errands(self, why: str, spec: str = "") -> None:
+        """Somebody has decided about the memory, or about *spec* alone, so what goes on unseen
+        there is over. Waits until it is, because it can be in the middle of a tool."""
+        self._stop_learning()
+        ended = [
+            errand
+            for errand in list(self._errands)
+            if not spec or self._model_id(errand.model) == self._model_id(spec)
+        ]
+        for errand in ended:
+            errand.why = why
+            errand.hang_up()
+        patience = time.monotonic() + 2
+        while any(errand in self._errands for errand in ended) and time.monotonic() < patience:
+            time.sleep(0.02)
 
     def list_chats(self) -> list[dict]:
         self._save_current()
@@ -1528,6 +1739,9 @@ class Gateway:
 
     def context_status(self) -> dict:
         """The context meter for the open chat, whether or not a reply is running."""
+        with self._model_lock:
+            if self._active_emit is None:  # what Ollama said about the model since it was chosen
+                self._fit_to_model(self.engine, ask=False)
         return {"id": self.session["id"], **self.engine.context_usage()}
 
     def current_chat(self) -> dict:
@@ -1553,6 +1767,19 @@ class Gateway:
         finally:
             self._turn_lock.release()
 
+    def _own_background(self) -> None:
+        """What a chat has started in the background tells its result to that chat alone.
+
+        It goes in front of the next message. There was one background for all chats, so that
+        could be another chat's, and what a local model had found out was read by the company
+        whose model answers there (Dec 2026).
+        """
+        chat = str(self.session["id"])
+        self._backgrounds = {k: b for k, b in self._backgrounds.items() if not b.idle()}
+        mine = self._backgrounds.setdefault(chat, BackgroundExecutor(tasks=self.engine.task_graph))
+        mine.errand = lambda: self._errand(self.engine, lambda: bool(self._unanswered))
+        self.engine.background = self.engine.executor.background = mine
+
     def _new_chat_unlocked(self, project: dict | None = None) -> dict:
         self._save_current()
         if project is not None:
@@ -1562,6 +1789,7 @@ class Gateway:
         self.engine.project_context = ""
         self.engine.reset()
         self.engine.session_id = self.session["id"]
+        self._own_background()
         self._activate_session_project()
         if project is not None:
             sessions.save(self.session)
@@ -1646,7 +1874,7 @@ class Gateway:
                 return {"error": _CHAT_BUSY}
         data = sessions.load(chat_id)
         if not data:
-            return {"error": "It isn't there any more. Was it deleted in another window?"}
+            return {"error": _CHAT_GONE}
         if data.get("project") is not None:
             try:
                 data["project"] = self.validate_project(data["project"])
@@ -1659,6 +1887,7 @@ class Gateway:
         self.session = data
         self.engine.load_messages(data.get("messages", []))
         self.engine.session_id = self.session["id"]
+        self._own_background()
         # Apply project config if chat belongs to a project
         pid = data.get("project_id", "")
         if pid:
@@ -1714,50 +1943,6 @@ class Gateway:
             return False
         return not any(m.get("role") == "user" for m in messages)
 
-    def _generate_chat_title(
-        self,
-        engine,
-        session: dict,
-        *,
-        messages: list[dict] | None = None,
-        client=None,
-        model: str | None = None,
-    ) -> str:
-        """Generate and persist a short title with the chat's active model."""
-        msgs = [
-            m
-            for m in (messages if messages is not None else engine.messages)
-            if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()
-        ]
-        if not msgs:
-            return session.get("title") or "New chat"
-        fallback_title = sessions.derive_title(
-            messages or session.get("messages") or engine.messages
-        )
-
-        title = self._ask_title(client or engine.client, model or engine.model, msgs)
-        if not title:
-            # Model unavailable — fall back to the first user message
-            title = fallback_title
-        # Title generation runs after the conversation lock is released so it
-        # can never block New chat. Merge only the title into the newest saved
-        # copy: a fast chat switch or second turn must not be overwritten by
-        # the snapshot used to generate this title.
-        latest = sessions.load(str(session.get("id") or ""))
-        if latest is not None:
-            latest_title = latest.get("title")
-            if latest_title not in (None, "", "untitled", "New chat", fallback_title):
-                session["title"] = latest_title
-                return latest_title
-            latest["title"] = title
-            sessions.save(latest)
-        else:
-            sessions.save({**session, "title": title})
-        session["title"] = title
-        if self.session.get("id") == session.get("id"):
-            self.session["title"] = title
-        return title
-
     @staticmethod
     def _ask_title(client, model: str, msgs: list[dict]) -> str:
         """Ask *model* for a 3-6 word title; "" when it can't give one."""
@@ -1786,24 +1971,33 @@ class Gateway:
         Mete's call (Dec 21): the title used to be written after the reply, and
         before the stream ended, so on a large local model a finished reply kept
         Stop up for minutes. Now it comes first, from the user's message alone.
+        It is no reason to wait long for an answer, though: a model that needs more than
+        TITLE_PATIENCE is hung up on, and its chats are named by their first words from then on.
         Not every client's request can be hung up on, so it runs on its own thread while
         this waits for Stop: New chat still answers at once.
         Returns False when the turn was stopped while waiting.
         """
         result: dict[str, str] = {}
-        client, model = engine.client, engine.model
+        client, model, spec = engine.client, engine.model, self._spec_of(engine)
+        # An attachment by its name. Its whole path ended up in the sidebar.
+        message = re.sub(rf'@"?{re.escape(UPLOAD_DIR)}/[^/\s]+/([^\s"]+)"?', r"\1", message)
         first = [{"role": "user", "content": message}]
+        asking = hang_up.Call()
 
         def work() -> None:
-            with hang_up.on(call):
+            with hang_up.on(asking):
                 result["title"] = self._ask_title(client, model, first)
 
         worker = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
-        worker.start()
-        while worker.is_alive():
-            if call.ended:
-                return False
+        if spec not in self._slow_to_name:
+            worker.start()
+        patience = time.monotonic() + TITLE_PATIENCE
+        while worker.is_alive() and not call.ended:
+            if time.monotonic() > patience:
+                self._slow_to_name.add(spec)
+                break
             worker.join(0.1)
+        asking.hang_up()
         if call.ended:
             return False
         title = result.get("title") or sessions.derive_title(first)
@@ -1813,11 +2007,6 @@ class Gateway:
         sessions.save({**session, "messages": list(session.get("messages") or []) or first})
         emit("chat_titled", {"id": session.get("id"), "title": title})
         return True
-
-    def autotitle_chat(self) -> dict:
-        """Ask the active model for a short title for the current chat."""
-        title = self._generate_chat_title(self.engine, self.session)
-        return {"title": title, "chats": self.list_chats()}
 
     def rename_chat(self, chat_id: str, title: str) -> dict:
         title = (title or "").strip()
@@ -1921,9 +2110,10 @@ class Gateway:
         canned fallback as the day's run — so chatting at 8:00 silently cost
         you the morning plan. It no longer holds the turn lock either: a
         routine that can call tools takes long enough that the user's next
-        message would have bounced off "still working" for the whole run.
+        message would have bounced off "still working" for the whole run. Such a
+        message goes first, and the routine carries on after the reply.
         """
-        if self._turn_lock.locked() or not self._model_spec:
+        if self._replying() or not self._model_spec:
             return None
         if not self._routine_lock.acquire(blocking=False):
             return None
@@ -1931,28 +2121,62 @@ class Gateway:
             from . import routine_agent, subagent
 
             with self._model_lock:  # one model, whatever is being chosen at this moment
+                spec = self._spec_of(self.engine)
                 # Its own client where the shared one is not thread-safe (the
                 # cloud clients' requests.Session) — a chat may start mid-run.
-                client = subagent._client_for(self.engine, None)
-                model = self.engine.model
-                self._routine_model = str(self.agent.state.active_model_spec or "")
-                tools_enabled = self.engine.state.tools_enabled
-            run = routine_agent.run_routine(
-                routines.build_prompt(routine),
-                client=client,
-                model=model,
-                config=self.config,
-                workspace=self._default_workspace,
-                home=self.engine.state.home,
-                tools_enabled=tools_enabled,
-                permission_rules=self.engine.state.permission_rules,
-            )
+                client = subagent.own_client(self.engine)
+                worker = SimpleNamespace(
+                    client=client,
+                    model=self.engine.model,
+                    state=SimpleNamespace(active_model_spec=spec),
+                )
+            run = None
+            with self._errand(worker, self._replying) as call:
+                try:
+                    if self._runs_here(worker):
+                        if not self._routine_may_load(str(routine.get("id") or ""), spec):
+                            return None
+                        self._bring_in_model(worker, lambda *_: None, call)
+                    if not call.ended:
+                        run = routine_agent.run_routine(
+                            routines.build_prompt(routine),
+                            client=client,
+                            model=worker.model,
+                            spec=spec,
+                            config=self.config,
+                            workspace=self._default_workspace,
+                            home=self.engine.state.home,
+                            tools_enabled=takes_tools(spec, self.config),
+                            permission_rules=self.engine.state.permission_rules,
+                        )
+                except Exception as e:
+                    if not call.ended:
+                        raise RuntimeError(str(e)) from e
+            if run is None or (call.ended and not run.actions):
+                if call.why:
+                    raise RuntimeError(call.why)
+                return None  # a chat needed the memory, or the app is quitting
             run.text = _clean(run.text)
             return run.render()
         finally:
             self._routine_lock.release()
 
-    # -- settings -----------------------------------------------------------
+    def _routine_may_load(self, routine: str, spec: str) -> bool:
+        """Whether a routine can have its model now: it is in memory, or nothing else is.
+
+        Loading it unseen would push out a model somebody is using, here or in another program.
+        That one leaves by itself some time after its last use, so the routine waits for that.
+        """
+        key = self._model_id(spec)
+        inside = [row for row in self.memory_status()["models"] if row["state"] != "error"]
+        if not inside or any(self._model_id(row["name"]) == key for row in inside):
+            self._routine_waits.pop(routine, None)
+            return True
+        if time.time() - self._routine_waits.setdefault(routine, time.time()) < ROUTINE_PATIENCE:
+            return False
+        del self._routine_waits[routine]
+        there, wanted = (model_display_name(m)[0] for m in (inside[0]["name"], spec))
+        raise RuntimeError(f"{there} stayed in memory, so {wanted} wasn't loaded for it.")
 
     def get_settings(self) -> dict:
         # Collect models from all configured providers, flattened to one list.
@@ -1963,7 +2187,7 @@ class Gateway:
         # Current model shown with provider prefix if cloud.
         current = self._model_spec
         models = list(dict.fromkeys(models))
-        if current not in models:
+        if current and current not in models:
             models.insert(0, current)
         raw_gw_cfg = self.config.get("gateway")
         gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}
@@ -2102,29 +2326,12 @@ class Gateway:
     def _ensure_ollama_running(self) -> bool:
         """Start a local, installed Ollama that isn't answering, and wait for it.
 
-        A download is the one place where nothing answering has an obvious fix:
-        Ollama's tray app quits, or restarts to update itself, mid-download. The
-        desktop app already starts Ollama the same way at launch.
+        A download or a load is where nothing answering has an obvious fix: Ollama's tray app
+        quits, or restarts to update itself, in the middle of it.
         """
         from . import desktop
-        from .ollama_client import OllamaError
 
-        client = _build_client(self.config, "ollama")
-        host = str(getattr(client, "host", ""))
-        if not host or not desktop._is_local_host(host):
-            return False
-        command = desktop.ollama_launch_command()
-        if not command or not desktop.start_ollama(command):
-            return False
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            time.sleep(1.0)
-            try:
-                client.list_models()
-                return True
-            except OllamaError:
-                continue
-        return False
+        return desktop.wake_ollama(_build_client(self.config, "ollama")) == ""
 
     def _refresh_model_list(self) -> None:
         """Re-ask every provider for its models, so a fresh download shows up."""
@@ -2424,16 +2631,13 @@ class Gateway:
     def load_model(self, model: str) -> tuple[dict, int]:
         """Start putting a local model in memory; the page follows it in `model_memory.status`."""
         provider, name = _parse_model((model or "").strip())
-        if provider == "magnitude":
-            if not magnitude.valid_model(name):
-                return {"error": "That isn't a valid model name."}, 400
-            self.big_memory.load(name)
-            return self.memory_status(), 200
-        if provider != "ollama" or re.search(r"[:-]cloud$", name):
+        big = provider == "magnitude"
+        if not (big or provider == "ollama") or re.search(r"[:-]cloud$", name):
             return {"error": "That model runs in the cloud, so there is nothing to load."}, 400
-        if not model_hub.valid_model_name(name):
+        if not (magnitude.valid_model(name) if big else model_hub.valid_model_name(name)):
             return {"error": "That isn't a valid model name."}, 400
-        self.model_memory.load(name)
+        self._end_errands("Another model was loaded meanwhile.")
+        (self.big_memory if big else self.model_memory).load(name)
         return self.memory_status(), 200
 
     def memory_status(self) -> dict:
@@ -2453,6 +2657,7 @@ class Gateway:
             provider != "ollama" or not model_hub.valid_model_name(name)
         ):
             return {"error": "That isn't a model on this computer."}, 400
+        self._end_errands("Its model was unloaded meanwhile.", "" if everything else model)
         try:
             if everything:
                 self.big_memory.unload_all()
@@ -2463,41 +2668,40 @@ class Gateway:
             return {"error": str(exc)}, 502
         return self.memory_status(), 200
 
-    def _make_room(self, engine: str) -> None:
-        """Before a load by *engine*: free what the other one holds, as Ollama does among its own
-        models. Never while something is being answered, by whichever model."""
-        if self._answering():
-            return
-        try:
-            (self.model_memory if engine == "magnitude" else self.big_memory).unload_all()
-        except Exception:
-            _log.debug("could not make room for a model", exc_info=True)
+    def _make_room(self, engine: str, hold: Callable[[str], bool] = lambda why: True) -> None:
+        """Before a load by *engine*: have the other one free what it holds, as Ollama does among
+        its own models, and wait until it has.
 
-    def _hand_over_memory(self, before: str) -> None:
-        """Free the model just switched away from when the new one runs on the other engine.
-
-        Each engine sizes its models against the memory that is free, and neither can ask the
-        other to move over: 12 GB left loaded in Ollama would push most of a big model to the
-        SSD. Best-effort and in the background; a switch must not wait for it, or fail with it.
+        Each engine sizes a model against the memory that is free, and neither can ask the other
+        to move over: 12 GB still in Ollama would push most of a big model to the SSD for as long
+        as it stays loaded. A model that is answering somebody finishes first, as in Ollama. *hold*
+        is told what the load waits for, and says whether it is still wanted.
         """
-        old, name = _parse_model(before or "")
-        new = _parse_model(self._model_spec)[0]
-        if {old, new} != {"ollama", "magnitude"} or self._answering():
-            return
-
-        def free() -> None:
-            try:
-                if old == "ollama":
-                    self.model_memory.unload(name)
-                elif magnitude.alive(magnitude.base_url()):
-                    magnitude.engine.act("stop", name)
-            except Exception:
-                _log.debug("could not free %s", before, exc_info=True)
-            if new == "magnitude":
-                # Starting it takes a while the first time, so begin before the first message.
-                magnitude.engine.ensure()
-
-        threading.Thread(target=free, name="cagentic-free-model", daemon=True).start()
+        other: Any = self.model_memory if engine == "magnitude" else self.big_memory
+        asked: set[str] = set()
+        answering = False
+        patience = time.monotonic() + model_memory.UNLOAD_GRACE
+        while hold("reply" if answering else "room"):
+            inside = answering = False
+            for row in other.rows():
+                needed = self._at_work(row["name"])
+                if row["state"] not in ("loaded", "loading", "unloading"):
+                    continue
+                if needed and row["state"] == "loading":
+                    continue  # for somebody else's message; waiting for each other would never end
+                inside, answering = True, answering or needed
+                if needed or row["name"] in asked:
+                    continue
+                asked.add(row["name"])
+                try:
+                    other.unload(row["name"])
+                except Exception:
+                    _log.debug("could not free %s", row["name"], exc_info=True)
+            if answering:
+                patience = time.monotonic() + model_memory.UNLOAD_GRACE
+            if not inside or time.monotonic() > patience:
+                return
+            time.sleep(0.1)
 
     def delete_local_model(self, model: str) -> tuple[dict, int]:
         from .ollama_client import OllamaError
@@ -2551,8 +2755,6 @@ class Gateway:
         if selected and not self._turn_lock.acquire(blocking=False):
             return busy, 409
         try:
-            if selected and self._routine_lock.locked():
-                return {"error": "A routine is using this model. Try again when it is done."}, 409
             with self._actors_lock:
                 mine = {
                     k: a for k, a in self._actors.items() if self._model_id(a["model_spec"]) == key
@@ -2561,6 +2763,7 @@ class Gateway:
                     return busy, 409
                 for chat_id in mine:
                     del self._actors[chat_id]
+            self._end_errands("Its model was deleted meanwhile.", spec)
             remove()
             if not selected:
                 return {}, 200
@@ -2595,14 +2798,19 @@ class Gateway:
         return next((m for m in models if self._model_id(m) != deleted), "")
 
     def _select_no_model(self) -> None:
-        """The last model is gone. An empty choice also lets the app's first-run screen offer
-        a model at the next start, where the deleted one's name would only fail."""
+        """The last model is gone. An empty choice is one the app opens with, where the deleted
+        one's name would only fail."""
         with self._model_lock:
             self._model_spec = self.agent.model = ""
             if self._active_emit is None:
                 self._use_chosen_model()
         self.config["model"] = ""
         self._persist_command_config()
+
+    @property
+    def model(self) -> str:
+        """The chosen model's spec, "" while there is none."""
+        return self._model_spec
 
     def choose_first_model(self, spec: str) -> bool:
         """Choose *spec* if there is no model yet. Whoever asked for one meanwhile was first."""
@@ -2612,11 +2820,19 @@ class Gateway:
             return not self.set_model(spec).get("error")
 
     def _model_for_chat(self, spec: str) -> str:
-        """A saved chat's own model, or the selected one if its model has been deleted."""
+        """A saved chat's own model, or the selected one if its model has been deleted.
+
+        The same without a key for it: the chat can still be read, and go on with another model.
+        """
         spec = str(spec or "").strip()
         if not spec or self._model_id(spec) == self._model_id(self._model_spec):
             return self._model_spec
         provider, name = _parse_model(spec)
+        if provider in _PROVIDER_NAMES:
+            try:
+                _build_client(self.config, provider)
+            except MissingKeyError:
+                return self._model_spec
         if provider == "magnitude":
             known = [m["id"] for m in magnitude.engine.known_models()]
             return spec if name in known else self._model_spec
@@ -2811,9 +3027,6 @@ class Gateway:
     def abort_generation(self) -> None:
         """Abort the current streaming generation."""
         self._stop(self.engine)
-        # A turn blocked in a permission wait holds the turn lock for up to
-        # 300s — answer "no" so it wakes up and winds down immediately.
-        self.deliver_permission("no")
 
     def update_settings(self, data: dict) -> dict:
         cfg = self.config
@@ -3004,7 +3217,7 @@ class Gateway:
             if dial is None:
                 errors.append(f"unknown tuning setting: {name}")
                 continue
-            wrong = command_utils.validate_config_value(dial.key, value)
+            wrong = command_utils.validate_config_value(dial.key, value, self.config)
             if wrong:
                 errors.append(wrong)
                 continue
@@ -3352,16 +3565,14 @@ class Gateway:
         model = (model or "").strip()
         if not model:
             return {"model": self._model_spec}
-        before = self._model_spec
         error = self._activate_model(model)
         if error:
             return {"error": error, "model": self._model_spec}
-        self._hand_over_memory(before)
         self.config["model"] = self._model_spec
         save_error = self._persist_command_config()
         if save_error:
             return {"error": save_error, "model": self._model_spec}
-        if self._active_emit is not None:
+        if self._active_emit is not None and not self._waiting:
             # The reply on screen is still the other model's, so the page can say from when on.
             return {"model": self._model_spec, "after_reply": True}
         return {"model": self._model_spec}
@@ -3374,10 +3585,8 @@ class Gateway:
             return "model name is required"
         try:
             new_client = _build_client(self.config, provider)
-        except MissingKeyError:
-            return f"{_PROVIDER_NAMES[provider]} needs an API key. Add it in Settings > Models."
         except RuntimeError as exc:
-            return str(exc)
+            return client_problem(provider, exc)
         with self._model_lock:
             self.agent.client = self.agent.engine.client = new_client
             self.agent.model = model_name
@@ -3394,17 +3603,22 @@ class Gateway:
         """
         with self._actors_lock:  # these hold a client of their own
             self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
-        if _parse_model(self._model_spec)[0] not in _PROVIDER_NAMES:
+        # Without its key at the start the app runs without a model, and the choice is still there.
+        chosen = self._model_spec or str(self.config.get("model") or "")
+        if _parse_model(chosen)[0] not in _PROVIDER_NAMES:
             return
-        if self._activate_model(self._model_spec) is None:
+        if self._activate_model(chosen) is None:
+            self.start_problem = ""
+            return
+        if not self._model_spec:
             return
         # Without a key none of its models can answer, as if this one had been deleted.
         following = self._model_after(self._model_spec)
         if not following or self.set_model(following).get("error"):
             self._select_no_model()
 
-    def _use_chosen_model(self) -> str:
-        """Give the chat's engine the chosen model. Returns the one it had, or "" if that is it.
+    def _use_chosen_model(self) -> None:
+        """Give the chat's engine the chosen model.
 
         Only between replies (`_begin_reply`, `_end_reply`). A choice used to go through at once:
         a reply that was using tools carried on with the new model after its next one, and what
@@ -3413,7 +3627,7 @@ class Gateway:
         before = str(self.agent.state.active_model_spec or "")
         if self.engine.client is self.agent.client and before == self._model_spec:
             self.engine.model = self.agent.model
-            return ""
+            return
         if _sent_to(self._model_spec) not in ("", _sent_to(before)):
             # The pass that looks for something to remember reads what was said since the last
             # one. Left to the new model, a private chat with a local one went to a company
@@ -3422,16 +3636,33 @@ class Gateway:
             self.engine.learner.restart(self.engine.messages)
         self.engine.client = self.agent.client
         self.engine.model = self.agent.model
-        tools_supported = bool(
-            _config.get_model_capability(self.config, self._model_spec, "tools_supported", True)
-        )
-        self.agent.state.update(
-            active_model_spec=self._model_spec,
-            tools_enabled=tools_supported,
-        )
-        self.agent.engine.refresh_system_prompt()
-        self.engine.refresh_system_prompt()
-        return before if before != self._model_spec else ""
+        self.agent.state.update(active_model_spec=self._model_spec)
+        self._fit_to_model(self.engine, ask=False)
+        self._refresh_shared_prompts()
+
+    @staticmethod
+    def _spec_of(engine) -> str:
+        """The model that answers in *engine*, which another choice doesn't change meanwhile."""
+        return str(engine.state.active_model_spec or engine.model or "")
+
+    @staticmethod
+    def _fit_to_model(engine, *, ask: bool = True) -> None:
+        """Have *engine* offer its tools in the way its model can take them.
+
+        Named in the instructions instead of defined beside them when the model doesn't know
+        tools: it refuses the whole message over them. And when the definitions leave no room for
+        the chat: they are 4,400 tokens of what may be 8,000, where the names are a hundred.
+        """
+        native = takes_tools(Gateway._spec_of(engine), engine.config or {}, ask=ask)
+        if native:
+            window = engine.context_window()
+            fixed = approx_schema_tokens(engine._tool_schemas()) + approx_tokens(
+                [m for m in engine.messages if m.get("role") == "system"]
+            )
+            native = window - fixed >= max(2048, window // 4)
+        if native != engine.state.tools_enabled:
+            engine.state.update(tools_enabled=native)
+            engine.refresh_system_prompt()
 
     def _begin_reply(self, emit: Any) -> None:
         with self._model_lock:
@@ -3439,12 +3670,11 @@ class Gateway:
             self._use_chosen_model()
         self._thread_context.emit = emit
 
-    def _end_reply(self) -> str:
-        """Returns the model that wrote it if another one has been chosen meanwhile."""
+    def _end_reply(self) -> None:
         with self._model_lock:
             self._active_emit = None
             self._thread_context.emit = None
-            return self._use_chosen_model()
+            self._use_chosen_model()  # another one may have been chosen meanwhile
 
     def presence(self) -> dict:
         """The one answer an allowed website may read: that Cagentic is here.
@@ -3622,6 +3852,8 @@ class Gateway:
             if model_spec == self._model_spec
             else _build_client(self.config, provider)
         )
+        if not local_models.in_memory(client, model_name):
+            return None  # it isn't worth pushing out the model in use; the plain summary will do
         transcript = json.dumps(normalize_messages_for_api(older), ensure_ascii=False, default=str)
         prompt = (
             "Create a compact but complete hidden context summary of the conversation below. "
@@ -3630,7 +3862,7 @@ class Gateway:
             "Do not invent facts. Organize it for another model to continue the work without "
             "seeing the omitted messages.\n\n" + transcript
         )
-        result = client.chat(
+        result = local_models.for_one_request(client).chat(
             model=model_name,
             messages=[{"role": "user", "content": prompt}],
             tools=None,
@@ -3820,18 +4052,121 @@ class Gateway:
     def _run_on_main(self, message: str, shown: str, emit, panels: bool | None = None) -> None:
         """A turn of the chat that is open, for a caller that holds the turn lock; it is released
         here."""
-        self._begin_reply(emit)
         try:
+            self._begin_reply(emit)
             self._answer(self.engine, self.session, message, shown, emit, panels)
         finally:
-            wrote_it = self._end_reply()
             try:
+                self._end_reply()
                 self._save_current()
             except Exception:
-                _log.warning("failed to save chat after turn", exc_info=True)
+                _log.warning("failed to finish a turn", exc_info=True)
             self._turn_lock.release()
-            if wrote_it:
-                self._hand_over_memory(wrote_it)
+            self.model_memory.reply_over()
+
+    def _in_memory(self, spec: str) -> tuple[dict, bool | None]:
+        """What the model menu says about a local model ({} when it isn't in memory), and whether
+        its engine tells at all: None while it is only slow to say."""
+        big = local_models.is_big(spec)
+        status = {} if big else self.model_memory.status()
+        rows = self.big_memory.rows() if big else status["models"]
+        key = self._model_id(spec)
+        row = next((r for r in rows if self._model_id(r["name"]) == key), {})
+        if big or status["ollama"] != "slow":
+            return row, True
+        return row, None if self.model_memory.still_asking() else False
+
+    def _bring_in_model(self, engine, emit, call: hang_up.Call) -> None:
+        """Have this turn's local model in memory before anything is asked of it.
+
+        Asked while it isn't, its engine loads it first and says nothing until that is done:
+        minutes for a model bigger than the graphics card. Until Dec 2026 the page said "Thinking"
+        all that time, and a model that can't be loaded was tried twice, for the chat's name and
+        for the reply. So it is loaded the way the Load button does it: once, where the model menu
+        shows it and can cancel it, and with the reason when it fails. The page is told with
+        `model` events. Raises _NoReply when no answer will come.
+        """
+        spec = waiting = began = ""
+        told: dict[str, Any] = {}
+
+        def tell(state: str, waits_for: str = "", size: int = 0) -> None:
+            nonlocal told
+            name = model_display_name(spec)[0]
+            now: dict[str, Any] = {"state": state, "waits_for": waits_for, "model": spec}
+            now["name"] = name
+            now["size"] = size or (told.get("size", 0) if told.get("model") == spec else 0)
+            if now != told:
+                told = now
+                emit("model", dict(now))
+
+        try:
+            while not call.ended:
+                if engine is self.engine:
+                    # Somebody tired of waiting picks another model, and wants the answer from
+                    # that. Under the lock, or it could be the one with the client of the other.
+                    with self._model_lock:
+                        self._use_chosen_model()
+                chosen = self._spec_of(engine)
+                if chosen != spec:
+                    if began:
+                        self._stop_loading(began)
+                    spec, waiting, began = chosen, "", ""
+                    if not spec:
+                        raise _NoReply(NO_MODEL)
+                    if not self._runs_here(engine):
+                        break
+                    if not isinstance(call, hang_up.Errand):
+                        self._go_first(spec)
+                row, known = self._in_memory(spec)
+                state = row.get("state", "")
+                if state == "loaded" and (waiting or not row.get("reload")):
+                    break
+                if known is False and not row:
+                    break  # a server that doesn't say what is loaded: just ask the model
+                if waiting and state == "error":
+                    raise _NoReply(row["error"])
+                if waiting and known and not row:
+                    name = model_display_name(spec)[0]
+                    raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
+                if state == "loading":
+                    waiting = spec
+                    tell("loading", row.get("waits_for") or "", row.get("file_size") or 0)
+                elif not waiting and (known or row):
+                    waiting = began = spec
+                    self._memory_of(spec).load(_parse_model(spec)[1])
+                    continue
+                call.wait(1.0 if local_models.is_big(spec) else 0.25)
+        except _ClientGone:
+            call.hang_up()  # nobody is left to read an answer
+            raise
+        finally:
+            if call.ended and began:
+                self._stop_loading(began)
+        if call.ended:
+            return
+        if began and not local_models.is_big(spec):
+            engine.client.use_briefly(engine.model)  # also when a Stop comes before the reply
+        if told:
+            tell("ready")
+
+    @staticmethod
+    def _runs_here(engine) -> bool:
+        """Is this engine's model one that has to be in this computer's (or its server's) memory?"""
+        from .magnitude_client import MagnitudeClient
+        from .ollama_client import OllamaClient
+
+        if isinstance(engine.client, OllamaClient):
+            return not re.search(r"[:-]cloud$", engine.model)
+        return isinstance(engine.client, MagnitudeClient)
+
+    def _memory_of(self, spec: str) -> Any:
+        return self.big_memory if local_models.is_big(spec) else self.model_memory
+
+    def _stop_loading(self, spec: str) -> None:
+        try:
+            self._memory_of(spec).unload(_parse_model(spec)[1])
+        except Exception:
+            _log.warning("could not stop loading %s", spec, exc_info=True)
 
     def _answer(
         self, engine, session: dict, message: str, shown: str, emit, panels: bool | None = None
@@ -3843,22 +4178,45 @@ class Gateway:
         """
         taken = completed = False
         partial = _PartialReply()
-        with self._stoppable(engine) as call:
+        self._unanswered.add(id(engine))
+        with self._stoppable(engine, emit) as call:
             try:
                 if engine is self.engine:
                     # Refresh the user's live goals/calendar context before every turn.
                     self._rebuild_suffix()
                 nameless = self._needs_autotitle(session, engine.messages)
+                self._waiting = engine is self.engine
+                try:
+                    self._bring_in_model(engine, emit, call)
+                finally:
+                    self._waiting = False
+                if call.ended:
+                    return
+                own_session = getattr(engine.client, "_session", None)
+                if own_session is not None:  # a cloud model's: its requests end with a Stop, too
+                    hang_up.listen(own_session)
                 # Inside the turn lock, so the chat's own profile and approval mode apply to this
                 # turn and are put back before anything else uses the shared engine.
                 with self._chat_settings_applied(session, engine, engine.state, panels=panels):
+                    self._fit_to_model(engine)
                     if nameless and not self._title_before_reply(
                         engine, session, shown, emit, call
                     ):
                         return
+                    blind = "vision" not in (
+                        abilities(self._spec_of(engine), self.config) or ["vision"]
+                    )
+                    before = engine.messages[-1:]
                     for ev in engine.submit_message(message, display_prompt=shown):
                         # The first event comes just before the message is in the chat.
                         taken = taken or ev.kind != "user"
+                        if ev.kind in _FIRST_WORDS:
+                            self._unanswered.discard(id(engine))
+                        if blind and engine.messages[-1:] != before:
+                            blind = False
+                            if engine.messages[-1].get("images"):
+                                name = model_display_name(self._spec_of(engine))[0]
+                                emit("warn", {"text": CANNOT_SEE.format(name=name)})
                         if call.ended:
                             # The engine clears its flag as it starts, which loses a Stop from
                             # right before. And whatever it complains about now is only the
@@ -3873,6 +4231,8 @@ class Gateway:
                     taken = True
             except _ClientGone:
                 raise
+            except _NoReply as e:
+                emit("error", {"text": str(e)})
             except Exception as e:
                 # The emit callback may discard this (a headless caller, a dead SSE
                 # client, a test stub), so log the traceback too. Flattening every
@@ -3885,6 +4245,9 @@ class Gateway:
                     self._keep_question(engine, message, shown)
                 if not completed:
                     partial.keep(engine.messages)
+                self._unanswered.discard(id(engine))
+                if call.ended:  # Stop is for everything the model does
+                    self._stop_learning()
 
     @staticmethod
     def _keep_question(engine, message: str, shown: str) -> None:
@@ -3955,6 +4318,7 @@ class Gateway:
             )
             engine.executor.widget_action = self.engine.executor.widget_action
             engine.executor.ask_user = self.ask_user
+            engine.background.errand = lambda: self._errand(engine, lambda: bool(self._unanswered))
             engine.system_suffix = self._composed_suffix()
             engine.project_context = context
             engine.load_messages(data.get("messages", []))
@@ -3986,8 +4350,12 @@ class Gateway:
         self, session_id: str, message: str, emit, panels: bool | None = None
     ) -> None:
         actor = self._session_actor(session_id)
-        if actor is None or not actor["lock"].acquire(blocking=False):
-            emit("error", {"text": "session is busy or unavailable"})
+        if actor is None:
+            missing = sessions.load(session_id) is None
+            emit("error", {"text": _CHAT_GONE if missing else NO_MODEL})
+            return
+        if not actor["lock"].acquire(blocking=False):
+            emit("error", {"text": _CHAT_BUSY})
             return
         engine = actor["engine"]
         data = actor["session"]
@@ -4006,6 +4374,7 @@ class Gateway:
             ]
             sessions.save(data)
             actor["lock"].release()
+            self.model_memory.reply_over()
 
     # -- slash command handler for web UI -----------------------------------
 
@@ -4074,7 +4443,7 @@ class Gateway:
                 return {
                     "ok": True,
                     "text": (
-                        f"current model: {self._model_spec}\n"
+                        f"current model: {self._model_spec or 'none'}\n"
                         "use /models, then /model <number|unique words>"
                     ),
                 }
@@ -4127,7 +4496,7 @@ class Gateway:
             groups = (
                 agent.state.tool_groups if agent.state.tool_groups is not None else DEFAULT_GROUPS
             )
-            lines = [f"model:     {self._model_spec}"]
+            lines = [f"model:     {self._model_spec or 'none'}"]
             lines.append(f"name:     {agent.state.user_name or '(not set)'}")
             lines.append(f"workspace: {agent.state.workspace}")
             lines.append(
@@ -4383,7 +4752,7 @@ class Gateway:
             if key_error:
                 return {"ok": False, "text": key_error}
             value = command_utils.parse_config_value(arg2)
-            value_error = command_utils.validate_config_value(arg1, value)
+            value_error = command_utils.validate_config_value(arg1, value, cfg)
             if value_error:
                 return {"ok": False, "text": value_error}
             if arg1 == "tool_groups" and value is not None:
@@ -4919,9 +5288,6 @@ class _Handler(BaseHTTPRequestHandler):
             b = self._body()
             self._json(gw.rename_chat(str(b.get("id", "")), str(b.get("title", ""))))
             return
-        if path == "/api/chats/autotitle":
-            self._json(gw.autotitle_chat())
-            return
         if path == "/api/settings":
             result = gw.update_settings(self._body())
             self._json(result, status=400 if result.get("error") else 200)
@@ -5037,7 +5403,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(b"not found", "text/plain", status=404)
 
-    def _begin_sse(self):
+    def _begin_sse(self) -> _Stream:
         """Set up SSE response headers and return an emit callback."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -5045,15 +5411,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-        def emit(kind: str, data: dict) -> None:
-            payload = json.dumps({"kind": kind, "data": data})
-            try:
-                self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
-                self.wfile.flush()
-            except OSError:
-                raise _ClientGone()
-
-        return emit
+        return _Stream(self)
 
     def _stream_chat(
         self,

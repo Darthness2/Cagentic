@@ -14,6 +14,7 @@ CAGENTIC_E2E_CHROMIUM to use a browser binary that's already on the machine.
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -348,6 +349,34 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
     assert errors == []
 
 
+def test_the_page_says_what_a_message_waits_for(app, page, monkeypatch) -> None:
+    """A 36 GB model takes minutes to load, and the page called that "Thinking 185s"."""
+    gw, _ = app
+    pg, errors = page
+    steps = {name: threading.Event() for name in ("engine", "loading", "loaded")}
+    model = {"model": "qwen3:8b", "name": "qwen3:8b", "size": 5_200_000_000}
+
+    def bring_in(_engine, emit, _call) -> None:
+        emit("model", {"state": "loading", "waits_for": "engine", **model, "size": 0})
+        steps["engine"].wait(10)
+        emit("model", {"state": "loading", "waits_for": "", **model})
+        steps["loading"].wait(10)
+        emit("model", {"state": "ready", "waits_for": "", **model})
+        steps["loaded"].wait(10)
+
+    monkeypatch.setattr(gw, "_bring_in_model", bring_in)
+    send(pg, "hi there")
+    label = pg.locator(".thinking-label")
+    sync_api.expect(label).to_have_text("Starting Ollama")
+    steps["engine"].set()
+    sync_api.expect(label).to_have_text("Loading Qwen3 8B into memory (5.2 GB)")
+    steps["loading"].set()
+    sync_api.expect(label).not_to_contain_text("Loading")
+    steps["loaded"].set()
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=10000)
+    assert errors == []
+
+
 def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) -> None:
     """The Load button and its in-between state, against a pretend Ollama."""
     gw, _ = app
@@ -562,3 +591,42 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
 def _shot(pg, name):
     if os.environ.get("CAGENTIC_E2E_SHOTS"):
         pg.screenshot(path=f"{os.environ['CAGENTIC_E2E_SHOTS']}/{name}.png")
+
+
+def test_the_question_before_a_quit_is_one_of_the_pages_own_dialogs(page):
+    """The desktop shell puts it into the page (desktop_assets/update.js), because Windows' own box
+    only knows "OK" and "Cancel"."""
+    pg, errors = page
+    script = Path(gateway_module.__file__).parent / "desktop_assets" / "update.js"
+    pg.evaluate(
+        "() => { window.said = []; window.stopped = 0; const own = abortGeneration;"
+        " window.abortGeneration = () => { window.stopped++; own(); };"
+        " window.pywebview = {api: {answer_quit: yes => said.push(yes)}}; }"
+    )
+    pg.evaluate(script.read_text(encoding="utf-8"))
+
+    def ask(percent: int) -> bool:
+        return pg.evaluate(
+            "p => cagenticUpdate.ask({title: 'Quit Cagentic?', yes: 'Quit anyway',"
+            " no: 'Keep downloading', message: `Qwen3 8B is still downloading: ${p}%.`})",
+            percent,
+        )
+
+    question = pg.locator("#cagentic-quit")
+    pg.evaluate("() => { state.busy = true; }")  # where Escape alone would stop the reply
+    assert ask(43) is True
+    sync_api.expect(pg.locator("#cagentic-quit-no")).to_be_focused()
+    assert ask(51) is True
+    sync_api.expect(question).to_contain_text("51%")
+    assert question.count() == 1
+    pg.keyboard.press("Escape")
+    sync_api.expect(question).to_have_count(0)
+    assert pg.evaluate("() => [said, stopped]") == [[False], 0]
+    ask(60)
+    pg.click("#cagentic-quit-yes")
+    ask(70)
+    assert pg.evaluate("() => cagenticUpdate.ask(null)") is True, "nothing is lost any more"
+    sync_api.expect(question).to_have_count(0)
+    assert pg.evaluate("() => said") == [False, True]
+    pg.evaluate("() => { state.busy = false; }")
+    assert errors == []

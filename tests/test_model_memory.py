@@ -8,6 +8,7 @@ purpose, and Unload pressed while a model is still loading has to win.
 
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -130,7 +131,7 @@ def test_cancel_ends_a_load_at_once() -> None:
 def test_cancel_before_ollama_was_even_asked() -> None:
     # Making room in the other engine comes first and can take a while.
     fake, room = FakeOllama(), threading.Event()
-    memory = ModelMemory(lambda: fake, make_room=lambda: room.wait(5) and None)
+    memory = ModelMemory(lambda: fake, make_room=lambda hold: room.wait(5) and None)
     memory.load("big")
     memory.unload("big")
     room.set()
@@ -315,19 +316,19 @@ def test_only_a_reply_by_that_model_holds_up_its_unload(tmp_path, monkeypatch) -
     gw = Gateway(agent, {"gateway": {"port": 19534}}, port=19534)
     with gw._turn_lock:
         # Held for a moment by much else, a delete of this very model among it.
-        assert not gw._answering_with("qwen3")
+        assert not gw._at_work("qwen3")
         gw._begin_reply(lambda *_: None)
-        assert gw._answering_with("qwen3:latest") and not gw._answering_with("other")
-        assert not gw._answering_with("magnitude:qwen3")
+        assert gw._at_work("qwen3:latest") and not gw._at_work("other")
+        assert not gw._at_work("magnitude:qwen3")
         # Chosen meanwhile, it answers from the next message on.
         gw._activate_model("other")
-        assert gw._answering_with("qwen3") and not gw._answering_with("other")
+        assert gw._at_work("qwen3") and not gw._at_work("other")
         gw._end_reply()
-        assert not gw._answering_with("qwen3")
+        assert not gw._at_work("qwen3")
     lock = threading.Lock()
     gw._actors["x"] = {"lock": lock, "model_spec": "magnitude:Big"}
     with lock:
-        assert gw._answering_with("magnitude:Big") and not gw._answering_with("qwen3")
+        assert gw._at_work("magnitude:Big") and not gw._at_work("qwen3")
 
 
 def test_a_slow_ollama_neither_holds_up_the_page_nor_empties_it(monkeypatch) -> None:
@@ -402,7 +403,7 @@ def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
     fake, room = FakeOllama(), threading.Event()
     fake.gate.clear()
     fake.files = [{"name": "big:latest", "size": 24}, {"name": "next", "size": 5}]
-    memory = ModelMemory(lambda: fake, make_room=lambda: room.wait(5) and None)
+    memory = ModelMemory(lambda: fake, make_room=lambda hold: room.wait(5) and None)
     memory.load("big")
     _until(lambda: memory.status()["models"][0]["waits_for"] == "room")
     room.set()
@@ -428,10 +429,14 @@ def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
 def test_changed_memory_settings_are_known_to_reload_the_model(monkeypatch) -> None:
     # A 36 GB model reloads for minutes with the next message, and nothing on screen said so.
     monkeypatch.setattr(ollama_client, "_LAST_ASKED", {})
-    monkeypatch.setattr(ollama_client, "_LONGEST", {})
+    monkeypatch.setattr(ollama_client, "_FACTS", {})
     longest = {"small:latest": 8192, "big": 262144}
-    limits = lambda self, name: {"context": longest.get(name, 0)}  # noqa: E731
-    monkeypatch.setattr(OllamaClient, "model_limits", limits)
+
+    def show(self, name: str, timeout: float = 5) -> dict:
+        info = {"general.architecture": "x", "x.context_length": longest.get(name, 0)}
+        return {"model_info": info}
+
+    monkeypatch.setattr(OllamaClient, "_show", show)
 
     def again(name: str, context: int, **settings) -> bool:
         client = OllamaClient(**{"num_ctx": 32768, **settings})
@@ -448,6 +453,78 @@ def test_changed_memory_settings_are_known_to_reload_the_model(monkeypatch) -> N
     OllamaClient(num_ctx=32768, load_options={"num_gpu": 20})._apply_keep_alive(asked)
     assert not again("big", 32768, load_options={"num_gpu": 20})
     assert again("big", 32768, load_options={"num_gpu": 30}) and again("big", 32768)
+    # And one whose length nobody can tell has shown it, once it was loaded for us.
+    OllamaClient(num_ctx=32768)._apply_keep_alive({"model": "unknown"})
+    assert not again("unknown", 4096)
+    assert ollama_client.known_facts("http://localhost:11434", "unknown")["context"] == 4096
+
+
+def test_what_a_model_can_do_is_asked_once(monkeypatch) -> None:
+    monkeypatch.setattr(ollama_client, "_FACTS", {})
+    asked: list[str] = []
+    told = {
+        "capabilities": ["completion", "tools"],
+        "model_info": {"general.architecture": "x", "x.context_length": 8192},
+    }
+
+    class Reply(_Answer):
+        def json(self) -> dict:
+            return told if asked[-1] == "/api/show" else {"models": listed}
+
+    def answer(url: str, **kw) -> Reply:
+        asked.append(url.removeprefix("http://h:1"))
+        return Reply()
+
+    monkeypatch.setattr(requests, "get", answer)
+    monkeypatch.setattr(requests, "post", answer)
+    client = OllamaClient("http://h:1")
+    # The list has it all.
+    listed = [
+        {"name": "New", "capabilities": ["completion"], "details": {"context_length": 4096}},
+        {"name": "old:latest", "details": {"family": "llama"}},
+    ]
+    client.list_models_detailed()
+    assert client.facts("new") == {"can": ["completion"], "context": 4096, "asked": False}
+    assert asked == ["/api/tags"]
+    # An older Ollama only says it about one model at a time.
+    assert client.facts("old")["can"] == ["completion", "tools"]
+    assert client.facts("old")["context"] == 8192
+    client.list_models_detailed()
+    assert client.facts("old")["context"] == 8192
+    assert asked == ["/api/tags", "/api/show", "/api/tags"]
+    # Downloaded again, the same name can be another file.
+    listed[0] = {"name": "new", "capabilities": ["completion", "vision"], "details": {}}
+    client.list_models_detailed()
+    assert "vision" in ollama_client.known_facts("http://h:1", "NEW:latest")["can"]
+
+
+def test_a_model_nobody_can_describe_is_asked_about_again(monkeypatch) -> None:
+    monkeypatch.setattr(ollama_client, "_FACTS", {})
+    replies = [_Answer(500), _Answer(200, '{"capabilities": ["vision"]}')]
+    monkeypatch.setattr(requests, "post", lambda url, **kw: replies.pop(0))
+    client = OllamaClient("http://h:1")
+    assert client.facts("m")["can"] is None  # Ollama was only starting
+    assert client.facts("m")["can"] == ["vision"]
+
+
+def test_quitting_can_free_what_this_run_loaded_and_nothing_else(monkeypatch) -> None:
+    # Only the chosen model was freed: one used before a switch stayed for half an hour, and one
+    # that another program had loaded was thrown out although this app never sent it anything.
+    monkeypatch.setattr(ollama_client, "_LAST_ASKED", {})
+    monkeypatch.setattr(requests, "post", lambda url, **kw: _Answer(200))
+    monkeypatch.setattr(Call, "post", lambda _, url, **kw: _Answer(200))
+    here, there = OllamaClient("http://h:1"), OllamaClient("http://h:2")
+    here.load("Qwen3:latest")
+    here.short_answer("hf.co/A/B:Q4", "name this")
+    there.load("qwen3")
+    here.load_check("just-downloaded")  # gone by itself, and nobody has asked it anything
+    asked = [("http://h:1", "qwen3"), ("http://h:1", "hf.co/a/b:q4"), ("http://h:2", "qwen3")]
+    assert ollama_client.models_asked_for() == asked
+    assert here.unload("qwen3")
+    assert ollama_client.models_asked_for() == asked[1:]
+    monkeypatch.setattr(requests, "post", lambda url, **kw: _Answer(500))
+    assert not here.unload("hf.co/A/B:Q4")
+    assert ollama_client.models_asked_for() == asked[1:]
 
 
 def test_every_way_to_write_a_name_is_the_same_model() -> None:
@@ -504,6 +581,94 @@ def test_ollamas_nanosecond_times_are_read_on_every_python() -> None:
 class _Answer:
     def __init__(self, status: int = 200, text: str = "{}") -> None:
         self.status_code, self.text = status, text
+
+    def json(self) -> dict:
+        return json.loads(self.text)
+
+
+def _kept(keep) -> tuple[object, list[str]]:
+    client, payload = OllamaClient("http://h:1", keep_alive=keep), {"model": "m"}
+    client._apply_keep_alive(payload)
+    return payload.get("keep_alive"), ollama_client.used_briefly("http://h:1")
+
+
+@pytest.mark.parametrize("keep", [0, 0.0, "0", "0s", "0m", "0.0s", "0h0m"])
+def test_unload_right_away_is_about_the_reply_not_each_request(keep) -> None:
+    # One reply is several requests: the chat's name, each step with a tool. With 0 in each, a
+    # 36 GB model was loaded from disk again for every one of them.
+    stay, used = _kept(keep)
+    assert stay == ollama_client.BRIEF_STAY and used == ["m"]
+    alone = OllamaClient("http://h:1", keep_alive=keep).for_one_request()
+    payload = {"model": "m"}
+    alone._apply_keep_alive(payload)
+    assert payload["keep_alive"] == 0 and ollama_client.used_briefly("http://h:1") == []
+
+
+def test_a_chats_name_does_not_keep_a_model_that_should_go(monkeypatch) -> None:
+    # The name has a request of its own, and that one asked for 30 minutes whatever was set: a
+    # Stop while a new chat was being named left the model there for as long.
+    sent: list[dict] = []
+    monkeypatch.setattr(requests, "post", lambda url, **kw: sent.append(kw["json"]) or _Answer())
+    client = OllamaClient("http://h:1", keep_alive=0)
+    client.short_answer("m", "name this")
+    assert sent[0]["keep_alive"] == ollama_client.BRIEF_STAY
+    assert ollama_client.used_briefly("http://h:1") == ["m"]
+    client.for_one_request().short_answer("m", "name an old chat")
+    assert sent[1]["keep_alive"] == 0 and ollama_client.used_briefly("http://h:1") == []
+
+
+@pytest.mark.parametrize("keep", ["30m", "1.5h", -1, "-1m", 90, 0.5, None])
+def test_other_stays_are_sent_as_they_are(keep) -> None:
+    assert _kept(keep) == (keep, [])
+
+
+@pytest.mark.parametrize("keep", ["300", "1d", "soon", ""])
+def test_a_stay_ollama_cannot_read_does_not_fail_every_message(keep) -> None:
+    # Only a hand-written config.json can hold one; Settings shows the default for it.
+    assert _kept(keep) == ("30m", [])
+
+
+def test_unload_right_away_frees_the_model_when_the_reply_ends() -> None:
+    fake, busy = FakeOllama(), {"m"}
+    memory = ModelMemory(lambda: fake, answering=busy.__contains__)
+    fake.inside = {n: {"name": n, "size": 1, "expires_at": _in(300)} for n in ("m", "other")}
+    memory.reply_over()
+    assert _states(memory) == {"m": "loaded", "other": "loaded"}
+    ollama_client._BRIEFLY_USED.add((fake.host, "m"))
+    memory.reply_over()
+    time.sleep(0.4)
+    assert fake.unloads == []
+    busy.clear()
+    _until(lambda: _states(memory) == {"other": "loaded"})
+
+
+def test_every_kind_of_reply_says_when_it_is_over(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    from cagentic import routine_agent, sessions
+
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "m", tmp_path)
+    gw = Gateway(agent, {"gateway": {"port": 19535}}, port=19535)
+    over: list[str] = []
+    monkeypatch.setattr(gw.model_memory, "reply_over", lambda: over.append(gw.engine.model))
+    monkeypatch.setattr(type(gw.engine), "submit_message", lambda *a, **k: iter(()))
+    monkeypatch.setattr(Gateway, "_needs_autotitle", lambda *a: False)
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda *a, **k: [{"name": "m"}])
+    gw.run_turn("hi", lambda *a: None)
+    assert len(over) == 1
+    gw.engine.messages.append({"role": "user", "content": "hi"})
+    gw.edit_and_resend(0, "hello", lambda *a: None)
+    assert len(over) == 2
+    saved = sessions.make("m")
+    saved["messages"] = [{"role": "user", "content": "hello"}]
+    sessions.save(saved)
+    gw.run_session_turn(saved["id"], "hi", lambda *a: None)
+    assert len(over) == 3
+    monkeypatch.setattr(
+        routine_agent, "run_routine", lambda *a, **k: routine_agent.RoutineRun("ok")
+    )
+    gw._run_proactive_routine({"name": "Morning", "prompt": "plan"})
+    assert len(over) == 4
 
 
 @pytest.mark.parametrize(("keep", "sent"), [("1h", "1h"), (0, "30m"), ("0", "30m"), (-1, -1)])

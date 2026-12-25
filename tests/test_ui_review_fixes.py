@@ -136,6 +136,7 @@ def test_a_stopped_reply_is_kept(gw, monkeypatch) -> None:
         yield Message("delta", {"text": " that is never sent"})
 
     monkeypatch.setattr(gw.engine, "submit_message", fake_submit)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: None)  # there is no Ollama here
     seen: list[str] = []
 
     def emit(kind: str, data: dict) -> None:

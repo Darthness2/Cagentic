@@ -203,8 +203,9 @@ footer {
     <h1 id="ollamaTitle">Cagentic needs Ollama</h1>
     <p class="detail" id="ollamaDetail">Ollama runs AI models privately on this computer. Install it and Cagentic will pick it up on its own &#8212; no restart needed.</p>
     <div class="actions">
-      <button class="primary" type="button" data-action="get_ollama">Download Ollama</button>
+      <button class="primary" type="button" id="getOllama" data-action="get_ollama">Download Ollama</button>
       <button type="button" data-action="retry">Try again</button>
+      <button type="button" data-action="skip_setup">Continue without it</button>
     </div>
     <div class="hint">Waiting for Ollama&#8230;</div>
   </section>
@@ -314,7 +315,7 @@ footer {
     if (!btn || btn.disabled) return;
     var action = btn.dataset.action;
     if (action === 'pull') { if (selectedModel) call('pull_model', selectedModel); return; }
-    if (action === 'retry') view('starting');
+    if (action === 'retry' || action === 'skip_setup') view('starting');
     call(action);
   });
 
@@ -326,6 +327,7 @@ footer {
       if (s.view === 'ollama') {
         $('ollamaTitle').textContent = s.title || defaults.ollamaTitle;
         $('ollamaDetail').textContent = s.detail || defaults.ollamaDetail;
+        $('getOllama').hidden = !!s.remote;  // it runs, or should, on another computer
       }
       if (s.view === 'models') renderModels(s.models || []);
       if (s.view === 'pulling') {

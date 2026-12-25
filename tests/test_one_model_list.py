@@ -549,14 +549,11 @@ def test_a_model_magnitude_refuses_goes_to_ollama_if_it_can_run_there(gateway, e
 
 
 def test_load_and_unload_are_the_same_buttons(gateway, engine, monkeypatch):
-    freed = []
-    monkeypatch.setattr(gateway.model_memory, "unload_all", lambda: freed.append("ollama"))
     engine.shown = [row()]
     status, code = gateway.load_model(BIG)
     assert code == 200 and status["big"]
     assert [(m["name"], m["state"]) for m in status["models"]] == [(BIG, "loading")]
     until(lambda: ("load", BIG_ID) in engine.asked)
-    assert freed == ["ollama"]  # room for it, as Ollama makes among its own
     engine.shown = [row(state="loaded", memory=20 * GB)]
     (loaded,) = gateway.memory_status()["models"]
     assert (loaded["size"], loaded["cpu_percent"]) == (20 * GB, 25)
@@ -574,10 +571,62 @@ def test_a_load_that_fails_says_why_on_its_row(gateway, engine, monkeypatch):
     assert failed["error"] == "Not enough memory."
 
 
-def test_a_model_is_not_freed_while_something_is_being_answered(gateway, monkeypatch):
-    monkeypatch.setattr(gateway.model_memory, "unload_all", lambda: pytest.fail("freed"))
-    with gateway._turn_lock:
-        gateway._make_room("magnitude")
+@pytest.fixture()
+def ollamas(monkeypatch):
+    """What Ollama has in memory, and gives up when it is asked to."""
+    inside = {"qwen3:8b": 6 * GB, "gemma4:4b": 3 * GB}
+    monkeypatch.setattr(
+        OllamaClient,
+        "loaded_models",
+        lambda _self, **_k: [{"name": n, "size": size} for n, size in inside.items()],
+    )
+    monkeypatch.setattr(
+        OllamaClient, "unload", lambda _self, name, **_k: inside.pop(name, 0) or True
+    )
+    return inside
+
+
+def test_a_load_waits_until_the_other_engine_has_left_the_memory(
+    gateway, engine, ollamas, monkeypatch
+):
+    # The load began the moment Ollama had been told, and Magnitude fitted a 35 GB model into
+    # what was free at that moment: next to nothing of the graphics card.
+    agreed = []
+    monkeypatch.setattr(
+        OllamaClient, "unload", lambda _self, name, **_k: bool(agreed.append(name) or True)
+    )
+    gateway.load_model(BIG)
+    until(lambda: sorted(agreed) == ["gemma4:4b", "qwen3:8b"])
+    time.sleep(0.3)
+    assert engine.asked == []
+    ollamas.clear()
+    until(lambda: engine.asked == [("load", BIG_ID)])
+
+
+def test_a_model_that_is_answering_keeps_its_memory_until_it_is_done(gateway, engine, ollamas):
+    # "Load" on a model of the other engine during a reply loaded it into what the first one left
+    # over, where it stayed slow. The other models go at once.
+    gateway._begin_reply(lambda *a: None)
+    gateway.load_model(BIG)
+    until(lambda: list(ollamas) == ["qwen3:8b"])
+    time.sleep(0.3)
+    assert engine.asked == [] and list(ollamas) == ["qwen3:8b"]
+    gateway._end_reply()
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    assert not ollamas
+
+
+def test_a_load_says_that_it_waits_for_a_reply_and_can_be_cancelled(gateway, engine, monkeypatch):
+    assert "error" not in gateway.set_model(BIG)
+    engine.shown = [row(state="loaded")]
+    gateway._begin_reply(lambda *a: None)
+    gateway.load_model("qwen3:8b")
+    until(lambda: [m["waits_for"] for m in gateway.model_memory.rows()] == ["reply"])
+    gateway.unload_model("qwen3:8b")
+    gateway._end_reply()
+    time.sleep(0.3)
+    assert gateway.model_memory.rows() == []
+    assert engine.asked == []  # and nobody freed the other one for it
 
 
 def test_delete_is_the_same_button_too(gateway, engine):

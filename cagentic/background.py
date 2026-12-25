@@ -17,10 +17,12 @@ import logging
 import subprocess
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, ContextManager, List, Optional
 
+from .hang_up import Call
 from .tasks import TaskGraph, TaskKind, new_id
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,8 @@ class BackgroundExecutor:
         # Bound concurrency; acquired before starting a worker, released in
         # the runners' finally block.
         self._slots = threading.BoundedSemaphore(MAX_INFLIGHT)
+        # A front end where a person waits for the same model says here how a dream asks it.
+        self.errand: Callable[[], ContextManager[Call | None]] = nullcontext
 
     # -- internal helpers -----------------------------------------------
 
@@ -158,6 +162,12 @@ class BackgroundExecutor:
             time.sleep(0.1)
         return self.status(job_id)
 
+    def idle(self) -> bool:
+        """Nothing under way, and nothing left to tell."""
+        with self._lock:
+            under_way = any(job.status == "running" for job in self._jobs.values())
+            return not under_way and not self._notifications
+
     def drain_notifications(self) -> List[dict]:
         with self._lock:
             out = list(self._notifications)
@@ -259,7 +269,12 @@ class BackgroundExecutor:
 
     def _run_dream(self, job_id: str, prompt: str, run: Callable[[str], str]) -> None:
         try:
-            text = run(prompt) or ""
+            with self.errand() as call:
+                text = run(prompt) or ""
+            if call is not None and call.ended:
+                reason = call.why or "Its model was needed for something else."
+                self._finish(job_id, "failed", f"It was ended before it was done. {reason}")
+                return
             self._finish(job_id, "done", text)
         except Exception as e:
             logger.warning("background dream job %s failed", job_id, exc_info=True)

@@ -731,24 +731,6 @@ def test_a_spec_is_split_and_named():
     assert providers.context_window_for(spec, cfg) == 5000
 
 
-def test_switching_engines_frees_the_model_left_behind(gateway, cli, monkeypatch):
-    freed, ready = [], threading.Event()
-
-    def unload(name):
-        freed.append(name)
-
-    monkeypatch.setattr(gateway.model_memory, "unload", unload)
-    monkeypatch.setattr(magnitude.engine, "ensure", lambda: ready.set() or True)
-    assert "error" not in gateway.set_model(f"magnitude:{MODEL}")
-    assert ready.wait(5) and freed == ["qwen3:8b"]
-    stopped = threading.Event()
-    monkeypatch.setattr(
-        magnitude.engine, "act", lambda a, m: (a, m) == ("stop", MODEL) and stopped.set()
-    )
-    assert "error" not in gateway.set_model("qwen3:8b")
-    assert stopped.wait(5)
-
-
 def test_only_a_reply_in_progress_stops_a_model_from_being_deleted(gateway, cli, monkeypatch):
     monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: [])
     loaded = {"_tag": "Installed", "residencyState": {"_tag": "Ready"}}

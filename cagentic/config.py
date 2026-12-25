@@ -14,6 +14,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,10 @@ def config_path() -> Path:
     return config_dir() / "config.json"
 
 
+# Beside it, what couldn't be read any more when something was to be saved.
+BROKEN = "config.broken.json"
+
+
 _DEFAULTS: dict[str, Any] = {
     "model": None,
     "host": "http://localhost:11434",
@@ -46,14 +51,7 @@ _DEFAULTS: dict[str, Any] = {
     "user_name": None,  # how the assistant addresses you
     "tool_groups": None,  # None = cagentic.tools.DEFAULT_GROUPS
     "ollama": {
-        # Was 8192, which was wired for 2024-era models and is no longer a
-        # workable default: the tool schemas plus the system prompt are a fixed
-        # ~10k tokens that every request carries and no amount of compaction can
-        # shrink, so an 8k window left *negative* room for the conversation and
-        # tripped the engine's own "little fits in this context" warning on the
-        # very first turn. 32k clears the floor with room to work and is well
-        # within what current local coding models handle.
-        "num_ctx": 32768,
+        "num_ctx": None,  # automatic: tuning.AUTO_CONTEXT, or less if the model can't do that
         "keep_alive": "30m",
         "stream": True,
     },
@@ -122,7 +120,9 @@ _DEFAULTS: dict[str, Any] = {
 
 
 def _merge(base: dict, override: dict) -> dict:
-    out = dict(base)
+    # A copy all the way down. Sections the file doesn't have were the defaults' own dicts, so a
+    # key saved in Settings was a default from then on, and there again after it was removed.
+    out = copy.deepcopy(base)
     for k, v in override.items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _merge(out[k], v)
@@ -132,16 +132,66 @@ def _merge(base: dict, override: dict) -> dict:
 
 
 def load() -> dict:
+    return read()[0]
+
+
+def read() -> tuple[dict, str]:
+    """The settings, and what is wrong with the file they are in, as a sentence, or "".
+
+    There are always settings to go on with. The sentence is for a caller with somebody to tell.
+    """
     p = config_path()
-    if not p.exists():
-        return copy.deepcopy(_DEFAULTS)
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-        return copy.deepcopy(_DEFAULTS)
-    if not isinstance(data, dict):
-        return copy.deepcopy(_DEFAULTS)
-    return _merge(_DEFAULTS, _map_secrets(data, secret_store.unprotect))
+        raw = _read_bytes(p)
+    except FileNotFoundError:
+        return copy.deepcopy(_DEFAULTS), ""
+    except OSError:
+        logger.warning("could not open %s", p, exc_info=True)
+        wrong = "couldn't be opened"
+    else:
+        data = _parse(raw)
+        if data is not None:
+            return _merge(_DEFAULTS, _map_secrets(data, secret_store.unprotect)), ""
+        logger.warning("%s is damaged", p)
+        wrong = "is damaged" if _worth_keeping(raw) else "was empty"
+    return copy.deepcopy(_DEFAULTS), (
+        f"Your settings file {wrong}, so Cagentic started with the standard settings."
+        + (f" It is kept as {BROKEN} in the data folder." if wrong == "is damaged" else "")
+    )
+
+
+def _read_bytes(path: Path) -> bytes:
+    """The file's content, tried again for a moment when it can't be opened.
+
+    Windows refuses that while another program puts a new file in its place, as `save` does. The
+    settings were the standard ones then, and the next save made them so for good.
+    """
+    for wait in (0.02, 0.05, 0.1, 0.2):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            raise
+        except OSError:
+            time.sleep(wait)
+    return path.read_bytes()
+
+
+def _parse(raw: bytes) -> dict | None:
+    """The settings in a file's bytes, or None if there are none to be read.
+
+    json.loads finds out the encoding by itself. Windows editors like to save as UTF-16, or put
+    a mark in front of UTF-8, and either made every setting the standard one.
+    """
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _worth_keeping(raw: bytes) -> bool:
+    """Whether there is anything in the file. A power cut on Windows leaves zeros."""
+    return bool(raw.strip(b"\0\t\r\n "))
 
 
 def _map_secrets(value: Any, fn: Any) -> Any:
@@ -169,6 +219,9 @@ def save(cfg: dict) -> None:
 
     The file can hold API tokens, so the temp file is created 0600 BEFORE any
     bytes are written and fsynced before the replace.
+
+    A file that can't be read is moved aside, not written over: with one comma missing it may
+    still hold API keys and everything else somebody set.
     """
     d = config_dir()
     d.mkdir(parents=True, exist_ok=True)
@@ -185,6 +238,10 @@ def save(cfg: dict) -> None:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
+            if p.exists():
+                raw = _read_bytes(p)
+                if _parse(raw) is None and _worth_keeping(raw):
+                    os.replace(p, p.with_name(BROKEN))
             os.replace(tmp_name, p)
         except OSError:
             logger.warning("config save failed for %s", p, exc_info=True)
@@ -198,6 +255,11 @@ def save(cfg: dict) -> None:
 def default(key: str) -> Any:
     """The shipped value of a top-level setting."""
     return _DEFAULTS[key]
+
+
+def defaults() -> dict:
+    """The settings of a new installation."""
+    return copy.deepcopy(_DEFAULTS)
 
 
 def set_value(cfg: dict, dotted_key: str, value: Any) -> dict:

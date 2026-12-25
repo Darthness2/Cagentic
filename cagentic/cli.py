@@ -11,8 +11,11 @@ import os
 import secrets
 import sys
 import textwrap
+import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, cast
 
@@ -2564,14 +2567,110 @@ def _list_models_with_retry(client, attempts: int = 5, delay: float = 2.0):
     raise last_err
 
 
+def _settings_put_right(cfg: dict, *, damaged: bool) -> list[str]:
+    """Replace what the app can't use in its settings, and say what that was, in sentences.
+
+    What had to be replaced is saved at once, so it is said at one start and not at every one.
+    """
+    from .ollama_client import _normalize_host
+
+    said = []
+    if wrong := command_utils.put_right(cfg):
+        names = ", ".join(wrong[:3]) + (f" and {len(wrong) - 3} more" if len(wrong) > 3 else "")
+        said.append(
+            f"A setting couldn't be used and is back to its standard value: {names}."
+            if len(wrong) == 1
+            else f"Some settings couldn't be used and are back to their standard values: {names}."
+        )
+    if damaged or wrong:
+        try:
+            config.save(cfg)
+        except (OSError, TypeError, ValueError):
+            logger.warning("could not save the repaired settings", exc_info=True)
+    from_environment = os.environ.get("OLLAMA_HOST")
+    address = from_environment or cfg.get("host") or ""
+    try:
+        _normalize_host(address)
+    except ValueError:
+        said.append(
+            f"OLLAMA_HOST is set to {address}, which isn't an address Cagentic can use. It looks "
+            "for Ollama on this computer."
+            if from_environment
+            else f"The address {address} for Ollama can't be used, so Cagentic looks for it on "
+            "this computer. Correct it in Settings > Models."
+        )
+    return said
+
+
+# How long the end of a run may take, all of it together. Every part has a shorter limit of its own;
+# this is for one that hangs all the same, like an MCP server that doesn't listen. With what comes
+# after it, it has to stay below the 15 s an update's installer waits for the app to be gone.
+SHUTDOWN_PATIENCE = 9.0
+
+
+def _side_by_side(steps: Mapping[str, Callable[[], Any]], patience: float) -> None:
+    """Do all of *steps* at the same time, and wait for them no longer than *patience*.
+
+    One after the other, a frozen Ollama kept the clean-up of a download waiting, and the window's
+    process lived on for as long as its slowest part. What isn't done by then ends with it.
+    """
+
+    def run(name: str, step: Callable[[], Any]) -> None:
+        try:
+            step()
+        except Exception:
+            logger.warning("shutdown: %s failed", name, exc_info=True)
+
+    end = time.monotonic() + patience
+    threads = {
+        name: threading.Thread(target=run, args=(name, step), name=f"end-{name}", daemon=True)
+        for name, step in steps.items()
+    }
+    for thread in threads.values():
+        thread.start()
+    with contextlib.suppress(KeyboardInterrupt):  # a second Ctrl-C: they don't want to wait
+        for thread in threads.values():
+            thread.join(max(0.0, end - time.monotonic()))
+    if late := [name for name, thread in threads.items() if thread.is_alive()]:
+        logger.warning("shutdown: not waiting any longer for: %s", ", ".join(late))
+
+
+def _free_used_models(patience: float = 4.0) -> None:
+    """Free the memory of every model this run had Ollama load, and of no other one.
+
+    It used to be the chosen model, asked of the client the run had begun with. The one used before
+    a switch stayed in memory for half an hour then, and a model this run had only chosen was taken
+    from under another program that was working with it.
+    """
+    from .ollama_client import models_asked_for
+
+    # Half of it for the connection, half for the answer.
+    free = {
+        f"{name} on {host}": partial(OllamaClient(host).unload, name, patience / 2)
+        for host, name in models_asked_for()
+    }
+    _side_by_side(free, patience)
+
+
 def _run_runtime(args: RuntimeOptions) -> int:
     """Run chat, one-shot, or the desktop app's backend after Click has validated syntax."""
+    clean_up: list[Callable[[], None]] = []
+    try:
+        return _run_until_over(args, clean_up)
+    finally:
+        # Not through `atexit`: no thread can be started any more by then (Python 3.12 and later).
+        for step in clean_up:
+            step()
+
+
+def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) -> int:
     # "desktop" is reached only from desktop.py, never from the command line:
     # the gateway lives in the desktop app (window or tray), not as its own mode.
     desktop_mode = args.mode == "desktop"
     if desktop_mode and args.on_gateway is None:
         raise ValueError("desktop mode needs the window that hosts it (on_gateway)")
-    cfg = config.load()
+    cfg, damage = config.read()
+    problems = [damage] if damage else []  # what the app says about its settings once it is open
 
     # Runtime overrides are ephemeral. Persistent identity/model changes belong
     # to the explicit `setup` command.
@@ -2581,6 +2680,8 @@ def _run_runtime(args: RuntimeOptions) -> int:
         cfg["model"] = args.model
     if args.name:
         config.set_value(cfg, "user_name", args.name)
+    if desktop_mode:
+        problems += _settings_put_right(cfg, damaged=bool(damage))
 
     raw_workspace = args.cwd or Path(".")
     root = raw_workspace.expanduser().resolve()
@@ -2615,16 +2716,26 @@ def _run_runtime(args: RuntimeOptions) -> int:
     # Build initial client (Ollama by default; cloud if model has prefix).
     try:
         client = _build_client(cfg, provider)
-    except RuntimeError as e:
-        ui.error(str(e))
-        return 1
-    except ValueError as exc:
-        ui.error(f"invalid provider configuration: {exc}")
-        ui.warn("Pass a valid --host URL or correct the saved host setting, then retry.")
-        return 1
+    except (RuntimeError, ValueError) as exc:
+        if not desktop_mode:
+            if isinstance(exc, RuntimeError):
+                ui.error(str(exc))
+            else:
+                ui.error(f"invalid provider configuration: {exc}")
+                ui.warn("Pass a valid --host URL or correct the saved host setting, then retry.")
+            return 1
+        # In the app a key is added and an address corrected in Settings, so it has to open. The
+        # choice stays as it is saved: with the key the model is there again.
+        from .gateway import client_problem
 
-    # Normalize the Ollama host so /config shows the routable address.
-    if isinstance(client, OllamaClient):
+        problems.append(client_problem(provider, exc))
+        ui.warn(f"starting without {model_raw}: {problems[-1]}")
+        model_raw, provider = None, "ollama"
+        client = _build_client(cfg, provider)
+
+    # Normalize the Ollama host so /config shows the routable address. The app leaves it as it is
+    # saved: Settings has to show what there is to correct.
+    if isinstance(client, OllamaClient) and not desktop_mode:
         raw_host = (
             args.host or os.environ.get("OLLAMA_HOST") or cfg.get("host", "http://localhost:11434")
         )
@@ -2637,8 +2748,9 @@ def _run_runtime(args: RuntimeOptions) -> int:
                 f"connecting to {client.host} instead."
             )
 
-    model = model_raw
-    if not model:
+    # The app opens without a model, too: the first one is chosen in there.
+    model = model_raw or ""
+    if not model and not desktop_mode:
         if args.mode != "chat":
             ui.error("no model configured; pass --model MODEL or run `cagentic --setup`")
             return 1
@@ -2658,20 +2770,18 @@ def _run_runtime(args: RuntimeOptions) -> int:
                 return 1
             ui.info(f"saved model '{model}' to {config.config_path()}")
 
+    models: list[str] = []
     try:
-        with ui.Spinner("checking available models"):
-            models = _list_models_with_retry(client)
+        # Not in the app, which asks for its lists once the page is there. An Ollama that is
+        # still coming up, or a Magnitude that isn't running yet, held its window back for 8 s.
+        if not desktop_mode:
+            with ui.Spinner("checking available models"):
+                models = _list_models_with_retry(client)
     except OllamaError as e:
-        if desktop_mode:
-            # The app (or its start-at-sign-in launch) may come up before
-            # Ollama does — open anyway; chats error until it is reachable.
-            ui.warn(f"model list unavailable at startup: {e}")
-            models = []
-        else:
-            ui.error(str(e))
-            if isinstance(client, OllamaClient):
-                ui.warn("Is `ollama serve` running?")
-            return 1
+        ui.error(str(e))
+        if isinstance(client, OllamaClient):
+            ui.warn("Is `ollama serve` running?")
+        return 1
     available_names = {_parse_model_provider(item)[1] for item in models}
     if model not in available_names and models:
         if isinstance(client, OllamaClient):
@@ -2714,7 +2824,7 @@ def _run_runtime(args: RuntimeOptions) -> int:
             return
         _remember_tools_unsupported(cfg, _a.state.active_model_spec or _a.model)
         try:
-            config.save(cfg)
+            _save_settings(cfg, "models")
         except (OSError, TypeError, ValueError) as exc:
             ui.warn(f"could not save model capability: {exc}")
 
@@ -2746,16 +2856,22 @@ def _run_runtime(args: RuntimeOptions) -> int:
 
     from . import hooks as _hooks
 
-    _hooks.emit(
-        "SessionStart",
-        {
-            "event": "SessionStart",
-            "model": active_model_spec,
-            "workspace": str(agent.state.workspace),
-            "resumed": bool(resumed_session),
-        },
-        cfg,
-    )
+    started = {
+        "event": "SessionStart",
+        "model": active_model_spec,
+        "workspace": str(agent.state.workspace),
+        "resumed": bool(resumed_session),
+    }
+    if desktop_mode:
+        # Each handler may take its ten seconds, and nobody sees why the window is empty.
+        threading.Thread(
+            target=_hooks.emit,
+            args=("SessionStart", started, cfg),
+            name="cagentic-session-start",
+            daemon=True,
+        ).start()
+    else:
+        _hooks.emit("SessionStart", started, cfg)
 
     saved_groups = config.get_value(cfg, "tool_groups", None)
     if isinstance(saved_groups, list):
@@ -2804,43 +2920,31 @@ def _run_runtime(args: RuntimeOptions) -> int:
     # The gateway, when this run is the desktop app (it is the gateway).
     gateway_holder: dict = {"server": None}
 
-    # Shutdown handlers: unload model + shut down MCP / browser / gateway.
-    import atexit
     import signal
 
     _shutdown_done = {"flag": False}
 
     def _shutdown(*_):
+        """Free the used models, let the replies be saved, stop the servers this run started."""
         if _shutdown_done["flag"]:
             return
         _shutdown_done["flag"] = True
-        if not args.dry_run:
-            try:
-                client.unload(agent.model)
-            except Exception:
-                logger.warning("shutdown: client.unload failed", exc_info=True)
-        try:
-            if agent.state.mcp is not None:
-                shutdown_mcp = getattr(agent.state.mcp, "shutdown", None)
-                if callable(shutdown_mcp):
-                    shutdown_mcp()
-        except Exception:
-            logger.warning("shutdown: MCP shutdown failed", exc_info=True)
-        try:
-            if agent.state.browser is not None:
-                stop_browser = getattr(agent.state.browser, "stop", None)
-                if callable(stop_browser):
-                    stop_browser()
-        except Exception:
-            logger.warning("shutdown: browser stop failed", exc_info=True)
-        try:
-            if gateway_holder["server"] is not None:
-                gateway_holder["server"].stop()
-        except Exception:
-            logger.warning("shutdown: gateway stop failed", exc_info=True)
+        from . import magnitude
 
-    atexit.register(_shutdown)
-    import threading
+        gateway = gateway_holder["server"]
+        steps: dict[str, Callable[[], Any] | None] = {
+            "models": None if args.dry_run else _free_used_models,
+            "replies": getattr(gateway, "end_replies", None),
+            "gateway": getattr(gateway, "stop", None),  # it ends our Magnitude, too
+            "Magnitude": None if gateway else magnitude.engine.stop,
+            "MCP servers": getattr(agent.state.mcp, "shutdown", None),
+            "browser bridge": getattr(agent.state.browser, "stop", None),
+        }
+        _side_by_side({k: v for k, v in steps.items() if callable(v)}, SHUTDOWN_PATIENCE)
+        if not args.dry_run:
+            _free_used_models(2.0)  # what a reply or a chat's title asked for on its way out
+
+    clean_up.append(_shutdown)
 
     # signal.signal() only works on the main thread. The desktop app runs this
     # whole function on a worker so its GUI can own the main thread, and every
@@ -2859,8 +2963,11 @@ def _run_runtime(args: RuntimeOptions) -> int:
         from .gateway import Gateway
 
         gw = Gateway(agent, cfg, port=_configured_port(cfg, "gateway", 8700))
+        gw.start_problem = " ".join(problems)
         if not gw.start():
             ui.error(f"the gateway couldn't start: {gw.error}")
+            if args.result is not None:
+                args.result["error"] = gw.error
             return 1
         gateway_holder["server"] = gw
         if gw.start_notice:
@@ -2876,7 +2983,6 @@ def _run_runtime(args: RuntimeOptions) -> int:
                 pass
         except KeyboardInterrupt:
             pass
-        _shutdown()
         return 0
 
     if args.prompt is not None and args.stream_json:
