@@ -99,6 +99,7 @@ def ollama(monkeypatch) -> Ollama:
         OllamaClient, "list_models", lambda _s: [m["name"] for m in pretend.list_models_detailed()]
     )
     monkeypatch.setattr(OllamaClient, "model_limits", lambda _s, _m: {})
+    monkeypatch.setattr(OllamaClient, "delete_model", lambda _s, m: pretend.names.remove(m))
     monkeypatch.setattr(OllamaClient, "model_vram_status", lambda _s, m: pretend.inside.get(m))
     script = pretend.script
     for name in ("chat", "chat_stream", "chat_stream_assembled"):
@@ -444,3 +445,93 @@ def test_a_model_that_runs_on_ollamas_servers_is_not_on_this_computer(gw, pg, ol
     pg.click("#mmList .mm-item:has-text('GPT-OSS 120B')")
     expect(pg.locator("#msState")).to_have_text("Cloud")
     assert "Ollama\u2019s servers" in (pg.get_attribute("#modelSwitch", "title") or "")
+
+
+@pytest.mark.parametrize("names", [[LLAMA, QWEN, GEMMA], [QWEN, "nomic-embed-text", GEMMA], [QWEN]])
+def test_the_question_before_a_delete_names_the_model_that_answers_next(
+    gw, pg, ollama, names: list[str]
+) -> None:
+    """ "Cagentic switches to another one on this computer": to which one, the page knew and didn't
+    say. The sentence is the page's own, so this deletes the model and compares."""
+    ollama.names = list(names)
+    pg.evaluate("openModels('installed')")
+    expect(pg.locator("#mbList [data-dots]")).to_have_count(len(names))
+    pg.click(f'#mbList [data-dots="{QWEN}"]')
+    pg.click("#ctxMenu [data-do=delete]")
+    asked = pg.inner_text("#confirmMsg")
+    pg.click("#confirmOk")
+    until(pg, f"state.settings.model !== '{QWEN}'")
+    now = pg.evaluate("state.settings.model && modelTitle(state.settings.model)")
+    assert gw._model_spec == {3: names[0] if names[0] != QWEN else GEMMA, 1: ""}[len(names)]
+    if now:
+        assert f"goes on with {now}." in asked
+    else:
+        assert "only one here" in asked
+
+
+# -- when the app itself doesn't answer -------------------------------------------------------
+
+
+def test_an_app_that_is_gone_says_nothing_about_the_model(gw, pg, ollama) -> None:
+    """With the app gone the header went on saying "in memory and ready" with a green dot, and of a
+    model that wasn't loaded "Ollama is off". Unload stayed at "Unloading" for ever."""
+    ollama.load(QWEN)
+    pg.reload()
+    pg.click("#modelSwitch")
+    button = pg.locator(f'#mmList [data-mem="{QWEN}"]')
+    expect(button).to_have_text("Unload")
+    pg.route("**/api/models/unload", lambda route: route.abort())
+    button.click()
+    # Not even asked, so it is still there and can be pressed again.
+    expect(pg.locator("#appToast.show")).to_contain_text("isn\u2019t answering")
+    expect(button).to_have_text("Unload")
+
+    pg.route("**/api/**", lambda route: route.abort())
+    pg.evaluate("memPoll()")
+    # One request that got lost (a computer that just woke up) is no reason to say anything.
+    assert pg.inner_text("#gatewayStatusText") == ""
+    expect(pg.locator("#gatewayStatusText")).to_have_text("Cagentic isn\u2019t responding")
+    assert pg.get_attribute("#modelSwitch", "title").startswith("Cagentic isn\u2019t responding")
+    assert "ready" not in pg.get_attribute("#msDot", "class")
+    expect(button).to_be_hidden()
+    assert "In memory" not in pg.inner_text("#mmList")
+    assert "Ollama" not in pg.inner_text("#modelMenu")
+
+    pg.unroute("**/api/**")
+    pg.unroute("**/api/models/unload")
+    # It notices by itself when the app is back.
+    expect(pg.locator("#gatewayStatusText")).to_have_text("")
+    expect(button).to_have_text("Unload")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+
+
+def test_an_answer_that_never_comes_does_not_stop_the_asking(gw, pg, ollama) -> None:
+    """A connection that died without a word (a computer that slept) held the one question there
+    is for ever, so nothing on the page noticed anything any more."""
+    pg.evaluate("mem.patience=400")
+    held = []
+    pg.route(
+        "**/api/models/loaded",
+        lambda route: route.continue_() if held else held.append(route),
+    )
+    pg.evaluate("void memPoll()")
+    pg.wait_for_timeout(200)
+    ollama.load(QWEN)
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready", timeout=4000)
+    held[0].abort()
+
+
+def test_a_page_from_before_a_restart_offers_to_load_itself_again(gw, pg) -> None:
+    """Every start of the app hands out a new key. The page only said so to somebody who pressed
+    something, and went on showing the model as it was hours ago."""
+    pg.fill("#input", "half a question")
+    pg.wait_for_timeout(500)  # typed text is kept once the typing pauses
+    old, gw.token = gw.token, "another-key"
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#gatewayStatusText")).to_have_text("Reload this page")
+    assert "ready" not in pg.get_attribute("#msDot", "class")
+    pg.get_by_role("button", name="Reload", exact=True).click()
+    pg.wait_for_selector("#modelSwitch:enabled")
+    expect(pg.locator("#gatewayStatusText")).to_have_text("")
+    assert pg.input_value("#input") == "half a question"
+    assert old != gw.token

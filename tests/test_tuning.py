@@ -117,6 +117,14 @@ def test_an_empty_context_length_is_automatic(gw, sent) -> None:
     assert command_utils.validate_config_value("ollama.num_ctx", None) is None
 
 
+@pytest.mark.parametrize(("made_for", "automatic"), [(262144, 32768), (8192, 8192), (0, 32768)])
+def test_the_page_is_told_what_automatic_is(gw, monkeypatch, made_for: int, automatic: int) -> None:
+    # The page had no number for it and took 0: "0K tokens", in orange, on every new installation.
+    monkeypatch.setattr(OllamaClient, "model_limits", lambda self, model: {"context": made_for})
+    monkeypatch.setattr(gw, "_model_spec", "some-model")
+    assert gw.tuning_status()["auto_context"] == automatic
+
+
 def test_values_no_model_works_with_are_refused(gw) -> None:
     # One thread more than the processor has, and a model never finished loading; a batch of 1
     # crashed Ollama at every message; a context of 1 token was accepted.

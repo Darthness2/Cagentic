@@ -357,6 +357,7 @@ def test_an_unload_another_program_overruled_is_not_repeated() -> None:
     fake.inside["m"]["expires_at"] = _in(300)
     _until(lambda: _states(memory) == {"m": "loaded"})
     assert fake.unloads == ["m"]
+    assert "Another program" in memory.status()["models"][0]["error"]
 
 
 def test_load_takes_an_unload_back() -> None:
@@ -634,8 +635,71 @@ def test_unload_all_and_ollama_being_down() -> None:
     _until(lambda: _states(memory) == {})
     fake.up = False
     assert memory.status()["available"] is False
-    with pytest.raises(OllamaError):
-        memory.unload("a")
+    memory.unload("a")  # nothing is in the memory of an Ollama that isn't running
+    _until(lambda: _states(memory) == {})
+
+
+def test_an_unload_is_judged_by_what_is_loaded_not_by_its_answer() -> None:
+    # On a busy computer Ollama frees the model and answers a minute later. "Ollama didn't unload
+    # the model. Check that it is running" was said about one that was gone.
+    fake, answered = FakeOllama(), threading.Event()
+    memory = ModelMemory(lambda: fake)
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+
+    def unload(model: str, timeout: float = 5) -> bool:
+        fake.inside.pop(model)
+        answered.wait(5)
+        return False
+
+    fake.unload = unload  # type: ignore[method-assign]
+    began = time.monotonic()
+    memory.unload("m")
+    assert time.monotonic() - began < 0.1, "the click waited for Ollama"
+    _until(lambda: fake.inside == {})
+    assert _states(memory) == {"m": "unloading"}
+    answered.set()
+    _until(lambda: _states(memory) == {})
+
+
+def test_an_unload_that_fails_is_said_on_the_row_until_the_next_try() -> None:
+    # The reason was only told to a click that was still waiting, so after one second nobody
+    # heard it: "Unloading…", and the model was simply there again.
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake)
+    fake.inside = {n: {"name": n, "size": 1, "expires_at": _in(1800)} for n in ("m", "n")}
+    works = fake.unload
+    fake.unload = lambda model, timeout=5: False  # type: ignore[method-assign]
+    memory.unload("m")
+    _until(lambda: _states(memory)["m"] == "loaded")
+    rows = {row["name"]: row for row in memory.status()["models"]}
+    assert "didn't free" in rows["m"]["error"] and rows["n"]["error"] == ""
+    fake.unload = works  # type: ignore[method-assign]
+    memory.unload("m")
+    _until(lambda: _states(memory) == {"n": "loaded"})
+    memory.load("m")
+    _until(lambda: _states(memory) == {"n": "loaded", "m": "loaded"})
+    assert all(row["error"] == "" for row in memory.status()["models"])
+
+
+def test_a_click_is_answered_without_waiting_for_ollama(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    fake = FakeOllama()
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "m", tmp_path)
+    gw = Gateway(agent, {"gateway": {"port": 19533}}, port=19533)
+    monkeypatch.setattr(gw.model_memory, "_client", lambda: fake)
+    assert gw.memory_status()["ollama"] == "running"
+    fake.awake.clear()
+    began = time.monotonic()
+    freed, _ = gw.unload_model("m")
+    loading, _ = gw.load_model("big")
+    all_freed, _ = gw.unload_model("", everything=True)
+    assert time.monotonic() - began < 0.3, "a click waited for Ollama"
+    states = [{m["name"]: m["state"] for m in r["models"]} for r in (freed, loading, all_freed)]
+    assert states == [{"m": "unloading"}, {"m": "unloading", "big": "loading"}, {"m": "unloading"}]
+    assert freed["ollama"] == "running", "it was not asked, so nothing is known against it"
+    fake.awake.set()
 
 
 @pytest.mark.parametrize(

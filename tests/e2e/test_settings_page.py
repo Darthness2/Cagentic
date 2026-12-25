@@ -237,3 +237,114 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
         pg.click("#confirmOk")
         until(lambda n=left: pg.locator("#stDevices button").count() == n)
         until(lambda: pg.evaluate(inside))
+
+
+class Local:
+    """The chosen model as one that runs with Ollama, and what the page is told about it."""
+
+    def __init__(self, pg):
+        self.pg, self.asked = pg, []
+        self.tuning = {
+            "local": True,
+            "model": "test-model",
+            "auto_context": 32768,
+            "limits": {"context": 40960, "layers": 28, "parameters": {}},
+        }
+        self.rows: list[dict] = []
+        self.ollama = "running"
+        self.remote = False
+        pg.route("**/api/tuning", lambda r: r.fulfill(json=self.tuning))
+        pg.route("**/api/models/loaded", lambda r: r.fulfill(json=self.memory()))
+        pg.route("**/api/models/catalog", lambda r: r.fulfill(json=self.catalog()))
+        pg.route("**/api/models/load", self.press)
+        pg.route("**/api/models/unload", self.press)
+        self.look()
+
+    def look(self):
+        self.pg.evaluate("Promise.all([memPoll(), loadModelCatalog()]).then(()=>true)")
+
+    def memory(self):
+        up = self.ollama in ("running", "slow")
+        return {"available": up, "ollama": self.ollama, "problem": "", "models": self.rows}
+
+    def catalog(self):
+        model = {"spec": "test-model", "name": "Test Model", "remote": self.remote, "size": 10**9}
+        groups = [{"id": "local", "label": "On this computer", "models": [model]}]
+        return {"active": "test-model", "groups": groups}
+
+    def loaded(self, **more):
+        row = {"name": "test-model", "state": "loaded", "size": 2 * 10**9, "context": 8192}
+        self.rows = [{**row, "cpu_percent": 0, "expires_in": 900, **more}]
+        self.look()
+
+    def press(self, route):
+        self.asked.append((route.request.url.rsplit("/", 1)[-1], route.request.post_data_json))
+        route.fulfill(json=self.memory())
+
+    def says(self):
+        return self.pg.inner_text("#tnLoaded")
+
+
+def test_an_automatic_context_length_says_what_it_is(gw, pg):
+    # Nothing chosen counted as nothing at all: "0K tokens", the slider at the far left, and an
+    # orange warning that it leaves little room for the chat. That was every new installation.
+    local = Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: "up to 40K" in pg.inner_text("#tnCtxHint"))
+    assert "Automatic is 32K" in pg.inner_text("#tnCtxHint")
+    assert "pending" not in (pg.get_attribute("#tnCtxHint", "class") or "")
+    assert pg.get_attribute("#tnCtxRange", "aria-valuetext") == "Automatic, 32K tokens"
+    assert pg.evaluate("tnStops()[+$('#tnCtxRange').value]") == 32768
+    assert pg.get_attribute("#tn-num_ctx", "placeholder") == "Auto (32K)"
+    # A model made for less gets less, and that is worth saying.
+    local.tuning |= {"auto_context": 8192, "limits": {"context": 8192, "parameters": {}}}
+    pg.evaluate("tnLoadStatus()")
+    until(lambda: "no more than 8K" in pg.inner_text("#tnCtxHint"))
+    assert pg.get_attribute("#tnCtxRange", "aria-valuetext") == "Automatic, 8K tokens"
+
+
+def test_tuning_says_how_the_model_is_loaded_now(gw, pg):
+    # It was asked once, when the page opened: a model loaded, freed or chosen after that was still
+    # described as before, and a new context length never said that the model has to load again.
+    local = Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: local.says().startswith("Not loaded right now"))
+    local.loaded()
+    assert local.says() == "Loaded with 8K context, using 2 GB, all of it on the graphics card."
+    local.loaded(reload=True)
+    assert local.says().endswith(
+        "Your next message loads it again, with the settings you have now."
+    )
+    local.loaded(cpu_percent=100)
+    assert "runs on the processor alone" in local.says()
+    local.loaded(state="loading", waits_for="")
+    assert local.says() == "Loading into memory\u2026"
+    local.rows, local.ollama = [], "stopped"
+    local.look()
+    assert "isn\u2019t running" in local.says()
+    # What somebody is typing isn't touched by any of that.
+    pg.fill("#tn-top_p", "3")
+    pg.press("#tn-top_p", "Tab")
+    pg.wait_for_selector(".st-field-error:has-text('from 0 to 1')", timeout=5000)
+    local.ollama = "running"
+    local.loaded()
+    assert pg.input_value("#tn-top_p") == "3"
+
+
+def test_a_new_context_length_is_followed_by_what_it_does(gw, pg):
+    local = Local(pg)
+    local.loaded()
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: local.says().startswith("Loaded"))
+    local.rows[0]["reload"] = True  # what the server says once the setting is saved
+    pg.fill("#tn-num_ctx", "16384")
+    pg.press("#tn-num_ctx", "Tab")
+    until(lambda: "loads it again" in local.says())
+
+
+def test_ollamas_cloud_models_are_not_loaded_here(gw, pg):
+    local = Local(pg)
+    local.remote = True
+    local.look()
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: local.says().startswith("This is a cloud model."))

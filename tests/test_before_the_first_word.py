@@ -673,6 +673,17 @@ def test_a_routine_loads_its_model_where_it_can_be_seen_and_cancelled(gw, ollama
     assert ollama.loads == ["big"]
 
 
+def test_loading_the_model_a_routine_is_loading_ends_neither(gw, ollama) -> None:
+    ollama.can_load.clear()
+    routine = Routine(gw)
+    _until(lambda: [m["state"] for m in gw.memory_status()["models"]] == ["loading"])
+    gw.load_model("big")
+    ollama.can_load.set()
+    assert routine.ends_within(5)
+    assert routine.said == "All done." and ollama.hung_up == []
+    assert ollama.loads == ["big"]
+
+
 def test_a_routine_pushes_no_other_model_out(gw, ollama, monkeypatch) -> None:
     ollama.loaded = {"small": 8192}  # somebody uses it, here or in another program
     routine = Routine(gw)
