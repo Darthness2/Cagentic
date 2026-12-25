@@ -910,6 +910,33 @@ def test_load_and_unload_show_the_moment_they_are_pressed(dialog: Dialog) -> Non
     sync_api.expect(dialog.page.locator("#mbList [data-mem-detail]")).to_have_text(why)
 
 
+@pytest.mark.parametrize(
+    ("share", "says", "why"),
+    [
+        (0, "unloads in 5 min", "It unloads in 5 min"),
+        (
+            40,
+            "partly on the processor",
+            "40% of it runs on the processor, because the graphics card",
+        ),
+        (100, "on the processor", "It runs on the processor alone"),
+    ],
+)
+def test_a_model_on_the_processor_alone_is_not_called_partly_on_it(
+    dialog: Dialog, share: int, says: str, why: str
+) -> None:
+    """With all of it there, the row said "partly" and the tooltip blamed a graphics card that is too
+    small, also on a computer that has none."""
+    row = {"name": "llama3.2:3b", "state": "loaded", "size": 2 * GB, "expires_in": 300}
+    row |= {"cpu_percent": share}
+    dialog.says[LOADED] = {"available": True, "ollama": "running", "big": False, "models": [row]}
+    dialog.open("Installed")
+    line = dialog.page.locator("#mbList [data-mem-detail]")
+    sync_api.expect(line).to_have_text(f"In memory · 2 GB · {says}")
+    assert line.get_attribute("title").startswith(why)
+    assert ("graphics card" in line.get_attribute("title")) == (share == 40)
+
+
 def test_a_switch_that_fails_leaves_the_dialog_open_and_the_button_usable(dialog: Dialog) -> None:
     dialog.says[USE] = {"error": "That model isn’t on this computer any more."}
     dialog.open("Installed")

@@ -4273,6 +4273,11 @@ function memDetail(row){
   return ['In memory',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
 }
 function memSlow(row){ return row.cpu_percent>0&&!mem.unified?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
+// Why it is slow. With all of it on the processor there may be no graphics card to blame at all.
+function memWhy(share){
+  return share<100?share+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.'
+    :'It runs on the processor alone, which makes it slower.';
+}
 function memStays(row){
   if(row.expires_in==null) return '';
   const min=Math.max(1,Math.round(row.expires_in/60));
@@ -4281,7 +4286,7 @@ function memStays(row){
 function memTip(row){
   if(!row||row.state!=='loaded') return '';
   const slow=memSlow(row), stays=memStays(row);
-  return [slow?row.cpu_percent+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.':'',
+  return [slow?memWhy(row.cpu_percent):'',
     stays?'It '+stays+' if you don’t use it. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
 }
 function memPaint(){
@@ -5850,7 +5855,7 @@ function tnFill(){
     const l=st.loaded, cpu=st.unified?0:Math.round(l.cpu_percent||0), ctx=l.context?' with '+tnK(l.context)+' context':'';
     now.classList.toggle('pending',cpu>0);
     now.textContent='Loaded'+ctx+', using '+fmtSize(l.size)+(cpu>0
-      ?'. '+cpu+'% of it is on the processor, which is slower. A shorter context leaves more room on the graphics card.'
+      ?'. '+memWhy(cpu)+(cpu<100?' A shorter context leaves more room on the card.':'')
       :st.unified?' of memory.':', all of it on the graphics card.');
   }
 }
