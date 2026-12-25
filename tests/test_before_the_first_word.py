@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from cagentic import desktop, sessions
+from cagentic import desktop, learn, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import STOPPED
@@ -152,7 +152,7 @@ class FakeOllama:
                     if wanted and ability not in known["capabilities"]:
                         return self.answer({"error": f"{model} does not support {ability}"}, 400)
                 gate = fake.can_answer
-                if "You maintain the long-term memory" in str(body["messages"][0]):
+                if "You look after the long-term memory" in str(body["messages"][0]):
                     gate = fake.can_learn
                 elif _for_an_errand(body):
                     gate = fake.can_work
@@ -207,7 +207,7 @@ class FakeOllama:
             for path, body in self.asked
             if path == "/api/chat"
             and "short title" not in str(body["messages"][-1])
-            and "You maintain the long-term memory" not in str(body["messages"][0])
+            and "You look after the long-term memory" not in str(body["messages"][0])
             and not _for_an_errand(body)
         ]
 
@@ -575,19 +575,22 @@ def test_an_attachment_is_in_the_name_without_its_path(gw, ollama) -> None:
 # -- what the model learns from a chat ---------------------------------------------------------
 
 
+def _reads_the_chat(ollama) -> list[dict]:
+    return [b for _, b in ollama.asked if "You look after the long-term memory" in str(b)]
+
+
 @pytest.fixture
-def learning(gw, ollama):
-    """A chat whose next message is followed by a pass that finds nothing to say for now."""
+def learning(gw, ollama, monkeypatch):
+    """A chat whose last message was some time ago: a pass has begun that takes long to answer."""
+    monkeypatch.setattr(learn, "LEARN_EVERY_TURNS", 2)
     gw.engine.learning = True
     assert Turn(gw, "I have a dog").ends_within(5)
-    gw.engine.learner.turns = 9
-    asked = len(ollama.asked)
     ollama.can_learn.clear()
+    monkeypatch.setattr(learn, "QUIET_SECONDS", 0.0)
     assert Turn(gw, "She is called Rex").ends_within(5)
-    _until(
-        lambda: any("You maintain the long-term memory" in str(b) for _, b in ollama.asked[asked:])
-    )
-    assert gw.engine.learner.busy()
+    _until(lambda: _reads_the_chat(ollama))
+    monkeypatch.setattr(learn, "QUIET_SECONDS", 3600.0)
+    assert learn.passes.using()
 
 
 def test_a_message_does_not_wait_for_what_the_model_learns_from_the_last(
@@ -598,7 +601,7 @@ def test_a_message_does_not_wait_for_what_the_model_learns_from_the_last(
     assert following.ends_within(5)
     assert following.text("delta") == "Hello there."
     assert "/api/chat" in ollama.hung_up
-    [passed] = [b for _, b in ollama.asked if "You maintain the long-term memory" in str(b)]
+    [passed] = _reads_the_chat(ollama)
     assert passed["think"] is False  # it only has to fill in a form
 
 
@@ -618,18 +621,26 @@ def test_memory_does_not_wait_for_it_either(gw, ollama, learning, need) -> None:
     assert time.monotonic() - began < 2
 
 
-def test_unload_right_away_waits_for_it_and_does_not_load_twice(gw, ollama) -> None:
+def test_unload_right_away_waits_for_it_and_does_not_load_twice(gw, ollama, monkeypatch) -> None:
+    monkeypatch.setattr(learn, "LEARN_EVERY_TURNS", 1)
     gw.update_settings({"tuning": {"keep_alive": 0}})
     gw.engine.learning = True
-    gw.engine.learner.turns = 9
     ollama.can_learn.clear()
     assert Turn(gw).ends_within(5)
-    _until(lambda: any("You maintain the long-term memory" in str(b) for _, b in ollama.asked))
+    _until(lambda: _reads_the_chat(ollama))
     time.sleep(0.4)
     assert ollama.loaded  # it reads the chat, and would have been loaded again for that
     ollama.can_learn.set()
     _until(lambda: not ollama.loaded)
     assert ollama.loads == ["big"]
+
+
+def test_a_pass_that_unload_ended_does_not_begin_again(gw, ollama, learning) -> None:
+    gw.unload_model("big")
+    _until(lambda: not ollama.loaded and learn.passes.thread is None)
+    assert len(_reads_the_chat(ollama)) == 1 and ollama.loads == ["big"]
+    # Nothing is lost: it is read when there is a reply again.
+    assert len(storage.list_values(learn.NAMESPACE)) == 1
 
 
 # -- what nobody sits waiting for --------------------------------------------------------------

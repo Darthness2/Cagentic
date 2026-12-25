@@ -30,3 +30,5 @@ def _no_real_engine(monkeypatch: pytest.MonkeyPatch) -> None:
         connect(self, address)
 
     monkeypatch.setattr(socket.socket, "connect", refused)
+    # A learning pass begins minutes after a reply, which would be in the middle of another test.
+    monkeypatch.setattr("cagentic.learn.QUIET_SECONDS", 3600.0)

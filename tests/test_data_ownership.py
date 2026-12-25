@@ -14,7 +14,16 @@ import time
 
 import pytest
 
-from cagentic import config, memory, notes, paired_devices, personal_os, sessions, storage
+from cagentic import (
+    config,
+    learn,
+    memory,
+    notes,
+    paired_devices,
+    personal_os,
+    sessions,
+    storage,
+)
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -306,51 +315,60 @@ class _Slow(_NullClient):
     def __init__(self):
         import threading
 
-        self.go = threading.Event()
+        self.began, self.go = threading.Event(), threading.Event()
         self.asked = 0
 
     def chat(self, model=None, messages=(), **_kwargs):
         self.asked += 1
+        self.began.set()
         self.go.wait(5)
-        return {
-            "content": '{"memories": [{"text": "Mete has a cat named Miso"}], "forget": [], "skill": null}'
-        }
+        fact = {"said": "my cat is called Miso", "text": "Mete has a cat called Miso"}
+        return {"content": json.dumps({"memories": [fact], "skill": None})}
 
 
 def _talk(gw):
     for said in ("my cat is called Miso", "she likes boxes"):
-        gw.engine.messages.append({"role": "user", "content": said})
-        gw.engine.learner.note_turn(0)
+        name = f"{said} {len(gw.engine.messages)}"
+        gw.engine.messages.append({"role": "user", "content": said, "_id": name})
+        gw.engine.learner.note_turn(gw.session["id"], name, "test-model", 0)
+    gw._save_current()
 
 
-def test_nothing_erased_is_learned_back(tmp_path, monkeypatch):
-    # A chat that ends gets one last learning pass. So did a chat being erased: a few seconds
-    # after "Erase all data", Cagentic knew the person's cat again.
-    for wipe in (
+@pytest.mark.parametrize(
+    "wipe",
+    [
         lambda gw: gw.erase_all_data(),
         lambda gw: gw.delete_all_chats(),
         lambda gw: gw.delete_chat(gw.session["id"]),
         lambda gw: gw.memory_forget({"all": True}),
-    ):
-        gw = _gateway(tmp_path, monkeypatch)
-        client = gw.engine.client = _Slow()
+        lambda gw: gw.update_settings({"memory_learn": False}),
+        lambda gw: gw.update_settings({"memory_enabled": False}),
+    ],
+)
+def test_nothing_erased_is_learned_back(wipe, tmp_path, monkeypatch):
+    # A chat that ends gets one last learning pass. So did a chat being erased: a few seconds
+    # after "Erase all data", Cagentic knew the person's cat again.
+    monkeypatch.setattr(learn, "passes", learn._Passes())
+    monkeypatch.setattr(learn, "QUIET_SECONDS", 0.0)
+    gw = _gateway(tmp_path, monkeypatch)
+    client = gw.engine.client = _Slow()
 
-        # A pass already waiting for the model when the person erases...
-        _talk(gw)
-        assert gw.engine.maybe_learn(ending=True)
-        running = gw.engine.learner.thread
-        # ...and more that was said after it.
-        _talk(gw)
-        assert "error" not in wipe(gw)
-        client.go.set()
-        running.join(5)
-        assert gw.engine.learner.thread is running, "the wipe started a pass of its own"
-        assert client.asked == 1
-        assert memory.list_memories(everything=True) == []
+    # A pass already waiting for the model when the person erases...
+    _talk(gw)
+    gw.engine.maybe_learn(ending=True)
+    running = learn.passes.thread
+    assert client.began.wait(5)
+    # ...and more that was said after it.
+    _talk(gw)
+    assert "error" not in wipe(gw)
+    client.go.set()
+    running.join(5)
+    assert client.asked == 1
+    assert memory.list_memories(everything=True) == []
 
-        # Learning itself still works in what is said next.
-        _talk(gw)
-        assert gw.engine.maybe_learn(ending=True)
-        gw.engine.learner.thread.join(5)
-        assert [m.text for m in memory.list_memories()] == ["Mete has a cat named Miso"]
-        memory.forget_all()
+    # Learning itself still works in what is said next.
+    gw.update_settings({"memory_learn": True, "memory_enabled": True})
+    _talk(gw)
+    gw.engine.maybe_learn(ending=True)
+    learn.passes.thread.join(5)
+    assert [m.text for m in memory.list_memories()] == ["Mete has a cat called Miso"]

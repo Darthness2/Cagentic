@@ -267,6 +267,12 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 ### Personal
 | | |
 |---|---|
+| `/memory` | what Cagentic knows about you (`/memory all`: in every folder) |
+| `/memory edit <id> <text>` | correct one memory |
+| `/memory forget <id>` | remove one |
+| `/memory undo` | take back the last thing this chat did to a memory or skill |
+| `/memory learn on\|off` | whether it learns from your chats while you are away |
+| `/memory clear` | forget everything (asks first) |
 | `/notes` | list saved notes |
 | `/note <name>` | show one note |
 | `/remind` | list active reminders |
@@ -431,13 +437,17 @@ Drop a `.cagentic/` directory in a repo and check it in:
     skills/*.md           project skills, which beat your global ones
 ```
 
-A command file becomes a slash command named after the file, with `$ARGUMENTS`
-substituted (and appended if the template doesn't mention it). It shows up in
-`/help` under "this project". Built-in commands always win, so a repo can't
-redefine `/quit`.
+A command file becomes a slash command named after the file, in the app and in the
+terminal: `Release notes.md` is `/release-notes`. What you type after the name takes the
+place of `$ARGUMENTS`, or goes at the end if the file doesn't mention it. `/` lists the
+folder's commands with Cagentic's own, and so does `/help`. Built-in commands always win,
+so a repo can't redefine `/quit`.
 
-`/init` writes an `AGENTS.md` describing the project — it's read back into
-every future session.
+`/init` writes an `AGENTS.md` describing the project, and every chat in the folder
+gets it. So does a `CAGENTIC.md`, and a `CLAUDE.md` where there is neither, in the
+folder itself or in one above it up to your home. An edit counts from your next
+message on. `/context`, `/diag` and the context ring in the app name the files that
+apply, and how much of a long one the model has room for.
 
 ### Undoing work
 
@@ -558,7 +568,7 @@ without cursor-control escapes.
 
 Cagentic ships with its own character: warm, attentive, unflappable — the friend who keeps your calendar straight and remembers the small things, with a light dry humor and no lecturing. It takes action instead of narrating.
 
-You can amend it for a given workspace by dropping a `CAGENTIC.md` or `AGENTS.md` in any parent directory, or attach a skill from `~/.config/cagentic/skills/`. Tell it your name with `/name` (or `cagentic --name Alex`) and it'll use it naturally.
+You can amend it for a given workspace by dropping a `CAGENTIC.md` or `AGENTS.md` in it or in a folder above it, or attach a skill from `~/.config/cagentic/skills/`. Tell it your name with `/name` (or `cagentic --name Alex`) and it'll use it naturally.
 
 ## Cloud providers (OpenAI & Anthropic)
 

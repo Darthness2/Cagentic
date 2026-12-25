@@ -324,6 +324,28 @@ def test_calls_that_run_side_by_side_each_keep_their_own_line(tmp_path, monkeypa
     assert "one.txt" in output and "two.txt" in output
 
 
+def test_everything_that_was_remembered_stays_on_the_screen(tmp_path, monkeypatch, capsys):
+    """The second memory of a reply was drawn over the first, like the second of two files that
+    were read, and nothing said how to take one back."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(ui, "supports_cursor_control", lambda *_: True)
+    executor = StreamingToolExecutor(
+        AppState(workspace=tmp_path, home=tmp_path), terminal_resolver, engine=None
+    )
+    facts = ("Sam likes tea", "Sam lives in Izmir")
+    calls = [("memory", {"op": "remember", "text": text}, "tool") for text in facts]
+    calls.append(("memory", {"op": "list"}, "tool"))
+    state = _RenderState()
+    for event in executor.execute(calls):
+        render_event(event, state)
+    output = capsys.readouterr().out
+    for text in facts:
+        assert f"✓ remembered: {text}  (/memory undo)" in output
+    assert "\x1b[1A" not in output  # the way up to the line before
+    assert "→ Used memory" in output  # looking at it was "Updated memory"
+
+
 def test_untrusted_terminal_controls_are_removed(monkeypatch, capsys):
     monkeypatch.setenv("NO_COLOR", "1")
     _set_terminal(monkeypatch, 40)

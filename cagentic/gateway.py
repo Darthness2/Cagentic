@@ -71,6 +71,7 @@ from . import config as _config
 from . import learn as _learn
 from .fmt import fmt_bytes
 from .ollama_client import OllamaError, can_chat
+from .project_scope import command_summaries
 from .providers import (
     MissingKeyError,
     takes_tools,
@@ -210,7 +211,7 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("groups", "[enable|disable <name>]", "Turn groups of tools on or off"),
     ("plan", "[on|off]", "Plan first, without changing anything"),
     ("yolo", "[on|off]", "Run tools without asking each time"),
-    ("notes", "", "List saved notes"),
+    ("notes", "[name]", "List your notes, or show one"),
     ("mcp", "[server]", "List connected MCP servers and their tools"),
     ("name", "[name]", "Show or set your name"),
     ("host", "[url]", "Show or change the Ollama address"),
@@ -301,12 +302,12 @@ GATEWAY_COMMAND_NAMES = frozenset(name for name, _args, _hint in GATEWAY_COMMAND
 _GATEWAY_ARGUMENTS = {name: args for name, args, _hint in GATEWAY_COMMANDS}
 
 
-def _gateway_help_text() -> str:
-    usages = [f"/{name}{f' {args}' if args else ''}" for name, args, _ in GATEWAY_COMMANDS]
+def _gateway_help_text(commands: list[dict]) -> str:
+    usages = [f"/{c['name']} {c['args']}".rstrip() for c in commands]
     width = max(len(usage) for usage in usages) + 2
     lines = ["Commands:"]
-    for usage, (_name, _args, hint) in zip(usages, GATEWAY_COMMANDS):
-        lines.append(f"  {usage:<{width}}{hint}")
+    for usage, command in zip(usages, commands):
+        lines.append(f"  {usage:<{width}}{command['hint']}")
     return "\n".join(lines)
 
 
@@ -626,16 +627,18 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     from .tool_labels import activity_pair, label_pair, permission_label, running_label
     from .tools import canonical_name
 
-    results: list[tuple[str, str, bool]] = []  # tool name, result text, whether it ran
+    # Tool name, result text, whether it ran, and what it did to a memory or a skill.
+    results: list[tuple[str, str, bool, dict | None]] = []
     for m in messages[start : start + len(tool_calls) * 2]:
         role = m.get("role")
         content = m.get("content") or ""
         ran = not m.get("_unrun")
         if role == "tool":
-            results.append((m.get("name", "?"), content, ran))
+            results.append((m.get("name", "?"), content, ran, m.get("_undo")))
         elif role == "user" and content.startswith("Tool result for "):
             header, _, rest = content.partition("\n")
-            results.append((header[len("Tool result for ") :].rstrip(":"), rest, ran))
+            called = header[len("Tool result for ") :].rstrip(":")
+            results.append((called, rest, ran, m.get("_undo")))
         elif role == "system":
             continue  # loop-steering notes interleave with results
         else:
@@ -653,13 +656,15 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
                 args = {}
         ok = None
         first_line = result = ""
-        ran = True
-        for j, (rname, result, ran) in enumerate(results):
+        ran, undo = True, None
+        for j, (rname, result, ran, undo) in enumerate(results):
             if rname == name:
                 ok = not result.startswith("ERROR")
                 first_line = result.splitlines()[0][:300] if result else ""
                 results.pop(j)
                 break
+        else:
+            undo = None
         if ok is not None and not ran:
             continue
         tool = canonical_name(name)  # the live row says "Ran command" for a call to `bash` too
@@ -674,6 +679,9 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
             "ok": ok,
             "first_line": first_line,
         }
+        if undo:
+            # False once the memory or the skill has been changed again since.
+            detail["undo"] = undo if _learn.kept_by(undo).still_holds(undo) else False
         # What these two put on the page besides their row. The stream sends it as an event of
         # its own; a chat opened again has only the call to rebuild it from.
         if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
@@ -790,6 +798,13 @@ def _without_keys(value: object, kind: str) -> object:
     if kind == "args" or not words:
         return "(left out)" if words else value
     return str(words[0]) + (" (the rest is left out)" if len(words) > 1 else "")
+
+
+def _changed_at(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _skill_steps(path: object) -> str:
@@ -1760,16 +1775,8 @@ class Gateway:
         `_save_current` skips a chat with no messages, so emptying the engine is what makes
         those flushes no-ops.
         """
-        self.engine.learner.drop(self.engine.messages)  # nor remember what it said
         self.engine.reset()
         self.session["messages"] = []
-
-    def _drop_learning(self) -> None:
-        """What was just deleted must not come back as something Cagentic "noticed"."""
-        engines = [self.engine, self.agent.engine]
-        engines += [actor["engine"] for actor in self._actors.values()]
-        for engine in engines:
-            engine.learner.drop(engine.messages)
 
     def _interrupt_turn(self, timeout: float = 15.0) -> bool:
         """Abort any in-flight turn and wait for it to finish saving into the
@@ -1900,18 +1907,14 @@ class Gateway:
 
     def _in_use(self, spec: str) -> bool:
         """At work, or learning from the reply it has just written? Then it isn't freed yet."""
-        learning = [e.learner.using for e in self._engines()]
-        models = [_spec_for(*using) for using in learning if using is not None]
-        return self._at_work(spec) or self._model_id(spec) in map(self._model_id, models)
-
-    def _engines(self) -> list:
-        with self._actors_lock:
-            return [self.engine, *(a["engine"] for a in self._actors.values())]
+        if self._at_work(spec):
+            return True
+        learning = _learn.passes.using()
+        return learning is not None and self._model_id(_spec_for(*learning)) == self._model_id(spec)
 
     def _stop_learning(self) -> None:
         """What a model learns from a chat never keeps anybody waiting for the model."""
-        for engine in self._engines():
-            engine.learner.stop()
+        _learn.passes.stop()
 
     @contextlib.contextmanager
     def _errand(self, engine, busy: Callable[[], bool]) -> Iterator[hang_up.Call]:
@@ -3890,6 +3893,8 @@ class Gateway:
             enabled = incoming_bool("memory_learn")
             if enabled is not None:
                 _config.set_value(cfg, "memory.learn", enabled)
+                if not enabled:
+                    _learn.passes.drop()  # nor from what was said until now, once it is on again
         if "tool_groups" in data:
             error = self._update_tool_groups(data["tool_groups"])
             if error:
@@ -4019,6 +4024,8 @@ class Gateway:
                     "name": sk.name,
                     "description": sk.description,
                     "updated": sk.updated,
+                    "updated_at": _changed_at(sk.path),
+                    "source": sk.source,
                     "path": str(sk.path),
                     # The steps themselves, so Settings can show what Cagentic
                     # wrote instead of only a name: a skill you can't read is a
@@ -4033,9 +4040,6 @@ class Gateway:
         from . import memory as _memory
 
         if data.get("all") is True:
-            # First, or a pass that is waiting for the model writes some of them back.
-            with self._actors_lock:
-                self._drop_learning()
             count = _memory.forget_all()
             self._refresh_shared_prompts()
             return {"ok": True, "forgotten": count, **self.memory_overview()}
@@ -4066,11 +4070,22 @@ class Gateway:
         self._refresh_shared_prompts()
         return {"ok": True, **self.memory_overview()}
 
+    def memory_undo(self, data: dict) -> dict:
+        """Take back what one call in a chat did to a memory or a skill."""
+        try:
+            _learn.kept_by(data).undo(data)
+        except ValueError as exc:  # MemoryRefused, SkillRefused
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
+
     def memory_update(self, data: dict) -> dict:
         from . import memory as _memory
 
         try:
-            _memory.update(str(data.get("id") or ""), str(data.get("text") or ""))
+            # In their own words now, whoever wrote it first.
+            text = str(data.get("text") or "")
+            _memory.update(str(data.get("id") or ""), text, source="told")
         except _memory.MemoryRefused as exc:
             return {"error": str(exc)[:1].upper() + str(exc)[1:]}
         self._refresh_shared_prompts()
@@ -4090,6 +4105,17 @@ class Gateway:
         self._refresh_shared_prompts()
         return {"ok": True, **self.memory_overview()}
 
+    def skill_restore(self, data: dict) -> dict:
+        """Put back a skill just removed from Settings (the toast's Undo)."""
+        from . import skills as _skills
+
+        try:
+            _skills.restore_skill(data.get("name"))
+        except _skills.SkillRefused as exc:
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
+
     def _update_tool_groups(self, changes: object) -> str | None:
         """Turn tool groups on or off from the settings page: ``{name: bool}``."""
         if not isinstance(changes, dict):
@@ -4105,6 +4131,8 @@ class Gateway:
                 groups.discard(name)
         state.update(tool_groups=groups)
         _config.set_value(self.config, "tool_groups", sorted(groups))
+        if changes.get("memory") is False:
+            _learn.passes.drop()
         if "widgets" in changes:
             _config.set_value(self.config, "gateway.panels", changes["widgets"])
         self._refresh_shared_prompts()
@@ -4137,8 +4165,8 @@ class Gateway:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": _SOME_CHAT_BUSY}
-                self._drop_learning()
                 self._actors.clear()
+            _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
             # Detach the chat on screen first, or the save that precedes opening a
             # new one would write it straight back (the same trap delete_chat avoids).
             self._detach_current_session()
@@ -4248,22 +4276,13 @@ class Gateway:
             if isinstance(calendar, dict) and calendar.get("url"):
                 calendar["url"] = urlparse(str(calendar["url"])).hostname or ""
                 calendar.pop("last_error", None)
-        notes_out: dict[str, str] = {}
-        try:
-            for path in sorted(_notes.notes_dir(create=False).glob("*.md")):
-                try:
-                    notes_out[path.stem] = path.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    continue
-        except OSError:
-            pass
         return {
             "app": "Cagentic",
             "kind": "everything",
             "version": __import__("cagentic").__version__,
             "exported_at": int(time.time()),
             "store": store,
-            "notes": notes_out,
+            "notes": {note.name: note.body for note in _notes.list_all()},
             "settings": scrub(self.config, settings=True),
         }
 
@@ -4324,8 +4343,8 @@ class Gateway:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": _SOME_CHAT_BUSY}
-                self._drop_learning()
                 self._actors.clear()
+            _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
             self._detach_current_session()
             with self._context_lock:
                 self._pending_context.clear()
@@ -4516,17 +4535,25 @@ class Gateway:
             "current": self.current_chat(),
             "settings": settings,
             "projects": self.list_projects(),
-            # The composer lists these when "/" is typed, from the same catalogue
-            # _handle_cmd answers to.
-            "commands": [
-                {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
-            ],
+            "commands": self.list_commands(),
             # Collama-compat keys, kept for existing API clients.
             "workspace": str(self.agent.state.workspace),
             "effort": getattr(self.agent.state, "effort", "medium"),
             "yolo": settings["yolo"],
             "models": settings.get("models") or [],
         }
+
+    def list_commands(self) -> list[dict]:
+        """What the composer lists when "/" is typed: the catalogue _handle_cmd answers to, then
+        the commands of the folder the chat works in, which are sent like any other message."""
+        rows: list[dict] = [
+            {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
+        ]
+        for name, summary in command_summaries(self.agent.state.workspace).items():
+            if name not in GATEWAY_COMMAND_NAMES:
+                hint = f"{summary} (this folder)"
+                rows.append({"name": name, "args": "[text]", "hint": hint, "message": True})
+        return rows
 
     # -- Collama-compat surface (alternate paths/shapes) ---------------------
 
@@ -5289,7 +5316,14 @@ class Gateway:
                 return {"ok": False, "text": _gateway_usage(canonical_cmd)}
 
         if cmd in ("help", "?"):
-            return {"ok": True, "text": _gateway_help_text()}
+            text = _gateway_help_text(self.list_commands())
+            own = command_summaries(agent.state.workspace)
+            if taken := [f"/{name}" for name in own if name in GATEWAY_COMMAND_NAMES]:
+                text += (
+                    f"\n\nNot available: {', '.join(taken)} from this folder, because Cagentic has a "
+                    "command of that name. Rename the file."
+                )
+            return {"ok": True, "text": text}
 
         if cmd == "new":
             cur = self.new_chat()
@@ -5385,6 +5419,8 @@ class Gateway:
             lines.append(f"model:     {self._model_spec or 'none'}")
             lines.append(f"name:     {agent.state.user_name or '(not set)'}")
             lines.append(f"workspace: {agent.state.workspace}")
+            files = ", ".join(self.engine.instruction_labels())
+            lines.append(f"instructions: {files or 'no AGENTS.md or CLAUDE.md here'}")
             lines.append(
                 f"tools:    {'native' if agent.tools_enabled else 'text-protocol fallback'}"
             )
@@ -5423,9 +5459,7 @@ class Gateway:
         if cmd == "tools":
             mode = "native" if agent.tools_enabled else "text-protocol fallback"
             known = set(_all_tools())
-            active_groups = (
-                agent.state.tool_groups if agent.state.tool_groups is not None else DEFAULT_GROUPS
-            )
+            active = active_groups(agent.state.tool_groups)
             from .engine import _PANEL_TOOLS
 
             # A tool the engine withholds is not active, whatever the groups say —
@@ -5433,12 +5467,12 @@ class Gateway:
             withheld = set() if self.panels_enabled else set(_PANEL_TOOLS)
             active_names = {
                 name
-                for group in active_groups
+                for group in active
                 for name in TOOL_GROUPS.get(group, ())
                 if name in known and name not in withheld
             }
             lines = [f"{len(active_names)} of {len(known)} tools active ({mode}):"]
-            for group in sorted(active_groups):
+            for group in sorted(active):
                 names = sorted(
                     name
                     for name in TOOL_GROUPS.get(group, ())
@@ -5568,12 +5602,25 @@ class Gateway:
         if cmd == "notes":
             from . import notes as _notes
 
+            if full_arg:
+                one = _notes.get(full_arg)
+                if one is None:
+                    return {
+                        "ok": False,
+                        "error": f"No note is called '{full_arg}'. /notes lists them.",
+                    }
+                return {"ok": True, "text": one.body.strip()}
             all_notes = _notes.list_all()
-            if not all_notes:
-                return {"ok": True, "text": "no notes"}
+            off = "notes" not in active_groups(agent.state.tool_groups)
             lines = [note.short() for note in all_notes[:40]]
             if len(all_notes) > 40:
                 lines.append(f"…and {len(all_notes) - 40} more")
+            if not all_notes and not off:
+                lines = ["No notes yet. Ask Cagentic to write something down for you."]
+            if all_notes:
+                lines += ["", f"/notes <name> shows one. They are files in {_notes.notes_dir()}"]
+            if off:
+                lines.append("Notes are switched off. Settings > Tools switches them on.")
             return {"ok": True, "text": "\n".join(lines)}
 
         if cmd == "mcp":
@@ -5979,6 +6026,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().tuning_status())
         elif path == "/api/context":
             self._json(self._gw().context_status())
+        elif path == "/api/commands":
+            self._json({"commands": self._gw().list_commands()})
         elif path == "/api/devices":
             self._json(self._gw().list_devices())
         elif path == "/api/memory":
@@ -6301,18 +6350,22 @@ class _Handler(BaseHTTPRequestHandler):
         if path in (
             "/api/memory/forget",
             "/api/memory/restore",
+            "/api/memory/undo",
             "/api/memory/update",
             "/api/skills/delete",
             "/api/notices",
             "/api/planned",
+            "/api/skills/restore",
         ):
             handler = {
                 "/api/memory/forget": gw.memory_forget,
                 "/api/memory/restore": gw.memory_restore,
+                "/api/memory/undo": gw.memory_undo,
                 "/api/memory/update": gw.memory_update,
                 "/api/skills/delete": gw.skill_delete,
                 "/api/notices": gw.answer_notice,
                 "/api/planned": gw.change_planned,
+                "/api/skills/restore": gw.skill_restore,
             }[path]
             result = handler(self._body())
             self._json(result, status=400 if result.get("error") else 200)

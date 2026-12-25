@@ -13,11 +13,13 @@ for a tool whose main job is editing files.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 
-from cagentic.engine import fetch_system_prompt_parts
+from cagentic.engine import QueryEngine, fetch_system_prompt_parts
+from cagentic.project_scope import instruction_files
 from cagentic.state import AppState
 from cagentic.tools import ASSISTANT_GROUPS, DEFAULT_GROUPS
 
@@ -32,7 +34,7 @@ def prompt_for(groups=None) -> str:
 
 
 BULLETS = {
-    "notes": "- **Knowledge base**",
+    "notes": "- **Notes**",
     "reminders": "- **Reminders**",
     "life": "- **Personal OS**",
     "browser": "- **Browser**",
@@ -305,3 +307,94 @@ def test_what_an_argument_means_is_said_when_it_is_short():
     spec = {s["function"]["name"]: s["function"]["parameters"] for s in all_tool_schemas()}
     assert "part" in spec["web_fetch"]["properties"]["part"]["description"]
     assert "description" not in spec["run_bash"]["properties"]["session"], "long ones cost too much"
+
+
+def test_the_instructions_of_a_project_are_found_wherever_it_keeps_them(tmp_path):
+    home, project = tmp_path / "home", tmp_path / "home" / "project"
+    (project / "app").mkdir(parents=True)
+    (tmp_path / "AGENTS.md").write_text("Not theirs: above their home.", encoding="utf-8")
+    (home / "AGENTS.md").write_text("Everywhere.", encoding="utf-8")
+    # Most projects have only the file of the assistant their authors use.
+    (project / "CLAUDE.md").write_text("Use tabs.", encoding="utf-8")
+    (project / "app" / "AGENTS.md").write_bytes("Größe in cm.".encode("cp1252"))
+    # With both, they say the same thing twice.
+    (project / "app" / "CLAUDE.md").write_text("Sizes in cm.", encoding="utf-8")
+
+    files = instruction_files(project / "app", home)
+
+    assert files == [
+        (project / "app" / "AGENTS.md").resolve(),
+        (project / "CLAUDE.md").resolve(),
+        (home / "AGENTS.md").resolve(),
+    ]
+    prompt = fetch_system_prompt_parts(AppState(workspace=project / "app", home=home))
+    assert "Größe in cm." in prompt and "Use tabs." in prompt and "Everywhere." in prompt
+
+
+def test_a_link_in_a_clone_does_not_put_a_private_file_in_the_prompt(tmp_path):
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    (tmp_path / "diary.txt").write_text("nobody's business", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("Shared rules.", encoding="utf-8")
+    try:
+        (clone / "CAGENTIC.md").symlink_to(tmp_path / "diary.txt")
+        (clone / "AGENTS.md").symlink_to(tmp_path / "AGENTS.md")
+    except OSError:
+        pytest.skip("no links on this computer")
+    assert instruction_files(clone, clone) == [clone.resolve() / "AGENTS.md"]
+
+
+class _TalkClient:
+    """Answers "Done.", and keeps the instructions it was sent."""
+
+    def __init__(self):
+        self.prompts = []
+
+    def model_limits(self, _model):
+        return {"context": 8192}
+
+    def chat(self, model=None, messages=(), **_kwargs):
+        self.prompts.append(messages[0]["content"])
+        return {"role": "assistant", "content": "Done."}
+
+
+def test_instructions_edited_during_a_chat_count_from_the_next_message(tmp_path):
+    client = _TalkClient()
+    engine = QueryEngine(
+        client, AppState(workspace=tmp_path, home=tmp_path), "qwen3:8b", config={}, stream=False
+    )
+    list(engine.submit_message("Hello"))
+    (tmp_path / "AGENTS.md").write_text("Answer in Dutch.", encoding="utf-8")
+    list(engine.submit_message("Again"))
+    list(engine.submit_message("And again"))
+    before, after, same = client.prompts
+    assert "Dutch" not in before and "Answer in Dutch." in after
+    # A local model reads everything again when this text changes.
+    assert same == after
+
+
+def test_the_person_is_told_which_instructions_did_not_fit(tmp_path):
+    (tmp_path / "app").mkdir()
+    rules = "".join(f"- Rule {n}: keep module {n} tidy.\n" for n in range(1000))
+    (tmp_path / "app" / "AGENTS.md").write_text(rules, encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("Use tabs.", encoding="utf-8")
+    client = _TalkClient()
+    state = AppState(workspace=tmp_path / "app", home=tmp_path)
+    engine = QueryEngine(client, state, "qwen3:8b", config={}, stream=False)
+
+    def told():
+        events = engine.submit_message("Hello")
+        return [
+            e.data["text"] for e in events if e.kind == "warn" and "AGENTS.md" in e.data["text"]
+        ]
+
+    [said] = told()
+    lines = int(re.search(r"AGENTS\.md \(first (\d+) lines\)", said).group(1))
+    assert f"- Rule {lines - 1}:" in client.prompts[0]
+    assert f"- Rule {lines}:" not in client.prompts[0]
+    assert f"from line {lines + 1} on" in client.prompts[0]
+    assert engine.context_usage()["files"] == [
+        f"AGENTS.md (first {lines} lines)",
+        f"{tmp_path.name}/AGENTS.md (left out)",
+    ]
+    assert told() == []  # once is enough

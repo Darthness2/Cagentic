@@ -33,7 +33,9 @@ from . import (
     ui,
 )
 from . import diff as _diff
+from . import learn as _learn
 from . import logs as _logs
+from . import memory as _memory
 from . import (
     notes as _notes,
 )
@@ -324,19 +326,17 @@ def print_help(workspace: Path | None = None) -> None:
 
     groups = list(COMMAND_GROUPS)
     if workspace is not None:
-        from .project_scope import command_summary, discover_commands
+        from .project_scope import command_summaries
 
-        found = discover_commands(workspace)
-        if found:
-            groups.append(
-                (
-                    "this project",
-                    [
-                        (f"/{name}", "[args]", command_summary(body))
-                        for name, body in sorted(found.items())
-                    ],
-                )
-            )
+        taken = "not available: Cagentic has a command of that name. Rename the file"
+        own = [
+            (f"/{name}", "", taken)
+            if name in _BUILTIN_COMMAND_NAMES
+            else (f"/{name}", "[args]", summary)
+            for name, summary in sorted(command_summaries(workspace).items())
+        ]
+        if own:
+            groups.append(("this project", own))
 
     usage = {
         name: (f"{name} {args}" if args else name)
@@ -761,6 +761,12 @@ def _session_miss(arg: str, listed: list[dict]) -> str:
     return f"no session matching '{arg}'"
 
 
+def _typed(message: dict) -> str:
+    """What the user wrote, without the text of the files, pages or command that went with it."""
+    shown = message.get("_display_content")
+    return (shown if isinstance(shown, str) else str(message.get("content") or "")).strip()
+
+
 def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     from .services.compact import is_turn_start
 
@@ -781,7 +787,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
             if not is_turn_start(m):
                 continue
             prefix = ui.color("  › ", ui.GLOW)
-            content = ui.sanitize(content)
+            content = ui.sanitize(_typed(m))
             for index, line in enumerate(
                 textwrap.wrap(content, width=max(1, ui.width() - 4)) or [""]
             ):
@@ -802,12 +808,15 @@ def _settle_in(agent: Agent) -> None:
     """First thing Cagentic says — a short, warm orientation rather than a
     log dump. Mentions overdue reminders and how much it remembers, so the
     user knows it's picked up where they left off."""
-    name = agent.state.user_name
+    from .tools import active_groups
+
+    name, groups = agent.state.user_name, active_groups(agent.state.tool_groups)
     try:
         rems = _reminders.list_all()
         notes_n = len(_notes.list_all())
+        known_n = len(_memory.list_memories(agent.state.workspace))
     except Exception:
-        rems, notes_n = [], 0
+        rems, notes_n, known_n = [], 0, 0
     import time as _t
 
     # Not one that comes back every day: nobody ticks off each time it rang.
@@ -820,22 +829,23 @@ def _settle_in(agent: Agent) -> None:
     if rems:
         bits.append(f"{len(rems)} reminder{'s' if len(rems) != 1 else ''} on your list")
     if notes_n:
-        bits.append(f"{notes_n} note{'s' if notes_n != 1 else ''} I remember")
+        bits.append(f"{notes_n} note{'s' if notes_n != 1 else ''}")
     if bits:
         ui.info("I've got " + " and ".join(bits) + ".")
         # The tools for them can be switched off, and those for notes are at first. Someone who
         # has some saved came here for them, so say plainly that the model can't reach them yet:
         # otherwise this line reads as a promise the next turn quietly fails to keep.
-        from .tools import active_groups
-
         saved = {"reminders"} if rems else set()
         saved |= {"notes"} if notes_n else set()
-        missing = sorted(saved - active_groups(agent.state.tool_groups))
+        missing = sorted(saved - groups)
         if missing:
             ui.meta(f"ask me to use them with /groups enable {' '.join(missing)}")
     else:
         opener = f"I'm here, {name}." if name else "I'm here."
-        ui.info(opener + " Tell me what you need — or ask me to remember something.")
+        offer = " — or ask me to remember something" if "memory" in groups and not known_n else ""
+        ui.info(f"{opener} Tell me what you need{offer}.")
+    if known_n and "memory" in groups:
+        ui.meta(f"I know {known_n} thing{'s' if known_n != 1 else ''} about you  (/memory)")
 
     if overdue:
         print()
@@ -961,6 +971,7 @@ def repl(
     shown_models: list[str] | None = None
     # Type-ahead: lets the user compose while the model streams. Constructed
     # once and reused; a no-op when the terminal can't support it.
+    from .project_scope import command_in, render_command
     from .typeahead import TypeAhead
 
     typeahead = TypeAhead()
@@ -972,6 +983,7 @@ def repl(
     # When the last unconfirmed Ctrl-C arrived at the prompt, so a second press
     # within the window exits and a stray one does not.
     interrupted_at: float = 0.0
+    told_until = time.time()
     while True:
         if queued is not None:
             # Submitted mid-turn via type-ahead — run it straight away rather
@@ -984,6 +996,11 @@ def repl(
             print(ui.prompt_prefix() + line)
         else:
             ui.prepare_for_input()
+            if news := _learn.noticed_since(told_until):
+                # Kept while nobody was here, so nobody saw it happen. The app says it too.
+                told_until = time.time()
+                what = f"{len(news)} things" if len(news) > 1 else news[0]
+                ui.meta(f"noticed in your chats: {what}  (/memory, /skills)")
             print()
             try:
                 line = prompt.ask(ui.prompt_prefix(), default=carried).strip()
@@ -1009,42 +1026,29 @@ def repl(
             if not line:
                 continue
 
-        if line.startswith("/"):
+        # A project command (.cagentic/commands/*.md) runs as an ordinary turn, and the engine
+        # fills it in. Looked up every time, so that a file counts as soon as it is there; the
+        # built-ins come first, so that a project can't shadow /quit or /yolo.
+        project_command = None
+        if line.startswith("/") and line.split()[0][1:].lower() not in _BUILTIN_COMMAND_NAMES:
+            project_command = command_in(agent.state.workspace, line)
+        if project_command is not None:
+            name, template, arguments = project_command
+            if not render_command(template, arguments):
+                ui.warn(f"/{name} is empty — nothing to run")
+                continue
+            ui.meta(f"running project command /{name}")
+        elif line.startswith("/"):
             parts = line.split(maxsplit=2)
             cmd = parts[0][1:].lower()
             arg1 = parts[1] if len(parts) > 1 else ""
             arg2 = parts[2] if len(parts) > 2 else ""
             full_arg = command_utils.full_argument(arg1, arg2)
 
-            # Project commands (.cagentic/commands/*.md) expand into a prompt
-            # and run as an ordinary turn. Looked up per invocation rather than
-            # cached at start-up so adding a command file takes effect
-            # immediately, and checked AFTER the built-ins so a project can't
-            # shadow /quit or /yolo.
-            if cmd not in _BUILTIN_COMMAND_NAMES:
-                from .project_scope import discover_commands, render_command
-
-                project_commands = discover_commands(agent.state.workspace)
-                if cmd in project_commands:
-                    rendered = render_command(project_commands[cmd], full_arg)
-                    if not rendered:
-                        ui.warn(f"/{cmd} is empty — nothing to run")
-                        continue
-                    ui.meta(f"running project command /{cmd}")
-                    line = rendered
-                    # Fall through to the normal turn path below.
-                    if not (line.startswith("/") and line.split(maxsplit=1)[0].lower() == "/retry"):
-                        _catch_up(session, agent)
-                        retry_messages = _retry_snapshot(agent)
-                    last_user_input = line
-                    try:
-                        agent.turn(line, typeahead=typeahead)
-                    except KeyboardInterrupt:
-                        ui.warn("interrupted")
-                        continue
-                    queued = agent.pending_input
-                    carried = agent.pending_partial or carried
-                    continue
+            if cmd == "learn":
+                # "Did you mean /clear?" is what it said, and that empties the chat.
+                cmd, arg1, arg2 = "memory", "learn", full_arg
+                full_arg = f"learn {full_arg}".strip()
 
             no_argument_commands = {
                 "browser",
@@ -1105,6 +1109,7 @@ def repl(
                     and arg1.lower() in {"add", "done", "delete", "clear"}
                 )
                 or (cmd in {"effort", "host", "model", "name", "stream"} and bool(full_arg))
+                or (cmd == "memory" and arg1.lower() not in {"", "all"} and full_arg != "learn")
             )
             if agent.state.dry_run and dry_run_mutation:
                 ui.warn(f"dry run: would execute {line!r} · no changes made")
@@ -1113,17 +1118,20 @@ def repl(
             if cmd == "quit":
                 return 0
             if cmd == "init":
-                from .project_scope import PROJECT_DIR
+                from .project_scope import PROJECT_DIR, instruction_files
+                from .tools import apply_change
 
                 workspace = agent.state.workspace
-                target = workspace / "AGENTS.md"
-                if target.exists() and arg1.lower() != "force":
-                    ui.warn(f"{target} already exists — /init force overwrites it")
-                    ui.meta("it's already loaded into every turn; edit it directly instead")
+                there = instruction_files(workspace, workspace)
+                if there and arg1.lower() != "force":
+                    ui.warn(f"{there[0]} already exists, and every chat in this folder gets it")
+                    ui.meta("edit it directly, or let /init force write a new AGENTS.md")
                     continue
                 if agent.state.dry_run:
                     ui.warn("dry run is ON — /init would write but is blocked")
                     continue
+                target = workspace / "AGENTS.md"
+                before = target.read_bytes() if target.is_file() else b""
                 facts = _project_facts(workspace)
                 ui.info("asking the model to describe this project…")
                 # The model writes it, because a template full of blanks is
@@ -1140,21 +1148,24 @@ def repl(
                     f"What's on disk:\n{facts}",
                     typeahead=typeahead,
                 )
-                body = (draft or "").strip()
-                if body.startswith("```"):
-                    body = body.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-                if not body:
-                    ui.error("the model returned nothing; AGENTS.md was not written")
+                queued = agent.pending_input
+                carried = agent.pending_partial or carried
+                body = _document_in(draft or "")
+                # Many models use their tool for it, whatever they are asked for. Their closing
+                # sentence ("I have written AGENTS.md.") then took the place of the file.
+                if target.is_file() and target.read_bytes() != before:
+                    ui.info(f"the model wrote {target} itself")
+                elif agent.last_turn_failed or len(body.splitlines()) < 3:
+                    ui.error("the reply holds no AGENTS.md, so nothing was written")
                     continue
-                try:
-                    from .tools import _write_text_raw
-
-                    _write_text_raw(target, body + "\n")
-                except OSError as exc:
-                    ui.error(f"could not write {target}: {exc}")
-                    continue
-                ui.info(f"wrote {target} ({len(body)} chars)")
-                ui.meta("it is read back into every turn — edit it freely")
+                else:
+                    file = {"path": target.name, "content": body + "\n"}
+                    done = apply_change("write_file", file, agent.ctx)
+                    if done.startswith("ERROR"):
+                        ui.error(done.removeprefix("ERROR: "))
+                        continue
+                    ui.info(f"wrote {target} ({len(body)} chars)")
+                ui.meta("every chat in this folder gets it from now on  (/undo takes it back)")
                 ui.meta(f"project settings/commands/skills live in {workspace / PROJECT_DIR}/")
                 continue
             if cmd == "help":
@@ -1225,6 +1236,8 @@ def repl(
                 project_applied = apply_project_settings(agent.state, cfg)
                 _refresh_live_prompts()
                 ui.info(f"workspace → {workspace_target}")
+                if instructions := agent.engine.instruction_labels():
+                    ui.meta(f"  instructions · {', '.join(instructions)}")
                 for line in project_applied:
                     ui.meta(f"  project settings · {line}")
                 if project_applied:
@@ -1233,9 +1246,11 @@ def repl(
 
             # ---- notes ----
             if cmd == "notes":
+                from .tools import active_groups
+
                 items = _notes.list_all()
                 if not items:
-                    ui.info("(no notes yet — ask Cagentic to remember something)")
+                    ui.info("no notes yet. Ask Cagentic to write something down for you.")
                 else:
                     print()
                     ui.heading("Notes")
@@ -1244,10 +1259,12 @@ def repl(
                         ui.list_item(note.short())
                     if len(items) > 40:
                         ui.meta(f"{len(items) - 40} more notes")
+                    ui.meta(f"/note <name> shows one  ·  they are files in {_notes.notes_dir()}")
+                if "notes" not in active_groups(agent.state.tool_groups):
+                    ui.meta("notes are switched off  (/groups enable notes)")
                 continue
             if cmd == "memory":
-                from . import learn as _learn
-                from . import memory as _memory
+                from .tools import active_groups
 
                 mem_action, _, mem_rest = full_arg.partition(" ")
                 mem_action = mem_action.lower()
@@ -1258,10 +1275,35 @@ def repl(
                         continue
                     gone = _memory.forget(mem_rest)
                     if gone is None:
-                        ui.warn(f"no memory '{mem_rest}'")
+                        ui.warn(f"no memory has the id '{mem_rest}'  (/memory shows them)")
                     else:
                         ui.info(f"forgot: {gone.text}")
                         agent.engine.refresh_system_prompt()
+                    continue
+                if mem_action in {"edit", "update", "fix"}:
+                    mem_id, _, mem_text = mem_rest.partition(" ")
+                    if not mem_text.strip():
+                        ui.warn("usage: /memory edit <id> <what it should say>")
+                        continue
+                    try:
+                        fixed = _memory.update(mem_id, mem_text, source="told")
+                    except _memory.MemoryRefused as exc:
+                        ui.warn(str(exc))
+                        continue
+                    ui.info(f"now: {fixed.text}")
+                    agent.engine.refresh_system_prompt()
+                    continue
+                if mem_action == "undo":
+                    try:
+                        taken_back = _learn.undo_last(agent.messages)
+                    except ValueError as exc:  # MemoryRefused, SkillRefused
+                        ui.warn(str(exc))
+                        continue
+                    if not taken_back:
+                        ui.warn("this chat has changed no memory or skill that can be taken back")
+                        continue
+                    ui.info(taken_back)
+                    agent.engine.refresh_system_prompt()
                     continue
                 if mem_action == "clear":
                     total = len(_memory.list_memories(everything=True))
@@ -1278,15 +1320,21 @@ def repl(
                         ui.info(f"learning from chats is {state_word}  (/memory learn on|off)")
                         continue
                     config.set_value(cfg, "memory.learn", mem_rest.lower() == "on")
+                    if not _learn.enabled(cfg):
+                        _learn.passes.drop()
                     if not _persist_config("memory.learn"):
                         continue
                     ui.info(f"learning from chats {mem_rest.lower()}")
                     continue
                 if mem_action not in {"", "all"}:
                     ui.warn(
-                        "usage: /memory [all]  |  /memory forget <id>  |  /memory learn on|off  |  /memory clear"
+                        "usage: /memory [all]  |  /memory edit <id> <text>  |  /memory forget <id>"
+                        "  |  /memory undo  |  /memory learn on|off  |  /memory clear"
                     )
                     continue
+                if "memory" not in active_groups(agent.state.tool_groups):
+                    ui.warn("memory is switched off: nothing is saved, and no chat gets what is")
+                    ui.meta("saved already  (/groups enable memory)")
                 remembered = _memory.list_memories(
                     agent.state.workspace, everything=mem_action == "all"
                 )
@@ -1306,6 +1354,7 @@ def repl(
                         where = "  (this folder)" if mem.scope else ""
                         noticed = "  · noticed" if mem.source == "noticed" else ""
                         ui.list_item(f"{mem.id}  {mem.text}{where}{noticed}")
+                ui.meta("/memory edit <id> <text> corrects one, /memory forget <id> removes one")
                 if not _learn.enabled(cfg):
                     ui.meta("learning from chats is off  (/memory learn on)")
                 continue
@@ -1639,7 +1688,7 @@ def repl(
                     continue
                 ui.warn("usage: /todo  |  /todo add <text>  |  /todo done <n>  |  /todo clear")
                 continue
-            if cmd == "skill":
+            if cmd in ("skill", "skills"):
                 from .config import config_dir
                 from .project_scope import describe_skills, project_dir
 
@@ -1660,8 +1709,6 @@ def repl(
                             origin = "learned"
                         ui.field(f"{skill_name} ({origin})", summary or "—")
                     continue
-                # Loading one is the model's job — the tool appends it to the
-                # system prompt and the engine owns that.
                 from .tools import ToolContext, dispatch
 
                 tool_ctx = ToolContext(
@@ -1670,7 +1717,13 @@ def repl(
                     engine=agent.engine,
                 )
                 out = dispatch("skill", {"op": "use", "name": full_arg}, tool_ctx)
-                (ui.warn if out.startswith("ERROR") else ui.info)(out)
+                if out.startswith("ERROR"):
+                    ui.warn(out.removeprefix("ERROR: "))
+                    continue
+                # What the model reads before the next message, the way it reads a finished
+                # background job.
+                agent.engine.messages.append({"role": "user", "content": f"[skill] {out[4:]}"})
+                ui.info(f"loaded '{full_arg}'. Now say what you want done with it.")
                 continue
             if cmd == "hooks":
                 from . import hooks as _hooks
@@ -1710,6 +1763,8 @@ def repl(
                 _row("model", agent.model)
                 _row("name", agent.state.user_name or "(not set — /name <your name>)")
                 _row("workspace", str(agent.state.workspace))
+                files = ", ".join(agent.engine.instruction_labels())
+                _row("instructions", files or "no AGENTS.md or CLAUDE.md here")
                 _row("home", str(Path.home()))
                 _row("tools", "native" if agent.tools_enabled else "text-protocol fallback")
                 _row("groups", ", ".join(sorted(groups)))
@@ -1750,7 +1805,8 @@ def repl(
                 _row("mcp", f"{len(mcp_servers)} configured ({', '.join(mcp_servers) or 'none'})")
                 notes_n = len(_notes.list_all())
                 rems_n = len(_reminders.list_all())
-                _row("data", f"{notes_n} notes · {rems_n} active reminders")
+                known_n = len(_memory.list_memories(everything=True))
+                _row("data", f"{known_n} memories · {notes_n} notes · {rems_n} active reminders")
                 _row("github", "logged in" if agent.state.github_token else "no token")
                 from . import sandbox as _sandbox
 
@@ -2167,6 +2223,8 @@ def repl(
                     f"files and tool results {parts['results']:,} · "
                     f"conversation {parts['conversation']:,}"
                 )
+                if usage["files"]:
+                    ui.meta(f"the instructions include {', '.join(usage['files'])}")
                 if usage["shorten_at"]:
                     ui.meta(
                         f"older messages are summed up for the model from "
@@ -2337,9 +2395,22 @@ def repl(
         carried = agent.pending_partial or carried
 
 
-# Built-in slash commands, derived from the one catalog so a project command
-# can never shadow /quit or /yolo — and so this can't drift as commands are
-# added. `reminders` is the documented alias the catalog carries separately.
+def _document_in(reply: str) -> str:
+    """The document in a reply that was asked to be nothing else. Models put it in a code block
+    all the same, often with a sentence before it, and all of that ended up in the file."""
+    lines = reply.strip().splitlines()
+    fences = [i for i, line in enumerate(lines) if line.lstrip().startswith("```")]
+    if len(fences) > 1:
+        first, last = fences[0], fences[-1]
+        inside = "\n".join(lines[first + 1 : last]).strip()
+        around = "\n".join(lines[:first] + lines[last + 1 :])
+        language = lines[first].strip().strip("`").strip().lower()
+        # Not a document that only has some commands in a code block.
+        if language in ("", "md", "markdown") and "#" not in around and len(around) < len(inside):
+            return inside
+    return "\n".join(lines)
+
+
 def _project_facts(workspace: Path, limit: int = 60) -> str:
     """A short, factual sketch of the repo for /init to write against.
 
@@ -2394,6 +2465,9 @@ def _project_facts(workspace: Path, limit: int = 60) -> str:
     return "\n".join(lines) or "(empty workspace)"
 
 
+# Built-in slash commands, derived from the one catalog so a project command
+# can never shadow /quit or /yolo — and so this can't drift as commands are
+# added. `reminders` is the documented alias the catalog carries separately.
 _BUILTIN_COMMAND_NAMES = frozenset(name.lstrip("/") for name in ALL_COMMANDS)
 
 
@@ -2492,10 +2566,7 @@ def _turn_summary(agent: Agent, history: list[dict]) -> list[tuple[int, str, int
         edits_per_turn[turn] = edits_per_turn.get(turn, 0) + 1
     out: list[tuple[int, str, int]] = []
     for number, index in enumerate(_user_message_indices(agent.messages), start=1):
-        text = str(agent.messages[index].get("content") or "").strip()
-        # Attachments are appended after a blank line; the first line is what
-        # the user actually typed.
-        preview = ui.single_line(text.split("\n\n")[0])
+        preview = ui.single_line(_typed(agent.messages[index]).split("\n\n")[0])
         out.append((number, ui.truncate(preview, 60), edits_per_turn.get(number, 0)))
     return out
 

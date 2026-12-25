@@ -2971,16 +2971,27 @@ body {
   margin-top: var(--s-2); padding: var(--s-3); border: 1px solid var(--border); border-radius: var(--r-control);
   flex: none; max-width: none; font-size: var(--fs-sm); max-height: 320px; overflow: auto; animation: menuIn var(--t-slow) var(--ease-out);
 }
-/* "Memory updated" in a reply: the tool row turns into a quiet chip with a
-   way to the list, so a saved fact about you is never silent. */
-.tool-row.memory-row .tname { font-weight: 500; }
-.tool-row.memory-row .tres { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
-.memory-manage {
-  flex-shrink: 0; margin-left: auto; padding: 2px var(--s-2); background: none; border: 1px solid var(--border);
+/* "Memory updated" in a reply: the tool row turns into a quiet line of its own with
+   Undo and a way to the list, so a saved fact about you is never silent. */
+.tool-row.memory-row {
+  align-items: flex-start; gap: var(--s-2); padding: 2px 0; margin: var(--s-1) 0; border-radius: 0; background: none;
+}
+.memory-row > .tool-icon { margin-top: 3px; }
+.memory-row > .tname, .memory-row > .tres { padding-top: 1px; line-height: 1.5; }
+/* All of it: what was saved is there to be read. */
+.tool-row.memory-row .tres { color: var(--text-2); font-size: var(--fs-sm); white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .tool-row.memory-row { flex-wrap: wrap; }
+  .memory-row > .tname { flex: 1; }
+  .tool-row.memory-row .tres { order: 1; flex: 1 1 100%; padding-left: calc(16px + var(--s-2)); }
+}
+.tool-row.memory-row.past .tres { text-decoration: line-through; color: var(--text-dim); }
+.memory-act {
+  flex-shrink: 0; padding: 2px var(--s-2); background: none; border: 1px solid var(--border);
   border-radius: var(--r-control); color: var(--text-2); font: 500 var(--fs-xs) var(--ui); cursor: pointer;
   transition: color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
 }
-.memory-manage:hover { color: var(--text); border-color: var(--border-h); }
+.memory-act:hover { color: var(--text); border-color: var(--border-h); }
 /* Toast with one action (Undo): text and button on one line; the toast takes
    clicks only then, and its timer bar runs for the longer wait. */
 .mb-toast.app-toast.has-action { display: flex; align-items: center; gap: var(--s-3); pointer-events: auto; text-align: left; }
@@ -3671,6 +3682,9 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .ctx-seg.results, .ctx-dot.results { background: color-mix(in srgb, var(--text) 76%, transparent); }
 .ctx-rows { display: grid; gap: var(--s-2); margin: 0; padding: 0; list-style: none; }
 .ctx-rows li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: var(--s-2); }
+.ctx-rows small { display: block; color: var(--text-dim); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.ctx-rows li:has(small) { align-items: start; }
+.ctx-rows li:has(small) .ctx-dot { margin-top: .4em; }
 .ctx-num { color: var(--text); font-variant-numeric: tabular-nums; }
 .ctx-note { margin: var(--s-3) 0; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; }
 .ctx-acts { display: flex; flex-wrap: wrap; gap: var(--s-2); }

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import functools
+import itertools
 import json
 import logging
 import os
@@ -42,6 +43,8 @@ from .fmt import fmt_bytes
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_CHARS = 16000
+# The steps of a skill. Half of them are worse than none, and Cagentic itself writes up to 16 KB.
+MAX_SKILL_CHARS = 32000
 
 # For subprocess calls: the desktop app has no console, so without this Windows flashes a black
 # window on the screen every time the model looks at git or searches a folder.
@@ -190,6 +193,8 @@ class ToolContext:
     # base64 PNG data here; the engine attaches it to the tool result
     # message so vision-capable models actually see the picture.
     pending_images: list = field(default_factory=list)
+    # What the call did to a memory or a skill (memory.change), for the Undo beside it in the chat.
+    undo: dict | None = None
 
     def confirm(self, action: str, detail: str) -> bool:
         """Approval hook for inside a tool.
@@ -1395,17 +1400,25 @@ def t_set_workspace(args: dict, ctx: ToolContext) -> str:
 
 
 def t_note_write(args: dict, ctx: ToolContext) -> str:
-    name = args.get("name")
+    name = str(args.get("name") or "").strip()
     body = args.get("body") or args.get("content")
     append = bool(args.get("append", False))
     if not name or body is None:
         return "ERROR: note_write requires 'name' and 'body'"
+    there = _notes.get(name)
+    if there and there.body.strip() and not append and not args.get("overwrite"):
+        # "Add milk to my shopping list" came as the word milk, and that was the list then.
+        return (
+            f"ERROR: there is a note '{there.name}' already ({len(there.body):,} characters). Give "
+            "append=true to add to it, or overwrite=true to put this in its place."
+        )
     if not ctx.confirm(
         "save note", f"{name} ({len(body)} chars, {'append' if append else 'overwrite'})"
     ):
         return "ERROR: user denied"
-    note = _notes.write(name, body, append=append)
-    return f"OK: saved note '{note.name}' ({len(note.body)} chars) at {note.path}"
+    note = _notes.write(name, str(body), append=append)
+    did = "saved" if there is None else "added to" if append else "replaced"
+    return f"OK: {did} note '{note.name}' ({len(note.body)} chars) at {note.path}"
 
 
 def t_note_get(args: dict, ctx: ToolContext) -> str:
@@ -1422,7 +1435,8 @@ def t_note_list(args: dict, ctx: ToolContext) -> str:
     items = _notes.list_all()
     if not items:
         return "(no notes saved yet)"
-    return "\n".join(n.short() for n in items[:80])
+    more = [f"({len(items) - 80} more; note_search finds them)"] if len(items) > 80 else []
+    return "\n".join([n.short() for n in items[:80]] + more)
 
 
 def t_note_search(args: dict, ctx: ToolContext) -> str:
@@ -1446,7 +1460,10 @@ def t_note_delete(args: dict, ctx: ToolContext) -> str:
         return "ERROR: note_delete requires 'name'"
     if not ctx.confirm("delete note", name):
         return "ERROR: user denied"
-    return "OK: deleted" if _notes.delete(name) else f"ERROR: no note named '{name}'"
+    note = _notes.get(name)
+    if note is None or not _notes.delete(name):
+        return f"ERROR: no note named '{name}'"
+    return f"OK: deleted note '{note.name}'"
 
 
 def t_chat_search(args: dict, ctx: ToolContext) -> str:
@@ -3503,72 +3520,59 @@ def t_sleep(args: dict, ctx: ToolContext) -> str:
 
 
 def t_skill(args: dict, ctx: ToolContext) -> str:
-    """Append a named skill's instructions onto the engine for the rest of
-    the session.
+    """List the skills, or hand out the steps of one.
 
     Skills come from the project first (`.cagentic/skills/<name>.md` in the
     workspace) and the user's own directory second, so a repo can ship its
     review process and have it beat whatever the individual developer happens
     to have installed globally.
+
+    The steps are the result of the call. They used to be put into the system
+    prompt: a local model then read everything from the start again, minutes in
+    a long chat, and the skill stayed there for every other chat until the app
+    was closed.
     """
     from .config import config_dir
-    from .project_scope import describe_skills, find_skill, project_dir
+    from .project_scope import describe_skills, find_skill, parse_front_matter, project_dir
 
     op = args.get("op", "use")
-    name = args.get("name", "")
-    skills_dir = config_dir() / "skills"
-    skills_dir.mkdir(parents=True, exist_ok=True)
-
+    name = str(args.get("name") or "").strip()
+    found = describe_skills(ctx.root)
+    bases = (project_dir(ctx.root) / "skills", config_dir() / "skills")
     if op == "list":
-        found = describe_skills(ctx.root)
         if not found:
             return (
-                "(no skills installed; drop *.md files in "
-                + str(project_dir(ctx.root) / "skills")
-                + " for this project, or "
-                + str(skills_dir)
-                + " for every project)"
+                f"(no skills installed; drop *.md files in {bases[0]} for this project, "
+                f"or {bases[1]} for every project)"
             )
         return "\n".join(
             f"- {skill_name}  ({origin})" + (f" — {summary}" if summary else "")
             for skill_name, origin, summary in found
         )
-
-    if not name:
-        return "ERROR: skill name required"
-    candidate = find_skill(ctx.root, name)
+    if op not in ("get", "use"):
+        return f"ERROR: unknown op '{op}' (use, get or list)"
+    path = find_skill(ctx.root, name)
+    if path is None:
+        names = ", ".join(skill_name for skill_name, _origin, _summary in found)
+        problem = f"no skill '{name}'" if name else "skill name required"
+        return f"ERROR: {problem}; " + (f"there are: {names}" if names else "there are none")
+    folder = path.parent if path.parent not in bases else None
+    if folder and args.get("file"):
+        return _truncate(text_files.load(_resolve_contained(str(args["file"]), folder))[0])
+    text = text_files.decode(path.read_bytes())
     if op == "get":
-        if not candidate:
-            return f"ERROR: no skill '{name}'"
-        return _truncate(text_files.decode(candidate.read_bytes()))
-    if op == "use":
-        if not candidate:
-            return f"ERROR: no skill '{name}'"
-        engine = getattr(ctx, "engine", None)
-        if engine is None:
-            return "ERROR: engine not available"
-        body = text_files.decode(candidate.read_bytes())
-        if not engine.messages or engine.messages[0].get("role") != "system":
-            # Nothing to attach to — reporting OK here made an attach that
-            # never happened look successful.
-            return "ERROR: no system prompt to attach the skill to"
-        attached = getattr(engine, "attached_skills", None)
-        if attached is None:
-            # An engine without the field is an embedder's own object; fall back
-            # to the old in-place append rather than refusing outright.
-            marker = f"=== SKILL: {name} ==="
-            if marker in (engine.messages[0].get("content") or ""):
-                return f"OK: skill '{name}' is already attached"
-            engine.messages[0]["content"] += f"\n\n{marker}\n{body}"
-            return f"OK: skill '{name}' attached ({len(body)} chars)"
-        if any(existing == name for existing, _body in attached):
-            return f"OK: skill '{name}' is already attached"
-        attached.append((name, body))
-        # Rebuild rather than append, so the skill is in the prompt the same way
-        # it will be after any later refresh.
-        engine.refresh_system_prompt()
-        return f"OK: skill '{name}' attached ({len(body)} chars)"
-    return f"ERROR: unknown op '{op}'"
+        return _truncate(text, MAX_SKILL_CHARS)
+    out = f"OK: these are the steps of '{name}'. Follow them for this task.\n\n"
+    out += _truncate(parse_front_matter(text)[1].strip(), MAX_SKILL_CHARS)
+    if folder:
+        files = (f.relative_to(folder) for f in folder.rglob("*") if f != path and f.is_file())
+        shown = (f.as_posix() for f in files if not any(p[0] in "._" for p in f.parts))
+        if others := sorted(itertools.islice(shown, 40)):
+            out += (
+                f"\n\nThis skill also has these files in {folder.as_posix()} (read one with "
+                f"op=get and file=): {', '.join(others)}"
+            )
+    return out
 
 
 def _memory_scope(args: dict, ctx: ToolContext):
@@ -3595,6 +3599,8 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
     if op in {"edit", "replace", "correct"}:
         op = "update"
     try:
+        # Copies from before, because remember() and update() change the record itself.
+        old = {m.id: m for m in _mem.list_memories(everything=True)}
         if op == "remember":
             m, action = _mem.remember(
                 str(args.get("text") or ""),
@@ -3605,26 +3611,36 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
             where = " (this folder only)" if m.scope else ""
             if action == "unchanged":
                 return f"OK: already remembered [{m.id}] {m.text}"
+            ctx.undo = _mem.change(old.get(m.id), m)
             if action == "updated":
-                return f"OK: updated memory [{m.id}]{where}: {m.text}"
+                return f"OK: updated memory [{m.id}]{where}: {m.text}\nBefore: {old[m.id].text}"
             return f"OK: remembered [{m.id}]{where}: {m.text}"
         if op == "update":
-            m = _mem.update(
-                str(args.get("id") or ""), str(args.get("text") or ""), args.get("kind")
-            )
-            return f"OK: updated memory [{m.id}]: {m.text}"
+            text, kind = str(args.get("text") or ""), args.get("kind")
+            m = _mem.update(str(args.get("id") or ""), text, kind, source="told")
+            ctx.undo = _mem.change(old.get(m.id), m)
+            return f"OK: updated memory [{m.id}]: {m.text}\nBefore: {old[m.id].text}"
         if op == "forget":
+            _mem.unlearn()  # even if it isn't saved yet
             target = str(args.get("id") or "").strip()
-            if not target and args.get("text"):
-                # "forget that I live in Berlin" → the closest memory, if it is close.
-                hits = _mem.search(str(args["text"]), ctx.root, limit=1)
-                if hits and _mem.similarity(hits[0].text, str(args["text"])) >= 0.3:
-                    target = hits[0].id
+            about = str(args.get("text") or args.get("query") or "").strip()
             if not target:
-                return "ERROR: give the id of the memory to forget (memory op=list shows ids)"
+                # Only the one that says all of it. "Mete's sister likes tea" took "Mete likes
+                # tea" away, as the nearest there was.
+                near = _mem.search(about, ctx.root, limit=5)
+                wanted = _mem.content_words(about)
+                same = [m for m in near if _mem.content_words(m.text) == wanted]
+                same = same or [m for m in near if wanted <= _mem.content_words(m.text)]
+                if len(same) != 1:
+                    lines = "\n".join(_mem.format_line(m) for m in near)
+                    if lines:
+                        return f"ERROR: which of these? Give its id.\n{lines}"
+                    return f"ERROR: nothing is remembered about '{about}' (op=list shows it all)"
+                target = same[0].id
             gone = _mem.forget(target)
             if gone is None:
                 return f"ERROR: no memory '{target}'"
+            ctx.undo = _mem.change(gone, None)
             return f"OK: forgot [{gone.id}] {gone.text}"
         if op == "search":
             query = str(args.get("query") or args.get("text") or "")
@@ -3650,8 +3666,11 @@ def t_skill_save(args: dict, ctx: ToolContext) -> str:
     scope = "project" if str(args.get("scope") or "user").strip().lower() == "project" else "user"
     try:
         if op in {"delete", "remove", "retire"}:
-            where = _skills.delete_skill(args.get("name"), workspace=ctx.root, scope=scope)
-            return f"OK: retired skill '{args.get('name')}' (a copy is kept in {where})"
+            name = _skills.clean_name(args.get("name"))
+            where = _skills.delete_skill(name, workspace=ctx.root, scope=scope)
+            if scope == "user":
+                ctx.undo = _skills.change(name, 0)
+            return f"OK: removed skill '{name}'\nA copy is kept in {where}"
         if op not in {"save", "create", "update"}:
             return f"ERROR: unknown op '{op}' (use save or delete)"
         path, action = _skills.save_skill(
@@ -3664,20 +3683,18 @@ def t_skill_save(args: dict, ctx: ToolContext) -> str:
         )
     except _skills.SkillRefused as exc:
         return f"ERROR: {exc}"
-    name = path.parent.name if path.name == _skills.SKILL_FILE else path.stem
+    name = _skills.clean_name(args.get("name"))
     if action == "unchanged":
         return f"OK: skill '{name}' is already up to date"
-    # A skill attached this session is refreshed in place, so the fix applies now.
-    engine = getattr(ctx, "engine", None)
-    attached = getattr(engine, "attached_skills", None)
-    if engine is not None and attached:
-        body = path.read_text(encoding="utf-8", errors="replace")
-        for i, (existing, _body) in enumerate(attached):
-            if existing == name:
-                attached[i] = (name, body)
-                engine.refresh_system_prompt()
+    saved = _skills.read_info(path, name, scope)
+    if scope == "user":
+        ctx.undo = _skills.change(name, saved.version)
     verb = "saved new" if action == "created" else "updated"
-    return f"OK: {verb} skill '{name}' at {path}. Future sessions will list it."
+    # The first line is what the person sees in the chat.
+    return (
+        f"OK: {verb} skill '{name}': {saved.description}\n"
+        f"It is at {path}, and is listed in every chat that starts from now on."
+    )
 
 
 # ============================================================================
@@ -4020,18 +4037,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "note_write",
-            "description": "Save or update a markdown note in the assistant's knowledge base. Use for facts the user wants you to remember across sessions.",
+            "description": "Save a markdown note for the user: a list, a plan, a recipe, reference text. Not for facts about them (use memory).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "Short name like 'home-wifi' or 'travel-prefs'",
+                        "description": "Short name, e.g. 'packing-list' or 'book-ideas'",
                     },
                     "body": {"type": "string"},
                     "append": {
                         "type": "boolean",
-                        "description": "Prepend a dated entry instead of overwriting",
+                        "description": "Keep what is there and put this above it, with the date",
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "Replace all of a note that exists already",
                     },
                 },
                 "required": ["name", "body"],
@@ -4062,7 +4083,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "note_search",
-            "description": "Substring search across saved notes.",
+            "description": "Find notes by words in their name or text.",
             "parameters": {
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
@@ -5215,12 +5236,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "skill",
-            "description": "Manage and apply skills (markdown bundles in ~/.config/cagentic/skills/). op: list | get | use.",
+            "description": "Skills are written-down steps for a kind of task. op=use gives you the steps to follow, op=get the whole file (to change it, or with file= another file of it), op=list the names.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["list", "get", "use"]},
+                    "op": {"type": "string", "enum": ["use", "get", "list"]},
                     "name": {"type": "string"},
+                    "file": {"type": "string"},
                 },
             },
         },
@@ -5285,7 +5307,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "text": {
                         "type": "string",
-                        "description": "One self-contained fact in third person, e.g. 'Mete prefers short answers'.",
+                        "description": "One self-contained fact in third person, with dates written out, e.g. 'Mete prefers short answers'.",
                     },
                     "kind": {
                         "type": "string",
@@ -5614,7 +5636,9 @@ TOOL_ALIASES: dict[str, str] = {
     # personal-assistant friendly aliases
     "note": "note_write",
     "save_note": "note_write",
-    "remember": "note_write",
+    "remember": "memory",
+    "save_memory": "memory",
+    "memory_save": "memory",
     "remind": "reminder_add",
     "add_reminder": "reminder_add",
     "todo_persistent": "reminder_add",
@@ -5645,6 +5669,10 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "paths": ("files", "file_paths", "path", "file"),
     "content": ("text", "contents", "file_content", "file_text"),
     "new_content": ("content", "text", "new_text", "new_string"),
+    "text": (
+        *("fact", "memory", "reminder", "title", "message", "task", "content", "note", "value"),
+        "what",
+    ),
     "old_string": ("old_str", "old_text", "old"),
     "new_string": ("new_str", "new_text", "new"),
     "start_line": ("start", "line_start"),
@@ -5654,7 +5682,6 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "url": ("address", "link", "uri", "href", "page_url", "website"),
     "query": ("q", "search_query", "search_term", "search", "keywords", "question"),
     "part": ("page", "part_number"),
-    "text": ("reminder", "title", "message", "task", "content", "what"),
     "title": ("name", "event", "event_name", "goal", "summary", "subject", "text"),
     "id": ("reminder_id", "event_id", "goal_id", "routine_id"),
     "name": ("title", "routine"),

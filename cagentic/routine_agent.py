@@ -201,8 +201,15 @@ def run_routine(
 ) -> RoutineRun:
     """Run `prompt` as an unattended agent turn. RoutineFailed says why there is no result."""
     from .engine import QueryEngine  # local — engine imports most of the package
+    from .tools import active_groups
 
     tools, writes = (ROUTINE_WEB_TOOLS, frozenset()) if web else routine_tools(config)
+    groups = _groups_for(tools)
+    if not web and "memory" in active_groups((config or {}).get("tool_groups")):
+        # It knows them as a chat does: the briefing came in English to somebody who had asked for
+        # Turkish. Only to read, because the tool itself is not on the list. One that reads the
+        # web is told nothing private, because a page could ask it for that.
+        groups.add("memory")
     state = AppState(
         workspace=workspace,
         home=home or Path.home(),
@@ -211,7 +218,7 @@ def run_routine(
         # Deny rules still apply — a "never" the user wrote should hold here
         # too. Everything permissive is left at its default on purpose.
         permission_rules=dict(permission_rules or {}),
-        tool_groups=_groups_for(tools),
+        tool_groups=groups,
         tool_allowlist=tools,
         unattended=True,
         permissions={},

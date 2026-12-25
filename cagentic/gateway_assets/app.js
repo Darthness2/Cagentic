@@ -566,8 +566,10 @@ function renderContextPanel(){
   // Past the limit the parts still have to fit the bar, so they share it by size.
   const whole=Math.max(d.limit,d.used);
   $('#ctxBar').innerHTML=rows.map(([key])=>'<span class="ctx-seg '+key+'" style="width:'+(parts[key]/whole*100).toFixed(2)+'%"></span>').join('');
+  // Which of a project's files the model goes by: nothing said so, or that a long one was cut.
+  const files=(d.files||[]).length?'<small>With '+esc(d.files.join(', '))+'</small>':'';
   $('#ctxRows').innerHTML=rows.map(([key,label])=>
-    '<li><span class="ctx-dot '+key+'" aria-hidden="true"></span><span>'+label+'</span><span class="ctx-num">'+ctxTokens(parts[key],d.limit)+'</span></li>').join('')
+    '<li><span class="ctx-dot '+key+'" aria-hidden="true"></span><span>'+label+(key==='instructions'?files:'')+'</span><span class="ctx-num">'+ctxTokens(parts[key],d.limit)+'</span></li>').join('')
     +'<li><span class="ctx-dot" aria-hidden="true"></span><span>Free</span><span class="ctx-num">'+ctxTokens(Math.max(0,d.limit-d.used),d.limit)+'</span></li>';
   const fixed=(+parts.instructions||0)+(+parts.tools||0);
   // Shortening only touches the chat, so when the fixed part is the problem say that instead.
@@ -2429,12 +2431,40 @@ function unrunReason(line){
 // Lists and searches return no "OK:" line and stay ordinary tool rows.
 function memoryChipOf(name,line){
   line=String(line||'');
-  if(name==='skill_save'&&/^OK:/i.test(line)) return {title:'Skill saved',text:line.replace(/^OK:\s*/i,'')};
-  if(name!=='memory') return null;
+  if(/skill/.test(name)){
+    const k=/^OK:\s*(saved new|updated|removed|retired)\s+skill\s+'([^']+)'(?::\s*(.*))?/i.exec(line); if(!k) return null;
+    const did=k[1].toLowerCase();
+    return {title:did==='saved new'?'Skill saved':did==='updated'?'Skill updated':'Skill removed',text:k[2]+(k[3]?': '+k[3]:''),at:'#stSkillTitle'};
+  }
+  if(!/memory|remember/.test(name)) return null;  // a model may call it save_memory or remember
   const m=/^OK:\s*(already remembered|remembered|updated memory|forgot)\s*\[[^\]]*\][^:]*:?\s*(.*)$/i.exec(line);
   if(!m) return null;
   const verb=m[1].toLowerCase();
-  return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2]};
+  return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2],at:'#stMemTitle'};
+}
+// Saving something about you is worth seeing, the way other assistants say "Memory updated". It
+// was folded away with the other tools under "Used 1 tool", so nobody saw what had been saved or
+// that it had been. Now it is a line of the reply, with a way to take it back.
+function showMemoryLine(row,chip,done){
+  const activity=row.closest('.tool-activity'), res=row.querySelector('.tres'), sum=row.querySelector('.tsum');
+  row.classList.add('ok','memory-row');
+  row.querySelector('.tname').textContent=chip.title;
+  if(sum) sum.remove();
+  res.textContent=chip.text; res.title=chip.text+(done&&done.before&&done.now?'\nBefore: '+done.before.text:'');
+  row.querySelectorAll('.memory-act').forEach(b=>b.remove());
+  const button=(label,run)=>{ const b=document.createElement('button'); b.type='button'; b.className='memory-act'; b.textContent=label; b.onclick=()=>run(b); row.appendChild(b); };
+  // It no longer holds: taken back here, or changed since in another chat or in Settings.
+  const over=()=>{ row.classList.add('past'); res.title='Changed again since'; const u=row.querySelector('.memory-undo'); if(u) u.remove(); };
+  if(done){
+    button('Undo',async b=>{
+      b.disabled=true;
+      try{ _memData=await api('/api/memory/undo',done); over(); toast(chip.title.startsWith('Skill')?'The skill is as it was before':'Memory is as it was before'); }
+      catch(e){ b.disabled=false; toast(e.message||'That could not be undone.',true); }
+    });
+    row.lastChild.classList.add('memory-undo');
+  } else if(done===false) over();
+  button('Manage',()=>openSettings('personalization',{focus:chip.at}));
+  if(activity){ addPart(row); syncToolActivity(activity); }
 }
 /* What a step came to, beside what it was about. A tool answers the model, so its first line says
    "OK:" and the file's name once more: "Read file notes.md  notes.md (5 lines)". */
@@ -2450,21 +2480,7 @@ function finishToolRow(row,t){
   const chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
   row.classList.remove('pending','ok','bad','unrun');
   closeCard(row,t);
-  if(chip){
-    // Saving something about you is worth seeing, the way other assistants say
-    // "Memory updated", with a way straight to the list to check or undo it.
-    row.classList.add('ok','memory-row');
-    name.textContent=chip.title;
-    const sum=row.querySelector('.tsum'); if(sum) sum.remove();
-    res.textContent=chip.text.slice(0,120);
-    if(!row.querySelector('.memory-manage')){
-      const b=document.createElement('button'); b.type='button'; b.className='memory-manage';
-      b.textContent='Manage'; b.onclick=()=>openSettings('personalization',{focus:'#stMemTitle'});
-      row.appendChild(b);
-    }
-    syncToolActivity(row.closest('.tool-activity'));
-    return;
-  }
+  if(chip){ showMemoryLine(row,chip,t.undo); return; }
   // No outcome at all: the reply ended while it ran (Stop, or the app was closed).
   const known=t.ok===true||t.ok===false, unrun=known?unrunReason(t.first_line):'Stopped';
   // A command that ran and ended in an error got a tick, with "FAIL (exit code 1)" beside it.
@@ -4897,8 +4913,10 @@ function removeOptimisticTurn(row){
 // more likely a slip, and the gateway says so.
 function commandIn(text){
   const m=/^\/([a-z?]+)(?=\s|$)/i.exec(text); if(!m) return '';
-  const name=m[1].toLowerCase();
-  return m[0]===text.trim()||name==='?'||(state.commands||[]).some(c=>c.name===name)?name:'';
+  const name=m[1].toLowerCase(), known=(state.commands||[]).find(c=>c.name===name);
+  // One from the folder's .cagentic/commands is a message: the gateway fills in what it stands for.
+  if(known&&known.message) return '';
+  return m[0]===text.trim()||name==='?'||known?name:'';
 }
 async function send(text,presentation={}){
   if(state.busy||!state.bootReady) return;
@@ -6096,6 +6114,24 @@ async function stLoadMemory(){
   try{ _memData=await api('/api/memory'); }catch(e){ _memData=_memData||null; }
   stRenderMemory();
 }
+// What Cagentic noticed on its own is saved while nobody is there, so the first anyone knew of it
+// was an answer that brought it up. It is said once, when somebody is back at the window.
+const NOTICED_KEY='cagentic_noticed_seen';
+let _noticedAsked=0;
+async function tellNoticed(){
+  if(document.hidden||state.busy||Date.now()-_noticedAsked<60000) return;
+  _noticedAsked=Date.now();
+  try{
+    const d=await api('/api/memory'), seen=+localStorage.getItem(NOTICED_KEY)||0;
+    const all=[...(d.memories||[]),...(d.skills||[])].filter(x=>x.source==='noticed');
+    localStorage.setItem(NOTICED_KEY,String(Math.max(seen||Date.now()/1000,...all.map(x=>x.updated_at))));
+    const news=seen?all.filter(x=>x.updated_at>seen):[]; if(!news.length) return;
+    const one=news[0].text||'how to do “'+news[0].name+'”';
+    toast(news.length>1?'Noticed '+news.length+' things in your chats':'Noticed in your chats: '+one,false,
+      {label:'Look',run:()=>openSettings('personalization',{focus:news[0].text?'#stMemTitle':'#stSkillTitle'})});
+  }catch(e){}
+}
+window.addEventListener('focus',tellNoticed); document.addEventListener('visibilitychange',tellNoticed); tellNoticed();
 function stMemMeta(m){
   const parts=[m.kind_label||'Memory', m.source==='noticed'?'Noticed in a chat':'You told it'];
   if(m.folder) parts.push('Only in '+m.folder.split(/[\\/]/).filter(Boolean).pop());
@@ -6112,10 +6148,10 @@ function stRenderMemory(){
   $('#stMemTitle').textContent='What Cagentic remembers'+(all.length?' ('+all.length+')':'');
   // A filter once the list is longer than a glance; the box is kept across
   // redraws so forgetting one match doesn't throw away what you typed.
-  const filt=$('#stMemFilter'), q=(filt&&filt.value||'').trim().toLowerCase();
+  const filt=$('#stMemFilter'), q=foldText(filt&&filt.value).trim();
   if(filt) filt.closest('.st-mem-filter').hidden=all.length<=6&&!q;
-  const mems=q?all.filter(m=>(m.text+' '+stMemMeta(m)).toLowerCase().includes(q)):all;
-  if(q&&!mems.length){ list.innerHTML='<div class="st-mem-empty">No memories match “'+esc(q)+'”.</div>'; }
+  const mems=q?all.filter(m=>foldText(m.text+' '+stMemMeta(m)).includes(q)):all;
+  if(q&&!mems.length){ list.innerHTML='<div class="st-mem-empty">No memories match “'+esc(filt.value.trim())+'”.</div>'; }
   else list.innerHTML=mems.length?mems.map(m=>
     '<div class="st-mem-row" data-id="'+esc(m.id)+'"><div class="st-mem-text"><span>'+esc(m.text)+'</span><small>'+esc(stMemMeta(m))+'</small></div>'+
     '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="edit" aria-label="Edit this memory" title="Edit"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg></button>'+
@@ -6204,10 +6240,16 @@ $('#stSkillList').addEventListener('click',e=>{
   const btn=e.target.closest('button[data-act]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
   if(btn.dataset.act==='steps'){ stSkillSteps(row,btn.getAttribute('aria-expanded')!=='true'); return; }
   const name=row.dataset.skill;
-  showConfirm('Cagentic will stop using it. A copy is kept in the skills history folder, so it can be put back by hand.',()=>{
+  showConfirm('Cagentic will stop using it.',()=>{
     stMemLeave(row,async()=>{
-      try{ _memData=await api('/api/skills/delete',{name}); toast('Skill removed'); }
-      catch(e){ toast(e.message||'That skill could not be removed.',true); }
+      try{
+        _memData=await api('/api/skills/delete',{name});
+        toast('Skill removed',false,{label:'Undo',run:async()=>{
+          try{ _memData=await api('/api/skills/restore',{name}); toast('Skill restored'); }
+          catch(e){ toast(e.message||'That skill could not be restored.',true); }
+          stRenderMemory();
+        }});
+      }catch(e){ toast(e.message||'That skill could not be removed.',true); }
       stRenderMemory();
       ($('#stSkillList button')||$('#setMemory')).focus();
     });
@@ -6368,12 +6410,17 @@ $('#sidebarSearchBtn').onclick=()=>openPalette();
 // Typing "/" lists what the gateway accepts, so the commands are discoverable
 // instead of something you had to read /help to learn. The list comes from the
 // gateway's own catalogue (GATEWAY_COMMANDS), so it cannot drift from it.
-const slash={items:[],at:0};
+const slash={items:[],at:0,on:false};
 function slashClose(){ slash.items=[]; $('#slashMenu').classList.add('hidden'); input.removeAttribute('aria-activedescendant'); }
+// The folder a chat works in has commands of its own, and they change with the chat.
+async function slashRefresh(){
+  try{ const d=await api('/api/commands'); state.commands=d.commands; }catch(e){ return; }
+  if(document.activeElement===input) slashUpdate();
+}
 function slashUpdate(){
-  const m=/^\/([a-z]*)$/i.exec(input.value);
+  const m=/^\/([\p{L}\p{N}_-]*)$/u.exec(input.value);
   if(!m||!(state.commands||[]).length){ slashClose(); return; }
-  const typed=m[1].toLowerCase();
+  const typed=foldText(m[1]).replace(/_/g,'-');
   slash.items=state.commands.filter(c=>c.name.startsWith(typed));
   if(!slash.items.length){ slashClose(); return; }
   slash.at=Math.min(slash.at,slash.items.length-1);
@@ -6392,7 +6439,10 @@ function slashPick(i){
   input.value='/'+c.name+(c.args?' ':'');
   slashClose(); autoGrow(); syncComposerState(); input.focus();
 }
-input.addEventListener('input',()=>{ slash.at=0; slashUpdate(); });
+input.addEventListener('input',()=>{
+  slash.at=0; slashUpdate();
+  const on=input.value.startsWith('/'); if(on&&!slash.on) slashRefresh(); slash.on=on;
+});
 input.addEventListener('blur',()=>setTimeout(slashClose,120));
 // Capture phase, so the menu takes Enter and the arrows before the composer's
 // own handler treats Enter as "send".

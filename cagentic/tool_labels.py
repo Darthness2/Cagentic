@@ -129,7 +129,8 @@ _LABELS: dict[str, tuple[str, str]] = {
     "ask_user_question": ("Asked you a question", "Asked you {n} questions"),
     "skill": ("Used a skill", "Used {n} skills"),
     "skill_save": ("Saved a skill", "Saved {n} skills"),
-    "memory": ("Updated memory", "Updated memory {n} times"),
+    # What it changes is shown as a line of its own; this is for looking something up.
+    "memory": ("Used memory", "Used memory {n} times"),
     "tool_search": ("Looked for a tool", "Looked for tools {n} times"),
     "show_widget": ("Showed a chart", "Showed {n} charts"),
     "sleep": ("Waited", "Waited {n} times"),

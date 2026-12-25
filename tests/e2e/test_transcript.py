@@ -18,6 +18,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic import memory, skills  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.ollama_client import OllamaError  # noqa: E402
@@ -38,7 +39,7 @@ DUMP = r"""() => {
 }"""
 
 
-def call(name: str, **args) -> dict:
+def call(name: str, /, **args) -> dict:
     return {"function": {"name": name, "arguments": args}}
 
 
@@ -98,6 +99,26 @@ CASES: dict[str, list[tuple]] = {
             '```hud\n{"panel":"list","title":"Lost","items":["two",]}\n```\n\nPick one.',
             [],
         )
+    ],
+    "remember": [
+        ("", "", [READ, call("memory", op="remember", text="Sam prefers tabs", kind="work")]),
+        ("", "Noted.", []),
+    ],
+    "learn": [
+        (
+            "",
+            "",
+            [
+                call(
+                    "skill_save",
+                    name="weekly review",
+                    description="Prepare the weekly review. Use when asked how the week went.",
+                    instructions="1. Read notes.txt.\n2. List what was done and what is open.\n"
+                    "3. Keep it to five lines, and ask what matters most next week.",
+                )
+            ],
+        ),
+        ("", "Saved.", []),
     ],
     "fails": [("", "", [READ]), ("Now the answer.", "Half an ans", OllamaError("it stopped"))],
     "long": [
@@ -248,6 +269,28 @@ def test_every_call_of_one_message_gets_its_own_result(page) -> None:
         (True, False),
     ]
     assert page.inner_text(".tool-summary") == "Read a file, 1 failed"
+
+
+@pytest.mark.parametrize(
+    "case, said, kept",
+    [
+        ("remember", "Memory updated Sam prefers tabs", memory.list_memories),
+        ("learn", "Skill saved weekly-review: Prepare the weekly review.", skills.learned_skills),
+    ],
+)
+def test_what_was_remembered_is_said_and_can_be_taken_back(page, case, said, kept) -> None:
+    """It was folded away under "Used 2 tools", without a way back."""
+    say(page, case)
+    finish(page)
+    row = page.wait_for_selector(".memory-row")
+    assert " ".join(row.inner_text().split()).startswith(said)
+    assert page.evaluate("document.querySelector('.memory-row').closest('details')") is None
+    assert len(kept()) == 1
+    page.click(".memory-row >> text=Undo")
+    page.wait_for_selector(".memory-row.past")
+    assert kept() == []
+    live = page.evaluate(DUMP)
+    assert "Undo" not in live and reloaded(page) == live
 
 
 def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> None:
