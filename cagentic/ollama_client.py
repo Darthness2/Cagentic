@@ -537,8 +537,13 @@ class OllamaClient:
             return 0
         # Freed after each request, the model would be loaded again for the next one, and one
         # reply is several: the chat's name, every step with a tool.
-        _BRIEFLY_USED.add((self.host, model))
+        self.use_briefly(model)
         return BRIEF_STAY
+
+    def use_briefly(self, model: str) -> None:
+        """A reply uses *model*, or has had it loaded: with "Unload right away" it goes after."""
+        if frees_at_once(self.keep_alive):
+            _BRIEFLY_USED.add((self.host, model))
 
     def for_one_request(self) -> OllamaClient:
         """This client for a request that isn't part of a reply, such as a chat's name later on:
@@ -1091,10 +1096,6 @@ class OllamaClient:
             "stream": False,
             "options": {"temperature": 0.2, "num_predict": limit},
         }
-        if str(self.keep_alive).strip() in ("0", "0.0", "0s", "0m", "0h"):
-            # "Unload right away" is about after the reply, and this comes before it: the reply
-            # then waited for the model to be loaded a second time.
-            payload["keep_alive"] = "30m"
         self._apply_keep_alive(payload)
         # A model with no reasoning switch can refuse the field itself.
         for attempt in ({**payload, "think": False}, payload):

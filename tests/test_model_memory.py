@@ -553,6 +553,18 @@ def test_unload_right_away_is_about_the_reply_not_each_request(keep) -> None:
     assert payload["keep_alive"] == 0 and alone.used_briefly() == []
 
 
+def test_a_chats_name_does_not_keep_a_model_that_should_go(monkeypatch) -> None:
+    # The name has a request of its own, and that one asked for 30 minutes whatever was set: a
+    # Stop while a new chat was being named left the model there for as long.
+    sent: list[dict] = []
+    monkeypatch.setattr(requests, "post", lambda url, **kw: sent.append(kw["json"]) or _Answer())
+    client = OllamaClient("http://h:1", keep_alive=0)
+    client.short_answer("m", "name this")
+    assert sent[0]["keep_alive"] == ollama_client.BRIEF_STAY and client.used_briefly() == ["m"]
+    client.for_one_request().short_answer("m", "name an old chat")
+    assert sent[1]["keep_alive"] == 0 and client.used_briefly() == []
+
+
 @pytest.mark.parametrize("keep", ["30m", "1.5h", -1, "-1m", 90, 0.5, None])
 def test_other_stays_are_sent_as_they_are(keep) -> None:
     assert _kept(keep) == (keep, [])
