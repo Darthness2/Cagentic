@@ -410,7 +410,8 @@ def test_the_permission_event_carries_the_label_and_keeps_the_tool_id() -> None:
 
 def test_reply_actions_wait_for_the_reply() -> None:
     assert "live.row.classList.add('live')" in _function("ensureLiveAssistant")
-    assert ".msg-row.assistant.live .msg-actions.reply { display: none; }" in _CSS
+    # Hidden, but with their room kept: the last lines went up by a row when the reply was done.
+    assert ".msg-row.assistant.live .msg-actions.reply { visibility: hidden; }" in _CSS
 
 
 def test_new_motion_is_css_so_reduced_motion_covers_it() -> None:

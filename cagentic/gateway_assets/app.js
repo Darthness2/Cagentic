@@ -403,18 +403,72 @@ function plain(text){
   return shownText(text).replace(/```[\s\S]*?```/g,' code block ')
     .replace(/[#*`>_]/g,'').replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/\s+/g,' ').trim();
 }
-// The view follows the reply until the person moves up, by however little, and follows again once
-// they are back at the end. "Near the bottom" used to count as following, 80px of it: a touchpad
-// scrolls a few pixels at a time, so every step was undone by the next piece of text.
+/* What is in view. A question goes to the top of the window when it is sent, with the space below it
+   free for the answer, and nothing moves until the answer has filled that. From there the view
+   follows its end, until the person moves up, by however little, and again once they are back at the
+   end. The end was the only fixed point: a reply of three lines pushed everything above it up in
+   five steps, and "Near the bottom" used to count as following, so a touchpad, which scrolls a few
+   pixels at a time, was undone by the next piece of text. */
 const END_SLACK=48;     // px from the end, on the way down, that counts as being back
-let _stick=true, _lastTop=0;
-function gapBelow(){ return log.scrollHeight-log.scrollTop-log.clientHeight; }
+const TOP_GAP=24;       // above a question that was just sent
+const END_GAP=56;       // below the last line of the chat
+let _stick=true, _lastTop=0, _asked=null, _askedTop=0;
+const _glide={to:null,at:0,frame:0};
+function topOf(el){ return el.offsetTop-log.offsetTop; }
+// The end of what was written. Below a short answer there is still the free space.
+function chatEnd(){
+  const last=log.querySelector('.j-thread')?.lastElementChild;
+  return last?Math.min(log.scrollHeight,topOf(last)+last.offsetHeight+END_GAP):log.scrollHeight;
+}
+function gapBelow(){ return chatEnd()-log.scrollTop-log.clientHeight; }
+// Free space under the last question, as much as brings it to the top. A long one may lose its
+// beginning: four tenths of the window are for the answer.
+function fitRoom(){
+  const thread=log.querySelector('.j-thread'); if(!thread) return;
+  const asked=_asked&&_asked.isConnected, was=_askedTop, there=asked&&_stick&&Math.abs(log.scrollTop-was)<2;
+  _askedTop=asked?Math.max(0,topOf(_asked)-TOP_GAP,topOf(_asked)+_asked.offsetHeight-Math.round(log.clientHeight*.6)):0;
+  const room=asked?Math.max(0,_askedTop+log.clientHeight-END_GAP)+'px':'';
+  if(thread.style.minHeight!==room) thread.style.minHeight=room;
+  // Something above it changed its height: a wider window, or old messages that were taken off.
+  if(there&&_askedTop!==was&&_glide.to===null){ log.scrollTop=_askedTop; _lastTop=log.scrollTop; }
+}
+// While the mouse button is down in the chat, or something in it is selected, it keeps still: the
+// sentence somebody was marking ran away under the pointer.
+let _pressed=false, _held=false;
+function holding(){
+  const s=getSelection();
+  return _pressed||!!(s&&!s.isCollapsed&&s.anchorNode&&log.contains(s.anchorNode));
+}
+function letGo(){ if(_held&&!holding()){ _held=false; scrollDown(); } }
+log.addEventListener('pointerdown',e=>{ if(e.button===0&&e.clientX<log.getBoundingClientRect().left+log.clientWidth) _pressed=true; });
+for(const type of ['pointerup','pointercancel','blur']) window.addEventListener(type,()=>{ if(_pressed){ _pressed=false; letGo(); } });
+document.addEventListener('selectionchange',letGo);
+// Down, never up, and in one short movement. More text on the way only sets its end further down.
+function moveTo(top,soft){
+  top=Math.min(top,log.scrollHeight-log.clientHeight);
+  if(!soft||document.hidden||!motionOK()){
+    _glide.to=null; if(top-log.scrollTop>=.5) log.scrollTop=top;
+    _lastTop=log.scrollTop; return;
+  }
+  if(top-log.scrollTop<.5&&_glide.to===null) return;
+  _glide.to=Math.max(top,_glide.to||0);
+  if(!_glide.frame){ _glide.at=performance.now(); _glide.frame=requestAnimationFrame(glide); }
+}
+function glide(now){
+  _glide.frame=0; if(_glide.to===null) return;
+  if(!_stick||holding()){ _glide.to=null; _held=_stick; syncJump(); return; }
+  const to=Math.min(_glide.to,log.scrollHeight-log.clientHeight), left=to-log.scrollTop, ms=Math.min(50,Math.max(0,now-_glide.at));
+  _glide.at=now;
+  if(left<=1){ log.scrollTop=to; _glide.to=null; }
+  else{ log.scrollTop+=Math.max(1,left*(1-Math.exp(-ms/75))); _glide.frame=requestAnimationFrame(glide); }
+  _lastTop=log.scrollTop; syncJump();
+}
 log.addEventListener('scroll',()=>{
-  const top=log.scrollTop, gap=gapBelow();
+  const top=log.scrollTop;
   // The page itself only moves the view down, or up with content that went away, and then the
   // end is still on screen. A display scaled to 125% leaves up to a pixel of gap there.
-  if(top<_lastTop){ if(gap>1.5) _stick=false; }
-  else if(top>_lastTop&&gap<=END_SLACK) _stick=true;
+  if(top<_lastTop){ if(log.scrollHeight-top-log.clientHeight>1.5) _stick=false; }
+  else if(top>_lastTop&&gapBelow()<=END_SLACK) _stick=true;
   _lastTop=top; syncJump();
 });
 // Before the scroll it causes: text arriving in between would take the step back.
@@ -433,19 +487,33 @@ log.addEventListener('click',e=>{
 },true);
 function syncJump(){
   const btn=$('#jumpBtn'); if(!btn) return;
-  const away=!_stick&&gapBelow()>END_SLACK, card=away&&openCard();
+  // The first screen has no end to jump to; the button lay across its greeting.
+  const away=(!_stick||_held)&&!$('#app').classList.contains('empty-chat')&&gapBelow()>END_SLACK, card=away&&openCard();
   btn.classList.toggle('hidden',!away);
   // The reply waits for an answer nobody can see from here.
   const text=card?(card.classList.contains('ask-box')?'Question for you':'Approval needed'):'Latest', label=btn.querySelector('span');
   if(label&&label.textContent!==text){ label.textContent=text; btn.setAttribute('aria-label',card?text+', jump to it':'Jump to latest message'); }
 }
 let _drawing=false;      // a saved chat is being put together: measured once, at its end
+// To the end of what was written: at once when asked to (true), else only if the view follows it.
 function scrollDown(force){
-  if(force===true) _stick=true;
+  if(force===true){ _stick=true; dropSelection(); }
   if(_drawing) return;
-  // Noted here, or the event this causes would read as the person moving down.
-  if(_stick){ log.scrollTop=log.scrollHeight; _lastTop=log.scrollTop; }
+  fitRoom();
+  if(_stick){ if(holding()) _held=true; else moveTo(chatEnd()-log.clientHeight,force!==true); }
   syncJump();
+}
+// To the question that was just sent. One that waited and goes out by itself doesn't take along
+// somebody who is reading further up.
+function showAsked(row,waited){
+  _asked=row; if(_drawing) return;
+  if(!waited){ _stick=true; dropSelection(); }
+  fitRoom(); if(_stick) moveTo(_askedTop,true);
+  syncJump();
+}
+function dropSelection(){
+  const s=getSelection(); _held=_pressed=false;
+  if(s&&!s.isCollapsed&&s.anchorNode&&log.contains(s.anchorNode)) s.removeAllRanges();
 }
 // What grows after it was drawn (an image, the line under a reply, the message box taking room
 // from the chat, a smaller window) used to leave the end of the reply below the edge.
@@ -474,7 +542,7 @@ function trimThread(){
     thread.insertBefore(note,thread.firstChild);
   }
   // Keep the viewport where the user was reading rather than jumping.
-  if(!_stick){ log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight)); _lastTop=log.scrollTop; }
+  log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight)); _lastTop=log.scrollTop;
 }
 function getThread(){ let t=log.querySelector('.j-thread'); if(!t){t=document.createElement('div');t.className='j-thread';log.appendChild(t);_sizes.disconnect();_sizes.observe(log);_sizes.observe(t);} return t; }
 function setEmptyMode(empty){
@@ -483,7 +551,7 @@ function setEmptyMode(empty){
   if(starter) starter.classList.toggle('hidden',!empty);
   if(!empty&&list) list.innerHTML='';
 }
-function clearLog(){ log.innerHTML=''; setEmptyMode(false); }
+function clearLog(){ log.innerHTML=''; _stick=true; _asked=_glide.to=null; setEmptyMode(false); }
 // How full the model's context window is: a small ring under the composer that opens a
 // breakdown. It stays for as long as the chat is open. It used to exist only while a reply
 // streamed, then turned into two unlabelled numbers and vanished, so the one moment you
@@ -684,8 +752,8 @@ function fmtSeconds(ms){
   return s<60?s+'s':Math.floor(s/60)+'m'+(s%60?' '+(s%60)+'s':'');
 }
 function labelThinkBox(box){
-  const running=box._from>0, ms=box._ms+(running?Date.now()-box._from:0);
-  const text=running?'Thinking'+(ms>=1000?' '+fmtSeconds(ms):''):(ms>0?'Thought for '+fmtSeconds(ms):'Thought process');
+  const running=box._from>0, ms=box._ms+(running&&box.classList.contains('live')?Date.now()-box._from:0);
+  const text=running&&box.classList.contains('live')?'Thinking'+(ms>=1000?' '+fmtSeconds(ms):''):(ms>0?'Thought for '+fmtSeconds(ms):'Thought process');
   const label=box.querySelector('.think-label');
   if(label.textContent!==text) label.textContent=text;
 }
@@ -714,9 +782,15 @@ function liveThinking(d){
     dropLiveBody();
     if(box._ended) box._ms+=Date.now()-box._ended;
   }
-  if(d.delta&&!box._from){ box._from=Date.now(); box.classList.add('live'); live.thinkBox=box; }
+  if(d.delta&&!box._from){
+    box._from=Date.now(); live.thinkBox=box;
+    // Below it there may be steps and text by now. Then the line at the end says that it thinks.
+    if(!partsBelow(box)){ box.classList.add('live'); clearThinking(); }
+    else showStatus('thinking');
+  }
   addThinking(row,text,d.ms);
 }
+function partsBelow(box){ return [...box.parentElement.children].slice([...box.parentElement.children].indexOf(box)+1).some(el=>!el.matches('.thinking-row,.msg-actions')); }
 function finishThinking(){
   const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
   box._ended=Date.now(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
@@ -1908,6 +1982,7 @@ function showEmpty() {
   syncModelNeed(); drawFirstModel();
   $('#starterPromptsTitle').hidden=none;
   if(!none) drawCards(QUICK);
+  syncJump();
 }
 let _cards='';
 function drawCards(cards){
@@ -2104,7 +2179,14 @@ function addUser(text,presentation={}){
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText); showPictures(r);
-  getThread().appendChild(r); foldLong(r); trimThread(); scrollDown(true); return r;
+  getThread().appendChild(r); foldLong(r); trimThread(); if(!_drawing) arrive(r,presentation.waited); return r;
+}
+// Only the message you just sent moves into place. A chat you opened slid in from both sides, one
+// row after the other, every time.
+function arrive(row,waited){
+  row.classList.add('arriving');
+  row.addEventListener('animationend',e=>{ if(e.target===row) row.classList.remove('arriving'); });
+  showAsked(row,waited);
 }
 // A pasted log or file filled several screens before the answer. It folds, and opens on request.
 function foldLong(row){
@@ -2193,7 +2275,8 @@ async function streamEdit(idx,text,edit){
       // history truncation removes it along with the stale reply. Reattach the
       // same live node (and its running timer) before consuming the new stream.
       const thinking=live.thinking, was={id:target._id,replaced:target._replaced}, gone=truncateAfter(target,false).filter(el=>el!==thinking);
-      if(thinking&&!thinking.isConnected){ getThread().appendChild(thinking); scrollDown(); }
+      if(thinking&&!thinking.isConnected) getThread().appendChild(thinking);
+      showAsked(target);
       live.undoEdit=()=>{
         truncateAfter(target,false); getThread().append(...gone); _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
         target._id=was.id; target._replaced=was.replaced; if(edit) edit.cancel();
@@ -2278,7 +2361,6 @@ function editMsg(idx,row,origText){
 function addAssistant(){
   const r=document.createElement('div'); r.className='msg-row assistant tool-only';
   r.innerHTML=avatarHTML()+'<div class="assistant-content">'+
-    '<details class="tool-activity hidden"><summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary">Used tools</span></summary><div class="tool-list"></div></details>'+
     '<div class="msg-actions reply">'+REPLY_ACTIONS_HTML+'</div></div>';
   wireReplyActions(r);
   getThread().appendChild(r);
@@ -2298,14 +2380,12 @@ function wireReplyActions(row){
   acts.querySelector('[data-act="regen"]').onclick=()=>regenerate(row);
 }
 function replyText(row){ return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n'); }
-/* The one line over a reply's folded steps, and it says what they were: "Read 2 files, ran a
-   command", and "Running a command…" while that goes on. It said "Used 3 tools", so the only way
-   to learn what had happened, or what was taking so long, was to open it. */
+/* The line over steps that followed one another, where they happened, and it says what they were:
+   "Read 2 files, ran a command". It said "Used 3 tools", so the only way to learn what had happened
+   was to open it. All steps of a reply stood above its first word, also those between its texts.
+   What goes on now is not said here: that is the line at the end (`showThinking`). */
 function toolActivityText(rows){
   const is=(row,cls)=>row.classList.contains(cls), lower=t=>t.charAt(0).toLowerCase()+t.slice(1);
-  const now=rows.filter(row=>is(row,'pending'));
-  if(now.some(row=>row._asking)) return 'Waiting for your answer';
-  if(now.length) return (now[0]._tool?.doing||'Working')+'\u2026';
   const unrun=rows.filter(row=>is(row,'unrun')), failed=rows.filter(row=>is(row,'bad')&&!is(row,'unrun'));
   const worked=rows.filter(row=>!is(row,'bad')), groups=new Map();
   worked.forEach(row=>{
@@ -2330,15 +2410,22 @@ function toolActivityText(rows){
 }
 function syncToolActivity(activity){
   if(!activity) return;
-  const rows=[...activity.querySelectorAll('.tool-row')];
-  if(!rows.length){ activity.classList.add('hidden'); return; }
-  activity.classList.remove('hidden');
-  const pending=rows.some(row=>row.classList.contains('pending'));
-  const failed=rows.filter(row=>row.classList.contains('bad')&&!row.classList.contains('unrun')).length;
+  const rows=[...activity.querySelectorAll('.tool-row:not(.pending)')];
+  // Until the first of them is done, the line at the end says it all.
+  activity.classList.toggle('hidden',!rows.length); if(!rows.length) return;
   const label=activity.querySelector('.tool-summary'), text=toolActivityText(rows);
   if(label&&label.textContent!==text) label.textContent=text;
-  activity.classList.toggle('running',pending);
-  activity.classList.toggle('has-error',!pending&&failed>0);
+  activity.classList.toggle('has-error',rows.some(row=>row.classList.contains('bad')&&!row.classList.contains('unrun')));
+}
+// The line the next step belongs to: the last one, as long as nothing was written or asked since.
+function activityHere(){
+  const last=ensureLiveAssistant().querySelector('.msg-actions.reply');
+  let el=last.previousElementSibling;
+  while(el&&el.matches('.thinking-row,.msg-body:empty,.allowed-note')) el=el.previousElementSibling;
+  if(el&&el.matches('.tool-activity')) return el;
+  const box=document.createElement('details'); box.className='tool-activity hidden';
+  box.innerHTML='<summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary"></span></summary><div class="tool-list"></div>';
+  return addPart(box);
 }
 // A long path is cut at its start: the end says which file it is. "." is the folder Cagentic
 // works in, which has a name.
@@ -2351,7 +2438,7 @@ function pathEnd(path){
 // One row for each call. Calls of one tool used to share a row that kept only the last one's
 // target and result, so of five reads you could see one file, and a failed one not at all.
 function addToolRow(t){
-  const activity=ensureLiveAssistant().querySelector('.tool-activity');
+  const activity=activityHere();
   const row=document.createElement('div'); row.className='tool-row pending';
   row.dataset.name=t.name||''; row._tool=t;
   /* One status mark per row: a spinner while it runs, a check when it worked,
@@ -2542,7 +2629,8 @@ function placeCard(box,tool,settle){
   const waiting=[...live.toolRows.values()].filter(r=>r.classList.contains('pending'));
   // A model may write `bash` where the card says `run_bash`: then it is the call that waits.
   const row=waiting.filter(r=>r.dataset.name===tool).pop()||waiting.pop();
-  if(row){ row._closeCard=settle; box._row=row; asking(box,true); }
+  if(row){ row._closeCard=settle; box._row=row; }
+  asking(box,true);
   addPart(box); holdCard(box); scrollDown(); syncHint();
   const status=$('#responseStatus'); if(status) status.textContent=box.getAttribute('aria-label');
 }
@@ -2580,11 +2668,11 @@ function offerCursor(box){
   if(wait>0) setTimeout(()=>offerCursor(box),wait);
   else if(_stick) field.focus({preventScroll:true});
 }
-// The line over the steps says that they wait for the person, until there is an answer.
+// While it waits for the person nothing else is going on, so the line that says so is away.
 function asking(box,on){
   if(!on){ const status=$('#responseStatus'); if(status) status.textContent=''; syncHint(); }
-  const row=box._row; if(!row) return;
-  row._asking=on; syncToolActivity(row.closest('.tool-activity'));
+  if(box._row) box._row._asking=on;
+  if(on) clearThinking(); else if(state.busy) showStatus('tool');
 }
 function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; row._asking=false; if(close) close(t); }
 // Why a reply ends where it does: stopped, failed or cut off. Saved with the chat (`ending`), so
@@ -2884,7 +2972,7 @@ function ensureLiveAssistant(){
   live.row=addAssistant();
   // Copy and Regenerate appear when the reply is finished: while it streamed
   // they looked ready, but Regenerate did nothing and Copy took half a reply.
-  live.row.classList.add('live');
+  live.row.classList.add('live'); keepThinkingLast();
   return live.row;
 }
 function ensureLiveBody(){
@@ -2946,7 +3034,7 @@ function paintLiveBody(final){
   if(!final&&!live.planned) addPlanBlock(planSteps(live.raw));
   const text=shownText(live.raw,final!==true);
   // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
-  if(text.trim()) live.row.classList.remove('tool-only');
+  if(text.trim()){ live.row.classList.remove('tool-only'); clearThinking(); }
   paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true)));
   live.body.classList.add('cursor'); scrollDown();
 }
@@ -2989,7 +3077,7 @@ function dropStep(){
     box._text.data=box._text.data.slice(0,before.length); box._ms=before.ms;
     if(before.length) labelThinkBox(box); else box.remove();
   }
-  if(row&&!row.querySelector('.tool-row')&&row.querySelector('.assistant-content').children.length===2){ row.remove(); live.row=null; }
+  if(row&&[...row.querySelector('.assistant-content').children].every(el=>el.matches('.msg-actions,.thinking-row'))){ row.remove(); live.row=null; keepThinkingLast(); }
 }
 // The finished text of one step, live or saved, and the panels it asked for below it.
 function showAnswer(text){
@@ -3025,9 +3113,11 @@ function loadWaits(spec,why){
 function waitLabel(){
   if(wait.phase==='loading') return loadWaits(wait.spec,wait.waitsFor)
     ||'Loading '+modelParts(wait.spec).title+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
-  if(wait.phase==='reading') return wait.again?'Reading the result':'Reading your message';
+  if(wait.phase==='reading'&&!wait.again) return 'Reading your message';
+  if(wait.phase==='tool') return toolNow()?._tool.doing||'Working';
   return 'Thinking';
 }
+function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.contains('pending')&&!row._asking); }
 function waitHint(seconds){
   if(wait.phase==='loading'&&seconds>=4) return seconds>=60&&!usualLoadTime(wait.spec)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
@@ -3038,8 +3128,16 @@ function paintWait(){
   const row=live.thinking; if(!row) return;
   const seconds=(Date.now()-wait.since)/1000, usual=wait.phase==='loading'?usualLoadTime(wait.spec):0;
   const label=row.querySelector('.thinking-label'), text=waitLabel();
-  if(label.textContent!==text){ label.textContent=text; const busy=$('#busyLabel'); if(busy) busy.textContent=text+'…'; }
+  if(label.textContent!==text){
+    // A step that is done in a blink is not announced: with many of them the line flickered.
+    if(label.textContent&&wait.phase==='tool'&&Date.now()-wait.since<300) return;
+    label.textContent=text;
+    const busy=$('#busyLabel'); if(busy) busy.textContent=text+'…';
+  }
   row.querySelector('.thinking-timer').textContent=seconds<1?'':fmtSeconds(seconds*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
+  // What a step is about: "Running a command", then the command.
+  const about=row.querySelector('.thinking-about'), what=wait.phase==='tool'?toolNow()?.querySelector('.tsum')?.textContent||'':'';
+  if(about.textContent!==what) about.textContent=what;
   const hint=row.querySelector('.thinking-hint'), more=waitHint(seconds);
   if(hint.textContent!==more){ hint.textContent=more; if(more) scrollDown(); }
 }
@@ -3051,7 +3149,7 @@ function setWaitPhase(phase,since){
 }
 // What the last look at the engines says about the model being waited for.
 function syncWait(){
-  if(!wait.phase||wait.phase==='thinking'||wait.told) return;
+  if(!wait.phase||wait.phase==='thinking'||wait.phase==='tool'||wait.told) return;
   const row=memRow(wait.spec);
   if(row&&row.state==='loaded') setWaitPhase('reading');
   else if(memCan(wait.spec)&&mem.known) setWaitPhase('loading',memSince(wait.spec));
@@ -3061,33 +3159,47 @@ function syncWait(){
 function waitForModel(d){
   if(!live.thinking) return;
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0;
-  setWaitPhase(d.state==='ready'?'reading':'loading'); paintWait();
+  setWaitPhase(d.state!=='ready'?'loading':wait.again?'thinking':'reading'); paintWait();
 }
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
   if(!wait.phase) return;
   setWaitPhase(''); wait.again=false;
 }
+/* The one line at the end of a reply that says what is going on, whenever nothing is being written
+   and nobody is asked anything. Its words change where they stand. There used to be three such
+   lines in three places, so while a reply used tools the text jumped up and down with them. */
+function statusLine(){
+  if(!live.thinking){
+    const t=live.thinking=document.createElement('div'); t.className='thinking-row';
+    t.setAttribute('role','status'); t.setAttribute('aria-live','polite');
+    // Before the first word it is where the reply will be: the mark, what is happening, for how
+    // long, and, once it takes a while, one line on why.
+    t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-about"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
+  }
+  keepThinkingLast(); clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
+}
+function showStatus(phase){ statusLine(); wait.again=true; setWaitPhase(phase); scrollDown(); }
 function showThinking(again){
-  const t=document.createElement('div'); t.className='thinking-row';
-  t.setAttribute('role','status'); t.setAttribute('aria-live','polite');
-  // In the reply's own column: the mark, what is happening, for how long, and, once it takes a
-  // while, one line on why.
-  t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
-  getThread().appendChild(t); scrollDown(); live.thinking=t;
+  statusLine(); scrollDown();
   if(!live.turnStart) live.turnStart=Date.now();
   const spec=state.settings.model, row=memRow(spec);
-  wait.spec=spec; wait.again=!!again; wait.phase=''; wait.told=false; wait.waitsFor=''; wait.size=0;
+  wait.spec=spec; wait.again=!!again; wait.told=false; wait.waitsFor=''; wait.size=0;
   const local=spec&&!isCloudModel(spec)&&(!isBig(spec)||!mem.known||mem.big);
   if(local&&!isBig(spec)&&(ollamaOff()||mem.ollama==='starting')) wait.waitsFor='engine';
-  setWaitPhase(!local?'thinking':row&&row.state==='loaded'?'reading':'loading',local?memSince(spec):0);
-  clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
+  const phase=!local?'thinking':row&&row.state==='loaded'?'reading':'loading';
+  // After a step it goes on "thinking", also while it reads what came back: one word, one clock.
+  setWaitPhase(again&&phase==='reading'?'thinking':phase,local&&phase==='loading'?memSince(spec):0);
   if(local) memPoll();
 }
 function clearThinking(){ stopWaiting(); if(live.thinking){live.thinking.remove();live.thinking=null;} }
-// A note ("Compacting context…") is not the model answering. It used to
-// dismiss the indicator, so the slowest part of a turn showed nothing at all.
-function keepThinkingLast(){ if(live.thinking&&live.thinking.isConnected) getThread().appendChild(live.thinking); }
+// In the reply once there is one, in the column of its text.
+function keepThinkingLast(){
+  const t=live.thinking; if(!t) return;
+  const row=live.row&&live.row.isConnected?live.row:null;
+  t.classList.toggle('in-reply',!!row);
+  if(row) row.querySelector('.msg-actions.reply').before(t); else getThread().appendChild(t);
+}
 // What the line under a reply is for: which model wrote it, and how fast. The speed counts writing
 // only. It used to divide by the whole wait, loading included, so a 28 tokens/s model read
 // "↓7.3k ↑82 · 28.4s · 3 tok/s" the first time anyone tried it.
@@ -3118,12 +3230,12 @@ function handle(ev){
   const k=ev.kind, d=ev.data||{};
   if(k==='model'){ waitForModel(d); return; }
   if(k==='ping') return;
-  // `context` is a measurement, not conversation: it arrives before the model has said
-  // anything and must not dismiss the thinking indicator.
-  if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
+  // The waiting line ends with the first word that can be seen (`paintLiveBody`), a card, or the
+  // reply. Everything else happens above it.
+  if(k==='assistant'||k==='narration'||k==='error'||k==='done') clearThinking();
   // Every step of a turn starts with one. After a tool has run, a local model reads the result for
   // seconds or minutes, and the screen showed nothing at all.
-  if(k==='context'&&state.busy&&!live.thinking&&live.row) showThinking(true);
+  if(k==='context'&&state.busy&&live.row&&wait.phase!=='thinking') showThinking(true);
   if(k!=='thinking'&&k!=='chat_titled') finishThinking();
   if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='user'){
@@ -3146,9 +3258,10 @@ function handle(ev){
   } else if(k==='tool_call'){
     // Text still open here was the call itself, written out by a model without tool support:
     // anything meant for the reader has arrived as `assistant` by now.
-    dropLiveBody(); addToolRow(d);
+    dropLiveBody(); addToolRow(d); showStatus('tool');
   } else if(k==='tool_result'){
     const row=toolRowFor(d); if(row) finishToolRow(row,d);
+    if(state.busy) showStatus(toolNow()?'tool':'thinking');
   } else if(k==='permission'){ showPermission(d);
   } else if(k==='question'){ showQuestion(d);
   } else if(k==='context'){
@@ -3830,7 +3943,6 @@ window.addEventListener('pagehide',saveDraft);
 // A saved chat goes through the code that draws the live one, step by step, so the two cannot
 // drift apart.
 function drawSaved(messages){
-  let i=0;
   const endReply=()=>{ if(live.row) live.row.classList.remove('live'); resetLive(); };
   endReply();
   // Every message scrolled to the end as it was added, and each time the browser laid out all of
@@ -3839,7 +3951,7 @@ function drawSaved(messages){
   try{ messages.forEach(m=>{
     if(m.role==='user'){
       endReply();
-      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._replaced=m.replaced; row.style.setProperty('--i',Math.min(i++,5));
+      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._replaced=m.replaced;
       if(m.summary_above) markSummary(row);
       if(m.note) addNote(m.note,{once:true});
     } else {
@@ -3860,7 +3972,7 @@ function drawSaved(messages){
     addEnding(m.ending);
     const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(live.row,stats);
   }); } finally { _drawing=false; }
-  endReply(); scrollDown();
+  endReply(); if(_stick) scrollDown(true);
 }
 function setCurrent(cur){
   // Leaving a chat ends its reply on the page as well. It used to go on into the chat that was
@@ -4800,7 +4912,7 @@ function finishTurn(announce=true, refresh=true){
   // `announce` is true only for a reply that completed normally.
   const next=unqueue(!announce);
   if(next&&announce){
-    setTimeout(()=>send(next.message,next.presentation),0);
+    setTimeout(()=>send(next.message,{...next.presentation,waited:true}),0);
     return;
   }
   if(refresh) refreshChats();
@@ -5350,7 +5462,7 @@ function scrollsChat(e){
   if(own||long||e.altKey||e.shiftKey) return false;
   const page=log.clientHeight*.9;
   if(!e.ctrlKey&&!e.metaKey&&(e.key==='PageUp'||e.key==='PageDown')){ log.scrollBy({top:e.key==='PageUp'?-page:page}); return true; }
-  if((e.ctrlKey||e.metaKey)&&!input.value&&(e.key==='Home'||e.key==='End')){ log.scrollTo({top:e.key==='Home'?0:log.scrollHeight}); return true; }
+  if((e.ctrlKey||e.metaKey)&&!input.value&&(e.key==='Home'||e.key==='End')){ if(e.key==='End') scrollDown(true); else log.scrollTo({top:0}); return true; }
   return false;
 }
 document.addEventListener('keydown',e=>{

@@ -384,7 +384,8 @@ def test_what_is_written_already_stays_put_while_the_reply_goes_on(app, page) ->
 def view(pg) -> dict:
     return pg.evaluate(
         "(() => { const l=document.querySelector('#log'), p=document.querySelector('#jumpBtn');"
-        " return {top:l.scrollTop, below:Math.round(l.scrollHeight-l.scrollTop-l.clientHeight),"
+        # From the end of what was written: below a short answer there is free space.
+        " return {top:l.scrollTop, below:Math.max(0,Math.round(gapBelow())),"
         " pill:p.classList.contains('hidden')?'':p.innerText.trim()}; })()"
     )
 
@@ -395,7 +396,7 @@ def test_reading_back_is_left_alone_while_the_reply_goes_on(app, page) -> None:
     app[1].pace = 0.03
     say(page, "long")
     until(lambda: view(page)["top"] > 100)
-    assert view(page)["below"] <= 1
+    assert view(page)["below"] < 100  # it glides, so it is a line or two behind
     page.mouse.move(640, 300)
     page.mouse.wheel(0, -3)
     until(lambda: view(page)["below"] > 60)
@@ -419,6 +420,63 @@ def test_reading_back_is_left_alone_while_the_reply_goes_on(app, page) -> None:
     until(lambda: view(page)["below"] <= 1)
     page.click(".tool-activity summary")
     page.wait_for_selector(".tool-row", state="visible")
+
+
+def test_the_question_goes_to_the_top_and_nothing_moves_after_that(app, page) -> None:
+    """A reply of three commands moved everything above it up and down eleven times: with each line
+    that came or went, the view jumped to the new end."""
+    app[1].pace = 0.01
+    say(page, "plain")
+    finish(page)
+    page.evaluate(
+        """() => { window.seen = []; const l = document.querySelector('#log'); (function look() {
+          const all = document.querySelectorAll('.msg-row.user'), row = all[all.length - 1];
+          if (all.length > 1) seen.push(row.offsetTop - l.offsetTop - l.scrollTop);
+          requestAnimationFrame(look); })(); }"""
+    )
+    page.fill("#input", "case steps")
+    page.press("#input", "Enter")
+    page.wait_for_selector(".msg-row.user >> nth=1")
+    finish(page)
+    seen = [round(top) for top in page.evaluate("seen")]
+    there = seen.index(24)
+    assert seen[:there] == sorted(seen[:there], reverse=True) and set(seen[there:]) == {24}
+    parts = "els => els.map(e => e.classList[0])"
+    reply = ".msg-row.assistant >> nth=1 >> .assistant-content > :not(.hidden)"
+    assert page.locator(reply).evaluate_all(parts) == [
+        *("think-box", "msg-body", "tool-activity"),
+        *("msg-body", "tool-activity"),
+        *("msg-body", "msg-actions"),
+    ]
+
+
+def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
+    app[1].pace = 0.02
+    say(page, "long")
+    until(lambda: view(page)["top"] > 100)
+    page.evaluate("getSelection().selectAllChildren(document.querySelector('.msg-body p'))")
+    until(lambda: view(page)["below"] > 100)
+    top = view(page)["top"]
+    until(lambda: view(page)["below"] > 200)
+    assert view(page)["top"] == top and view(page)["pill"] == "Latest"
+    page.evaluate("getSelection().removeAllRanges()")
+    until(lambda: view(page)["below"] < 100 and view(page)["pill"] == "")
+    # A message that waited its turn goes out by itself, while somebody reads further up.
+    page.fill("#input", "case plain")
+    page.press("#input", "Enter")
+    page.mouse.move(640, 300)
+    page.mouse.wheel(0, -200)
+    until(lambda: view(page)["pill"] == "Latest")
+    top = view(page)["top"]
+    app[1].pace = 0.0
+    page.wait_for_selector(".perm-box", state="attached")
+    finish(page)
+    until(lambda: "A plain answer." in page.inner_text(".j-thread"))
+    assert view(page)["top"] == top
+    # The first screen has no end to jump to: the button lay across its greeting.
+    page.evaluate("newChat()")
+    page.wait_for_selector(".msg-row", state="detached")
+    assert view(page)["pill"] == ""
 
 
 def test_a_command_answers_in_lines_below_the_reply(page) -> None:

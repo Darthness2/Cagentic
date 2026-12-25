@@ -257,7 +257,8 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
     assert at("loading", 5)[1] == "The next messages won’t wait for this."
     assert at("loading", 70)[1] == "Large models can take a few minutes."
     assert at("reading", 2) == ["Reading your message", ""]
-    assert at("reading", 2, again=True)[0] == "Reading the result"
+    # After a step it goes on thinking, also while it reads what came back: one word, one clock.
+    assert at("reading", 2, again=True)[0] == "Thinking"
     assert at("thinking", 2)[0] == "Thinking"
 
 
@@ -662,10 +663,21 @@ def test_the_steps_of_a_reply_are_named_not_counted() -> None:
 
 
 @needs_node
-def test_the_line_says_what_is_going_on_and_who_it_waits_for() -> None:
-    done = ("read_file", "ok", "a.md")
-    assert _activity(done, ("run_bash", "pending", "pytest")) == "Running a command\u2026"
-    assert _activity(done, ("run_bash", "asking", "pytest")) == "Waiting for your answer"
+def test_the_line_at_the_end_says_which_step_is_going_on() -> None:
+    """Three lines used to say it, one of them above the text. A step that waits for an answer is
+    not going on: its card says what it waits for."""
+    row = """const row=(how,doing,asking)=>({classList:{contains:c=>c===how},_tool:{doing},_asking:asking});
+    const wait={phase:'tool'}, said=rows=>{ live.toolRows=new Map(rows.map((r,i)=>[i,row(...r)])); return waitLabel(); };
+    const live={};"""
+
+    def said(*rows: tuple) -> str:
+        return page(f"said({json.dumps(rows)})", "waitLabel", "toolNow", before=row)
+
+    read = ("ok", "Reading a file", False)
+    assert said(read, ("pending", "Running a command", False)) == "Running a command"
+    first, second = ("pending", "Reading a file", False), ("pending", "Searching the web", False)
+    assert said(first, second) == "Reading a file"
+    assert said(("pending", "Running a command", True), second) == "Searching the web"
 
 
 @needs_node

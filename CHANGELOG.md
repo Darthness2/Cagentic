@@ -53,6 +53,20 @@ publishes a release.
 - A plan you approved, or didn't, stays in the chat, also after you open it again.
 - A question from the model takes an answer in your own words first, and has a Skip button.
 
+### Reading a reply
+
+- **The chat keeps still while you read.** Your question goes to the top when you send it, and the
+  reply fills the window under it without moving. Once it is longer than that the end stays in view,
+  until you scroll up or select something. "Latest" brings you back.
+- **One line at the end says what is going on:** loading, reading, thinking, or the command it is
+  running and for how long. There were three such lines in three places, and the text went up and
+  down with every step.
+- What a model did stands where it did it. All of it was above the first word of the reply.
+- **Replies are easier to read:** even distances, lists with air between the points, headings that
+  can be told apart, numbers that line up in tables, and no jump when the reply is done.
+- The Copy button of long code stays in view, and a long web address no longer runs out of the
+  column.
+
 ### Without a model yet
 
 - **The first screen gets you a model.** It shows the one that suits this computer with a Download

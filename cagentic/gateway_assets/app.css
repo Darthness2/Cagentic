@@ -419,10 +419,10 @@ body {
 .qcard-sub   { font-size: var(--fs-xs); color: var(--text-2); line-height: 1.5; }
 
 /* messages */
-.msg-row { margin: 10px 0; animation: messageIn .32s var(--ease-out) both; animation-delay: calc(var(--i, 0) * 60ms); }
-.msg-row.user { --slide-x: 30px; }
-.msg-row.assistant { --slide-x: -30px; }
-@keyframes messageIn { from { opacity: 0; transform: translate(var(--slide-x, 0), 12px); } to { opacity: 1; transform: translate(0, 0); } }
+.msg-row { margin: 10px 0; }
+/* Only a message just sent moves in. A whole chat did, one row after another, when it was opened. */
+.msg-row.arriving { animation: messageIn 220ms var(--ease-out); }
+@keyframes messageIn { from { opacity: 0; transform: translateY(8px); } }
 .msg-row.user .bubble { transition: background .2s var(--ease), border-color .2s var(--ease); }
 .msg-row.user { display: flex; flex-direction: column; align-items: flex-end; }
 .msg-row.user .bubble {
@@ -490,19 +490,39 @@ body {
    app makes, for the same reason: a face drawn for labels reads badly at paragraph length. */
 .msg-body { flex: 1; min-width: 0; font-family: var(--reading); font-size: var(--fs-base); color: var(--text); line-height: var(--lh-body); max-width: var(--measure); }
 .msg-row.user .bubble { font-family: var(--reading); }
-.msg-body p { margin: 0 0 9px; }
-.msg-body p:last-child { margin: 0; }
-.msg-body h3 { font-size: var(--fs-sm); color: var(--text-hi); margin: 12px 0 5px; }
-.msg-body code { color: var(--accent); background: var(--accent-dim); padding: 1px 5px; font-size: var(--fs-sm); }
+/* The rhythm of a reply. One distance between two blocks; less between a sentence and the list it
+   announces; more after whatever stands apart (a list, code, a table, a quote) and before a
+   heading. Each kind of block had a distance of its own, so "What to pack:" stood closer to the
+   list above it than to its own. Always set above the later block, never below the earlier one:
+   the last block of a reply that is still being written has no space under it to lose. */
+.msg-body { --md-gap: 12px; --md-near: 8px; --md-apart: 20px; --md-part: 28px; --md-point: 6px; }
+:root[data-density="compact"] .msg-body { --md-gap: 8px; --md-near: 6px; --md-apart: 14px; --md-part: 20px; --md-point: 4px; }
+.msg-body { overflow-wrap: break-word; }
+/* `:where` counts for nothing, so of two that fit the later one holds. */
+.msg-body :where(p, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, hr) { margin: 0; }
+.msg-body :where(blockquote, li) > * + * { margin-top: var(--md-near); }
+.msg-body > * + * { margin-top: var(--md-gap); }
+.msg-body > p + :where(ul, ol) { margin-top: var(--md-near); }
+.msg-body > :where(ul, ol, .codeblock, .md-table-wrap, blockquote, hr) + *, .msg-body > * + :where(hr) { margin-top: var(--md-apart); }
+.msg-body > * + :where(h1, h2, h3, h4, h5, h6) { margin-top: var(--md-part); }
+.msg-body > :where(h1, h2, h3, h4, h5, h6) + * { margin-top: var(--md-near); }
+.msg-body :is(h1, h2, h3, h4, h5, h6) { color: var(--text-hi); font-size: 1em; line-height: 1.5; font-weight: 600; }
+.msg-body h1 { font-size: 1.5em; line-height: 1.33; }
+.msg-body h2 { font-size: 1.25em; line-height: 1.4; }
+.msg-body h3 { font-size: 1.0625em; line-height: 1.42; }
+/* Every level of a list moves in by the same step, wide enough for "10.", and its points have air
+   between them: when each ran over two lines they melted into one block. */
+.msg-body :is(ul, ol) { padding-left: 1.625em; }
+.msg-body li + li, .msg-body li > :is(ul, ol, .codeblock, .md-table-wrap, blockquote) { margin-top: var(--md-point); }
+.msg-body code { color: var(--accent); background: var(--accent-dim); padding: 1px 5px; border-radius: var(--r-control); font: var(--fs-sm) var(--code); }
 .msg-body strong { color: var(--text-hi); }
 /* Underlined at rest: with no brand hue the accent is the text colour, so colour alone no longer
    tells a link from the sentence around it. */
 .msg-body a { color: var(--accent); text-decoration: underline; text-decoration-color: var(--text-dim); text-underline-offset: 3px; }
 .msg-body a:hover { text-decoration-color: currentColor; }
-.msg-body ul { padding-left: 18px; margin: 6px 0; }
 /* Secondary, as the app draws them. Accent markers made every list read as a call to action and
    put the loudest colour on the page next to ordinary prose. */
-.msg-body li::marker { color: var(--text-2); }
+.msg-body li::marker { color: var(--text-2); font-variant-numeric: tabular-nums; }
 /* The caret rides the end of the last line. As a bare ::after on the body it
    was inline content after a block child, so it formed its own anonymous
    block — a whole extra line that existed only while streaming and vanished
@@ -523,17 +543,22 @@ body {
 /* Matched to the app's code card: rounded, evenly bordered, with a quiet header. The accent rail
    down the left and the accent-coloured language label were the page's own invention. */
 .codeblock {
-  margin: var(--s-2) 0; border: 1px solid var(--border); background: var(--code-bg);
-  border-radius: var(--r-card); overflow: hidden;
+  border: 1px solid var(--border); background: var(--code-bg);
+  border-radius: var(--r-card); overflow: hidden; overflow: clip;
 }
-.cb-head { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.cb-head { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: linear-gradient(var(--surface), var(--surface)) var(--bg); border-bottom: 1px solid var(--border); }
+/* It stays in view for as long as its code does: Copy had scrolled away by the time a long block
+   was read to its end. The offset is the space at the top of #log, which `sticky` counts in. */
+#log .msg-row .cb-head { position: sticky; top: calc(-1 * var(--log-top, 24px)); z-index: 1; }
 .cb-lang { font-size: var(--fs-xs); color: var(--text-dim); text-transform: uppercase; }
 .cb-copy { display: inline-flex; align-items: center; gap: 5px; background: transparent; border: 0; color: var(--text-2); cursor: pointer; font: var(--fs-xs) var(--ui); transition: color .15s; }
 .cb-copy:hover { color: var(--accent); }
-.codeblock pre { margin: 0; padding: 10px 12px; overflow-x: auto; }
+/* The line height belongs to the block. On the `code` in it alone, the lines kept the height of
+   the prose around them. */
+.codeblock pre { margin: 0; padding: 10px 12px; overflow-x: auto; font: var(--fs-code)/1.55 var(--code); }
 /* The app sets code at its `.callout`; this was two steps smaller, which made the same snippet
    look like a footnote here and like content there. */
-.codeblock code { font: var(--fs-code)/1.55 var(--code); color: var(--code-fg); background: none; }
+.codeblock code { font: inherit; color: var(--code-fg); background: none; }
 
 /* tool rows */
 .tool-activity {
@@ -554,8 +579,6 @@ body {
   margin: 2px 0; font-size: var(--fs-sm); border: 0;
   background: transparent;
   transition: border-color .25s var(--ease), background .25s var(--ease);
-  animation: messageIn .3s var(--ease-out) both;
-  animation-delay: calc(var(--i, 0) * 60ms);
 }
 .tool-row .tool-icon { transition: transform .2s var(--ease); }
 .tool-row.ok .tool-icon, .tool-row.bad .tool-icon { transform: scale(1.05); }
@@ -645,39 +668,27 @@ body {
 /* ---- MARKDOWN TABLES / QUOTES / IMAGES ------------------------------------- */
 /* Wide tables scroll inside their own box so the conversation column never
    scrolls sideways. */
-.md-table-wrap { overflow-x: auto; margin: 10px 0; border: 1px solid var(--border); border-radius: var(--r-card); }
-.md-table { border-collapse: collapse; width: 100%; font-size: var(--fs-xs); }
+.md-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r-card); }
+.md-table { border-collapse: collapse; width: 100%; font-size: .875em; font-variant-numeric: tabular-nums; }
 .md-table th, .md-table td { padding: 7px 11px; text-align: left; border-bottom: 1px solid var(--border); }
 .md-table th {
-  background: var(--surface); color: var(--text-hi); font-weight: 600;
-  font-size: var(--fs-xs); white-space: nowrap;
+  background: var(--surface); color: var(--text-hi); font-weight: 600; white-space: nowrap;
 }
 .md-table tbody tr:last-child td { border-bottom: 0; }
 .md-table tbody tr:hover { background: var(--surface); }
 .msg-body blockquote {
-  margin: 10px 0; padding: 2px 0 2px 12px;
+  padding: 2px 0 2px 12px;
   border-left: 2px solid var(--border-h); color: var(--text-2);
 }
-.msg-body blockquote p:last-child { margin-bottom: 0; }
 /* Maths as text. It scrolls by itself: a wide formula must not widen the chat. */
-.msg-body div.tex { margin: 10px 0; overflow-x: auto; text-align: center; font-size: 1.05em; line-height: 1.8; }
+.msg-body div.tex { overflow-x: auto; text-align: center; font-size: 1.05em; line-height: 1.8; }
 .msg-body span.tex { white-space: nowrap; }
 .msg-body sup, .msg-body sub { font-size: .75em; line-height: 0; }
 .msg-body li.task { list-style: none; }
-.msg-body li.task > input { margin: 0 6px 0 -20px; vertical-align: -1px; }
-.msg-body li > p:last-child { margin-bottom: 0; }
-.msg-body hr { border: 0; border-top: 1px solid var(--border); margin: 14px 0; }
-.msg-body ol { margin: 6px 0 6px 18px; }
-.msg-body ol ol, .msg-body ul ul, .msg-body ol ul, .msg-body ul ol { margin: 3px 0 3px 16px; }
+.msg-body li.task > input { margin: 0 5px 0 -22px; vertical-align: -1px; }
+.msg-body hr { border: 0; border-top: 1px solid var(--border); }
 .msg-body del { color: var(--text-dim); }
 .md-img { max-width: 100%; height: auto; border-radius: var(--r-card); margin: 8px 0; border: 1px solid var(--border); display: block; }
-.msg-body h1 { font-size: 17px; }
-.msg-body h2 { font-size: 15px; }
-.msg-body h4, .msg-body h5, .msg-body h6 { font-size: var(--fs-xs); }
-.msg-body h1, .msg-body h2, .msg-body h4, .msg-body h5, .msg-body h6 {
-  color: var(--text-hi); margin: 14px 0 6px; line-height: 1.3; font-weight: 600;
-}
-.msg-body h1:first-child, .msg-body h2:first-child, .msg-body h3:first-child { margin-top: 0; }
 
 /* ---- ATTACHMENTS ----------------------------------------------------------- */
 .attach-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 0 8px; }
@@ -1958,29 +1969,15 @@ body {
 /* The mark itself, drawn in the accent — matching how the app puts it beside a reply. A solid
    accent tile with the mark knocked out of it made the loudest colour on the page sit against
    every answer, and made the same mark read as a different element on each surface. */
+/* As high as a line of text, so the mark stands in the middle of the first one at every size. */
 .j-avatar {
-  width: 30px; height: 30px; border: 0; background: none; box-shadow: none;
+  width: 30px; height: calc(var(--fs-base) * var(--lh-body)); margin-top: 0; border: 0; background: none; box-shadow: none;
   color: var(--accent); animation: none;
 }
 .j-avatar .ico { width: 22px; height: 22px; stroke-width: 2.2; }
-/* The reading line height, set once in --lh-body. */
-.msg-body { line-height: var(--lh-body); }
-.msg-body p { margin-bottom: var(--s-3); }
-/* The app's markdown heading levels: title2, title3, headline. */
-.msg-body h1 { font-size: var(--fs-xl); }
-.msg-body h2 { font-size: var(--fs-lg); }
-.msg-body h3 { font-size: var(--fs-base); }
-.msg-body h4, .msg-body h5, .msg-body h6 { font-size: var(--fs-base); }
-.msg-body h1, .msg-body h2, .msg-body h3,
-.msg-body h4, .msg-body h5, .msg-body h6 { margin: var(--s-5) 0 var(--s-2); }
-.msg-body code { font-family: var(--code); }
 .msg-actions { gap: var(--s-1); padding-top: var(--s-1); }
 .msg-act-btn { min-height: 32px; padding: var(--s-1) var(--s-2); }
 .done-stats, .thread-trimmed { opacity: 1; }
-.md-table { font-size: var(--fs-sm); }
-.codeblock { overflow: hidden; }
-/* The app sets code at its `.callout`; two steps smaller made it read as a footnote. */
-.codeblock code { font-size: var(--fs-code); }
 .tool-row { padding: var(--s-2) var(--s-3); }
 .thinking-row { min-height: 32px; }
 
@@ -2145,7 +2142,7 @@ body {
   .msg-row.user .bubble { max-width: 90%; font-size: var(--fs-base); }
   .msg-body { font-size: var(--fs-base); }
   .msg-row.assistant { grid-template-columns: 28px minmax(0, 1fr); gap: var(--s-2); }
-  .j-avatar { width: 28px; height: 28px; }
+  .j-avatar { width: 28px; }
   .msg-actions { opacity: 1; transform: none; }
   .msg-act-btn { min-width: 44px; min-height: 44px; justify-content: center; }
   .icon-action, .exec-btn { width: 44px; height: 44px; }
@@ -3103,7 +3100,6 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 :root[data-width="wide"] { --content-w: 1000px; --measure: 96ch; }
 :root[data-density="compact"] { --lh-body: 1.5; }
 :root[data-density="compact"] .msg-row { margin: var(--s-3) 0; }
-:root[data-density="compact"] .msg-body p { margin-bottom: var(--s-2); }
 :root[data-codewrap="on"] .codeblock pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 :root[data-stats="off"] .done-stats { display: none; }
 :root[data-starters="off"] .starter-prompts, :root[data-starters="off"] .j-empty-or { display: none !important; }
@@ -3326,11 +3322,18 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .mb-toast.app-toast { position: fixed; top: calc(60px + var(--s-2)); bottom: auto; z-index: 1200; max-width: min(420px, calc(100vw - var(--s-6))); transform: translate(-50%, -8px); }
 .mb-toast.app-toast.show { transform: translate(-50%, 0); }
 
-/* -- Reply actions wait until the reply is finished. */
-.msg-row.assistant.live .msg-actions.reply { display: none; }
-/* A reply that used a tool halfway is several stretches of text in one row, with cards and notes
-   between them. Each starts a new paragraph. */
-.assistant-content > :is(.msg-body, .plan-box, .perm-box, .plan-kept, .allowed-note, .note-row, .ix-panel) + :is(.msg-body, .plan-box, .perm-box, .plan-kept, .allowed-note, .note-row, .ix-panel) { margin-top: var(--s-3); }
+/* -- Reply actions wait until the reply is finished. Their row is there from the first word on: it
+   pushed the last lines up when the reply was done. */
+.msg-row.assistant.live .msg-actions.reply { visibility: hidden; }
+/* A reply that used tools is several stretches of text in one row, with steps, cards and notes
+   between them. A line of its own height (a thought, steps, what goes on now) needs little air to
+   read as one distance; text after text, and anything with a frame, needs a paragraph's. */
+.msg-row.assistant .assistant-content > * { margin-top: 0; margin-bottom: 0; }
+.msg-row.assistant .assistant-content > * + *, .msg-row.assistant .assistant-content > .hidden:first-child + .thinking-row { margin-top: var(--s-1); }
+.msg-row.assistant .assistant-content > .hidden:first-child + .thinking-row { margin-top: 0; }
+.msg-row.assistant .assistant-content > .msg-body + .msg-body,
+.msg-row.assistant .assistant-content > * + :is(.plan-box, .perm-box, .plan-kept, .ix-panel),
+.msg-row.assistant .assistant-content > :is(.plan-box, .perm-box, .plan-kept, .ix-panel) + .msg-body { margin-top: var(--s-3); }
 .msg-row.assistant:not(.live) .msg-actions.reply { animation: revealIn var(--t-slow) var(--ease-out); }
 
 /* -- Notes that do belong to the turn ("Stopped.", an error) line up with the
@@ -3472,7 +3475,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
    running state had its own colour (amber rows, green and red results). */
 .msg-row.assistant .think-box,
 .msg-row.assistant .tool-activity {
-  margin: 0 0 var(--s-2); padding: 0; border: 0; border-radius: 0; background: none;
+  padding: 0; border: 0; border-radius: 0; background: none;
 }
 .think-box > summary,
 .tool-activity summary {
@@ -3502,7 +3505,6 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* Live work shimmers instead of pulsing a colour: one moving highlight over the
    label, the same on the indicator, the reasoning header and the tool header. */
 .think-box.live .think-label,
-.tool-activity.running .tool-summary,
 .thinking-row .thinking-label {
   background: linear-gradient(90deg, var(--text-dim) 0%, var(--text-dim) 35%, var(--text) 50%, var(--text-dim) 65%, var(--text-dim) 100%);
   background-size: 250% 100%;
@@ -3576,7 +3578,6 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 
 @media (prefers-reduced-motion: reduce) {
   .think-box.live .think-label,
-  .tool-activity.running .tool-summary,
   .thinking-row .thinking-label { animation: none; background: none; color: var(--text-2); }
   .tool-row.pending .tool-spin { animation: none; }
   .cursor > :last-child::after, .cursor li:last-child::after { animation: none; }
@@ -3774,3 +3775,16 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* They act on the last message, so an older reply that failed only says so. */
 .note-row.ending:not(:last-child) .note-acts { display: none; }
 @media (max-width: 600px) { .note-row.ending { grid-template-columns: 28px minmax(0, 1fr); gap: 0 var(--s-2); } }
+
+/* ===== While a reply is written ===========================================
+   One line at its end says what goes on, in the column of the text and at the height of the
+   text's first line, so "Reading your message", "Thinking" and the first word share one place. */
+.msg-row.user + .thinking-row { margin-top: var(--s-1); }
+.thinking-row { min-height: 30px; padding: 0; }
+.thinking-row .thinking-text { padding-top: 0; }
+.thinking-row .thinking-main { flex-wrap: nowrap; min-height: 28px; align-items: center; min-width: 0; }
+.thinking-row :is(.thinking-label, .thinking-timer) { flex: none; white-space: nowrap; }
+.thinking-about { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
+.thinking-about:empty, .thinking-row .thinking-timer:empty { display: none; }
+.thinking-row.in-reply .j-avatar { display: none; }
+.msg-body:empty { display: none; }
