@@ -996,7 +996,7 @@ def test_quit_from_the_tray_really_closes(tmp_path):
     assert app.on_closing() is True, "the close that destroy() triggers must go through"
 
 
-LOST = "Qwen3 8B is still downloading: 43%, 15.5 of 36.0 GB. What has arrived is deleted."
+LOST = "Qwen3 8B is still downloading: 43%, 15.5 of 36 GB. What has arrived is deleted."
 
 
 class AskingWindow(HideableWindow):

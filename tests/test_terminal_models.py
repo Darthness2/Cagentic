@@ -153,6 +153,21 @@ def test_a_model_reads_as_it_does_in_the_app(ollama) -> None:
     assert (models[1].name, models[1].facts) == ("qwen3:8b", "8.2B · Q4_K_M · 5.2 GB")
 
 
+@pytest.mark.parametrize(
+    ("size", "text"),
+    [
+        (35.96e9, "36 GB"),
+        (5.2e9, "5.2 GB"),
+        (119.6e9, "120 GB"),
+        (999.7e6, "1 GB"),
+        (397e6, "397 MB"),
+    ],
+)
+def test_a_size_is_written_as_in_the_app(size: float, text: str) -> None:
+    """One model had 36 GB in the menu, and 36.0 GB in the terminal and in every sentence."""
+    assert terminal_models.size_text(size) == text
+
+
 def test_the_model_in_use_is_marked_however_it_is_spelled(chat, ollama) -> None:
     ollama.models = [tag("qwen3:latest"), tag("llama3.2:3b")]
     said, _ = chat("/models", model="qwen3")

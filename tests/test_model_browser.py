@@ -2341,7 +2341,7 @@ def test_the_question_before_quitting_names_what_would_be_lost(gateway, monkeypa
     assert warning() == ""
     deleted = "If you quit now, what has arrived is deleted."
     assert warning(("Qwen3 8B", 15500, 36000)) == (
-        f"Qwen3 8B is still downloading: 43%, 15.5 GB of 36.0 GB. {deleted}"
+        f"Qwen3 8B is still downloading: 43%, 15.5 GB of 36 GB. {deleted}"
     )
     again = "If you quit now, it has to be started again."
     assert warning(("Qwen3 8B", 0, 0)) == f"Qwen3 8B is still downloading. {again}"
