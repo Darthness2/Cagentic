@@ -114,6 +114,10 @@ class ScriptedClient:
         if self.fail:
             raise self.fail
         msg = self._reply(messages)
+        if "ponder" in str(messages[-1].get("content")):
+            for _ in range(80):  # nothing but thoughts, until somebody stops it
+                yield "thinking", "Hm. "
+                time.sleep(0.1)
         # Small pieces, so the page sees reasoning whose closing tag has not
         # arrived yet, the way a real model streams it.
         for kind, text in (("thinking", msg.get("thinking") or ""), ("delta", msg["content"])):
@@ -403,6 +407,19 @@ def test_a_failed_reply_is_put_right_where_it_failed(page, app):
     pg.wait_for_selector(".msg-row.assistant:has-text('Hello from the fake model')", timeout=15000)
     assert pg.locator(".ending").count() == 0
     assert pg.locator(".msg-row.user").count() == 1, "the message was not sent a second time"
+    assert errors == []
+
+
+def test_a_reply_stopped_while_it_only_thought_can_be_tried_again(page):
+    # It ended in "This reply was stopped." and nothing to press: Regenerate was hidden until the
+    # pointer found it, beside a thought and no answer.
+    pg, errors = page
+    send(pg, "ponder this")
+    pg.wait_for_selector(".think-box", timeout=15000)
+    pg.click("#stopBtn")
+    again = pg.locator(".ending .note-act:visible")
+    sync_api.expect(again).to_have_text("Try again")
+    assert not pg.is_visible(".msg-row.assistant .msg-actions")
     assert errors == []
 
 

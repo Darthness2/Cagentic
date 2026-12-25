@@ -3783,6 +3783,10 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .note-row.ending .note-acts { margin: var(--s-3) 0 0; }
 .note-row.ending .note-act { font-size: var(--fs-sm); }
 .note-row.ending .note-act:disabled { color: var(--text-dim); cursor: default; }
+/* The line belongs to the reply above it, so it sits close, and the reply's buttons stay in sight. */
+.msg-row.assistant:has(+ .note-row.ending) { margin-bottom: 0; }
+.j-thread > .msg-row.assistant:has(+ .note-row.ending:last-child) .msg-actions { opacity: 1; transform: none; }
+.msg-row.assistant.tool-only:has(+ .note-row.ending) .msg-actions { display: none; }
 /* They act on the last message, so an older reply that failed only says so. */
 .note-row.ending:not(:last-child) .note-acts { display: none; }
 @media (max-width: 600px) { .note-row.ending { grid-template-columns: 28px minmax(0, 1fr); gap: 0 var(--s-2); } }

@@ -2539,7 +2539,8 @@ function waysOut({how,code,text},note){
   const other=['Try another model',()=>toggleModelMenuSoon(0,()=>regenerate(note))];
   const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:'#tn-'+dial})];
   const setup=(label,at)=>[label,()=>openSettings('models',{focus:at})];
-  if(how==='stopped') return note.previousElementSibling?.matches('.msg-row.assistant')?[]:[again];
+  // Words that did arrive have Copy and Regenerate under them. A thought alone, or nothing, does not.
+  if(how==='stopped') return note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
