@@ -87,6 +87,18 @@ CASES: dict[str, list[tuple]] = {
             [],
         )
     ],
+    # Years, amounts and lists where the panels expect words, and JSON with a comma too many.
+    "panels": [
+        (
+            "",
+            "The years.\n\n"
+            '```hud\n{"panel":"table","title":"Sales","columns":["Shop",2026],"rows":[["Izmir",14]]}\n```\n'
+            '```hud\n{"panel":"bar","title":"Won","labels":[2025,2026],"values":["1,200","42%"]}\n```\n'
+            '```hud\n{"panel":"choices","title":"Which year?","options":[2025,2026]}\n```\n'
+            '```hud\n{"panel":"list","title":"Lost","items":["two",]}\n```\n\nPick one.',
+            [],
+        )
+    ],
     "fails": [("", "", [READ]), ("Now the answer.", "Half an ans", OllamaError("it stopped"))],
     "long": [
         (
@@ -357,3 +369,80 @@ def test_a_long_chat_opens_whole(page) -> None:
     assert page.evaluate("getThread().children.length") == 400
     assert page.query_selector(".thread-trimmed") is None
     assert view(page)["below"] <= 1
+
+
+def test_a_panel_shows_what_the_model_put_in_it(page) -> None:
+    # A year as the head of a column ended the reply with "Cagentic isn't responding", and the
+    # chat, and with it the whole page, could not be opened again.
+    say(page, "panels")
+    finish(page)
+    for _ in ("live", "opened again"):
+        table, chart = page.eval_on_selector_all(
+            ".hud-win-body", "all => all.map(e => e.innerText)"
+        )
+        assert table.split() == ["Shop", "2026", "Izmir", "14"]
+        assert {"1200", "42"} <= set(chart.split()) and "NaN" not in chart
+        assert page.eval_on_selector_all(".ix-choice", "all => all.map(e => e.innerText)") == [
+            "2025",
+            "2026",
+        ]
+        # What can't be drawn is there as it was written.
+        assert page.inner_text(".msg-row.assistant pre") == (
+            '{"panel":"list","title":"Lost","items":["two",]}'
+        )
+        assert page.query_selector(".note-row") is None
+        reloaded(page)
+
+
+HOSTILE = [
+    {
+        "panel": "stats",
+        "items": [{"label": "a", "value": 1, "accent": '"><img src=//evil.example/1>'}],
+    },
+    {"panel": "alert", "level": '"><img src=//evil.example/2>', "text": "x"},
+    {"panel": "bar", "values": [1, 2], "color": "url(https://evil.example/3)"},
+    {"panel": "line", "datasets": [{"values": [1, 2], "color": "url(https://evil.example/4)"}]},
+    {
+        "panel": "sports",
+        "games": [{"home": "A", "home_color": "red;background:url(//evil.example/5);"}],
+    },
+    {
+        "panel": "calendar",
+        "events": [{"title": "A", "all_day": True, "color": "red;position:fixed"}],
+    },
+    {
+        "panel": "calendar",
+        "events": [{"start": "9:00", "color": "0;background:url(//evil.example/6)"}],
+    },
+    {"panel": "image", "url": "https://evil.example/7"},
+]
+
+
+def test_a_panel_loads_nothing_and_stays_in_its_place(page) -> None:
+    # The address can hold what the model has just read, and nobody pressed anything.
+    asked: list[str] = []
+    page.route(
+        "**/*evil.example/**", lambda route: (asked.append(route.request.url), route.abort())
+    )
+    for panel in HOSTILE:
+        page.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", panel)
+    assert page.locator(".hud-window").count() == len(HOSTILE)
+    assert page.locator(".hud-window img").count() == 0
+    assert page.locator(".img-gate").count() == 1  # the picture waits for a click
+    fixed = "all => all.filter(e => getComputedStyle(e).position === 'fixed').length"
+    assert page.eval_on_selector_all(".hud-win-body *", fixed) == 0
+    page.wait_for_timeout(200)
+    assert asked == []
+
+
+def test_one_message_that_can_not_be_drawn_does_not_keep_the_chat_shut(page) -> None:
+    chat = [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "first", "stats": {"seconds": {}}, "tool_details": [None]},
+        {"role": "user", "content": "two"},
+        {"role": "assistant", "content": "second"},
+    ]
+    page.evaluate("chat => { clearLog(); drawSaved(chat); }", chat)
+    shown = page.inner_text(".j-thread")
+    assert "first" in shown and "second" in shown
+    assert "Part of this chat can\u2019t be shown." in shown

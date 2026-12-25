@@ -71,7 +71,9 @@ function setOrbLabel(){ /* no-op: the orb label is gone */ }
 
 
 // ---- HELPERS ----------------------------------------------------------------
-function esc(s){ return (s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// Takes anything: a model that wrote {"columns":["Shop",2026]} ended the reply with "Cagentic isn't
+// responding", and the chat could never be opened again.
+function esc(s){ return (s||s===0?asText(s):'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 /* Mirrors fmt.fmt_tokens / fmt.fmt_cost so the two front ends read the same. */
 function fmtTokens(n){
   n=Number(n)||0;
@@ -89,6 +91,24 @@ function fmtCost(v){
 // Allow only http(s) (and data:image for <img>) URLs into href/src attributes;
 // anything else (javascript:, data:text/html, etc.) is dropped to '#'.
 function safeUrl(u){ u=(u||'').trim(); return /^https?:\/\//i.test(u)?u:'#'; }
+// What is said for a value, whatever a model put there: a year, a list, a whole record.
+function asText(v){ return v&&typeof v==='object'?Object.values(v).filter(x=>x!==null&&typeof x!=='object').join(' \u00b7 '):String(v??''); }
+// "$1,200", "42%" and "3.5M" are numbers to the model that wrote them: a chart of them was drawn full
+// of "NaN". Without `other`, what is no number at all is an error.
+function asNumber(v,other){
+  let n=Number(v);
+  if(typeof v==='string'&&!isFinite(n)){
+    const m=/^[^\d.+-]{0,3}([+-]?[\d,]*\.?\d+)([kKMBT]\b)?/.exec(v.trim());
+    n=m?parseFloat(m[1].replace(/,/g,''))*({k:1e3,K:1e3,M:1e6,B:1e9,T:1e12}[m[2]]||1):NaN;
+  }
+  if(isFinite(n)) return n;
+  if(other===undefined) throw new Error('not a number: '+asText(v));
+  return other;
+}
+// A colour or a kind that a model names goes into a style or a class. Anything else in its place can
+// load an address, which carries off what the model has read, or draw over the app.
+function safeColor(c,other){ c=String(c||'').trim(); return /^(?:#[\da-f]{3,8}|[a-z]+|var\(--[\w-]+\)|(?:rgb|hsl)a?\((?:[\d\s.,%/-]|deg)+\))$/i.test(c)?c:other; }
+function safeWord(w){ return String(w||'').toLowerCase().replace(/[^\w-]/g,''); }
 function safeImgUrl(u){ u=(u||'').trim(); return (/^https?:\/\//i.test(u)||/^data:image\//i.test(u))?u:''; }
 // A remote image in a reply loads only when the person asks for it. Loading it
 // is a request to whatever host the model named, and a model that has read an
@@ -656,7 +676,9 @@ function extractHud(text){
   const out=[]; let m;
   HUD_RX.lastIndex=0;
   while((m=HUD_RX.exec(text||''))!==null){
-    try{ out.push({raw:m[1].trim(), obj:JSON.parse(m[1].trim())}); }catch(e){}
+    const raw=m[1].trim(); let obj=null;
+    try{ obj=JSON.parse(raw); }catch(e){}
+    out.push({raw,obj:obj&&typeof obj==='object'?obj:{}});
   }
   return out;
 }
@@ -734,31 +756,34 @@ function addPlanBlock(steps,done){
     ensureLiveAssistant();
     if(live.body) live.body.before(box); else addPart(box);
   }
-  const html=steps.map(s=>'<li>'+_inline(esc(s))+'</li>').join('');
+  const html=steps.map(s=>'<li>'+_inline(esc(_lines(s).join(' ')))+'</li>').join('');
   if(box._html!==html) box.lastElementChild.innerHTML=box._html=html;
   live.planned=done===true;
 }
 
+// A panel that can't be drawn (a comma too many, a list where a name belongs) is shown the way the
+// model wrote it. It ended the reply, or was left out of it without a word.
+function drawnOr(other,build){ try{ return build()||other; }catch(e){ console.warn('A panel could not be drawn:',e); return other; } }
+function asWritten(raw){ const box=document.createElement('div'); box.innerHTML=_codeBlockHTML('json',raw); return box.firstChild; }
 // Panel types that render inline in the chat and the user can act on.
 const INTERACTIVE_TYPES=new Set(['actions','choices','form','checklist']);
 function renderPanels(text){
   const found=extractHud(text);
   if(!found.length) return;
   // Handle clear directives first
-  found.forEach(({obj})=>{ if((obj.panel||'').toLowerCase()==='clear') clearViewport(); });
+  found.forEach(({obj})=>{ if(safeWord(obj.panel)==='clear') clearViewport(); });
   const layer=$('#windowLayer');
   found.forEach(({raw,obj})=>{
-    const type=(obj.panel||'').toLowerCase();
+    const type=safeWord(obj.panel);
     if(type==='clear') return;
     // Interactive panels live inline in the conversation, in the reply that asked.
     if(INTERACTIVE_TYPES.has(type)){
-      const el=buildInteractive(obj); if(!el) return;
-      addPart(el); scrollDown();
+      addPart(drawnOr(null,()=>buildInteractive(obj))||asWritten(raw)); scrollDown();
       return;
     }
     if(state.renderedPanels.has(raw)) return;
     // Durable visual output belongs in the workspace beside the conversation.
-    const inner=buildPanelInner(obj); if(!inner) return;
+    const inner=drawnOr('',()=>buildPanelInner(obj)); if(!inner){ addPart(asWritten(raw)); return; }
     state.renderedPanels.add(raw);
     const idx=_winCascade++;
     const win=document.createElement('section'); win.className='hud-window';
@@ -795,24 +820,23 @@ function buildInteractive(p){
   if(type==='actions'){
     const btns=(p.buttons||p.items||[]);
     wrap.innerHTML=title+'<div class="ix-actions-row">'+btns.map((b,i)=>{
-      const label=typeof b==='string'?b:(b.label||b.prompt||'');
+      const label=asText(b.label||b.prompt||b);
       return '<button class="ix-btn" data-i="'+i+'">'+esc(label)+'</button>';
     }).join('')+'</div>';
     wrap.querySelectorAll('.ix-btn').forEach(btn=>{ btn.onclick=()=>{
       const b=btns[+btn.dataset.i];
-      const prompt=typeof b==='string'?b:(b.prompt||b.send||b.label||'');
+      const prompt=asText(b.prompt||b.send||b.label||b);
       _markUsed(wrap,btn); _sendFromWidget(prompt);
     }; });
   } else if(type==='choices'){
-    const opts=(p.options||p.items||[]); const pre=p.prompt||'';
+    const opts=(p.options||p.items||[]); const pre=asText(p.prompt||'');
     wrap.innerHTML=title+'<div class="ix-choices-list">'+opts.map((o,i)=>{
-      const label=typeof o==='string'?o:(o.label||'');
+      const label=asText(o.label||o);
       return '<button class="ix-choice" data-i="'+i+'"><span class="ix-choice-mark"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></span>'+esc(label)+'</button>';
     }).join('')+'</div>';
     wrap.querySelectorAll('.ix-choice').forEach(btn=>{ btn.onclick=()=>{
       const o=opts[+btn.dataset.i];
-      const val=typeof o==='string'?o:(o.label||'');
-      const prompt=(typeof o==='object'&&o.prompt)?o.prompt:(pre+val);
+      const prompt=o.prompt?asText(o.prompt):pre+asText(o.label||o);
       _markUsed(wrap,btn); _sendFromWidget(prompt);
     }; });
   } else if(type==='form'){
@@ -828,7 +852,7 @@ function buildInteractive(p){
     const submit=()=>{
       const vals={};
       wrap.querySelectorAll('.ix-input').forEach(inp=>{ vals[inp.dataset.name]=inp.value.trim(); });
-      let out=p.submit||p.prompt||'';
+      let out=asText(p.submit||p.prompt||'');
       if(out) out=out.replace(/\{(\w+)\}/g,(m,k)=>vals[k]!==undefined?vals[k]:m);
       else out=Object.values(vals).filter(Boolean).join(' ');
       _markUsed(wrap,wrap.querySelector('.ix-submit')); _sendFromWidget(out);
@@ -840,8 +864,7 @@ function buildInteractive(p){
   } else if(type==='checklist'){
     const items=(p.items||[]);
     wrap.innerHTML=title+'<div class="ix-checklist-list">'+items.map(it=>{
-      const label=typeof it==='string'?it:(it.label||'');
-      const done=(typeof it==='object'&&it.done);
+      const label=asText(it.label||it), done=it.done;
       return '<label class="ix-check'+(done?' checked':'')+'"><input type="checkbox" '+(done?'checked':'')+'/><span class="ix-box"></span><span class="ix-clabel">'+esc(label)+'</span></label>';
     }).join('')+'</div>';
     wrap.querySelectorAll('.ix-check').forEach(c=>{
@@ -857,21 +880,21 @@ function buildPanelInner(p){
   let inner='';
   switch((p.panel||'').toLowerCase()){
     case 'stats':
-      inner=(p.items||[]).map(it=>'<div class="vp-stat-row"><span class="l">'+esc(it.label||'')+
-        '</span><span class="v '+(it.accent||'')+'">'+esc(String(it.value??''))+'</span></div>').join('');
+      inner=(p.items||[]).map(it=>'<div class="vp-stat-row"><span class="l">'+esc(asText(it.label))+
+        '</span><span class="v '+safeWord(it.accent)+'">'+esc(asText(it.value))+'</span></div>').join('');
       break;
     case 'metric':
-      inner='<div class="vp-metric"><div class="big">'+esc(String(p.value??''))+
+      inner='<div class="vp-metric"><div class="big">'+esc(asText(p.value))+
         (p.unit?'<span class="unit">'+esc(p.unit)+'</span>':'')+'</div>'+
         (p.trend?'<div class="trend '+esc(p.trend)+'">'+({up:'▲ RISING',down:'▼ FALLING',flat:'■ STABLE'}[p.trend]||'')+'</div>':'')+
         (p.sub?'<div class="sub">'+esc(p.sub)+'</div>':'')+'</div>';
       break;
     case 'list':
-      inner='<ul class="vp-list">'+(p.items||[]).map(i=>'<li>'+esc(String(i))+'</li>').join('')+'</ul>';
+      inner='<ul class="vp-list">'+(p.items||[]).map(i=>'<li>'+esc(asText(i))+'</li>').join('')+'</ul>';
       break;
     case 'table':
-      inner='<table class="vp-table"><thead><tr>'+(p.columns||[]).map(c=>'<th>'+esc(c)+'</th>').join('')+
-        '</tr></thead><tbody>'+(p.rows||[]).map(r=>'<tr>'+r.map(c=>'<td>'+esc(String(c))+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+      inner='<table class="vp-table"><thead><tr>'+(p.columns||[]).map(c=>'<th>'+esc(asText(c))+'</th>').join('')+
+        '</tr></thead><tbody>'+(p.rows||[]).map(r=>'<tr>'+r.map(c=>'<td>'+esc(asText(c))+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
       break;
     case 'image':
       inner='<div class="vp-image">'+gatedImgHTML(p.url||'',esc(p.alt||p.caption||p.title||'Generated output'),'vp-img')+
@@ -884,7 +907,7 @@ function buildPanelInner(p){
         (r.snippet?'<div class="snip">'+esc(r.snippet)+'</div>':'')+'</div>').join('');
       break;
     case 'alert':
-      const lvl=(p.level||'info').toLowerCase();
+      const lvl=safeWord(p.level)||'info';
       return '<div class="vp-alert '+lvl+'"><div class="at">'+esc(p.title||lvl.toUpperCase())+
         '</div><div class="ax">'+esc(p.text||'')+'</div></div>';
     case 'progress':
@@ -896,8 +919,8 @@ function buildPanelInner(p){
       inner='<div class="vp-map"><div class="mgrid"></div><div class="crosshair"></div>'+
         '<div class="mlabel">'+esc(p.label||((p.lat??'?')+', '+(p.lon??'?')))+'</div></div>';
       break;
-    case 'bar':{ const vals=(p.values||[]).map(Number); const labs=p.labels||vals.map((_,i)=>String(i+1));
-      const maxV=Math.max(...vals,1); const col=p.color||'var(--accent)';
+    case 'bar':{ const vals=(p.values||[]).map(asNumber); const labs=p.labels||vals.map((_,i)=>String(i+1));
+      const maxV=Math.max(...vals,1); const col=safeColor(p.color,'var(--accent)');
       const W2=320,H2=160,padL=36,padR=10,padT=14,padB=22;
       const plotW=W2-padL-padR, plotH=H2-padT-padB;
       const bw=Math.max(10,Math.min(36,Math.floor(plotW/Math.max(vals.length,1)*0.6)));
@@ -917,12 +940,12 @@ function buildPanelInner(p){
       vals.forEach((v,i)=>{
         const bh=Math.round((v/maxV)*plotH); const x=padL+i*gap+(gap-bw)/2; const y=padT+plotH-bh;
         bars+=`<rect x="${x}" y="${y}" width="${bw}" height="${bh}" fill="url(#${gid})" rx="3" ry="3"/>`;
-        bars+=`<text x="${x+bw/2}" y="${H2-4}" text-anchor="middle" font-size="9" fill="var(--text-2)">${esc(String(labs[i]||''))}</text>`;
+        bars+=`<text x="${x+bw/2}" y="${H2-4}" text-anchor="middle" font-size="9" fill="var(--text-2)">${esc(labs[i])}</text>`;
         bars+=`<text x="${x+bw/2}" y="${y-4}" text-anchor="middle" font-size="8" font-weight="600" fill="${esc(col)}">${esc(String(v))}</text>`;
       });
       inner=`<svg viewBox="0 0 ${W2} ${H2}" style="width:100%;height:auto">${bars}</svg>`; break; }
     case 'line':{ const ds=(p.datasets||[{values:p.values||[],label:'',color:'var(--accent)'}]);
-      const labs=p.labels||[];  const maxAll=Math.max(...ds.flatMap(d=>d.values||[]).map(Number),1);
+      const labs=p.labels||[];  const maxAll=Math.max(...ds.flatMap(d=>d.values||[]).map(asNumber),1);
       const W2=320,H2=160,padL=36,padR=10,padT=14,padB=22;
       const plotW=W2-padL-padR, plotH=H2-padT-padB;
       let lines=''; const colors=['var(--accent)','var(--ok)','var(--warn)','#86b6de','var(--hot)'];
@@ -932,7 +955,7 @@ function buildPanelInner(p){
         lines+=`<line x1="${padL}" y1="${gy}" x2="${W2-padR}" y2="${gy}" stroke="var(--border)" stroke-width="1"/>`;
         lines+=`<text x="${padL-4}" y="${gy+3}" text-anchor="end" font-size="8" fill="var(--text-dim)">${gv%1===0?gv:gv.toFixed(1)}</text>`;
       }
-      ds.forEach((d,di)=>{ const vals=(d.values||[]).map(Number); const col=d.color||colors[di%colors.length];
+      ds.forEach((d,di)=>{ const vals=(d.values||[]).map(asNumber); const col=safeColor(d.color,colors[di%colors.length]);
         if(!vals.length) return;
         const pts=vals.map((v,i)=>{const x=padL+i*plotW/Math.max(vals.length-1,1); const y=padT+plotH*(1-v/maxAll); return `${x},${y}`;});
         // area fill
@@ -947,9 +970,9 @@ function buildPanelInner(p){
           lines+=`<text x="${+lastPt[0]+6}" y="${+lastPt[1]+3}" font-size="9" font-weight="600" fill="${esc(col)}">${esc(d.label)}</text>`; }
       });
       labs.forEach((l,i)=>{ const x=padL+i*plotW/Math.max(labs.length-1,1);
-        lines+=`<text x="${x}" y="${H2-4}" text-anchor="middle" font-size="9" fill="var(--text-2)">${esc(String(l))}</text>`; });
+        lines+=`<text x="${x}" y="${H2-4}" text-anchor="middle" font-size="9" fill="var(--text-2)">${esc(l)}</text>`; });
       inner=`<svg viewBox="0 0 ${W2} ${H2}" style="width:100%;height:auto">${lines}</svg>`; break; }
-    case 'pie':{ const vals=(p.values||[]).map(Number); const labs=p.labels||vals.map((_,i)=>String(i+1));
+    case 'pie':{ const vals=(p.values||[]).map(asNumber); const labs=p.labels||vals.map((_,i)=>String(i+1));
       const total=vals.reduce((a,b)=>a+b,0)||1;
       const colors=['var(--accent)','var(--ok)','var(--warn)','#86b6de','var(--hot)','var(--text-2)','#7fa5d8','#bc8cab'];
       const cx=100,cy=80,r=62,ri=32; let angle=-Math.PI/2; let slices=''; let legend='';
@@ -973,7 +996,7 @@ function buildPanelInner(p){
         }
         const pct=Math.round(v/total*100);
         legend+=`<rect x="190" y="${8+i*18}" width="10" height="10" rx="2" fill="${col}"/>`;
-        legend+=`<text x="204" y="${17+i*18}" font-size="10" fill="var(--text-2)">${esc(String(labs[i]))} <tspan fill="var(--text-dim)">${pct}%</tspan></text>`;
+        legend+=`<text x="204" y="${17+i*18}" font-size="10" fill="var(--text-2)">${esc(labs[i])} <tspan fill="var(--text-dim)">${pct}%</tspan></text>`;
         angle+=sweep; });
       // center label
       slices+=`<circle cx="${cx}" cy="${cy}" r="${ri-4}" fill="var(--stage-bg)" opacity="0.6"/>`;
@@ -1015,7 +1038,7 @@ function buildPanelInner(p){
 // We share the renderer with the inline `hud` panels (panels also use
 // {panel: 'stocks', ...}) so the model can pick either channel.
 function _fmtNum(n, dp){
-  const x=Number(n); if(!isFinite(x)) return '—';
+  const x=asNumber(n,NaN); if(!isFinite(x)) return '—';
   if(dp===undefined){
     if(Math.abs(x)>=1000) return x.toLocaleString('en-US',{maximumFractionDigits:0});
     return x.toLocaleString('en-US',{maximumFractionDigits:2});
@@ -1038,7 +1061,7 @@ function _fmtNum(n, dp){
 //   * calendar         → Google Calendar × Fantastical timeline
 
 function _fmtVol(n){
-  const x=Number(n); if(!isFinite(x)) return '—';
+  const x=asNumber(n,NaN); if(!isFinite(x)) return '—';
   const a=Math.abs(x);
   if(a>=1e12) return (x/1e12).toFixed(2)+'T';
   if(a>=1e9)  return (x/1e9).toFixed(2)+'B';
@@ -1047,7 +1070,7 @@ function _fmtVol(n){
   return String(x);
 }
 function _fmtBig(n){ // for mkt cap, p/e, etc.
-  const x=Number(n); if(!isFinite(x)) return '—';
+  const x=asNumber(n,NaN); if(!isFinite(x)) return '—';
   const a=Math.abs(x);
   if(a>=1e12) return (x/1e12).toFixed(2)+'T';
   if(a>=1e9)  return (x/1e9).toFixed(2)+'B';
@@ -1055,7 +1078,7 @@ function _fmtBig(n){ // for mkt cap, p/e, etc.
   return x.toLocaleString('en-US',{maximumFractionDigits:0});
 }
 function _fmtPct(n, dp){
-  const x=Number(n); if(!isFinite(x)) return '—';
+  const x=asNumber(n,NaN); if(!isFinite(x)) return '—';
   return x.toFixed(dp===undefined?2:dp)+'%';
 }
 function _greetingColor(n){
@@ -1198,7 +1221,7 @@ function _candleChartSVG(ohlc, opts){
 function _hourlyTempSVG(hourly, opts){
   // hourly: [{h: '1p'|'13', t: 72, icon?: 'sun'}]. Renders a smooth 24h temp
   // curve with hour labels and a current-hour highlight band.
-  const hs=(hourly||[]).map(h=>({h:String(h.h||''), t:Number(h.t), icon:h.icon||''})).filter(h=>isFinite(h.t));
+  const hs=(hourly||[]).map(h=>({h:asText(h.h||''), t:asNumber(h.t,NaN), icon:h.icon||''})).filter(h=>isFinite(h.t));
   if(hs.length<2) return '';
   const o=opts||{};
   const W=o.w||480, H=o.h||92;
@@ -1250,7 +1273,7 @@ function _hourlyTempSVG(hourly, opts){
 function _sunArcSVG(sunrise, sunset, now){
   // sunrise/sunset: "HH:MM" strings. now: current "HH:MM" or null.
   if(!sunrise||!sunset) return '';
-  const toMin=s=>{const p=s.split(':').map(Number); return p[0]*60+(p[1]||0);};
+  const toMin=s=>{const p=String(s).split(':').map(Number); return p[0]*60+(p[1]||0);};
   const sr=toMin(sunrise), ss=toMin(sunset);
   const mid=(sr+ss)/2;
   const total=ss-sr;
@@ -1377,7 +1400,7 @@ function buildStocksCard(p){
   if(!items.length && !p.chart && !p.ohlc && !hasTopLevel) return null;
 
   // hero
-  const sym=(p.symbol||(items[0]&&items[0].symbol)||'').toUpperCase();
+  const sym=String(p.symbol||(items[0]&&items[0].symbol)||'').toUpperCase();
   const name=p.name||(items[0]&&items[0].name)||'';
   const price=(p.price!==undefined)?p.price:(items[0]&&items[0].price);
   const chg=(p.change!==undefined)?p.change:(items[0]&&items[0].change);
@@ -1428,7 +1451,7 @@ function buildCryptoCard(p){
   const hasTopLevel=(p.price!==undefined||p.change!==undefined||p.change_pct!==undefined||p.symbol);
   if(!items.length && !p.chart && !p.ohlc && !hasTopLevel) return null;
 
-  const sym=(p.symbol||(items[0]&&items[0].symbol)||'').toUpperCase();
+  const sym=String(p.symbol||(items[0]&&items[0].symbol)||'').toUpperCase();
   const name=p.name||(items[0]&&items[0].name)||'';
   const price=(p.price!==undefined)?p.price:(items[0]&&items[0].price);
   const chg=(p.change!==undefined)?p.change:(items[0]&&items[0].change);
@@ -1485,10 +1508,11 @@ function _wxIcon(s){
     'night':'\u263E','clear night':'\u263E',
     'hot':'\u2600','cold':'\u2744'
   };
-  return m[(s||'').toLowerCase()]||'\u2601';
+  return m[String(s||'').toLowerCase()]||'\u2601';
 }
+function _deg(v){ const n=asNumber(v,null); return n===null?'—':Math.round(n); }
 function _wxToneClass(s){
-  const k=(s||'').toLowerCase();
+  const k=String(s||'').toLowerCase();
   if(k.includes('thunder')||k.includes('rain')||k.includes('shower')||k.includes('drizzle')) return 'ww-tone-rain';
   if(k.includes('snow')||k.includes('sleet')) return 'ww-tone-snow';
   if(k.includes('fog')||k.includes('mist')||k.includes('haze')||k.includes('overcast')) return 'ww-tone-fog';
@@ -1505,34 +1529,34 @@ function buildWeatherCard(p){
   const fc=p.forecast||[];
   const hourly=p.hourly||[];
   const tone=_wxToneClass(cur.icon||cur.condition||'sunny');
-  const tempStr = cur.temp!==undefined ? Math.round(Number(cur.temp)) : '—';
+  const tempStr = _deg(cur.temp);
   const iconStr = _wxIcon(cur.icon||cur.condition||'sunny');
-  const hl=fc.length?{hi:Math.max(...fc.map(d=>Number(d.high||d.hi||0))), lo:Math.min(...fc.map(d=>Number(d.low||d.lo||0)))}:{hi:0,lo:0};
+  const hl=fc.length?{hi:Math.max(...fc.map(d=>asNumber(d.high??d.hi,0))), lo:Math.min(...fc.map(d=>asNumber(d.low??d.lo,0)))}:{hi:0,lo:0};
   // meta grid (humidity, wind, uv, pressure, visibility, feels)
   const meta=[];
-  if(cur.humidity!==undefined)    meta.push(['Humidity',   cur.humidity+'%']);
-  if(cur.wind!==undefined)        meta.push(['Wind',       typeof cur.wind==='number'?cur.wind+' mph':String(cur.wind)]);
-  if(cur.feels!==undefined)       meta.push(['Feels Like', Math.round(Number(cur.feels))+'°']);
-  if(cur.uv!==undefined)          meta.push(['UV Index',   String(cur.uv)]);
-  if(cur.pressure!==undefined)    meta.push(['Pressure',   String(cur.pressure)]);
-  if(cur.visibility!==undefined)  meta.push(['Visibility', typeof cur.visibility==='number'?cur.visibility+' mi':String(cur.visibility)]);
+  if(cur.humidity!==undefined)    meta.push(['Humidity',   asText(cur.humidity).replace(/\s*%?$/,'%')]);
+  if(cur.wind!==undefined)        meta.push(['Wind',       typeof cur.wind==='number'?cur.wind+' mph':cur.wind]);
+  if(cur.feels!==undefined)       meta.push(['Feels Like', _deg(cur.feels)+'°']);
+  if(cur.uv!==undefined)          meta.push(['UV Index',   cur.uv]);
+  if(cur.pressure!==undefined)    meta.push(['Pressure',   cur.pressure]);
+  if(cur.visibility!==undefined)  meta.push(['Visibility', typeof cur.visibility==='number'?cur.visibility+' mi':cur.visibility]);
   // forecast with hi/lo bars
   const fcHtml = fc.length ? (
     '<div class="ww-fc">'+
       fc.map(d=>{
-        const hi=Number(d.high??d.hi), lo=Number(d.low??d.lo);
+        const hi=asNumber(d.high??d.hi,0), lo=asNumber(d.low??d.lo,0);
         // bar position within the day's overall hi/lo range
         const dayMin=Math.min(lo, hl.lo);
         const dayMax=Math.max(hi, hl.hi);
         const span=Math.max(dayMax-dayMin, 1e-9);
         const a=((lo-dayMin)/span)*100, b=((hi-dayMin)/span)*100;
         return '<div class="ww-fcday">'+
-          '<div class="ww-fcd">'+esc((d.day||'').slice(0,3))+'</div>'+
+          '<div class="ww-fcd">'+esc(String(d.day||'').slice(0,3))+'</div>'+
           '<div class="ww-fci">'+_wxIcon(d.icon||d.condition)+'</div>'+
-          '<div class="ww-fch">'+Math.round(hi)+'°</div>'+
+          '<div class="ww-fch">'+_deg(d.high??d.hi)+'°</div>'+
           '<div class="ww-fcbar"><div class="ww-fcbar-fill" style="left:'+a.toFixed(1)+'%;width:'+(b-a).toFixed(1)+'%"></div></div>'+
-          '<div class="ww-fcl">'+Math.round(lo)+'°</div>'+
-          (d.precip!==undefined?'<div class="ww-fcp">'+Math.round(Number(d.precip))+'%</div>':'')+
+          '<div class="ww-fcl">'+_deg(d.low??d.lo)+'°</div>'+
+          (d.precip!==undefined?'<div class="ww-fcp">'+_deg(d.precip)+'%</div>':'')+
         '</div>';
       }).join('')+
     '</div>'
@@ -1553,7 +1577,7 @@ function buildWeatherCard(p){
     '</div>'+
     (hourlySvg?'<div class="ww-hourly">'+hourlySvg+'</div>':'')+
     (meta.length?'<div class="ww-meta">'+meta.map(([l,v])=>
-      '<div class="ww-metacell"><div class="ww-metal">'+esc(l)+'</div><div class="ww-metav">'+esc(String(v))+'</div></div>'
+      '<div class="ww-metacell"><div class="ww-metal">'+esc(l)+'</div><div class="ww-metav">'+esc(v)+'</div></div>'
     ).join('')+'</div>':'')+
     fcHtml+
     (sunSvg?'<div class="ww-sun">'+sunSvg+'</div>':'')+
@@ -1568,7 +1592,7 @@ function buildWeatherCard(p){
 // with logo-block + record + big score, winner accent-tinted.
 
 function _sxInitials(name){
-  return (name||'').split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join('')||'?';
+  return String(name||'').split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join('')||'?';
 }
 function _sxTint(name){
   // Deterministic hue from team name, 0-360
@@ -1587,12 +1611,12 @@ function buildSportsCard(p){
       const hs=Number(g.home_score), as=Number(g.away_score);
       const hasScore=isFinite(hs)&&isFinite(as);
       const homeWin=hasScore&&hs>as, awayWin=hasScore&&as>hs;
-      const status=(g.status||'').toLowerCase();
+      const status=String(g.status||'').toLowerCase();
       const live=status==='live'||status==='in progress'||status==='in_progress';
       const final=status==='final'||status==='finished';
       const scheduled=status==='scheduled'||status==='pre'||(!hasScore&&!live&&!final);
-      const homeCol=g.home_color||_sxTint(g.home||'H');
-      const awayCol=g.away_color||_sxTint(g.away||'A');
+      const homeCol=safeColor(g.home_color,_sxTint(String(g.home||'H')));
+      const awayCol=safeColor(g.away_color,_sxTint(String(g.away||'A')));
       return '<div class="sx-row">'+
         '<div class="sx-status-row">'+
           (live?'<span class="sx-dot"></span><span class="sx-status-lbl sx-live">LIVE</span>':'')+
@@ -1668,7 +1692,7 @@ function buildCalendarCard(p){
   // all-day pills
   const allDayHtml = allDay.length
     ? '<div class="cx-allday">'+allDay.map(e=>{
-        const color=e.color||'var(--accent)';
+        const color=safeColor(e.color,'var(--accent)');
         return '<div class="cx-allday-pill" style="--cx-color:'+esc(color)+'">'+esc(e.title||'')+'</div>';
       }).join('')+'</div>'
     : '';
@@ -1683,11 +1707,11 @@ function buildCalendarCard(p){
     if(en===null||en<=s) en=s+30;
     const top=((s-hourStart*60)/spanMins)*100;
     const height=Math.max(4, ((en-s)/spanMins)*100);
-    const color=e.color||'var(--accent)';
+    const color=safeColor(e.color,'var(--accent)');
     return '<div class="cx-ev" style="top:'+top.toFixed(2)+'%;height:'+height.toFixed(2)+'%;--cx-color:'+esc(color)+'">'+
       '<div class="cx-ev-bar"></div>'+
       '<div class="cx-ev-body">'+
-        '<div class="cx-ev-time">'+esc((e.start||'')+(e.end?' – '+e.end:''))+'</div>'+
+        '<div class="cx-ev-time">'+esc(asText(e.start)+(e.end?' – '+asText(e.end):''))+'</div>'+
         '<div class="cx-ev-title">'+esc(e.title||'')+'</div>'+
         (e.location?'<div class="cx-ev-loc">'+esc(e.location)+'</div>':'')+
       '</div>'+
@@ -1711,9 +1735,8 @@ function renderWidget(d){
   const data=d.data||{};
   // Build a synthetic panel payload so buildPanelInner does the work.
   const p={panel:type, title:title, ...data};
-  const inner=buildPanelInner(p);
+  const inner=drawnOr('',()=>buildPanelInner(p))||_codeBlockHTML('json',JSON.stringify(data,null,2));
   const layer=$('#windowLayer');
-  if(!inner){ return; }
   const idx=_winCascade++;
   const win=document.createElement('section'); win.className='hud-window sw-window sw-'+type;
   win.style.setProperty('--i',idx);
@@ -3709,7 +3732,7 @@ function drawSaved(messages){
   // Every message scrolled to the end as it was added, and each time the browser laid out all of
   // the chat so far: 300 messages took two seconds to open.
   _drawing=true;
-  try{ messages.forEach(m=>{
+  try{ messages.forEach(m=>{ try{
     if(m.role==='user'){
       endReply();
       const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._replaced=m.replaced; row.style.setProperty('--i',Math.min(i++,5));
@@ -3731,7 +3754,10 @@ function drawSaved(messages){
     (m.notes||[]).forEach(n=>addNote(n.text,{once:true}));
     addEnding(m.ending);
     const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(live.row,stats);
-  }); } finally { _drawing=false; }
+  }catch(e){
+    // One message that can't be drawn must not keep the whole chat shut.
+    console.error('A message could not be drawn:',e); addNote('Part of this chat can\u2019t be shown.',true);
+  } }); } finally { _drawing=false; }
   endReply(); scrollDown();
 }
 function setCurrent(cur){
