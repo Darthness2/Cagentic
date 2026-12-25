@@ -2317,13 +2317,14 @@ class Gateway:
             hw, context = self._computer()
             info = model_hub.repository(repo)
             architecture = info["architecture"]
+            about = {"context": context, "longest": info["context_length"]}
             info = local_models.route_quants(
-                model_hub.fit_quants(info, hw, architecture=architecture, context=context),
+                model_hub.fit_quants(info, hw, architecture=architecture, **about),
                 architecture,
                 hw,
                 {m["name"] for m in self.installed_models()["models"]},
                 self.big_pulls.refused,
-                context=context,
+                **about,
             )
             if info["cannot_chat"]:
                 return {**info, "unsupported": info["cannot_chat"], "recommended": ""}

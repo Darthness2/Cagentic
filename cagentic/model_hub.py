@@ -1038,16 +1038,22 @@ def hf_files(repo: str) -> dict:
 
 
 def repository(repo: str) -> dict:
-    """`hf_files` with the model's `architecture` and why one `cannot_chat` with it, "" if unknown."""
+    """`hf_files` with what else is known about the model.
+
+    Its `architecture`, the longest context it takes (`context_length`), and why one `cannot_chat`
+    with it; "" or 0 where nothing is known.
+    """
     info = hf_files(repo)
     try:
         about = {**_described(repo), "id": repo}
     except HubError as exc:
         _log.info("could not read about %s: %s", repo, exc)
         about = {"id": repo}
+    gguf = about.get("gguf")
     return {
         **info,
         "architecture": architecture(repo),
+        "context_length": int(gguf.get("context_length") or 0) if isinstance(gguf, dict) else 0,
         "cannot_chat": cannot_chat(about, _gguf_names(about.get("siblings"), "rfilename")),
     }
 

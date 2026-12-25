@@ -242,6 +242,20 @@ def test_the_files_are_shown_when_nothing_else_is_known(gateway, monkeypatch):
     model_hub.clear_cache()
 
 
+def test_no_longer_a_conversation_is_counted_than_the_model_can_take(gateway, monkeypatch):
+    # Phi 4 takes 16K at most, and Ollama gives it no more. With 32K counted, a file of 10 GB said
+    # "it needs about 16 GB, more than your graphics card has room for".
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "phi3"}}
+    fits = {}
+    for longest in (16384, 131072):
+        about["gguf"]["context_length"] = longest
+        on_the_hub(monkeypatch, about, ("phi-4-Q5_K.gguf", 9.9))
+        fits[longest] = gateway.hub_files("microsoft/phi-4-gguf")["quants"][0]["fit"]
+    assert fits == {16384: "good", 131072: "slow"}
+    model_hub.clear_cache()
+
+
 def unreadable(monkeypatch, *formats):
     """An Ollama that can't open files in these formats."""
     why = "Ollama can't run this model yet: this file is in a format that your Ollama can't open."
