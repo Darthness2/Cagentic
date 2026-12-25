@@ -4268,8 +4268,8 @@ function memApply(r){
   if(!r||!Array.isArray(r.models)) return;
   // Older than the words arriving: the gateway tells what it saw last while the engine is too busy
   // to be asked.
-  const said=r.models.find(m=>mbKey(m.name)===heard.key);
-  mem.stale=Date.now()-heard.at<2000&&!(said&&/^(?:loaded|unloading)$/.test(said.state));
+  const said=r.models.find(m=>mbKey(m.name)===lastWord.key);
+  mem.stale=Date.now()-lastWord.at<2000&&!(said&&/^(?:loaded|unloading)$/.test(said.state));
   if(mem.stale) return;
   const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available, was=mem.ollama+mem.problem;
   mem.ollama=r.ollama||(r.available?'running':'stopped'); mem.problem=r.problem||''; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
@@ -4389,7 +4389,7 @@ function memPaint(){
 // goes away by itself when Ollama is back.
 function ollamaOff(){ return mem.ollama==='stopped'; }
 // Open, but it hasn't said a word for a while.
-function ollamaSilent(){ return !!mem.slowSince&&Date.now()-Math.max(mem.slowSince,heard.at)>8000; }
+function ollamaSilent(){ return !!mem.slowSince&&Date.now()-Math.max(mem.slowSince,lastWord.at)>8000; }
 // What to say while it isn't there, and the one button that helps. "Start Ollama" stood on every
 // screen, also on a computer without Ollama, where all it could answer was that it isn't installed.
 function ollamaAway(){
@@ -4452,11 +4452,11 @@ function memLost(e){
 // A reply knows more about its engine than the last look at it, which can be 20 seconds old: a model
 // that is writing is in memory. "Ollama is off" stood over an answer being written, and the green dot
 // over one that had broken off because Ollama was gone.
-const heard={key:'',at:0};
+const lastWord={key:'',at:0};
 function memHeard(){
   const spec=wait.spec; if(!spec||isCloudModel(spec)) return;
   const name=spec.replace(/^ollama:/,''), key=mbKey(name);
-  heard.key=key; heard.at=Date.now();
+  lastWord.key=key; lastWord.at=Date.now();
   if(/^(?:loaded|unloading)$/.test(modelState(spec).kind)) return;
   const back=!isBig(name)&&!mem.available;
   if(!isBig(name)){ mem.ollama='running'; mem.available=true; mem.problem=''; mem.slowSince=0; }
@@ -4465,7 +4465,7 @@ function memHeard(){
   memPaint(); paintModelState(); memPoll();
   if(back) loadModelCatalog();
 }
-function memBroke(){ heard.at=0; return memPoll(); }
+function memBroke(){ lastWord.at=0; return memPoll(); }
 function memFound(){
   const gone=mem.failed>1; mem.failed=0;
   if(state.bootReady&&appGone()) setConnectionState('online');
