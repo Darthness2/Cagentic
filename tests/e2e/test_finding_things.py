@@ -220,3 +220,134 @@ def test_without_a_chat_the_same_keys_search_everything(window) -> None:
     page = window()
     page.keyboard.press("Control+f")
     expect(page.locator("#paletteInput")).to_be_focused()
+
+
+# -- the search over everything --------------------------------------------------------------------
+def look_for(page, words: str) -> dict[str, list[str]]:
+    """What the search has once the messages are searched too, group by group in their order."""
+    if page.locator("#paletteModal").is_hidden():
+        page.keyboard.press("Control+k")
+    page.fill("#paletteInput", words)
+    for _ in range(100):
+        if not page.evaluate("pal.looking"):
+            break
+        page.wait_for_timeout(30)
+    return page.evaluate(
+        """() => { const all = {}; let group = '';
+          for (const el of document.querySelectorAll('#paletteList > *')) {
+            if (el.className === 'pal-group') all[group = el.textContent] = [];
+            else if (el.matches('.pal-item')) all[group].push(el.querySelector('.pal-label').textContent);
+          } return all; }"""
+    )
+
+
+def test_the_search_finds_what_a_person_can_see(window) -> None:
+    save("New York in spring", "hi", "hello", age=3)
+    page = window()
+    first = {
+        "new": ("Actions", "New chat"),
+        "lisbon": ("Projects", "Lisbon trip"),
+        "photos": ("Chats", "Photos"),
+        "font": ("Settings", "Text size"),
+        "bigger": ("Settings", "Text size"),
+        "password": ("Settings", "OpenAI API key"),
+        "voice": ("Settings", "Voice"),
+        "delete": ("Settings", "Delete all chats"),
+        "notif": ("Settings", "Notifications"),
+        "settings": ("Actions", "Open settings"),
+        "alfama": ("In messages", "Seven days in May"),
+    }
+    heights = set()
+    for words, (group, name) in first.items():
+        groups = look_for(page, words)
+        assert list(groups.items())[0][0] == group, words
+        assert groups[group][0] == name, words
+        heights.add(page.locator(".pal-card").bounding_box()["height"])
+    assert look_for(page, "lisbon")["Chats"] == ["Seven days in May"]  # by its project's name
+    assert "Theme" in look_for(page, "dark")["Settings"]
+    assert "New York in spring" in look_for(page, "new")["Chats"]
+    assert look_for(page, "zebra") == {}
+    heights.add(page.locator(".pal-card").bounding_box()["height"])
+    assert len(heights) == 1  # the window doesn't jump while one types
+    # Nothing is open, so there is nothing to rename. "new" and Enter makes a new chat.
+    assert "Actions" not in look_for(page, "rename")
+    open_first = look_for(page, "new york")
+    assert list(open_first) == ["Chats"]
+    page.keyboard.press("Enter")
+    expect(page.locator("#conversationTitle")).to_have_text("New York in spring")
+    look_for(page, "new")
+    page.keyboard.press("Enter")
+    expect(page.locator("#conversationTitle")).to_have_text("New chat")
+
+
+def test_the_search_does_things_to_the_open_chat(window) -> None:
+    page = window()
+    open_chat(page, "Photos")
+    assert look_for(page, "rename")["Actions"] == ["Rename this chat"]
+    page.keyboard.press("Enter")
+    expect(page.locator("#renameInput")).to_be_focused()
+    page.fill("#renameInput", "Pictures")
+    page.keyboard.press("Enter")
+    expect(page.locator("#conversationTitle")).to_have_text("Pictures")
+    assert look_for(page, "add to a project")["Actions"] == ["Add this chat to a project"]
+    page.keyboard.press("Enter")
+    page.locator("#projectModal").get_by_text("Lisbon trip").click()
+    expect(page.locator(".sess-in-project .ci-title", has_text="Pictures")).to_be_visible()
+    look_for(page, "delete")
+    page.keyboard.press("Enter")
+    expect(page.locator("#confirmModal")).to_be_visible()  # asked, like everywhere else
+    page.click("#confirmOk")
+    expect(page.locator(".ci-title", has_text="Pictures")).to_have_count(0)
+
+
+def test_a_setting_or_a_project_opens_where_it_is(window) -> None:
+    page = window()
+    look_for(page, "bigger")
+    page.keyboard.press("Enter")
+    expect(page.locator("#stPaneTitle")).to_have_text("Appearance")
+    row = page.locator(".st-row", has=page.locator("#lblTextSize"))
+    expect(row.locator('[aria-checked="true"]')).to_be_focused()
+    expect(row).to_have_class("st-row found")
+    expect(row).to_have_class("st-row")  # lit up for a moment only
+    page.keyboard.press("Escape")
+    look_for(page, "anthropic key")
+    page.keyboard.press("Enter")
+    expect(page.locator("#setAnthropicKey")).to_be_focused()
+    page.keyboard.press("Escape")
+    page.keyboard.press("Control+b")
+    expect(page.locator("#sessionsPanel")).to_be_hidden()
+    look_for(page, "lisbon")
+    page.keyboard.press("Enter")
+    expect(page.locator(".sess-project .sg-disclosure")).to_be_focused()
+    expect(page.locator(".sess-in-project .ci-title")).to_be_visible()
+
+
+def test_a_slip_in_a_word_is_forgiven_when_nothing_else_is_found(window) -> None:
+    save("A letter", "From the landlord", "The heating is replaced.", age=4)
+    page = window()
+    assert look_for(page, "apperance") == {"Close matches": ["Appearance"]}
+    assert look_for(page, "phtoos") == {"Close matches": ["Photos"]}
+    assert look_for(page, "landlrd") == {"Close matches": ["A letter"]}
+    expect(page.locator("#paletteList .pal-sub mark")).to_have_text("landlord")
+    page.keyboard.press("Enter")
+    expect(page.locator(".found")).to_have_text("From the landlord")
+    # A setting that is spelled that way is no reason to list chats that are only close to it.
+    save("Choices", "Which choice?", "This one.", age=4)
+    assert "Close matches" not in look_for(page, "voice")
+
+
+def test_a_hit_opens_at_the_message_that_has_all_the_words(window) -> None:
+    said = []
+    for week in range(1, 25):
+        said += [f"What about week {week}?", f"In week {week}, water the garden.\n\n12 cm apart."]
+    save("Planning the garden", *said)
+    page = window()
+    look_for(page, "garden week 12")
+    page.keyboard.press("Enter")
+    place = page.locator(".found")
+    expect(place).to_have_text("In week 12, water the garden.")
+    expect(place).to_be_in_viewport()
+    # Ctrl+F goes on from there.
+    page.keyboard.press("Control+f")
+    expect(page.locator("#findInput")).to_have_value("week 12")
+    expect(page.locator("#findCount")).to_have_text("2 of 2")

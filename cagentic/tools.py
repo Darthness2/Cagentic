@@ -1455,7 +1455,9 @@ def t_chat_search(args: dict, ctx: ToolContext) -> str:
             f"--- chat '{chat['title']}' "
             f"({_sessions.fmt_time(chat['updated_at'])}, id {chat['id']}) ---"
         )
-        around = _sessions.snippets(chat["messages"], query, before=80, after=160, most=3)
+        around = _sessions.snippets(
+            chat["messages"], query, before=80, after=160, most=3, title=chat["title"]
+        )
         out.extend(f"  [{role}] {text}" for role, text in around)
         if len(out) >= 40:
             break

@@ -3154,9 +3154,9 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
    actions. */
 .sess-date { padding: var(--s-3) var(--s-2) var(--s-1); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 500; }
 .sess-date:first-child { padding-top: var(--s-1); }
-.pal-search kbd, .pal-foot kbd {
-  display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border: 1px solid var(--border);
-  border-radius: var(--r-control); color: var(--text-dim); font: var(--fs-xs) var(--ui); white-space: nowrap;
+.pal-search kbd, .pal-foot kbd, .pal-item kbd {
+  display: inline-flex; align-items: center; min-width: 0; height: 20px; padding: 0 6px; border: 1px solid var(--border);
+  border-radius: var(--r-control); background: transparent; color: var(--text-dim); font: var(--fs-xs) var(--ui); white-space: nowrap;
 }
 
 /* Message actions: icons only, always there under the latest reply and on
@@ -3174,7 +3174,8 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .pal-search { display: flex; align-items: center; gap: var(--s-3); height: 52px; padding: 0 var(--s-4); border-bottom: 1px solid var(--border); color: var(--text-dim); }
 .pal-search input { flex: 1; min-width: 0; height: 100%; background: transparent; border: 0; outline: 0; color: var(--text); font: var(--fs-base) var(--ui); }
 .pal-search input::placeholder { color: var(--text-dim); }
-.pal-list { max-height: min(56vh, 480px); overflow-y: auto; padding: var(--s-2); }
+/* One height whatever is typed: the window used to jump with every letter. */
+.pal-list { height: min(56vh, 480px); overflow-y: auto; padding: var(--s-2); }
 .pal-group { padding: var(--s-3) var(--s-2) var(--s-1); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 500; }
 .pal-group:first-child { padding-top: var(--s-1); }
 .pal-item {
@@ -3193,6 +3194,8 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* Where the search found it. */
 .msg-body .found { background: var(--surface-2); box-shadow: 0 0 0 6px var(--surface-2); border-radius: 2px; }
 .msg-row.user .bubble.found { box-shadow: 0 0 0 2px var(--text-dim); border-radius: var(--r-card); }
+.st-body .found { background: var(--surface-2); }
+.st-body :is(.st-row, .st-block, .st-provider, .st-section-head) { transition: background var(--t-slow) var(--ease); }
 .msg-row :is(p, li, pre, td, th, h1, h2, h3, h4, h5, h6, blockquote, .bubble) { transition: background var(--t-slow) var(--ease), box-shadow var(--t-slow) var(--ease); }
 .pal-empty { padding: var(--s-6) var(--s-4); text-align: center; color: var(--text-dim); font-size: var(--fs-sm); }
 .pal-foot { display: flex; gap: var(--s-4); padding: var(--s-2) var(--s-4); border-top: 1px solid var(--border); color: var(--text-dim); font-size: var(--fs-xs); }
