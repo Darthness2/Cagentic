@@ -540,6 +540,27 @@ def _own_tag(model: dict, taken: set[str]) -> str:
     return ""
 
 
+def _file_head(repo: str, path: str) -> bytes:
+    """The first 64 KB of a file on Hugging Face, where a GGUF describes itself."""
+    from . import __version__
+
+    url = f"{HF_API.removesuffix('/api')}/{repo}/resolve/main/{quote(path)}"
+    headers = {"User-Agent": f"cagentic/{__version__}", "Range": "bytes=0-65535"}
+    try:
+        with requests.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
+            return next(r.iter_content(65536), b"") if r.status_code == 206 else b""
+    except requests.RequestException as exc:
+        raise HubError(
+            "Hugging Face could not be reached. Check your internet connection."
+        ) from exc
+
+
+# What Hugging Face reports when the one file it looked at goes with a model and isn't one.
+_HELPER_ARCHITECTURES = frozenset(
+    {"clip", "mmproj", "controlvector", "dflash", "dflash2", "eagle3", "imatrix", "strata-ple"}
+)
+
+
 def architecture(model: str) -> str:
     """The architecture of a Hugging Face model, by its Ollama name or repository; "" if unknown."""
     match = re.match(r"^(?:(?:hf\.co|huggingface\.co)/)?([^/:]+/[^/:]+)(?::.*)?$", model, re.I)
@@ -550,7 +571,19 @@ def architecture(model: str) -> str:
     def fetch() -> str:
         info = _hf_get(f"/models/{repo}", [("expand[]", "gguf")])
         gguf = info.get("gguf") if isinstance(info, dict) else None
-        return str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
+        reported = str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
+        if reported and reported not in _HELPER_ARCHITECTURES:
+            return reported
+        listing = hf_files(repo)
+        offered = [q for q in listing["quants"] if q["model"] == listing["recommended"]]
+        if not offered:
+            return reported
+        head = _file_head(repo, offered[0]["files"][0])
+        # A text (type 8) with its length before it.
+        found = re.search(rb"general\.architecture\x08\0\0\0(.{8})", head, re.DOTALL)
+        length = int.from_bytes(found[1], "little") if found else 0
+        name = head[found.end() : found.end() + length] if found and length < 64 else b""
+        return name.decode("utf-8", "replace")
 
     try:
         return _cached(f"architecture\0{repo}", fetch)
@@ -602,25 +635,13 @@ def _models(files: list[dict]) -> list[dict]:
 
 def _part_number(repo: str, path: str) -> tuple[int, int]:
     """Which part of how many a GGUF file on Hugging Face says it is; (0, 0) if it doesn't."""
-    from . import __version__
-
-    url = f"{HF_API.removesuffix('/api')}/{repo}/resolve/main/{quote(path)}"
-    headers = {"User-Agent": f"cagentic/{__version__}", "Range": "bytes=0-65535"}
-    try:
-        with requests.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
-            head = next(r.iter_content(65536), b"") if r.status_code == 206 else b""
-    except requests.RequestException as exc:
-        raise HubError(
-            "Hugging Face could not be reached. Check your internet connection."
-        ) from exc
+    head = _file_head(repo, path)
     # llama.cpp writes both as 16-bit numbers (type 2), and counts the parts from 0.
-    found = [
-        re.search(rb"split\.%s\x02\0\0\0(..)" % key, head, re.DOTALL) for key in (b"no", b"count")
-    ]
-    if not all(found):
+    number = re.search(rb"split\.no\x02\0\0\0(..)", head, re.DOTALL)
+    count = re.search(rb"split\.count\x02\0\0\0(..)", head, re.DOTALL)
+    if not number or not count:
         return 0, 0
-    number, count = (int.from_bytes(m[1], "little") for m in found if m)
-    return number + 1, count
+    return int.from_bytes(number[1], "little") + 1, int.from_bytes(count[1], "little")
 
 
 def _add_shared_part(repo: str, models: list[dict], tables: list[dict]) -> None:
