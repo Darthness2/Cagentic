@@ -917,9 +917,11 @@ def repl(
     def _on_turn(a):
         if not a.state.dry_run:
             _autosave(session, a)
+        terminal_models.engines(cfg).reply_over()
 
     agent.on_turn_complete = _on_turn
     agent.engine.session_id = session["id"]
+    agent.engine.get_ready = lambda: terminal_models.engines(cfg).get_ready(agent.engine)
 
     if not agent.state.dry_run:
         _settle_in(agent)
@@ -1090,6 +1092,7 @@ def repl(
                     "clear",
                     "compact",
                     "delete",
+                    "load",
                     "login",
                     "logout",
                     "new",
@@ -1098,6 +1101,7 @@ def repl(
                     "save",
                     "set",
                     "undo",
+                    "unload",
                     "yolo",
                 }
                 or (cmd == "groups" and bool(arg1))
@@ -1830,6 +1834,24 @@ def repl(
                     continue
                 if fetched and not model_choice.same(fetched.spec, _active_spec()):
                     ui.meta(f"/model {fetched.name} switches to it")
+                continue
+            if cmd in ("load", "unload"):
+                engines = terminal_models.engines(cfg)
+                if cmd == "unload":
+                    try:
+                        engines.unload(
+                            full_arg and model_choice.in_memory(full_arg, cfg, shown=shown_models)
+                        )
+                    except model_choice.Unusable as exc:
+                        ui.warn(str(exc))
+                        ui.meta(exc.in_chat)
+                    continue
+                picked = _pick_model(full_arg) if full_arg else None
+                if full_arg and picked is None:
+                    continue
+                spec = picked.spec if picked else _active_spec()
+                if engines.load(spec) and not model_choice.same(spec, _active_spec()):
+                    ui.meta(f"/model {terminal_models.display_name(spec)} switches to it")
                 continue
             if cmd == "host":
                 if not arg1:
@@ -2971,6 +2993,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
             pass
         return 0
 
+    agent.engine.get_ready = lambda: terminal_models.engines(cfg).get_ready(agent.engine)
     if args.prompt is not None and args.stream_json:
         # One JSON object per engine event, newline-delimited — what lets
         # another program consume the run as it happens. `event_payload` is

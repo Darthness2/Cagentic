@@ -1387,6 +1387,8 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/model": "/model",
         "/models": "/models",
         "/pull": "/pull ../nothing",
+        "/load": "/load openai:nothing",
+        "/unload": "/unload openai:nothing",
         "/host": "/host",
         "/stream": "/stream on",
         "/config": "/config",
@@ -1405,6 +1407,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
     # which is the path this smoke test is here to check.
     (tmp_path / "AGENTS.md").write_text("# already here\n", encoding="utf-8")
 
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
     monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)

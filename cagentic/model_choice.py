@@ -351,6 +351,23 @@ def find(typed: str, models: list[Model]) -> list[Model]:
     return [m for m in models if words and all(w in f"{m.spec} {m.name}".casefold() for w in words)]
 
 
+def in_memory(typed: str, cfg: dict, *, shown: list[str] | None = None) -> str:
+    """The model that *typed* means of those in memory, which can be one that nobody chats with."""
+    inside = terminal_models.engines(cfg).inside()
+    number = _number(typed)
+    if number is not None:
+        return _row(number, shown if shown is not None else inside)
+    if not inside or parse_model(typed)[0] in CLOUD:
+        return typed  # `Engines.unload` says what about it
+    found = find(typed, [Model(spec, display_name(spec)) for spec in inside])
+    if len(found) == 1:
+        return found[0].spec
+    raise Unusable(
+        f"'{typed}' fits more than one model in memory." if found else f"{typed} isn't in memory.",
+        in_chat=_names(found or [Model(spec, display_name(spec)) for spec in inside], "in memory"),
+    )
+
+
 def _number(typed: str) -> int | None:
     text = typed.strip().removeprefix("#")
     return int(text) if text.isdecimal() else None

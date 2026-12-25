@@ -56,6 +56,10 @@ class Ollama:
         self.inside: list[str] = []  # the names of those in memory
         self.down: Exception | None = None
         self.asked = 0  # how often its list was asked for
+        self.load_fails: Exception | None = None
+        self.loading: list = []  # the calls over which a load is waited for, with `slow`
+        self.slow = False  # a load goes on until somebody hangs up
+        self.held: set[str] = set()  # models that another program is using
         # What the cloud providers list; nothing for a key they refuse.
         self.cloud = {"openai": ["gpt-5.6"], "anthropic": ["claude-opus-5-6"]}
 
@@ -74,6 +78,20 @@ class Ollama:
             raise self.down
         return [{"name": name, "size": GB, "size_vram": GB} for name in self.inside]
 
+    def load(self, model: str, call) -> None:
+        if self.load_fails:
+            raise self.load_fails
+        self.loading.append(call)
+        if self.slow:
+            assert call.wait(10), "nobody hung up"
+            raise OllamaError("Loading was cancelled.")
+        self.inside.append(model)
+
+    def unload(self, model: str) -> bool:
+        if model in self.inside and model not in self.held:
+            self.inside.remove(model)
+        return True
+
 
 @pytest.fixture()
 def ollama(monkeypatch, tmp_path) -> Ollama:
@@ -84,7 +102,9 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: fake.rows())
     monkeypatch.setattr(OllamaClient, "list_models", lambda _self: [m["name"] for m in fake.rows()])
     monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_kw: fake.loaded())
-    monkeypatch.setattr(OllamaClient, "unload", lambda _self, _model: True)
+    monkeypatch.setattr(OllamaClient, "load", lambda _self, name, call: fake.load(name, call))
+    monkeypatch.setattr(OllamaClient, "unload", lambda _self, name, **_kw: fake.unload(name))
+    monkeypatch.setattr(terminal_models.Engines, "LOOK_EVERY", 0.01)
     monkeypatch.setattr(ollama_support, "installed_problem", lambda *_a, **_kw: "")
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
@@ -825,6 +845,143 @@ def test_pull_alone_suggests_what_suits_this_computer(chat, hub, ollama, answers
     assert "Suggested for this computer (32 GB memory, 16 GB graphics memory)" in said
     assert "The most capable model that runs well on this computer" in said
     assert len(ollama.models) == 1 and "is ready" in said
+
+
+# -- in memory ---------------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def waits(monkeypatch) -> list[str]:
+    """What the line that waits has said, each once."""
+    said: list[str] = []
+
+    class Line:
+        def __init__(self, label: str = "", **_kw) -> None:
+            self.set_label(label)
+
+        def set_label(self, label: str) -> None:
+            if label not in said:
+                said.append(label)
+
+        def start(self, *_exc) -> None:
+            pass
+
+        def __enter__(self) -> Line:
+            return self
+
+        __exit__ = stop = start
+
+    monkeypatch.setattr(ui, "Spinner", Line)
+    return said
+
+
+def test_load_puts_a_model_in_memory_and_unload_frees_it(chat, ollama, waits) -> None:
+    """The app has both, the terminal had neither: 36 GB stayed taken until it was closed."""
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b", 2.0)]
+    said, _ = chat("/load", "/load llama", "/models", "/unload qwen", "/unload", "/unload")
+    assert "qwen3:8b is in memory (1 GB)." in said
+    assert "llama3.2:3b is in memory (1 GB). · /model llama3.2:3b switches to it" in said
+    assert "loading qwen3:8b into memory" in waits
+    assert said.count("· in memory") == 2
+    assert "qwen3:8b is unloaded, which frees 1 GB." in said
+    assert "llama3.2:3b is unloaded, which frees 1 GB." in said
+    assert said.endswith("There is no model in memory.")
+    assert ollama.inside == []
+
+
+@pytest.mark.parametrize("command", ["/load", "/unload openai:gpt-5.6"])
+def test_a_cloud_model_is_in_nobodys_memory(chat, ollama, command) -> None:
+    said, _ = chat(command, model="openai:gpt-5.6", client=object())
+    assert "gpt-5.6 runs in the cloud, so it takes up no memory here." in said
+
+
+def test_unload_goes_by_what_is_in_memory(chat, ollama, waits) -> None:
+    """Also an embedding model, that is in no list to choose from. And it never downloads."""
+    ollama.models = [tag("qwen3:8b"), tag("nomic-embed-text:latest", capabilities=["embedding"])]
+    ollama.inside = ["qwen3:8b", "nomic-embed-text:latest"]
+    said, _ = chat("/unload gemma4:e4b", "/unload nomic")
+    assert "gemma4:e4b isn't in memory. · in memory: qwen3:8b, nomic-embed-text:latest" in said
+    assert ollama.inside == ["qwen3:8b"]
+
+
+def test_a_model_that_does_not_load_says_why(chat, ollama, waits) -> None:
+    ollama.models = [tag("qwen3:8b")]
+    ollama.load_fails = OllamaError(
+        "This model ran out of memory: it needs 21 GB and 15 GB is free."
+    )
+    said, _ = chat("/load")
+    assert "it needs 21 GB and 15 GB is free." in said
+    assert "is in memory" not in said
+
+
+def test_ctrl_c_stops_a_load(chat, ollama, monkeypatch) -> None:
+    ollama.models, ollama.slow = [tag("qwen3:8b")], True
+
+    def interrupted(_seconds) -> None:
+        if ollama.loading:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(terminal_models.time, "sleep", interrupted)
+    said, _ = chat("/load")
+    assert "Stopped loading qwen3:8b." in said
+    assert ollama.loading[0].ended
+
+
+def test_a_model_that_another_program_uses_stays(chat, ollama, waits) -> None:
+    ollama.models, ollama.inside, ollama.held = [tag("qwen3:8b")], ["qwen3:8b"], {"qwen3:8b"}
+    # Ollama forgets that it was to free a model when another request for it comes in first.
+    later = "2999-01-01T00:00:00Z"
+    ollama.loaded = lambda: [{"name": "qwen3:8b", "size": GB, "expires_at": later}]
+    said, _ = chat("/unload")
+    assert "Another program is using this model, so it stays in memory." in said
+    assert "is unloaded" not in said
+
+
+class Talker(OllamaClient):
+    """An Ollama that answers a message with one word."""
+
+    def __init__(self, ollama: Ollama) -> None:
+        super().__init__()
+        self.asked: list[list[str]] = []  # what was in memory at each message
+        self._ollama = ollama
+
+    def chat_stream_assembled(self, model, messages, **_kw):
+        self.asked.append(list(self._ollama.inside))
+        self.use_briefly(model)
+        yield "delta", "Hello."
+        yield "done", {"message": {"role": "assistant", "content": "Hello."}}
+
+    def facts(self, _model: str) -> dict:
+        return {"can": ["completion", "tools"], "context": 32768}
+
+
+def test_the_first_message_says_that_the_model_is_loaded(chat, ollama, waits) -> None:
+    """It said "thinking" for the minutes that 36 GB take, and nothing of what it waited for."""
+    ollama.models = [tag("qwen3:8b")]
+    talker = Talker(ollama)
+    said, _ = chat("hello", "again", client=talker)
+    assert said.count("Hello.") == 2
+    assert talker.asked == [["qwen3:8b"], ["qwen3:8b"]]
+    assert "loading qwen3:8b into memory" in waits
+    assert len(ollama.loading) == 1
+
+
+def test_a_message_whose_model_does_not_load_says_why_once(chat, ollama, waits) -> None:
+    ollama.models = [tag("qwen3:8b")]
+    ollama.load_fails = OllamaError("This model ran out of memory.")
+    talker = Talker(ollama)
+    said, _ = chat("hello", client=talker)
+    assert said.count("This model ran out of memory.") == 1
+    assert talker.asked == []
+
+
+def test_unload_right_away_does(chat, ollama, waits) -> None:
+    """Settings > Tuning has it, and in the terminal the model stayed for minutes all the same."""
+    ollama.models = [tag("qwen3:8b")]
+    talker = Talker(ollama)
+    talker.keep_alive = 0
+    chat("hello", client=talker)
+    assert ollama.inside == []
 
 
 # -- models that can't chat --------------------------------------------------------------------
