@@ -649,10 +649,11 @@ def hub(registry, monkeypatch) -> dict[str, dict]:
 
     def look(repo: str) -> dict:
         if repo not in repos:
-            raise model_hub.HubError("That repository was not found on Hugging Face.")
+            raise model_hub.NoSuchRepo("That repository was not found on Hugging Face.")
         return repos[repo]
 
     monkeypatch.setattr(model_hub, "repository", look)
+    monkeypatch.setattr(model_hub, "find", lambda *_a, **_kw: {"results": []})
     monkeypatch.setattr(ollama_support, "unreadable", lambda *_a: "")
     return repos
 
@@ -728,17 +729,94 @@ def test_pull_asks_before_it_installs_another_program(chat, hub, ollama, answers
     assert "Starting download" not in said
 
 
+def found(repo: str, **more) -> dict:
+    """What `model_hub.find` answers: this repository."""
+    row = {"id": repo, "author": repo.partition("/")[0], "downloads": 1234, "cannot_chat": ""}
+    return {"results": [{**row, "fit": "unknown", **more}]}
+
+
 def test_pull_with_words_searches(chat, hub, ollama, answers, monkeypatch) -> None:
     """ "gemma 4" isn't a name, but it is what somebody types who looks for one."""
-    row = {"id": "a/gemma-4-12b-it-GGUF", "author": "a", "downloads": 1234, "variants": []}
-    monkeypatch.setattr(model_hub, "search_hf", lambda *_a, **_kw: [row])
-    monkeypatch.setattr(model_hub, "group_repos", lambda rows: rows)
+    monkeypatch.setattr(model_hub, "find", lambda *_a, **_kw: found("a/gemma-4-12b-it-GGUF"))
     asked = answers("", "9")
     said, _ = chat("/pull gemma 4", "/pull gemma 4")
     assert "Ollama's library 1 gemma4:" in said
+    assert "too big for this computer" not in said
     assert "gemma-4-12b-it a · 1,234 downloads" in said
     assert "There is no number 9 in the list" in said
     assert asked == [("Number or name to download", "")] * 2
+
+
+NO_SUCH = OllamaError("pull model manifest: file does not exist")
+NO_GGUF = {
+    **repository("Qwen/Qwen3-8B"),
+    "cannot_chat": "This repository has no GGUF files.",
+}
+
+
+@pytest.mark.parametrize(
+    ("typed", "why"),
+    [
+        ("qwen3:9b", "There is no qwen3:9b to download."),
+        ("hf.co/unsloth/Qwen3-8-GGUF", "not found on Hugging Face"),
+        # The address of the model itself, which its maker publishes in another format.
+        ("https://huggingface.co/Qwen/Qwen3-8B", "This repository has no GGUF files."),
+    ],
+)
+def test_a_name_that_leads_nowhere_leads_to_what_was_meant(
+    chat, hub, ollama, registry, answers, monkeypatch, typed, why
+) -> None:
+    """ "That model or size wasn't found. Check the name, or pick one from the list." There was no
+    list. The app opens one there ("Pick another")."""
+    builds = found(HUB.removeprefix("hf.co/"))
+    searched = []
+    monkeypatch.setattr(model_hub, "find", lambda q, **_kw: searched.append(q) or builds)
+    hub["Qwen/Qwen3-8B"] = NO_GGUF
+    hub["unsloth/Qwen3-8B-GGUF"] = repository("unsloth/Qwen3-8B-GGUF", ("Q4_K_M", 5))
+    if typed == "qwen3:9b":
+        registry.steps.insert(0, NO_SUCH)
+    asked = answers(HUB)
+    said, _ = chat(f"/pull {typed}", model="llama3.2:3b")
+    assert why in said
+    assert "from the list" not in said
+    assert "Qwen3-8B unsloth · 1,234 downloads" in said
+    assert searched == [typed]
+    assert asked == [("Number or name to download", "")]
+
+
+def test_a_search_says_what_does_not_fit(chat, hub, answers, monkeypatch) -> None:
+    monkeypatch.setattr(hardware, "detect", lambda *_a: hardware.Hardware(ram=16 * GB))
+    answers("")
+    said, _ = chat("/pull qwen 4")
+    assert "qwen4:35b-a3b about 36 GB" in said and "too big for this computer" in said
+
+
+def test_a_name_that_nothing_is_like_says_what_to_do(chat, hub, registry, answers) -> None:
+    registry.steps = [NO_SUCH]
+    asked = answers()
+    said, _ = chat("/pull zzz")
+    assert "There is no zzz to download." in said
+    assert "/pull with a few words searches" in said
+    assert asked == []
+
+
+def test_the_first_question_takes_words_too(ollama, hub, registry, answers) -> None:
+    """ "or any other name", and "qwen coder" was "not installed": with nothing installed at all,
+    what is typed there is what to download."""
+    asked = answers("qwen coder", "1")
+    spec, chosen = model_choice.prepare({}, ask=True)
+    assert chosen and "coder" in spec
+    assert asked == [("Number or name to download", "")] * 2
+
+
+def test_pull_without_ollama_says_what_to_do(chat, hub, ollama, registry, answers) -> None:
+    """It waited for one to appear, for ever, on a computer that has none."""
+    ollama.down = OllamaUnreachableError("no")
+    asked = answers()
+    said, _ = chat("/pull qwen3:8b", "/pull", model="openai:gpt-5.6", client=object())
+    assert said.count("Ollama isn't installed on this computer.") == 2
+    assert said.count("get it at https://ollama.com/download") == 2
+    assert asked == [] and len(registry.steps) == 2
 
 
 def test_pull_alone_suggests_what_suits_this_computer(chat, hub, ollama, answers) -> None:

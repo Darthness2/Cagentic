@@ -171,6 +171,10 @@ def _yes(question: str, *, enter: bool = False) -> bool:
     return answer in ("y", "yes") or enter and not answer
 
 
+class NoSuchModel(ValueError):
+    """Nothing can be downloaded by that name, so something else was meant."""
+
+
 @dataclass(frozen=True)
 class Offer:
     """A model that can be downloaded, under the name the downloader takes."""
@@ -262,11 +266,13 @@ class Engines:
         """Download what *typed* means, and answer the name it can be used by now, or "".
 
         *ask* is for a name that may have been a slip: it was given to choose a model, not to
-        download one. What costs more than the time is asked in any case.
+        download one. What costs more than the time is asked in any case. Raises NoSuchModel.
         """
         try:
             with ui.Spinner("looking it up"):
                 offer = self._look_up(typed)
+        except NoSuchModel:
+            raise
         except ValueError as exc:
             ui.warn(str(exc))
             return ""
@@ -338,9 +344,12 @@ class Engines:
         except model_hub.HubError as exc:
             if isinstance(exc.__cause__, requests.RequestException):
                 return Offer(name)  # offline: the download itself says so, and waits for the line
-            raise ValueError(str(exc)) from exc
+            unknown = isinstance(exc, model_hub.NoSuchRepo)
+            raise (NoSuchModel if unknown else ValueError)(str(exc)) from exc
         if info["cannot_chat"]:
-            raise ValueError(info["cannot_chat"])
+            # A maker's own page has no GGUF file. What others made of it is what was meant.
+            other = info["cannot_chat"] == model_hub.cannot_chat({}, [])
+            raise (NoSuchModel if other else ValueError)(info["cannot_chat"])
         kind = info["architecture"]
         about = {"context": context, "longest": info["context_length"]}
         info = model_hub.fit_quants(info, machine, architecture=kind, **about)
@@ -395,6 +404,8 @@ class Engines:
         except KeyboardInterrupt:
             self._stop(model)
         row = self._row(model) or row
+        if row["state"] == "error" and "file does not exist" in row["detail"]:
+            raise NoSuchModel(f"There is no {display_name(model)} to download.")
         self._say_how_it_ended(row)
         if row["state"] == "done" and row["warning"]:
             self._offer_to_delete(row)

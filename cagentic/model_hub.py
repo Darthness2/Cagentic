@@ -108,6 +108,10 @@ class HubError(RuntimeError):
     """A catalogue request failed; the message is fit to show the user."""
 
 
+class NoSuchRepo(HubError):
+    """Hugging Face has no such repository, or doesn't show it to everybody."""
+
+
 def valid_repo(repo: str) -> bool:
     return bool(_REPO_RX.match(repo or "")) and ".." not in repo
 
@@ -272,11 +276,11 @@ def _hf_ask(url: str, params: Any = None) -> requests.Response:
             "Hugging Face could not be reached. Check your internet connection."
         ) from exc
     if r.status_code == 404:
-        raise HubError("That repository was not found on Hugging Face.")
+        raise NoSuchRepo("That repository was not found on Hugging Face.")
     if r.status_code == 429:
         raise HubError("Hugging Face is rate limiting requests. Try again in a minute.")
     if r.status_code in (401, 403):
-        raise HubError("That repository is private or gated on Hugging Face.")
+        raise NoSuchRepo("That repository is private or gated on Hugging Face.")
     if r.status_code != 200:
         raise HubError(f"Hugging Face returned an error ({r.status_code}).")
     return r

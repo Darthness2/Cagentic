@@ -853,7 +853,7 @@ def repl(
 
     def _download_for(name: str) -> model_choice.Model | None:
         try:
-            fetched = terminal_models.engines(cfg).fetch(name)
+            fetched = model_choice.fetch(name, cfg)
             if fetched:
                 return model_choice.resolve(fetched, cfg)
         except model_choice.Unusable as exc:

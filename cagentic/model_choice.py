@@ -497,13 +497,16 @@ def _suggested(cfg: dict) -> list[Model]:
     ]
 
 
-def _found(words: str, cfg: dict) -> list[Model]:
-    """Models to download that several words fit: the top of what the app's search shows."""
+def _found(typed: str, cfg: dict) -> list[Model]:
+    """Models to download that somebody can mean by *typed*: the top of what the app's search
+    shows."""
+    machine, context = terminal_models.this_computer(cfg)
     trouble, repos = "", []
-    with ui.Spinner(f"looking for {words}"):
-        families = model_hub.search_library(words, *terminal_models.this_computer(cfg))[:4]
+    with ui.Spinner(f"looking for {typed}"):
+        families = model_hub.search_library(typed, machine, context)[:4]
         try:
-            repos = model_hub.group_repos(model_hub.search_hf(words, limit=100))[:6]
+            here = model_hub.Here(machine, context)
+            repos = model_hub.find(typed, here=lambda: here)["results"]
         except model_hub.HubError as exc:
             trouble = str(exc)
     if trouble:
@@ -513,39 +516,66 @@ def _found(words: str, cfg: dict) -> list[Model]:
         size = row["best"] or next(iter(row["about"]))
         spec = f"{row['name']}:{size}" if size else row["name"]
         facts = f"about {size_text(row['about'][size])} · {row['desc']}"
-        found.append(Model(spec, spec, facts, group="Ollama's library"))
-    for repo in repos:
+        notes = tuple(filter(None, [_Here.FIT.get(row["fits"][size])]))
+        found.append(Model(spec, spec, facts, group="Ollama's library", notes=notes))
+    for repo in [r for r in repos if not r["cannot_chat"] and r["fit"] != "no"][:6]:
         spec, by = f"hf.co/{repo['id']}", repo["author"]
         facts = f"{by} · {repo['downloads']:,} downloads"
         found.append(Model(spec, display_name(spec, ()), facts, group="Hugging Face"))
     return found
 
 
-def pull(typed: str, cfg: dict) -> Model | None:
-    """Download what *typed* means. Without a name it is one of the models that suit this computer,
-    and with words that are no name one of those they fit.
+def _pick_download(typed: str, cfg: dict) -> str:
+    """Ask which model to download, of those that *typed* finds or that suit this computer."""
+    offers = _found(typed, cfg) if typed else _suggested(cfg)
+    if not offers:
+        why = "nothing like that was found" if typed else "what suits this computer best is here"
+        ui.meta(f"{why}; /pull with a few words searches, like: qwen coder")
+        return ""
+    print()
+    ui.heading("Download a model")
+    shown = show(offers)
+    print()
+    ui.meta("or any other name from ollama.com/library or huggingface.co")
+    typed = ui.input_prompt("Number or name to download").strip()
+    number = _number(typed)
+    try:
+        return typed if number is None else _row(number, shown)
+    except Unusable as exc:
+        ui.warn(str(exc))
+        return ""
 
-    Answers the model when it can be used now. Ctrl+C and Ctrl+D go through to the caller.
+
+def fetch(typed: str, cfg: dict, *, ask: bool = True) -> str:
+    """Download what *typed* means, and answer the name it can be used by now, or "".
+
+    Words that are no name, and a name that leads nowhere, lead to a list of what they can have
+    meant. *ask* as for `Engines.fetch`. Ctrl+C and Ctrl+D go through to the caller.
     """
-    if not typed or " " in clean_model_name(typed):
-        offers = _found(typed, cfg) if typed else _suggested(cfg)
-        if not offers:
-            ui.warn(f"Nothing was found for {typed}." if typed else "There is nothing to suggest.")
+    while typed:
+        if " " in clean_model_name(typed):
+            typed, ask = _pick_download(typed, cfg), False
+            continue
+        try:
+            return terminal_models.engines(cfg).fetch(typed, ask=ask)
+        except terminal_models.NoSuchModel as exc:
+            ui.warn(str(exc))
+            typed, ask = _pick_download(typed, cfg), False
+    return ""
+
+
+def pull(typed: str, cfg: dict) -> Model | None:
+    """What `/pull` does: `fetch`, where no name at all is one of the models that suit this
+    computer. Answers the model when it can be used now."""
+    if not local_models.is_big(typed):
+        # A download waits for an Ollama that went away. One that isn't there is said.
+        trouble = local(cfg, wake=True)[1]
+        if trouble:
+            ui.warn(str(trouble))
+            if trouble.in_chat:
+                ui.meta(trouble.in_chat)
             return None
-        print()
-        ui.heading("Download a model")
-        shown = show(offers)
-        print()
-        ui.meta("or any other name from ollama.com/library or huggingface.co")
-        typed = ui.input_prompt("Number or name to download").strip()
-        number = _number(typed)
-        if number is not None:
-            try:
-                typed = _row(number, shown)
-            except Unusable as exc:
-                ui.warn(str(exc))
-                return None
-    fetched = typed and terminal_models.engines(cfg).fetch(typed, ask=False)
+    fetched = fetch(typed or _pick_download("", cfg), cfg, ask=False)
     if not fetched:
         return None
     try:
@@ -616,7 +646,9 @@ def choose(
             return resolve(answer, cfg, shown=shown)
         except Unusable as exc:
             missing = exc.missing
-            if not (offers and missing):
+            if offers and not (exc.choices or exc.asked) and _number(answer) is None:
+                missing = missing or answer  # nothing is here, so it is a download or a search
+            else:
                 ui.warn(str(exc))
             if exc.choices:
                 shown, default = show(exc.choices, current), ""
@@ -624,7 +656,7 @@ def choose(
             elif not missing and exc.outside:
                 ui.meta(exc.outside)
         # Asked for a download, a name is an answer. Asked for a model, it may be a slip.
-        fetched = missing and terminal_models.engines(cfg).fetch(missing, ask=not offers)
+        fetched = missing and fetch(missing, cfg, ask=not offers)
         if fetched:
             try:
                 return resolve(fetched, cfg)
