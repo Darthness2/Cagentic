@@ -4433,6 +4433,7 @@ function stFill(){
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
   $('#setDesktopNotifications').disabled=s.proactive_enabled===false;  // nothing looks, so nothing is sent
+  $('#stNotifyNote').hidden=(s.tool_groups||[]).some(g=>g.enabled&&(g.name==='reminders'||g.name==='life'));
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
   const portNow=s.gateway_port_active, portMoved=portNow&&portNow!==(s.gateway_port||8700);

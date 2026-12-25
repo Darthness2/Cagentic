@@ -157,8 +157,13 @@ def test_a_refused_memory_edit_keeps_what_was_typed(gw, pg):
 
 
 def test_what_a_switch_says_is_what_happens(gw, pg):
-    # Nothing looks at the schedule, so there is nothing to notify about.
+    # "Watch my schedule" is on from the start, the tools that put something in it are not.
     pg.evaluate("openSettings('notifications')")
+    assert "off under Tools" in pg.inner_text("#stPane-notifications")
+    gw.update_settings({"tool_groups": {"reminders": True}})
+    pg.evaluate("openSettings('notifications')")
+    until(lambda: "off under Tools" not in pg.inner_text("#stPane-notifications"))
+    # Nothing looks at the schedule, so there is nothing to notify about.
     pg.eval_on_selector("#setProactive", "e=>e.click()")
     until(lambda: pg.is_disabled("#setDesktopNotifications"))
     # No voices on the device: the sample said nothing and gave no reason.
