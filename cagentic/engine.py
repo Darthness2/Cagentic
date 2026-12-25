@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
-from . import hooks, reasoning, tuning, ui
+from . import hooks, reasoning, text_files, tuning, ui
 from .background import BackgroundExecutor
 from .config import set_model_capability
 from .learn import Learner
@@ -343,7 +343,7 @@ def _load_memory(workspace: Path, home: Path) -> str:
             if p.exists() and p not in seen:
                 seen.add(p)
                 try:
-                    text = p.read_text(errors="replace")
+                    text = text_files.decode(p.read_bytes())
                 except OSError:
                     continue
                 chunks.append(f"--- {p} ---\n{text.strip()}")
@@ -787,11 +787,12 @@ def process_user_input(raw: str, workspace: Path | None = None, home: Path | Non
             if _documents.is_document(p):
                 text = _documents.extract_text(p)
             else:
-                text = p.read_text(errors="replace")
+                text = text_files.load(p)[0]
         except Exception as exc:
             attachments.append(f"--- @{p} (read failed: {exc}) ---")
             continue
-        lines = text.splitlines()
+        # Counted the way read_file counts them, for the model that reads on from here.
+        lines = [line.rstrip("\r\n") for line in text_files.split_lines(text)]
         lo = (s - 1) if s else 0
         hi = e if e else len(lines)
         lo = max(0, lo)

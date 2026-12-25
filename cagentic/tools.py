@@ -363,7 +363,7 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
     kind = p.suffix.lower().lstrip(".") if _documents.is_document(p) else None
     try:
         if kind:
-            lines = text_files.split_lines(_documents.extract_text(p))
+            lines = text_files.split_lines(_documents.whole_text(p, version or ""))
         elif p.stat().st_size > _STREAM_BYTES:
             return _read_big(path, p, start, end)
         else:
@@ -3552,14 +3552,14 @@ def t_skill(args: dict, ctx: ToolContext) -> str:
     if op == "get":
         if not candidate:
             return f"ERROR: no skill '{name}'"
-        return _truncate(candidate.read_text(errors="replace"))
+        return _truncate(text_files.decode(candidate.read_bytes()))
     if op == "use":
         if not candidate:
             return f"ERROR: no skill '{name}'"
         engine = getattr(ctx, "engine", None)
         if engine is None:
             return "ERROR: engine not available"
-        body = candidate.read_text(errors="replace")
+        body = text_files.decode(candidate.read_bytes())
         if not engine.messages or engine.messages[0].get("role") != "system":
             # Nothing to attach to — reporting OK here made an attach that
             # never happened look successful.
@@ -5556,7 +5556,7 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "new_string": ("new_str", "new_text", "new"),
     "start_line": ("start", "line_start"),
     "end_line": ("end", "line_end"),
-    "pattern": ("query", "regex"),
+    "pattern": ("query", "regex", "name", "glob"),
     "command": ("cmd",),
 }
 

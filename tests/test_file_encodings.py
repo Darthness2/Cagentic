@@ -147,3 +147,60 @@ def test_a_write_that_fails_leaves_the_file_as_it_was(ctx, monkeypatch):
     out = t_edit_file({"path": "notes.txt", "old_string": "one", "new_string": "two"}, ctx)
     assert "No space left" in out
     assert path.read_bytes() == b"one\n"
+
+
+def test_an_attached_file_is_read_in_its_own_encoding_too(ctx):
+    from cagentic.engine import process_user_input
+
+    (ctx.root / "a.txt").write_bytes("Grüße\r\n".encode("cp1252"))
+    (ctx.root / "b.txt").write_bytes(b"\xff\xfe" + "Grüße\r\n".encode("utf-16-le"))
+    (ctx.root / "c.txt").write_bytes("Grüße\n".encode())
+    (ctx.root / "d.dat").write_bytes(b"\x00\x01")
+    message = process_user_input("compare @a.txt @b.txt @c.txt @d.dat", ctx.root, ctx.root)
+    assert message["content"].count("    1  Grüße") == 3
+    assert "d.dat is not a text file" in message["content"]
+
+
+def _pdf(pages: int) -> bytes:
+    """A PDF with "This is page N" and a few hundred words on every page."""
+    kids = " ".join(f"{4 + 2 * n} 0 R" for n in range(pages))
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {pages} >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for n in range(pages):
+        rows = [f"This is page {n + 1}"] + ["words " * 16] * 30
+        text = "BT /F1 9 Tf 40 800 Td 11 TL " + " ".join(f"({row}) Tj T*" for row in rows) + " ET"
+        page = f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents {5 + 2 * n} 0 R"
+        objects += [
+            f"{page} /Resources << /Font << /F1 3 0 R >> >> >>",
+            f"<< /Length {len(text)} >>\nstream\n{text}\nendstream",
+        ]
+    out, offsets = b"%PDF-1.4\n", []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n{body}\nendobj\n".encode()
+    table = "".join(f"{offset:010d} 00000 n \n" for offset in offsets)
+    size = len(objects) + 1
+    return (
+        out
+        + (
+            f"xref\n0 {size}\n0000000000 65535 f \n{table}"
+            f"trailer << /Size {size} /Root 1 0 R >>\nstartxref\n{len(out)}\n%%EOF\n"
+        ).encode()
+    )
+
+
+def test_a_long_pdf_can_be_read_to_its_last_page(ctx):
+    """It stopped around page 40, called that all there was, and said to "ask for a page"."""
+    pytest.importorskip("pypdf")
+    (ctx.root / "book.pdf").write_bytes(_pdf(90))
+    seen, start = "", 1
+    for _ in range(40):
+        part = t_read_file({"path": "book.pdf", "start_line": start}, ctx)
+        seen += part
+        if "[There is more. Read on with start_line=" not in part:
+            break
+        start = int(part.rpartition("start_line=")[2].strip(".]"))
+    assert all(f"This is page {n}\n" in seen for n in range(1, 91))
