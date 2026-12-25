@@ -12,6 +12,7 @@ import json
 import os
 import secrets
 import stat
+import threading
 import time
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
@@ -23,6 +24,9 @@ from .config import config_dir
 from .fmt import fmt_duration, status_mark
 
 _T = TypeVar("_T")
+# Set by every change, so that what rings them doesn't sleep past a reminder for half a minute
+# from now.
+changed = threading.Event()
 OPEN = ("pending", "snoozed")
 # What a model calls the states of a reminder. Anything it made up was stored as it came, and a
 # "completed" reminder went on ringing.
@@ -69,7 +73,7 @@ class Reminder:
     def rhythm(self) -> when.Repeat | None:
         try:
             hour, minute = str((self.repeat or {})["time"]).split(":")
-            days = tuple(int(day) for day in (self.repeat or {})["days"])
+            days = tuple(int(day) for day in (self.repeat or {})["days"] if 0 <= int(day) <= 6)
             return when.Repeat(days, int(hour) * 60 + int(minute)) if days else None
         except (TypeError, KeyError, ValueError):
             return None
@@ -143,6 +147,7 @@ def _edit(change: Callable[[list[Reminder]], _T]) -> _T:
 
     storage.edit("reminders", "all", rows)
     _write_file(written)
+    changed.set()
     return results[0]
 
 
@@ -289,6 +294,30 @@ def done(rid: str) -> Reminder | None:
         return target
 
     return _edit(change)
+
+
+def snooze(rid: str, until: float) -> Reminder | None:
+    """Let one ring again at *until*."""
+    found = _match(_load_all(), rid)
+    if found is None:
+        return None
+    if found.rhythm():
+        # Its own times stay what they are; this once it rings later.
+        done(found.id)
+        return add(found.text, due_at=until, tags=found.tags)
+    return update(found.id, due_at=until, status="snoozed")
+
+
+def due(now: float) -> list[Reminder]:
+    """The open ones whose time has come. One that comes back stands at its latest time: after a
+    week with the computer off it is due once, not seven times."""
+    ready = [r for r in list_all() if r.due_at and r.due_at <= now]
+    for r in ready:
+        rhythm = r.rhythm()
+        if rhythm and (latest := rhythm.before(now)) > (r.due_at or 0):
+            update(r.id, due_at=latest)
+            r.due_at = latest
+    return ready
 
 
 def delete(rid: str) -> bool:

@@ -1,0 +1,194 @@
+"""What Cagentic says by itself comes once, at its time, and under its own name.
+
+Two reminders were "2 overdue deadlines" with the text of the first one. A meeting was announced
+every minute for an hour, everything overdue again at midnight, and a birthday "overlapped" the gym.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from datetime import datetime, timedelta
+
+import pytest
+
+from cagentic import personal_os, proactive, reminders, storage
+
+MONDAY = datetime(2027, 3, 1)
+
+
+@pytest.fixture(autouse=True)
+def _own_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    storage._MIGRATED.clear()
+
+
+def _at(hour: int, minute: int = 0, day: int = 0) -> float:
+    return (MONDAY + timedelta(days=day, hours=hour, minutes=minute)).timestamp()
+
+
+def _between(start: float, end: float, step: int = 60) -> list[tuple[str, str, str]]:
+    """What comes up while the clock runs, as (when, title, text)."""
+    said = []
+    for now in range(int(start), int(end), step):
+        for item in proactive.scan(now=float(now)):
+            when = datetime.fromtimestamp(now).strftime("%a %H:%M")
+            said.append((when, item["title"], item["body"]))
+    return said
+
+
+def test_every_reminder_comes_under_its_own_name_and_once():
+    reminders.add("Call the dentist", due_at=_at(9))
+    reminders.add("Pay rent", due_at=_at(9))
+    # Until Wednesday morning: past midnight, twice.
+    assert _between(_at(8), _at(9, day=2), step=300) == [
+        ("Mon 09:00", "Call the dentist", "Reminder for 09:00."),
+        ("Mon 09:00", "Pay rent", "Reminder for 09:00."),
+    ]
+
+
+def test_one_that_was_missed_comes_once_and_says_so():
+    reminders.add("Call the dentist", due_at=_at(9))
+    ((_, title, text),) = _between(_at(12, day=1), _at(13, day=1))
+    assert (title, text) == ("Call the dentist", "This was due yesterday at 09:00.")
+
+
+def test_one_that_comes_back_does_so_every_time_and_once_after_a_break():
+    daily = {"days": list(range(7)), "time": "21:00"}
+    kept = reminders.add("Pills", due_at=_at(21), repeat=daily)
+    assert [w for w, *_ in _between(_at(20), _at(22, day=1), step=300)] == [
+        "Mon 21:00",
+        "Tue 21:00",
+    ]
+    # Four days with the computer off.
+    assert _between(_at(10, day=6), _at(11, day=6)) == [
+        ("Sun 10:00", "Pills", "This was due yesterday at 21:00.")
+    ]
+    assert reminders.get(kept.id).status == "pending"
+
+
+def test_a_clock_set_back_does_not_ring_twice():
+    reminders.add("Call the dentist", due_at=_at(9))
+    assert len(_between(_at(8, 30), _at(9, 30))) == 1
+    assert _between(_at(8), _at(10)) == []
+
+
+def test_a_meeting_is_announced_once_before_it_starts():
+    personal_os.create_event("Team meeting", start_at=_at(15), location="Room 2")
+    assert _between(_at(13), _at(17)) == [
+        ("Mon 14:45", "Team meeting", "Today at 15:00 to 16:00 · Room 2")
+    ]
+
+
+def test_a_meeting_that_began_while_the_app_was_closed():
+    personal_os.create_event("Team meeting", start_at=_at(15))
+    personal_os.create_event("Lunch", start_at=_at(12))
+    # Ten minutes late is worth knowing, two hours is not.
+    assert [title for _, title, _ in _between(_at(15, 10), _at(16))] == ["Team meeting"]
+
+
+def test_an_event_that_lasts_all_day_comes_in_the_morning_and_overlaps_nothing():
+    personal_os.create_event("Mum's birthday", start_at="2027-03-01")
+    personal_os.create_event("Gym", start_at=_at(18))
+    assert _between(_at(20, day=-1), _at(23), step=300) == [
+        ("Mon 09:00", "Mum's birthday", "Today, all day"),
+        ("Mon 17:45", "Gym", "Today at 18:00 to 19:00"),
+    ]
+
+
+def test_two_events_at_the_same_time_are_named_once():
+    personal_os.create_event("Team meeting", start_at=_at(15))
+    personal_os.create_event("Dentist", start_at=_at(15, 30))
+    # The same meeting from two calendars is one meeting.
+    personal_os.create_event("Dentist", start_at=_at(15, 30), source="ical:1", external_id="d")
+    said = [row for row in _between(_at(9, day=-1), _at(9), step=300) if "same time" in row[1]]
+    assert {row[2] for row in said} == {"Team meeting and Dentist overlap tomorrow at 15:30."}
+
+
+def test_a_goal_is_brought_up_once_and_not_right_after_it_was_made():
+    goal = personal_os.create_goal("Learn Spanish", target_at=_at(9, day=5), progress=20)
+    storage.put("os_goals", goal["id"], {**goal, "created_at": _at(0, day=-20)})
+    fresh = personal_os.create_goal("Run", target_at=_at(9, day=5))
+    storage.put("os_goals", fresh["id"], {**fresh, "created_at": _at(8)})
+    said = _between(_at(8), _at(8, day=1), step=600)
+    assert [title for _, title, _ in said] == ["Learn Spanish"]
+    assert "at 20% and due on Saturday 6 March" in said[0][2]
+
+
+def test_a_notice_leaves_the_list_when_its_reminder_is_dealt_with():
+    due = time.time() - 60
+    for text in ("done", "moved", "deleted", "open"):
+        reminders.add(text, due_at=due)
+    proactive.scan()
+    assert len(proactive.list_notifications()) == 4
+    by_text = {r.text: r.id for r in reminders.list_all()}
+    reminders.done(by_text["done"])
+    reminders.snooze(by_text["moved"], time.time() + 3600)
+    reminders.delete(by_text["deleted"])
+    assert [n["title"] for n in proactive.list_notifications()] == ["open"]
+
+
+def test_a_snoozed_reminder_rings_again_at_its_new_time():
+    kept = reminders.add("Call the dentist", due_at=_at(9))
+    assert len(_between(_at(9), _at(9, 5))) == 1
+    reminders.snooze(kept.id, _at(9, 30))
+    assert [when for when, *_ in _between(_at(9, 5), _at(12))] == ["Mon 09:30"]
+
+
+def test_snoozing_one_that_comes_back_leaves_its_times_alone():
+    daily = {"days": list(range(7)), "time": "21:00"}
+    kept = reminders.add("Pills", due_at=time.time() - 60, repeat=daily)
+    later = reminders.snooze(kept.id, time.time() + 600)
+    assert later.id != kept.id and later.repeat is None
+    assert reminders.get(kept.id).repeat == daily
+    assert reminders.get(kept.id).due_at > time.time()
+
+
+def test_many_at_once_are_one_message(monkeypatch):
+    shown: list[dict] = []
+    monkeypatch.setattr(proactive, "_desktop_notify", shown.append)
+    for n in range(5):
+        reminders.add(f"Thing {n}", due_at=time.time() - 60 - n)
+    monitor = proactive.ProactiveMonitor({})
+    monitor.look()
+    assert shown == [
+        {"title": "5 things are waiting", "body": "Thing 4, Thing 3, Thing 2 and 2 more"}
+    ]
+    assert len(proactive.list_notifications()) == 5
+
+
+def test_old_notices_are_forgotten_but_never_ring_again():
+    reminders.add("still open", due_at=_at(9))
+    gone = reminders.add("done long ago", due_at=_at(9))
+    assert len(proactive.scan(now=_at(9))) == 2
+    reminders.done(gone.id)
+    later = _at(9, day=60)
+    assert proactive.prune(later) == 1
+    assert proactive.scan(now=later) == []
+
+
+def test_a_reminder_rings_to_the_second_even_while_a_calendar_hangs(monkeypatch):
+    """They shared a thread: a calendar that didn't answer, or a routine that took minutes on a
+    local model, held up every reminder. And the next look was up to a minute away."""
+    shown: list[tuple[float, str]] = []
+    rang, let_go = threading.Event(), threading.Event()
+
+    def notify(item: dict) -> None:
+        shown.append((time.time(), item["title"]))
+        rang.set()
+
+    monkeypatch.setattr(proactive, "_desktop_notify", notify)
+    monkeypatch.setattr(proactive.integrations, "sync_due", lambda: let_go.wait(20) and [])
+    monitor = proactive.ProactiveMonitor({})
+    monitor.start()
+    try:
+        time.sleep(0.3)  # it is asleep by now, for up to a minute
+        due = time.time() + 0.7
+        reminders.add("Tea is ready", due_at=due)
+        assert rang.wait(5)
+        assert shown[0][1] == "Tea is ready"
+        assert 0 <= shown[0][0] - due < 2
+    finally:
+        let_go.set()
+        monitor.stop()
+    assert not monitor.running

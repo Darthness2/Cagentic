@@ -347,7 +347,12 @@ def list_events(
     if not include_cancelled:
         events = [event for event in events if event.get("status") != "cancelled"]
     if start is not None:
-        events = [event for event in events if float(event.get("end_at") or 0) >= start]
+        # One that ends as the day begins, like yesterday's birthday, is over.
+        events = [
+            event
+            for event in events
+            if float(event.get("end_at") or 0) > start or float(event.get("start_at") or 0) >= start
+        ]
     if end is not None:
         events = [event for event in events if float(event.get("start_at") or 0) <= end]
     events.sort(key=lambda event: (float(event.get("start_at") or 0), event.get("title", "")))
@@ -450,10 +455,7 @@ def briefing(
 ) -> dict:
     """Combine life data into a useful, zero-network proactive briefing."""
     now = float(now or time.time())
-    today = time.localtime(now)
-    day_start = time.mktime((today.tm_year, today.tm_mon, today.tm_mday, 0, 0, 0, 0, 0, -1))
-    day_end = day_start + 86400
-    week_end = day_end + 6 * 86400
+    day_start, day_end, week_end = _midnight(now), _midnight(now, 1), _midnight(now, 7)
     goals = list_goals(include_completed=True)
     active_goals = [g for g in goals if g.get("status") == "active"]
     events = list_events(start_at=day_start, end_at=week_end)
@@ -468,14 +470,17 @@ def briefing(
             {
                 "id": "overdue",
                 "severity": "urgent",
-                "title": f"{len(overdue)} overdue deadline{'s' if len(overdue) != 1 else ''}",
-                "body": overdue[0].text,
+                "title": f"{len(overdue)} overdue reminder{'s' if len(overdue) != 1 else ''}",
+                "body": ", ".join(
+                    f"{r.text} (due {when.say(r.due_at or now, now)})" for r in overdue[:5]
+                ),
                 "action": "Review deadlines",
                 "action_prompt": "Help me triage my overdue deadlines and make a realistic plan.",
             }
         )
 
-    upcoming = [e for e in events if now <= float(e.get("start_at") or 0) <= now + 3600]
+    timed = [e for e in events if not e.get("all_day")]
+    upcoming = [e for e in timed if now <= float(e.get("start_at") or 0) <= now + 3600]
     if upcoming:
         event = upcoming[0]
         mins = max(0, int((float(event["start_at"]) - now) / 60))
@@ -490,7 +495,8 @@ def briefing(
             }
         )
 
-    ordered_today = sorted(today_events, key=lambda e: float(e.get("start_at") or 0))
+    # A birthday lasts all day and is in nobody's way.
+    ordered_today = [e for e in timed if e in today_events]
     conflicts = []
     for previous, current in zip(ordered_today, ordered_today[1:]):
         if float(current.get("start_at") or 0) < float(previous.get("end_at") or 0):
