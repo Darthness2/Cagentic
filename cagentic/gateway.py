@@ -4712,6 +4712,8 @@ class Gateway:
             lines = [f"model:     {self._model_spec}"]
             lines.append(f"name:     {agent.state.user_name or '(not set)'}")
             lines.append(f"workspace: {agent.state.workspace}")
+            files = ", ".join(self.engine.instruction_labels())
+            lines.append(f"instructions: {files or 'no AGENTS.md or CLAUDE.md here'}")
             lines.append(
                 f"tools:    {'native' if agent.tools_enabled else 'text-protocol fallback'}"
             )

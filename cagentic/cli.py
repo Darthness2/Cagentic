@@ -1105,17 +1105,20 @@ def repl(
             if cmd == "quit":
                 return 0
             if cmd == "init":
-                from .project_scope import PROJECT_DIR
+                from .project_scope import PROJECT_DIR, instruction_files
+                from .tools import apply_change
 
                 workspace = agent.state.workspace
-                target = workspace / "AGENTS.md"
-                if target.exists() and arg1.lower() != "force":
-                    ui.warn(f"{target} already exists — /init force overwrites it")
-                    ui.meta("it's already loaded into every turn; edit it directly instead")
+                there = instruction_files(workspace, workspace)
+                if there and arg1.lower() != "force":
+                    ui.warn(f"{there[0]} already exists, and every chat in this folder gets it")
+                    ui.meta("edit it directly, or let /init force write a new AGENTS.md")
                     continue
                 if agent.state.dry_run:
                     ui.warn("dry run is ON — /init would write but is blocked")
                     continue
+                target = workspace / "AGENTS.md"
+                before = target.read_bytes() if target.is_file() else b""
                 facts = _project_facts(workspace)
                 ui.info("asking the model to describe this project…")
                 # The model writes it, because a template full of blanks is
@@ -1132,21 +1135,24 @@ def repl(
                     f"What's on disk:\n{facts}",
                     typeahead=typeahead,
                 )
-                body = (draft or "").strip()
-                if body.startswith("```"):
-                    body = body.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-                if not body:
-                    ui.error("the model returned nothing; AGENTS.md was not written")
+                queued = agent.pending_input
+                carried = agent.pending_partial or carried
+                body = _document_in(draft or "")
+                # Many models use their tool for it, whatever they are asked for. Their closing
+                # sentence ("I have written AGENTS.md.") then took the place of the file.
+                if target.is_file() and target.read_bytes() != before:
+                    ui.info(f"the model wrote {target} itself")
+                elif agent.last_turn_failed or len(body.splitlines()) < 3:
+                    ui.error("the reply holds no AGENTS.md, so nothing was written")
                     continue
-                try:
-                    from .tools import _write_text_raw
-
-                    _write_text_raw(target, body + "\n")
-                except OSError as exc:
-                    ui.error(f"could not write {target}: {exc}")
-                    continue
-                ui.info(f"wrote {target} ({len(body)} chars)")
-                ui.meta("it is read back into every turn — edit it freely")
+                else:
+                    file = {"path": target.name, "content": body + "\n"}
+                    done = apply_change("write_file", file, agent.ctx)
+                    if done.startswith("ERROR"):
+                        ui.error(done.removeprefix("ERROR: "))
+                        continue
+                    ui.info(f"wrote {target} ({len(body)} chars)")
+                ui.meta("every chat in this folder gets it from now on  (/undo takes it back)")
                 ui.meta(f"project settings/commands/skills live in {workspace / PROJECT_DIR}/")
                 continue
             if cmd == "help":
@@ -1217,6 +1223,8 @@ def repl(
                 project_applied = apply_project_settings(agent.state, cfg)
                 _refresh_live_prompts()
                 ui.info(f"workspace → {workspace_target}")
+                if instructions := agent.engine.instruction_labels():
+                    ui.meta(f"  instructions · {', '.join(instructions)}")
                 for line in project_applied:
                     ui.meta(f"  project settings · {line}")
                 if project_applied:
@@ -1734,6 +1742,8 @@ def repl(
                 _row("model", agent.model)
                 _row("name", agent.state.user_name or "(not set — /name <your name>)")
                 _row("workspace", str(agent.state.workspace))
+                files = ", ".join(agent.engine.instruction_labels())
+                _row("instructions", files or "no AGENTS.md or CLAUDE.md here")
                 _row("home", str(Path.home()))
                 _row("tools", "native" if agent.tools_enabled else "text-protocol fallback")
                 _row("groups", ", ".join(sorted(groups)))
@@ -2191,6 +2201,8 @@ def repl(
                     f"files and tool results {parts['results']:,} · "
                     f"conversation {parts['conversation']:,}"
                 )
+                if usage["files"]:
+                    ui.meta(f"the instructions include {', '.join(usage['files'])}")
                 if usage["shorten_at"]:
                     ui.meta(
                         f"older messages are summed up for the model from "
@@ -2361,9 +2373,22 @@ def repl(
         carried = agent.pending_partial or carried
 
 
-# Built-in slash commands, derived from the one catalog so a project command
-# can never shadow /quit or /yolo — and so this can't drift as commands are
-# added. `reminders` is the documented alias the catalog carries separately.
+def _document_in(reply: str) -> str:
+    """The document in a reply that was asked to be nothing else. Models put it in a code block
+    all the same, often with a sentence before it, and all of that ended up in the file."""
+    lines = reply.strip().splitlines()
+    fences = [i for i, line in enumerate(lines) if line.lstrip().startswith("```")]
+    if len(fences) > 1:
+        first, last = fences[0], fences[-1]
+        inside = "\n".join(lines[first + 1 : last]).strip()
+        around = "\n".join(lines[:first] + lines[last + 1 :])
+        language = lines[first].strip().strip("`").strip().lower()
+        # Not a document that only has some commands in a code block.
+        if language in ("", "md", "markdown") and "#" not in around and len(around) < len(inside):
+            return inside
+    return "\n".join(lines)
+
+
 def _project_facts(workspace: Path, limit: int = 60) -> str:
     """A short, factual sketch of the repo for /init to write against.
 
@@ -2418,6 +2443,9 @@ def _project_facts(workspace: Path, limit: int = 60) -> str:
     return "\n".join(lines) or "(empty workspace)"
 
 
+# Built-in slash commands, derived from the one catalog so a project command
+# can never shadow /quit or /yolo — and so this can't drift as commands are
+# added. `reminders` is the documented alias the catalog carries separately.
 _BUILTIN_COMMAND_NAMES = frozenset(name.lstrip("/") for name in ALL_COMMANDS)
 
 

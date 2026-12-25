@@ -1337,6 +1337,48 @@ def test_rules_are_saved_and_removed_from_the_terminal(tmp_path, monkeypatch, ca
     assert "usage:" not in capsys.readouterr().out
 
 
+_AGENTS_MD = "# Demo\n\nRun the tests:\n\n```\npytest -q\n```\n\nKeep functions short."
+
+
+@pytest.mark.parametrize(
+    "reply, written",
+    [
+        (_AGENTS_MD, _AGENTS_MD),
+        (f"Here is the file:\n\n```markdown\n{_AGENTS_MD}\n```\n\nAnything else?", _AGENTS_MD),
+        ("I can't see a project here.", None),
+    ],
+)
+def test_init_writes_the_document_and_nothing_else(tmp_path, monkeypatch, reply, written):
+    agent = _agent(tmp_path, monkeypatch)
+    monkeypatch.setattr(agent, "turn", lambda _line, typeahead=None: reply)
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/init", "/quit"))
+    assert cli.repl(agent, {}) == 0
+    target = tmp_path / "AGENTS.md"
+    assert (target.read_text(encoding="utf-8") if target.exists() else None) == (
+        written and written + "\n"
+    )
+
+
+def test_init_keeps_the_file_the_model_wrote_itself(tmp_path, monkeypatch, capsys):
+    # Asked for the contents, many models write the file with their tool and answer "Done.",
+    # and that sentence replaced what they had written.
+    agent = _agent(tmp_path, monkeypatch)
+    target = tmp_path / "AGENTS.md"
+
+    def turn(_line, typeahead=None):
+        target.write_text(_AGENTS_MD, encoding="utf-8")
+        return "I looked at the project.\nI wrote AGENTS.md.\nIt says how to run the tests."
+
+    monkeypatch.setattr(agent, "turn", turn)
+    lines = ("/init", "/init", "/diag", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
+    assert cli.repl(agent, {}) == 0
+    assert target.read_text(encoding="utf-8") == _AGENTS_MD
+    out = capsys.readouterr().out
+    assert "already exists" in out  # the second time
+    assert "instructions" in out and "AGENTS.md" in out.split("Diagnostics", 1)[1]
+
+
 def test_invalid_set_value_does_not_mutate_or_save_config(tmp_path, monkeypatch):
     agent = _agent(tmp_path, monkeypatch)
     cfg = {"temperature": 0.4}

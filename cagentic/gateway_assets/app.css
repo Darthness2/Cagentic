@@ -3650,6 +3650,9 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .ctx-seg.results, .ctx-dot.results { background: color-mix(in srgb, var(--text) 76%, transparent); }
 .ctx-rows { display: grid; gap: var(--s-2); margin: 0; padding: 0; list-style: none; }
 .ctx-rows li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: var(--s-2); }
+.ctx-rows small { display: block; color: var(--text-dim); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.ctx-rows li:has(small) { align-items: start; }
+.ctx-rows li:has(small) .ctx-dot { margin-top: .4em; }
 .ctx-num { color: var(--text); font-variant-numeric: tabular-nums; }
 .ctx-note { margin: var(--s-3) 0; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; }
 .ctx-acts { display: flex; flex-wrap: wrap; gap: var(--s-2); }

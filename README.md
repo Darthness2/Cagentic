@@ -432,8 +432,11 @@ substituted (and appended if the template doesn't mention it). It shows up in
 `/help` under "this project". Built-in commands always win, so a repo can't
 redefine `/quit`.
 
-`/init` writes an `AGENTS.md` describing the project — it's read back into
-every future session.
+`/init` writes an `AGENTS.md` describing the project, and every chat in the folder
+gets it. So does a `CAGENTIC.md`, and a `CLAUDE.md` where there is neither, in the
+folder itself or in one above it up to your home. An edit counts from your next
+message on. `/context`, `/diag` and the context ring in the app name the files that
+apply, and how much of a long one the model has room for.
 
 ### Undoing work
 
@@ -551,7 +554,7 @@ without cursor-control escapes.
 
 Cagentic ships with its own character: warm, attentive, unflappable — the friend who keeps your calendar straight and remembers the small things, with a light dry humor and no lecturing. It takes action instead of narrating.
 
-You can amend it for a given workspace by dropping a `CAGENTIC.md` or `AGENTS.md` in any parent directory, or attach a skill from `~/.config/cagentic/skills/`. Tell it your name with `/name` (or `cagentic --name Alex`) and it'll use it naturally.
+You can amend it for a given workspace by dropping a `CAGENTIC.md` or `AGENTS.md` in it or in a folder above it, or attach a skill from `~/.config/cagentic/skills/`. Tell it your name with `/name` (or `cagentic --name Alex`) and it'll use it naturally.
 
 ## Cloud providers (OpenAI & Anthropic)
 

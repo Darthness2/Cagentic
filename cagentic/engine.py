@@ -5,6 +5,7 @@ Event-stream architecture with a personal-assistant system prompt.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import logging
@@ -18,7 +19,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Generator, Iterator, Literal
+from typing import Any, Callable, Generator, Iterator, Literal, NamedTuple
 
 from . import hang_up, hooks, learn, permissions, reasoning, text_files, tuning, ui
 from .background import BackgroundExecutor
@@ -610,35 +611,51 @@ def _poke_browser(state, *, model: str | None = None, activity: str | None = Non
             pass
 
 
-def _fit(text: str, room: int) -> str:
-    """The start of a file that is longer than the prompt has *room* for, and a word about it."""
+def _fit(text: str, room: int) -> tuple[str, str]:
+    """The start of a file that is longer than the prompt has *room* for, with a word about it,
+    and in the words of the page how much that is ("" for all of it)."""
     if len(text) <= room:
-        return text
-    return text[:room].rstrip() + "\n[The rest is left out: too long for this model.]"
+        return text, ""
+    if room < 200:
+        return "[Left out: too long for this model.]", "left out"
+    kept = text[:room]
+    if (end := kept.rfind("\n") + 1) > room // 2:
+        kept = kept[:end]
+    line = kept.count("\n") + 1
+    note = f"[The rest is left out, from line {line} on: too long for this model.]"
+    return f"{kept.rstrip()}\n{note}", f"first {line - 1} lines" if line > 2 else "the beginning"
 
 
-def _load_memory(workspace: Path, home: Path, room: int) -> str:
-    """Load any CAGENTIC.md / AGENTS.md memory files, the nearest first, in *room* characters."""
-    seen: set[Path] = set()
-    chunks: list[str] = []
-    cur = workspace.resolve()
-    home = home.resolve()
-    while True:
-        for name in ("CAGENTIC.md", "AGENTS.md", ".cagentic.md"):
-            p = cur / name
-            if p.exists() and p not in seen:
-                seen.add(p)
-                try:
-                    text = text_files.decode(p.read_bytes())
-                except OSError:
-                    continue
-                text = _fit(text.strip(), room)
-                room = max(0, room - len(text))
-                chunks.append(f"--- {p} ---\n{text}")
-        if cur == cur.parent or cur == home.parent:
-            break
-        cur = cur.parent
-    return "\n\n".join(chunks)
+class Instructions(NamedTuple):
+    """A file that says how to work in a folder, as far as the model has room for it."""
+
+    path: Path
+    text: str
+    part: str  # "first 210 lines", or "" when that is all of it
+
+
+def load_instructions(workspace: Path, home: Path, window: int) -> list[Instructions]:
+    """The instructions that apply in *workspace*, the nearest first."""
+    from .project_scope import instruction_files
+
+    room = _instruction_room(window)
+    found = []
+    for path in instruction_files(workspace, home):
+        try:
+            text, part = _fit(text_files.decode(path.read_bytes()).rstrip(), room)
+        except OSError:
+            continue
+        if text:
+            room = max(0, room - len(text))
+            found.append(Instructions(path, text, part))
+    return found
+
+
+def _instruction_room(window: int) -> int:
+    """The characters of them that go along with every message: a quarter of the window at most
+    (three characters to a token, to be on the safe side). In full, 100 KB left a 32K model
+    nothing for the chat."""
+    return window // 4 * 3 if window > 0 else sys.maxsize
 
 
 # ---------------------------------------------------------------- effort ----
@@ -1049,15 +1066,12 @@ After the call, STOP. The harness emits tool outputs; you must NOT.
     # gateway's /api/effort or the /effort command).
     base += _effort_section(getattr(state, "effort", "medium"))
 
-    # Personal-context memory: CAGENTIC.md / AGENTS.md in workspace + parents,
-    # plus any persistent profile / preferences notes the user has stashed.
-    # They go along with every message, so a long one gets a quarter of the window at most (three
-    # characters to a token, to be on the safe side): in full, 100 KB of it left a 32K model
-    # nothing for the chat.
-    room = window // 4 * 3 if window > 0 else sys.maxsize
-    memory = _load_memory(workspace, home, room)
-    if memory:
-        base += "\n\n=== PROJECT / WORKSPACE MEMORY ===\n" + memory
+    # What the user has written down for this folder, plus any persistent profile / preferences
+    # notes they have stashed.
+    if found := load_instructions(workspace, home, window):
+        base += "\n\n=== PROJECT / WORKSPACE MEMORY ===\n" + "\n\n".join(
+            f"--- {path} ---\n{text.strip()}" for path, text, _ in found
+        )
 
     # Pull in the user's profile note if present — gives the model an instant
     # picture of who it's talking to ("Sam, vegetarian, lives in Seattle…").
@@ -1067,7 +1081,7 @@ After the call, STOP. The harness emits tool outputs; you must NOT.
         for profile_name in ("profile", "about-me", "me"):
             n = _notes.get(profile_name)
             if n:
-                profile = _fit(n.body.strip(), room)
+                profile, _ = _fit(n.body.strip(), _instruction_room(window))
                 base += f"\n\n=== USER PROFILE (note: {n.name}) ===\n{profile}"
                 break
     except Exception:
@@ -1722,6 +1736,7 @@ class QueryEngine:
         self._request_tokens = 0
         self._refusals = 0
         self._warned_window = 0
+        self._told_cut: list[str] = []
         self._said_in_part = False
         self._sight: dict[tuple[str, str], bool] = {}  # see sees_pictures
 
@@ -1873,6 +1888,7 @@ class QueryEngine:
             "shorten_at": shorten_at if shorten_at < limit else 0,
             # The window is too small for all the tools that are switched on.
             "fewer_tools": self.tool_groups() != active_groups(self.state.tool_groups),
+            "files": self.instruction_labels(),
             # Only a local model's window is a setting; a cloud model's is fixed.
             "adjustable": parse_model(self._spec)[0] == "ollama",
         }
@@ -1923,6 +1939,25 @@ class QueryEngine:
                 "text": (
                     f"This model can only read {window:,} tokens at once, and what Cagentic "
                     f"tells it before the chat takes about {round(fixed):,} of them. Give it a "
+                    "longer context length, or pick another model."
+                )
+            },
+        )
+
+    def _warn_if_cut(self) -> Iterator[Message]:
+        """Say once that the instructions here are longer than this model has room for. It went by
+        the first part of them, and nobody knew that the rest was never read."""
+        self.context_window()
+        cut = [f"{name} ({part})" for name, part in self.instruction_names() if part]
+        if not cut or cut == self._told_cut:
+            return
+        self._told_cut = cut
+        yield Message(
+            "warn",
+            {
+                "text": (
+                    "This model has no room for all the instructions in this folder, and gets "
+                    f"only this much: {', '.join(cut)}. Make them shorter, give the model a "
                     "longer context length, or pick another model."
                 )
             },
@@ -2029,7 +2064,34 @@ class QueryEngine:
 
     def _prompt_facts(self) -> tuple:
         """What the prompt says that can change while a chat stays open."""
-        return _today(), self._spec, self.tool_groups()
+        from .project_scope import instruction_files
+
+        # A file of instructions that was edited is read again with the next message. It used to
+        # need a new chat, and nothing said so.
+        files = []
+        for path in instruction_files(self.state.workspace, self.state.home):
+            with contextlib.suppress(OSError):
+                stat = path.stat()
+                files.append((path, stat.st_mtime_ns, stat.st_size))
+        return _today(), self._spec, self.tool_groups(), files
+
+    def instructions(self) -> list[Instructions]:
+        """The files of instructions this chat goes by, as far as the model has room for them."""
+        window = self.context_window(ask=False)
+        return load_instructions(self.state.workspace, self.state.home, window)
+
+    def instruction_names(self) -> list[tuple[str, str]]:
+        """What to call them, and how much of each the model gets when it isn't all of it."""
+        own = self.state.workspace.resolve()
+        names = []
+        for path, _, part in self.instructions():
+            folder = "" if path.parent == own else path.parent.name or str(path.parent)
+            names.append((f"{folder}/{path.name}" if folder else path.name, part))
+        return names
+
+    def instruction_labels(self) -> list[str]:
+        """The same for the page and the terminal: "AGENTS.md", "work/CLAUDE.md (left out)"."""
+        return [f"{name} ({part})" if part else name for name, part in self.instruction_names()]
 
     def _system_content(self) -> str:
         self._prompt_made_for = self._prompt_facts()
@@ -2341,6 +2403,7 @@ class QueryEngine:
             self._sections.clear()
             self.refresh_system_prompt()
         yield from self._warn_if_hopeless()
+        yield from self._warn_if_cut()
         self._refusals = 0
         max_steps = tuning.read(self.config, "max_steps")
         self._nudge = ""

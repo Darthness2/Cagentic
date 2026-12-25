@@ -223,6 +223,36 @@ def skill_key(name: str) -> str:
     )
 
 
+# Standing instructions for whoever works in a folder.
+_INSTRUCTION_FILES = ("CAGENTIC.md", "AGENTS.md", ".cagentic.md")
+# The same, as many projects have them: written for Claude Code only. Read where there is none of
+# the others, because a project that has both says the same thing in both.
+_INSTRUCTIONS_ELSEWHERE = "CLAUDE.md"
+
+
+def instruction_files(workspace: Path, home: Path) -> list[Path]:
+    """The files that say how to work in `workspace`, the nearest first: its own and those of the
+    folders above it, up to the user's home."""
+    folder, home = Path(workspace).resolve(), Path(home).resolve()
+    names = {*_INSTRUCTION_FILES, _INSTRUCTIONS_ELSEWHERE}
+    found: dict[str, Path] = {}
+    while True:
+        here = [name for name in _INSTRUCTION_FILES if os.path.isfile(folder / name)]
+        if not here and os.path.isfile(folder / _INSTRUCTIONS_ELSEWHERE):
+            here = [_INSTRUCTIONS_ELSEWHERE]
+        for name in here:
+            path = folder / name
+            real = os.path.realpath(path)
+            if _leads_out(path, folder) and os.path.basename(real) not in names:
+                # A clone can carry a link to a private file, see skills_in.
+                _log.warning("ignoring %s: it leads out of %s", path, folder)
+                continue
+            found.setdefault(real, path)  # one of them is often a link to another
+        if folder in (home, folder.parent):
+            return list(found.values())
+        folder = folder.parent
+
+
 def _head(path: Path) -> str:
     """The beginning of a file, enough of it for what it says about itself."""
     try:

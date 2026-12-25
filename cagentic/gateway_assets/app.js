@@ -530,8 +530,10 @@ function renderContextPanel(){
   // Past the limit the parts still have to fit the bar, so they share it by size.
   const whole=Math.max(d.limit,d.used);
   $('#ctxBar').innerHTML=rows.map(([key])=>'<span class="ctx-seg '+key+'" style="width:'+(parts[key]/whole*100).toFixed(2)+'%"></span>').join('');
+  // Which of a project's files the model goes by: nothing said so, or that a long one was cut.
+  const files=(d.files||[]).length?'<small>With '+esc(d.files.join(', '))+'</small>':'';
   $('#ctxRows').innerHTML=rows.map(([key,label])=>
-    '<li><span class="ctx-dot '+key+'" aria-hidden="true"></span><span>'+label+'</span><span class="ctx-num">'+ctxTokens(parts[key],d.limit)+'</span></li>').join('')
+    '<li><span class="ctx-dot '+key+'" aria-hidden="true"></span><span>'+label+(key==='instructions'?files:'')+'</span><span class="ctx-num">'+ctxTokens(parts[key],d.limit)+'</span></li>').join('')
     +'<li><span class="ctx-dot" aria-hidden="true"></span><span>Free</span><span class="ctx-num">'+ctxTokens(Math.max(0,d.limit-d.used),d.limit)+'</span></li>';
   const fixed=(+parts.instructions||0)+(+parts.tools||0);
   // Shortening only touches the chat, so when the fixed part is the problem say that instead.
