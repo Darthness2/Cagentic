@@ -1839,7 +1839,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "inkling-2-mini",
-        "desc": "Thinking Machines' small mixture of experts for chat, code and images.",
+        "desc": "Thinking Machines' smaller model for chat, code and images, quick for its size.",
         "sizes": {"26b-a5b": 18},
         "caps": ["vision", "tools", "thinking"],
         "arch": "inkling2_loop",
@@ -1853,7 +1853,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "gemma4",
-        "desc": "Google's open family beside Gemini: reasoning, coding and images, from laptops up.",
+        "desc": "Google's open models for chat, code and images, in sizes from laptops up.",
         "sizes": {"e2b": 7.2, "e4b": 9.6, "12b": 7.7, "26b": 18, "31b": 20},
         "caps": ["vision", "tools", "thinking"],
         "arch": "gemma4",
@@ -1861,7 +1861,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "qwen3.5",
-        "desc": "Alibaba's multimodal family in every size: chat, code, vision and reasoning.",
+        "desc": "Alibaba's all-rounders for chat, code and images, in every size.",
         "sizes": {"0.8b": 1.0, "2b": 2.7, "4b": 3.4, "9b": 6.6, "27b": 17, "35b": 24, "122b": 81},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
@@ -1876,7 +1876,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "ornith-1.5",
-        "desc": "Trained for coding agents, and strong at it for its size.",
+        "desc": "Trained to write and fix code in many steps, and strong at it for its size.",
         "sizes": {"9b": 6.7, "35b": 23, "122b": 77},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
@@ -1884,14 +1884,14 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "mistral-5-nano",
-        "desc": "Mistral AI's 95B mixture of experts, for computers with a lot of memory.",
+        "desc": "Mistral AI's model for computers with a lot of memory, quick for its size.",
         "sizes": {"95b-a7b": 58},
         "caps": ["vision", "tools", "thinking"],
         "arch": "nemochonk",
     },
     {
         "name": "qwen3.6",
-        "desc": "Qwen update focused on agentic coding.",
+        "desc": "Alibaba's update of Qwen 3.5, better at code and at using tools.",
         "sizes": {"27b": 17, "35b": 24},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
@@ -1899,21 +1899,21 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "nemotron-3.5-lightning",
-        "desc": "NVIDIA's quick mixture of experts for agents.",
+        "desc": "NVIDIA's quick model for work in many steps, with tools.",
         "sizes": {"30b": 25},
         "caps": ["tools", "thinking"],
         "arch": "nemotron_h_moe",
     },
     {
         "name": "nemotron-3.5-bolt",
-        "desc": "NVIDIA's 74B mixture of experts, packed to fit in 24 GB.",
+        "desc": "NVIDIA's 74B model, trained to be packed into 24 GB, and quick for its size.",
         "sizes": {"74b-a9b-iq2": 24},
         "caps": ["vision", "tools", "thinking"],
         "arch": "nemotron_h_moe",
     },
     {
         "name": "qwen3",
-        "desc": "Dense and mixture-of-experts models with a switchable thinking mode.",
+        "desc": "Alibaba's models of 2025, which can think first or answer at once.",
         "sizes": {
             **{"0.6b": 0.523, "1.7b": 1.4, "4b": 2.5, "8b": 5.2, "14b": 9.3},
             **{"30b": 19, "32b": 20, "235b": 142},
@@ -1924,7 +1924,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "qwen3-coder",
-        "desc": "Alibaba's coding and agentic models, built for long tool-calling sessions.",
+        "desc": "Alibaba's models for code, built for long work with tools.",
         "sizes": {"30b": 19, "480b": 290},
         "caps": ["tools"],
         "arch": "qwen3moe",
@@ -1952,14 +1952,14 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "lfm2.5",
-        "desc": "Liquid AI's mixtures of experts, quick even without a graphics card.",
+        "desc": "Liquid AI's models, quick even without a graphics card.",
         "sizes": {"8b": 5.2, "24b": 14.5},
         "caps": ["tools", "thinking"],
         "arch": "lfm2moe",
     },
     {
         "name": "glm-4.7-flash",
-        "desc": "Z.ai's 30B mixture of experts for code and tools.",
+        "desc": "Z.ai's 30B model for code and tools, quick for its size.",
         "sizes": {"": 19},
         "caps": ["tools", "thinking"],
         "arch": "deepseek2",
@@ -2273,12 +2273,11 @@ def recommend(
     code = next((m for m in _CODE if m not in (best, alt, fast) and runs_well(m)), "")
     vision = "" if sees(best) or sees(alt or best) else next(filter(sees, others), "")
     big = general[0] if general[0] != best else ""
+    goes = "stays quick" if big else "runs well"
     chosen = {
         "best": (
             best,
-            "The most capable model that runs well on this computer."
-            if known and not big
-            else "The most capable model that stays quick on this computer."
+            f"The most capable model that {goes} on this computer. {hardware.loading(about(best))}"
             if known
             else "A safe start for most computers.",
         ),
@@ -2286,7 +2285,7 @@ def recommend(
         "fast": (fast, "Answers quicker, for everyday questions."),
         "code": (code, "Trained for writing and fixing code."),
         "vision": (vision, "Reads images and screenshots."),
-        "big": (big, hardware.patience(machine)),
+        "big": (big, hardware.patience(machine, about(big)) if big else ""),
     }
     picks = []
     for role, (model, why) in chosen.items():
@@ -2298,7 +2297,7 @@ def recommend(
                 "model": model,
                 "family": entry["name"],
                 "role": role,
-                "why": why,
+                "why": why.strip(),
                 "desc": entry["desc"],
                 "caps": list(entry["caps"]),
                 "size": about(model),

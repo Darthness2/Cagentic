@@ -6480,10 +6480,12 @@ function mbRenderRecommended(){
       '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):''])+'</span>'+mbUseButton(best,'Use',true)+'</div></div>':'')+picks.map((p,i)=>{
     // Two cards under one heading left it open what tells them apart.
     const says=!had.has(p.role)?role[p.role]||'':p.role==='big'?'Another big one':'Another choice'; had.add(p.role);
+    // For the others the heading has said it: "For writing code. Trained for writing and fixing code."
+    const why=p.role==='best'||p.role==='big'||!p.desc?p.why:'';
     return '<div class="mb-pick'+(i||best?'':' lead')+'" data-row="'+esc(p.model)+'">'+
       '<div class="mb-pick-head"><span class="mb-eyebrow">'+esc(says)+'</span>'+mbFit(p.fit,p.fit_note)+'</div>'+
       '<h4 title="'+esc(p.model)+'">'+esc(modelTitle(p.model))+'</h4>'+
-      '<p>'+esc([p.why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
+      '<p>'+esc([why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
       '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([p.size?'About '+fmtSize(p.size):'',...mbCaps((p.caps||[]).filter(c=>c==='vision'))])+'</span>'+
       mbActionButton(p.model,{primary:!i&&!best,fit:p.fit})+'</div></div>';
   }).join('');

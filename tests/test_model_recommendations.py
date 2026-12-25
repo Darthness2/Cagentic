@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from cagentic import gateway as gateway_module
-from cagentic import hardware, model_hub, ollama_support, storage, tuning
+from cagentic import hardware, local_models, model_hub, ollama_support, storage, tuning
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hardware import Hardware
@@ -414,17 +414,27 @@ def test_the_quicker_pick_is_quicker_than_the_best_one() -> None:
     # Where the best one fits the card as well, only one that has much less to do is quicker.
     best, fast = (_picks(BIG_CARD)[role] for role in ("best", "fast"))
     assert best["fit_note"] == fast["fit_note"] == "Fits your graphics card"
-    assert "mixture" not in best["desc"] and "mixture" in fast["desc"]
+    assert not hardware.is_mixture(best["model"], "") and hardware.is_mixture(fast["model"], "")
 
 
 def test_a_better_model_that_takes_patience_is_not_the_first_suggestion() -> None:
     picks = _picks(BIG_CARD)
     # 58 GB, of which two thirds are read from memory: worth offering, not worth starting with.
     assert picks["best"]["size"] < 24e9 < 40e9 < picks["big"]["size"]
-    assert "Loading it can take a minute or more" in picks["big"]["why"]
+    assert "a minute or more to load" in picks["big"]["why"]
     # With 128 GB for models it is the best one and nothing special.
     apple = _picks(MAC_128)
     assert apple["best"]["model"] == picks["big"]["model"] and "big" not in apple
+
+
+def test_a_long_load_is_said_of_whatever_takes_one() -> None:
+    # The 22 GB one said "Loading it can take a minute or more", the 36 GB one above it nothing,
+    # and both "Runs well".
+    best = _picks(OWNER)["best"]
+    assert best["size"] > 30e9 and "a minute or more to load, and then" in best["why"]
+    big = local_models.big_picks(OWNER, 2)
+    assert {p["size"] > 30e9: "minute" in p["why"] for p in big} == {True: True, False: False}
+    assert "minute" not in _picks(GAMING_PC)["best"]["why"]
 
 
 def test_a_model_for_code_is_offered_where_there_is_a_good_one() -> None:

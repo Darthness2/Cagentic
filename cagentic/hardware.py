@@ -475,13 +475,23 @@ def _why_quick(hw: Hardware, partly: bool, whole: bool) -> str:
     return "Only a small part of it works at a time, so it runs well without a graphics card"
 
 
-def patience(hw: Hardware) -> str:
+# A file larger than this takes a minute or more to get from the SSD of most computers into memory.
+_LONG_TO_LOAD = 30e9
+
+
+def loading(size: int) -> str:
+    """What to say of a model of *size* that runs well and keeps one waiting before that; or ""."""
+    slow = size > _LONG_TO_LOAD
+    return "It takes a minute or more to load, and then answers at a good pace." if slow else ""
+
+
+def patience(hw: Hardware, size: int) -> str:
     """What to expect of a model that takes up most of this computer."""
-    loading = "Loading it can take a minute or more."
+    room = "It fills much of this computer's memory."
     if hw.vram >= _MIN_DEDICATED:
         cards = f"graphics card{'s' if hw.cards > 1 else ''}"
-        return f"Larger than your {cards}, so it uses this computer's memory as well. {loading}"
-    return f"It fills much of this computer's memory. {loading}"
+        room = f"Larger than your {cards}, so it uses this computer's memory as well."
+    return f"{room} {loading(size)}".strip()
 
 
 def fit(hw: Hardware, size: int, **model: Any) -> str:

@@ -702,6 +702,31 @@ def test_a_repositorys_files_can_be_asked_for_again(dialog: Dialog) -> None:
     assert dialog.page.locator("#mbQuants [data-pull]").count() == 1
 
 
+def test_a_suggestion_says_each_thing_once(dialog: Dialog) -> None:
+    """ "For writing code. Trained for writing and fixing code. Trained for coding agents." """
+
+    def pick(role: str, why: str, desc: str) -> dict:
+        return {"model": f"m-{role}:8b", "role": role, "why": why, "desc": desc, "caps": []}
+
+    hardware = {"known": True, "summary": "Models up to about 14 GB run well here"}
+    picks = [
+        pick("best", "The most capable model that runs well.", "Alibaba's newest."),
+        pick("code", "Trained for writing and fixing code.", "Writes code in many steps."),
+        pick("fast", "Answers quicker.", ""),
+        pick("big", "It takes a minute or more to load.", "NVIDIA's 74B model."),
+    ]
+    dialog.says[RECOMMENDED] = {"hardware": hardware, "picks": picks}
+    dialog.open("Rec")
+    dialog.page.wait_for_selector(".mb-pick")
+    said = [card.inner_text() for card in dialog.page.locator(".mb-pick > p").all()]
+    assert said == [
+        "The most capable model that runs well. Alibaba's newest.",
+        "Writes code in many steps.",
+        "Answers quicker.",
+        "It takes a minute or more to load. NVIDIA's 74B model.",
+    ]
+
+
 def test_the_results_say_what_cannot_run_as_soon_as_it_is_known(dialog: Dialog) -> None:
     """NVIDIA's Dory2.0 looked like any other in Trending until it was opened, because nobody had
     asked this Ollama about its kind yet. It is asked while the list is already there."""
