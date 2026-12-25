@@ -3384,12 +3384,14 @@ class Gateway:
         lock is held throughout, so no message can start on a model that is going away.
         """
         key = self._model_id(spec)
-        # Also while it is only being loaded for one.
+        # True while a model is only being loaded for a message, too, and of the one for the next.
         busy = {
-            "error": "This model is answering a message. Stop it or let it finish, then delete."
+            "error": "A message is being answered. Stop that or let it finish, then delete this model."
         }
         selected = key == self._model_id(self._model_spec)
-        if selected and not self._turn_lock.acquire(blocking=False):
+        # The one that writes can be another: picking a model during a reply is for the next one.
+        needed = selected or key == self._model_id(self._spec_of(self.engine))
+        if needed and not self._turn_lock.acquire(blocking=False):
             return busy, 409
         try:
             with self._actors_lock:
@@ -3414,7 +3416,7 @@ class Gateway:
             self._go_on_with(following)
             return {"switched": True, "model": self._model_spec}, 200
         finally:
-            if selected:
+            if needed:
                 self._turn_lock.release()
 
     def _model_after(self, deleted: str, models: list[dict], named: str = "") -> str:

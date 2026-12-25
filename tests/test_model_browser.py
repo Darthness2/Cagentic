@@ -2682,7 +2682,7 @@ def test_an_idle_selected_model_can_be_deleted(gateway, installed):
 def test_a_model_writing_a_reply_is_not_deleted(gateway, installed):
     with gateway._turn_lock:
         result, status = gateway.delete_local_model("ollama:llama3.2:3b")
-        assert status == 409 and "answering a message" in result["error"]
+        assert status == 409 and "message is being answered" in result["error"]
         # Another model has nothing to do with that reply.
         result, status = gateway.delete_local_model("qwen3:8b")
     assert status == 200 and "switched" not in result

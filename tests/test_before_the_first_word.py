@@ -118,6 +118,12 @@ class FakeOllama:
                     return self.answer({"models": rows})
                 return self.answer({"version": "0.40.25"})
 
+            def do_DELETE(self) -> None:  # noqa: N802
+                gone = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
+                fake.loaded.pop(gone, None)
+                known = fake.models.pop(gone, None)
+                return self.answer({}, 200 if known else 404)
+
             def do_POST(self) -> None:  # noqa: N802
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 model = body.get("model", "")
@@ -527,6 +533,25 @@ def test_a_model_chosen_during_the_load_answers_instead(gw, ollama) -> None:
     told = [(d["state"], d["name"]) for k, d in turn.events if k == "model"]
     assert list(dict.fromkeys(told)) == [("loading", "big"), ("loading", "eyes"), ("ready", "eyes")]
     assert [c["model"] for c in ollama.chats()] == ["eyes"]
+
+
+def test_a_model_is_not_deleted_from_under_its_reply(gw, ollama) -> None:
+    # Only the chosen model was protected. With another one picked for the next message, the one
+    # still writing could be deleted: it was freed in the middle of a sentence.
+    assert Turn(gw).ends_within(5)
+    ollama.can_answer.clear()
+    turn = Turn(gw, "And now a long story")
+    _until(lambda: len(ollama.chats()) == 2)
+    assert gw.set_model("eyes") == {"model": "eyes", "after_reply": True}
+    for model in ("big", "eyes"):  # the second is what a message sent now would be answered by
+        said, status = gw.delete_local_model(model)
+        assert status == 409 and "message is being answered" in said["error"]
+    assert "big" in ollama.loaded and "big" in ollama.models
+    ollama.can_answer.set()
+    assert turn.ends_within(5)
+    assert turn.text("delta") == "Hello there."
+    assert gw.delete_local_model("big")[1] == 200
+    assert "big" not in ollama.models and gw._model_spec == "eyes"
 
 
 def test_a_server_that_does_not_say_what_is_loaded_is_simply_asked(gw, ollama, monkeypatch) -> None:
