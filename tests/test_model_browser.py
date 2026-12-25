@@ -1924,7 +1924,7 @@ def test_the_question_before_quitting_names_what_would_be_lost(gateway, monkeypa
             for label, done, total in (*running, *big)
         ]
         monkeypatch.setattr(gateway.pulls, "unfinished", lambda: rows[: len(running)])
-        monkeypatch.setattr(gateway.big_pulls, "list", lambda: rows[len(running) :])
+        monkeypatch.setattr(gateway.big_pulls, "unfinished", lambda: rows[len(running) :])
         return gateway.quit_warning()
 
     assert warning() == ""
@@ -1934,7 +1934,7 @@ def test_the_question_before_quitting_names_what_would_be_lost(gateway, monkeypa
     )
     again = "If you quit now, it has to be started again."
     assert warning(("Qwen3 8B", 0, 0)) == f"Qwen3 8B is still downloading. {again}"
-    assert warning(("A", 1, 2), ("B", 0, 0), big=[("C", 999, 1000), ("D", 5, 5)]) == (
+    assert warning(("A", 1, 2), ("B", 0, 0), big=[("C", 999, 1000)]) == (
         f"3 models are still downloading: A (50%), B (0%) and C (99%). {deleted}"
     )
     assert warning(*[(name, 1, 4) for name in "ABCDE"]) == (

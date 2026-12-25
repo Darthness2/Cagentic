@@ -284,6 +284,7 @@ def cli(monkeypatch):
     monkeypatch.setattr(magnitude, "alive", lambda _url: True)
     monkeypatch.setattr(magnitude.subprocess, "run", run)
     monkeypatch.setattr(magnitude.subprocess, "Popen", start)
+    monkeypatch.setattr(magnitude.Engine, "FRESH", 0.0)  # tests change what it says at any time
     return fake
 
 
@@ -317,7 +318,7 @@ def test_a_failed_download_says_what_to_do():
     }
     row = magnitude.simplify(record({"_tag": "InstallFailed", "failure": failure}))
     assert row["state"] == "failed"
-    assert row["error"] == "Not enough disk space: it needs 73 GB and 41 GB is free."
+    assert row["error"].startswith("This download needs 78.4 GB of disk space, and the drive")
 
 
 def test_an_unfamiliar_record_costs_facts_not_the_list():

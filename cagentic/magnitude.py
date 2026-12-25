@@ -49,7 +49,10 @@ from typing import Any
 import requests
 
 from . import magnitude_files, storage
+from .fmt import fmt_bytes
 from .magnitude_client import forget_context
+from .model_hub import DAMAGED, IN_THE_WAY, PERHAPS, STAYS, WAIT, PullProblem
+from .model_memory import Answer, Latest
 from .ollama_client import OllamaError
 
 _log = logging.getLogger(__name__)
@@ -86,20 +89,27 @@ HAVE = ("installed", *_RESIDENT)
 _GB = 1024**3  # as the Models dialog counts
 
 _MODEL_ID = re.compile(r"(hf|local):[^\s\x00-\x1f]{3,400}")
-_REFERENCE = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+(:[\w.-]+)?")
 
 
 class MagnitudeError(OllamaError):
-    """A failure in words the page can show."""
+    """A failure in words the page can show, and what it means for a download (`problem`)."""
+
+    def __init__(self, text: str, passes: str = PERHAPS, can_retry: bool = True) -> None:
+        super().__init__(text)
+        self.problem = PullProblem(text, passes, can_retry)
 
 
 class MagnitudeRefused(MagnitudeError):
     """It can't run this model on this computer, so asking again won't help."""
 
+    def __init__(self, text: str) -> None:
+        super().__init__(text, STAYS, can_retry=False)
+
 
 def valid_model(model: str) -> bool:
-    """An id as Magnitude spells them, or `owner/repo[:QUANT]`. Never an option (`--force`)."""
-    return bool(_MODEL_ID.fullmatch(model) or _REFERENCE.fullmatch(model))
+    """An id as Magnitude's list spells them. Never an option (`--force`), nor a name it knows a
+    model by otherwise (`owner/repo:QUANT`): what goes by two names can't be followed."""
+    return bool(_MODEL_ID.fullmatch(model))
 
 
 def suits(architecture: str, name: str) -> bool:
@@ -216,8 +226,28 @@ def _speed(performance: Any) -> float | None:
     return round(float(speed), 1) if isinstance(speed, (int, float)) else None
 
 
-def _error(message: str) -> MagnitudeError:
+_UNKNOWN = "Magnitude gave a reason that Cagentic doesn't know. It is in Cagentic's log."
+_NO_ANSWER = (
+    "Hugging Face can't be reached. Check your internet connection, and any firewall or VPN."
+)
+_LOCKED = (
+    "Hugging Face won't hand over this model: it is gated, private or no longer there. If its page "
+    "asks you to accept a licence, accept it, run “magnitude hf login” in a terminal, then try again."
+)
+
+
+def _plain(message: str) -> str:
+    """What it said, if that is a sentence for people. Never a command, an address or code."""
+    words = message.strip()
+    if words.endswith(".") and len(words) < 300 and not re.search(r"[{}`_<>]|://|::|--", words):
+        return words
+    _log.warning("Magnitude said: %s", message[:1000])
+    return ""
+
+
+def _error(message: str, code: str = "") -> MagnitudeError:
     """Its command line's errors, for somebody who never sees that command line."""
+    said = MagnitudeError
     short = re.search(r"needs ([\d.]+ [KMGT]B) more memory than this computer", message)
     if short:
         return MagnitudeRefused(
@@ -225,33 +255,65 @@ def _error(message: str) -> MagnitudeError:
         )
     if "No kernels for" in message:
         return MagnitudeRefused("Magnitude can't run this kind of model yet.")
-    return MagnitudeError(message)
+    answer = re.search(r"HTTP (\d{3})", message)
+    status = int(answer[1]) if answer else 0
+    if status == 429 or "limiting requests" in message:
+        return said("Hugging Face is limiting downloads right now.", WAIT)
+    if status >= 500:
+        return said("Hugging Face is having problems.", WAIT)
+    if status == 451:
+        return said("This model isn't available where you are.", IN_THE_WAY, can_retry=False)
+    if status in (401, 403) or code in (
+        "model_repository_not_found",
+        "hugging_face_access_required",
+    ):
+        return said(_LOCKED, IN_THE_WAY)
+    if "no such version" in message:
+        return said("That model or size wasn't found. Pick one from the list.", STAYS, False)
+    if "no GGUF files" in message:
+        return said("This repository has no GGUF file Magnitude can use.", STAYS, False)
+    if "upstream model service failed" in message:
+        _log.warning("Magnitude said: %s", message[:1000])
+        return said(_NO_ANSWER, WAIT)
+    if code == "no_service_running":
+        return said("Magnitude closed or restarted.")
+    return said(_plain(message) or _UNKNOWN)
 
 
-def _failure(raw: Any) -> str:
+def _failure(raw: Any) -> PullProblem:
     """Why a download or load failed. Downloads only carry a tag, so those are worded here."""
+    said = PullProblem
     raw = raw if isinstance(raw, dict) else {}
-    if raw.get("message"):
-        return str(raw["message"])
-    tag = raw.get("_tag")
+    tag = str(raw.get("_tag") or "")
     if tag == "InsufficientDiskSpace":
         need, free = int(raw.get("requiredBytes") or 0), int(raw.get("availableBytes") or 0)
-        return (
-            f"Not enough disk space: it needs {need / _GB:.0f} GB and {free / _GB:.0f} GB is free."
+        return said(
+            f"This download needs {fmt_bytes(need)} of disk space, and the drive Magnitude saves "
+            f"models on has {fmt_bytes(free)} free. Free some space or delete a model you no "
+            "longer use, then try again."
         )
-    return {
-        "Interrupted": "The download was interrupted. Try again.",
-        "SourceUnavailable": "Hugging Face doesn't have this file any more.",
-        "HuggingFaceAccessRequired": "This model needs you to accept its terms on Hugging Face first.",
-        "NetworkUnavailable": "No connection to Hugging Face. Check your internet, then try again.",
-        "ProxyAuthenticationRequired": "Your network's proxy is asking for a sign-in.",
-        "LocalStorageFailure": "The file couldn't be written to the disk.",
-        "CorruptDownload": "The download arrived damaged. Try again.",
-    }.get(str(tag), "Something went wrong in Magnitude. Try again.")
-
-
-# Failures that waiting can fix. Asking again carries on where the download stopped.
-_PASSING = ("Interrupted", "NetworkUnavailable", "CorruptDownload")
+    known = {
+        # Its word for no internet, and for a server that is busy or broken as well.
+        "NetworkUnavailable": said(_NO_ANSWER, WAIT),
+        "Interrupted": said("The connection to Hugging Face dropped.", WAIT),
+        "CorruptDownload": said("A downloaded piece was damaged.", DAMAGED),
+        "SourceUnavailable": said(
+            "Hugging Face doesn't have this file any more. Pick another size or model.",
+            can_retry=False,
+        ),
+        "HuggingFaceAccessRequired": said(_LOCKED, IN_THE_WAY),
+        "SourceAccessRefused": said(_LOCKED, IN_THE_WAY),
+        "ProxyAuthenticationRequired": said(
+            "Your network's proxy is asking for a sign-in.", IN_THE_WAY
+        ),
+        "LocalStorageFailure": said(
+            f"Magnitude couldn't write to its folder of models ({_home() / 'models'}). Check that "
+            "the drive has room, and that you may write there."
+        ),
+    }
+    if tag in known:
+        return known[tag]
+    return said(_plain(str(raw.get("message") or "")) or _UNKNOWN, PERHAPS)
 
 
 def simplify(model: dict) -> dict:
@@ -277,13 +339,13 @@ def simplify(model: dict) -> dict:
 
     source = (model.get("origin") or {}).get("source") or {}
 
-    state, error = "available", ""
-    if tag in ("Installing", "Updating"):
+    state, problem = "available", None
+    if tag == "Installing":
         state = "downloading"
     elif tag == "InstallFailed":
-        state, error = "failed", _failure(held.get("failure"))
+        state, problem = "failed", _failure(held.get("failure"))
     elif tag == "Unavailable":
-        state, error = "broken", _failure(held.get("failure"))
+        state, problem = "broken", _failure(held.get("failure"))
     elif tag == "Removing":
         state = "removing"
     elif tag != "NotInstalled":
@@ -294,7 +356,7 @@ def simplify(model: dict) -> dict:
             "Stopping": "unloading",
         }.get(loaded, "installed")
         if loaded == "Failed":
-            error = _failure(memory.get("failure"))
+            problem = _failure(memory.get("failure"))
 
     fit = {"Fits": "yes", "DoesNotFit": "no", "Unsupported": "unsupported"}.get(
         str(assessment.get("_tag")), "checking"
@@ -312,9 +374,12 @@ def simplify(model: dict) -> dict:
         "context": int((assessment.get("served") or {}).get("contextLength") or 0),
         "tools": bool(capabilities.get("tools")),
         "state": state,
-        "tuning": tag == "Optimizing",
-        "error": error,
-        "passing": tag == "InstallFailed" and (held.get("failure") or {}).get("_tag") in _PASSING,
+        # Trying out what makes a new model quickest here. Nothing can use the model before that.
+        "tuning": tag in ("Optimizing", "OptimizationPending"),
+        "error": problem.text if problem else "",
+        "problem": problem,
+        # Of a download: queued, resolving, checking_space, downloading, verifying, publishing.
+        "stage": str(progress.get("stage") or ""),
         "completed": int(progress.get("completedBytes") or 0),
         "total": int(progress.get("totalBytes") or 0),
         "fraction": float(memory.get("fraction") or 0),
@@ -351,7 +416,16 @@ def _fetching(states: dict[str, str]) -> set[str]:
 class Engine:
     """The one Magnitude on this computer, as this process sees it."""
 
+    # Each look at its models is a process: a second of work on a slow computer. The page asks
+    # each second while something loads, and a download more often than that. So one look answers
+    # everybody for this long, and for longer where looks are slow.
+    FRESH = 1.5
+
     def __init__(self) -> None:
+        self._models = Latest(self._look)
+        self._outdated = 0  # looks up to this number were made before something was changed
+        self._took = 0.0  # seconds the last look took
+        self.looked = 0.0  # and when it was over
         self._start_lock = threading.Lock()
         self._lock = threading.Lock()
         self._process: subprocess.Popen | None = None
@@ -488,7 +562,7 @@ class Engine:
             message = error.get("message") if isinstance(error, dict) else ""
             if not message:
                 _log.warning("magnitude %s failed: %s", args[:2], text[-500:])
-            raise _error(str(message or "Magnitude couldn't do that. Try again."))
+            raise _error(str(message or ""), str(error.get("code") or "") if error else "")
         return data if isinstance(data, dict) else {}
 
     def act(self, action: str, model: str) -> None:
@@ -499,8 +573,11 @@ class Engine:
             raise MagnitudeError("That isn't a model Magnitude can use.")
         if action == "load":
             self.limit_context(model)
-        # A pull answers once it is queued, but looks the files up on Hugging Face first.
-        self._run("models", action, model, timeout=180.0 if action == "pull" else 60.0)
+        try:
+            # A pull answers once it is queued, but looks the files up on Hugging Face first.
+            self._run("models", action, model, timeout=180.0 if action == "pull" else 60.0)
+        finally:
+            self._outdated = self._models.mark()
 
     def delete(self, model: str) -> None:
         """Remove a model, freeing its memory first: Windows keeps a file that is still open."""
@@ -514,10 +591,9 @@ class Engine:
 
     def _in_memory(self, model: str) -> bool:
         try:
-            rows = [simplify(m) for m in self._run("models", "list").get("models") or []]
+            return any(m["id"] == model and m["state"] in _RESIDENT for m in self.rows())
         except MagnitudeError:
             return False
-        return any(m["id"] == model and m["state"] in _RESIDENT for m in rows)
 
     def limit_context(self, model: str) -> None:
         """Before a model's first use here, keep its context to MAX_CONTEXT if that was left open.
@@ -589,12 +665,12 @@ class Engine:
                 self.forget(model)
                 return True
             if state == "downloading":
-                self._run("models", "cancel", model)
+                self.act("cancel", model)
         busy = _fetching(states) | {magnitude_files.repository(m) for m in others}
         gone = self._clear(model, busy)
         if state == "failed":
             # Or it stays on Magnitude's list, and goes on at every start.
-            self._run("models", "rm", model)
+            self.act("rm", model)
         if gone and running:
             self.forget(model)
         return gone
@@ -675,13 +751,35 @@ class Engine:
             self._known = known
             storage.put(_NAMESPACE, "models", known)
 
-    def rows(self) -> list[dict]:
-        """Every model Magnitude knows of here, as `simplify` has them.
+    def look(self, patience: float) -> Answer:
+        """Every model Magnitude knows of here (`simplify`), without waiting long for it.
 
-        Empty when it isn't running: this never starts it. Raises MagnitudeError."""
-        if executable() is None or not alive(base_url()):
-            return []
-        listed = self._run("models", "list")
+        An answer from a moment ago will do, unless something was changed since. None are listed
+        when it isn't running: this never starts it.
+        """
+        last = self._models.last()
+        age = time.monotonic() - self.looked
+        if last.number <= self._outdated or age > max(self.FRESH, 1.5 * self._took):
+            return self._models.look(patience, after=self._outdated)
+        return last
+
+    def rows(self) -> list[dict]:
+        """The same for who can wait. Raises MagnitudeError."""
+        answer = self.look(60.0)
+        if answer.error is not None:
+            raise answer.error
+        if answer.late:
+            raise MagnitudeError("Magnitude stopped answering.")
+        return [dict(m) for m in answer.value or []]
+
+    def _look(self) -> list[dict]:
+        began = time.monotonic()
+        try:
+            if executable() is None or not alive(base_url()):
+                return []
+            listed = self._run("models", "list")
+        finally:
+            self.looked, self._took = time.monotonic(), time.monotonic() - began
         own_memory = self._card_has_memory()
         rows = [_place(simplify(m), own_memory) for m in listed.get("models") or []]
         # A list read before its folders were looked through is short, not empty.

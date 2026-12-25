@@ -12,7 +12,15 @@ import time
 import pytest
 
 from cagentic import gateway as gateway_module
-from cagentic import hardware, local_models, magnitude, model_hub, providers
+from cagentic import (
+    hardware,
+    local_models,
+    magnitude,
+    model_hub,
+    providers,
+    pull_progress,
+    pull_records,
+)
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
@@ -41,7 +49,14 @@ class Engine:
         self.shown: list[dict] = []
         self.suggested: list[dict] = []
         self.refuse: Exception | None = None
-        self.installed = self.gave_up = 0
+        self.alive = True
+        self.installed = self.started = 0
+        self.noted: set[str] = set()
+        self.thrown_away: list[str] = []
+
+    @property
+    def looked(self):
+        return time.monotonic()
 
     def rows(self):
         return [dict(m) for m in self.shown]
@@ -53,6 +68,8 @@ class Engine:
         return self.suggested
 
     def ensure(self):
+        self.started += not self.alive
+        self.alive = True
         return True
 
     def install(self):
@@ -61,11 +78,15 @@ class Engine:
     def follow(self, model):
         return next((m for m in self.rows() if m["id"] == model), None)
 
-    def note(self, _model):
-        pass
+    def note(self, model):
+        self.noted.add(model)
+
+    def finished(self, model):
+        self.noted.discard(model)
 
     def discard(self, model):
-        self.gave_up += 1
+        self.finished(model)
+        self.thrown_away.append(model)
         return True
 
     def act(self, action, model):
@@ -90,10 +111,20 @@ def engine(monkeypatch, tmp_path):
     fake = Engine()
     monkeypatch.setattr(magnitude, "engine", fake)
     monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
-    monkeypatch.setattr(magnitude, "alive", lambda _url: True)
-    monkeypatch.setattr(local_models.Downloads, "LOOK_EVERY", 0.01)
+    monkeypatch.setattr(magnitude, "alive", lambda _url: fake.alive)
+    monkeypatch.setattr(local_models.Downloads, "ASK_EVERY", 0.01)
+    monkeypatch.setattr(local_models.Downloads, "MISSING", 0.05)
     monkeypatch.setattr(local_models.Downloads, "RETRY_DELAYS", (0.01, 0.01))
     return fake
+
+
+def failing(tag, **facts):
+    problem = magnitude._failure({"_tag": tag, **facts})
+    return row(state="failed", error=problem.text, problem=problem)
+
+
+def coming(done, total=9, **over):
+    return row(state="downloading", stage="downloading", completed=done, total=total, **over)
 
 
 @pytest.fixture()
@@ -284,15 +315,49 @@ def test_ollama_being_down_does_not_hide_the_other_models(gateway, engine, monke
 
 
 def test_a_download_moves_to_ready_in_the_shared_bar(gateway, engine):
-    engine.shown = [row(state="downloading", completed=3, total=9)]
+    engine.shown = [coming(3)]
     entry, status = gateway.start_pull(BIG, "Qwen4")
     assert status == 200 and entry["pull"]["label"] == "Qwen4"
     until(lambda: pull(gateway, "running")["completed"] == 3)
     assert gateway.is_busy()  # a restart would cut it off
+    # Once every byte is here it says "0 of 0", and the bar used to follow it back to nothing.
+    engine.shown = [row(state="downloading", stage="publishing", completed=0, total=0)]
+    until(lambda: pull(gateway, "running")["status"] == "Downloaded. Checking the files…")
+    assert pull(gateway, "running")["completed"] == 9
+    engine.shown = [row(tuning=True)]
+    until(lambda: pull(gateway, "running")["status"] == "Downloaded. Making sure it runs…")
     engine.shown = [row()]
-    assert pull(gateway, "done")["status"] == "Ready to use"
-    assert not gateway.is_busy() and engine.asked == [("pull", BIG_ID)]
+    done = pull(gateway, "done")
+    assert (done["status"], done["completed"], done["total"]) == ("Ready to use", 9, 9)
+    assert not gateway.is_busy() and engine.asked == [("pull", BIG_ID)] and not engine.noted
     assert gateway.dismiss_pull(BIG) == {"pulls": []}
+
+
+def test_the_first_model_is_chosen_whichever_engine_it_is_for(gateway, engine):
+    gateway._model_spec = ""
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"])
+    engine.shown = [row()]
+    pull(gateway, "done")
+    assert gateway._model_spec == BIG
+
+
+def test_a_download_too_big_after_all_says_so(gateway, engine):
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"])
+    engine.shown = [row(fit="no")]
+    done = pull(gateway, "done")
+    assert done["status"] == "Downloaded, but Magnitude can't run it"
+    assert done["warning"] == "It needs more memory than this computer has."
+
+
+def test_a_model_that_is_here_is_not_downloaded_again(gateway, engine):
+    engine.shown = [row()]
+    gateway.start_pull(BIG)
+    assert pull(gateway, "done")["status"] == "Already on this computer"
+    assert engine.asked == []
 
 
 def test_nothing_is_installed_before_a_yes(gateway, engine, monkeypatch):
@@ -306,12 +371,12 @@ def test_nothing_is_installed_before_a_yes(gateway, engine, monkeypatch):
     assert engine.installed == 1
 
 
-def test_a_cancelled_download_is_cancelled_in_magnitude_too(gateway, engine):
-    engine.shown = [row(state="downloading")]
+def test_a_cancelled_download_is_thrown_away_in_magnitude_too(gateway, engine):
+    engine.shown = [coming(3)]
     gateway.start_pull(BIG)
     until(lambda: engine.asked)
     assert gateway.cancel_pull(BIG)["pulls"][0]["state"] == "cancelled"
-    until(lambda: engine.gave_up)
+    until(lambda: engine.thrown_away == [BIG_ID])
 
 
 def test_a_cancel_during_the_setup_downloads_nothing(gateway, engine, monkeypatch):
@@ -323,15 +388,128 @@ def test_a_cancel_during_the_setup_downloads_nothing(gateway, engine, monkeypatc
     gateway.cancel_pull(BIG)
     held.set()
     until(lambda: not [t for t in threading.enumerate() if t.name == "cagentic-pull"])
-    assert engine.asked == [] and engine.gave_up == 0
+    assert engine.asked == []
 
 
-def test_a_dropped_connection_is_tried_again_and_then_given_up(gateway, engine):
-    engine.shown = [row(state="failed", error="No connection.", passing=True)]
+def test_a_download_waits_out_a_night_without_internet(gateway, engine):
+    # Magnitude gives up after half a minute without a line, and Cagentic did after the fourth
+    # time: four short breaks in a night deleted 30 GB.
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"] == 3)
+    engine.shown = [failing("NetworkUnavailable")]
+    until(lambda: engine.asked.count(("pull", BIG_ID)) > 8)
+    waiting = pull(gateway, "running")
+    assert waiting["waiting"] and waiting["completed"] == 3  # what is here stays on the bar
+    assert waiting["status"].startswith("Hugging Face can't be reached.")
+    assert "goes on as soon as it can" in waiting["status"]
+    engine.shown = [coming(3)]  # it is asked again, and says what is here: nothing new yet
+    until(lambda: engine.asked[-1] == ("pull", BIG_ID))
+    engine.shown = [coming(5)]
+    until(lambda: not pull(gateway, "running")["waiting"])
+    engine.shown = [row()]
+    assert pull(gateway, "done")["status"] == "Ready to use"
+    assert engine.thrown_away == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "says", "can_retry"),
+    [
+        (failing("SourceUnavailable"), "Hugging Face doesn't have this file any more.", False),
+        (
+            failing("InsufficientDiskSpace", requiredBytes=36e9, availableBytes=12e9),
+            "This download needs 36.0 GB of disk space, and the drive Magnitude saves models on "
+            "has 12.0 GB free.",
+            True,
+        ),
+        (failing("HuggingFaceAccessRequired"), "Hugging Face won't hand over this model", True),
+        (failing("CorruptDownload"), "A downloaded piece was damaged.", True),
+    ],
+)
+def test_what_waiting_cannot_mend_ends_the_download_with_the_reason(
+    gateway, engine, failure, says, can_retry
+):
+    engine.shown = [failure]
     gateway.start_pull(BIG)
     failed = pull(gateway, "error")
-    assert failed["error"] == "No connection. What had arrived was removed."
-    assert engine.asked == [("pull", BIG_ID)] * 3 and engine.gave_up == 1
+    assert failed["error"].startswith(says) and failed["can_retry"] is can_retry
+    until(lambda: engine.thrown_away == [BIG_ID])
+
+
+def test_a_download_goes_on_when_magnitude_was_gone_in_the_middle(gateway, engine):
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"] == 3)
+    answer = engine.rows
+
+    def gone():
+        if not engine.alive:
+            raise magnitude.MagnitudeError("Magnitude closed or restarted.")
+        return answer()
+
+    engine.rows, engine.alive = gone, False
+    until(lambda: engine.started)  # and is asked again
+    until(lambda: engine.asked == [("pull", BIG_ID)] * 2)
+    engine.shown = [row()]
+    pull(gateway, "done")
+    assert engine.thrown_away == []
+
+
+def test_the_speed_is_shown_however_seldom_magnitude_is_asked(engine, monkeypatch):
+    # Each look at Magnitude is a process, which takes a slow computer more than a second. The
+    # speed came and went between two of them, or never came.
+    now = [1000.0]
+    monkeypatch.setattr(local_models.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(Engine, "looked", property(lambda _self: now[0] // 4 * 4))
+    meter = pull_progress.Meter(local_models._as_of)
+    meter.count(0)
+    seen = []
+    for _ in range(40):
+        now[0] += 1
+        meter.count(int(engine.looked - 1000) * 10**6)  # a megabyte a second
+        seen.append(meter.figures(int(engine.looked - 1000) * 10**6, 10**9))
+    assert all(f["rate"] == 10**6 and f["stalled"] == 0 for f in seen[8:])
+
+
+def test_a_download_somebody_stopped_in_magnitude_is_not_started_again(gateway, engine):
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"] == 3)
+    engine.shown = []
+    assert pull(gateway, "error")["error"].startswith("The download was stopped in Magnitude.")
+    assert engine.asked == [("pull", BIG_ID)]
+
+
+def test_a_name_somebody_typed_is_the_model_in_the_list(gateway, engine, monkeypatch):
+    # Magnitude takes "owner/repo:size" too, but lists the model under its id. The download was
+    # looked for under the typed name, "stopped", and went on behind the page's back.
+    files(monkeypatch)
+    engine.shown = [coming(3)]
+    started, status = gateway.start_pull(f"magnitude:{REPO}:ud-q4_k_m")
+    assert status == 200 and started["pull"]["model"] == BIG
+    until(lambda: engine.asked == [("pull", BIG_ID)])
+    assert gateway.start_pull(f"magnitude:https://huggingface.co/{REPO}")[0]["pull"]["model"] == BIG
+    said, status = gateway.start_pull(f"magnitude:{REPO}:Q3_K")
+    assert status == 400 and said["error"].startswith("That size isn't in this repository.")
+    assert gateway.start_pull("magnitude:--force")[1] == 400
+    gateway.cancel_pull(BIG)
+
+
+def test_quitting_ends_a_big_download_and_the_next_start_says_so(gateway, engine, monkeypatch):
+    engine.shown = [coming(3 * GB, 9 * GB)]
+    gateway.start_pull(BIG, "Qwen4")
+    until(lambda: pull(gateway, "running")["completed"])
+    assert gateway.quit_warning().startswith("Qwen4 is still downloading: 33%")
+    gateway.big_pulls.stop()
+    assert engine.thrown_away == [BIG_ID]
+    for sign in pull_records._signs.values():  # the process ends
+        sign.close()
+    monkeypatch.setattr(pull_records, "_signs", {})
+    later = local_models.Downloads(closes="Cagentic")
+    later.recall()
+    (left,) = later.list()
+    assert (left["model"], left["label"], left["state"]) == (BIG, "Qwen4", "error")
+    assert left["interrupted"] and left["error"].startswith("This download didn't finish, because")
 
 
 def test_a_model_magnitude_refuses_goes_to_ollama_if_it_can_run_there(gateway, engine, monkeypatch):
