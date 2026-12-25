@@ -36,14 +36,13 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import hardware, magnitude, model_hub, ollama_support, pull_progress, pull_records
-from .magnitude_client import PREFIX, MagnitudeClient
-from .model_memory import blank_row, seconds_left
-from .ollama_client import OllamaClient, model_key
+from .magnitude_client import NOT_RUNNING, PREFIX, MagnitudeClient
+from .model_memory import ERROR_TTL, blank_row, seconds_left
+from .ollama_client import OllamaClient, OllamaError, OllamaUnreachableError, model_key
 
 _log = logging.getLogger(__name__)
 
 _GB = hardware.GB
-ERROR_TTL = 60.0
 
 
 def is_big(spec: str) -> bool:
@@ -494,103 +493,227 @@ def _blank(model: str) -> dict:
 class Memory:
     """Loading and freeing Magnitude's models, as `model_memory.ModelMemory` does Ollama's.
 
+    A click is answered at once. What it asks for happens on a thread, because every question and
+    every order to Magnitude is a process: a second or more on a busy computer, and until Dec 2026
+    each press on Load or Unload waited for two of them. The rows say how far it is.
+
     *make_room* runs before a load: each engine sizes a model against the memory that is free,
-    and neither can ask the other to move over.
+    and neither can ask the other to move over. It says what that waits for, and hears whether the
+    load is still wanted. *answering* tells whether a reply of ours is being written by a model.
     """
 
     # A list asked for just before the load began still says "installed", or why the last one failed.
     SETTLE = 3.0
+    GONE_WITHIN = 20.0  # seconds a model may take to leave the memory
 
-    def __init__(self, make_room: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        make_room: Callable[[Callable[[str], bool]], None] | None = None,
+        answering: Callable[[str], bool] = lambda spec: False,
+    ) -> None:
         self._make_room = make_room
+        self._answering = answering
         self._lock = threading.Lock()
         self._ops: dict[str, dict] = {}
 
+    def _begin(self, model: str, state: str, work: Callable[[str, dict], None]) -> None:
+        """Put *work* on a thread, to begin once whatever was going on with this model is over: two
+        commands on their way to Magnitude overtake each other, and it does what it hears last."""
+        before = self._ops.get(model)
+        over = threading.Event()
+        op = {"state": state, "since": time.monotonic(), "over": over, "before": before or {}}
+        self._ops[model] = op
+
+        def run() -> None:
+            try:
+                while before is not None and not before["over"].wait(0.1):
+                    op["waits_for"] = before.get("waits_for", "")
+                work(model, op)
+            finally:
+                op["before"] = {}  # or each would hold on to all that came before it
+                over.set()
+
+        threading.Thread(target=run, name=f"cagentic-model-{state}", daemon=True).start()
+
     def load(self, spec: str) -> None:
         model = bare(spec)
+        listed = _states()  # as last heard, for nothing here waits
         with self._lock:
-            op = self._ops.get(model)
-            if op and op["state"] == "loading":
-                return
-            op = {"state": "loading", "error": "", "code": "", "since": time.monotonic()}
-            self._ops[model] = op
-        threading.Thread(
-            target=self._load, args=(model, op), name="cagentic-model-load", daemon=True
-        ).start()
+            op = self._ops.get(model, {})
+            if op.get("state") == "watched":
+                coming = listed.get(model) == "loading"
+                if coming or time.monotonic() - op["since"] < self.SETTLE:
+                    return
+            if op.get("state") != "loading":
+                self._begin(model, "loading", self._load)
 
     def _load(self, model: str, op: dict) -> None:
-        error, code = "", "other"
+        engine, error, code = magnitude.engine, "", "other"
+
+        def hold(reason: str) -> bool:
+            op["waits_for"] = reason
+            return op["state"] == "loading"
+
         try:
             if self._make_room is not None:
-                self._make_room()
-            if not magnitude.engine.ensure():
-                error = "Magnitude, which runs this model, didn't start. Try again in a minute."
-            elif op["state"] == "loading":
-                magnitude.engine.act("load", model)
-        except magnitude.MagnitudeError as exc:
+                self._make_room(hold)
+            if hold("" if magnitude.alive(magnitude.base_url()) else "engine"):
+                if not engine.ensure():
+                    raise OllamaUnreachableError(NOT_RUNNING)
+                if hold(""):
+                    op["asked"] = True
+                    engine.act("load", model)
+        except OllamaError as exc:
             error, code = str(exc), exc.code
         except Exception:
             _log.exception("loading a model failed")
             error = "The model could not be loaded."
         with self._lock:
-            if self._ops.get(model) is not op:
+            if op["state"] != "loading":  # cancelled; `_free` does the rest
                 return
+            op.update(since=time.monotonic(), began=op["since"], waits_for="")
             if error:
-                op.update(state="error", error=error, code=code, since=time.monotonic())
+                op.update(state="error", error=error, code=code)
             else:
                 # From here Magnitude's own list says how far it is, and why if it fails.
-                op.update(state="watched", since=time.monotonic())
+                op["state"] = "watched"
 
     def unload(self, spec: str) -> None:
+        """Free a model, or stop loading it. Never waits: its row says how far that is, and why
+        the model is still there afterwards. A load that is stopped leaves no row at all."""
         model = bare(spec)
+        listed = _states()
         with self._lock:
-            op = self._ops.pop(model, None)
-            if op:
-                op["state"] = "cancelled"  # seen by a load that is still starting the engine
-        if magnitude.alive(magnitude.base_url()):
-            magnitude.engine.act("stop", model)
+            before = self._ops.get(model, {})
+            state = before.get("state")
+            if state in ("unloading", "cancelled"):
+                return
+            coming = state == "loading" or listed.get(model) == "loading"
+            if coming or state == "watched" and listed.get(model) != "loaded":
+                before["state"] = "cancelled"  # seen by a load that hasn't asked Magnitude yet
+                self._begin(model, "cancelled", self._free)
+            else:
+                self._begin(model, "unloading", self._free)
+
+    def _free(self, model: str, op: dict) -> None:
+        wanted, kept = op["state"] == "unloading", False
+        # A load that was called off before Magnitude had heard of it leaves nothing to stop.
+        there = wanted or op["before"].get("asked") or _states().get(model) in _RESIDENT
+        while there and self._ops.get(model) is op:
+            if wanted and self._answering(PREFIX + model):
+                # Freed between two steps of a reply it would be loaded again for the next one.
+                op["waits_for"] = "reply"
+                time.sleep(0.25)
+                continue
+            op["waits_for"] = ""
+            try:
+                if magnitude.alive(magnitude.base_url()):
+                    magnitude.engine.act("stop", model)
+            except magnitude.MagnitudeError as exc:
+                _log.warning("Magnitude didn't free %s: %s", model, exc)
+            # What it lists afterwards counts, not what it answered.
+            there = not self._left(model, op)
+            if there and not self._answering(PREFIX + model):
+                kept = True
+                break
+        with self._lock:
+            if self._ops.get(model) is not op:
+                return
+            if kept and wanted:
+                op.update(state="kept", error=_NOT_FREED, since=time.monotonic())
+            else:
+                del self._ops[model]
+
+    def _left(self, model: str, op: dict) -> bool:
+        """Wait until the model is out of memory; False when it stays."""
+        deadline = time.monotonic() + self.GONE_WITHIN
+        while self._ops.get(model) is op and time.monotonic() < deadline:
+            answer = magnitude.engine.look(10)
+            if not answer.late and answer.error is None:
+                if _states(answer).get(model) not in _RESIDENT:
+                    return True
+            time.sleep(0.25)
+        return self._ops.get(model) is not op
 
     def unload_all(self) -> None:
-        for row in self.rows():
+        for row in self.rows(0 if magnitude.engine.looked else 10):
             if row["state"] in ("loaded", "loading"):
                 self.unload(row["name"])
 
-    def rows(self) -> list[dict]:
-        """Every model in memory or on its way in or out. Never raises."""
-        try:
-            listed = magnitude.engine.rows()
-        except magnitude.MagnitudeError:
-            listed = []
+    def rows(self, patience: float = 60.0) -> list[dict]:
+        """Every model in memory or on its way in or out. Never raises, and waits no longer than
+        *patience* seconds: what Magnitude said last stands in for an answer that takes longer."""
+        listed = magnitude.engine.look(patience).value or []
         rows: dict[str, dict] = {}
         now = time.monotonic()
         with self._lock:
             for m in listed:
-                op = self._ops.get(m["id"])
-                if m["state"] in ("loading", "loaded", "unloading"):
-                    held = m["gpu"] + m["ram"]
-                    size = (m["memory"] or held) if m["state"] == "loaded" else 0
-                    share = m["ram"] / held if held else 0
-                    rows[m["id"]] = {
-                        **_row(m["id"], m["state"]),
-                        "size": size,
-                        "vram": round(size * (1 - share)),
-                        "cpu_percent": round(share * 100),
-                        "context": m["context"],
-                    }
-                    if m["state"] == "loaded" and op and op["state"] == "watched":
-                        del self._ops[m["id"]]
-                elif op and op["state"] == "watched" and now - op["since"] > self.SETTLE:
+                model, op = m["id"], self._ops.get(m["id"]) or {}
+                if m["state"] in _RESIDENT:
+                    if op.get("state") == "watched" and m["state"] == "loaded":
+                        del self._ops[model]
+                    rows[model] = _held(m)
+                elif op.get("state") == "watched" and now - op["since"] > self.SETTLE:
                     if m["error"]:
                         op.update(state="error", error=m["error"], code="other", since=now)
                     else:
-                        del self._ops[m["id"]]
+                        del self._ops[model]
             for model, op in list(self._ops.items()):
-                if op["state"] == "error" and now - op["since"] > ERROR_TTL:
+                state, inside = op["state"], model in rows
+                if state in ("error", "kept") and now - op["since"] > ERROR_TTL:
                     del self._ops[model]
-                elif model not in rows:
-                    state = "error" if op["state"] == "error" else "loading"
-                    rows[model] = _row(model, state, op["error"], op["code"])
+                elif state == "cancelled":
+                    rows.pop(model, None)
+                elif state == "kept":
+                    if inside:
+                        rows[model]["error"], rows[model]["code"] = op["error"], "other"
+                    else:
+                        del self._ops[model]
+                elif state == "error" and inside:
+                    del self._ops[model]  # it came in after all
+                else:
+                    watched = state == "watched"
+                    row = rows.setdefault(model, blank_row(PREFIX + model))
+                    row.update(
+                        state="loading" if watched else state,
+                        since=round(now - op["began" if watched else "since"]),
+                        waits_for=op.get("waits_for", ""),
+                        file_size=_size(model),
+                        error=op.get("error", ""),
+                        code=op.get("code", ""),
+                    )
         return list(rows.values())
+
+
+_RESIDENT = ("loading", "loaded", "unloading")
+_NOT_FREED = "Magnitude didn't free this model. Try again, or restart Cagentic."
+
+
+def _states(answer: Any = None) -> dict[str, str]:
+    """What Magnitude said last about each model, without waiting for it to say it again."""
+    answer = answer or magnitude.engine.look(0)
+    return {m["id"]: m["state"] for m in answer.value or []}
+
+
+def _size(model: str) -> int:
+    """Its size on disk, for "Loading … (35 GB)", also while Magnitude isn't running."""
+    return next((m["size"] for m in magnitude.engine.known_models() if m["id"] == model), 0)
+
+
+def _held(m: dict) -> dict:
+    """The row of a model that Magnitude has in memory, or on its way there."""
+    held = m["gpu"] + m["ram"]
+    size = (m["memory"] or held) if m["state"] == "loaded" else 0
+    share = m["ram"] / held if held else 0
+    return {
+        **blank_row(PREFIX + m["id"]),
+        "state": m["state"],
+        "size": size,
+        "vram": round(size * (1 - share)),
+        "cpu_percent": round(share * 100),
+        "context": m["context"],
+        "file_size": m["size"] if m["state"] == "loading" else 0,
+    }
 
 
 def in_memory(client: Any, model: str) -> bool:
@@ -615,7 +738,3 @@ def for_one_request(client: Any) -> Any:
     """*client* for a request that isn't part of a reply (a chat's name, a summary): with "Unload
     right away" its model goes as soon as that is answered."""
     return client.for_one_request() if isinstance(client, OllamaClient) else client
-
-
-def _row(model: str, state: str, error: str = "", code: str = "") -> dict:
-    return {**blank_row(PREFIX + model), "state": state, "error": error, "code": code}

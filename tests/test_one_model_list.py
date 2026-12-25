@@ -727,7 +727,122 @@ def test_load_and_unload_are_the_same_buttons(gateway, engine, monkeypatch):
     (loaded,) = gateway.memory_status()["models"]
     assert (loaded["size"], loaded["cpu_percent"]) == (20 * GB, 25)
     assert gateway.unload_model("", everything=True)[1] == 200
-    assert engine.asked[-1] == ("stop", BIG_ID)
+    until(lambda: engine.asked[-1] == ("stop", BIG_ID))
+
+
+class Slow:
+    """Magnitude's memory where each command takes its time, as each is a process."""
+
+    def __init__(self, engine, monkeypatch, state="installed", takes=0.3):
+        self.engine, self.takes = engine, takes
+        self.goes = True  # does what it is told
+        self.set(state)
+        monkeypatch.setattr(engine, "act", self.act)
+
+    def set(self, state):
+        self.engine.shown = [row(state=state, memory=20 * GB)]
+
+    def act(self, action, model):
+        self.engine.asked.append((action, model))
+        time.sleep(self.takes)
+        if self.goes:
+            self.set({"load": "loading", "stop": "installed"}[action])
+
+
+def _big_row(gateway):
+    return next((m for m in gateway.memory_status()["models"] if m["name"] == BIG), None)
+
+
+def test_a_click_on_load_or_unload_is_answered_at_once(gateway, engine, monkeypatch):
+    # Each waited for a process or two of Magnitude's: 4 s for "Unload" on a busy computer.
+    slow = Slow(engine, monkeypatch, takes=1.0)
+    monkeypatch.setattr(engine, "known_models", lambda: [row()])
+    began = time.monotonic()
+    (told,) = gateway.load_model(BIG)[0]["models"]
+    assert (told["state"], told["file_size"], told["since"]) == ("loading", 35 * GB, 0)
+    until(lambda: engine.shown[0]["state"] == "loading")
+    slow.set("loaded")
+    until(lambda: _big_row(gateway)["state"] == "loaded")
+    clicked = time.monotonic()
+    status, code = gateway.unload_model(BIG)
+    assert code == 200 and time.monotonic() - clicked < 0.5 and clicked - began > 0.9
+    assert [(m["state"], m["size"]) for m in status["models"]] == [("unloading", 20 * GB)]
+    until(lambda: _big_row(gateway) is None)
+    assert engine.asked == [("load", BIG_ID), ("stop", BIG_ID)]
+
+
+def test_a_load_says_when_it_starts_magnitude_first(gateway, engine, monkeypatch):
+    engine.alive, up = False, threading.Event()
+    monkeypatch.setattr(
+        engine, "ensure", lambda: up.wait(5) and setattr(engine, "alive", 1) is None
+    )
+    gateway.load_model(BIG)
+    until(lambda: _big_row(gateway)["waits_for"] == "engine")
+    up.set()
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    assert _big_row(gateway)["waits_for"] == ""
+
+
+def test_a_load_that_is_called_off_stops_and_leaves_no_row(gateway, engine, monkeypatch):
+    # The row came back as "loading" until Magnitude had heard of it, and a message that waits
+    # for the model takes a row that is gone for "cancelled in the menu".
+    slow = Slow(engine, monkeypatch)
+    gateway.load_model(BIG)
+    until(lambda: engine.shown[0]["state"] == "loading")
+    assert gateway.unload_model(BIG)[0]["models"] == []
+    seen = []
+    until(lambda: seen.append(_big_row(gateway)) or engine.shown[0]["state"] == "installed")
+    assert seen and not any(seen)
+    slow.goes = False
+    time.sleep(0.4)
+    assert engine.asked == [("load", BIG_ID), ("stop", BIG_ID)]
+
+
+def test_a_load_called_off_before_magnitude_heard_of_it_never_begins(gateway, engine, monkeypatch):
+    engine.shown, engine.alive, up = [row()], False, threading.Event()
+    monkeypatch.setattr(engine, "ensure", lambda: up.wait(5))
+    gateway.load_model(BIG)
+    until(lambda: _big_row(gateway)["waits_for"] == "engine")
+    assert gateway.unload_model(BIG)[0]["models"] == []
+    up.set()
+    until(lambda: not gateway.big_memory._ops)
+    assert engine.asked == []
+
+
+def test_the_last_click_counts_however_quick_they_come(gateway, engine, monkeypatch):
+    # The commands overtook each other: "stop" for the first load ended the second one.
+    Slow(engine, monkeypatch)
+    for click in (gateway.load_model, gateway.unload_model, gateway.load_model):
+        click(BIG)
+        time.sleep(0.05)
+    until(lambda: not gateway.big_memory._ops[BIG_ID]["before"])
+    assert _big_row(gateway)["state"] == "loading" == engine.shown[0]["state"]
+    assert engine.asked[-1] == ("load", BIG_ID)
+    gateway.unload_model(BIG)
+    gateway.load_model(BIG)
+    gateway.unload_model(BIG)
+    until(lambda: engine.shown[0]["state"] == "installed" and not gateway.big_memory._ops)
+    assert _big_row(gateway) is None
+
+
+def test_unload_waits_for_the_reply_that_is_being_written(gateway, engine, monkeypatch):
+    # It cut the answer off in the middle.
+    Slow(engine, monkeypatch, "loaded", takes=0)
+    assert "error" not in gateway.set_model(BIG)
+    gateway._begin_reply(lambda *a: None)
+    gateway.unload_model(BIG)
+    until(lambda: _big_row(gateway)["waits_for"] == "reply")
+    assert _big_row(gateway)["state"] == "unloading" and engine.asked == []
+    gateway._end_reply()
+    until(lambda: _big_row(gateway) is None)
+
+
+def test_a_model_that_magnitude_does_not_free_says_so(gateway, engine, monkeypatch):
+    monkeypatch.setattr(local_models.Memory, "GONE_WITHIN", 0.05)
+    Slow(engine, monkeypatch, "loaded", takes=0).goes = False
+    gateway.unload_model(BIG)
+    kept = until(lambda: (_big_row(gateway) or {}).get("error") and _big_row(gateway))
+    assert kept["state"] == "loaded" and kept["error"].startswith("Magnitude didn't free")
 
 
 def test_a_load_that_fails_says_why_on_its_row(gateway, engine, monkeypatch):
@@ -738,6 +853,10 @@ def test_a_load_that_fails_says_why_on_its_row(gateway, engine, monkeypatch):
         lambda: next((m for m in gateway.memory_status()["models"] if m["state"] == "error"), None)
     )
     assert failed["error"] == "Not enough memory."
+    # A load of 35 GB fails after minutes, when nobody looks any more.
+    op = gateway.big_memory._ops[BIG_ID]
+    op["since"] -= 20 * 60
+    assert _big_row(gateway)["state"] == "error"
 
 
 @pytest.fixture()
