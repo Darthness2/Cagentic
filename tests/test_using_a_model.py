@@ -477,5 +477,28 @@ def test_escape_in_a_menu_closes_the_menu_and_not_the_reply() -> None:
 def test_the_first_screen_is_for_everybody_and_helps_without_a_model() -> None:
     quick = JS[JS.index("const QUICK=[") : JS.index("function showEmpty()")]
     assert "codebase" not in quick.split("const QUICK=[")[1]
-    assert "Get a model for this computer" in quick and "Use ChatGPT or Claude" in quick
-    assert "Choose a model first" in JS
+    # tests/e2e/test_models_dialog.py downloads the first model from here in a real browser.
+    assert "See other models" in quick and "Use ChatGPT or Claude" in quick
+    assert "Choose a model first" in JS and "Write your first message" in JS
+
+
+@needs_node
+def test_a_download_says_how_far_how_fast_and_how_long() -> None:
+    """It said "41%" and nothing else for half an hour."""
+
+    def says(**row) -> str:
+        so_far = {"status": "Downloading…", "completed": 7_800_000_000, "total": 22_800_000_000}
+        call = f"mbProgress({json.dumps({**so_far, **row})})"
+        return page(call, "fmtSize", "mbLeft", "mbProgress")
+
+    assert says() == "7.8 of 22.8 GB"
+    assert says(rate=90_000_000, eta=167) == "7.8 of 22.8 GB · 90 MB/s · about 3 min left"
+    assert says(rate=2_500_000, eta=6000) == "7.8 of 22.8 GB · 3 MB/s · about 1 h 40 min left"
+    assert says(rate=90_000_000, eta=12) == "7.8 of 22.8 GB · 90 MB/s · less than a minute left"
+    assert says(completed=560_000_000) == "560 MB of 22.8 GB"
+    # No connection for a while: a speed and a time from before would be guesses.
+    assert (
+        says(stalled=True, rate=90_000_000, eta=167)
+        == "7.8 of 22.8 GB · waiting for the connection"
+    )
+    assert says(status="Finishing up…") == "Finishing up…"

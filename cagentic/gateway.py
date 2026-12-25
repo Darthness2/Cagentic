@@ -1948,7 +1948,7 @@ class Gateway:
         # Current model shown with provider prefix if cloud.
         current = self._model_spec
         models = list(dict.fromkeys(models))
-        if current not in models:
+        if current and current not in models:
             models.insert(0, current)
         raw_gw_cfg = self.config.get("gateway")
         gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}

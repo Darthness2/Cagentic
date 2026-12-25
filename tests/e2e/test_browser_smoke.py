@@ -560,10 +560,12 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
     pg.click("#modelsModal [id$=Close]")
     pg.fill("#input", "hello")
     pg.keyboard.press("Enter")
-    # Sending without a model opens the model menu, and the message waits in the box.
-    pg.wait_for_selector("#modelMenu:not(.hidden) >> text=No models yet")
+    # Sending without a model leads to the one suggested above, and the message stays in the box.
+    pg.wait_for_selector("#firstModel [data-pull]:focus")
     assert pg.input_value("#input") == "hello"
     _shot(pg, "no-model")
+    pg.click("#modelSwitch")
+    pg.wait_for_selector("#modelMenu:not(.hidden) >> text=No models yet")
     assert errors == []
 
 

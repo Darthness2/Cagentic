@@ -1727,9 +1727,11 @@ const QUICK=[
   {icon:'i-search',title:'Look something up',sub:'Search the web and compare what it says',run:()=>startWith('Look up ')},
   {icon:'i-edit',title:'Write something',sub:'An email, a post, a plan, a first draft',run:()=>startWith('Help me write ')},
 ];
-// Without a model there is nobody to talk to, so the first screen is about getting one.
+// Without a model there is nobody to talk to, so the first screen is about getting one. The model
+// that suits this computer is one click away right on it (#firstModel, above the message box), and
+// these are the other ways.
 const NO_MODEL=[
-  {icon:'i-cube',title:'Get a model for this computer',sub:'Free and private. See which ones run well here',run:()=>openModels('recommended')},
+  {icon:'i-cube',title:'See other models',sub:'From the Ollama library and Hugging Face',run:()=>openModels('recommended')},
   {icon:'i-plus',title:'Use ChatGPT or Claude',sub:'With your own OpenAI or Anthropic key',run:()=>openSettings('models',{focus:'#stProviders'})},
 ];
 let _fileQuestion=false;
@@ -1739,25 +1741,78 @@ function showEmpty() {
   setEmptyMode(true);
   const wrap=document.createElement('div'); wrap.className='j-empty';
   const who=(state.userName||'').trim().split(/\s+/)[0], none=!state.settings.model;
+  $('#app').classList.toggle('no-model',none);
   wrap.innerHTML=none
-    ?'<h1 class="j-empty-title">Choose a model to start</h1><p class="j-empty-sub">A model is what answers you. It can run on this computer or in the cloud.</p>'
+    ?'<h1 class="j-empty-title"></h1><p class="j-empty-sub"></p><div id="firstModel" class="first-model"></div>'
     :'<h1 class="j-empty-title">What should we work on'+(who?', '+esc(who):'')+'?</h1>'+
       '<p class="j-empty-sub">Ask anything, or start with one of these.</p>';
   log.appendChild(wrap);
-  syncModelNeed();
-  const promptList=$('#starterPromptList');
-  if(!promptList) return;
-  const have=(state.settings.models||[]).length, cards=none
-    ?[...(have?[{icon:'i-check',title:'Pick one you already have',sub:have===1?'1 model is ready':have+' models are ready',run:()=>toggleModelMenuSoon()}]:[]),...NO_MODEL]:QUICK;
+  syncModelNeed(); drawFirstModel();
   $('#starterPromptsTitle').hidden=none;
-  promptList.innerHTML=cards.map((q,i)=>`<button class="qcard" type="button" style="--i:${i}">`+
+  if(!none) drawCards(QUICK);
+}
+let _cards='';
+function drawCards(cards){
+  const list=$('#starterPromptList'), html=cards.map((q,i)=>`<button class="qcard" type="button" style="--i:${i}">`+
       `<svg class="ico qcard-icon" aria-hidden="true"><use href="#${q.icon}"/></svg>`+
       `<span class="qcard-text"><span class="qcard-title">${esc(q.title)}</span>`+
       `<span class="qcard-sub">${esc(q.sub)}</span></span></button>`).join('');
-  promptList.querySelectorAll('.qcard').forEach((c,i)=>{ c.onclick=()=>cards[i].run(); });
+  if(html===_cards&&list.childElementCount) return; // redrawn, it would drop the focus on one of them
+  list.innerHTML=_cards=html;
+  list.querySelectorAll('.qcard').forEach((c,i)=>{ c.onclick=()=>cards[i].run(); });
 }
-// "Ask Cagentic…" with nobody there to ask.
-function syncModelNeed(){ input.placeholder=state.settings.model?'Ask Cagentic\u2026':'Choose a model first'; }
+function waysToAModel(){
+  const have=(state.settings.models||[]).length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
+  // The best one for a strong computer is a download of an hour on a slow line.
+  const pull=firstPull(), quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||pull.state==='error'&&mbKey(pull.model)!==mbKey(small.model));
+  return [
+    ...(have?[{icon:'i-check',title:'Pick one you already have',sub:have===1?'1 model is ready':have+' models are ready',run:()=>toggleModelMenuSoon()}]:[]),
+    ...(quick?[{icon:'i-arrow-down',title:'Start with a smaller one',sub:modelTitle(small.model)+', about '+fmtSize(small.size)+'. Quicker to download and to answer',run:()=>getFirst(small.model)}]:[]),
+    ...NO_MODEL];
+}
+// The next thing to do is to write, so the message box gets the focus and not the Cancel button.
+async function getFirst(model){ await mbStartPull(model,modelTitle(model)); if(!_visibleDialog()) input.focus(); }
+// The way to a first model, on the first screen itself: what to download, how far it is, and what
+// went wrong if it did. It led to a window with four tabs, and the wait was spent looking at it.
+function drawFirstModel(){
+  const box=$('#firstModel'); if(!box) return;
+  const pull=firstPull(), going=pull&&pull.state!=='error'&&!pull.warning, name=pull?modelTitle(pull.model):'';
+  const say=(el,text)=>{ if(el.textContent!==text) el.textContent=text; };
+  say(box.parentElement.querySelector('.j-empty-title'),going?'Your model is on its way':'Choose a model to start');
+  say(box.parentElement.querySelector('.j-empty-sub'),going?'Write your first message now if you like. It is sent when '+name+' is ready.'
+    :'A model is what answers you. It can run on this computer or in the cloud.');
+  drawCards(waysToAModel());
+  if(pull){ mbDraw(box,mbDownloadRow(pull)); mbBindDownloads(box); return; }
+  // Models to choose from make a download the second-best idea; the list below leads with them.
+  if((state.settings.models||[]).some(m=>!isCloudModel(m))){ box.innerHTML=''; return; }
+  if(ollamaOff()){
+    box.innerHTML='<div class="first-card"><div class="first-text"><strong>Ollama isn’t running</strong><span class="mb-line">It downloads and runs the models on this computer.</span></div>'+
+      '<button class="mb-btn primary" type="button" data-ollama-start>Start Ollama</button></div>';
+    return;
+  }
+  const pick=mb.rec&&(mb.rec.picks||[])[0];
+  if(pick){
+    mbDraw(box,'<div class="first-card" data-row="'+esc(pick.model)+'"><div class="first-text"><span class="mb-eyebrow">'+((mb.rec.hardware||{}).known?'Recommended for this computer':'Runs on almost any computer')+'</span>'+
+      '<strong title="'+esc(pick.model)+'">'+esc(modelTitle(pick.model))+'</strong><span class="mb-line">'+mbLine([pick.size?'About '+fmtSize(pick.size):'','Free','Stays on this computer'])+'</span></div>'+
+      mbActionButton(pick.model,{primary:true,fit:pick.fit})+'</div>');
+    mbBindActions(box);
+    const get=box.querySelector('[data-pull]'); if(get&&pick.fit!=='no') get.onclick=()=>getFirst(pick.model);
+    return;
+  }
+  if(mb.rec||mb.recError){ box.innerHTML=''; return; } // nothing to suggest: the ways below remain
+  box.innerHTML='<div class="first-card" aria-hidden="true"><div class="mb-skel-lines"><i></i><i></i></div></div>';
+  mbFetchRecommended().catch(()=>{}).then(drawFirstModel);
+}
+function firstPull(){ return mb.pulls.find(p=>p.state==='running')||mb.pulls.find(p=>p.state==='error'||p.warning||mb.settling.has(mbKey(p.model))); }
+// "Ask Cagentic\u2026" with nobody there to ask.
+function syncModelNeed(){
+  input.placeholder=state.settings.model?'Ask Cagentic\u2026':mb.pulls.some(p=>p.state==='running')?'Write your first message\u2026':'Choose a model first';
+}
+// What was written before there was a model goes out now that there is one.
+function sendWaiting(){
+  if(!state.settings.model||state.busy||!_queue.length) return;
+  const q=unqueue(false); if(q) send(q.message,q.presentation);
+}
 
 // ---- RENDERING --------------------------------------------------------------
 let _userMsgIdx=0;
@@ -3373,9 +3428,9 @@ function fmtSize(n){
 function setModelBadge(m){
   const n=$('#msName'); if(!n) return;
   n.textContent=m?modelTitle(m):'Choose a model'; paintModelState();
+  syncModelNeed();
   // Having a model or not changes what the first screen is for.
-  const had=input.placeholder!=='Choose a model first'; syncModelNeed();
-  if(had!==!!m&&log.querySelector('.j-empty')) showEmpty();
+  if(log.querySelector('.j-empty')&&$('#app').classList.contains('no-model')===!!state.settings.model) showEmpty();
 }
 // Which model answers is the gateway's to say: an opened chat brings its own along, another window
 // or /model changes it, a deleted one is replaced. Every answer that names it ends here, so the
@@ -3384,6 +3439,7 @@ function setModelBadge(m){
 function adoptModel(spec,since=mm.changes){
   if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
   if(spec!==state.settings.model){ mm.changes++; refreshContextMeter(); }
+  if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
   state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
   setModelBadge(spec); refreshModelMenu();
   const got=mbPull(spec); if(got&&got.state==='done'&&!got.warning) mbDismiss(got.model);
@@ -4355,7 +4411,9 @@ function renderQueue(){
   const box=$('#queueBox'); if(!box) return;
   box.classList.toggle('hidden',!_queue.length);
   if(!_queue.length){ $('#queueList').innerHTML=''; return; }
-  $('#queueHead').textContent=state.busy?'Sent when this reply is done':'Sent after your next message';
+  const first=!state.settings.model&&firstPull();
+  $('#queueHead').textContent=state.busy?'Sent when this reply is done':first&&first.state==='running'?'Sent when '+modelTitle(first.model)+' is ready'
+    :state.settings.model?'Sent after your next message':'Sent when you have a model';
   $('#queueList').innerHTML=_queue.map((q,i)=>{
     const files=(q.presentation.attachments||[]).map(a=>a.name), text=q.presentation.displayText||files.join(', ');
     return '<li class="queue-row"><span class="queue-text" title="'+esc(text)+'">'+esc(text)+'</span>'+
@@ -4374,7 +4432,7 @@ function queueMessage(){
   if(input.value.trim().startsWith('/')) return false;
   const q=fromComposer(); if(!q) return false;
   _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null; renderQueue(); syncHint();
-  const status=$('#responseStatus'); if(status) status.textContent='Message queued. It will be sent when this reply finishes.';
+  const status=$('#responseStatus'); if(status) status.textContent='Message queued. '+$('#queueHead').textContent+'.';
   return true;
 }
 // The next message to send or, after a stop or a failure (`restore`), the first one back in the box.
@@ -4426,7 +4484,12 @@ function submit(){
     }
     return;
   }
-  if(!state.settings.model&&!input.value.trim().startsWith('/')){ toggleModelMenuSoon(); return; }
+  if(!state.settings.model&&!input.value.trim().startsWith('/')){
+    // One is on its way: the message waits for it. Otherwise, the way to one.
+    if(mb.pulls.some(p=>p.state==='running')){ queueMessage(); return; }
+    const get=$('#firstModel button'); if(get) get.focus(); else toggleModelMenuSoon();
+    return;
+  }
   const q=fromComposer(); if(q) send(q.message,q.presentation);
 }
 input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); warmModel(); });
@@ -4539,6 +4602,7 @@ document.addEventListener('keydown',e=>{
     // Whatever is open on top closes first. Stop used to win outright, so Esc in
     // Settings during a reply threw the reply away and left the dialog open.
     if(!$('#confirmModal').classList.contains('hidden')){ closeDialog('#confirmModal'); _confirmCb=null; }
+    else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
     else if(!$('#newProjectModal').classList.contains('hidden')) closeNewProjectModal();
     else if(!$('#renameModal').classList.contains('hidden')) closeRename();
     else if(!$('#projectModal').classList.contains('hidden')) closeProjectPicker();
@@ -4546,7 +4610,6 @@ document.addEventListener('keydown',e=>{
     else if(!$('#paletteModal').classList.contains('hidden')) closePalette();
     else if(!$('#settingsModal').classList.contains('hidden')) closeSettings();
     else if(!$('#modelsModal').classList.contains('hidden')) mbEsc();
-    else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
     else if(!$('#headerMenu').classList.contains('hidden')) closeHeaderMenu(true);
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
@@ -5516,22 +5579,23 @@ function mbFit(fit,note){
   const is=FIT[fit];
   return is?'<span class="mb-fit mb-fit-'+fit+'" title="'+esc(note||is[1])+'"><i aria-hidden="true"></i>'+is[0]+'</span>':'';
 }
+async function mbFetchRecommended(){
+  try{ mb.rec=await api('/api/models/recommended'); mb.recError=false; }
+  catch(e){ mb.recError=true; throw e; }
+}
 async function mbLoadRecommended(){
   const seq=++mb.seq;
   $('#mbList').innerHTML='';
   if(!mb.rec) $('#mbDetail').innerHTML='<div class="mb-rec-page">'+mbSkeleton(4)+'</div>';
   else mbRenderRecommended();
-  try{
-    const r=await api('/api/models/recommended');
-    if(seq!==mb.seq) return;
-    mb.rec=r;
-  }catch(e){
+  try{ await mbFetchRecommended(); }
+  catch(e){
     // Suggestions from a moment ago are still good. With none, an empty page read as a fact about
     // this computer ("its memory couldn’t be read").
     if(seq===mb.seq&&!mb.rec) mbFail($('#mbDetail'),'Suggestions couldn’t be loaded',mbWhy(e),mbLoadRecommended);
     return;
   }
-  mbRenderRecommended();
+  if(seq===mb.seq) mbRenderRecommended();
 }
 function mbRenderRecommended(){
   const box=$('#mbDetail'), r=mb.rec; if(!r||mb.tab!=='recommended') return;
@@ -6087,6 +6151,7 @@ async function mbEnded(p){
   await mbRefreshInstalled(); await mbRefreshSettings();
   mb.settling.delete(mbKey(p.model)); mbRenderDownloads(); mbRerender();
   if(p.warning){ if(!mbIsOpen()) toast(name+' is downloaded, but can’t run here.',true,look); return; }
+  if(!state.settings.model) await takeModel(mbOwnName(p.model)); // nobody else to answer
   if(mbKey(state.settings.model)===mbKey(p.model)) mbToast(name+' is ready.');
   else if(!mbIsOpen()) toast(name+' is ready.',false,{label:'Use it',run:()=>takeModel(mbOwnName(p.model))});
 }
@@ -6108,7 +6173,7 @@ function mbUpdateProgress(){
   for(const p of mb.pulls){
     if(p.state!=='running') continue;
     const pct=mbPercent(p), text=mbProgress(p);
-    document.querySelectorAll('#modelsModal [data-model]').forEach(el=>{
+    document.querySelectorAll('#modelsModal [data-model],#firstModel [data-model]').forEach(el=>{
       if(mbKey(el.dataset.model)!==mbKey(p.model)) return;
       const bar=el.querySelector('i'); if(bar) bar.style.width=pct+'%';
       el.setAttribute('aria-valuenow',pct);
@@ -6135,20 +6200,26 @@ function mbRenderDownloads(){
   const box=$('#mbDownloads'); if(!box) return;
   mbPaintPulls();
   box.classList.toggle('hidden',!mb.pulls.length);
-  mbDraw(box,mb.pulls.map(p=>{
-    const running=p.state==='running', name=modelTitle(p.model), of='="'+esc(p.model)+'" aria-label="';
-    const button=(act,text,cls='')=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(text+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
-    // Downloaded, but Ollama can't start it (a model newer than its llama.cpp): say why and offer
-    // Delete, rather than a button whose first reply would fail.
-    const action=running?button('cancel','Cancel',' quiet'):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
-      :p.blocked?button('pull','Download anyway'):p.can_retry===false?'':button('pull','Try again');
-    return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
-      '<span class="mb-dl-meta">'+esc(running?mbProgress(p):p.state==='error'?(p.error||p.status):(p.warning||p.status))+'</span>'+
-      '<span class="mb-dl-actions">'+action+(running?'':'<button class="icon-btn mb-dl-x" type="button" data-dismiss'+of+'Dismiss '+esc(name)+'" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>')+'</span></div>'+
-      (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+mbPercent(p)+'" aria-label="'+esc(name)+'"><i style="width:'+mbPercent(p)+'%"></i></div>':'')+
-      // The exact words, for searching or a bug report; the sentence above is for reading.
-      (p.state==='error'&&p.detail?'<details class="mb-dl-raw"><summary>Technical details</summary><code>'+esc(p.detail)+'</code></details>':'')+'</div>';
-  }).join(''));
+  mbDraw(box,mb.pulls.map(mbDownloadRow).join(''));
+  mbBindDownloads(box);
+  // The first screen follows the same download, and so does what the message box says.
+  drawFirstModel(); if(!state.settings?.model){ syncModelNeed(); renderQueue(); }
+}
+function mbDownloadRow(p){
+  const running=p.state==='running', name=modelTitle(p.model), of='="'+esc(p.model)+'" aria-label="';
+  const button=(act,text,cls='')=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(text+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
+  // Downloaded, but Ollama can't start it (a model newer than its llama.cpp): say why and offer
+  // Delete, rather than a button whose first reply would fail.
+  const action=running?button('cancel','Cancel',' quiet'):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
+    :p.blocked?button('pull','Download anyway'):p.can_retry===false?'':button('pull','Try again');
+  return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
+    '<span class="mb-dl-meta">'+esc(running?mbProgress(p):p.state==='error'?(p.error||p.status):(p.warning||p.status))+'</span>'+
+    '<span class="mb-dl-actions">'+action+(running?'':'<button class="icon-btn mb-dl-x" type="button" data-dismiss'+of+'Dismiss '+esc(name)+'" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>')+'</span></div>'+
+    (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+mbPercent(p)+'" aria-label="'+esc(name)+'"><i style="width:'+mbPercent(p)+'%"></i></div>':'')+
+    // The exact words, for searching or a bug report; the sentence above is for reading.
+    (p.state==='error'&&p.detail?'<details class="mb-dl-raw"><summary>Technical details</summary><code>'+esc(p.detail)+'</code></details>':'')+'</div>';
+}
+function mbBindDownloads(box){
   box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>mbCancel(b.dataset.cancel));
   box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=()=>mbDismiss(b.dataset.dismiss));
   mbBindActions(box);

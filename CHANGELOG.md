@@ -27,6 +27,14 @@ publishes a release.
   there is a button to start it, and a name you don't have leads to its download.
 - Ctrl+Shift+M (Cmd on a Mac), "Switch model" in the Ctrl+K window and `/model` open the menu.
 
+### Without a model yet
+
+- **The first screen gets you a model.** It shows the one that suits this computer with a Download
+  button, a smaller one to start with if that is a big download, and how far it is. It used to lead
+  to a window with four tabs.
+- **Write your first message while the model downloads.** It waits and is sent when the model is
+  ready, and the model is chosen by itself.
+
 ### Finding and downloading models
 
 - **The Models window is rebuilt around one question: what should I download?** An opened model

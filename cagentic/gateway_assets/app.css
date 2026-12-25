@@ -2119,7 +2119,7 @@ body {
 .modal-head { min-height: 58px; padding: var(--s-3) var(--s-5); }
 .modal-body { padding: var(--s-5); gap: var(--s-4); }
 .modal-foot { padding: var(--s-3) var(--s-5); }
-.panel-hdr, .modal-title { color: var(--text); font-size: var(--fs-lg); font-weight: 650; }
+.panel-hdr, .modal-title { color: var(--text); font-size: var(--fs-lg); font-weight: 650; text-wrap: balance; }
 .field-label { color: var(--text-2); font-size: var(--fs-sm); }
 .field select, .field input[type=text], .field input[type=number], #setSysPrompt {
   min-height: 42px; padding: var(--s-2) var(--s-3); font-size: var(--fs-sm); font-family: var(--ui);
@@ -2251,6 +2251,7 @@ body {
 #app.empty-chat .hud-header { position: sticky; top: 0; flex: none; }
 #app.empty-chat .main-area {
   flex: 0 0 auto; min-height: 0; margin-top: auto; overflow: visible;
+  overflow-x: clip; /* the grid behind the greeting is wider, and the screen could be pushed sideways */
 }
 #app.empty-chat .chat-stage,
 #app.empty-chat .center-stack {
@@ -2408,8 +2409,8 @@ body {
 
 /* ===== Professional interaction polish ==================================== */
 .header-actions { position: relative; }
-/* Every item in it acts on the chat, and there is none yet. */
-#app.empty-chat .header-actions { visibility: hidden; }
+/* Every item in it acts on the chat, and there is none yet. A new chat is what this already is. */
+#app.empty-chat :is(.header-actions, #newMissionBtn) { visibility: hidden; }
 .workspace-content .hud-window { max-width: none; }
 .header-menu {
   position: absolute; z-index: 420; top: calc(100% + var(--s-1)); right: 0;
@@ -3689,3 +3690,27 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 #sessionList .empty-hint { padding-left: var(--s-2); }
 .gateway-status { padding-inline: var(--s-2); }
 .gateway-version { order: -1; margin-left: 0; }
+
+/* ===== Without a model =====
+   The first screen is then about getting one: a card with the model that suits this computer, on the
+   same edges as the message box under it, and the same card while it downloads. */
+#app.no-model.empty-chat .j-empty { max-width: calc(var(--content-w) + 2 * var(--s-5)); }
+#app.no-model.empty-chat .j-empty-sub { max-width: 72ch; text-wrap: balance; }
+.first-model { margin-top: var(--s-5); text-align: left; }
+.first-model:empty { display: none; }
+.first-card, .first-model .mb-dl { padding: var(--s-3) var(--s-3) var(--s-3) var(--s-4); border: 1px solid var(--border-h); border-radius: var(--r-card); background: var(--bg); }
+.first-card { display: flex; align-items: center; gap: var(--s-4); min-height: 88px; }
+.first-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.first-text strong { font: 600 16px/1.35 var(--ui); color: var(--text); overflow-wrap: anywhere; }
+.first-card > .mb-btn { flex: none; }
+.first-model .mb-dl { min-height: 88px; }
+.first-model .mb-dl-top { flex-wrap: wrap; row-gap: 0; }
+.first-model .mb-dl-name { flex: 1; font-size: 16px; font-weight: 600; }
+.first-model .mb-dl-meta { order: 1; flex: 1 0 100%; }
+.first-model .mb-bar { margin: var(--s-2) var(--s-1) var(--s-1) 0; }
+/* These are the ways to a model, not suggestions, so the switch for those doesn't hide them. */
+:root[data-starters="off"] #app.no-model .starter-prompts:not(.hidden) { display: block !important; }
+@media (max-width: 600px) {
+  #app.no-model.empty-chat .j-empty { max-width: none; padding-inline: var(--s-2); }
+  .first-card { flex-wrap: wrap; }
+}
