@@ -7,7 +7,7 @@ just inlined here.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
@@ -231,7 +231,8 @@ class _RenderState:
     streamed_any: bool = False
     streamed_visible: bool = False
     md: ui.StreamMarkdown | None = None
-    pending_tool_call: tuple[str, str, tuple[str, str]] | None = None
+    # By call id: reads that run side by side are all announced before the first result.
+    pending_tool_calls: dict[str, tuple[str, str, tuple[str, str]]] = field(default_factory=dict)
     run: _ToolRun | None = None
     failed: bool = False
     completed: bool = False
@@ -392,7 +393,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
         # The line isn't printed yet — defer until the result arrives so we
         # know if it should be suppressed (CACHED), collapsed into a run,
         # or painted red on failure.
-        rs.pending_tool_call = (
+        rs.pending_tool_calls[d.get("id", "")] = (
             d["name"],
             d["summary"],
             (d.get("label") or "", d.get("label_plural") or ""),
@@ -402,15 +403,14 @@ def render_event(event: Message, rs: _RenderState) -> None:
         result = d.get("result") or ""
         first_line = d.get("first_line") or ""
         ok = bool(d.get("ok", True))
+        pending = rs.pending_tool_calls.pop(d.get("id", ""), None)
         if first_line.startswith("[CACHED"):
-            rs.pending_tool_call = None
             return
 
         summary = ""
         labels = (d.get("label") or "", d.get("label_plural") or "")
-        if rs.pending_tool_call is not None:
-            _, summary, pending_labels = rs.pending_tool_call
-            rs.pending_tool_call = None
+        if pending is not None:
+            _, summary, pending_labels = pending
             # The result carries the labels too, but the call event is where
             # they were first seen; prefer it so both halves agree.
             labels = pending_labels or labels
@@ -471,9 +471,9 @@ def render_event(event: Message, rs: _RenderState) -> None:
                 "this chat got long, so the model now works from a summary of the older messages"
             )
     elif k == "tool_denied":
-        if rs.pending_tool_call is not None:
-            pname, psummary, plabels = rs.pending_tool_call
-            rs.pending_tool_call = None
+        pending = rs.pending_tool_calls.pop(d.get("id", ""), None)
+        if pending is not None:
+            pname, psummary, plabels = pending
             _print_tool_line(pname, _short_path(psummary), "", ok=False, count=1, labels=plabels)
         ui.warn(f"permission denied: {d['name']} ({d['reason']})")
         rs.run = None

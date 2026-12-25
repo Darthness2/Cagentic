@@ -58,7 +58,7 @@ from .services.compact import (
 from .services.transcript import record as record_transcript
 from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
-from .tool_labels import label_pair
+from .tool_labels import label_pair, permission_label
 from .tools import (
     ToolContext,
     _all_tools,
@@ -1409,13 +1409,19 @@ class StreamingToolExecutor:
                     j += 1
                 group = calls[i:j]
                 if len(group) > 1:
+                    # Announce them all before running any. Each call used to be
+                    # announced together with its own result, so three slow page
+                    # fetches showed nothing at all until the first one was back.
+                    runs = [self._run_one(c) for c in group]
+                    for run in runs:
+                        yield next(run)
                     with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
                         # Submit in order; collect results in submission order so
                         # output ordering within the group is deterministic
                         # rather than completion-order.
-                        futures = [pool.submit(self._run_one_collect, c) for c in group]
-                        for fut in futures:
-                            yield from fut.result()
+                        done: Iterator[list[Message]] = pool.map(list, runs)
+                        for events in done:
+                            yield from events
                 else:
                     yield from self._run_one(group[0])
                 i = j
@@ -1445,6 +1451,9 @@ class StreamingToolExecutor:
                 # both forms travel so a client can collapse repeats without asking again.
                 "label": _labels[0],
                 "label_plural": _labels[1],
+                # The same thing not done yet ("Run a command"), for a row that is still
+                # running, waiting for approval, or was never allowed to run.
+                "ask": permission_label(tool),
             },
             task_id=tid,
         )
@@ -1589,9 +1598,6 @@ class StreamingToolExecutor:
             },
             task_id=tid,
         )
-
-    def _run_one_collect(self, call):
-        return list(self._run_one(call))
 
 
 class QueryEngine:
@@ -2395,9 +2401,13 @@ class QueryEngine:
             # Once: a model that keeps making results up would be asked a thousand times.
             if had_fakes and not corrected and not msg.get("tool_calls"):
                 corrected = True
+                msg["_retracted"] = True  # nor does a chat opened again show it
                 yield Message(
                     "warn",
-                    {"text": "the model made up a tool's result; asking it to try again."},
+                    {
+                        "text": "the model made up a tool's result; asking it to try again.",
+                        "restart": True,
+                    },
                 )
                 self.messages.append(
                     {
@@ -2853,14 +2863,10 @@ class QueryEngine:
         """
         text = f"ERROR: {reason}"
         if role == "tool":
-            self.messages.append({"role": "tool", "name": name, "content": text})
+            result = {"role": "tool", "name": name, "content": text}
         else:
-            self.messages.append(
-                {
-                    "role": "user",
-                    "content": f"Tool result for {name}:\n{text}",
-                }
-            )
+            result = {"role": "user", "content": f"Tool result for {name}:\n{text}"}
+        self.messages.append({**result, "_unrun": True})
 
     def _execute_and_record(self, calls):
         """Run the calls of one step and write down what came of each.

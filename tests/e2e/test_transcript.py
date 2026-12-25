@@ -1,0 +1,359 @@
+"""What a conversation looks like, while it is written and when it is opened again.
+
+The page used to have two renderers, one for the live reply and one for a saved chat, and they
+drifted apart: a reply that used two tools became two or three replies after a restart, the error
+that ended a chat was gone, and with several calls in one message a tool row never stopped
+spinning. Each case here is a kind of reply a model really gives, drawn live, then reloaded.
+
+Skipped unless Playwright is installed, like test_browser_smoke.py.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic.agent import Agent  # noqa: E402
+from cagentic.gateway import Gateway  # noqa: E402
+from cagentic.ollama_client import OllamaError  # noqa: E402
+
+PORT = 18982
+
+# Tag, classes and own text of everything in the conversation.
+DUMP = r"""() => {
+  const out=[];
+  const walk=(el,depth)=>{ for(const c of el.children){
+    if(['svg','use'].includes(c.tagName.toLowerCase())) continue;
+    const own=[...c.childNodes].filter(n=>n.nodeType===3).map(n=>n.textContent).join('').trim();
+    out.push('  '.repeat(depth)+c.tagName.toLowerCase()+[...c.classList].sort().map(n=>'.'+n).join('')+(own?' | '+own:''));
+    walk(c,depth+1);
+  } };
+  walk(document.querySelector('.j-thread'),0);
+  return out.join('\n');
+}"""
+
+
+def call(name: str, **args) -> dict:
+    return {"function": {"name": name, "arguments": args}}
+
+
+READ = call("read_file", path="notes.txt")
+# case -> the steps of the reply: (thinking, text, tool calls). An exception ends the stream.
+CASES: dict[str, list[tuple]] = {
+    "plain": [("", "A plain answer.\n\n1. one\n2. two", [])],
+    "steps": [
+        ("First the folder.", "Let me look.", [call("list_dir", path=".")]),
+        ("\n\nNow the notes.\n", "Reading them.", [READ]),
+        ("Done.", "They say one and two.", []),
+    ],
+    "silent": [("", "", [READ]), ("", "", [call("list_dir", path=".")]), ("", "Looked.", [])],
+    "together": [
+        ("", "Three at once.", [READ, call("read_file", path="missing.txt"), READ | {}]),
+        ("", "Two worked.", []),
+    ],
+    "approve": [("", "I will write it.", [call("write_file", path="new.txt", content="hi\n")])]
+    + [("", "Written.", [])],
+    # A name the model knows from elsewhere: the card says run_bash, the call says bash.
+    "alias": [("", "Running it.", [call("bash", command="touch new.txt")]), ("", "Ran.", [])],
+    "ask": [
+        (
+            "",
+            "One question.",
+            [call("ask_user_question", question="Which?", options=["Red", "Blue"])],
+        ),
+        ("", "Good choice.", []),
+    ],
+    "plan": [
+        ("", "<plan>\n1. Look <img src=x>\n2. Report\n</plan>\nStarting.", [READ]),
+        ("", "<plan>\n1. Look <img src=x>\n2. Report\n</plan>\nFinished.", []),
+    ],
+    "written-call": [
+        ("", 'Listing.\n<tool>{"name": "list_dir", "arguments": {"path": "."}}</tool>', []),
+        ("", "There are notes.", []),
+    ],
+    "json-call": [
+        ("", '```json\n{"name": "list_dir", "arguments": {"path": "."}}\n```', []),
+        ("", "There are notes.", []),
+    ],
+    "choices": [
+        (
+            "",
+            'Pick.\n\n```hud\n{"panel":"choices","title":"Colour","options":["Red","Blue"]}\n```',
+            [],
+        )
+    ],
+    "fails": [("", "", [READ]), ("Now the answer.", "Half an ans", OllamaError("it stopped"))],
+    "long": [
+        (
+            "",
+            "\n\n".join(f"Line {i}." for i in range(80)),
+            [call("run_bash", command="git status")],
+        ),
+        ("", "Done.", []),
+    ],
+    "retried": [("", "", [READ]), ("Now the answer.", "The full ans", ConnectionResetError())],
+    "markdown": [
+        (
+            "",
+            "# Title\n\nSome **bold** and `a*b*c`.\n\n```py\nif x < 1:\n    go('é')\n```\n\n"
+            "1. one\n\n2. two\n   - deeper\n\n| a | b |\n|--|--|\n| `x|y` | 2 |\n\n"
+            "<b>not bold</b>, \\(x^2\\)\n\n" + "\n\n".join(f"Line {i}." for i in range(40)),
+            [],
+        )
+    ],
+}
+
+
+class CaseClient:
+    """Plays the case named in the last message, one step per request."""
+
+    def __init__(self) -> None:
+        self.pace = 0.0
+
+    def list_models(self):
+        return [{"name": "test-model"}]
+
+    def _step(self, messages):
+        asked = max(
+            i
+            for i, m in enumerate(messages)
+            if m["role"] == "user" and str(m["content"]).startswith("case ")
+        )
+        steps = CASES[str(messages[asked]["content"]).split()[1]]
+        done = sum(1 for m in messages[asked:] if m["role"] == "assistant")
+        return steps[min(done, len(steps) - 1)]
+
+    def chat(self, model=None, messages=(), **_k):
+        if "short title" in str(messages[-1]["content"]):
+            return {"role": "assistant", "content": "A case"}
+        thinking, text, ends = self._step(messages)
+        if isinstance(ends, OllamaError):
+            raise ends
+        return {"role": "assistant", "content": text + "wer.", "thinking": thinking}
+
+    def chat_stream_assembled(self, model=None, messages=(), **_k):
+        thinking, text, calls = self._step(messages)
+        for kind, whole in (("thinking", thinking), ("delta", text)):
+            for i in range(0, len(whole), 5):
+                time.sleep(self.pace)
+                yield (kind, whole[i : i + 5])
+        if isinstance(calls, Exception):
+            raise OllamaError("connection lost") from calls
+        message = {"role": "assistant", "content": text, "thinking": thinking}
+        if calls:
+            message["tool_calls"] = calls
+        yield ("done", {"message": message, "eval_count": 5, "prompt_eval_count": 5})
+
+
+@pytest.fixture()
+def app(tmp_path, monkeypatch):
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "notes.txt").write_text("one\ntwo\n")
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))
+    client = CaseClient()
+    config = {"gateway": {"port": PORT}, "ollama": {"num_ctx": 40960}}
+    gw = Gateway(Agent(client, "test-model", workspace, stream=True), config, port=PORT)
+    assert gw.start()
+    try:
+        yield gw, client
+    finally:
+        gw.stop()
+
+
+@pytest.fixture()
+def page(app):
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=os.environ.get("CAGENTIC_E2E_CHROMIUM") or None)
+        pg = browser.new_page()
+        errors: list[str] = []
+        pg.on("pageerror", lambda exc: errors.append(str(exc)))
+        pg.goto(f"http://127.0.0.1:{app[0].port}/")
+        pg.wait_for_selector("#input")
+        yield pg
+        assert errors == []
+        browser.close()
+
+
+def until(check, timeout: float = 15.0) -> None:
+    end = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.03)
+
+
+def say(pg, case: str) -> None:
+    pg.evaluate("newChat()")
+    pg.wait_for_selector(".msg-row", state="detached")
+    pg.fill("#input", f"case {case}")
+    pg.press("#input", "Enter")
+    pg.wait_for_selector(".msg-row.user")
+
+
+def finish(pg) -> None:
+    """Until the reply is over, saying yes to whatever it asks."""
+
+    def over() -> bool:
+        button = pg.query_selector(".perm-box:not(.decided) .perm-btns .yes")
+        if button:
+            button.click()
+        return pg.query_selector("#stopBtn.hidden") is not None
+
+    until(over)
+
+
+def reloaded(pg) -> str:
+    pg.reload()
+    pg.wait_for_selector(".msg-row.user")
+    return pg.evaluate(DUMP)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_a_chat_opened_again_looks_as_it_did(page, case) -> None:
+    say(page, case)
+    finish(page)
+    live = page.evaluate(DUMP)
+    assert live.count("div.assistant.msg-row") == 1  # one reply, whatever it took
+    assert "<plan>" not in live and "<tool>" not in live and '"name"' not in live
+    assert "  img" not in live  # what a model writes is text, in a plan's steps too
+    assert reloaded(page) == live
+
+
+def test_every_call_of_one_message_gets_its_own_result(page) -> None:
+    say(page, "together")
+    finish(page)
+    rows = page.eval_on_selector_all(".tool-row", "rows => rows.map(r => r.className)")
+    assert [("ok" in r, "pending" in r) for r in rows] == [
+        (True, False),
+        (False, False),
+        (True, False),
+    ]
+    assert page.inner_text(".tool-summary") == "Used 3 tools, 1 failed"
+
+
+def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> None:
+    app[1].pace = 0.15
+    say(page, "steps")
+    until(lambda: "Reading" in page.inner_text(".j-thread"))
+    page.click("#stopBtn")
+    page.wait_for_selector(".note-row")
+    assert page.inner_text(".note-row") == "This reply was stopped."
+    until(lambda: not app[0].is_busy())
+    after = reloaded(page)
+    assert "Reading" in after and "This reply was stopped." in after and "Listed directory" in after
+
+
+@pytest.mark.parametrize("case", ["approve", "alias"])
+def test_stop_closes_an_open_approval(app, page, case) -> None:
+    say(page, case)
+    page.wait_for_selector(".perm-box .perm-btns")
+    page.click("#stopBtn")
+    page.wait_for_selector(".note-row")
+    assert page.query_selector(".perm-box") is None
+    assert page.inner_text(".tool-summary") == "Used 1 tool, 1 not run"
+    assert page.text_content(".tool-row .tres") == "Stopped"
+
+
+def test_what_is_written_already_stays_put_while_the_reply_goes_on(app, page) -> None:
+    """The whole reply was drawn again for every piece of text: a selection vanished under the
+    mouse, and Copy on a code block did nothing if the next piece came during the click."""
+    app[1].pace = 0.03
+    page.evaluate(
+        "navigator.clipboard.writeText = t => { window.copied = t; return Promise.resolve(); }"
+    )
+    say(page, "markdown")
+    page.wait_for_selector(".msg-row.assistant ol")
+    page.evaluate(
+        "() => { window.block = document.querySelector('.codeblock');"
+        " getSelection().selectAllChildren(document.querySelector('.msg-row.assistant h1')); }"
+    )
+    until(lambda: "Line 5." in page.inner_text(".msg-row.assistant"))
+    assert page.evaluate("getSelection().toString()") == "Title"
+    page.click(".cb-copy")
+    app[1].pace = 0.0
+    finish(page)
+    assert page.evaluate("block.isConnected")
+    assert page.evaluate("window.copied") == "if x < 1:\n    go('é')"
+    page.click(".msg-actions.reply button")
+    until(lambda: page.evaluate("window.copied") == CASES["markdown"][0][1])
+
+
+def view(pg) -> dict:
+    return pg.evaluate(
+        "(() => { const l=document.querySelector('#log'), p=document.querySelector('#jumpBtn');"
+        " return {top:l.scrollTop, below:Math.round(l.scrollHeight-l.scrollTop-l.clientHeight),"
+        " pill:p.classList.contains('hidden')?'':p.innerText.trim()}; })()"
+    )
+
+
+def test_reading_back_is_left_alone_while_the_reply_goes_on(app, page) -> None:
+    """A touchpad scrolls a few pixels at a time. Anything within 80px of the end counted as
+    following, so each step was undone by the next piece of text."""
+    app[1].pace = 0.03
+    say(page, "long")
+    until(lambda: view(page)["top"] > 100)
+    assert view(page)["below"] <= 1
+    page.mouse.move(640, 300)
+    page.mouse.wheel(0, -3)
+    until(lambda: view(page)["below"] > 60)
+    top = view(page)["top"]
+    app[1].pace = 0.0
+    page.wait_for_selector(".perm-box", state="attached")
+    # The question at the end neither pulls the view down nor takes the keyboard for a button
+    # that can't be seen: the next Enter or Space would have been a yes.
+    assert view(page)["top"] == top and view(page)["pill"] == "Approval needed"
+    assert page.evaluate("document.activeElement.closest('.perm-box')") is None
+
+    page.click("#jumpBtn")
+    until(lambda: view(page) == {**view(page), "below": 0, "pill": ""})
+    assert page.evaluate("document.activeElement.textContent").startswith("Approve")
+    page.keyboard.press("Enter")
+    finish(page)
+    # Following again, down to the line under the reply and whatever changes size after it.
+    until(lambda: view(page)["below"] <= 1)
+    page.set_viewport_size({"width": 700, "height": 500})
+    until(lambda: view(page)["below"] <= 1)
+    page.click(".tool-activity summary")
+    page.wait_for_selector(".tool-row", state="visible")
+
+
+def test_a_command_answers_in_lines_below_the_reply(page) -> None:
+    say(page, "plain")
+    finish(page)
+    page.fill("#input", "/help")
+    page.press("#input", "Escape")
+    page.press("#input", "Enter")
+    page.wait_for_selector(".j-thread > .note-row")  # its own row, not part of the last reply
+    lines = page.inner_text(".j-thread > .note-row").splitlines()
+    assert any(line.startswith("Commands") for line in lines) and len(lines) > 20
+
+
+def test_a_call_that_was_refused_says_why_in_words(page) -> None:
+    said = {
+        "ERROR: permission denied (user denied)": "You said no",
+        "ERROR: denied by the user": "You said no",
+        "ERROR: denied by the user, who said never": "Not run: you said never for this tool",
+        "ERROR: not approved, because nobody answered": "Not run: nobody answered in time",
+        "ERROR: plan mode is on, so nothing can be changed yet": "Not run: plan mode is on",
+        "ERROR: tool 'x' is not in an enabled tool group": (
+            "Not run: this tool is turned off in Settings"
+        ),
+        "ERROR: no such file: denied by the user.txt": "",
+    }
+    assert {line: page.evaluate("line => unrunReason(line)", line) for line in said} == said
+
+
+def test_a_long_chat_opens_whole(page) -> None:
+    """Past 320 messages the top was cut off as it opened, under a note to open the chat again."""
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(200) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); }", many)
+    assert page.evaluate("getThread().children.length") == 400
+    assert page.query_selector(".thread-trimmed") is None
+    assert view(page)["below"] <= 1

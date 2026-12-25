@@ -16,7 +16,7 @@ import pytest
 from cagentic import gateway as gateway_module
 from cagentic import projects, sessions, tool_labels
 from cagentic.agent import Agent
-from cagentic.engine import STOPPED
+from cagentic.engine import STOPPED, Message, normalize_messages_for_api
 from cagentic.gateway import GATEWAY_COMMANDS, Gateway
 from cagentic.ollama_client import OllamaClient
 
@@ -160,6 +160,62 @@ def test_a_stopped_reply_is_kept(gw) -> None:
     assert (sessions.load(gw.session["id"]) or {})["messages"][-1] == kept
 
 
+def test_the_chat_keeps_what_was_said_beside_a_reply_and_the_model_never_reads_it(gw) -> None:
+    # A note was drawn from the stream and lived only in the open page, so a chat opened again
+    # had lost it.
+    def fake_submit(message, display_prompt=None):
+        gw.engine.messages.append({"role": "user", "content": message})
+        yield Message("delta", {"text": "Whole"})
+        yield Message("warn", {"text": "said while the reply was arriving"})
+        gw.engine.messages.append({"role": "assistant", "content": "Whole", "thinking_ms": 1200})
+        yield Message("assistant", {"text": "Whole"})
+        yield Message("done", {})
+
+    gw.engine.submit_message = fake_submit
+    done: list[dict] = []
+    gw.run_turn("hi", lambda kind, data: done.append(data) if kind == "done" else None)
+
+    shown = gw.render_messages((sessions.load(gw.session["id"]) or {})["messages"])
+    assert [m["role"] for m in shown] == ["user", "assistant"]
+    assert shown[-1]["notes"] == [{"text": "said while the reply was arriving"}]
+    assert done[0]["thinking_ms"] == 1200
+    sent = normalize_messages_for_api(gw.engine.messages)
+    assert "arriving" not in str(sent) and all("_notes" not in m for m in sent)
+
+
+def test_a_reply_stopped_after_a_tool_ran_keeps_its_last_words(gw) -> None:
+    # Only a reply that had used no tool was kept: after one, what was on screen was gone.
+    (Path(gw.agent.state.workspace) / "notes.txt").write_text("one", encoding="utf-8")
+    call = {"function": {"name": "read_file", "arguments": {"path": "notes.txt"}}}
+
+    class ReadsThenTalks:
+        def chat_stream_assembled(self, model=None, messages=(), **_k):
+            if messages[-1]["role"] != "tool":
+                asks = {"role": "assistant", "content": "", "tool_calls": [call]}
+                yield ("done", {"message": asks})
+                return
+            yield ("delta", "The file says")
+            while True:
+                yield ("delta", "")
+
+    gw.agent.client = gw.engine.client = ReadsThenTalks()
+    gw.engine.stream, gw.engine.learning = True, False
+    gw.run_turn("read it", lambda kind, _d: kind == "delta" and gw.abort_generation())
+
+    said = [m for m in gw.engine.messages if m["role"] != "system"]
+    assert [m["role"] for m in said] == ["user", "assistant", "tool", "assistant"]
+    last = said[-1]
+    assert (last["content"], last["ending"]) == ("The file says", STOPPED)
+
+
+def test_a_file_keeps_its_name_when_the_chat_is_opened_again(gw) -> None:
+    # The name on disk is made safe: "Ödev taslağı.txt" came back as "_dev_tasla__.txt".
+    saved, _status = gw.save_upload("Ödev taslağı.txt", "aGk=")
+    gw.engine.messages.append({"role": "user", "content": f"look @{saved['path']}"})
+    (shown,) = gw.render_messages(gw.engine.messages)
+    assert [(a["name"], a["size"]) for a in shown["attachments"]] == [("Ödev taslağı.txt", 2)]
+
+
 def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
     # Switching chats asks the turn to stop and waits for it, but the engine only looked at
     # the request between tool calls: a long answer streamed on to its end while the app sat
@@ -226,19 +282,18 @@ def test_stop_settles_the_live_reply_and_escape_closes_dialogs_first() -> None:
 def test_a_finished_tool_says_used_and_is_named_in_plain_words() -> None:
     # Live tool rows dropped the label the engine sends, so they read "read_file" until a
     # reload, and the group heading kept saying "Using 1 tool…" after the tool was done.
-    handler = _function("handle")
-    call = handler[handler.index("k==='tool_call'") : handler.index("k==='tool_result'")]
-    assert "label:d.label" in call and "label_plural:d.label_plural" in call
-    result = handler[handler.index("k==='tool_result'") : handler.index("k==='permission'")]
-    assert "syncToolActivity(" in result
+    assert "addToolRow(d);" in _function("handle") and "t.label" in _function("addToolRow")
+    finish = _function("finishToolRow")
+    assert "tool.label" in finish and "syncToolActivity(" in finish
 
 
 def test_a_stopped_turn_closes_its_approval_card_and_running_tools() -> None:
     # After Stop the gateway has already answered "no", but the card kept live Approve
     # buttons (Enter still pointed at one) and the tool row said "Running…" for good.
     assert "settleStaleTurnUI();" in _function("finishTurn")
-    settle = _function("settleStaleTurnUI")
-    assert ".perm-box:not(.decided)" in settle and ".tool-row.pending" in settle
+    # The card belongs to its tool row and goes with it (tests/e2e/test_transcript.py).
+    assert "finishToolRow(row,{})" in _function("settleStaleTurnUI")
+    assert "closeCard(row,t);" in _function("finishToolRow")
     # An answered question has to count as decided, or it would be closed as unanswered.
     assert "box.classList.add('decided');" in _function("showQuestion")
 
@@ -263,8 +318,9 @@ def test_copying_code_keeps_the_buttons_icon() -> None:
 
 
 def test_copying_a_reply_copies_its_markdown() -> None:
-    assert "row._rawParts" in _function("wireReplyActions")
-    assert "addAssistant(html,pendingTools.concat(tools),m.content)" in _JS
+    assert "row._rawParts" in _function("replyText")
+    assert "replyText(row)" in _function("wireReplyActions")
+    assert "_rawParts" in _function("settleLiveBody")
 
 
 def test_the_sidebar_comes_before_the_conversation_in_tab_order() -> None:
@@ -329,10 +385,15 @@ def test_an_approval_prompt_says_what_it_is_asking_in_plain_words() -> None:
     assert tool_labels.permission_label("run_bash") == "Run a command"
     assert tool_labels.permission_label("edit_file") == "Edit a file"
     # A tool nobody listed (an MCP server's, say) still reads as words.
-    assert tool_labels.permission_label("calendar_sync") == "Use calendar sync"
+    assert tool_labels.permission_label("calendar_sync") == "Sync calendar"
+    assert tool_labels.permission_label("goal_delete") == "Delete a goal"
+    # Nothing asks permission for what it says it has already done.
+    done = {label.split()[0] for label, _ in tool_labels._LABELS.values()} - {"Read", "Set"}
+    for name in tool_labels._LABELS:
+        assert tool_labels.permission_label(name).split()[0] not in done, name
     assert tool_labels.permission_label("") == "Use a tool"
     prompt = _function("showPermission")
-    assert "d.label" in prompt and "btns.querySelector('.yes').focus(" in prompt
+    assert "d.label" in prompt and "focusCard(box);" in prompt
     assert "if(e.key==='Escape')" in prompt
 
 

@@ -194,152 +194,254 @@ function _codeBlockHTML(lang, code){
 function _tableHTML(rows, aligns){
   const cell=(text,i,tag)=>{
     const a=aligns[i]?' style="text-align:'+aligns[i]+'"':'';
-    return '<'+tag+a+'>'+_inline(text.trim())+'</'+tag+'>';
+    return '<'+tag+a+'>'+_inline(text||'')+'</'+tag+'>';
   };
-  let out='<div class="md-table-wrap"><table class="md-table"><thead><tr>';
-  rows[0].forEach((c,i)=>{ out+=cell(c,i,'th'); });
-  out+='</tr></thead><tbody>';
-  rows.slice(1).forEach(r=>{
-    out+='<tr>'; r.forEach((c,i)=>{ out+=cell(c,i,'td'); }); out+='</tr>';
-  });
-  return out+'</tbody></table></div>';
+  // Every row gets the header's columns: a model that drops or adds a "|" must not shift the rest
+  // or lose what it wrote.
+  const last=aligns.length-1, line=(r,tag)=>'<tr>'+aligns.map((_,i)=>cell(i===last?r.slice(i).join(' | '):r[i],i,tag)).join('')+'</tr>';
+  return '<div class="md-table-wrap"><table class="md-table"><thead>'+line(rows[0],'th')+
+    '</thead><tbody>'+rows.slice(1).map(r=>line(r,'td')).join('')+'</tbody></table></div>';
 }
+// A "|" that is escaped or inside `code` belongs to the cell.
 function _splitRow(line){
-  return line.replace(/^\s*\|/,'').replace(/\|\s*$/,'').split('|');
+  const cells=line.trim().replace(/^\|/,'').match(/(?:\\\||`[^`]*`|[^|])*(?:\||$)/g)||[];
+  if(cells.length&&cells[cells.length-1]==='') cells.pop();
+  return cells.map(c=>c.replace(/\|$/,'').replace(/\\\|/g,'|').trim());
 }
-// Inline formatting only — the caller has already escaped and de-blocked.
+const _TABLE_RULE=/^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+// Maths as text: no local model leaves LaTeX out, and "\frac{a}{b} \times 100" was shown as typed.
+// Not typesetting. Takes escaped text, gives escaped text with <sup> and <sub>.
+const _TEX={alpha:'α',beta:'β',gamma:'γ',delta:'δ',epsilon:'ε',varepsilon:'ε',zeta:'ζ',eta:'η',theta:'θ',iota:'ι',kappa:'κ',lambda:'λ',mu:'μ',nu:'ν',xi:'ξ',pi:'π',rho:'ρ',sigma:'σ',tau:'τ',phi:'φ',varphi:'φ',chi:'χ',psi:'ψ',omega:'ω',
+  Gamma:'Γ',Delta:'Δ',Theta:'Θ',Lambda:'Λ',Xi:'Ξ',Pi:'Π',Sigma:'Σ',Phi:'Φ',Psi:'Ψ',Omega:'Ω',
+  times:'×',cdot:'·',div:'÷',pm:'±',mp:'∓',ast:'∗',circ:'∘',bullet:'•',le:'≤',leq:'≤',ge:'≥',geq:'≥',ne:'≠',neq:'≠',approx:'≈',equiv:'≡',sim:'∼',cong:'≅',propto:'∝',ll:'≪',gg:'≫',infty:'∞',
+  partial:'∂',nabla:'∇',sum:'∑',prod:'∏',int:'∫',oint:'∮',sqrt:'√',to:'→',rightarrow:'→',leftarrow:'←',leftrightarrow:'↔',Rightarrow:'⇒',Leftarrow:'⇐',Leftrightarrow:'⇔',implies:'⇒',iff:'⇔',mapsto:'↦',
+  in:'∈',notin:'∉',subset:'⊂',subseteq:'⊆',supset:'⊃',supseteq:'⊇',cup:'∪',cap:'∩',setminus:'∖',emptyset:'∅',varnothing:'∅',forall:'∀',exists:'∃',neg:'¬',land:'∧',wedge:'∧',lor:'∨',vee:'∨',oplus:'⊕',otimes:'⊗',perp:'⊥',parallel:'∥',mid:'|',angle:'∠',
+  ldots:'…',dots:'…',cdots:'⋯',vdots:'⋮',prime:'′',hbar:'ℏ',ell:'ℓ',langle:'⟨',rangle:'⟩',lfloor:'⌊',rfloor:'⌋',lceil:'⌈',rceil:'⌉',therefore:'∴',because:'∵',quad:'  ',qquad:'    ',
+  left:'',right:'',big:'',Big:'',bigg:'',Bigg:'',bigl:'',bigr:'',displaystyle:'',textstyle:'',limits:'',nolimits:''};
+const _TEX_SETS={R:'ℝ',N:'ℕ',Z:'ℤ',Q:'ℚ',C:'ℂ',P:'ℙ',E:'𝔼'};
+function _tex(s){
+  const arg='\\{((?:[^{}]|\\{(?:[^{}]|\\{[^{}]*\\})*\\})*)\\}', part=x=>/^[\w.α-ωΑ-Ω√]*$/.test(x)?x:'('+x+')';
+  const swap=(rx,fn)=>{ for(let i=0,was='';i<8&&was!==s;i++){ was=s; s=s.replace(rx,fn); } };
+  s=s.replace(/\\(?:begin|end)\{[^}]*\}(?:\{[lcr|\s]*\})?/g,'').replace(/\\([{}])/g,(m,c)=>c==='{'?'\x02':'\x03');
+  swap(new RegExp('\\\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathsf|mathcal|operatorname|boxed|overline|vec|hat|bar)\\*?'+arg,'g'),'$1');
+  s=s.replace(/\\mathbb\{(\w)\}/g,(m,c)=>_TEX_SETS[c]||c);
+  swap(new RegExp('\\\\[dt]?frac\\s*'+arg+'\\s*'+arg,'g'),(m,a,b)=>part(_tex(a))+'/'+part(_tex(b)));
+  swap(new RegExp('\\\\sqrt\\s*(?:\\[([^\\]]*)\\])?\\s*'+arg,'g'),(m,n,x)=>(n?'<sup>'+n+'</sup>':'')+'√'+part(_tex(x)));
+  s=s.replace(/\\\\(?:\[[^\]]*\])?/g,'<br>').replace(/\\[,;:! ]/g,' ').replace(/&amp;/g,' ').replace(/~/g,' ');
+  s=s.replace(/\\([A-Za-z]+)/g,(m,name)=>_TEX[name]!==undefined?_TEX[name]:name).replace(/\\([%$#_])/g,'$1');
+  swap(new RegExp('([\\^_])(?:'+arg+'|(&\\w+;|[^\\s{}<]))','g'),(m,k,a,b)=>{ const t=k==='^'?'sup':'sub'; return '<'+t+'>'+(a!==undefined?a:b)+'</'+t+'>'; });
+  return s.replace(/[{}]/g,'').replace(/\x02/g,'{').replace(/\x03/g,'}').replace(/^(?:\s|<br>)+|(?:\s|<br>)+$/g,'');
+}
+// Inline formatting only. Takes escaped text. What must not be read as markup again (code, maths,
+// addresses) is set aside first: `a*b*c` used to lose its stars and go italic inside the code.
 function _inline(s){
-  s=s.replace(/`([^`\n]+)`/g,(m,c)=>'<code>'+c+'</code>');
-  s=s.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
-  s=s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g,'$1<em>$2</em>');
-  s=s.replace(/(^|\s)_([^_\n]+)_(?!\w)/g,'$1<em>$2</em>');
-  s=s.replace(/~~([^~]+)~~/g,'<del>$1</del>');
+  const held=[], hold=h=>'\x01'+(held.push(h)-1)+'\x01';
+  // Inside an attribute only text may stand: markup in there would close it.
+  const plainly=t=>t.replace(/\x01(\d+)\x01/g,(m,n)=>held[+n].replace(/<[^>]*>/g,''));
+  s=s.replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g,(m,t,c)=>hold('<code>'+c.replace(/^ (.*\S.*) $/,'$1')+'</code>'));
+  // C:\Users\me\.config is a path, not escapes.
+  s=s.replace(/(?:\b[A-Za-z]:|%\w+%|(?<![^\s(])(?:~|\.{1,2})|\\\\[\w.$-]+)\\(?:(?!&(?:quot|lt|gt|#39);)[^\s|*?\x01])*/g,m=>hold(m));
+  s=s.replace(/\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]|\$\$([\s\S]+?)\$\$/g,(m,a,b,c)=>hold('<span class="tex">'+_tex(a||b||c)+'</span>'));
+  // One dollar is mostly money. Maths has something a price does not.
+  s=s.replace(/(^|[^\w$\\])\$(?=\S)([^$\n]*?[^\s$\\])\$(?![\w$])/g,(m,p,t)=>/[\\^_=]|^[A-Za-z]$|^[A-Za-z]\W/.test(t)?p+hold('<span class="tex">'+_tex(t)+'</span>'):m);
+  s=s.replace(/\\([\\`*_{}\[\]()#+\-.!|~$])/g,(m,c)=>hold(c));
+  s=s.replace(/&amp;(nbsp|lt|gt|amp|quot|#\d{1,6}|#x[\da-f]{1,6});/gi,'&$1;').replace(/&lt;br\s*\/?&gt;/gi,'<br>');
+  // An address may hold a pair of brackets: …/wiki/Lira_(currency)
+  const to='\\(\\s*((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+(?:&quot;|&#39;)[\\s\\S]*?(?:&quot;|&#39;))?\\s*\\)';
+  const link=(u,t)=>hold('<a href="'+esc(safeUrl(plainly(u).replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">')+t.replace(/https?:\/\/[^\s<\x01]+/g,m=>hold(m))+hold('</a>');
   // Images before links — otherwise the link rule eats the ](…) and leaves a
   // stray "!". safeImgUrl drops anything that isn't http(s) or a data:image.
-  s=s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g,(m,alt,u)=>{
-    return gatedImgHTML(u.replace(/&amp;/g,'&'),alt,'md-img');
+  s=s.replace(new RegExp('!\\[([^\\]]*)\\]'+to,'g'),(m,alt,u)=>hold(gatedImgHTML(plainly(u).replace(/&amp;/g,'&'),plainly(alt),'md-img')));
+  // A link to a file on this computer can't be opened from the page, so its name and place are shown.
+  s=s.replace(new RegExp('\\[((?:[^\\[\\]]|\\[[^\\[\\]]*\\])+)\\]'+to,'g'),(m,t,u)=>/^https?:/i.test(u)?link(u,t):(t===u||held[+t.slice(1,-1)]==='<code>'+u+'</code>'?t:t+' ('+hold(u.replace(/^mailto:/i,''))+')'));
+  s=s.replace(/&lt;(https?:\/\/[^\s<]+?)&gt;/g,(m,u)=>link(u,hold(u)));
+  // The full stop, quote or bracket after an address is the sentence's, not the address's.
+  s=s.replace(/(^|[^\w\/"=])(https?:\/\/[^\s<\x01]+)/g,(m,p,u)=>{
+    let end=''; for(let t;(t=/(?:[.,;:!?*_~'\]]|&quot;|&#39;|&gt;|&lt;.*|\))$/.exec(u))&&!(t[0]===')'&&u.split('(').length>=u.split(')').length);){ end=t[0]+end; u=u.slice(0,-t[0].length); }
+    return p+link(u,hold(u))+end;
   });
-  s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
-    (m,t,u)=>'<a href="'+esc(safeUrl(u.replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">'+t+'</a>');
+  // A marker opens before a letter and closes after one, so 5 * 3 * 2 keeps its stars, and any
+  // script may follow it directly: **kelime**si, **重要**です.
+  s=s.replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g,'<strong><em>$1</em></strong>');
+  s=s.replace(/\*\*(?=[^\s*])([\s\S]*?\S)\*\*/g,'<strong>$1</strong>');
+  s=s.replace(/(^|[^\p{L}\p{N}_])__(?=\S)([^_]*[^\s_]\s[^_]*[^\s_]|[^_]*[^\p{L}\p{N}_\s])__(?![\p{L}\p{N}_])/gu,'$1<strong>$2</strong>');
+  s=s.replace(/(^|[^\p{L}\p{N}_*\\)\]])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\p{N}_*])/gu,'$1<em>$2</em>');
+  s=s.replace(/(^|[^\p{L}\p{N}_])_(?=[^\s_])([^_\n]*?[^\s_])_(?![\p{L}\p{N}_])/gu,'$1<em>$2</em>');
+  s=s.replace(/~~(?=\S)([\s\S]*?\S)~~/g,'<del>$1</del>');
+  for(let i=0;i<4&&s.includes('\x01');i++) s=s.replace(/\x01(\d+)\x01/g,(m,n)=>held[+n]);
   return s;
 }
-// Block-level renderer. Line-oriented rather than one big regex chain, which
-// is what makes nested lists, tables and blockquotes tractable at all.
-function md(src) {
-  const blocks=[];
-  let s=(src||'').replace(/```(\w*)\n?([\s\S]*?)```/g,(m,lang,code)=>{
-    blocks.push(_codeBlockHTML(lang,code));
-    return '\x00B'+(blocks.length-1)+'\x00';
-  });
-  s=esc(s);
-  let html=_mdBlocks(s.split('\n'));
-  html=html.replace(/\x00B(\d+)\x00/g,(m,idx)=>blocks[+idx]);
-  return html;
+// Each block is one element, so a reply that grows is repainted from the block that changed.
+function mdBlocks(src){ return _mdBlocks(_lines(src)); }
+function md(src){ return mdBlocks(src).join(''); }
+const _FENCE=/^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/, _ITEM=/^(\s*)([-*+•]|\d{1,9}[.)])(?:\s+(.*)|)$/;
+const _RULE=/^([-*_])(?:\s*\1){2,}$/;
+// Where the code opened on line i ends: at its closing fence, or with the text. A Markdown file
+// shown as code holds fences of its own.
+function _fenceEnd(lines,i){
+  const f=_FENCE.exec(lines[i]), nested=/^(?:md|markdown)$/i.test(f[3]); let open=1;
+  while(++i<lines.length){
+    const g=_FENCE.exec(lines[i]); if(!g||g[2][0]!==f[2][0]||g[2].length<f[2].length) continue;
+    if(!g[3]&&!--open) break;
+    if(g[3]&&nested) open++;
+  }
+  return i;
 }
-// Takes ALREADY-ESCAPED lines. Blockquotes recurse straight back in here
-// rather than un-escaping and re-running md(), which used to turn a literal
-// "&amp;" in the source into a visible "&amp;".
+// Small models open a fence at the end of a sentence and close it at the end of the last line of
+// code. Each gets a line of its own here.
+function _lines(src){
+  const all=String(src||'').replace(/\r\n?/g,'\n').replace(/[\x00-\x03]/g,'').split('\n'), out=[]; let code='';
+  all.forEach(line=>{
+    const f=_FENCE.exec(line), glued=f?null:(code?/^([^`]*[^\s`])\s*(`{3,})\s*$/:/^([^`]*(?::\s*|[^\s`]\s*(?=`{3,}\w)))(`{3,}[\w+#.-]*)\s*$/).exec(line);
+    if(f) code=!code?f[2]:!f[3]&&f[2].startsWith(code)?'':code;
+    else if(glued&&(!code||glued[2].startsWith(code))){ code=code?'':'```'; out.push(glued[1],glued[2]); return; }
+    out.push(line);
+  });
+  return out;
+}
+const _indent=line=>/^\s*/.exec(line)[0].replace(/\t/g,'    ').length;
+// Line-oriented rather than one big regex chain, which is what makes nested lists, code in lists,
+// tables and blockquotes tractable at all. Quotes and list items come back in here with their own
+// lines, their margin taken off.
 function _mdBlocks(lines) {
   const out=[];
   let para=[];
-  const flushPara=()=>{ if(para.length){ out.push('<p>'+_inline(para.join('<br>'))+'</p>'); para=[]; } };
-
+  const flushPara=()=>{ if(para.length){ out.push('<p>'+_inline(esc(para.join('\n')).replace(/\n/g,'<br>'))+'</p>'); para=[]; } };
   for(let i=0;i<lines.length;i++){
-    const line=lines[i];
-    const bare=line.trim();
-
+    const line=lines[i], bare=line.trim();
     if(!bare){ flushPara(); continue; }
-    if(/^\x00B\d+\x00$/.test(bare)){ flushPara(); out.push(bare); continue; }
 
-    // Table: a header row followed by a |---|---| delimiter.
-    if(bare.includes('|') && i+1<lines.length && /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(lines[i+1]) && lines[i+1].includes('-')){
-      const header=_splitRow(bare);
-      const aligns=_splitRow(lines[i+1].trim()).map(c=>{
-        const t=c.trim();
-        if(t.startsWith(':')&&t.endsWith(':')) return 'center';
-        if(t.endsWith(':')) return 'right';
-        return '';
-      });
-      const rows=[header]; i+=2;
-      while(i<lines.length && lines[i].trim() && lines[i].includes('|')){ rows.push(_splitRow(lines[i].trim())); i++; }
-      i--;
-      flushPara(); out.push(_tableHTML(rows,aligns)); continue;
+    // Code: up to a closing fence of the same kind, at least as long, or the end of the text.
+    const f=_FENCE.exec(line);
+    if(f){
+      const end=_fenceEnd(lines,i), body=lines.slice(i+1,end).map(l=>l.slice(Math.min(f[1].length,/^\s*/.exec(l)[0].length)));
+      i=end; flushPara(); out.push(_codeBlockHTML(f[3],body.join('\n'))); continue;
     }
-
+    // Maths on lines of its own.
+    const m=/^(\\\[|\$\$)(.*)$/.exec(bare);
+    if(m){
+      const end=m[1]==='$$'?'$$':'\\]', body=[m[2]]; let j=i;
+      while(!body[body.length-1].trimEnd().endsWith(end)&&j+1<lines.length&&lines[j+1].trim()) body.push(lines[++j]);
+      const text=body.join('\n').trimEnd();
+      if(text.endsWith(end)){ i=j; flushPara(); out.push('<div class="tex">'+_tex(esc(text.slice(0,-2)))+'</div>'); continue; }
+    }
+    // Table: a header row followed by a |---|---| delimiter with as many columns.
+    if(bare.includes('|')&&i+1<lines.length&&_TABLE_RULE.test(lines[i+1])&&_splitRow(lines[i+1]).length===_splitRow(bare).length){
+      const aligns=_splitRow(lines[i+1]).map(c=>c.endsWith(':')?(c.startsWith(':')?'center':'right'):'');
+      const rows=[_splitRow(esc(bare))]; i+=2;
+      while(i<lines.length&&lines[i].trim()&&lines[i].includes('|')) rows.push(_splitRow(esc(lines[i++])));
+      i--; flushPara(); out.push(_tableHTML(rows,aligns)); continue;
+    }
     // Headings — real levels, not everything flattened to h3.
-    const h=bare.match(/^(#{1,6})\s+(.+)$/);
-    if(h){ flushPara(); const lv=Math.min(6,h[1].length); out.push('<h'+lv+'>'+_inline(h[2])+'</h'+lv+'>'); continue; }
-
-    if(/^(?:---|\*\*\*|___)$/.test(bare)){ flushPara(); out.push('<hr>'); continue; }
-
+    const h=/^(#{1,6})\s+(.+?)(?:\s+#+)?$/.exec(bare);
+    if(h){ flushPara(); const lv=h[1].length; out.push('<h'+lv+'>'+_inline(esc(h[2]))+'</h'+lv+'>'); continue; }
+    if(_RULE.test(bare)){ flushPara(); out.push('<hr>'); continue; }
     // Blockquote — consecutive "> " lines become one quote.
-    if(/^&gt;\s?/.test(bare)){
-      flushPara(); const buf=[];
-      while(i<lines.length && /^\s*&gt;\s?/.test(lines[i])){ buf.push(lines[i].replace(/^\s*&gt;\s?/,'')); i++; }
-      i--;
-      out.push('<blockquote>'+_mdBlocks(buf)+'</blockquote>');
-      continue;
+    if(bare[0]==='>'){
+      const body=[];
+      while(i<lines.length&&/^\s*>/.test(lines[i])) body.push(lines[i++].replace(/^\s*>\s?/,''));
+      i--; flushPara(); out.push('<blockquote>'+_mdBlocks(body).join('')+'</blockquote>'); continue;
     }
-
-    // Lists, with indentation-driven nesting for both bullets and numbers.
-    const li=line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-    if(li){
-      flushPara();
-      const items=[];
-      while(i<lines.length){
-        const m2=lines[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-        if(!m2){
-          // A plain indented line continues the previous item.
-          if(items.length && /^\s{2,}\S/.test(lines[i]) && lines[i].trim()){ items[items.length-1].text+='<br>'+lines[i].trim(); i++; continue; }
-          break;
-        }
-        items.push({depth:Math.floor(m2[1].replace(/\t/g,'  ').length/2), ordered:/\d/.test(m2[2]), text:m2[3]});
-        i++;
-      }
-      i--;
-      out.push(_renderList(items,0,{i:0}));
-      continue;
+    // A number starts a list anywhere but in the middle of a sentence: "in\n1984. Then".
+    const li=_ITEM.exec(line);
+    if(li&&(li[3]||i+1===lines.length||!para.length)&&!(para.length&&/\d/.test(li[2])&&parseInt(li[2])!==1)){
+      flushPara(); const next=_listAt(lines,i); out.push(next.html); i=next.end-1; continue;
     }
-
     para.push(bare);
   }
   flushPara();
-  return out.join('');
+  return out;
 }
-function _renderList(items, depth, cur){
-  const ordered=items[cur.i] && items[cur.i].ordered;
-  let out='<'+(ordered?'ol':'ul')+'>';
-  while(cur.i<items.length){
-    const it=items[cur.i];
-    if(it.depth<depth) break;
-    if(it.depth>depth){ out+=_renderList(items,it.depth,cur); continue; }
-    cur.i++;
-    let inner='<li>'+_inline(it.text);
-    if(cur.i<items.length && items[cur.i].depth>depth) inner+=_renderList(items,items[cur.i].depth,cur);
-    out+=inner+'</li>';
+// One list, from its first item to the line where it ends. Blank lines between items do not end
+// it: "1. … 2. … 3. …" written with room between them came out as 1. 1. 1.
+function _listAt(lines, start){
+  const base=_indent(lines[start]), ordered=/^\s*\d/.test(lines[start]), items=[];
+  const sibling=line=>{ const m=_ITEM.exec(line||''); return m&&_indent(line)<=base+1&&/\d/.test(m[2])===ordered&&!_RULE.test(line.trim())?m:null; };
+  const text=j=>{ while(j<lines.length&&!lines[j].trim()) j++; return j; };
+  let i=start;
+  for(let m;(m=sibling(lines[i]));){
+    // What belongs to the item: everything further in than its marker, and a sentence that goes on
+    // below it. Code inside runs to its own end, whatever its margin.
+    const body=[m[3]||''];
+    for(i++;i<lines.length;i++){
+      const line=lines[i], f=_FENCE.test(line);
+      if(!line.trim()){ if(_indent(lines[text(i)]||'')<=base+1) break; }
+      else if(_indent(line)<=base+1&&(_ITEM.test(line)||!/^\s*\p{Ll}/u.test(line))) break;
+      if(f){ const end=_fenceEnd(lines,i); body.push(...lines.slice(i,end+1)); i=end; }
+      else body.push(line);
+    }
+    items.push({value:ordered?parseInt(m[2]):0,html:_itemHTML(body)});
+    if(sibling(lines[text(i)])) i=text(i);
   }
-  return out+'</'+(ordered?'ol':'ul')+'>';
+  // The numbers are the model's. A list that goes on after a code block starts where it left off,
+  // and only one that writes "1." every time is counted for it.
+  const from=items[0].value, all1=items.every(it=>it.value===1), tag=ordered?'ol':'ul';
+  const html='<'+tag+(ordered&&from!==1?' start="'+from+'"':'')+'>'+items.map((it,n)=>
+    '<li'+(ordered&&!all1&&it.value!==from+n?' value="'+it.value+'"':'')+(it.html.startsWith('<input')?' class="task"':'')+'>'+it.html+'</li>').join('')+'</'+tag+'>';
+  return {html,end:i};
+}
+function _itemHTML(body){
+  const margin=Math.min(...body.slice(1).filter(l=>l.trim()).map(l=>/^\s*/.exec(l)[0].length));
+  const lines=body.map((l,n)=>n&&isFinite(margin)?l.slice(Math.min(margin,/^\s*/.exec(l)[0].length)):l);
+  const task=/^\[([ xX])\]\s+/.exec(lines[0]); if(task) lines[0]=lines[0].slice(task[0].length);
+  const blocks=_mdBlocks(lines), one=blocks.length?/^<p>([\s\S]*)<\/p>$/.exec(blocks[0]):null;
+  // The first line sits beside its marker, without the space of a paragraph.
+  if(one) blocks[0]=blocks.length>1&&blocks[1].startsWith('<p>')?blocks[0]:one[1];
+  return (task?'<input type="checkbox" disabled'+(task[1]===' '?'':' checked')+'> ':'')+blocks.join('');
 }
 // strip plain text of markdown/HUD for speech
 function plain(text){
-  return stripHud(text).replace(/```[\s\S]*?```/g,' code block ')
+  return shownText(text).replace(/```[\s\S]*?```/g,' code block ')
     .replace(/[#*`>_]/g,'').replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/\s+/g,' ').trim();
 }
-// Pin-to-bottom, but only when the user is already there. Unconditionally
-// yanking the viewport down on every streamed token makes it impossible to
-// read back through a long reply while it is still generating.
-const STICK_SLACK=80;   // px from the bottom that still counts as "at bottom"
-let _stick=true;
-function atBottom(){ return log.scrollHeight-log.scrollTop-log.clientHeight<=STICK_SLACK; }
+// The view follows the reply until the person moves up, by however little, and follows again once
+// they are back at the end. "Near the bottom" used to count as following, 80px of it: a touchpad
+// scrolls a few pixels at a time, so every step was undone by the next piece of text.
+const END_SLACK=48;     // px from the end, on the way down, that counts as being back
+let _stick=true, _lastTop=0;
+function gapBelow(){ return log.scrollHeight-log.scrollTop-log.clientHeight; }
 log.addEventListener('scroll',()=>{
-  _stick=atBottom();
-  const btn=$('#jumpBtn'); if(btn) btn.classList.toggle('hidden',_stick);
+  const top=log.scrollTop, gap=gapBelow();
+  // The page itself only moves the view down, or up with content that went away, and then the
+  // end is still on screen. A display scaled to 125% leaves up to a pixel of gap there.
+  if(top<_lastTop){ if(gap>1.5) _stick=false; }
+  else if(top>_lastTop&&gap<=END_SLACK) _stick=true;
+  _lastTop=top; syncJump();
 });
+// Before the scroll it causes: text arriving in between would take the step back.
+log.addEventListener('wheel',e=>{
+  if(e.deltaY>=0||log.scrollTop<=0) return;
+  // Over a code block or a list that scrolls by itself, the chat does not move.
+  for(let n=e.target;n&&n!==log;n=n.parentElement) if(n.scrollTop>0&&/auto|scroll/.test(getComputedStyle(n).overflowY)) return;
+  _stick=false; syncJump();
+},{passive:true});
+// Opening the thoughts or the tools of a reply is reading, not following: the end must not come
+// up from below and push them out of view.
+log.addEventListener('click',e=>{
+  const summary=e.target.closest&&e.target.closest('summary'); if(!summary) return;
+  if(!summary.parentElement.open) _stick=false;
+  else setTimeout(()=>{ if(gapBelow()<=END_SLACK) _stick=true; syncJump(); });
+},true);
+function syncJump(){
+  const btn=$('#jumpBtn'); if(!btn) return;
+  const away=!_stick&&gapBelow()>END_SLACK, card=away&&getThread().querySelector('.perm-box:not(.decided)');
+  btn.classList.toggle('hidden',!away);
+  // The reply waits for an answer nobody can see from here.
+  const text=card?(card.classList.contains('ask-box')?'Question for you':'Approval needed'):'Latest', label=btn.querySelector('span');
+  if(label&&label.textContent!==text){ label.textContent=text; btn.setAttribute('aria-label',card?text+', jump to it':'Jump to latest message'); }
+}
+let _drawing=false;      // a saved chat is being put together: measured once, at its end
 function scrollDown(force){
   if(force===true) _stick=true;
-  if(!_stick) return;
-  log.scrollTop=log.scrollHeight;
+  if(_drawing) return;
+  // Noted here, or the event this causes would read as the person moving down.
+  if(_stick){ log.scrollTop=log.scrollHeight; _lastTop=log.scrollTop; }
+  syncJump();
 }
+// What grows after it was drawn (an image, the line under a reply, the message box taking room
+// from the chat, a smaller window) used to leave the end of the reply below the edge.
+const _sizes=new ResizeObserver(()=>scrollDown());
+_sizes.observe(log);
 // Long sessions otherwise grow an unbounded DOM: a few hundred tool rows and
 // code blocks visibly degrade scrolling. Trim from the top, which is the part
 // already scrolled past, and say so rather than silently dropping history —
@@ -348,7 +450,8 @@ const MAX_THREAD_NODES=320;
 const TRIM_TO=240;
 function trimThread(){
   const thread=log.querySelector('.j-thread');
-  if(!thread||thread.children.length<=MAX_THREAD_NODES) return;
+  // Never while a saved chat is drawn: the note below sends people there to see it whole.
+  if(_drawing||!thread||thread.children.length<=MAX_THREAD_NODES) return;
   const before=log.scrollHeight;
   let drop=thread.children.length-TRIM_TO;
   while(drop-- > 0 && thread.firstElementChild){
@@ -362,9 +465,9 @@ function trimThread(){
     thread.insertBefore(note,thread.firstChild);
   }
   // Keep the viewport where the user was reading rather than jumping.
-  if(!_stick) log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight));
+  if(!_stick){ log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight)); _lastTop=log.scrollTop; }
 }
-function getThread(){ let t=log.querySelector('.j-thread'); if(!t){t=document.createElement('div');t.className='j-thread';log.appendChild(t);} return t; }
+function getThread(){ let t=log.querySelector('.j-thread'); if(!t){t=document.createElement('div');t.className='j-thread';log.appendChild(t);_sizes.disconnect();_sizes.observe(log);_sizes.observe(t);} return t; }
 function setEmptyMode(empty){
   const app=$('#app'), starter=$('#starterPrompts'), list=$('#starterPromptList');
   if(app) app.classList.toggle('empty-chat',empty);
@@ -512,6 +615,24 @@ document.addEventListener('keydown',e=>{
 
 // ---- HUD --------------------------------------------------------------------
 const HUD_RX = /```hud\s*\n?([\s\S]*?)```/g;
+// What a reply carries for the app rather than for the reader: a chart's JSON, the plan, step
+// markers, a tool call written out by a model without tool support. The page draws each of them
+// itself. One function for the live text, the saved text and Copy: each used to strip its own
+// share, so the plan was shown twice and raw JSON came back after a reload.
+const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?```|<plan>[\s\S]*?<\/plan>|<step\s+\d+(?:\s*\/\s*\d+)?\s*>|<tool>[\s\S]*?<\/tool>/gi;
+// The same while it is still being typed, from a whole opening mark down to "<pl" or "```h".
+const OPEN_DIRECTIVE_RX=/(?:```hud|<plan>|<tool>|<step\s|<[\uFF5C|]tool\u2581)[\s\S]*$/i;
+const STARTED_DIRECTIVE_RX=/(?:<(?:p(?:l(?:an?)?)?|t(?:o(?:ol?)?)?|s(?:t(?:ep?)?)?)?|```h(?:ud?)?)$/i;
+function shownText(text,arriving){
+  let t=String(text||'').replace(DIRECTIVES_RX,'');
+  if(arriving) t=t.replace(OPEN_DIRECTIVE_RX,'').replace(STARTED_DIRECTIVE_RX,'').replace(/^\s*\n/,'');
+  return arriving?t:t.trim();
+}
+// The steps of a plan that is still arriving; the gateway sends the finished list.
+function planSteps(text){
+  const m=/<plan>([\s\S]*?)(?:<\/plan>|$)/i.exec(text||''); if(!m) return [];
+  return m[1].split('\n').map(l=>l.trim().replace(/^(?:[-*\u2022]|\d+[.)])\s*/,'')).filter(l=>l&&!/^<\/?\w*$/.test(l));
+}
 function extractHud(text){
   const out=[]; let m;
   HUD_RX.lastIndex=0;
@@ -526,9 +647,10 @@ function extractHud(text){
    reply has at most one block, at the top of its content and above the tools,
    the way the other assistants show it. Later steps of the same reply (think,
    use a tool, think again) add to that block and to its time. */
+function thinkBoxOf(row){ return row.querySelector(':scope > .assistant-content > .think-box'); }
 function rowThinkBox(row){
   const content=row&&row.querySelector('.assistant-content'); if(!content) return null;
-  let box=content.querySelector(':scope > .think-box');
+  let box=thinkBoxOf(row);
   if(!box){
     box=document.createElement('details'); box.className='think-box';
     box.innerHTML='<summary><svg class="ico sm think-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="think-label">Thought process</span></summary><div class="think-body"></div>';
@@ -550,7 +672,7 @@ function labelThinkBox(box){
 }
 function addThinking(row,text,ms){
   const box=text?rowThinkBox(row):null; if(!box) return null;
-  const body=box.lastElementChild, follow=body.scrollHeight-body.scrollTop-body.clientHeight<24;
+  const body=box.lastElementChild, follow=!_drawing&&body.scrollHeight-body.scrollTop-body.clientHeight<24;
   // A text node: what a model thinks is never read as markup.
   box._text.appendData(text);
   box._ms+=ms||0; labelThinkBox(box);
@@ -558,33 +680,45 @@ function addThinking(row,text,ms){
   return box;
 }
 function liveThinking(d){
-  const row=ensureLiveAssistant();
-  let text=d.text||''; if(!text) return;
-  const box=rowThinkBox(row);
+  let text=d.text||'';
+  const old=live.row&&thinkBoxOf(live.row), more=!!(old&&(old._from||d.reclaim));
+  // Each step's thoughts are a paragraph of their own, without the blank lines models wrap
+  // them in: those were on screen while it streamed and gone in the saved chat.
+  if(!more) text=text.replace(/^\s+/,'');
+  if(!text) return;
+  if(!more&&old&&old._text.length) text='\n\n'+text;
+  const row=ensureLiveAssistant(), box=rowThinkBox(row);
+  if(!more&&!live.stepThoughts) live.stepThoughts={length:box._text.length,ms:box._ms};
   if(d.reclaim){
     // What this step had shown as its answer was still the model thinking, and so was the
     // time it took.
-    if(live.body){
-      if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
-      live.body.remove(); live.body=null; live.raw='';
-    }
+    dropLiveBody();
     if(box._ended) box._ms+=Date.now()-box._ended;
-  } else if(!box._from&&box._text.length&&!/^\n/.test(text)) text='\n\n'+text;
+  }
   if(d.delta&&!box._from){ box._from=Date.now(); box.classList.add('live'); live.thinkBox=box; }
-  addThinking(row,text,0);
+  addThinking(row,text,d.ms);
 }
 function finishThinking(){
   const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
   box._ended=Date.now(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
+  box._text.data=box._text.data.trimEnd();
   box.classList.remove('live'); labelThinkBox(box);
 }
-function addPlanBlock(steps){
-  if(!steps||!steps.length) return null;
-  const p=document.createElement('div'); p.className='plan-box';
-  p.innerHTML='<div class="ph">Plan</div><ol>'+steps.map(s=>'<li>'+esc(s)+'</li>').join('')+'</ol>';
-  getThread().appendChild(p); scrollDown(); return p;
+// The plan of a reply, above the text it came with. One per reply, like the gateway's: a model
+// that repeats it in every step does not get a second box.
+function addPlanBlock(steps,done){
+  if(live.planned||!steps||!steps.length) return;
+  let box=live.planBox;
+  if(!box){
+    box=live.planBox=document.createElement('div'); box.className='plan-box';
+    box.innerHTML='<div class="ph">Plan</div><ol></ol>';
+    ensureLiveAssistant();
+    if(live.body) live.body.before(box); else addPart(box);
+  }
+  const html=steps.map(s=>'<li>'+_inline(esc(s))+'</li>').join('');
+  if(box._html!==html) box.lastElementChild.innerHTML=box._html=html;
+  live.planned=done===true;
 }
-function stripHud(text){ return (text||'').replace(HUD_RX,'').trim(); }
 
 // Panel types that render inline in the chat and the user can act on.
 const INTERACTIVE_TYPES=new Set(['actions','choices','form','checklist']);
@@ -597,14 +731,13 @@ function renderPanels(text){
   found.forEach(({raw,obj})=>{
     const type=(obj.panel||'').toLowerCase();
     if(type==='clear') return;
-    if(state.renderedPanels.has(raw)) return;
-    // Interactive panels live inline in the conversation thread.
+    // Interactive panels live inline in the conversation, in the reply that asked.
     if(INTERACTIVE_TYPES.has(type)){
       const el=buildInteractive(obj); if(!el) return;
-      state.renderedPanels.add(raw);
-      getThread().appendChild(el); scrollDown();
+      addPart(el); scrollDown();
       return;
     }
+    if(state.renderedPanels.has(raw)) return;
     // Durable visual output belongs in the workspace beside the conversation.
     const inner=buildPanelInner(obj); if(!inner) return;
     state.renderedPanels.add(raw);
@@ -1966,8 +2099,8 @@ async function streamEdit(idx,text){
     setConnectionState('online');
     const outcome=await readSSE(response,handle);
     clearThinking();
-    if(state.busy) finishTurn(!outcome.hadError,!outcome.hadError);
-    if(outcome.hadError) await reconcileCurrent(outcome.errorText);
+    if(state.busy) finishTurn(!outcome.hadError,!outcome.refused);
+    if(outcome.refused) await reconcileCurrent(outcome.errorText);
   }catch(e){
     if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false,false); return; }
     setConnectionState('offline'); clearThinking();
@@ -2018,102 +2151,88 @@ function editMsg(idx,row,origText){
     if(e.key==='Escape'){e.preventDefault();e.stopPropagation();cancel();}
   });
 }
-function addAssistant(html, tools, raw){
-    const r=document.createElement('div'); r.className='msg-row assistant';
-    if(raw) r._rawParts=[raw];
-    if(!html) r.classList.add('tool-only');
-    r.innerHTML=avatarHTML()+'<div class="assistant-content">'+
-      '<details class="tool-activity hidden"><summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary">Used tools</span></summary><div class="tool-list"></div></details>'+
-      '<div class="msg-body">'+(html||'')+'</div>'+
-      '<div class="msg-actions reply">'+REPLY_ACTIONS_HTML+'</div></div>';
-    wireReplyActions(r);
-    getThread().appendChild(r);
-    (tools||[]).forEach(t=>addToolRow(typeof t==='string'?{name:t}:t,true,r));
-    trimThread(); scrollDown(); return r;
-  }
+/* A reply is one row, whatever it took: the mark, then the reasoning and the tools folded at the
+   top, then what happened in the order it happened (text, plan, notes, a question), the numbers
+   and the buttons. Live and saved replies are both drawn by handle(), event by event. The page
+   had a second renderer for saved chats that made a row out of every step, and whatever was added
+   to the first was missing there. */
+function addAssistant(){
+  const r=document.createElement('div'); r.className='msg-row assistant tool-only';
+  r.innerHTML=avatarHTML()+'<div class="assistant-content">'+
+    '<details class="tool-activity hidden"><summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary">Used tools</span></summary><div class="tool-list"></div></details>'+
+    '<div class="msg-actions reply">'+REPLY_ACTIONS_HTML+'</div></div>';
+  wireReplyActions(r);
+  getThread().appendChild(r);
+  trimThread(); scrollDown(); return r;
+}
+// Add something to the reply being drawn, after everything that came before it.
+function addPart(el){
+  const row=ensureLiveAssistant();
+  row.querySelector('.msg-actions.reply').before(el);
+  keepThinkingLast(); return el;
+}
 function wireReplyActions(row){
   const acts=row.querySelector('.msg-actions.reply'); if(!acts) return;
-  _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>{
-    // Copy the reply as text the user can paste elsewhere — code blocks keep
-    // their fences, everything else loses its markup.
-    // The reply's own markdown is the faithful copy: lists keep their numbers
-    // and line breaks, which reading the rendered blocks back ran together.
-    const raw=(row._rawParts||[]).map(t=>stripHud(t)).filter(Boolean).join('\n\n');
-    if(raw) return raw;
-    const bodies=[...row.querySelectorAll('.msg-body')]; if(!bodies.length) return '';
-    const parts=[];
-    bodies.forEach(body=>body.childNodes.forEach(n=>{
-        if(n.nodeType===1&&n.classList&&n.classList.contains('codeblock')){
-          const lang=(n.querySelector('.cb-lang')||{}).textContent||'';
-          parts.push('```'+lang+'\n'+(n.dataset.raw||'')+'\n```');
-        } else if(n.nodeType===1&&(n.tagName==='OL'||n.tagName==='UL')){
-          parts.push([...n.children].map((li,i)=>(n.tagName==='OL'?(i+1)+'. ':'- ')+(li.textContent||'').trim()).join('\n'));
-        } else parts.push((n.textContent||'').trim());
-      }));
-    return parts.filter(Boolean).join('\n\n');
-  });
+  // The reply's own markdown is the faithful copy: lists keep their numbers and line breaks,
+  // which reading the rendered blocks back ran together.
+  _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>replyText(row));
   acts.querySelector('[data-act="regen"]').onclick=()=>regenerate(row);
 }
+function replyText(row){ return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n'); }
 function syncToolActivity(activity){
   if(!activity) return;
   const rows=[...activity.querySelectorAll('.tool-row')];
   if(!rows.length){ activity.classList.add('hidden'); return; }
   activity.classList.remove('hidden');
   const pending=rows.some(row=>row.classList.contains('pending'));
-  const count=rows.reduce((total,row)=>total+(parseInt(row.dataset.cnt)||1),0);
+  const count=rows.length, unrun=rows.filter(row=>row.classList.contains('unrun')).length;
+  const failed=rows.filter(row=>row.classList.contains('bad')).length-unrun;
   const label=activity.querySelector('.tool-summary');
-  if(label) label.textContent=(pending?'Using ':'Used ')+count+' tool'+(count===1?'':'s')+(pending?'\u2026':'');
+  // The rows are folded away, so what went wrong in them has to be said here.
+  const text=(pending?'Using ':'Used ')+count+' tool'+(count===1?'':'s')+(pending?'\u2026':
+    (failed?', '+failed+' failed':'')+(unrun?', '+unrun+' not run':''));
+  if(label&&label.textContent!==text) label.textContent=text;
   activity.classList.toggle('running',pending);
-  activity.classList.toggle('has-error',!pending&&rows.some(row=>row.classList.contains('bad')));
+  activity.classList.toggle('has-error',!pending&&failed>0);
 }
-// The gateway sends both a singular phrase and a plural template with every tool
-// event, so a collapsed run reads "Listed 4 directories" rather than "list_dir x4".
-// Falling back to the raw name keeps an older gateway working.
-function toolLabel(t, count){
-  const one=t.label||t.name||'';
-  if(!count||count<=1) return one;
-  const many=t.label_plural;
-  if(many) return many.replace('{n}', count);
-  return one+' \u00d7'+count;
-}
-function addToolRow(t, done, hostRow){
-  // Collapse same-name tool calls, skipping over non-tool-row elements
-  // (info notes, assistant text, etc.) so that calls across iterations
-  // of the tool loop still collapse into one row.
-  const activity=hostRow&&hostRow.querySelector('.tool-activity');
-  const thread=activity?activity.querySelector('.tool-list'):getThread();
-  let prev=null;
-  for(let el=thread.lastElementChild; el; el=el.previousElementSibling){
-    if(el.classList.contains('tool-row')){ prev=el; break; }
-  }
-  if(prev && prev.dataset.name===t.name){
-    let cnt=prev.dataset.cnt ? parseInt(prev.dataset.cnt)+1 : 2;
-    prev.dataset.cnt=cnt;
-    const nameEl=prev.querySelector('.tname');
-    if(nameEl) nameEl.textContent=toolLabel(t,cnt);
-    if(t.summary){
-      const sumEl=prev.querySelector('.tsum');
-      if(sumEl) sumEl.textContent=t.summary;
-    }
-    if(!done){ prev.classList.remove('ok','bad'); prev.classList.add('pending'); }
-    else finishToolRow(prev,t);
-    syncToolActivity(activity);
-    scrollDown(); return prev;
-  }
-  const outcome=done?(t.ok===false?' bad':' ok'):' pending';
-  const row=document.createElement('div'); row.className='tool-row'+outcome;
-  row.setAttribute('role','status'); row.setAttribute('aria-live','polite');
-  row.dataset.name=t.name||'';
+// One row for each call. Calls of one tool used to share a row that kept only the last one's
+// target and result, so of five reads you could see one file, and a failed one not at all.
+function addToolRow(t){
+  const activity=ensureLiveAssistant().querySelector('.tool-activity');
+  const row=document.createElement('div'); row.className='tool-row pending';
+  row.dataset.name=t.name||''; row._tool=t;
   /* One status mark per row: a spinner while it runs, a check when it worked,
      a cross when it failed. It used to be a check from the start (and a
      chevron for commands), so a running or failed call looked done. */
   row.innerHTML='<span class="tool-icon" aria-hidden="true"><span class="tool-spin"></span>'+
     '<svg class="ico sm tool-ok"><use href="#i-check"/></svg><svg class="ico sm tool-bad"><use href="#i-close"/></svg></span>'+
-    '<span class="tname">'+esc(toolLabel(t,1))+'</span>'+
-    (t.summary?'<span class="tsum">'+esc(t.summary)+'</span>':'')+
+    '<span class="tname">'+esc(t.ask||t.label||t.name||'')+'</span>'+
+    (t.summary?'<span class="tsum" title="'+esc(t.summary)+'">'+esc(t.summary)+'</span>':'')+
     '<span class="tres"></span>';
-  if(done) finishToolRow(row,t);
-  thread.appendChild(row); syncToolActivity(activity); scrollDown(); return row;
+  activity.querySelector('.tool-list').appendChild(row);
+  live.toolRows.set(t.id||row,row);
+  syncToolActivity(activity); scrollDown(); return row;
+}
+// Results arrive with the id of their call. The page used to keep only the last row it had
+// drawn, so with several calls in one message a row span for ever or showed another's result.
+function toolRowFor(d){
+  const row=live.toolRows.get(d.id); if(row) return row;
+  return [...live.toolRows.values()].find(r=>r.classList.contains('pending')&&r.dataset.name===(d.name||''));
+}
+// Why a call never ran, as words for a person, or '' when it did run.
+function unrunReason(line){
+  const m=/^ERROR:\s*(?:(?:permission denied|blocked by hook) \((.*)\)|((?:denied by|the user did not approve|not approved|plan mode is|dry run is|tool '\S+' is not in).*?)\.?)\s*$/i.exec(String(line||'')); if(!m) return '';
+  const why=m[1]||m[2];
+  if(/^denied by the user, who said never/i.test(why)) return 'Not run: you said never for this tool';
+  if(/^(?:user denied|denied by the user|the user did not approve)/i.test(why)) return 'You said no';
+  if(/nobody answered/i.test(why)) return 'Not run: nobody answered in time';
+  if(/^the reply was stopped/i.test(why)) return 'Stopped';
+  if(/^permission cache: never/i.test(why)) return 'Not run: you said never for this tool';
+  if(/^plan mode/i.test(why)) return 'Not run: plan mode is on';
+  if(/^dry run/i.test(why)) return 'Not run: dry run is on';
+  if(/^denied by rule/i.test(why)) return 'Not run: your rule '+why.replace(/^denied by rule\s*/i,'')+' forbids it';
+  if(/not in an enabled tool group/i.test(why)) return 'Not run: this tool is turned off in Settings';
+  return 'Not run: '+why;
 }
 // What a successful memory or skill_save call says, as words for a person:
 // "OK: remembered [m_3f2a]: Prefers tabs" -> {title:'Memory updated', text:'Prefers tabs'}.
@@ -2128,14 +2247,16 @@ function memoryChipOf(name,line){
   return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2]};
 }
 function finishToolRow(row,t){
+  const tool=row._tool||{}, name=row.querySelector('.tname'), res=row.querySelector('.tres');
   const chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
+  row.classList.remove('pending','ok','bad','unrun');
+  closeCard(row,t);
   if(chip){
     // Saving something about you is worth seeing, the way other assistants say
     // "Memory updated", with a way straight to the list to check or undo it.
-    row.classList.remove('pending','bad'); row.classList.add('ok','memory-row');
-    const n=row.querySelector('.tname'); if(n) n.textContent=chip.title;
+    row.classList.add('ok','memory-row');
+    name.textContent=chip.title;
     const sum=row.querySelector('.tsum'); if(sum) sum.remove();
-    let res=row.querySelector('.tres'); if(!res){ res=document.createElement('span'); res.className='tres'; row.appendChild(res); }
     res.textContent=chip.text.slice(0,120);
     if(!row.querySelector('.memory-manage')){
       const b=document.createElement('button'); b.type='button'; b.className='memory-manage';
@@ -2145,18 +2266,17 @@ function finishToolRow(row,t){
     syncToolActivity(row.closest('.tool-activity'));
     return;
   }
-  row.classList.remove('pending','ok','bad');
-  if(t.ok===true) row.classList.add('ok');
-  else if(t.ok===false) row.classList.add('bad');
-  let res=row.querySelector('.tres');
-  if(t.ok===true||t.ok===false){
-    if(!res){res=document.createElement('span');res.className='tres';row.appendChild(res);}
-    // The icon carries pass/fail now, so the result is just what happened, in
-    // words: no tick prefix, and no "ERROR:" (the engine's marker, not a sentence).
-    const line=String(t.first_line||'').replace(/^ERROR:\s*/i,'');
-    res.textContent=line?line.slice(0,90):(t.ok?'':'Failed');
-    res.title=line;
-  } else if(res) res.textContent='';
+  // No outcome at all: the reply ended while it ran (Stop, or the app was closed).
+  const known=t.ok===true||t.ok===false, unrun=known?unrunReason(t.first_line):'Stopped';
+  row.classList.add(t.ok===true?'ok':'bad');
+  if(unrun) row.classList.add('unrun');
+  // "Ran command" is for one that ran; the others keep what was asked for.
+  name.textContent=(unrun?tool.ask:tool.label)||tool.label||tool.name||'';
+  // The icon carries pass/fail now, so the result is just what happened, in
+  // words: no tick prefix, and no "ERROR:" (the engine's marker, not a sentence).
+  const line=unrun||String(t.first_line||'').replace(/^ERROR:\s*/i,'')||(t.ok?'':'Failed');
+  res.textContent=line.slice(0,90);
+  res.title=line.slice(0,300);
   // The header counted "Using 3 tools…" and was never told the calls had
   // finished, so it said "Using" under a completed answer.
   syncToolActivity(row.closest('.tool-activity'));
@@ -2193,6 +2313,23 @@ function markSummary(row){
   n.title='This chat is longer than the model can read at once. You still have every message.';
   row.before(n);
 }
+// A note stands where it happened: inside the reply once there is one, above it until then. All
+// of them used to go to the end of the chat, below a reply that went on growing above them.
+function placeNote(n){
+  if(live.row&&live.row.isConnected) addPart(n); else { getThread().appendChild(n); keepThinkingLast(); }
+  scrollDown();
+}
+// What /help, /models and /diag answer: lines, many of them a name and its meaning lined up with
+// spaces for the terminal. Run together they were one solid paragraph.
+function noteLines(p,text){
+  p.classList.add('lines');
+  text.split('\n').forEach(line=>{
+    const pair=/^(\s*\S.*?)\s{2,}(\S.*)$/.exec(line);
+    (pair?pair.slice(1):[line]).forEach(part=>{
+      const cell=document.createElement('span'); cell.textContent=part||' '; if(!pair) cell.className='whole'; p.append(cell);
+    });
+  });
+}
 // A line about the chat itself. `how` is true for a problem, or {bad, actions:[{label, run}]}:
 // a problem with a known way out carries the button for it, so nobody has to go looking.
 function addNote(text, how){
@@ -2206,7 +2343,8 @@ function addNote(text, how){
   if(once&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
   const n=document.createElement('div'); n.className='note-row'+(bad?' err':'');
   n.setAttribute('role',bad?'alert':'status');
-  const p=document.createElement('div'); p.className='note-text'; p.textContent=text; n.append(p);
+  const p=document.createElement('div'); p.className='note-text'; n.append(p);
+  if(text.includes('\n')) noteLines(p,text); else p.textContent=text;
   if(actions.length){
     const row=document.createElement('div'); row.className='note-acts';
     actions.forEach(a=>{
@@ -2217,9 +2355,25 @@ function addNote(text, how){
     });
     n.append(row);
   }
-  getThread().appendChild(n); scrollDown();
-  return n;
+  placeNote(n); return n;
 }
+// Approval and question cards sit in the reply, below what led to them, and belong to the row of
+// their tool call. Once that call has a result the row says how it went and the card is done.
+function placeCard(box,tool,settle){
+  const waiting=[...live.toolRows.values()].filter(r=>r.classList.contains('pending'));
+  // A model may write `bash` where the card says `run_bash`: then it is the call that waits.
+  const row=waiting.filter(r=>r.dataset.name===tool).pop()||waiting.pop();
+  if(row) row._closeCard=settle;
+  addPart(box); scrollDown();
+}
+// The turn is parked on the answer, so the card gets the keyboard. Not while a dialog is open, not
+// if the user is mid-sentence in the composer, and not while they read further up: a button out of
+// sight would take the next Enter or Space for a yes.
+function focusCard(box){
+  const target=box.querySelector('.ask-input,.perm-btns .yes');
+  if(target&&_stick&&!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) target.focus({preventScroll:true});
+}
+function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; if(close) close(t); }
 // Why a reply ends where it does: stopped, failed or cut off. Saved with the chat (`ending`), so
 // this line is the same live and after coming back to it, where the reason used to be gone and
 // only the question was left. A failure's `code` says which way out to offer beside it.
@@ -2235,7 +2389,8 @@ function showPermission(d){
   // Show the patch before the buttons — approving a file change you can't see
   // is exactly what this preview exists to prevent.
   if(d.diff){
-    const pre=document.createElement('pre'); pre.className='perm-diff';
+    const pre=document.createElement('pre'); pre.className='perm-diff'; pre.tabIndex=0;
+    pre.setAttribute('aria-label','The change');
     d.diff.split('\n').forEach(line=>{
       const span=document.createElement('span');
       span.className = line.startsWith('+++')||line.startsWith('---') ? 'dh'
@@ -2316,11 +2471,14 @@ function showPermission(d){
   box.addEventListener('keydown',e=>{
     if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); btns.querySelector('.no').click(); }
   });
-  box.appendChild(btns); getThread().appendChild(box); scrollDown(true);
-  // The turn is parked on this answer, so the answer gets the keyboard: Enter
-  // approves at once. It used to need the mouse or a long Shift+Tab. Not while a
-  // dialog is open, and not if the user is mid-sentence in the composer.
-  if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) btns.querySelector('.yes').focus({preventScroll:true});
+  box.appendChild(btns);
+  placeCard(box,d.tool,()=>{
+    // Answered on another screen, or the reply was stopped: buttons nobody waits for go too.
+    const focused=box.contains(document.activeElement); box.remove();
+    if(focused&&!_visibleDialog()) input.focus();
+  });
+  // Enter approves at once. It used to need the mouse or a long Shift+Tab.
+  focusCard(box);
 }
 
 // Whether the turn that asked was still waiting for this answer.
@@ -2335,19 +2493,21 @@ async function postAnswer(url,body){
 // permission, and the turn is parked on the answer exactly the same way. Before this the tool
 // was terminal-only, so on the web the model was told to ask in its reply instead — which turned
 // a question with defined options into prose somebody had to answer in prose.
-function showQuestion(d){
+function showQuestion(d,saved){
   const box=document.createElement('div'); box.className='perm-box ask-box';
   box.setAttribute('role','group'); box.setAttribute('aria-label','Question');
-  box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>';
-
-  const settle=(text,failed)=>{
+  const question='<div class="pq">'+esc(d.question||'')+'</div>';
+  // The question stays in the chat with its answer: what follows makes no sense without them.
+  const settle=(text,denied)=>{
+    const focused=box.contains(document.activeElement);
     box.classList.add('decided');
-    box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>'
-      +'<div class="perm-decided'+(failed?' denied':'')+'">'+esc(text)+'</div>';
+    box.innerHTML=question+'<div class="perm-decided'+(denied?' denied':'')+'">'+esc(text)+'</div>';
+    if(focused&&!_visibleDialog()) input.focus();
   };
+  if(saved){ addPart(box); settle(d.answer||'Not answered',!d.answer); return; }
+  box.innerHTML=question;
   const send=(text)=>{
     settle(text);
-    if(!_visibleDialog()) input.focus();
     postAnswer('/api/answer',{id:d.id,answer:text})
       .then(taken=>{ if(!taken) settle('Too late: this was no longer waiting for an answer',true); });
   };
@@ -2356,7 +2516,7 @@ function showQuestion(d){
   if(options.length){
     const btns=document.createElement('div'); btns.className='perm-btns';
     options.forEach(opt=>{
-      const b=document.createElement('button');
+      const b=document.createElement('button'); b.type='button';
       b.className='yes'; b.textContent=opt;
       b.onclick=()=>send(opt); btns.appendChild(b);
     });
@@ -2374,19 +2534,19 @@ function showQuestion(d){
   go.type='button'; go.className='yes'; go.textContent='Answer';
   const submit=()=>{ const v=field.value.trim(); if(v) send(v); };
   go.onclick=submit;
-  field.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); submit(); } });
+  field.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); submit(); } });
   row.appendChild(field); row.appendChild(go); box.appendChild(row);
 
-  getThread().appendChild(box); scrollDown(true);
-  // Not while the person is typing something else: the rest of that sentence landed in
-  // here, and their Enter sent it as the answer.
-  if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) field.focus({preventScroll:true});
+  placeCard(box,'ask_user_question',t=>{
+    if(!box.classList.contains('decided')) settle(t.ok?t.result||t.first_line:'Not answered',!t.ok);
+  });
+  focusCard(box);
 }
 
 // ---- SSE STREAM READER (shared) -------------------------------------------
 async function readSSE(response, onEvent){
   if(!response||!response.body) throw new Error('Response stream is unavailable.');
-  const reader=response.body.getReader(), dec=new TextDecoder(); let buf='', ended=false, hadError=false, errorText='';
+  const reader=response.body.getReader(), dec=new TextDecoder(); let buf='', ended=false, hadError=false, errorText='', refused=false;
   while(true){
     let chunk;
     try{chunk=await reader.read();}catch(e){
@@ -2398,7 +2558,8 @@ async function readSSE(response, onEvent){
     while((i=buf.indexOf('\n\n'))>=0){ const line=buf.slice(0,i); buf=buf.slice(i+2);
       if(line.startsWith('data: ')){
         let event; try{event=JSON.parse(line.slice(6));}catch(e){throw new Error('The gateway sent an invalid stream event.');}
-        if(event.kind==='error'){ hadError=true; errorText=String((event.data&&event.data.text)||''); }
+        // `refused`: the turn never began, so the saved chat doesn't have this message.
+        if(event.kind==='error'){ hadError=true; errorText=String((event.data&&event.data.text)||''); refused=!!(event.data&&event.data.refused); }
         onEvent(event);
         /* "end" is the turn's last word. Waiting for the socket to close as well
            kept Stop showing, and the next message queued, for as long as the
@@ -2410,44 +2571,31 @@ async function readSSE(response, onEvent){
     if(ended) break;
   }
   if(!ended) throw new Error('Response stream ended before completion.');
-  return {hadError,errorText};
+  return {hadError,errorText,refused};
 }
 
 // ---- LIVE TURN --------------------------------------------------------------
-let live={row:null,body:null,raw:'',toolRow:null,thinking:null,thinkBox:null,turnStart:null,tokensIn:0,tokensOut:0};
+// The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is final.
+const newLive=()=>({row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,turnStart:null,tokensIn:0,tokensOut:0});
+let live=newLive();
 let _liveRenderFrame=0;
 let _liveLastPaint=0;
 function resetLive(){
   if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
   _liveRenderFrame=0;
-  live={row:null,body:null,raw:'',toolRow:null,thinking:null,thinkBox:null,turnStart:null,tokensIn:0,tokensOut:0};
+  live=newLive();
 }
 function ensureLiveAssistant(){
   if(live.row&&live.row.isConnected) return live.row;
-  live.row=addAssistant('');
+  live.row=addAssistant();
   // Copy and Regenerate appear when the reply is finished: while it streamed
   // they looked ready, but Regenerate did nothing and Copy took half a reply.
   live.row.classList.add('live');
   return live.row;
 }
 function ensureLiveBody(){
-  const row=ensureLiveAssistant();
-  let body=row.querySelector('.msg-body:not([data-settled])');
-  if(!body){
-    body=document.createElement('div'); body.className='msg-body';
-    row.querySelector('.msg-actions.reply').before(body);
-  }
-  live.body=body; live.raw=''; return body;
-}
-// Keep each finished stretch of the live reply as markdown, for Copy.
-function stashLiveRaw(){
-  if(live.row&&live.raw) (live.row._rawParts=live.row._rawParts||[]).push(live.raw);
-}
-function settleLiveSegment(){
-  stashLiveRaw();
-  if(live.body){ flushLiveBody(); live.body.classList.remove('cursor'); live.body.dataset.settled='true'; }
-  finishThinking();
-  live.body=null; live.raw='';
+  const body=document.createElement('div'); body.className='msg-body';
+  addPart(body); live.body=body; live.raw=''; return body;
 }
 // md() parses a whole document, so running it on a half-arrived reply makes the
 // block structure flicker frame to frame: an unterminated ``` fence renders as
@@ -2458,41 +2606,54 @@ function settleLiveSegment(){
 // while the viewport is pinned to the bottom, which is what made the page bob
 // as it streamed. Complete the document before rendering it.
 function completeStreamingMarkdown(src,final){
-  let s=src||'';
-  // An odd number of fences means one is still open. Close it so the code
-  // renders as code from its first line rather than reflowing when it ends.
-  if(((s.match(/```/g)||[]).length)%2){ s+=(s.endsWith('\n')?'':'\n')+'```'; }
-  // Hold back a trailing line that is a block marker with nothing after it yet,
-  // or a table row whose delimiter has not arrived. One line of latency buys a
-  // stable layout; the next delta is milliseconds away.
-  if(final) return s;
-  const lines=s.split('\n');
-  // The line still being typed: hold it back while it is nothing but the start
-  // of a block marker. "1" is a paragraph, "1." is a paragraph, "1. go" is a
-  // list item — rendering the first two and then swallowing them is itself a
-  // height change, so nothing is shown until the line means something. Only a
-  // line with no newline after it is still being typed; a terminated one is
-  // final content and must render.
-  if(!s.endsWith('\n')&&lines.length){
-    const last=lines[lines.length-1];
-    if(last.trim()&&/^\s*(?:[-*+>|]+|#{1,6}|\d+[.)]?)\s*$/.test(last)) lines.pop();
+  const s=src||''; if(final) return s;
+  const lines=_lines(s); let last=lines.pop();   // the line still being typed
+  for(let i=0;i<lines.length;i++) if(_FENCE.test(lines[i])&&(i=_fenceEnd(lines,i))>=lines.length)
+    return lines.concat(/^\s*(?:`+|~+)\s*$/.test(last)?[]:last.replace(/`+$/,'')).join('\n');
+  // Hold it back while it is nothing but the start of a block marker or a fence. "1" is a
+  // paragraph, "1." is a paragraph, "1. go" is a list item — rendering the first two and then
+  // swallowing them is itself a height change, so nothing is shown until the line means something.
+  if(/^\s*(?:[-*+>|]+|#{1,6}|\d+[.)]?|``.*|~~~.*|\\\[?|\$\$?)\s*$/.test(last)) last='';
+  // A table is only a table once its |---| line is there in full; until then its header
+  // would be a paragraph.
+  const above=lines[lines.length-1]||'', first=!/^\s*\|/.test(above);
+  if(/^\s*\|/.test(last)&&first) last='';
+  else if(!first&&!/^\s*\|/.test(lines[lines.length-2]||'')&&/^[\s:|-]*$/.test(last)&&!(_TABLE_RULE.test(last)&&_splitRow(last).length===_splitRow(above).length)){ last=''; lines.pop(); }
+  // Close what is open in it, so a phrase is bold, code or a link from its first word and does not
+  // turn into one, with its markers in sight until then.
+  last=last.replace(/(^|[^\\])\\$/,'$1').replace(/\s*`{2,}[\w+#.-]*$/,'');
+  if((last.match(/`/g)||[]).length%2) last=last.endsWith('`')?last.slice(0,-1):last+'`';
+  else{
+    last=last.replace(/!\[[^\]]*(?:\](?:\([^)]*)?)?$/,'').replace(/(^|[^\\])\[([^\]]*)(?:\](?:\([^)]*)?)?$/,'$1$2').replace(/([^*])\*$/,'$1');
+    if((last.match(/\*\*/g)||[]).length%2) last=/\*\*\s*$/.test(last)?last.replace(/\*\*\s*$/,''):last.trimEnd()+'**';
+    else if(/(?:^|[\s(])\*[^\s*][^*]*$/.test(last)) last=last.trimEnd()+'*';
   }
-  // A table is only a table once its |---| delimiter lands; until then every
-  // row it has so far renders as a paragraph. A trailing empty element is the
-  // line that has not started yet, not a blank line, so it cannot end the run.
-  let end=lines.length;
-  while(end>0&&lines[end-1]==='') end--;
-  let cut=end;
-  while(cut>0&&/^\s*\|/.test(lines[cut-1])) cut--;
-  if(cut<end&&!lines.slice(cut,end).some(l=>l.includes('-')&&/^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(l))){
-    lines.length=cut;
-  }
-  return lines.join('\n');
+  // Maths can take several lines. A $$ or \[ inside code is none.
+  const all=lines.concat(last).join('\n');
+  let from=lines.length; while(from&&lines[from-1].trim()&&!_FENCE.test(lines[from-1])) from--;
+  const tail=lines.slice(from).concat(last).join('\n').replace(/`[^`]*`/g,'');
+  const open=[['\\[','\\]'],['\\(','\\)']].find(([a,b])=>tail.lastIndexOf(a)>tail.lastIndexOf(b));
+  if(open) return all.trimEnd()+open[1];
+  return tail.split('$$').length%2?all:all.trimEnd()+'$$';
+}
+// Only from the first block that changed. Drawing the whole reply again for every piece of text
+// threw away the reader's selection and any click on a code block's Copy, and made a long reply
+// slower with every line.
+function paintBlocks(body,blocks){
+  const old=body._blocks||[]; let same=0;
+  while(same<old.length&&same<blocks.length&&old[same]===blocks[same]) same++;
+  while(body.children.length>same) body.lastElementChild.remove();
+  if(blocks.length>same) body.insertAdjacentHTML('beforeend',blocks.slice(same).join(''));
+  body._blocks=blocks;
 }
 function paintLiveBody(final){
   _liveRenderFrame=0; _liveLastPaint=Date.now();
   if(!live.body||!live.body.isConnected) return;
-  live.body.innerHTML=md(completeStreamingMarkdown(stripHud(live.raw),final===true));
+  if(!final&&!live.planned) addPlanBlock(planSteps(live.raw));
+  const text=shownText(live.raw,final!==true);
+  // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
+  if(text.trim()) live.row.classList.remove('tool-only');
+  paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true)));
   live.body.classList.add('cursor'); scrollDown();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
@@ -2509,29 +2670,38 @@ function flushLiveBody(){
   if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
   paintLiveBody(true);
 }
+// The stretch of text being written is finished: a tool runs, a card opens, the reply ends.
 function settleLiveBody(){
   finishThinking();
-  if(!live.body) return;
-  flushLiveBody(); stashLiveRaw();
-  live.body.classList.remove('cursor');
+  const body=live.body; if(!body) return;
+  flushLiveBody();
+  body.classList.remove('cursor');
+  // Kept as markdown for Copy. What held only a plan or a tool call has nothing to show.
+  if(shownText(live.raw)) (live.row._rawParts=live.row._rawParts||[]).push(live.raw); else body.remove();
   live.body=null; live.raw='';
 }
 function dropLiveBody(){
-  if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
-  _liveRenderFrame=0;
+  if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
   if(live.body) live.body.remove();
   live.body=null; live.raw='';
+  if(live.row&&!live.row.querySelector('.msg-body')) live.row.classList.add('tool-only');
 }
-// The model is asked again from the start of this step. What the failed try had shown goes; the
-// steps before it stay. Every warning used to do this, and took the whole reply with it, the
-// tools it had used and all.
-function restartLiveStep(){
-  finishThinking(); dropLiveBody();
-  const row=live.row, box=row&&row.querySelector('.think-box'), before=live.thought;
-  if(box&&before&&before.length){ box._text.data=box._text.data.slice(0,before.length); box._ms=before.ms; labelThinkBox(box); }
-  else if(box) box.remove();
-  if(row&&!row.querySelector('.think-box,.tool-row,.msg-body[data-settled]')){ row.remove(); live.row=null; }
-  if(!live.thinking) showThinking(!!live.row);
+// The engine asked this step again and here is the new answer. Only the step goes: the whole reply
+// used to be removed, with the tools it had already used and the thoughts that led to them.
+function dropStep(){
+  live.retrying=false; finishThinking(); dropLiveBody();
+  const row=live.row, box=row&&thinkBoxOf(row), before=live.stepThoughts; live.stepThoughts=null;
+  if(box&&before){
+    box._text.data=box._text.data.slice(0,before.length); box._ms=before.ms;
+    if(before.length) labelThinkBox(box); else box.remove();
+  }
+  if(row&&!row.querySelector('.tool-row')&&row.querySelector('.assistant-content').children.length===2){ row.remove(); live.row=null; }
+}
+// The finished text of one step, live or saved, and the panels it asked for below it.
+function showAnswer(text){
+  if(!live.body&&shownText(text)) ensureLiveBody();
+  if(live.body){ live.raw=text; settleLiveBody(); }
+  renderPanels(text);
 }
 // ---- WAITING FOR THE MODEL ----------------------------------------------------
 // The wait before a local model's first word is mostly not thinking: a 21 GB model takes a minute
@@ -2635,17 +2805,17 @@ function placeStats(reply,stats){
 }
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
+  if(k==='ping') return;
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
   if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
   // Every step of a turn starts with one. After a tool has run, a local model reads the result for
   // seconds or minutes, and the screen showed nothing at all.
   if(k==='context'&&state.busy&&!live.thinking&&live.row) showThinking(true);
-  if(k==='context'){ const box=live.row&&live.row.querySelector('.think-box'); live.thought=box?{length:box._text.length,ms:box._ms}:null; }
-  if(k!=='thinking'&&k!=='context'&&k!=='chat_titled') finishThinking();
+  if(k!=='thinking'&&k!=='chat_titled') finishThinking();
+  if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='delta'){
     if(!live.body) ensureLiveBody();
-    live.row.classList.remove('tool-only');
     live.raw+=d.text||'';
     live.tokensOut+=Math.round((d.text||'').length/4);
     scheduleLiveBody();
@@ -2653,53 +2823,42 @@ function handle(ev){
     // `narration` is what a model says before it uses a tool when replies aren't streamed. It was
     // left out here, and there after a reload.
     const txt=(d.text||'');
-    if(!live.body&&stripHud(txt)){ensureLiveBody();live.body.innerHTML=md(stripHud(txt));live.raw=txt;live.row.classList.remove('tool-only');}
-    // Nothing left of it: the text was a tool call the model wrote out.
-    else if(live.body&&!stripHud(txt)) dropLiveBody();
-    else if(live.body){ live.raw=txt; flushLiveBody(); }
-    if(live.body) live.body.classList.remove('cursor');
-    renderPanels(txt);
+    showAnswer(txt);
     if(state.voiceOut){ const p=plain(txt); if(p) speak(p); }
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
-    // Above the reply it belongs to, where it also is when the chat is opened again. The reply
-    // goes on in the same place: cut in two here, its text appeared twice.
-    const box=addPlanBlock(d.steps||[]); if(box&&live.row) live.row.before(box);
+    addPlanBlock(d.steps||[],true);
   } else if(k==='tool_call'){
-    // The engine sends the plain-words label with every call. Dropping it here showed
-    // "read_file" while a reply streamed, and "Read a file" only after a reload.
-    const row=ensureLiveAssistant(); settleLiveSegment(); live.toolRow=addToolRow({name:d.name,label:d.label,label_plural:d.label_plural,summary:d.summary},false,row);
+    // Text still open here was the call itself, written out by a model without tool support:
+    // anything meant for the reader has arrived as `assistant` by now.
+    dropLiveBody(); addToolRow(d);
   } else if(k==='tool_result'){
-    if(live.toolRow){
-      // Live and reloaded tool rows deliberately share one finalizer so their
-      // status, result excerpt, and error treatment cannot drift again.
-      finishToolRow(live.toolRow,{ok:d.ok,first_line:d.first_line});
-      // The group's heading counts pending rows; without this it kept saying
-      // "Using 1 tool…" after the tool had finished and the reply was written.
-      syncToolActivity(live.toolRow.closest('.tool-activity'));
-      live.toolRow=null;
-    }
-  } else if(k==='permission'){ settleLiveSegment(); showPermission(d);
-  } else if(k==='question'){ settleLiveSegment(); showQuestion(d);
+    const row=toolRowFor(d); if(row) finishToolRow(row,d);
+  } else if(k==='permission'){ showPermission(d);
+  } else if(k==='question'){ showQuestion(d);
   } else if(k==='context'){
     // Used to arrive as an `info` message reading "sending ~N tokens to <model>", which this
     // had to recognise by its wording to keep out of the transcript. It is a number now.
-    live.tokensIn=+d.used||0;
+    live.tokensIn=+d.used||0; live.stepThoughts=null;
     showContextMeter(d);
   } else if(k==='compact'){
     // `turn` counts the person's messages; null means the model reads the whole chat again.
     markSummary(d.turn==null?null:getThread().querySelector('.msg-row.user[data-idx="'+(+d.turn)+'"]'));
-  } else if(k==='info'){
-    addNote(d.text,{once:true}); settleLiveBody(); keepThinkingLast();
-  } else if(k==='warn'){
-    if(d.restart) restartLiveStep();
-    addNote(d.text,{once:true}); keepThinkingLast();
-  } else if(k==='error'){ settleLiveBody(); addEnding({how:'failed',text:d.text||'Something went wrong. Try again.',code:d.code});
+  } else if(k==='info'||k==='warn'){
+    // `restart`: this step is being asked again. What it wrote stays until the new answer
+    // arrives; when that fails too, half an answer is better than none.
+    if(d.restart){ live.retrying=true; finishThinking(); if(!live.thinking) showThinking(!!live.row); }
+    else { live.retrying=false; settleLiveBody(); }
+    const note=addNote(d.text,{once:true});
+    if(note&&d.restart&&live.body) live.body.before(note);
+    keepThinkingLast();
+  } else if(k==='error'){
+    live.retrying=false; settleLiveBody();
+    addEnding({how:'failed',text:d.text||'Something went wrong. Try again.',code:d.code});
   } else if(k==='widget'){
     // show_widget SSE event — render a dedicated specialty card in the output
     // workspace, using the same renderer as fenced visual-output directives.
-    settleLiveSegment();
     renderWidget(d);
   } else if(k==='chat_titled'){
     // A new chat is named before its first reply, so it joins the sidebar now
@@ -2708,8 +2867,9 @@ function handle(ev){
     api('/api/bootstrap').then(b=>{ if(b&&Array.isArray(b.chats)){ state.chats=b.chats; state.projects=b.projects||state.projects; renderSessions(); } }).catch(()=>{});
     return;
   } else if(k==='done'){
-    flushLiveBody(); stashLiveRaw(); live.raw='';
-    if(live.body) live.body.classList.remove('cursor'); live.body=null;
+    settleLiveBody();
+    // The gateway's own count of the reasoning: a chat opened again shows that number.
+    const box=live.row&&thinkBoxOf(live.row); if(box&&d.thinking_ms){ box._ms=d.thinking_ms; labelThinkBox(box); }
     // `stats` is this turn alone; `usage` is the session's running total, which read like a
     // per-turn cost while silently growing every turn.
     const stats=statsRow(d.stats||{...(d.turn_usage||{}),cost:d.cost});
@@ -3287,6 +3447,40 @@ function switchDraft(cur){
 }
 window.addEventListener('pagehide',saveDraft);
 
+// A saved chat goes through the code that draws the live one, step by step, so the two cannot
+// drift apart.
+function drawSaved(messages){
+  let i=0;
+  const endReply=()=>{ if(live.row) live.row.classList.remove('live'); resetLive(); };
+  endReply();
+  // Every message scrolled to the end as it was added, and each time the browser laid out all of
+  // the chat so far: 300 messages took two seconds to open.
+  _drawing=true;
+  try{ messages.forEach(m=>{
+    if(m.role==='user'){
+      endReply();
+      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row.style.setProperty('--i',Math.min(i++,5));
+      if(m.summary_above) markSummary(row);
+      if(m.note) addNote(m.note,{once:true});
+    } else {
+      liveThinking({text:(m.thinking||[]).join('\n\n'),ms:m.thinking_ms});
+      addPlanBlock(m.plan,true);
+      if(m.content) showAnswer(m.content);
+      // Chats from before the results were kept have only the names of their tools.
+      const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]).map(t=>typeof t==='string'?{name:t,ok:true}:t);
+      tools.forEach(t=>{
+        const row=addToolRow(t);
+        if(t.question) showQuestion(t.question,true);
+        finishToolRow(row,t);
+        if(t.widget) renderWidget(t.widget);
+      });
+    }
+    (m.notes||[]).forEach(n=>addNote(n.text,{once:true}));
+    addEnding(m.ending);
+    const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(live.row,stats);
+  }); } finally { _drawing=false; }
+  endReply(); scrollDown();
+}
 function setCurrent(cur){
   switchDraft(cur);
   state.currentId=cur.id;
@@ -3299,40 +3493,8 @@ function setCurrent(cur){
   hideContextMeter();
   if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); return; }
   compactOrb(true);
-  let idx=0, pendingTools=[], pendingThinks=[], pendingMs=0;
-  // Reasoning is shown inside the reply it led to, so it waits for that row.
-  const withThinks=row=>{ if(pendingThinks.length){ addThinking(row,pendingThinks.join('\n\n'),pendingMs); pendingThinks=[]; pendingMs=0; } return row; };
   _stick=true;
-  cur.messages.forEach(m=>{
-    let row;
-    if(m.role==='user'){
-      if(pendingTools.length||pendingThinks.length){ const toolsRow=withThinks(addAssistant('',pendingTools)); toolsRow.style.setProperty('--i',Math.min(idx++,5)); pendingTools=[]; }
-      row=addUser(m.content); idx++;
-      if(m.summary_above) markSummary(row);
-      if(m.note) addNote(m.note,false);
-    }
-    else {
-      pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim())); pendingMs+=m.thinking_ms||0;
-      addPlanBlock(m.plan||[]);
-      const html=md(stripHud(m.content));
-      const hasContent=html&&html.trim();
-      // The backend pairs persisted calls with their summaries and results.
-      // Use that same shape as the live SSE renderer; falling back to names
-      // keeps older saved chats compatible.
-      const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]);
-      if(hasContent){
-        row=withThinks(addAssistant(html,pendingTools.concat(tools),m.content)); pendingTools=[]; renderPanels(m.content); idx++;
-        const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(row,stats);
-      }
-      else pendingTools.push(...tools);
-      if(m.ending){
-        if(pendingTools.length||pendingThinks.length){ row=withThinks(addAssistant('',pendingTools)); pendingTools=[]; idx++; }
-        addEnding(m.ending);
-      }
-    }
-    if(row) row.style.setProperty('--i',Math.min(idx-1,5));
-  });
-  if(pendingTools.length||pendingThinks.length){ const row=withThinks(addAssistant('',pendingTools)); row.style.setProperty('--i',Math.min(idx,5)); }
+  drawSaved(cur.messages);
   scrollDown(true);
   refreshContextMeter();
 }
@@ -4152,29 +4314,15 @@ function setBusy(on){
   if(bl){ bl.textContent=on&&live.thinking?waitLabel()+'…':''; }
   syncHint(); syncComposerState(); renderQueue(); _syncWorkspacePane();
 }
-// A turn that ends early (Stop, an error, a dropped connection) can leave an
-// approval card with live buttons and a tool row that says "Running…" forever.
-// The gateway has already answered "no" for the card, so a click would only post
-// an answer nobody is waiting for. Close them as what they are: not run.
+// A turn that ends early (Stop, an error, a dropped connection) can leave a tool row that says
+// "Running…" for ever, and a card with live buttons that nobody is waiting for any more.
 function settleStaleTurnUI(){
-  getThread().querySelectorAll('.perm-box:not(.decided)').forEach(box=>{
-    box.classList.add('decided');
-    box.querySelectorAll('.perm-btns,.ask-row').forEach(el=>el.remove());
-    const note=document.createElement('div'); note.className='perm-decided denied';
-    note.textContent='Not answered: the reply stopped';
-    box.appendChild(note);
-  });
-  getThread().querySelectorAll('.tool-row.pending').forEach(row=>{
-    row.classList.remove('pending'); row.classList.add('bad');
-    let res=row.querySelector('.tres'); if(!res){ res=document.createElement('span'); res.className='tres'; row.appendChild(res); }
-    res.textContent='Stopped';
-    syncToolActivity(row.closest('.tool-activity'));
-  });
-  live.toolRow=null;
+  [...live.toolRows.values()].forEach(row=>{ if(row.classList.contains('pending')) finishToolRow(row,{}); });
 }
 function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI(); _warmed='';
-  setBusy(false); refreshContextMeter();
+  // What is said from here on is not part of this reply.
+  setBusy(false); resetLive(); refreshContextMeter();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
@@ -4197,7 +4345,7 @@ async function abortGeneration({announce=true,refresh=true}={}){
   if(_abortCtrl) try{ _abortCtrl.abort(); }catch(e){}
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
-  clearThinking(); settleLiveBody();
+  clearThinking(); settleLiveBody(); settleStaleTurnUI();
   if(announce) addEnding({how:'stopped',text:'This reply was stopped.'}); finishTurn(false,refresh);
 }
 function restoreComposerDraft(text,presentation={}){
@@ -4266,10 +4414,9 @@ async function send(text,presentation={}){
     const outcome=await readSSE(res, handle);
     clearThinking();
     if(outcome.hadError){
-      const rejected=/still working|session is busy|busy or unavailable/i.test(outcome.errorText||'');
-      if(rejected){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
-      if(state.busy) finishTurn(false,false);
-      await reconcileCurrent(rejected?'Your message was not sent because the previous response was still finishing. Your draft was restored.':outcome.errorText);
+      if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
+      if(state.busy) finishTurn(false,!outcome.refused);
+      if(outcome.refused) await reconcileCurrent(outcome.errorText+' Your message was not sent and your draft was restored.');
       return;
     }
     if(state.busy) finishTurn(true);
@@ -4607,8 +4754,7 @@ function syncHeaderMenu(){
 function conversationText(){
   return [...getThread().querySelectorAll('.msg-row')].map(row=>{
     if(row.classList.contains('user')) return 'You:\n'+(row._displayMessage||row.querySelector('.bubble').textContent||'').trim();
-    const raw=(row._rawParts||[]).map(t=>stripHud(t)).filter(Boolean).join('\n\n');
-    const text=raw||[...row.querySelectorAll('.msg-body')].map(b=>(b.textContent||'').trim()).filter(Boolean).join('\n\n');
+    const text=replyText(row);
     return text?'Cagentic:\n'+text:'';
   }).filter(Boolean).join('\n\n');
 }
@@ -4622,7 +4768,10 @@ $('#hmCopy').onclick=()=>{
 $('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentId); };
 // The title is the chat's name; clicking it renames, as a file name would.
 $('#conversationTitle').onclick=()=>{ if(state.chats.some(c=>c.id===state.currentId)) showRename(state.currentId); };
-$('#jumpBtn').onclick=()=>{ scrollDown(true); $('#jumpBtn').classList.add('hidden'); };
+$('#jumpBtn').onclick=()=>{
+  scrollDown(true);
+  const card=getThread().querySelector('.perm-box:not(.decided)'); if(card) focusCard(card);
+};
 $('#voiceOutBtn').onclick=()=>{ toggleVoiceOut(); closeHeaderMenu(true); };
 
 $('#closeSessionsBtn').onclick=()=>closeSessions(true);

@@ -5821,7 +5821,8 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
                 )
                 return f"ERROR: {type(e).__name__}: {e}"
             if isinstance(result, str) and not result.startswith("ERROR"):
-                result = f"[note: '{name}' is an alias for '{canonical}']\n{result}"
+                # Last, not first: a tool row shows the first line of what came back.
+                result = f"{result}\n[note: '{name}' is an alias for '{canonical}']"
             return result
         import difflib
 
