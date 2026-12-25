@@ -251,12 +251,16 @@ class Tray:
         on_quit: Callable[[], None],
         on_check_updates: Callable[[], None] | None = None,
         on_install_cli: Callable[[], None] | None = None,
+        on_session_end: Callable[[], None] = lambda: None,
     ) -> None:
         self._icon_path = icon_path
         self._on_open = on_open
         self._on_quit = on_quit
         self._on_check_updates = on_check_updates
         self._on_install_cli = on_install_cli
+        self._on_session_end = on_session_end
+        self._clicked = on_open  # what a click on the last message does (Windows)
+        self._stopped = threading.Event()
         self._icon: Any = None
         self._detached = sys.platform == "darwin"
 
@@ -312,8 +316,17 @@ class Tray:
                 except Exception:
                     _log.debug("menu-bar icon left as a plain image", exc_info=True)
                 return True
-            self._icon = pystray.Icon("cagentic", image, "Cagentic", menu)
-            threading.Thread(target=self._icon.run, name="cagentic-tray", daemon=True).start()
+            self._icon = icon = pystray.Icon("cagentic", image, "Cagentic", menu)
+            setup = None
+            if sys.platform == "win32":
+                from . import desktop_windows
+
+                desktop_windows.teach_tray_icon(icon, self._on_session_end, self._message_clicked)
+                gone = self._stopped = threading.Event()
+                setup = lambda icon: desktop_windows.show_tray_icon(icon, gone)  # noqa: E731
+            threading.Thread(
+                target=icon.run, args=(setup,), name="cagentic-tray", daemon=True
+            ).start()
             return True
         except Exception:
             _log.warning("tray icon unavailable; closing the window will quit", exc_info=True)
@@ -324,14 +337,43 @@ class Tray:
     def running(self) -> bool:
         return self._icon is not None
 
-    def notify(self, message: str) -> None:
+    def notify(
+        self, message: str, title: str = "Cagentic", clicked: Callable[[], None] | None = None
+    ) -> None:
+        """Show a message of the system. A click on it opens the app, or does *clicked*; only on
+        Windows, as nowhere else pystray would hear of it."""
+        self._clicked = clicked or self._on_open
         try:
             if self._icon is not None:
-                self._icon.notify(message, "Cagentic")
+                if sys.platform == "win32":
+                    from .desktop_windows import message_fits
+
+                    message, title = message_fits(message, 255), message_fits(title, 63)
+                self._icon.notify(message, title)
         except Exception:
-            _log.debug("tray notification failed", exc_info=True)
+            _log.warning("could not show a message at the tray icon", exc_info=True)
+
+    def _message_clicked(self) -> None:
+        # Not here: the icon's window answers nobody until this returns.
+        threading.Thread(target=self._clicked, name="cagentic-tray-action", daemon=True).start()
+
+    def refresh(self) -> None:
+        """Draw the menu again after something it shows was changed elsewhere."""
+        icon = self._icon
+        if icon is None:
+            return
+        try:
+            if self._detached:
+                from . import desktop_macos
+
+                desktop_macos.on_main_thread(icon.update_menu)
+            else:
+                icon.update_menu()
+        except Exception:
+            _log.debug("could not refresh the tray menu", exc_info=True)
 
     def stop(self) -> None:
+        self._stopped.set()
         icon, self._icon = self._icon, None
         if icon is None:
             return

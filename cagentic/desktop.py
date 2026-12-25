@@ -749,6 +749,8 @@ class DesktopApi:
 
         if desktop_background.autostart_supported():
             desktop_background.set_autostart(bool(enabled))
+            if self._app.tray is not None:
+                self._app.tray.refresh()  # it has the same switch
         return self.autostart()
 
     def open_data_folder(self) -> None:
@@ -891,11 +893,12 @@ class DesktopApp:
         Windows asks every window whether it may end, and pywebview passes that on as one more
         click on the close button. "No, hidden instead" stopped the shutdown, with "This app is
         preventing you from shutting down" on the screen. This runs after pywebview's own handler.
+        The tray icon's window is asked as well (`desktop_windows.teach_tray_icon`). It is only a
+        question: when another program says no, Cagentic goes on, and closing it still hides it.
         """
 
         def on_form_closing(sender: Any, args: Any) -> None:
             if str(args.CloseReason) == "WindowsShutDown":
-                self._quitting = True
                 args.Cancel = False
 
         try:
@@ -1120,13 +1123,14 @@ class DesktopApp:
             self.on_closed()
 
     def end_with_the_session(self) -> None:
-        """macOS ends the process as soon as this returns. Nobody can be asked any more, so what a
-        download had is removed at the next start, which says that it didn't finish."""
+        """The computer shuts down, or the person signs out: the system ends the process as soon as
+        this returns. Nobody can be asked any more, so what a download had is removed at the next
+        start, which says that it didn't finish."""
         self._quitting = True
         self._remember_geometry()
         self._end()
         if self._runtime is not None:
-            self._runtime.join(5)  # a logout waits for this
+            self._runtime.join(4)  # saving the replies and the rest; Windows waits for 5 s
 
     def _remember_geometry(self) -> None:
         """While there still is a window: once it is gone, nobody knows whether it filled the
@@ -1611,6 +1615,7 @@ def main(argv: list[str] | None = None) -> int:
             on_install_cli=app.install_terminal_command
             if mac_app and getattr(sys, "frozen", False)
             else None,
+            on_session_end=app.end_with_the_session,
         )
         if tray.start():
             app.tray = tray

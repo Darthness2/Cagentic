@@ -7,7 +7,9 @@ neither knows of the other or of what Windows asks of an app that lives in the t
 - sharp text on a display set to 125 % or more, which has to be asked for before the first window
   of the process, and pystray's comes before pywebview's;
 - a window that comes back the way it was: at a place that is on a screen today, in full view, and
-  filling the screen if it did.
+  filling the screen if it did;
+- a tray icon that is really there after sign-in, that lets Windows end, and whose messages do
+  something when they are clicked.
 
 The trade: this talks to Windows directly, through ctypes and without the two libraries' help, so
 each function is small and best effort. What Windows refuses is logged and left; nothing in here
@@ -19,8 +21,9 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
+import threading
 from ctypes import wintypes
-from typing import Any
+from typing import Any, Callable
 
 _log = logging.getLogger("cagentic.desktop")
 
@@ -78,7 +81,8 @@ def work_area(x: int | None, y: int | None, width: int) -> tuple[int, int, int, 
         if not user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
             return None
         work = info.rcWork
-        return tuple(int(v / scale) for v in (work.left, work.top, work.right, work.bottom))
+        left, top = int(work.left / scale), int(work.top / scale)
+        return left, top, int(work.right / scale), int(work.bottom / scale)
     except (AttributeError, OSError):
         _log.debug("can't tell where the screens are", exc_info=True)
         return None
@@ -112,3 +116,80 @@ def hand_over_focus() -> None:
             _dll("user32").AllowSetForegroundWindow(wintypes.DWORD(0xFFFFFFFF))  # ASFW_ANY
         except (AttributeError, OSError):
             _log.debug("could not hand over the focus", exc_info=True)
+
+
+# -------------------------------------------------------------------------- the tray icon ---
+
+
+# What Windows sends to the window behind the icon.
+QUERY_END_SESSION, END_SESSION = 0x0011, 0x0016
+RIGHT_CLICK, MESSAGE_CLICKED = 0x0205, 0x0405  # WM_RBUTTONUP, NIN_BALLOONUSERCLICK
+# Seconds between two looks whether the icon is there. After that the taskbar is not just busy.
+LOOK_AGAIN = (1, 2, 4, 8, 15, 30, 30, 60, 60, 120)
+
+
+def teach_tray_icon(
+    icon: Any, on_session_end: Callable[[], None], on_message_clicked: Callable[[], None]
+) -> None:
+    """Give the hidden window of pystray's icon the answers that pystray leaves out.
+
+    It says 0 to all it doesn't know. Asked whether Windows may end, that is a "no": it could hold
+    up a shutdown, and without a window on the screen the app is ended there and then, before it
+    has saved anything. A click on one of the icon's messages did nothing. And the menu was as old
+    as the last click on it, so "Start when I sign in" kept its tick after it had been turned off
+    in Settings.
+    """
+    from pystray._util import win32
+
+    own = icon._message_handlers[win32.WM_NOTIFY]
+
+    def on_icon(wparam: int, lparam: int) -> Any:
+        if lparam == MESSAGE_CLICKED:
+            return on_message_clicked()
+        if lparam == RIGHT_CLICK:
+            icon.update_menu()
+        return own(wparam, lparam)
+
+    def on_end(ends: int, lparam: int) -> int:
+        if ends:  # else somebody else said no
+            on_session_end()  # Windows waits for this
+        return 0
+
+    icon._message_handlers.update(
+        {
+            win32.WM_NOTIFY: on_icon,
+            QUERY_END_SESSION: lambda wparam, lparam: 1,
+            END_SESSION: on_end,
+        }
+    )
+
+
+def show_tray_icon(icon: Any, gone: threading.Event) -> None:
+    """Show the icon, and see to it that it is there. For a thread of its own, until *gone*.
+
+    Windows takes an icon only when the taskbar answers in time, which right after sign-in it often
+    doesn't. pystray asks once and doesn't look at the answer: Cagentic ran on without an icon,
+    and there was no way to it but starting it again.
+    """
+    from pystray._util import win32
+
+    icon.visible = True
+    for pause in LOOK_AGAIN:
+        look = win32.NOTIFYICONDATAW(
+            cbSize=ctypes.sizeof(win32.NOTIFYICONDATAW), hWnd=icon._hwnd, uFlags=0
+        )
+        if win32.Shell_NotifyIcon(win32.NIM_MODIFY, look) or gone.wait(pause):
+            return
+        _log.info("the tray icon isn't there yet; trying again")
+        icon._show()
+
+
+def message_fits(text: str, room: int) -> str:
+    """*text* as far as Windows has room for it, counted as Windows does: an emoji is two.
+
+    pystray fails on a longer one, and the message never showed.
+    """
+    raw = text.encode("utf-16-le", "replace")
+    if len(raw) <= room * 2:
+        return text
+    return raw[: (room - 1) * 2].decode("utf-16-le", "ignore").rstrip() + "…"

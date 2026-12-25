@@ -813,7 +813,9 @@ def test_window_preferences_round_trip():
         "",
     ],
 )
-def test_no_saved_window_size_keeps_the_app_from_opening(text):
+def test_no_saved_window_size_keeps_the_app_from_opening(text, monkeypatch):
+    # Not the screen of the computer that runs the tests.
+    monkeypatch.setattr(desktop.desktop_windows, "work_area", lambda x, y, width: None)
     (desktop._desktop_dir() / "window.json").write_text(text, encoding="utf-8")
     assert desktop.window_box(desktop.load_prefs()) == {
         "width": 1280,
@@ -823,8 +825,9 @@ def test_no_saved_window_size_keeps_the_app_from_opening(text):
     }
 
 
-def test_the_window_opens_where_it_was_unless_it_was_minimised(tmp_path):
+def test_the_window_opens_where_it_was_unless_it_was_minimised(tmp_path, monkeypatch):
     """Quit from the tray with the window minimised: its real size and place are still known."""
+    monkeypatch.setattr(desktop.desktop_windows, "work_area", lambda x, y, width: None)
     app, _window = make_app(tmp_path)
     app.on_resized(1500, 900)
     app.on_moved(200, 120)
@@ -1303,6 +1306,150 @@ def test_windows_can_shut_down_with_cagentic_in_the_tray(tmp_path, monkeypatch):
     assert form.FormClosing.fire("WindowsShutDown").Cancel is False
     assert form.FormClosing.fire("WindowsShutDown").Cancel is False, "it is asked twice"
     assert not app.window.questions
+    # Another program said no, and Windows goes on: the close button still only hides.
+    assert form.FormClosing.fire("UserClosing").Cancel is True
+
+
+class TrayWindow:
+    """pystray's icon as far as Windows talks to it: 0 for all it doesn't know."""
+
+    WM_NOTIFY = 0x400 + 11
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self._message_handlers = {self.WM_NOTIFY: self._on_notify}
+
+    def _on_notify(self, wparam: int, lparam: int) -> None:
+        self.asked.append(f"pystray {lparam:#x}")
+
+    def update_menu(self) -> None:
+        self.asked.append("menu")
+
+    def send(self, message: int, wparam: int = 0, lparam: int = 0) -> int:
+        return int(self._message_handlers.get(message, lambda w, l: 0)(wparam, lparam) or 0)
+
+
+@pytest.fixture
+def pystrays_windows_side(monkeypatch):
+    """`pystray._util.win32`, which can't be imported anywhere else."""
+    names = {"WM_NOTIFY": TrayWindow.WM_NOTIFY, "NIM_MODIFY": 1}
+    win32 = SimpleNamespace(**names, NOTIFYICONDATAW=lambda **fields: fields)
+    for name, module in (("pystray", SimpleNamespace()), ("pystray._util", SimpleNamespace())):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(sys.modules["pystray._util"], "win32", win32, raising=False)
+    monkeypatch.setattr("cagentic.desktop_windows.ctypes.sizeof", lambda _type: 976)
+    return win32
+
+
+def test_the_tray_icon_lets_windows_end_and_the_app_finish(tmp_path, pystrays_windows_side):
+    """Its hidden window answered "may Windows end?" with 0, which is a no, and the app was ended
+    without a word, in the middle of saving a reply."""
+    from cagentic import desktop_windows
+
+    app, _window = make_app(tmp_path)
+    saved = []
+    app._runtime = threading.Thread(target=lambda: (app._stop.wait(5), saved.append(True)))
+    app._runtime.start()
+    icon = TrayWindow()
+    desktop_windows.teach_tray_icon(icon, app.end_with_the_session, app.bring_forward)
+    assert icon.send(0x0011) == 1  # WM_QUERYENDSESSION
+    assert icon.send(0x0016, 0) == 0 and not app._stop.is_set(), "another program said no"
+    icon.send(0x0016, 1)  # WM_ENDSESSION: the process may be gone once this returns
+    assert saved == [True]
+
+
+def test_a_click_on_a_message_of_the_tray_icon_does_something(tmp_path, pystrays_windows_side):
+    from cagentic import desktop_background, desktop_windows
+
+    did: list[str] = []
+    both = threading.Event()
+    tray = desktop_background.Tray(tmp_path / "icon.png", lambda: did.append("open"), lambda: None)
+    icon = TrayWindow()
+    desktop_windows.teach_tray_icon(icon, lambda: None, tray._message_clicked)
+    tray._icon = SimpleNamespace(notify=lambda *text: did.append(text[0]))
+    tray.notify("Hello")
+    icon.send(icon.WM_NOTIFY, 0, 0x405)  # NIN_BALLOONUSERCLICK
+    tray.notify("A reminder", clicked=lambda: (did.append("bell"), both.set()))
+    icon.send(icon.WM_NOTIFY, 0, 0x405)
+    assert both.wait(2)
+    assert sorted(did) == ["A reminder", "Hello", "bell", "open"]
+    assert not icon.asked, "nothing for pystray in it"
+
+
+def test_the_tray_menu_is_drawn_when_it_is_opened(pystrays_windows_side):
+    # "Start when I sign in" kept its tick after it had been turned off in Settings.
+    from cagentic import desktop_windows
+
+    icon = TrayWindow()
+    desktop_windows.teach_tray_icon(icon, lambda: None, lambda: None)
+    icon.send(icon.WM_NOTIFY, 0, 0x205)
+    icon.send(icon.WM_NOTIFY, 0, 0x202)
+    assert icon.asked == ["menu", "pystray 0x205", "pystray 0x202"]
+
+
+def test_a_tray_icon_that_a_busy_taskbar_refused_is_asked_for_again(
+    monkeypatch, pystrays_windows_side
+):
+    from cagentic import desktop_windows
+
+    answers = iter([0, 0, 1])
+    pystrays_windows_side.Shell_NotifyIcon = lambda code, data: next(answers)
+    monkeypatch.setattr(desktop_windows, "LOOK_AGAIN", (0, 0, 0, 0, 0))
+    shown = []
+    icon = SimpleNamespace(visible=False, _hwnd=7, _show=lambda: shown.append(True))
+    desktop_windows.show_tray_icon(icon, threading.Event())
+    assert icon.visible and len(shown) == 2
+    # Quitting meanwhile: pystray waits for this thread, up to 5 s.
+    pystrays_windows_side.Shell_NotifyIcon = lambda code, data: 0
+    gone = threading.Event()
+    gone.set()
+    desktop_windows.show_tray_icon(icon, gone)
+    assert len(shown) == 2
+
+
+def test_a_long_message_is_cut_to_what_windows_has_room_for():
+    from cagentic.desktop_windows import message_fits
+
+    assert message_fits("Çay demle", 63) == "Çay demle"
+    for text in ("x" * 400, "ş" * 256, "🍵" * 200, "a" + "🍵" * 200):
+        short = message_fits(text, 255)
+        assert short.endswith("…") and len(short.encode("utf-16-le")) // 2 <= 255
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a real icon in the real taskbar")
+def test_the_real_tray_icon_answers_windows():
+    import ctypes
+    from ctypes import wintypes
+
+    pytest.importorskip("pystray")
+    from cagentic import desktop_background
+
+    send = ctypes.WinDLL("user32").SendMessageTimeoutW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    send.argtypes += [wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    ended, opened = threading.Event(), threading.Event()
+    tray = desktop_background.Tray(
+        ROOT / "cagentic" / "desktop_assets" / "cagentic.png",
+        on_open=opened.set,
+        on_quit=lambda: None,
+        on_session_end=ended.set,
+    )
+    assert tray.start()
+    icon = tray._icon
+    try:
+        deadline = time.monotonic() + 10
+        while not (icon._hwnd and icon.visible) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        tray.notify("Çay demle " * 60, "T" * 100)
+        answer = ctypes.c_size_t()
+        assert send(icon._hwnd, 0x0011, 0, 0, 2, 5000, ctypes.byref(answer))
+        assert answer.value & 0xFFFF_FFFF == 1, "Windows may end"
+        send(icon._hwnd, 0x0016, 1, 0, 2, 5000, ctypes.byref(answer))
+        assert ended.is_set(), "and waits for what this does"
+        send(icon._hwnd, 0x400 + 11, 0, 0x405, 2, 5000, ctypes.byref(answer))
+        assert opened.wait(2)
+    finally:
+        tray.stop()
 
 
 def test_a_shutdown_of_windows_is_seen_before_anything_is_hidden(tmp_path, monkeypatch):
