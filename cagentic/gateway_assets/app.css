@@ -606,6 +606,9 @@ body {
 }
 .note-row { font-size: var(--fs-xs); color: var(--text-dim); padding: 3px 0; }
 .note-row.err { color: var(--hot); }
+.note-text { overflow-wrap: anywhere; }
+.note-text.lines { display: grid; grid-template-columns: fit-content(50%) 1fr; gap: 3px var(--s-4); color: var(--text-2); white-space: pre-wrap; }
+.note-text.lines > .whole { grid-column: 1 / -1; }
 .note-acts { display: flex; flex-wrap: wrap; gap: var(--s-2); margin: var(--s-2) 0 var(--s-1); }
 .note-act {
   min-height: 32px; padding: 0 var(--s-3); background: none; border: 1px solid var(--border-h);

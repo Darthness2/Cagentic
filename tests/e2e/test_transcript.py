@@ -86,6 +86,14 @@ CASES: dict[str, list[tuple]] = {
         )
     ],
     "fails": [("", "", [READ]), ("Now the answer.", "Half an ans", OllamaError("it stopped"))],
+    "long": [
+        (
+            "",
+            "\n\n".join(f"Line {i}." for i in range(80)),
+            [call("run_bash", command="git status")],
+        ),
+        ("", "Done.", []),
+    ],
     "retried": [("", "", [READ]), ("Now the answer.", "The full ans", ConnectionResetError())],
 }
 
@@ -238,3 +246,53 @@ def test_stop_closes_an_open_approval(app, page) -> None:
     assert page.query_selector(".perm-box") is None
     assert page.inner_text(".tool-summary") == "Used 1 tool, 1 not run"
     assert page.text_content(".tool-row .tres") == "Stopped"
+
+
+def view(pg) -> dict:
+    return pg.evaluate(
+        "(() => { const l=document.querySelector('#log'), p=document.querySelector('#jumpBtn');"
+        " return {top:l.scrollTop, below:Math.round(l.scrollHeight-l.scrollTop-l.clientHeight),"
+        " pill:p.classList.contains('hidden')?'':p.innerText.trim()}; })()"
+    )
+
+
+def test_reading_back_is_left_alone_while_the_reply_goes_on(app, page) -> None:
+    """A touchpad scrolls a few pixels at a time. Anything within 80px of the end counted as
+    following, so each step was undone by the next piece of text."""
+    app[1].pace = 0.03
+    say(page, "long")
+    until(lambda: view(page)["top"] > 100)
+    assert view(page)["below"] <= 1
+    page.mouse.move(640, 300)
+    page.mouse.wheel(0, -3)
+    until(lambda: view(page)["below"] > 60)
+    top = view(page)["top"]
+    app[1].pace = 0.0
+    page.wait_for_selector(".perm-box", state="attached")
+    # The question at the end neither pulls the view down nor takes the keyboard for a button
+    # that can't be seen: the next Enter or Space would have been a yes.
+    assert view(page)["top"] == top and view(page)["pill"] == "Approval needed"
+    assert page.evaluate("document.activeElement.closest('.perm-box')") is None
+
+    page.click("#jumpBtn")
+    until(lambda: view(page) == {**view(page), "below": 0, "pill": ""})
+    assert page.evaluate("document.activeElement.textContent").startswith("Approve")
+    page.keyboard.press("Enter")
+    finish(page)
+    # Following again, down to the line under the reply and whatever changes size after it.
+    until(lambda: view(page)["below"] <= 1)
+    page.set_viewport_size({"width": 700, "height": 500})
+    until(lambda: view(page)["below"] <= 1)
+    page.click(".tool-activity summary")
+    page.wait_for_selector(".tool-row", state="visible")
+
+
+def test_a_command_answers_in_lines_below_the_reply(page) -> None:
+    say(page, "plain")
+    finish(page)
+    page.fill("#input", "/help")
+    page.press("#input", "Escape")
+    page.press("#input", "Enter")
+    page.wait_for_selector(".j-thread > .note-row")  # its own row, not part of the last reply
+    lines = page.inner_text(".j-thread > .note-row").splitlines()
+    assert any(line.startswith("Commands") for line in lines) and len(lines) > 20

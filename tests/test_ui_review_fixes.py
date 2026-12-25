@@ -390,7 +390,7 @@ def test_an_approval_prompt_says_what_it_is_asking_in_plain_words() -> None:
         assert tool_labels.permission_label(name).split()[0] not in done, name
     assert tool_labels.permission_label("") == "Use a tool"
     prompt = _function("showPermission")
-    assert "d.label" in prompt and "btns.querySelector('.yes').focus(" in prompt
+    assert "d.label" in prompt and "focusCard(box);" in prompt
     assert "if(e.key==='Escape')" in prompt
 
 

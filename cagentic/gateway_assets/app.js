@@ -325,21 +325,52 @@ function plain(text){
   return shownText(text).replace(/```[\s\S]*?```/g,' code block ')
     .replace(/[#*`>_]/g,'').replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/\s+/g,' ').trim();
 }
-// Pin-to-bottom, but only when the user is already there. Unconditionally
-// yanking the viewport down on every streamed token makes it impossible to
-// read back through a long reply while it is still generating.
-const STICK_SLACK=80;   // px from the bottom that still counts as "at bottom"
-let _stick=true;
-function atBottom(){ return log.scrollHeight-log.scrollTop-log.clientHeight<=STICK_SLACK; }
+// The view follows the reply until the person moves up, by however little, and follows again once
+// they are back at the end. "Near the bottom" used to count as following, 80px of it: a touchpad
+// scrolls a few pixels at a time, so every step was undone by the next piece of text.
+const END_SLACK=48;     // px from the end, on the way down, that counts as being back
+let _stick=true, _lastTop=0;
+function gapBelow(){ return log.scrollHeight-log.scrollTop-log.clientHeight; }
 log.addEventListener('scroll',()=>{
-  _stick=atBottom();
-  const btn=$('#jumpBtn'); if(btn) btn.classList.toggle('hidden',_stick);
+  const top=log.scrollTop, gap=gapBelow();
+  // The page itself only moves the view down, or up with content that went away, and then the
+  // end is still on screen. A display scaled to 125% leaves up to a pixel of gap there.
+  if(top<_lastTop){ if(gap>1.5) _stick=false; }
+  else if(top>_lastTop&&gap<=END_SLACK) _stick=true;
+  _lastTop=top; syncJump();
 });
+// Before the scroll it causes: text arriving in between would take the step back.
+log.addEventListener('wheel',e=>{
+  if(e.deltaY>=0||log.scrollTop<=0) return;
+  // Over a code block or a list that scrolls by itself, the chat does not move.
+  for(let n=e.target;n&&n!==log;n=n.parentElement) if(n.scrollTop>0&&/auto|scroll/.test(getComputedStyle(n).overflowY)) return;
+  _stick=false; syncJump();
+},{passive:true});
+// Opening the thoughts or the tools of a reply is reading, not following: the end must not come
+// up from below and push them out of view.
+log.addEventListener('click',e=>{
+  const summary=e.target.closest&&e.target.closest('summary'); if(!summary) return;
+  if(!summary.parentElement.open) _stick=false;
+  else setTimeout(()=>{ if(gapBelow()<=END_SLACK) _stick=true; syncJump(); });
+},true);
+function syncJump(){
+  const btn=$('#jumpBtn'); if(!btn) return;
+  const away=!_stick&&gapBelow()>END_SLACK, card=away&&getThread().querySelector('.perm-box:not(.decided)');
+  btn.classList.toggle('hidden',!away);
+  // The reply waits for an answer nobody can see from here.
+  const text=card?(card.classList.contains('ask-box')?'Question for you':'Approval needed'):'Latest', label=btn.querySelector('span');
+  if(label&&label.textContent!==text){ label.textContent=text; btn.setAttribute('aria-label',card?text+', jump to it':'Jump to latest message'); }
+}
 function scrollDown(force){
   if(force===true) _stick=true;
-  if(!_stick) return;
-  log.scrollTop=log.scrollHeight;
+  // Noted here, or the event this causes would read as the person moving down.
+  if(_stick){ log.scrollTop=log.scrollHeight; _lastTop=log.scrollTop; }
+  syncJump();
 }
+// What grows after it was drawn (an image, the line under a reply, the message box taking room
+// from the chat, a smaller window) used to leave the end of the reply below the edge.
+const _sizes=new ResizeObserver(()=>scrollDown());
+_sizes.observe(log);
 // Long sessions otherwise grow an unbounded DOM: a few hundred tool rows and
 // code blocks visibly degrade scrolling. Trim from the top, which is the part
 // already scrolled past, and say so rather than silently dropping history —
@@ -362,9 +393,9 @@ function trimThread(){
     thread.insertBefore(note,thread.firstChild);
   }
   // Keep the viewport where the user was reading rather than jumping.
-  if(!_stick) log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight));
+  if(!_stick){ log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight)); _lastTop=log.scrollTop; }
 }
-function getThread(){ let t=log.querySelector('.j-thread'); if(!t){t=document.createElement('div');t.className='j-thread';log.appendChild(t);} return t; }
+function getThread(){ let t=log.querySelector('.j-thread'); if(!t){t=document.createElement('div');t.className='j-thread';log.appendChild(t);_sizes.disconnect();_sizes.observe(log);_sizes.observe(t);} return t; }
 function setEmptyMode(empty){
   const app=$('#app'), starter=$('#starterPrompts'), list=$('#starterPromptList');
   if(app) app.classList.toggle('empty-chat',empty);
@@ -1990,7 +2021,7 @@ function addAssistant(){
 // Add something to the reply being drawn, after everything that came before it.
 function addPart(el){
   const row=ensureLiveAssistant();
-  (row.querySelector('.done-stats')||row.querySelector('.msg-actions.reply')).before(el);
+  row.querySelector('.msg-actions.reply').before(el);
   keepThinkingLast(); return el;
 }
 function wireReplyActions(row){
@@ -2141,6 +2172,17 @@ function placeNote(n){
   if(live.row&&live.row.isConnected) addPart(n); else { getThread().appendChild(n); keepThinkingLast(); }
   scrollDown();
 }
+// What /help, /models and /diag answer: lines, many of them a name and its meaning lined up with
+// spaces for the terminal. Run together they were one solid paragraph.
+function noteLines(p,text){
+  p.classList.add('lines');
+  text.split('\n').forEach(line=>{
+    const pair=/^(\s*\S.*?)\s{2,}(\S.*)$/.exec(line);
+    (pair?pair.slice(1):[line]).forEach(part=>{
+      const cell=document.createElement('span'); cell.textContent=part||' '; if(!pair) cell.className='whole'; p.append(cell);
+    });
+  });
+}
 // A line about the chat itself. `how` is true for a problem, or {bad, actions:[{label, run}]}:
 // a problem with a known way out carries the button for it, so nobody has to go looking.
 function addNote(text, how){
@@ -2154,7 +2196,8 @@ function addNote(text, how){
   if(once&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
   const n=document.createElement('div'); n.className='note-row'+(bad?' err':'');
   n.setAttribute('role',bad?'alert':'status');
-  const p=document.createElement('div'); p.className='note-text'; p.textContent=text; n.append(p);
+  const p=document.createElement('div'); p.className='note-text'; n.append(p);
+  if(text.includes('\n')) noteLines(p,text); else p.textContent=text;
   if(actions.length){
     const row=document.createElement('div'); row.className='note-acts';
     actions.forEach(a=>{
@@ -2172,7 +2215,14 @@ function addNote(text, how){
 function placeCard(box,tool,settle){
   const row=[...live.toolRows.values()].filter(r=>r.classList.contains('pending')&&(!tool||r.dataset.name===tool)).pop();
   if(row) row._closeCard=settle;
-  addPart(box); scrollDown(true);
+  addPart(box); scrollDown();
+}
+// The turn is parked on the answer, so the card gets the keyboard. Not while a dialog is open, not
+// if the user is mid-sentence in the composer, and not while they read further up: a button out of
+// sight would take the next Enter or Space for a yes.
+function focusCard(box){
+  const target=box.querySelector('.ask-input,.perm-btns .yes');
+  if(target&&_stick&&!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) target.focus({preventScroll:true});
 }
 function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; if(close) close(t); }
 function postAnswer(path,body){
@@ -2257,10 +2307,8 @@ function showPermission(d){
     const focused=box.contains(document.activeElement); box.remove();
     if(focused&&!_visibleDialog()) input.focus();
   });
-  // The turn is parked on this answer, so the answer gets the keyboard: Enter
-  // approves at once. It used to need the mouse or a long Shift+Tab. Not while a
-  // dialog is open, and not if the user is mid-sentence in the composer.
-  if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) btns.querySelector('.yes').focus({preventScroll:true});
+  // Enter approves at once. It used to need the mouse or a long Shift+Tab.
+  focusCard(box);
 }
 
 // The model asking *us* something. Distinct from an approval: it wants information, not
@@ -2310,8 +2358,7 @@ function showQuestion(d,saved){
   placeCard(box,'ask_user_question',t=>{
     if(!box.classList.contains('decided')) settle(t.ok?t.result||t.first_line:'Not answered',!t.ok);
   });
-  // Not if the user is mid-sentence in the composer: their words went into the answer.
-  if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) field.focus({preventScroll:true});
+  focusCard(box);
 }
 
 // ---- SSE STREAM READER (shared) -------------------------------------------
@@ -3881,7 +3928,8 @@ function settleStaleTurnUI(){
 }
 function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI();
-  setBusy(false); refreshContextMeter();
+  // What is said from here on is not part of this reply.
+  setBusy(false); resetLive(); refreshContextMeter();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
@@ -4278,7 +4326,10 @@ $('#hmCopy').onclick=()=>{
 $('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentId); };
 // The title is the chat's name; clicking it renames, as a file name would.
 $('#conversationTitle').onclick=()=>{ if(state.chats.some(c=>c.id===state.currentId)) showRename(state.currentId); };
-$('#jumpBtn').onclick=()=>{ scrollDown(true); $('#jumpBtn').classList.add('hidden'); };
+$('#jumpBtn').onclick=()=>{
+  scrollDown(true);
+  const card=getThread().querySelector('.perm-box:not(.decided)'); if(card) focusCard(card);
+};
 $('#voiceOutBtn').onclick=()=>{ toggleVoiceOut(); closeHeaderMenu(true); };
 
 $('#closeSessionsBtn').onclick=()=>closeSessions(true);
