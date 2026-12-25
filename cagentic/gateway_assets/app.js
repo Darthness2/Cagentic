@@ -5914,7 +5914,7 @@ function mbRenderLibraryList(){
   const direct=exact?'<div class="mb-direct" data-row="'+esc(name)+'"><span class="mb-direct-text"><span>Download by its exact name</span><code>'+esc(name)+'</code></span>'+mbActionButton(name,{primary:true})+'</div>':'';
   const rows=mb.results.map((m,i)=>{
     const sizes=m.sizes.map(s=>s.toUpperCase()), fits=Object.values(m.fits||{});
-    return mbRow({i,raw:m.name,title:modelParts(m.name).title,desc:m.desc,on:mb.selected===m.name,have:here.some(n=>n===m.name||n.startsWith(m.name+':')),
+    return mbRow({i,raw:m.name,title:modelParts(m.name).title,desc:m.desc,on:mb.selected===m.name,have:here.some(n=>(n===m.name||n.startsWith(m.name+':'))&&!(mbInstalledRow(n)||{}).remote),
       line:[sizes.length>1?sizes[0]+' to '+sizes[sizes.length-1]:sizes[0]||'',...mbCaps((m.caps||[]).filter(c=>c==='vision'||c==='embedding'))],
       side:m.best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(m.best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
   }).join('');
@@ -5994,9 +5994,12 @@ function mbShowInstalled(){
   else $('#mbList').innerHTML=mbSkeleton(4);
 }
 function mbRenderInstalled(){
-  const list=$('#mbList'), q=mb.query.installed.trim();
+  const list=$('#mbList'), q=mb.query.installed.trim(), none=!mb.installed.length, typing=document.activeElement===$('#mbSearch');
   $('#mbDetail').innerHTML='';
-  if(!mb.ollamaUp&&!mb.installed.length){
+  // Nothing to filter or sort yet: the one thing to do gets the page, and the keyboard.
+  $('#modelsModal .mb-card').classList.toggle('mb-none',none);
+  if(none&&typing) requestAnimationFrame(()=>{ const next=list.querySelector('.btn-primary'); if(next) next.focus(); });
+  if(!mb.ollamaUp&&none){
     list.innerHTML=mbEmpty('Ollama isn’t running','It runs the models on this computer, so they are listed again as soon as it does.','<button class="btn-primary" type="button" data-ollama-start>Start Ollama</button>'); return;
   }
   const rows=mb.installed.filter(m=>mbMatches(m,q));

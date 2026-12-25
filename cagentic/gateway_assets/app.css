@@ -2572,7 +2572,7 @@ body {
   border-radius: var(--r-control); color: var(--text-dim);
   transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
 }
-.mb-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
+.mb-search:focus-within { border-color: var(--accent); }
 .mb-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font: var(--fs-sm) var(--ui); }
 /* The field and the list beside it have their own controls, not the browser's. */
 .mb-search input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; display: none; }
@@ -2594,6 +2594,7 @@ body {
 .mb-card[data-tab="recommended"] :is(.mb-list, .mb-toolbar), .mb-card[data-tab="installed"] .mb-detail { display: none; }
 .mb-card[data-tab="installed"] .mb-list { border-right: 0; padding: var(--s-3) max(var(--s-3), calc(50% - 440px)) var(--s-5); gap: 0; }
 .mb-card[data-tab="installed"] .mb-toolbar { padding-inline: max(var(--s-5), calc(50% - 428px)); }
+.mb-card[data-tab="installed"].mb-none .mb-toolbar { display: none; }
 
 /* A row: a name, a quiet line under it, and what matters for choosing at its right. */
 .mb-row {
