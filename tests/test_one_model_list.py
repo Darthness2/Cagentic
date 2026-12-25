@@ -73,6 +73,9 @@ class Engine:
         self.asked.append(("rm", model))
         self.shown = [m for m in self.shown if m["id"] != model]
 
+    def limit_context(self, _model):
+        pass
+
     def stop(self):
         pass
 
