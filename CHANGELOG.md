@@ -86,6 +86,7 @@ publishes a release.
   no longer moves up when the first reply ends.
 - The context meter is a small ring until half of the window is used. "Context 23%" after one short
   question read like a warning.
+- A message that Cagentic refused, because it had been restarted, is still there after Reload.
 
 ### Finding a chat
 
@@ -94,6 +95,8 @@ publishes a release.
   was last used. The box in the sidebar and that window used to find different things.
 - What was found in messages is added at the end, so nothing moves under the pointer, and Enter
   waits for it when nothing else matches.
+- Letters typed right after Ctrl+K all arrive. The first ones could get lost, and Enter then opened
+  something else. The same goes for the model menu.
 - **A chat found by what was said opens at that place**, lit up for a moment, instead of at its end.
 - **A row in the chat list opens wherever you click it.** Only the words reacted, with 11 pixels
   above and below them that lit up and did nothing.

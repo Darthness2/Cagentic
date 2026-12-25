@@ -111,6 +111,13 @@ def test_what_was_said_is_found_too_and_opening_it_shows_where_it_is(page) -> No
     expect(active).to_be_hidden()  # and it can be closed again
 
 
+def test_the_first_letters_after_the_shortcut_arrive(page) -> None:
+    # The cursor came a frame late: "the fence" searched for "nce", and Enter opened Settings.
+    for opens, box in (("openPalette()", "paletteInput"), ("toggleModelMenu(true)", "mmSearch")):
+        assert page.evaluate(f"{opens}, document.activeElement.id") == box
+        page.keyboard.press("Escape")
+
+
 @pytest.mark.parametrize(
     "words, found",
     [("south wall canes", "Plant the raspberry canes along the south wall."), ("the fence", None)],

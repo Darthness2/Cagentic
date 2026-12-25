@@ -593,10 +593,10 @@ function openDialog(target, initialSelector, returnFocus){
   _dialogReturnFocus.set(modal,returnFocus||document.activeElement);
   modal.classList.remove('hidden');
   syncSidebarUI();
-  requestAnimationFrame(()=>{
-    const initial=initialSelector?modal.querySelector(initialSelector):null;
-    (initial||_focusableIn(modal)[0]||modal).focus();
-  });
+  // At once, not a frame later: the first letters typed after Ctrl+K were lost, and Enter then
+  // opened what the rest of the word found.
+  const initial=initialSelector?modal.querySelector(initialSelector):null;
+  (initial||_focusableIn(modal)[0]||modal).focus();
 }
 function closeDialog(target){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
@@ -4526,8 +4526,8 @@ function toggleModelMenu(open){
   menu.classList.remove('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','true');
   renderModelMenu();
+  $('#mmSearch').focus();
   loadModelCatalog(); memPoll();
-  requestAnimationFrame(()=>$('#mmSearch').focus());
 }
 // From inside a click: the same click, on its way up, would close the menu again.
 // *then* runs once a model has been chosen in it ("Try another model" under a failed reply).
@@ -4788,6 +4788,13 @@ function commandIn(text){
   const name=m[1].toLowerCase();
   return m[0]===text.trim()||name==='?'||(state.commands||[]).some(c=>c.name===name)?name:'';
 }
+// A message on its way that the gateway hasn't taken yet. A page that goes away then keeps it as a
+// draft: "What you typed is kept" stood beside Reload before the message was back in the box.
+let _unsent=null;
+window.addEventListener('pagehide',()=>{
+  if(_unsent){ removeOptimisticTurn(live.userRow); restoreComposerDraft(..._unsent); }
+  _unsent=null;
+});
 async function send(text,presentation={}){
   if(state.busy||!state.bootReady) return;
   // Slash commands → /api/cmd instead of /api/chat
@@ -4839,17 +4846,20 @@ async function send(text,presentation={}){
   if(_draftKey==='new') _draftKey=state.currentId;
   resetLive(); live.userRow=optimistic;
   showThinking(); setBusy(true); compactOrb(true);
-  _abortCtrl=new AbortController();
+  _abortCtrl=new AbortController(); _unsent=[text,presentation];
   let res;
   try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal:_abortCtrl.signal}); }
   catch(e){
+    _unsent=null;
     if(e.name==='AbortError') return;   // Stop and leaving the chat tidy up themselves
     setConnectionState('offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
     addNote('Cagentic isn\u2019t responding. Your draft was restored.',true); finishTurn(false); return;
   }
-  if(!res||!res.ok||!res.body){
+  if(res&&res.ok&&res.body) _unsent=null;
+  else{
     let detail='';
     if(res&&!res.ok) try{ detail=String((await res.json()).error||''); }catch(e){}
+    _unsent=null;
     const conflict=!!res&&res.status===409;
     setConnectionState(conflict?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
     if(!res||res.status!==403) addNote(conflict?(detail||'The previous response is still finishing.')+' Your message was not sent and your draft was restored.':'Your message could not be sent'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
