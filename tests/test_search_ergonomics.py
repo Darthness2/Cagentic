@@ -129,3 +129,78 @@ def test_grep_option_parsing_is_defensive():
     assert tools._grep_options({"context": -5}) == (0, 0, "", "content")
     before, after, _, _ = tools._grep_options({"context": 3})
     assert (before, after) == (3, 3)
+
+
+def test_a_path_in_the_answer_can_be_read(ctx, tree, either_backend):
+    # Searching in one folder printed paths from that folder (or absolute ones, or for a single
+    # file none at all), and the model then asked read_file for a file that isn't there.
+    (tree / "src").mkdir()
+    (tree / "src" / "deep.py").write_text("TARGET = 3\n")
+    for path in ("src", "src/deep.py", "."):
+        out = t_grep({"pattern": "TARGET = 3", "path": path}, ctx)
+        assert out == "src/deep.py:1: TARGET = 3"
+
+
+def test_a_file_filter_means_what_it_does_everywhere_else(ctx, tree, either_backend):
+    (tree / "src" / "app").mkdir(parents=True)
+    for name in ("src/main.py", "src/app/view.ts", "src/app/page.tsx"):
+        (tree / name).write_text("TARGET\n")
+
+    def files(glob: str) -> list[str]:
+        out = t_grep({"pattern": "TARGET", "glob": glob, "mode": "files_with_matches"}, ctx)
+        return sorted(out.splitlines())
+
+    assert files("*.{ts,tsx}") == ["src/app/page.tsx", "src/app/view.ts"]
+    assert files("src/**/*.py") == ["src/main.py"]
+    assert files("**/*.py") == files(".py") == ["code.py", "src/main.py"]
+
+
+def test_text_that_is_no_regular_expression_is_searched_as_it_is(ctx, tree, either_backend):
+    (tree / "call.py").write_text("run(x)\n")
+    out = t_grep({"pattern": "run("}, ctx)
+    assert out.startswith("call.py:1: run(x)\n[Not a regular expression")
+
+
+def test_the_hit_in_a_very_long_line_is_shown(ctx, tree, either_backend):
+    (tree / "min.js").write_text("a" * 50_000 + "NEEDLE" + "b" * 50_000 + "\n")
+    out = t_grep({"pattern": "NEEDLE"}, ctx)
+    assert "NEEDLE" in out and len(out) < 400
+
+
+def test_a_pattern_that_starts_with_anything_does_not_stop_the_app(ctx, tree, monkeypatch):
+    # Python tried `.*` again from every one of a million letters, and nothing else could run.
+    monkeypatch.setattr(shutil, "which", lambda n: None)
+    (tree / "min.js").write_text("a" * 1_000_000 + "\n")
+    started = time.monotonic()
+    assert "code.py:2: TARGET = 1" in t_grep({"pattern": ".*TARGET.*"}, ctx)
+    assert time.monotonic() - started < 5
+
+
+def test_every_file_is_searched_not_the_first_two_thousand(ctx, tree, either_backend):
+    for i in range(45):
+        (tree / f"d{i:02}").mkdir()
+        for j in range(50):
+            (tree / f"d{i:02}" / f"{j}.txt").write_text("nothing\n")
+    (tree / "d44" / "last.txt").write_text("NEEDLE\n")
+    assert t_grep({"pattern": "NEEDLE"}, ctx) == "d44/last.txt:1: NEEDLE"
+
+
+def test_a_search_that_had_to_stop_says_so(ctx, tree, either_backend, monkeypatch):
+    (tree / "many.txt").write_text("NEEDLE\n" * 500)
+    out = t_grep({"pattern": "NEEDLE"}, ctx)
+    assert out.count("NEEDLE") == 200
+    assert "There are more" in out.splitlines()[-1]
+
+    monkeypatch.setattr(tools, "_GREP_SECONDS", -1.0)
+    out = t_grep({"pattern": "nowhere"}, ctx)
+    assert "not every file was searched" in out
+
+
+def test_a_pipe_among_the_files_is_not_waited_for(ctx, tree, either_backend):
+    import os
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no pipes in folders here")
+    os.mkfifo(tree / "pipe")
+    assert t_grep({"pattern": "appears"}, ctx).startswith("notes.txt:1:")
+    assert t_grep({"pattern": "x", "path": "pipe"}, ctx).startswith("ERROR")

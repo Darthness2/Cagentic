@@ -2387,31 +2387,59 @@ def _revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
     file the user has touched since Cagentic wrote it. Entries must already be
     ordered newest-first, because two edits to one file only unwind correctly
     in reverse.
+
+    All or nothing: with a problem anywhere, no file is touched. /rewind says
+    that it reverted nothing, and with some files already put back the next try
+    found those "changed after Cagentic's edit", so it could never succeed.
     """
+    from .text_files import _put
     from .tools import _read_text_robust, _write_text_raw
 
-    reverted = 0
     problems: list[str] = []
+    now: dict[Path, str | None] = {}
     for entry in entries:
         path = Path(entry["path"])
-        op = entry.get("op", "edit")
+        created = entry.get("op", "edit") == "create"
         try:
-            if not path.exists() and op != "create":
-                problems.append(f"{path} no longer exists")
-                continue
-            if path.exists() and _read_text_robust(path) != entry.get("after", ""):
-                problems.append(f"{path} changed after Cagentic's edit; review it before reverting")
-                continue
-            if op == "create":
+            if path not in now:
+                now[path] = _read_text_robust(path) if path.exists() else None
+        except (OSError, ValueError) as exc:
+            problems.append(f"{path}: {exc}")
+            now[path] = None
+            continue
+        if now[path] is None and not created:
+            problems.append(f"{path} no longer exists")
+        elif now[path] not in (None, entry.get("after", "")):
+            problems.append(f"{path} changed after Cagentic's edit; review it before reverting")
+        now[path] = None if created else entry.get("before", "")
+    if problems:
+        return 0, list(dict.fromkeys(problems))
+
+    reverted = 0
+    held: dict[Path, bytes | None] = {}
+    for entry in entries:
+        path = Path(entry["path"])
+        try:
+            if path not in held:
+                held[path] = path.read_bytes() if path.exists() else None
+            if entry.get("op", "edit") == "create":
                 path.unlink(missing_ok=True)
             else:
                 # Same raw write the edit tools use: Path.write_text would
                 # translate "\n" to os.linesep and turn an LF file into CRLF
                 # on Windows, so a revert would leave a whole-file diff behind.
-                _write_text_raw(path, entry.get("before", ""))
+                _write_text_raw(path, entry.get("before", ""), entry.get("encoding"))
             reverted += 1
         except OSError as exc:
+            # A file that another program holds open on Windows: the ones before it go back too.
             problems.append(f"{path}: {exc}")
+            for done, data in held.items():
+                try:
+                    if data is not None:
+                        _put(done, data, done.exists())
+                except OSError as again:
+                    problems.append(f"{done}: {again}")
+            return 0, list(dict.fromkeys(problems))
     return reverted, problems
 
 

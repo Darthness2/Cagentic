@@ -40,6 +40,12 @@ from cagentic.tools import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path_factory, monkeypatch):
+    """These open the state database, which is the user's own one unless told otherwise."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("config")))
+
+
 @pytest.fixture()
 def ctx(tmp_path):
     state = AppState(workspace=tmp_path, home=tmp_path)
@@ -168,9 +174,48 @@ def test_notebook_edit_roundtrip(ctx, tmp_path):
     out = t_notebook_edit({"path": "nb.ipynb", "op": "insert", "source": "print(1)"}, ctx)
     assert out.startswith("OK: insert")
     nb = json.loads((tmp_path / "nb.ipynb").read_text())
-    assert nb["cells"][0]["source"] == "print(1)"
+    assert nb["cells"][0]["source"] == ["print(1)"]
     got = t_notebook_edit({"path": "nb.ipynb", "op": "get", "cell_index": 0}, ctx)
     assert "print(1)" in got
+
+
+def test_a_changed_cell_is_the_only_change_in_the_notebook(ctx, tmp_path):
+    path = tmp_path / "nb.ipynb"
+    cell = {
+        "cell_type": "code",
+        "execution_count": 3,
+        "id": "aa",
+        "metadata": {},
+        "outputs": [{"name": "stdout", "output_type": "stream", "text": ["é\n"]}],
+        "source": ["print('é')\n", "x = 1"],
+    }
+    book = {"cells": [cell], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+    before = json.dumps(book, indent=2, ensure_ascii=False)
+    path.write_bytes(before.encode())
+    args = {"path": "nb.ipynb", "cell_index": 0}
+    # It was shown, so it may be changed; that took a read_file of the raw JSON before.
+    assert "print('é')" in t_notebook_edit({**args, "op": "get"}, ctx)
+
+    out = t_notebook_edit({**args, "source": "print('é')\nx = 2"}, ctx)
+    assert out.startswith("OK"), out
+    assert path.read_bytes().decode() == before.replace("x = 1", "x = 2")
+
+    # Without `source` the default, replace, emptied the cell.
+    assert "missing argument 'source'" in t_notebook_edit(args, ctx)
+    # A text cell with results, or a cell without an id, is a notebook Jupyter complains about.
+    t_notebook_edit({**args, "source": "# Title", "cell_type": "markdown"}, ctx)
+    t_notebook_edit({"path": "nb.ipynb", "op": "insert", "source": "y"}, ctx)
+    cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+    assert cells[0] == {"cell_type": "markdown", "id": "aa", "metadata": {}, "source": ["# Title"]}
+    assert cells[1]["id"] and cells[1]["outputs"] == []
+    assert "2 cells, 0 to 1" in t_notebook_edit({**args, "op": "delete", "cell_index": 7}, ctx)
+
+
+def test_a_file_check_syntax_cannot_open_is_named(ctx, tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_bytes("x = 'é'\n".encode("cp1252"))
+    assert "PASS" in t_check_syntax({"paths": ["src/a.py"]}, ctx)
+    assert "Did you mean src/a.py?" in t_check_syntax({"paths": ["a.py"]}, ctx)
 
 
 def test_notebook_replace_preserves_cell_type_by_default(ctx, tmp_path):

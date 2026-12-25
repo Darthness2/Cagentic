@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, Literal
 
-from . import hang_up, hooks, permissions, reasoning, tuning, ui
+from . import hang_up, hooks, permissions, reasoning, text_files, tuning, ui
 from .background import BackgroundExecutor
 from .config import set_model_capability
 from .learn import Learner
@@ -59,7 +59,15 @@ from .services.transcript import record as record_transcript
 from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import label_pair
-from .tools import ToolContext, _all_tools, all_tool_schemas, canonical_name, dispatch
+from .tools import (
+    ToolContext,
+    _all_tools,
+    all_tool_schemas,
+    canonical_name,
+    change_problem,
+    dispatch,
+    tidy_arguments,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -621,7 +629,7 @@ def _load_memory(workspace: Path, home: Path, room: int) -> str:
             if p.exists() and p not in seen:
                 seen.add(p)
                 try:
-                    text = p.read_text(errors="replace")
+                    text = text_files.decode(p.read_bytes())
                 except OSError:
                     continue
                 text = _fit(text.strip(), room)
@@ -1172,11 +1180,12 @@ def process_user_input(raw: str, workspace: Path | None = None, home: Path | Non
             if _documents.is_document(p):
                 text = _documents.extract_text(p)
             else:
-                text = p.read_text(errors="replace")
+                text = text_files.load(p)[0]
         except Exception as exc:
             attachments.append(f"--- @{p} (read failed: {exc}) ---")
             continue
-        lines = text.splitlines()
+        # Counted the way read_file counts them, for the model that reads on from here.
+        lines = [line.rstrip("\r\n") for line in text_files.split_lines(text)]
         lo = (s - 1) if s else 0
         hi = e if e else len(lines)
         lo = max(0, lo)
@@ -1479,6 +1488,16 @@ class StreamingToolExecutor:
             yield failed(f"ERROR: blocked by hook ({note})")
             return
 
+        impossible: list[str] = []
+
+        def ask(name: str, args: dict, state: AppState) -> str:
+            # Nobody should be asked about a change that can't be made. They approved an edit
+            # that came without a diff, and then read that its text wasn't in the file.
+            if problem := change_problem(name, args, ToolContext(state.workspace, state=state)):
+                impossible.append(problem)
+                return "no"
+            return self.resolver(name, args, state)
+
         # Asked and refused in this very turn: the answer still stands.
         signature = (tool, json.dumps(args, sort_keys=True, default=str))
         if self._refused_turn != self.state.turn_index:
@@ -1490,9 +1509,13 @@ class StreamingToolExecutor:
                 tool,
                 args,
                 self.state,
-                self.resolver,
+                # The gate treats the one that never asks differently, so it goes in as itself.
+                self.resolver if self.resolver is auto_deny_resolver else ask,
                 messages=getattr(self.engine, "messages", None),
             )
+        if impossible:
+            yield failed(impossible[0])
+            return
         if not allowed:
             if reason == permissions.USER_DENIED:
                 self._refused.add(signature)
@@ -2357,6 +2380,9 @@ class QueryEngine:
             msg = _tidy_calls(msg)
             steps, content = _extract_plan(cleaned)
             calls, narration = self._extract_calls(msg, content.strip())
+            # Here, before anything looks at a call: the rules, the approval prompt and the tool
+            # must all judge the same arguments.
+            calls = [(name, tidy_arguments(name, args), role) for name, args, role in calls]
             self.messages.append(msg)
             self._partial.forget()
 
@@ -2878,7 +2904,9 @@ class QueryEngine:
                 result = d["result"]
                 role = d.get("role", "user")
 
-                if name == "set_workspace" and d.get("ok"):
+                # By any of its names: `cd` answered "workspace set" and nothing had changed.
+                tool = canonical_name(name)
+                if d.get("ok") and tool in ("set_workspace", "push_workspace", "pop_workspace"):
                     new_root = Path(d.get("ctx_root") or self.state.workspace)
                     self.state.update(workspace=new_root)
                     self.refresh_system_prompt()

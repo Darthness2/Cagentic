@@ -13,23 +13,30 @@ TOOL_SCHEMAS list that `cagentic.tools` merges into its registry.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
+import uuid
 from typing import Any
 
-from . import diff as _diff
 from .tools import (
+    _EDIT_NOT_FOUND,
     PathEscapeError,
     ToolContext,
-    _contain,
-    _fuzzy_span,
-    _norm_eol,
+    ToolError,
+    _blocked,
+    _find_file,
+    _loose_note,
+    _note_file_version,
+    _plan_edit,
     _read_text_robust,
     _record_edit,
-    _resolve,
     _resolve_contained,
+    _restore_eol,
     _stale_file_error,
     _truncate,
     _write_text_raw,
+    apply_change,
+    folder_to_open,
 )
 
 # ============================================================================
@@ -272,19 +279,10 @@ def t_check_syntax(args: dict, ctx: ToolContext) -> str:
     any_fail = False
     for raw in paths:
         try:
-            p = _resolve_contained(raw, ctx.root)
-        except Exception as e:
-            lines.append(f"FAIL  {raw}  resolve error: {e}")
-            any_fail = True
-            continue
-        if not p.exists():
-            lines.append(f"FAIL  {raw}  no such file")
-            any_fail = True
-            continue
-        try:
-            src = p.read_text(encoding="utf-8")
-        except Exception as e:
-            lines.append(f"FAIL  {raw}  read error: {e}")
+            p = _find_file(raw, ctx.root)
+            src = _read_text_robust(p)
+        except (PathEscapeError, ToolError, OSError, ValueError) as e:
+            lines.append(f"FAIL  {raw}  {e}")
             any_fail = True
             continue
         lang = language or _SYNTAX_EXT_LANG.get(p.suffix.lower())
@@ -311,35 +309,10 @@ def t_check_syntax(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _apply_one_edit(text: str, old: str, new: str, replace_all: bool):
-    """Resolve one edit against `text`. Returns (new_text | None, note).
-    Mirrors edit_file's exact → EOL-normalized recovery ladder; refuses
-    whitespace-fuzzy matches the same way edit_file does."""
-    count = text.count(old)
-    if count == 1 or (count > 1 and replace_all):
-        return (text.replace(old, new) if replace_all else text.replace(old, new, 1)), "exact"
-    if count > 1:
-        return None, f"old_string matches {count} times — pass replace_all=true or add context"
-    norm = _norm_eol(text)
-    old_n = _norm_eol(old)
-    if norm.count(old_n) == 1:
-        return norm.replace(old_n, _norm_eol(new), 1), "eol-normalized"
-    span = _fuzzy_span(norm, old_n)
-    if span is not None and not span[2]:
-        i, j, _ = span
-        return None, (
-            f"no exact match; closest region (lines {i + 1}-{j}) differs only "
-            f"in whitespace — re-supply old_string exactly"
-        )
-    return None, "old_string not found"
-
-
 def plan_multi_edit(raw: str, edits: list) -> tuple[str | None, str, list[str]]:
     """Pure core of t_multi_edit — returns (new_text, error, per-edit notes).
 
-    Extracted so tools.preview_change can render the batch's real diff at the
-    approval prompt using the identical sequencing (each edit applied to the
-    previous result), rather than a second implementation that could disagree.
+    Each edit is matched the way edit_file matches it, against the result of the one before.
     """
     if not isinstance(edits, list) or not edits:
         return (
@@ -355,18 +328,23 @@ def plan_multi_edit(raw: str, edits: list) -> tuple[str | None, str, list[str]]:
             return None, f"ERROR: edit #{idx} is not an object. Nothing written.", []
         old = edit.get("old_string")
         new = edit.get("new_string")
-        if old is None or new is None:
+        if not isinstance(old, str) or not isinstance(new, str):
             return (
                 None,
                 f"ERROR: edit #{idx} is missing old_string or new_string. Nothing written.",
                 [],
             )
-        new_text, note = _apply_one_edit(text, old, new, bool(edit.get("replace_all", False)))
+        new_text, label, error = _plan_edit(text, old, new, bool(edit.get("replace_all", False)))
         if new_text is None:
+            why = error.removeprefix("ERROR: ")
+            if error == _EDIT_NOT_FOUND:
+                why = "old_string not found"
+                if text is not raw and _plan_edit(raw, old, new, True)[0] is not None:
+                    why += f": an edit before #{idx} already changed that text"
             return (
                 None,
                 (
-                    f"ERROR: edit #{idx} of {len(edits)} failed: {note}.\n"
+                    f"ERROR: edit #{idx} of {len(edits)} failed: {why}.\n"
                     f"The batch is ATOMIC — nothing was written. Fix edit #{idx} "
                     f"(copy old_string exactly from a recent read_file) and resend the "
                     f"whole batch, or apply it separately with replace_lines."
@@ -374,12 +352,7 @@ def plan_multi_edit(raw: str, edits: list) -> tuple[str | None, str, list[str]]:
                 [],
             )
         text = new_text
-        notes.append(f"#{idx}:{note}")
-
-    # An EOL-normalizing recovery flattened the file to LF; restore CRLF so a
-    # single whitespace-tolerant edit doesn't rewrite every line ending.
-    if ("\r\n" in raw) and any(not n.endswith(":exact") for n in notes):
-        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        notes.append(_loose_note(label))
     return text, "", notes
 
 
@@ -387,38 +360,7 @@ def t_multi_edit(args: dict, ctx: ToolContext) -> str:
     """Apply MANY edits to a single file in one call. Edits apply in order,
     each against the result of the previous one. The batch is atomic: if any
     edit fails to match, NOTHING is written and the failing edit is named."""
-    path = args["path"]
-    edits = args.get("edits") or []
-    try:
-        p = _resolve_contained(path, ctx.root)
-    except PathEscapeError as exc:
-        return f"ERROR: {exc}"
-    if not p.exists():
-        return f"ERROR: file not found: {path}"
-    stale = _stale_file_error(ctx, p, path)
-    if stale:
-        return stale
-    raw = _read_text_robust(p)
-
-    text, error, notes = plan_multi_edit(raw, edits)
-    if error:
-        return error
-    assert text is not None
-
-    if text == raw:
-        return f"OK: no-op — all {len(edits)} edits left {path} unchanged."
-    if raw.strip() and not text.strip() and not args.get("allow_empty"):
-        return f"ERROR: refusing to empty {path}. If intentional, pass allow_empty=true."
-    if not ctx.confirm("file edit", f"{path}: apply {len(edits)} edits in one batch"):
-        return "ERROR: user denied edit"
-    _write_text_raw(p, text)
-    _record_edit(ctx, p, raw, text, "edit")
-    adds, dels = _diff.stats(raw, text)
-    recovered = sum(1 for n in notes if not n.endswith(":exact"))
-    tail = f"  ({recovered} fuzzy-matched)" if recovered else ""
-    return f"OK: applied {len(edits)} edits to {path} +{adds} -{dels}{tail}" + syntax_warning_for(
-        p, text
-    )
+    return apply_change("multi_edit", args, ctx)
 
 
 # ============================================================================
@@ -432,42 +374,44 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
     path = args["path"]
     op = str(args.get("op", "replace")).strip().lower()  # replace | insert | delete | get
     cell_index = args.get("cell_index")
-    new_source = args.get("source", "")
+    new_source = args.get("source")
     requested_cell_type = args.get("cell_type")
     cell_type = (
         ("code" if op == "insert" else None) if requested_cell_type is None else requested_cell_type
     )
     if op not in {"get", "replace", "insert", "delete"}:
-        return f"ERROR: unknown op '{op}'"
+        return f"ERROR: unknown op '{op}': use get, replace, insert or delete"
     if cell_type is not None and cell_type not in {"code", "markdown", "raw"}:
         return f"ERROR: invalid cell_type '{cell_type}'"
-    if not isinstance(new_source, (str, list)) or (
-        isinstance(new_source, list) and any(not isinstance(line, str) for line in new_source)
+    if op in ("replace", "insert") and new_source is None:
+        # Replacing is the default, and left out this counted as "": it emptied the cell.
+        return f"ERROR: missing argument 'source': the text of the cell to {op}"
+    if new_source is not None and (
+        not isinstance(new_source, (str, list))
+        or (isinstance(new_source, list) and any(not isinstance(line, str) for line in new_source))
     ):
         return "ERROR: source must be a string or list of strings"
+    # A list of lines, each with its ending: how Jupyter writes it, so a small change stays one.
+    source = new_source if isinstance(new_source, list) else (new_source or "").splitlines(True)
     try:
         p = _resolve_contained(path, ctx.root)
-    except PathEscapeError as exc:
+        existed = p.exists()
+        if existed or op != "insert" or cell_index not in (None, 0, "0"):
+            p = _find_file(path, ctx.root)
+    except (PathEscapeError, ToolError) as exc:
         return f"ERROR: {exc}"
-    existed = p.exists()
     raw = ""
-    if not p.exists():
-        if op == "insert" and cell_index in (None, 0, "0"):
-            p.parent.mkdir(parents=True, exist_ok=True)
-            nb: dict[str, Any] = {
-                "cells": [],
-                "metadata": {},
-                "nbformat": 4,
-                "nbformat_minor": 5,
-            }
-        else:
-            return f"ERROR: file not found: {path}"
+    if not existed:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        nb: dict[str, Any] = {"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
     else:
         try:
             raw = _read_text_robust(p)
             parsed = _json.loads(raw)
         except _json.JSONDecodeError as exc:
             return f"ERROR: invalid notebook JSON: {exc}"
+        except (OSError, ValueError) as exc:
+            return f"ERROR: could not read {path}: {exc}"
         if not isinstance(parsed, dict):
             return "ERROR: notebook root must be a JSON object"
         nb = parsed
@@ -486,7 +430,13 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         except (TypeError, ValueError):
             return None, f"cell_index must be an integer, got {cell_index!r}"
 
+    def missing(i: int) -> str:
+        there = f"{len(cells)} cells, 0 to {len(cells) - 1}" if cells else "no cells"
+        return f"ERROR: cell_index {i} out of range: the notebook has {there}"
+
     if op == "get":
+        # This shows the notebook, so it can be edited after it like after read_file.
+        _note_file_version(ctx, p)
         if cell_index is None:
             return _truncate(
                 "\n\n".join(
@@ -503,7 +453,7 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         if error or i is None:
             return f"ERROR: {error}"
         if not 0 <= i < len(cells):
-            return f"ERROR: cell_index {i} out of range"
+            return missing(i)
         c = cells[i]
         return f"cell {i} [{c.get('cell_type', '?')}]\n" + (
             "".join(c.get("source", []))
@@ -519,10 +469,17 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         if error or i is None:
             return f"ERROR: {error}"
         if not 0 <= i < len(cells):
-            return f"ERROR: cell_index {i} out of range"
-        cells[i]["source"] = new_source
+            return missing(i)
+        cells[i]["source"] = source
         if cell_type:
             cells[i]["cell_type"] = cell_type
+            # Jupyter refuses a text cell that still has results, and a code cell without any.
+            if cell_type == "code":
+                cells[i].setdefault("execution_count", None)
+                cells[i].setdefault("outputs", [])
+            else:
+                cells[i].pop("execution_count", None)
+                cells[i].pop("outputs", None)
     elif op == "insert":
         i, error = index_value(required=False)
         if error:
@@ -530,9 +487,11 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         i = len(cells) if i is None else i
         new_cell: dict[str, Any] = {
             "cell_type": cell_type or "code",
-            "source": new_source,
+            "source": source,
             "metadata": {},
         }
+        if (nb.get("nbformat"), nb.get("nbformat_minor")) >= (4, 5):
+            new_cell["id"] = uuid.uuid4().hex[:8]
         if cell_type == "code":
             new_cell["execution_count"] = None
             new_cell["outputs"] = []
@@ -542,7 +501,7 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         if error or i is None:
             return f"ERROR: {error}"
         if not 0 <= i < len(cells):
-            return f"ERROR: cell_index {i} out of range"
+            return missing(i)
         del cells[i]
 
     # The same precondition every other write path has; this was the one tool
@@ -555,8 +514,15 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         if blocked:
             return blocked
 
-    rendered = _json.dumps(nb, indent=1) + "\n"
-    _write_text_raw(p, rendered)
+    # Written the way it was: escaping every accent or changing the indentation would make one
+    # changed cell a change to the whole file.
+    indent = re.match(r"\{\r?\n([ \t]+)", raw)
+    rendered = _json.dumps(nb, indent=indent[1] if indent else 1, ensure_ascii=False)
+    rendered = _restore_eol(raw, rendered + ("\n" if not raw or raw.endswith("\n") else ""))
+    try:
+        _write_text_raw(p, rendered)
+    except OSError as exc:
+        return f"ERROR: {_blocked(path, exc)}"
     _record_edit(ctx, p, raw, rendered, "edit" if existed else "create")
     return f"OK: {op} on {path} (now {len(cells)} cells)"
 
@@ -572,28 +538,18 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
 
 
 def t_push_workspace(args: dict, ctx: ToolContext) -> str:
-    path = args["path"]
-    create = bool(args.get("create", False))
-    p = _resolve(path, ctx.root)
-    if ctx.workspace_boundary is not None:
-        try:
-            p = _contain(p, ctx.workspace_boundary)
-        except PathEscapeError as e:
-            return f"ERROR: pinned project boundary: {e}"
-    if not p.exists():
-        if not create:
-            return f"ERROR: directory not found: {p}. Pass create=true to mkdir it."
-        p.mkdir(parents=True, exist_ok=True)
-    elif not p.is_dir():
-        return f"ERROR: not a directory: {p}"
+    try:
+        p = folder_to_open(args, ctx)
+    except ToolError as exc:
+        return f"ERROR: {exc}"
     state = getattr(ctx, "state", None)
     if state is None:
-        ctx.root = p.resolve()
+        ctx.root = p
         return f"OK: workspace set to {p} (no state for stack)"
     stack = list(getattr(state, "worktree_stack", []) or [])
     stack.append(str(ctx.root))
-    state.update(worktree_stack=stack, workspace=p.resolve())
-    ctx.root = p.resolve()
+    state.update(worktree_stack=stack, workspace=p)
+    ctx.root = p
     return f"OK: workspace now {p}  (stack depth {len(stack)})"
 
 
@@ -1043,11 +999,8 @@ CODING_TOOL_SCHEMAS = [
         "function": {
             "name": "check_syntax",
             "description": (
-                "Parser-only syntax check for one or more files (or an inline snippet). "
-                "Read-only — never executes the code. Use after edits to confirm the "
-                "file still parses. Languages auto-detected from extension: python, "
-                "json, yaml, javascript, typescript, bash, go, rust, toml, html, xml, "
-                "css. External-tool checkers skip gracefully when the binary is missing."
+                "Check that files (paths) or a snippet (content + language) still parse, "
+                "without running them. Use it after editing code."
             ),
             "parameters": {
                 "type": "object",
@@ -1078,9 +1031,8 @@ CODING_TOOL_SCHEMAS = [
         "function": {
             "name": "multi_edit",
             "description": (
-                "Apply MANY {old_string, new_string} edits to ONE file in a single "
-                "atomic call. Edits apply in order, each against the result of the "
-                "previous one; if any edit fails to match, nothing is written."
+                "Make several edits in one file: a list of {old_string, new_string}, "
+                "applied in order. If one doesn't fit, nothing is written."
             ),
             "parameters": {
                 "type": "object",
@@ -1126,7 +1078,10 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "push_workspace",
-            "description": "Push the current workspace onto a stack and switch to `path`. Changes the working directory only — this is not a git worktree and creates no branch. Pair with pop_workspace.",
+            "description": (
+                "Switch to the folder `path` and remember this one; pop_workspace goes "
+                "back. Only the folder changes: no git worktree, no branch."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
