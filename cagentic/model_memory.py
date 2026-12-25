@@ -41,7 +41,7 @@ PATIENCE = 1.0
 _FOREVER = 365 * 24 * 3600
 
 
-def _seconds_left(raw: Any) -> float | None:
+def seconds_left(raw: Any) -> float | None:
     """Until Ollama frees a model by itself; below 0 it is overdue, None is unreadable."""
     # Go writes up to nine fraction digits, and Python 3.10 reads only three or six.
     text = re.sub(r"\.\d+", "", str(raw)).replace("Z", "+00:00")
@@ -55,7 +55,7 @@ def _seconds_left(raw: Any) -> float | None:
 
 
 def _expires_in(raw: Any) -> int | None:
-    left = _seconds_left(raw)
+    left = seconds_left(raw)
     return None if left is None or left > _FOREVER else max(0, int(left))
 
 
@@ -298,7 +298,7 @@ class ModelMemory:
                 m = self._listed(answer).get(key)
                 if m is None:
                     return True
-                if (_seconds_left(m.get("expires_at")) or 0) > 1:
+                if (seconds_left(m.get("expires_at")) or 0) > 1:
                     return False
             time.sleep(0.25)
         return True

@@ -246,7 +246,12 @@ def learn(
 ) -> dict:
     """One learning pass over `messages`, synchronously. Never raises."""
     try:
+        from .local_models import in_memory
+
         if not excerpt(messages).strip():
+            return {}
+        if not in_memory(client, model):
+            _log.info("learning pass: %s isn't loaded; skipped", model)
             return {}
         request = build_request(messages, user_name, workspace)
         reply = client.chat(model=model, messages=request, tools=None, options={"temperature": 0.0})
