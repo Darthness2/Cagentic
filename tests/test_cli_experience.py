@@ -234,7 +234,7 @@ def test_every_command_supports_short_help(path, capsys):
 
 def test_root_without_a_mode_starts_the_interactive_repl(monkeypatch):
     seen: list[cli.RuntimeOptions] = []
-    monkeypatch.setattr(cli, "_run_runtime", lambda options: seen.append(options) or 0)
+    monkeypatch.setattr(cli, "_run_terminal", lambda options: seen.append(options) or 0)
     assert cli.main([]) == 0
     assert seen[0].mode == "chat"
     assert seen[0].prompt is None
@@ -268,7 +268,7 @@ def test_runtime_failures_remain_machine_readable(monkeypatch, capsys):
         cli.ui.error("provider unavailable; start it and retry")
         return 1
 
-    monkeypatch.setattr(cli, "_run_runtime", fail)
+    monkeypatch.setattr(cli, "_run_terminal", fail)
     assert cli.main(["-p", "hello", "--json"]) == 1
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
@@ -1146,7 +1146,7 @@ def test_source_runner_install_only_does_not_launch(monkeypatch):
 )
 def test_cli_yolo_has_an_explicit_safe_override(flag, expected, monkeypatch):
     seen: list[cli.RuntimeOptions] = []
-    monkeypatch.setattr(cli, "_run_runtime", lambda options: seen.append(options) or 0)
+    monkeypatch.setattr(cli, "_run_terminal", lambda options: seen.append(options) or 0)
     assert cli.main(flag) == 0
     assert seen[0].yolo is expected
 
