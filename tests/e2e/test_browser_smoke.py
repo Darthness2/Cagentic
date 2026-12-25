@@ -677,7 +677,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
         base = {**magnitude.simplify({"modelId": big}), "name": "Big", "size": 22 * 1024**3}
         return {**base, "state": state, "fit": "yes", "gpu": 9, "ram": 1, **over}
 
-    def act(action, _model):
+    def act(action, _model, _wanted=None):
         if action == "pull":
             shown[:] = [row("downloading", stage="downloading", completed=1, total=2)]
         elif action in ("load", "stop"):
