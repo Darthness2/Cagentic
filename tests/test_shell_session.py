@@ -105,7 +105,7 @@ class TestSession(unittest.TestCase):
 
     def test_a_shell_that_exits_is_reported_not_hung(self) -> None:
         code, _out, err = self.session.run("exit 4", 10)
-        self.assertEqual(code, -1)
+        self.assertEqual(code, 4)
         self.assertIn("exited", err)
         self.assertFalse(self.session.alive)
 

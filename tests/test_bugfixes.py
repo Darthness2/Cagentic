@@ -520,7 +520,7 @@ class TestWindowsShellSelection(unittest.TestCase):
         ):
             tools.windows_posix_shell.cache_clear()
             run_cmd, use_shell = tools._shell_run_invocation("echo hi")
-            self.assertEqual(run_cmd, ["cmd", "/c", "echo hi"])
+            self.assertEqual(run_cmd, 'cmd /d /s /c "chcp 65001 >nul 2>&1 & echo hi"')
             self.assertFalse(use_shell)
 
     @unittest.skipUnless(os.name == "nt", "Windows shell selection")

@@ -574,9 +574,9 @@ def _tool_sections(groups: set[str], user_name: str) -> str:
     return "\n".join(out)
 
 
-def fetch_system_prompt_parts(state: AppState) -> str:
+def fetch_system_prompt_parts(state: AppState, config: dict | None = None) -> str:
     """Assemble the personal-assistant system prompt."""
-    from .tools import DEFAULT_GROUPS, resolve_groups
+    from .tools import DEFAULT_GROUPS, resolve_groups, shell_description
 
     workspace = state.workspace
     home = state.home
@@ -596,6 +596,7 @@ You help with anything a personal assistant would: looking things up on the web,
 Environment:
 - User home dir:  {home}
 - Working dir:    {workspace}
+- System:         {shell_description(config, "shell" in groups)}
 - {user_name} is talking to you in a terminal. Be conversational but concise.
 - Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
   the way a person would — not in every sentence.
@@ -942,6 +943,8 @@ class StreamingToolExecutor:
         i = 0
         n = len(calls)
         while i < n:
+            if getattr(self.engine, "_abort_turn", False):
+                return  # Stop was pressed: the rest of the batch was asked for, and is off
             history = getattr(self.engine, "messages", None)
             ask_all = bool(getattr(self.state, "ask_all", False))
             if _call_is_concurrent_safe(calls[i], history, ask_all):
@@ -1363,7 +1366,7 @@ class QueryEngine:
         return max(COMPACT_MIN_TOKENS, chosen)
 
     def _system_content(self) -> str:
-        prompt = fetch_system_prompt_parts(self.state)
+        prompt = fetch_system_prompt_parts(self.state, self.config)
         # Rebuilt from the list, not carried in the string. A skill used to be
         # concatenated onto messages[0] by the tool, and refresh_system_prompt
         # replaces that content wholesale — so entering plan mode, changing
@@ -1632,7 +1635,7 @@ class QueryEngine:
         self._nudge = ""
         nudged = False
         for _ in range(max_steps):
-            for note in self.background.drain_notifications():
+            for note in self.background.drain_notifications(self.session_id or ""):
                 inject = (
                     f"[background] {note['kind']} {note['id']} "
                     f"finished ({note['status']}): {note['label']}\n{note['result']}"
@@ -2230,6 +2233,8 @@ class QueryEngine:
                             ),
                         }
                     )
+        for pending_name, _pending_args, pending_role in cleaned_calls[answered:]:
+            self._record_unrun_call(pending_name, pending_role, "not run: the user pressed Stop.")
 
 
 def _reply_events(pieces: list[reasoning.Event], clock: reasoning.Clock) -> Iterator[Message]:

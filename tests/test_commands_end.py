@@ -1,0 +1,249 @@
+"""Commands run once, end when they should, and leave nothing behind.
+
+Every case here was seen by a person: `printf hello` took a minute and ran twice, a
+question nobody could answer held the chat until its time-out, Stop left the command
+running, and a server started in the background outlived the app.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from cagentic import processes
+from cagentic.background import BackgroundExecutor
+from cagentic.state import AppState
+from cagentic.tools import ToolContext, _cmd_line, command_result, dispatch, seconds_argument
+
+POSIX = pytest.mark.skipif(os.name == "nt", reason="sh syntax")
+WINDOWS = pytest.mark.skipif(os.name != "nt", reason="cmd.exe")
+
+
+class _Engine:
+    def __init__(self, session: str = "auto") -> None:
+        self.config = {"shell": {"session": session}}
+        self.session_id = "chat"
+        self._abort_turn = False
+
+
+def _context(root: Path, session: str = "auto") -> ToolContext:
+    state = AppState(workspace=root, home=root)
+    return ToolContext(
+        **state.to_tool_ctx_kwargs(),
+        state=state,
+        engine=_Engine(session),
+        background=BackgroundExecutor(),
+    )
+
+
+def _run(ctx: ToolContext, command: str, **args) -> tuple[str, float]:
+    started = time.monotonic()
+    result = dispatch("run_bash", {"command": command, **args}, ctx)
+    return result, time.monotonic() - started
+
+
+def _gone(pid: int) -> bool:
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        # A killed orphan can stay as a zombie where nothing collects them.
+        try:
+            if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return True
+        except OSError:
+            pass
+        time.sleep(0.05)
+    return False
+
+
+both_ways = pytest.mark.parametrize("session", ["auto", "off"])
+
+
+@POSIX
+@both_ways
+def test_output_without_a_line_end_is_not_waited_for(tmp_path: Path, session: str) -> None:
+    """The marker that says "done" was glued to it and never seen."""
+    result, took = _run(_context(tmp_path, session), "printf hello", timeout=20)
+    assert "hello" in result and "__cagentic" not in result
+    assert took < 5
+
+
+@POSIX
+@both_ways
+@pytest.mark.parametrize("ending", ["sleep 30", "exit 3", 'echo "open quote'])
+def test_a_command_runs_once(tmp_path: Path, session: str, ending: str) -> None:
+    """One that was slow, or ended the shell, was run again from the top."""
+    result, _took = _run(_context(tmp_path, session), f"echo x >> ran\n{ending}", timeout=1)
+    assert (tmp_path / "ran").read_text().count("x") == 1
+    assert not result.startswith("PASS")
+
+
+@POSIX
+@both_ways
+def test_what_was_printed_before_the_time_out_is_kept(tmp_path: Path, session: str) -> None:
+    result, _took = _run(
+        _context(tmp_path, session), "echo listening on 3000; sleep 30 & echo $! > pid; wait",
+        timeout=1,
+    )  # fmt: skip
+    assert result.splitlines()[0] == "ERROR: timed out after 1 second"
+    assert "listening on 3000" in result and "bash_async" in result
+    assert _gone(int((tmp_path / "pid").read_text())), "the child it started is still running"
+
+
+@POSIX
+@both_ways
+def test_nobody_can_answer_so_a_question_fails_at_once(tmp_path: Path, session: str) -> None:
+    ask = f"{sys.executable} -c \"input('Proceed? [y/N] ')\""
+    result, took = _run(_context(tmp_path, session), ask, timeout=20)
+    assert took < 10
+    assert "Proceed?" in result and "nobody can type into a command here" in result
+
+
+@POSIX
+@both_ways
+def test_stop_ends_the_command_and_not_only_the_reply(tmp_path: Path, session: str) -> None:
+    ctx = _context(tmp_path, session)
+    threading.Timer(0.5, lambda: setattr(ctx.engine, "_abort_turn", True)).start()
+    result, took = _run(ctx, "echo $$ > pid; echo started; exec sleep 30", timeout=30)
+    assert took < 5
+    assert result.startswith("ERROR: stopped by the user") and "started" in result
+    assert _gone(int((tmp_path / "pid").read_text()))
+
+
+@POSIX
+def test_a_shell_that_was_ended_says_that_cd_is_gone(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    ctx = _context(tmp_path)
+    _run(ctx, "cd sub")
+    assert "sub" in _run(ctx, "pwd")[0]
+    assert "back to the start" in _run(ctx, "exit 1")[0]
+    assert "sub" not in _run(ctx, "pwd")[0]
+
+
+@POSIX
+def test_one_chats_cd_does_not_move_another_chats_commands(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    ctx = _context(tmp_path)
+    _run(ctx, "cd sub")
+    ctx.engine.session_id = "another chat"
+    assert "/sub" not in _run(ctx, "pwd")[0]
+
+
+@POSIX
+def test_a_server_left_in_the_background_does_not_hold_the_call(tmp_path: Path) -> None:
+    result, took = _run(_context(tmp_path, "off"), "sleep 8 & echo started", timeout=20)
+    assert "started" in result and took < 6
+
+
+def test_colours_and_progress_bars_come_out_as_a_person_would_see_them() -> None:
+    raw = b"\x1b[31mred\x1b[0m\r\n 10%\r 50%\r100%\r\ndone\n\x1b]0;title\x07"
+    assert processes.readable(raw) == "red\n100%\ndone\n"
+
+
+def test_output_in_two_encodings(monkeypatch) -> None:
+    """cmd's `dir` in the console's code page and a UTF-8 program in one result."""
+    monkeypatch.setattr(processes, "_encodings", lambda: ("utf-8", "cp857"))
+    raw = "Masaüstü ğış\n".encode("cp857") + "şöyle 😀\n".encode()
+    assert processes.readable(raw) == "Masaüstü ğış\nşöyle 😀\n"
+
+
+def test_endless_output_keeps_its_start_and_its_end() -> None:
+    capture = processes.Capture()
+    capture.add(b"first line\n")
+    for _ in range(60):
+        capture.add(b"0123456789abcde\n" * 4096)
+    capture.add(b"last line")
+    text = capture.text()
+    assert text.startswith("first line\n") and text.endswith("last line")
+    assert "bytes left out" in text and len(text) < 3 * processes.KEEP_BYTES
+
+
+@pytest.mark.parametrize(
+    ("written", "seconds"),
+    [(None, 120), ("90", 90), ("30s", 30), (120000, 120), (0, 120), ("soon", 120), (1e6, 1000)],
+)
+def test_a_time_out_however_the_model_wrote_it(written, seconds) -> None:
+    assert seconds_argument({"timeout": written}, 120) == seconds
+
+
+def test_the_store_link_is_not_python() -> None:
+    said = "Python was not found; run without arguments to install from the Microsoft Store"
+    assert "python.org" in command_result(9009, [("stderr", said)])
+
+
+def test_cmd_gets_the_command_as_it_was_written() -> None:
+    """As a list, subprocess wrote the quotes as \\", which cmd doesn't know, and
+    everything after the first line break was dropped."""
+    assert _cmd_line('type "My notes.txt"').endswith('& type "My notes.txt""')
+    assert _cmd_line("cd app\r\n\r\nnpm test\n").endswith('& cd app & npm test"')
+
+
+@WINDOWS
+def test_quotes_lines_and_letters_on_the_real_cmd(tmp_path: Path) -> None:
+    (tmp_path / "My notes.txt").write_text("içerik", encoding="utf-8")
+    (tmp_path / "ğüşiöç.txt").write_text("", encoding="utf-8")
+    done = processes.Command(_cmd_line('type "My notes.txt"\ndir /b'), cwd=tmp_path).wait(60)
+    assert done.returncode == 0, done.stderr
+    assert "içerik" in done.stdout and "ğüşiöç.txt" in done.stdout
+
+
+@WINDOWS
+def test_a_time_out_on_windows_does_not_wait_for_the_children(tmp_path: Path) -> None:
+    nested = f"\"{sys.executable}\" -c \"import subprocess,sys; subprocess.run([sys.executable, '-c', 'import time; time.sleep(60)'])\""
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        processes.Command(_cmd_line(nested), cwd=tmp_path).wait(2)
+    assert time.monotonic() - started < 30
+
+
+# ---------------------------------------------------------- in the background --
+
+
+def _job(ctx: ToolContext, command: str) -> str:
+    started = dispatch("bash_async", {"command": command}, ctx)
+    assert started.startswith("OK: started"), started
+    return started.split()[2]
+
+
+def _until(ctx: ToolContext, job: str, text: str) -> str:
+    for _ in range(100):
+        status = dispatch("task_status", {"task_id": job}, ctx)
+        if text in status:
+            return status
+        time.sleep(0.05)
+    raise AssertionError(status)
+
+
+@POSIX
+def test_a_running_job_shows_its_output_and_can_really_be_ended(tmp_path: Path) -> None:
+    ctx = _context(tmp_path)
+    job = _job(ctx, "echo $$ > pid; echo ready on $((3000 + 1)); sleep 60")
+    assert "status=running" in _until(ctx, job, "ready on 3001")
+    ended = dispatch("task_stop", {"id": job}, ctx)
+    assert ended.startswith("OK") and "cancelled" in ended
+    assert _gone(int((tmp_path / "pid").read_text())), "marked as cancelled, still running"
+    assert ctx.background.drain_notifications("chat") == []
+
+
+@POSIX
+def test_nothing_started_in_the_background_outlives_the_app(tmp_path: Path) -> None:
+    ctx = _context(tmp_path)
+    _until(ctx, _job(ctx, "echo $$ > pid; echo ready on $((3000 + 1)); sleep 60"), "on 3001")
+    ctx.background.close()
+    assert _gone(int((tmp_path / "pid").read_text()))
+
+
+@POSIX
+def test_a_finished_job_is_reported_to_the_chat_that_started_it(tmp_path: Path) -> None:
+    ctx = _context(tmp_path)
+    ctx.background.wait(_job(ctx, "echo done"), timeout=20)
+    assert ctx.background.drain_notifications("another chat") == []
+    assert len(ctx.background.drain_notifications("chat")) == 1

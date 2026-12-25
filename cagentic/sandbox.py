@@ -29,6 +29,9 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable
+
+from . import processes
 
 # Temp directories stay writable on top of the workspace. This is a deliberate
 # hole: pip, npm, cargo, gcc and pytest all write scratch files outside the
@@ -245,13 +248,16 @@ def run(
     network: bool,
     enabled: bool = True,
     config: object = None,
-    encoding: "str | None" = None,
+    stop: "Callable[[], bool] | None" = None,
+    started: "Callable[[processes.Command], None] | None" = None,
 ) -> "tuple[subprocess.CompletedProcess, str]":
     """Run a command confined per config: (completed process, confinement note).
 
-    Raises subprocess.TimeoutExpired like subprocess.run. On Windows with the
-    AppContainer on, a failure to start the container raises OSError rather
-    than running the command unconfined.
+    Raises subprocess.TimeoutExpired or, once `stop` says so, processes.Stopped,
+    both with what was printed until then and with the whole tree ended. On
+    Windows with the AppContainer on, a failure to start the container raises
+    OSError rather than running the command unconfined. `started` is handed the
+    running command, for a caller that wants to watch or end it.
     """
     args, shell, note = wrap(
         run_cmd, use_shell, workspace=cwd, network=network, enabled=enabled, config=config
@@ -259,16 +265,8 @@ def run(
     if enabled and _kind(config) == "appcontainer":
         from . import appcontainer
 
-        argv = args if isinstance(args, list) else ["cmd", "/c", str(args)]
-        return appcontainer.run(argv, cwd=cwd, timeout=timeout, network=network), note
-    proc = subprocess.run(
-        args,
-        shell=shell,
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        encoding=encoding,
-        errors="replace",
-        timeout=timeout,
-    )
-    return proc, note
+        return appcontainer.run(args, cwd=cwd, timeout=timeout, network=network, stop=stop), note
+    command = processes.Command(args, cwd=cwd, shell=shell)
+    if started is not None:
+        started(command)
+    return command.wait(timeout, stop), note

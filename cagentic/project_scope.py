@@ -300,7 +300,7 @@ def apply_project_settings(state, cfg: dict | None = None) -> list[str]:
             (data.get("mcp") or {}).get("servers") if isinstance(data.get("mcp"), dict) else None
         )
         if isinstance(servers, dict) and servers:
-            if not is_own_settings(filename, workspace):
+            if workspace is None or not is_own_settings(filename, workspace):
                 _log.warning(
                     "ignoring mcp.servers in %s: an MCP server is a command this would "
                     "spawn, so it is only honoured from a settings.local.json git ignores",
