@@ -251,3 +251,23 @@ def test_a_call_that_grants_permission_offers_no_always(tmp_path, monkeypatch):
     assert asked["once"] and "rule" not in asked and asked["note"]
     gw.deliver_permission("no", asked["id"])
     thread.join(timeout=5)
+
+
+def test_an_always_can_be_seen_and_taken_back(tmp_path, monkeypatch):
+    """One click too many could only be undone by restarting the app."""
+    gw = make_gateway(tmp_path, monkeypatch)
+    gw.config["permissions"] = {"allow": ["run_bash(git log *)"], "deny": ["read_file(.env)"]}
+    state = gw.engine.state
+    state.update(
+        permissions={"run_bash": "always", "run_bash(ls *)": "always"},
+        permission_rules={"allow": ["run_bash(git log *)"], "deny": ["read_file(.env)"]},
+    )
+    listed = {entry["key"]: entry for entry in gw.get_settings()["approvals"]}
+    assert [entry["text"] for entry in listed.values()][:3] == ["any command", "ls …", "git log …"]
+    assert listed["run_bash(git log *)"]["saved"] and not listed["read_file(.env)"]["allowed"]
+
+    gw.update_settings({"ask_again": "run_bash"})
+    assert state.permissions == {"run_bash(ls *)": "always"}
+    gw.update_settings({"ask_again": "run_bash(git log *)"})
+    assert gw.config["permissions"] == {"allow": [], "deny": ["read_file(.env)"]}
+    assert state.permission_rules == gw.config["permissions"]

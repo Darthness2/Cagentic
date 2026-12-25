@@ -1926,6 +1926,7 @@ class Gateway:
             "user_name": self.agent.state.user_name or "",
             "stream": self.engine.stream,
             "yolo": self.agent.state.yolo,
+            "approvals": permissions.standing_answers(self.engine.state),
             "gateway_port": gateway_port,
             "gateway_auto_start": command_utils.boolean_value(gw_cfg.get("auto_start", True), True),
             "panels": self.panels_enabled,
@@ -2683,6 +2684,24 @@ class Gateway:
         # A turn waiting on the person has to be woken to see that.
         self._drop_prompts(self.engine)
 
+    def _ask_again(self, key: str) -> None:
+        """Take back an "always allow", or a saved rule (update_settings saves the config)."""
+        state = self.engine.state
+        if key in state.permissions:
+            state.update(permissions={k: v for k, v in state.permissions.items() if k != key})
+        saved = self.config.get("permissions")
+        if not isinstance(saved, dict):
+            return
+        rules = {
+            bucket: [rule for rule in entries if rule != key]
+            if isinstance(entries, list)
+            else entries
+            for bucket, entries in saved.items()
+        }
+        if rules != saved:
+            self.config["permissions"] = rules
+            state.update(permission_rules=json.loads(json.dumps(rules)))
+
     def update_settings(self, data: dict) -> dict:
         cfg = self.config
         errors: list[str] = []
@@ -2728,6 +2747,8 @@ class Gateway:
             if enabled is not None:
                 self._apply_shared_runtime_setting("ollama.stream", enabled)
                 _config.set_value(cfg, "ollama.stream", self.engine.stream)
+        if "ask_again" in data:
+            self._ask_again(str(data["ask_again"]))
         if "yolo" in data:
             enabled = incoming_bool("yolo")
             if enabled is not None:

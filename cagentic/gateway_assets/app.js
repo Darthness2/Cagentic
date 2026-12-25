@@ -2158,7 +2158,7 @@ function showPermission(d){
     box.appendChild(pre);
   } else if(d.plan){
     // Drawn like a reply: it is one, and the raw version was a wall of ** and ##.
-    const plan=document.createElement('div'); plan.className='perm-plan'; plan.tabIndex=0;
+    const plan=document.createElement('div'); plan.className='perm-plan msg-body'; plan.tabIndex=0;
     plan.innerHTML=md(d.plan); box.appendChild(plan);
   } else if(d.request){
     // The whole of it. The summary is one cut line, and the end of a long command
@@ -2195,6 +2195,14 @@ function showPermission(d){
     // "Approved" is only true once Cagentic has taken the answer.
     postAnswer('/api/permission',rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})
       .then(taken=>{ if(!taken&&a!=='no') decide('Too late: this was no longer waiting, so nothing ran',true); });
+    if(a!=='always'&&a!=='rule') return;
+    // The way back, where it was given. Settings > Tools lists it too.
+    const undo=document.createElement('button'); undo.type='button'; undo.className='perm-undo'; undo.textContent='Undo';
+    undo.onclick=async()=>{
+      try{ await api('/api/settings',{ask_again:rule||d.tool}); decide('Approved once. You will be asked next time'); }
+      catch(e){ toast(e.message||'That could not be undone. Try again.',true); }
+    };
+    box.querySelector('.perm-decided').append(undo);
   };
   const choices=[['yes','Approve','Approved',null]];
   // Offer the narrow standing grant ahead of the blanket one — "always allow
@@ -2217,7 +2225,7 @@ function showPermission(d){
   // Esc denies while focus is inside the prompt. Scoped to the box, and stopped
   // here, so it is not also read as "stop the reply".
   box.addEventListener('keydown',e=>{
-    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); answer('no','Denied',null); }
+    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); btns.querySelector('.no').click(); }
   });
   box.appendChild(btns); getThread().appendChild(box); scrollDown(true);
   // The turn is parked on this answer, so the answer gets the keyboard: Enter
@@ -4388,6 +4396,24 @@ async function saveSetting(patch){
     return false;
   }
 }
+// What "always allow" has let through, with the way back. It was nowhere to be seen, and
+// a click too many could only be undone by restarting the app.
+function stFillApprovals(list){
+  const box=$('#stApprovals'); if(!box) return;
+  box.hidden=!list.length; box.replaceChildren();
+  list.forEach(a=>{
+    const row=document.createElement('div'); row.className='st-row';
+    const label=document.createElement('div'); label.className='st-label';
+    const what=document.createElement('label'); what.textContent=(a.allowed?'Runs without asking: ':'Never runs: ');
+    const code=document.createElement('code'); code.textContent=a.text; what.append(code);
+    const when=document.createElement('small'); when.textContent=a.saved?'A saved rule.':'Until you close Cagentic.';
+    label.append(what,when);
+    const b=document.createElement('button'); b.type='button'; b.className='btn-ghost'; b.textContent=a.saved?'Remove':'Ask again';
+    b.setAttribute('aria-label',b.textContent+': '+a.text);
+    b.onclick=async()=>{ if(await saveSetting({ask_again:a.key})) stFillApprovals(state.settings.approvals||[]); };
+    row.append(label,b); box.append(row);
+  });
+}
 function stAfterSave(){
   const s=state.settings;
   state.userName=s.user_name||'';
@@ -4419,6 +4445,7 @@ function stFill(){
   }
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
   check('setStream',s.stream); check('setYolo',s.yolo);
+  stFillApprovals(s.approvals||[]);
   check('setPanels',s.panels!==false);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);

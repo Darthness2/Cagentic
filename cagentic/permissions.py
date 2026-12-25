@@ -654,6 +654,26 @@ def session_rules(state: AppState) -> list[str]:
     return [key for key, answer in cache.items() if "(" in key and answer == "always"]
 
 
+def standing_answers(state: AppState) -> list[dict]:
+    """What runs, or never runs, without asking: the answers given at a prompt since the
+    app started and the saved rules. For a list the person can take them back from."""
+    out: list[dict] = []
+    for key, answer in (getattr(state, "permissions", None) or {}).items():
+        if answer in ("always", "never"):
+            out.append({"key": key, "allowed": answer == "always", "saved": False})
+    saved = _read_rules(getattr(state, "permission_rules", None))
+    for bucket in ("allow", "deny"):
+        for rule in saved[bucket]:
+            out.append({"key": rule, "allowed": bucket == "allow", "saved": True})
+    for entry in out:
+        tool, pattern = _split_rule(entry["key"])
+        if pattern or tool not in SHELL_TOOLS:
+            entry["text"] = rule_title(entry["key"])
+        else:
+            entry["text"] = "any PowerShell command" if tool == "powershell" else "any command"
+    return out
+
+
 EVERY_TIME_NOTE = (
     "This can change what Cagentic may do without asking, so you are asked every time."
 )
