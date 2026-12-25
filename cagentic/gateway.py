@@ -1150,7 +1150,8 @@ class Gateway:
             return None
         except (OSError, TypeError, ValueError) as exc:
             _log.warning("gateway command could not save config", exc_info=True)
-            return f"could not save config: {exc}; any live change lasts only until restart"
+            reason = getattr(exc, "strerror", None) or exc
+            return f"This works now, but it couldn't be saved ({reason}), so it is gone once Cagentic is closed."
 
     # -- chats --------------------------------------------------------------
 
@@ -2782,13 +2783,12 @@ class Gateway:
             # Ask every provider again, so a new key's models are in the picker by
             # the time this request returns rather than a minute later.
             self._refresh_model_list()
-        try:
-            _config.save(cfg)
-        except Exception:
-            _log.warning("failed to save config after settings update", exc_info=True)
+        save_error = self._persist_command_config()
+        if save_error:
+            errors.append(save_error)
         result = self.get_settings()
         if errors:
-            result["error"] = "; ".join(errors)
+            result["error"] = "; ".join(dict.fromkeys(errors))
         return result
 
     def _update_tuning(self, changes: object) -> list[str]:

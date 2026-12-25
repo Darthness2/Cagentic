@@ -116,6 +116,23 @@ def test_one_field_can_change_without_touching_the_others(gw) -> None:
         assert after[key] == before[key]
 
 
+def test_a_change_that_cant_be_written_to_disk_is_not_called_saved(gw, monkeypatch) -> None:
+    # The write failed, a line went to the log, and Settings said "Saved": the change was gone
+    # after the next start.
+    def full(_cfg):
+        raise OSError(28, "No space left on device", "/home/me/.config.x.tmp")
+
+    monkeypatch.setattr(_config, "save", full)
+
+    result = gw.update_settings({"user_name": "Mete"})
+
+    assert "No space left on device" in result["error"] and "closed" in result["error"]
+    assert "Errno" not in result["error"] and ".tmp" not in result["error"]
+    assert result["user_name"] == "Mete"  # it does work until then
+    # Effort writes the file by itself first, and the sentence stood there twice.
+    assert gw.update_settings({"effort": "high"})["error"].count("closed") == 1
+
+
 def test_a_saved_key_is_never_sent_back(gw) -> None:
     secret = "sk-test-0123456789abcdefWXYZ"
 
