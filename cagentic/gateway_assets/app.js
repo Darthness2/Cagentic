@@ -3506,7 +3506,7 @@ function memWatched(){
 }
 function memApply(r){
   if(!r||!Array.isArray(r.models)) return;
-  const before=mem.rows;
+  const before=mem.rows, turned=mem.known&&mem.available!==!!r.available;
   mem.known=true; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
   mem.rows=new Map(r.models.map(m=>[mbKey(m.name),m]));
   for(const [key,m] of mem.rows){
@@ -3520,10 +3520,11 @@ function memApply(r){
   if(!seen) for(const [key,was] of before){
     const now=mem.rows.get(key);
     if(was.state==='loading'&&now&&now.state==='loaded') toast(modelTitle(was.name)+' is ready');
-    else if(was.state==='loading'&&now&&now.state==='error') toast(now.error||'The model could not be loaded.',true);
+    else if(was.state==='loading'&&now&&now.state==='error') toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true);
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
   }
   memPaint(); syncWait(); paintModelState();
+  if(turned) loadModelCatalog();  // Ollama went or came back, and its models with it
 }
 function memDetail(row){
   if(!row) return '';
@@ -3574,7 +3575,15 @@ function memEvery(){
   if(memPending()||(wait.phase&&wait.phase!=='thinking')) return 1000;
   return memWatched()?4000:document.hidden?120000:20000;
 }
-document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bootReady) memPoll(); });
+// Back from another window, from the tray or from sleep: models may have come and gone meanwhile.
+let _modelsSeen=-1e9;
+function lookAtModels(){
+  if(document.hidden||!state.bootReady) return;
+  memPoll();
+  if(performance.now()-_modelsSeen>3000){ _modelsSeen=performance.now(); loadModelCatalog(); }
+}
+document.addEventListener('visibilitychange',lookAtModels);
+window.addEventListener('focus',lookAtModels);
 async function memAct(path,body){
   clearTimeout(mem.timer); ++mem.seq;
   try{ memApply(await api(path,body)); }
@@ -5484,6 +5493,14 @@ function mbActionButton(model,label,opts={}){
   }
   return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+'><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
+// A press is answered at once, before the gateway has: the button says what it is doing and takes no
+// second press. aria-disabled, because a disabled button loses the keyboard focus it was pressed with.
+function mbBusy(button,text){
+  if(!button) return true;
+  if(button.getAttribute('aria-disabled')==='true') return false;
+  button.setAttribute('aria-disabled','true'); if(text) button.textContent=text;
+  return true;
+}
 function mbBindActions(root){
   root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>{
     if(b.dataset.blocked!==undefined){
@@ -5497,7 +5514,7 @@ function mbBindActions(root){
       ()=>mbStartPull(b.dataset.pull,b.dataset.label),
       {title:'Download '+(b.dataset.label||b.dataset.pull)+' anyway?',ok:'Download anyway',danger:false});
   });
-  root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use));
+  root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use,b));
   root.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>mbDelete(b.dataset.delete));
 }
 function mbRenderQuants(repo){
@@ -5732,21 +5749,20 @@ async function mbStartPull(model,label,anyway,setup){
     mbTakePulls(r.pulls);
   }catch(e){ mbToast(e.message||'The download could not start.',true); }
 }
-async function mbUse(model){
-  model=mbOwnName(model);
-  try{
-    const r=await api('/api/model',{model});
-    state.settings.model=r.model; setModelBadge(r.model);
-    await mbRefreshSettings();
-    mbToast('Now using '+mbName(r.model));
-    mbRerender(); mbRenderDownloads();
-  }catch(e){ mbToast(e.message||'The model could not be switched.',true); }
+// After choosing a model comes a message, so the dialog makes way for the composer, as the model menu
+// does. Left open, it got the first words of that message in its search box.
+async function mbUse(model,button){
+  if(!mbBusy(button,'Switching…')) return;
+  const r=await chooseModel(mbOwnName(model)); if(!r) return; // another choice came after this one
+  if(r.error){ mbToast(mbWhy(r.error),true); mbRenderDownloads(); mbRerender(); return; }
+  if(mbIsOpen()){ closeModels(); input.focus(); }
+  toast('Now using '+modelTitle(state.settings.model));
 }
 // Deleting the selected model is allowed: the gateway moves to another one on this computer, and
 // says which, or selects none when that was the last.
 function mbDeleteNote(spec){ return mbKey(state.settings.model)===mbKey(spec)?' It’s the selected model, so Cagentic will switch to another one on this computer, if there is one.':''; }
 async function mbSwitched(done,model){
-  state.settings.model=model; setModelBadge(model); refreshContextMeter();
+  adoptModel(model); refreshContextMeter();
   await Promise.all([mbRefreshSettings(),loadModelCatalog()]);
   mbRerender(); mbRenderDownloads();
   mbToast(done+(model?' Now using '+modelTitle(model):' Choose another model to keep chatting.'));
@@ -5756,16 +5772,18 @@ function mbDelete(model){
   const label=mbName(model);
   $('#confirmOk').textContent='Delete';
   showConfirm('It will be removed from this computer and free its disk space. You can download it again later.'+mbDeleteNote(model),async()=>{
+    const since=mm.changes;
     try{
       if(isBig(model)) mbToast('Deleting '+label+'…');
       const r=await api('/api/models/delete',{model});
-      if(r.settings){ state.settings=r.settings; renderModelMenu(); }
+      if(r.settings) adoptSettings(r.settings,since);
       mbTakeInstalled(r); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label);
     }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
   },{title:'Delete '+label+'?',ok:'Delete model'});
 }
 async function mbRefreshSettings(){
-  try{ state.settings=await api('/api/settings'); renderModelMenu(); }catch(e){}
+  const since=mm.changes;
+  try{ adoptSettings(await api('/api/settings'),since); refreshModelMenu(); }catch(e){}
 }
 function mbToast(text,isErr){
   let t=$('#mbToast');

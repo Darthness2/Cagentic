@@ -35,6 +35,7 @@ LOADED = "/api/models/loaded"
 RECOMMENDED = "/api/models/recommended"
 PULLS = "/api/models/pulls"
 PULL = "/api/models/pull"
+USE = "/api/model"
 
 
 class _Client:
@@ -218,6 +219,9 @@ def dialog(browser: tuple[Any, int]) -> Iterator[Dialog]:
     page.goto(f"http://127.0.0.1:{port}/")
     page.wait_for_selector("#sidebarModelsBtn:not([disabled])")
     yield models
+    for held in models.held.values():  # none of these may reach the gateway the next test uses
+        for route, _ in held:
+            route.abort()
     page.unroute_all(behavior="ignoreErrors")
     page.close()
     assert models.errors == []
@@ -353,7 +357,8 @@ def test_a_model_removed_or_added_elsewhere_is_noticed_while_the_dialog_is_open(
     dialog.page.clock.run_for(120_000)
     dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
     dialog.page.wait_for_timeout(100)
-    assert len(dialog.asked) == before  # closed, with nothing downloading: nothing to ask
+    # Closed, with nothing downloading. The header still follows its own model.
+    assert not {path for path, _ in dialog.asked[before:]} & {INSTALLED, PULLS, RECOMMENDED}
 
 
 def test_ollama_stopped_or_started_later_is_noticed_while_the_dialog_is_open(
@@ -704,3 +709,39 @@ def test_the_same_model_written_another_way_is_recognised(dialog: Dialog) -> Non
     row.nth(0).get_by_role("button", name="Use").click()
     dialog.wait_for_request("/api/model")
     assert ("/api/model", {"model": here}) in dialog.asked
+
+
+# -- pressing a button ----------------------------------------------------------------
+
+
+def test_choosing_a_model_leads_to_the_composer(dialog: Dialog) -> None:
+    """The dialog stayed open with the focus on nothing. After Escape it went back to the Models
+    button, so the first space of the next message opened the dialog again and the rest of the
+    message was typed into its search box."""
+    dialog.says[USE] = lambda asked: {"model": asked["model"]}
+    dialog.open("Installed")
+    dialog.page.wait_for_selector("#mbList [data-use]")
+    dialog.hold(USE)
+    dialog.page.click("#mbList [data-use]")
+    dialog.wait_held(USE)
+    button = dialog.page.locator("#mbList .mb-row-actions button >> visible=true").nth(1)
+    assert button.inner_text() == "Switching…"
+    button.click(force=True)  # a double click asks once
+    dialog.page.wait_for_timeout(50)
+    assert len(dialog.held[USE]) == 1
+    dialog.let_go(USE)
+    dialog.page.wait_for_selector("#modelsModal", state="hidden")
+    dialog.page.keyboard.type("What is the capital of France?")
+    assert dialog.page.input_value("#input") == "What is the capital of France?"
+    assert "Now using Llama 3.2 3B" in dialog.page.inner_text("#appToast")
+    assert dialog.page.inner_text("#msName") == "Llama 3.2 3B"
+
+
+def test_a_switch_that_fails_leaves_the_dialog_open_and_the_button_usable(dialog: Dialog) -> None:
+    dialog.says[USE] = {"error": "That model isn’t on this computer any more."}
+    dialog.open("Installed")
+    dialog.page.click("#mbList [data-use]")
+    dialog.page.wait_for_selector("#mbToast.show:has-text('isn’t on this computer')")
+    button = dialog.page.locator("#mbList [data-use]")
+    assert button.inner_text() == "Use"
+    assert button.get_attribute("aria-disabled") is None

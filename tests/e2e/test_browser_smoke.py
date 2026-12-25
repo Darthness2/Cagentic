@@ -538,7 +538,7 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
 
     pg.click("#sidebarModelsBtn")
     pg.click('.mb-tab[data-tab="installed"]')
-    for gone, badge in (("test-model", "qwen3:8b"), ("qwen3:8b", "Choose a model")):
+    for gone, badge in (("test-model", "Qwen3 8B"), ("qwen3:8b", "Choose a model")):
         pg.wait_for_selector(".mb-installed.active:has-text('Selected')")
         pg.click(f'[data-delete="{gone}"]')
         pg.wait_for_selector("#confirmModal:not(.hidden) >> text=the selected model")
