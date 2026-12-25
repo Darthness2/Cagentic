@@ -188,6 +188,57 @@ def test_a_prompt_that_is_too_long_reaches_the_engines_recovery(server, said):
     assert _context_overflow(str(caught.value)) == (9000, 4096)
 
 
+def _refusal(code, message, status=400):
+    return status, json.dumps({"error": {"message": message, "code": code}}).encode()
+
+
+# What 0.3.51 answered, and what a person needs to know.
+RAW = [
+    ("worker_exited", "worker lost: the worker ended", "crashed", "The model crashed"),
+    ("model_instance_stopped", "model unloaded: shutdown", "other", "was unloaded before"),
+    (
+        "model_not_found",
+        f"Model '{MODEL}' is not installed. Currently loaded: …",
+        *("not_installed", "isn't installed"),
+    ),
+    ("memory_shortage", "needs 21 GiB", "no_memory", "ran out of memory"),
+    ("weight_read_failed", "pread: Input/output error (os error 5)", "other", "Check the drive"),
+]
+
+
+@pytest.mark.parametrize("raw, message, code, words", RAW)
+def test_what_went_wrong_is_said_in_words_for_people(server, raw, message, code, words):
+    # "worker lost: the worker ended" was the whole answer to a message, and the page had no idea
+    # what to offer.
+    for reply in (
+        _refusal(raw, message),
+        _stream(_delta(content="Hel"), json.loads(_refusal(raw, message)[1])),
+    ):
+        server.reply = reply
+        with pytest.raises(OllamaError) as told:
+            list(_client(server).chat_stream_assembled(MODEL, ASK))
+        assert (told.value.code, message in str(told.value)) == (code, False)
+        assert words in str(told.value)
+        assert not told.value.retry  # by itself: that would load the model once more, unseen
+
+
+def test_a_load_that_failed_says_the_same(cli):
+    failed = {
+        "code": "worker_exited",
+        "message": "worker diagnostics: INFO tuned",
+        "retryable": True,
+    }
+    short = {"_tag": "MemoryShortage", "code": "memory_shortage", "message": "x"}
+    short["shortage"] = {"requiredBytes": 30 * 10**9, "availableBytes": 12 * 10**9}
+    cli.models = [
+        record({"_tag": "Installed", "residencyState": {"_tag": "Failed", "failure": f}})
+        for f in (failed, short)
+    ]
+    crashed, full = magnitude.engine.rows()
+    assert crashed["error"].startswith("The model crashed") and crashed["code"] == "crashed"
+    assert "it needs 30 GB and 12 GB is free" in full["error"] and full["code"] == "no_memory"
+
+
 def test_dials_are_sent_under_magnitudes_names(server):
     message = {"message": {"content": "hi"}}
     server.reply = (200, json.dumps({"choices": [message]}).encode())

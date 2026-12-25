@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import time
 from collections.abc import Callable, Iterator
@@ -25,8 +26,11 @@ from typing import Any
 
 import requests
 
+from .fmt import fmt_bytes
 from .ollama_client import OllamaError, OllamaUnreachableError
 from .openai_client import OpenAIClient, OpenAIError, _make_call_id, read_usage
+
+_log = logging.getLogger(__name__)
 
 PREFIX = "magnitude:"
 # Magnitude never serves a model with less than this, except when a person forces it.
@@ -34,6 +38,8 @@ MIN_CONTEXT = 32768
 NOT_RUNNING = (
     "Magnitude, which runs this model, didn't start. Try again in a minute, or pick another model."
 )
+
+_NO_WORDS = "Magnitude answered with an error ({}). Try again, or pick another model."
 
 # How long a chat Magnitude serves each model with, by what it said last (`note_model`). It moves
 # while the model is in use: with a limit on Magnitude's memory 128,000 became 32,768 (0.3.51), and
@@ -60,6 +66,84 @@ _OPTIONS = {
 }
 
 
+# What went wrong: the code that tells the page what to offer (`ollama_client.ERROR_CODES`), the
+# codes Magnitude puts in its errors for it, and what to say. Its own words are for programs
+# ("worker lost: the worker ended", with a page of its log behind it) or about its own app.
+_PASSES = "overloaded prices_pending model_busy model_not_ready memory_observation_unavailable"
+_TROUBLE = (
+    (
+        "no_memory",
+        "insufficient_memory memory_shortage",
+        "This model ran out of memory{short}. Close other programs, or use a smaller model.",
+    ),
+    (
+        "no_memory",
+        "context_exceeds_memory",
+        "This chat needs more memory than Magnitude can give this model. Start a new chat, or use "
+        "a smaller model.",
+    ),
+    (
+        "not_installed",
+        "model_not_found",
+        '"{model}" isn\'t installed. Download it under Models, or pick another one.',
+    ),
+    (
+        "cant_run",
+        "model_does_not_fit",
+        "This model needs more memory than this computer has. Pick another model.",
+    ),
+    (
+        "cant_run",
+        "unsupported_model invalid_model_configuration",
+        "Magnitude can't run this kind of model yet. Pick another model.",
+    ),
+    (
+        "cant_run",
+        "integrity_failed invalid_model_package",
+        "This model's file is damaged. Delete the model and download it again.",
+    ),
+    (
+        "crashed",
+        "worker_exited worker_unresponsive backend_error device_lost device_unavailable",
+        "The model crashed in Magnitude. Try again, or pick another model.",
+    ),
+    (
+        "other",
+        "worker_spawn_failed model_load_failed",
+        "Magnitude couldn't load this model. Try again, or pick another model.",
+    ),
+    (
+        "other",
+        "model_unloaded model_instance_stopped",
+        "The model was unloaded before it was done. Try again.",
+    ),
+    (
+        "other",
+        "weight_read_failed",
+        "Magnitude couldn't read this model's files. Check the drive they are on, then try again.",
+    ),
+    (
+        "other",
+        _PASSES,
+        "Magnitude is still getting ready. Try again in a moment.",
+    ),
+)
+
+
+def explain(error: Any, model: str = "") -> tuple[str, str]:
+    """One of Magnitude's `error` or `failure` objects, about *model*: what to tell the person, and
+    its code in `ERROR_CODES`. ("", "other") for one this file has no words for."""
+    error = error if isinstance(error, dict) else {}
+    given = str(error.get("code") or "")
+    for code, theirs, words in _TROUBLE:
+        if given in theirs.split():
+            room = error.get("shortage") if isinstance(error.get("shortage"), dict) else {}
+            need, free = (int(room.get(k) or 0) for k in ("requiredBytes", "availableBytes"))
+            short = f": it needs {fmt_bytes(need)} and {fmt_bytes(free)} is free" if need else ""
+            return words.format(short=short, model=PREFIX + model if model else "This model"), code
+    return "", "other"
+
+
 def known_context(model: str) -> int:
     """The longest chat *model* takes, in tokens. Magnitude itself says nothing about that while it
     isn't running, nor in its first minutes, so then it is what it was the last time."""
@@ -79,8 +163,21 @@ def note_model(model: str, context: Any, always_thinks: bool = False) -> None:
         _always_think.add(model)
 
 
-def _explain(error: Any, model: str = "") -> str:
-    """The engine's own sentence out of its `error` object, about a request to *model*."""
+def _failed(error: Any, model: str = "", status: int = 0) -> OpenAIError:
+    """The exception for the `error` object that a request to *model* was answered with."""
+    text, code = explain(error, model)
+    _log.warning("Magnitude answered %s to a request for %s: %s", status, model, str(error)[:1000])
+    failure = OpenAIError(text or _refused(error, model) or _NO_WORDS.format(status or "?"))
+    failure.code = code
+    # Asked again by itself, a model that crashed or was unloaded would be loaded once more, for
+    # minutes and without a word; and what is refused as it stands (4xx) is refused again.
+    passes = isinstance(error, dict) and error.get("code") in _PASSES.split()
+    failure.retry = passes or not (text or 400 <= status < 500)
+    return failure
+
+
+def _refused(error: Any, model: str) -> str:
+    """The engine's own sentence, for what isn't in the table."""
     if not isinstance(error, dict):
         return str(error or "")
     message = str(error.get("message") or "")
@@ -97,12 +194,12 @@ def _explain(error: Any, model: str = "") -> str:
     return message
 
 
-def _reason(response: requests.Response, model: str = "") -> str:
+def _reason(response: requests.Response, model: str = "") -> OpenAIError:
     try:
-        message = _explain(response.json().get("error"), model)
+        error = response.json().get("error")
     except (ValueError, AttributeError):
-        message = ""
-    return message or f"Magnitude answered with an error ({response.status_code})."
+        error = None
+    return _failed(error, model, response.status_code)
 
 
 class MagnitudeClient(OpenAIClient):
@@ -131,7 +228,7 @@ class MagnitudeClient(OpenAIClient):
         try:
             r = self._session.get(f"{self.base_url}/models", timeout=(2.0, 10.0))
             if not r.ok:
-                raise OpenAIError(_reason(r))
+                raise _reason(r)
             data = r.json().get("data") or []
         except (requests.RequestException, ValueError, AttributeError) as exc:
             raise OllamaUnreachableError(NOT_RUNNING) from exc
@@ -187,11 +284,11 @@ class MagnitudeClient(OpenAIClient):
                 return r
             with r:
                 why = _reason(r, body["model"])
-            if body.get("enable_thinking") is False and _CANT_STOP_THINKING.search(why):
+            if body.get("enable_thinking") is False and _CANT_STOP_THINKING.search(str(why)):
                 _always_think.add(body["model"])
                 body = {k: v for k, v in body.items() if k != "enable_thinking"}
                 return self._post(body, stream=stream)
-            raise OpenAIError(why)
+            raise why
         raise OllamaUnreachableError(NOT_RUNNING)
 
     def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
@@ -287,7 +384,7 @@ class MagnitudeClient(OpenAIClient):
                         continue
                     # Once a reply has begun, the status is spent: a failure is an event.
                     if chunk.get("error"):
-                        raise OpenAIError(_explain(chunk["error"], model) or "Magnitude failed.")
+                        raise _failed(chunk["error"], model)
                     usage = chunk.get("usage") or usage
                     choice = (chunk.get("choices") or [{}])[0]
                     delta = choice.get("delta") or {}

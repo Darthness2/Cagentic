@@ -655,7 +655,8 @@ class Memory:
                     rows[model] = _held(m)
                 elif op.get("state") == "watched" and now - op["since"] > self.SETTLE:
                     if m["error"]:
-                        op.update(state="error", error=m["error"], code="other", since=now)
+                        op.update(state="error", error=m["error"], code=m["code"], since=now)
+                        _log.warning("Magnitude couldn't load %s: %s", model, m["said"])
                     else:
                         del self._ops[model]
             for model, op in list(self._ops.items()):

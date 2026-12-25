@@ -50,7 +50,7 @@ import requests
 
 from . import magnitude_files, storage
 from .fmt import fmt_bytes
-from .magnitude_client import note_model
+from .magnitude_client import explain, note_model
 from .model_hub import DAMAGED, IN_THE_WAY, PERHAPS, STAYS, WAIT, PullProblem
 from .model_memory import Answer, Latest
 from .ollama_client import OllamaError
@@ -284,6 +284,12 @@ def _error(message: str, code: str = "") -> MagnitudeError:
         return said(_NO_ANSWER, WAIT)
     if code == "no_service_running":
         return said("Magnitude closed or restarted.")
+    known, kind = explain({"code": code, "message": message})
+    if known:
+        _log.warning("Magnitude said %s: %s", code, message[:1000])
+        failure = said(known)
+        failure.code = kind
+        return failure
     return said(_plain(message) or _UNKNOWN)
 
 
@@ -320,7 +326,7 @@ def _failure(raw: Any) -> PullProblem:
     }
     if tag in known:
         return known[tag]
-    return said(_plain(str(raw.get("message") or "")) or _UNKNOWN, PERHAPS)
+    return said(explain(raw)[0] or _plain(str(raw.get("message") or "")) or _UNKNOWN, PERHAPS)
 
 
 def simplify(model: dict) -> dict:
@@ -392,6 +398,8 @@ def simplify(model: dict) -> dict:
         # Trying out what makes a new model quickest here. Nothing can use the model before that.
         "tuning": tag in ("Optimizing", "OptimizationPending"),
         "error": problem.text if problem else "",
+        "code": explain(memory.get("failure"))[1] if problem else "",
+        "said": str((memory.get("failure") or {}).get("message") or "")[:1000],  # for the log
         "problem": problem,
         # Of a download: queued, resolving, checking_space, downloading, verifying, publishing.
         "stage": str(progress.get("stage") or ""),
