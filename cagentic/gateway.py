@@ -620,6 +620,8 @@ class Gateway:
         self._routine_lock = threading.Lock()
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
+        # The app-wide approval switches, kept here while a chat with its own mode runs.
+        self._lent_flags: dict[str, bool] | None = None
         self._thread_context = threading.local()
         self._active_emit = None
         self._default_workspace = agent.state.workspace.resolve()
@@ -1035,11 +1037,36 @@ class Gateway:
         return "\n\n".join(parts)
 
     @staticmethod
-    def chat_config(session: dict | None) -> dict:
+    def _own_mode(session: dict | None) -> str | None:
+        """The approval mode this chat was given, or None when it has none of its own."""
+        raw = (session or {}).get("chat_config")
+        mode = raw.get("mode") if isinstance(raw, dict) else None
+        return permissions.normalize_mode(mode) if mode else None
+
+    def _approval_flags(self) -> dict[str, bool]:
+        """The app-wide approval switches, also while a chat with its own mode has them on loan."""
+        state = self.agent.state
+        return dict(
+            self._lent_flags
+            or {
+                field: getattr(state, field, False)
+                for field in permissions.CHAT_MODES["restricted"]
+            }
+        )
+
+    def _shared_mode(self) -> str:
+        flags = self._approval_flags()
+        return next(
+            (name for name, stands_for in permissions.CHAT_MODES.items() if stands_for == flags),
+            permissions.DEFAULT_CHAT_MODE,
+        )
+
+    def chat_config(self, session: dict | None) -> dict:
         """A chat's own profile and approval mode, normalised.
 
         Stored on the session so it travels with the chat: reopening it on the phone, the web page
-        or the terminal all find the same setting, and it survives a restart.
+        or the terminal all find the same setting, and it survives a restart. A chat nobody gave a
+        mode follows the app-wide switch, and reports that.
         """
         data = session if isinstance(session, dict) else {}
         raw = data.get("chat_config")
@@ -1057,7 +1084,7 @@ class Gateway:
         from .engine import EFFORT_LEVELS
 
         return {
-            "mode": permissions.normalize_mode(raw.get("mode")),
+            "mode": self._own_mode(data) or self._shared_mode(),
             "profile": {
                 "name": str(profile.get("name") or "").strip(),
                 "system_prompt": str(profile.get("system_prompt") or "").strip(),
@@ -1080,9 +1107,8 @@ class Gateway:
         previous_panels = getattr(state, "panels_enabled", True)
         previous_temperature = getattr(engine, "temperature", None)
         previous_effort = getattr(state, "effort", None)
-        previous_flags = {
-            field: getattr(state, field, False) for field in permissions.CHAT_MODES["restricted"]
-        }
+        shared = state is self.agent.state
+        lends_flags = shared and self._own_mode(session) is not None
 
         # Panels are a property of the *client*, not the chat: only the web page draws them, and
         # the phone strips them out of the reply. A client that says it cannot render them gets a
@@ -1098,17 +1124,27 @@ class Gateway:
             engine.temperature = profile["temperature"]
         if profile["effort"]:
             state.update(effort=profile["effort"])
-        state.update(**permissions.mode_flags(config["mode"]))
+        if lends_flags:
+            self._lent_flags = self._approval_flags()
+        # A chat without a mode of its own runs under the app-wide switches, which the shared
+        # state already holds. It used to be put in "restricted" here, so Auto-approve was on in
+        # Settings and every tool still asked.
+        if lends_flags or not shared:
+            state.update(**permissions.mode_flags(config["mode"]))
         # After the state changes, so the effort dial reaches the prompt it is injected into.
         engine.refresh_system_prompt()
         try:
             yield config
         finally:
-            if previous_temperature is not None:
+            # Only what this turn set goes back. Putting everything back undid a setting the
+            # person changed while the reply was running, though Settings had said "Saved".
+            if profile["temperature"] is not None and engine.temperature == profile["temperature"]:
                 engine.temperature = previous_temperature
-            if previous_effort is not None and profile["effort"]:
+            if profile["effort"] and state.effort == profile["effort"]:
                 state.update(effort=previous_effort)
-            state.update(**previous_flags)
+            if lends_flags:
+                flags, self._lent_flags = self._approval_flags(), None
+                state.update(**flags)
             if panels is not None:
                 state.update(panels_enabled=previous_panels)
 
@@ -1120,13 +1156,15 @@ class Gateway:
             return {"error": f"chat {chat_id} not found"}
 
         existing = self.chat_config(data)
-        merged = {
-            "mode": permissions.normalize_mode(existing["mode"] if mode is None else mode),
+        # None while the chat has no mode of its own: giving it a profile must not also pin it to
+        # whatever the app-wide switch says today.
+        own_mode = self._own_mode(data) if mode is None else permissions.normalize_mode(mode)
+        data["chat_config"] = {
+            "mode": own_mode,
             "profile": existing["profile"] if profile is None else profile,
         }
-        data["chat_config"] = merged
         normalised = self.chat_config(data)
-        data["chat_config"] = normalised
+        data["chat_config"] = {**normalised, "mode": own_mode}
         if target is None:
             sessions.save(data)
         return {"ok": True, "chat_config": normalised}
@@ -1162,6 +1200,11 @@ class Gateway:
 
     def _apply_shared_runtime_setting(self, key: str, value) -> bool:
         """Apply one global setting to the web and terminal engines."""
+        if key == "yolo" and self._lent_flags is not None:
+            # A chat with a mode of its own is running. It keeps that mode, and this is what
+            # goes back when it is done.
+            self._lent_flags["yolo"] = value
+            return True
         applied = command_utils.apply_runtime_setting(self.agent.state, self.engine, key, value)
         if self.agent.engine is not self.engine:
             applied = (
@@ -1891,7 +1934,7 @@ class Gateway:
             "tuning_defaults": tuning.defaults(),
             "user_name": self.agent.state.user_name or "",
             "stream": self.engine.stream,
-            "yolo": self.agent.state.yolo,
+            "yolo": self._approval_flags()["yolo"],
             "gateway_port": gateway_port,
             "gateway_auto_start": command_utils.boolean_value(gw_cfg.get("auto_start", True), True),
             "panels": self.panels_enabled,
@@ -2698,7 +2741,7 @@ class Gateway:
         if "yolo" in data:
             enabled = incoming_bool("yolo")
             if enabled is not None:
-                self.agent.state.update(yolo=enabled)
+                self._apply_shared_runtime_setting("yolo", enabled)
                 cfg["yolo"] = enabled
         if "gateway_port" in data:
             try:
@@ -3268,7 +3311,7 @@ class Gateway:
             # Collama-compat keys, kept for existing API clients.
             "workspace": str(self.agent.state.workspace),
             "effort": getattr(self.agent.state, "effort", "medium"),
-            "yolo": self.agent.state.yolo,
+            "yolo": settings["yolo"],
             "models": settings.get("models") or [],
         }
 
@@ -4029,17 +4072,17 @@ class Gateway:
             }
 
         if cmd == "yolo":
-            enabled = command_utils.switch_value(arg1, agent.state.yolo)
+            enabled = command_utils.switch_value(arg1, self._approval_flags()["yolo"])
             if enabled is None:
                 return {"ok": False, "text": "usage: /yolo [on|off]"}
-            agent.state.update(yolo=enabled)
-            cfg["yolo"] = agent.state.yolo
+            self._apply_shared_runtime_setting("yolo", enabled)
+            cfg["yolo"] = enabled
             save_error = self._persist_command_config()
             if save_error:
                 return {"ok": False, "text": save_error}
             return {
                 "ok": True,
-                "text": f"yolo mode: {'ON (auto-approve)' if agent.state.yolo else 'OFF (ask every time)'}",
+                "text": f"yolo mode: {'ON (auto-approve)' if enabled else 'OFF (ask every time)'}",
             }
 
         if cmd == "effort":
