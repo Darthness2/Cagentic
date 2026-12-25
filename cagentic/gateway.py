@@ -2044,20 +2044,21 @@ class Gateway:
     def installed_models(self) -> dict:
         """The models on this computer with size and quantization, for the browser.
 
-        `available` and `reason` are about Ollama; Magnitude's models are listed either way.
+        `available` and `reason` are about Ollama; Magnitude's models are listed either way. An
+        Ollama that is only slow is available, with the models it had and `reason` to say so.
         """
-        raw, big, problem = _on_this_computer(self.config)
-        big = [{**m, "can_chat": can_chat(m)} for m in big]
-        if problem:
+        found = _on_this_computer(self.config)
+        big = [{**m, "can_chat": can_chat(m)} for m in found.magnitude]
+        if not found.running:
             return {
                 "available": False,
-                "reason": problem,
+                "reason": found.problem,
                 "models": big,
                 "active": self._model_spec,
             }
         client = _build_client(self.config, "ollama")
         models = []
-        for m in raw:
+        for m in found.ollama:
             raw_details = m.get("details")
             details: dict = raw_details if isinstance(raw_details, dict) else {}
             name = str(m.get("name"))
@@ -2087,19 +2088,25 @@ class Gateway:
             )
         models.sort(key=lambda x: x["modified"], reverse=True)
         # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
-        return {"available": True, "models": big + models, "active": self._model_spec}
+        return {
+            "available": True,
+            "reason": found.problem,
+            "models": big + models,
+            "active": self._model_spec,
+        }
 
     def model_catalog(self) -> dict:
         """Every model that can be chatted with, grouped by where it runs, for the picker.
 
-        Unlike `installed_models` this never fails as a whole: Ollama being down only empties
-        the facts about local models (and says so in `local_available`), because the cloud
-        models and the one in use still have to be choosable.
+        Unlike `installed_models` this never fails as a whole and never waits long: without an
+        answer from Ollama its models are the ones it had earlier (`local_problem` says why, and
+        `local_available` is False while it isn't running), because the cloud models and the one
+        in use still have to be choosable.
         """
         listed = _all_models(self.config, cached_only=True)
-        rows, big, problem = _on_this_computer(self.config)
-        facts: dict[str, dict] = {m["name"]: m for m in big}
-        for m in rows:
+        found = _on_this_computer(self.config, hurry=True)
+        facts: dict[str, dict] = {m["name"]: m for m in found.magnitude}
+        for m in found.ollama:
             raw_details = m.get("details")
             details: dict = raw_details if isinstance(raw_details, dict) else {}
             facts[str(m.get("name"))] = {
@@ -2110,7 +2117,7 @@ class Gateway:
             }
 
         specs: dict[str, list[str]] = {
-            "local": [str(m["name"]) for m in [*big, *rows] if can_chat(m)],
+            "local": [str(m["name"]) for m in [*found.magnitude, *found.ollama] if can_chat(m)],
             "openai": list(listed.get("openai") or []),
             "anthropic": list(listed.get("anthropic") or []),
         }
@@ -2144,7 +2151,7 @@ class Gateway:
                         "quant": known.get("quant", ""),
                         "remote": known.get("remote", group_id in ("openai", "anthropic")),
                         "missing": spec == current
-                        and self._is_gone(spec, set(facts), ollama_answered=not problem),
+                        and self._is_gone(spec, set(facts), ollama_answered=not found.problem),
                     }
                 )
             if rows:
@@ -2152,7 +2159,8 @@ class Gateway:
         return {
             "active": current,
             "effort": self.agent.state.effort or "",
-            "local_available": not problem,
+            "local_available": found.running,
+            "local_problem": found.problem,
             "groups": groups,
         }
 

@@ -487,8 +487,10 @@ class OllamaClient:
         """
         try:
             r = requests.get(f"{self.host}/api/tags", timeout=10)
-        except requests.Timeout as e:
+        except requests.ReadTimeout as e:
             raise OllamaError(f"Ollama at {self.host} is taking too long to answer.") from e
+        except requests.ConnectionError as e:
+            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
         except requests.RequestException as e:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
         said = self._said(r)

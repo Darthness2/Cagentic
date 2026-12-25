@@ -905,7 +905,7 @@ def installed(monkeypatch):
         ]
 
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
-    monkeypatch.setattr(providers, "_OLLAMA_SAID", ("", []))
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
     monkeypatch.setattr(OllamaClient, "list_models_detailed", detailed)
     monkeypatch.setattr(OllamaClient, "list_models", lambda _self: list(store.names))
     monkeypatch.setattr(

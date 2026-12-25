@@ -12,11 +12,12 @@ import os
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 import requests
 
 from . import config as _config
+from .model_memory import Latest
 
 _log = logging.getLogger(__name__)
 
@@ -375,32 +376,45 @@ _MODEL_CACHE: dict[str, list[str]] = {}
 _MODEL_CACHE_AT = -math.inf
 _MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_WARMING = False
-# An Ollama's address, and what it last listed.
-_OLLAMA_SAID: tuple[str, list[dict]] = ("", [])
+# How long a list on the screen waits for an Ollama that is slow to answer.
+PATIENCE = 1.0
+# The Ollama whose models are asked for, by its address: what it said says nothing of another.
+_OLLAMA_LIST: tuple[str, Latest | None] = ("", None)
 
 
-def on_this_computer(cfg: dict) -> tuple[list[dict], list[dict], str]:
-    """Ollama's models as `/api/tags` has them, Magnitude's, and "" or why Ollama didn't answer.
+class OnThisComputer(NamedTuple):
+    ollama: list[dict]  # as `/api/tags` has them
+    magnitude: list[dict]
+    problem: str  # why `ollama` is only what it said earlier, if anything; "" when it said so now
+    running: bool  # whether Ollama is there, however slow
+
+
+def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
+    """The models here, as the two engines list them.
 
     Without an answer, what this Ollama last said stands in: its models are still on the disk.
+    In a *hurry* that happens after a second, and a question that is still open is not asked
+    twice; otherwise the answer is to a question put just now, so it knows of a delete before it.
 
     Each call also renews the names `list_all_models` keeps. Those were asked for at start and
     after a download only, so a model deleted in a terminal stayed on offer until a restart.
     """
-    global _MODEL_CACHE, _OLLAMA_SAID
+    global _MODEL_CACHE, _OLLAMA_LIST
     from . import local_models
-    from .ollama_client import OllamaError, can_chat
+    from .ollama_client import can_chat
 
-    host = problem = ""
-    try:
-        client = build_client(cfg, "ollama")
-        host = client.host
-        rows = client.list_models_detailed()
-        _OLLAMA_SAID = (host, rows)
-    except (OllamaError, RuntimeError, OSError) as exc:
-        problem = str(exc) or "Ollama didn't answer."
-        said_by, said = _OLLAMA_SAID
-        rows = said if host and said_by == host else []
+    client = build_client(cfg, "ollama")
+    with _MODEL_CACHE_LOCK:
+        host, asked = _OLLAMA_LIST
+        if asked is None or host != client.host:
+            asked = Latest(lambda: client.list_models_detailed())
+            _OLLAMA_LIST = (client.host, asked)
+    if hurry and asked.last().number:
+        answer = asked.look(PATIENCE)
+    else:
+        answer = asked.look(12.0, after=asked.mark())
+    rows: list[dict] = list(answer.value or [])
+    slow = answer.error is None or isinstance(answer.error.__cause__, requests.ReadTimeout)
     big = local_models.installed({str(m["name"]) for m in rows})
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE = {
@@ -408,7 +422,27 @@ def on_this_computer(cfg: dict) -> tuple[list[dict], list[dict], str]:
             "ollama": [str(m["name"]) for m in rows if can_chat(m)],
             "magnitude": [m["name"] for m in big],
         }
-    return list(rows), big, problem
+    return OnThisComputer(
+        ollama=rows,
+        magnitude=big,
+        problem=_list_problem(client.host, answer.error, answer.late),
+        running=slow and answer.value is not None,
+    )
+
+
+def _list_problem(host: str, error: Exception | None, late: bool) -> str:
+    from .desktop import _is_local_host
+    from .ollama_client import OllamaError, OllamaUnreachableError
+
+    if error is None:
+        return "Ollama is taking long to answer." if late else ""
+    if isinstance(error, OllamaUnreachableError):
+        return (
+            "Ollama isn't running."
+            if _is_local_host(host)
+            else f"Ollama can't be reached at {host}."
+        )
+    return str(error) if isinstance(error, OllamaError) else "Ollama didn't answer."
 
 
 def sent_to(model_spec: str) -> str:
@@ -420,7 +454,9 @@ def sent_to(model_spec: str) -> str:
     if provider == "magnitude":
         return ""
     if provider == "ollama":
-        listed = next((m for m in _OLLAMA_SAID[1] if m["name"] == name), None)
+        asked = _OLLAMA_LIST[1]
+        rows = asked.last().value if asked else None
+        listed = next((m for m in rows or [] if m["name"] == name), None)
         away = listed.get("remote_host") if listed else name.lower().endswith("cloud")
         return provider if away else ""
     return provider

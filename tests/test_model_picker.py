@@ -10,6 +10,7 @@ error, and a Hugging Face tag is shown by its repository name with the owner bes
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,7 @@ from cagentic import gateway as gateway_module
 from cagentic import providers
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
-from cagentic.ollama_client import OllamaClient, OllamaError
+from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 _ROOT = Path(__file__).resolve().parents[1]
 _ASSETS = _ROOT / "cagentic" / "gateway_assets"
@@ -48,11 +49,11 @@ def _gateway(tmp_path, monkeypatch, *, model="qwen3:8b", cloud=None, local=_LOCA
     listed = {"ollama": [m["name"] for m in (local or [])], **(cloud or {})}
     monkeypatch.setattr(gateway_module, "_all_models", lambda cfg, **kwargs: listed)
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
-    monkeypatch.setattr(providers, "_OLLAMA_SAID", ("", []))
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
     if local is None:
 
         def down(self):
-            raise OllamaError("Ollama isn't running")
+            raise OllamaUnreachableError("nothing is listening")
 
         monkeypatch.setattr(OllamaClient, "list_models_detailed", down)
     else:
@@ -115,7 +116,62 @@ def test_ollama_being_down_is_a_state_not_an_error(tmp_path, monkeypatch) -> Non
     # api() in the page treats an `error` key as a failed request, which would blank the menu.
     assert "error" not in catalog
     assert catalog["local_available"] is False
+    assert catalog["local_problem"] == "Ollama isn't running."
     assert [m["spec"] for m in _group(catalog, "openai")["models"]] == ["openai:gpt-4o"]
+
+
+def test_a_slow_ollama_does_not_hold_up_the_menu(tmp_path, monkeypatch) -> None:
+    # Dec 2026: with a disk or a computer out of breath the menu had nothing but names for as
+    # long as Ollama took, up to ten seconds, and then said that it wasn't running.
+    monkeypatch.setattr(providers, "PATIENCE", 0.05)
+    gw = _gateway(tmp_path, monkeypatch)
+    before = gw.model_catalog()
+    assert before["local_available"] and before["local_problem"] == ""
+    awake, asked = threading.Event(), []
+
+    def slow(_self):
+        asked.append(1)
+        awake.wait(5)
+        return [*_LOCAL, {"name": "new:1b"}]
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", slow)
+    began = time.monotonic()
+    looks = [gw.model_catalog() for _ in range(3)]
+    assert time.monotonic() - began < 2
+    assert len(asked) == 1, "a slow Ollama was asked again before it had answered"
+    for look in looks:
+        assert look["groups"] == before["groups"]
+        # It runs, so the page mustn't say otherwise; it can say that this list may be old.
+        assert look["local_available"] and "taking long" in look["local_problem"]
+    awake.set()
+    # Whoever needs to know waits for it, whatever has been asked before.
+    assert [m["name"] for m in gw.installed_models()["models"]][-1] == "new:1b"
+    assert gw.model_catalog()["local_problem"] == ""
+
+
+def test_an_ollama_that_went_away_stays_away_while_it_is_asked(tmp_path, monkeypatch) -> None:
+    # Windows takes seconds to say that nothing listens on a port.
+    monkeypatch.setattr(providers, "PATIENCE", 0.05)
+    gw = _gateway(tmp_path, monkeypatch, local=None)
+    assert gw.model_catalog()["local_problem"] == "Ollama isn't running."
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: time.sleep(1))
+    catalog = gw.model_catalog()
+    assert catalog["local_problem"] == "Ollama isn't running." and not catalog["local_available"]
+
+
+def test_what_is_wrong_with_the_local_models_is_said_in_plain_words(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch, local=None)
+    gw.config["host"] = "192.168.1.20"
+    problem = gw.model_catalog()["local_problem"]
+    assert problem == "Ollama can't be reached at http://192.168.1.20:11434."
+    assert gw.installed_models()["reason"] == problem
+
+    def other(_self):
+        raise OllamaError("Something answers at http://localhost:11434, but it isn't Ollama.")
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", other)
+    catalog = gw.model_catalog()
+    assert "it isn't Ollama" in catalog["local_problem"] and not catalog["local_available"]
 
 
 def test_a_chosen_model_that_is_gone_says_so(tmp_path, monkeypatch) -> None:
