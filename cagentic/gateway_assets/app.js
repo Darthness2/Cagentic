@@ -6304,7 +6304,9 @@ function mbRenderRecommended(){
 
 // -- Hugging Face --
 async function mbSearchHf(){
-  const seq=++mb.seq, at=mbRead(mb.query.hf); mb.loading=true; mb.error='';
+  // The words are noted now: by the time the answer comes, more may have been typed, and what was
+  // found for "" was then kept as what "qwen" had found.
+  const seq=++mb.seq, words=mb.query.hf, at=mbRead(words); mb.loading=true; mb.error='';
   $('#mbList').innerHTML=mbSkeleton(7);
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
   const ask=async q=>(await api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(mb.sort))).results||[];
@@ -6322,8 +6324,8 @@ async function mbSearchHf(){
     // The model that was asked for by name leads. "qwen3 8b" began with a vision model and somebody's
     // variant with 200 downloads, because both were trending more than Qwen3 8B itself.
     const plain=t=>t.toLowerCase().replace(/\b(?:instruct|it|chat|gguf)\b/g,'').split(/[^a-z0-9.]+/).filter(Boolean).join(' ');
-    const asked=plain(mb.query.hf), named=m=>asked&&plain(mbRepoTitle(m))===asked;
-    mb.results=[...found.filter(named),...found.filter(m=>!named(m))]; mb.shownFor=mb.query.hf;
+    const asked=plain(words), named=m=>asked&&plain(mbRepoTitle(m))===asked;
+    mb.results=[...found.filter(named),...found.filter(m=>!named(m))]; mb.shownFor=words;
   }catch(e){
     if(seq!==mb.seq) return;
     mb.results=[]; mb.error=mbWhy(e);
@@ -6507,13 +6509,13 @@ function mbBindActions(root){
 // -- Ollama library --
 async function mbSearchLibrary(){
   // The size is no part of a family's name: "qwen3:8b" is in the list as "qwen3".
-  const seq=++mb.seq, at=mbRead(mb.query.library), q=at.name?at.name.split(':')[0]:at.hub||at.words; mb.loading=true;
+  const seq=++mb.seq, words=mb.query.library, at=mbRead(words), q=at.name?at.name.split(':')[0]:at.hub||at.words; mb.loading=true;
   if(mb.error){ mb.error=''; $('#mbList').innerHTML=mbSkeleton(7); }
   if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
   try{
     const r=await api('/api/models/library?q='+encodeURIComponent(q));
     if(seq!==mb.seq) return;
-    mb.results=r.results||[]; mb.shownFor=mb.query.library;
+    mb.results=r.results||[]; mb.shownFor=words;
   }catch(e){
     if(seq!==mb.seq) return;
     mb.results=[]; mb.error=mbWhy(e);
