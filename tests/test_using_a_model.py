@@ -545,6 +545,7 @@ def _ending(error: Exception | dict, *, model: str = "gemma3:12b", fixed: bool =
         *_NAMING,
         "SAID_BY_BUTTON",
         "endingText",
+        "isBig",
         "waysOut",
         before=setup,
     )
@@ -568,6 +569,9 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         "Lower the context length",
         "Try again",
     ]
+    # Magnitude sizes the context itself, so that setting would do nothing for its models.
+    full = ollama._http_error(500, too_big)
+    assert _ending(full, model="magnitude:hf:a/b/c.gguf")[1:] == ["Try another model", "Try again"]
     said, *ways = _ending(ollama._http_error(500, crash, 131072))
     assert said.endswith("A large context size is the usual cause, and yours is 128K tokens.")
     assert ways == ["Lower the context length", "Try another model", "Try again"]
