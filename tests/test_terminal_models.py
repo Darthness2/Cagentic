@@ -115,8 +115,8 @@ def test_the_terminal_lists_both_local_engines_and_the_cloud(ollama, monkeypatch
 
 def test_a_model_reads_as_it_does_in_the_app(ollama) -> None:
     ollama.models = [tag(QWEN, 0.397, "0.6B"), tag("qwen3:8b")]
-    models, problem = model_choice.local({})
-    assert problem == ""
+    models, trouble = model_choice.local({})
+    assert trouble is None
     assert (models[0].name, models[0].facts) == ("Qwen3-0.6B", "unsloth · 0.6B · Q4_K_M · 397 MB")
     assert (models[1].name, models[1].facts) == ("qwen3:8b", "8.2B · Q4_K_M · 5.2 GB")
 

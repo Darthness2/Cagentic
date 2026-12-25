@@ -836,6 +836,9 @@ def repl(
     cfg: dict,
     resumed: dict | None = None,
 ) -> int:
+    # The models in the order `/models` last showed them, which is what a number refers to.
+    shown_models: list[str] | None = None
+
     def _refresh_live_prompts() -> None:
         agent.engine.refresh_system_prompt()
 
@@ -847,6 +850,37 @@ def repl(
 
     def _active_spec() -> str:
         return agent.state.active_model_spec or agent.model
+
+    def _pick_model(typed: str) -> model_choice.Model | None:
+        """The model `/model` asks for, its engine running. None after saying why there is none."""
+        nonlocal shown_models
+        ollama = _ollama_client(agent)
+        try:
+            return model_choice.resolve(typed, cfg, client=ollama, shown=shown_models)
+        except model_choice.Unusable as exc:
+            ui.warn(str(exc))
+            if exc.choices:
+                shown_models = model_choice.show(exc.choices, _active_spec())
+                print()
+                ui.meta("pick one with /model <number>, or add another word")
+            elif exc.missing:
+                return _download_for(exc.missing, ollama)
+            elif exc.in_chat:
+                ui.meta(exc.in_chat)
+        except KeyboardInterrupt:
+            print()
+        return None
+
+    def _download_for(name: str, ollama: Any) -> model_choice.Model | None:
+        ollama = ollama or _build_client(cfg, "ollama")
+        try:
+            if model_choice.offer_download(name, ollama):
+                return model_choice.resolve(name, cfg, client=ollama)
+        except model_choice.Unusable as exc:
+            ui.warn(str(exc))
+        except (EOFError, KeyboardInterrupt):
+            print()
+        return None
 
     def _persist_config(*keys: str) -> bool:
         if agent.state.dry_run:
@@ -933,8 +967,6 @@ def repl(
 
     last_user_input = ""
     retry_messages: list[dict] | None = None
-    # The models in the order `/models` last showed them, which is what a number refers to.
-    shown_models: list[str] | None = None
     # Type-ahead: lets the user compose while the model streams. Constructed
     # once and reused; a no-op when the terminal can't support it.
     from .typeahead import TypeAhead
@@ -1759,21 +1791,11 @@ def repl(
                     ui.info(f"current model: {_active_spec()}")
                     ui.meta("use /models, then /model <number|unique words>")
                     continue
-                try:
-                    with ui.Spinner("looking for the model"):
-                        picked = model_choice.resolve(
-                            full_arg, cfg, client=_ollama_client(agent), shown=shown_models
-                        )
-                    _activate_live_model(picked.spec)
-                except model_choice.Unusable as exc:
-                    ui.warn(str(exc))
-                    if exc.choices:
-                        shown_models = model_choice.show(exc.choices, _active_spec())
-                        print()
-                        ui.meta("pick one with /model <number>, or add another word")
-                    elif exc.in_chat:
-                        ui.meta(exc.in_chat)
+                picked = _pick_model(full_arg)
+                if picked is None:
                     continue
+                try:
+                    _activate_live_model(picked.spec)
                 except RuntimeError as exc:
                     ui.error(str(exc))
                     continue
@@ -1786,15 +1808,22 @@ def repl(
                 ui.info(f"switched to {picked.spec} (saved){suffix}")
                 continue
             if cmd == "models":
-                with ui.Spinner("looking for models"):
-                    models, problem = model_choice.local(cfg, _ollama_client(agent))
-                    models += model_choice.cloud(cfg)
+                ollama = _ollama_client(agent)
+                try:
+                    # Somebody who talks to one of Ollama's models needs it running anyway.
+                    models, trouble = model_choice.local(cfg, ollama, wake=ollama is not None)
+                    with ui.Spinner("looking for models"):
+                        models += model_choice.cloud(cfg)
+                except KeyboardInterrupt:
+                    print()
+                    continue
                 print()
                 ui.heading("Models")
                 shown_models = model_choice.show(models, _active_spec())
                 print()
-                if problem:
-                    ui.warn(problem)
+                if trouble:
+                    ui.warn(str(trouble))
+                    ui.meta(trouble.in_chat)
                 elif not any(model_choice.same(m.spec, _active_spec()) for m in models):
                     ui.warn(f"{_active_spec()}, the current model, isn't installed.")
                 if models:
@@ -3045,6 +3074,53 @@ def _capture_operation(operation: Callable[[], int]) -> tuple[int, list[str], li
     return code, stdout.getvalue().splitlines(), stderr.getvalue().splitlines()
 
 
+def _run_terminal(options: RuntimeOptions) -> int:
+    """Settle which model this run talks to and get its engine going, then run it.
+
+    A chat used to open on any name at all, installed or not, and then every message failed. When
+    nothing was running the program waited ten seconds, said "Is `ollama serve` running?" and quit.
+    """
+    if options.host:
+        # Everything that talks to Ollama reads the variable before the settings, so on a computer
+        # that has one, --host did nothing.
+        os.environ["OLLAMA_HOST"] = options.host
+    cfg = config.load()
+    variable = os.environ.get("CAGENTIC_MODEL", "").strip()
+    ask = options.prompt is None and sys.stdin.isatty()
+    workspace = (options.cwd or Path(".")).expanduser()
+    try:
+        spec, chosen = model_choice.prepare(
+            cfg,
+            named=options.model or variable,
+            project=model_choice.project_model(workspace),
+            ask=ask,
+        )
+    except model_choice.Unusable as exc:
+        message = str(exc)
+        if variable and not options.model:
+            message += " CAGENTIC_MODEL names it."
+        if exc.outside:
+            message += f" {exc.outside[0].upper()}{exc.outside[1:]}"
+        ui.error(message)
+        if options.result is not None:
+            options.result["error"] = message
+        if options.stream_json:
+            print(json.dumps({"kind": "error", "text": message}), file=options.stream_sink)
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print()
+        ui.info("No model chosen.")
+        return 1
+    if chosen and not options.dry_run:
+        cfg["model"] = spec
+        try:
+            _save_settings(cfg, "model")
+        except (OSError, TypeError, ValueError) as exc:
+            ui.warn(f"The choice couldn't be saved: {exc}")
+    options.model = spec
+    return _run_runtime(options)
+
+
 def _run_stream_json(options: RuntimeOptions) -> int:
     """Run one prompt with stdout reserved for newline-delimited JSON events.
 
@@ -3056,13 +3132,13 @@ def _run_stream_json(options: RuntimeOptions) -> int:
     options.stream_json = True
     options.stream_sink = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
-        return _run_runtime(options)
+        return _run_terminal(options)
 
 
 def _run_json(options: RuntimeOptions) -> int:
     result: dict[str, Any] = {}
     options.result = result
-    code, events, errors = _capture_operation(lambda: _run_runtime(options))
+    code, events, errors = _capture_operation(lambda: _run_terminal(options))
     result.setdefault("ok", code == 0)
     result["exit_code"] = code
     if events:
@@ -3362,7 +3438,7 @@ def chat_command(
     dry_run: bool,
 ) -> int:
     """Start an explicitly interactive terminal session."""
-    return _run_runtime(
+    return _run_terminal(
         RuntimeOptions(
             mode="chat",
             model=model,
@@ -3424,7 +3500,7 @@ def run_command(
     )
     if output_format == "stream-json":
         return _run_stream_json(options)
-    return _run_json(options) if output_format == "json" else _run_runtime(options)
+    return _run_json(options) if output_format == "json" else _run_terminal(options)
 
 
 @cli.command("doctor")
@@ -3971,7 +4047,7 @@ def _run_classic_cli(
         return _run_json(options)
     if prompt is None and selected_format == "json":
         raise click.UsageError("interactive mode cannot emit JSON; use -p PROMPT")
-    return _run_runtime(options)
+    return _run_terminal(options)
 
 
 def _json_requested(argv: list[str] | None) -> bool:
