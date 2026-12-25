@@ -2395,7 +2395,7 @@ def _revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
                 # Same raw write the edit tools use: Path.write_text would
                 # translate "\n" to os.linesep and turn an LF file into CRLF
                 # on Windows, so a revert would leave a whole-file diff behind.
-                _write_text_raw(path, entry.get("before", ""))
+                _write_text_raw(path, entry.get("before", ""), entry.get("encoding"))
             reverted += 1
         except OSError as exc:
             problems.append(f"{path}: {exc}")

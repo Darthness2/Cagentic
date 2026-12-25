@@ -16,13 +16,13 @@ import os
 import subprocess
 from typing import Any
 
-from . import diff as _diff
 from .tools import (
+    _EDIT_NOT_FOUND,
     PathEscapeError,
     ToolContext,
     _contain,
-    _fuzzy_span,
-    _norm_eol,
+    _loose_note,
+    _plan_edit,
     _read_text_robust,
     _record_edit,
     _resolve,
@@ -30,6 +30,7 @@ from .tools import (
     _stale_file_error,
     _truncate,
     _write_text_raw,
+    apply_change,
 )
 
 # ============================================================================
@@ -311,35 +312,10 @@ def t_check_syntax(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _apply_one_edit(text: str, old: str, new: str, replace_all: bool):
-    """Resolve one edit against `text`. Returns (new_text | None, note).
-    Mirrors edit_file's exact → EOL-normalized recovery ladder; refuses
-    whitespace-fuzzy matches the same way edit_file does."""
-    count = text.count(old)
-    if count == 1 or (count > 1 and replace_all):
-        return (text.replace(old, new) if replace_all else text.replace(old, new, 1)), "exact"
-    if count > 1:
-        return None, f"old_string matches {count} times — pass replace_all=true or add context"
-    norm = _norm_eol(text)
-    old_n = _norm_eol(old)
-    if norm.count(old_n) == 1:
-        return norm.replace(old_n, _norm_eol(new), 1), "eol-normalized"
-    span = _fuzzy_span(norm, old_n)
-    if span is not None and not span[2]:
-        i, j, _ = span
-        return None, (
-            f"no exact match; closest region (lines {i + 1}-{j}) differs only "
-            f"in whitespace — re-supply old_string exactly"
-        )
-    return None, "old_string not found"
-
-
 def plan_multi_edit(raw: str, edits: list) -> tuple[str | None, str, list[str]]:
     """Pure core of t_multi_edit — returns (new_text, error, per-edit notes).
 
-    Extracted so tools.preview_change can render the batch's real diff at the
-    approval prompt using the identical sequencing (each edit applied to the
-    previous result), rather than a second implementation that could disagree.
+    Each edit is matched the way edit_file matches it, against the result of the one before.
     """
     if not isinstance(edits, list) or not edits:
         return (
@@ -355,18 +331,23 @@ def plan_multi_edit(raw: str, edits: list) -> tuple[str | None, str, list[str]]:
             return None, f"ERROR: edit #{idx} is not an object. Nothing written.", []
         old = edit.get("old_string")
         new = edit.get("new_string")
-        if old is None or new is None:
+        if not isinstance(old, str) or not isinstance(new, str):
             return (
                 None,
                 f"ERROR: edit #{idx} is missing old_string or new_string. Nothing written.",
                 [],
             )
-        new_text, note = _apply_one_edit(text, old, new, bool(edit.get("replace_all", False)))
+        new_text, label, error = _plan_edit(text, old, new, bool(edit.get("replace_all", False)))
         if new_text is None:
+            why = error.removeprefix("ERROR: ")
+            if error == _EDIT_NOT_FOUND:
+                why = "old_string not found"
+                if text is not raw and _plan_edit(raw, old, new, True)[0] is not None:
+                    why += f": an edit before #{idx} already changed that text"
             return (
                 None,
                 (
-                    f"ERROR: edit #{idx} of {len(edits)} failed: {note}.\n"
+                    f"ERROR: edit #{idx} of {len(edits)} failed: {why}.\n"
                     f"The batch is ATOMIC — nothing was written. Fix edit #{idx} "
                     f"(copy old_string exactly from a recent read_file) and resend the "
                     f"whole batch, or apply it separately with replace_lines."
@@ -374,12 +355,7 @@ def plan_multi_edit(raw: str, edits: list) -> tuple[str | None, str, list[str]]:
                 [],
             )
         text = new_text
-        notes.append(f"#{idx}:{note}")
-
-    # An EOL-normalizing recovery flattened the file to LF; restore CRLF so a
-    # single whitespace-tolerant edit doesn't rewrite every line ending.
-    if ("\r\n" in raw) and any(not n.endswith(":exact") for n in notes):
-        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        notes.append(_loose_note(label))
     return text, "", notes
 
 
@@ -387,38 +363,7 @@ def t_multi_edit(args: dict, ctx: ToolContext) -> str:
     """Apply MANY edits to a single file in one call. Edits apply in order,
     each against the result of the previous one. The batch is atomic: if any
     edit fails to match, NOTHING is written and the failing edit is named."""
-    path = args["path"]
-    edits = args.get("edits") or []
-    try:
-        p = _resolve_contained(path, ctx.root)
-    except PathEscapeError as exc:
-        return f"ERROR: {exc}"
-    if not p.exists():
-        return f"ERROR: file not found: {path}"
-    stale = _stale_file_error(ctx, p, path)
-    if stale:
-        return stale
-    raw = _read_text_robust(p)
-
-    text, error, notes = plan_multi_edit(raw, edits)
-    if error:
-        return error
-    assert text is not None
-
-    if text == raw:
-        return f"OK: no-op — all {len(edits)} edits left {path} unchanged."
-    if raw.strip() and not text.strip() and not args.get("allow_empty"):
-        return f"ERROR: refusing to empty {path}. If intentional, pass allow_empty=true."
-    if not ctx.confirm("file edit", f"{path}: apply {len(edits)} edits in one batch"):
-        return "ERROR: user denied edit"
-    _write_text_raw(p, text)
-    _record_edit(ctx, p, raw, text, "edit")
-    adds, dels = _diff.stats(raw, text)
-    recovered = sum(1 for n in notes if not n.endswith(":exact"))
-    tail = f"  ({recovered} fuzzy-matched)" if recovered else ""
-    return f"OK: applied {len(edits)} edits to {path} +{adds} -{dels}{tail}" + syntax_warning_for(
-        p, text
-    )
+    return apply_change("multi_edit", args, ctx)
 
 
 # ============================================================================

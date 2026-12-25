@@ -1,0 +1,149 @@
+"""A person's file stays what it is: its encoding, its byte order mark, its line endings.
+
+Every file used to be read as UTF-8 (or, by read_file on Windows, in the code page of the
+computer) with the bad bytes replaced, and written back as UTF-8. Changing one word in a
+Windows-1252 file turned every accented letter in it into a question mark for good, and a
+UTF-16 file, which is what `>` writes in Windows PowerShell, read as noise.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from cagentic import text_files
+from cagentic.cli import _revert_edits
+from cagentic.coding_tools import t_multi_edit
+from cagentic.state import AppState
+from cagentic.tools import (
+    ToolContext,
+    t_edit_file,
+    t_grep,
+    t_read_file,
+    t_replace_lines,
+    t_write_file,
+)
+
+BEFORE = "café one\r\ntwo\r\nthree\r\n"
+AFTER = "café one\r\n2\r\nthree\r\n"
+ENCODINGS = {
+    "utf-8": lambda text: text.encode("utf-8"),
+    "utf-8 with a mark": lambda text: text.encode("utf-8-sig"),
+    "utf-16, as PowerShell writes it": lambda text: b"\xff\xfe" + text.encode("utf-16-le"),
+    "utf-16 big endian": lambda text: b"\xfe\xff" + text.encode("utf-16-be"),
+    "windows-1252": lambda text: text.encode("cp1252"),
+}
+EDITS = {
+    t_edit_file: {"old_string": "two", "new_string": "2"},
+    t_replace_lines: {"start_line": 2, "end_line": 2, "new_content": "2"},
+    t_multi_edit: {"edits": [{"old_string": "two", "new_string": "2"}]},
+    t_write_file: {"content": AFTER.replace("\r\n", "\n")},
+}
+
+
+@pytest.fixture()
+def ctx(tmp_path: Path, monkeypatch) -> ToolContext:
+    # What a Western European Windows says. The files must not depend on it, only the guess does.
+    monkeypatch.setattr(text_files, "_code_page", lambda: "cp1252")
+    root = tmp_path.resolve()
+    return ToolContext(root=root, state=AppState(workspace=root, home=root), read_cache={})
+
+
+@pytest.mark.parametrize("tool", EDITS, ids=lambda tool: tool.__name__)
+@pytest.mark.parametrize("encoding", ENCODINGS)
+def test_reading_and_editing_keep_the_encoding(ctx, encoding, tool):
+    path = ctx.root / "notes.txt"
+    path.write_bytes(ENCODINGS[encoding](BEFORE))
+    assert "    1  café one\n    2  two\n" in t_read_file({"path": "notes.txt"}, ctx)
+
+    out = tool({"path": "notes.txt", **EDITS[tool]}, ctx)
+
+    assert out.startswith("OK"), out
+    assert path.read_bytes() == ENCODINGS[encoding](AFTER)
+    assert _revert_edits(ctx.state.edit_history) == (1, [])
+    assert path.read_bytes() == ENCODINGS[encoding](BEFORE)
+
+
+def test_undo_knows_the_encoding_after_the_last_accent_is_gone(ctx):
+    path = ctx.root / "notes.txt"
+    path.write_bytes("café\n".encode("cp1252"))
+    t_read_file({"path": "notes.txt"}, ctx)
+    t_edit_file({"path": "notes.txt", "old_string": "café", "new_string": "bar"}, ctx)
+    _revert_edits(ctx.state.edit_history)
+    assert path.read_bytes() == "café\n".encode("cp1252")
+
+
+def test_a_letter_the_encoding_does_not_have_never_costs_the_file(ctx):
+    path = ctx.root / "notes.txt"
+    path.write_bytes("café\n".encode("cp1252"))
+    t_read_file({"path": "notes.txt"}, ctx)
+    out = t_edit_file({"path": "notes.txt", "old_string": "café", "new_string": "café ✓"}, ctx)
+    assert "now UTF-8" in out
+    assert path.read_text(encoding="utf-8") == "café ✓\n"
+
+
+def test_utf8_with_one_damaged_byte_is_not_taken_for_a_code_page(ctx):
+    path = ctx.root / "notes.txt"
+    path.write_bytes("naïve café, two".encode() + b"\xe9\n")
+    assert "naïve café" in t_read_file({"path": "notes.txt"}, ctx)
+    t_edit_file({"path": "notes.txt", "old_string": "two", "new_string": "2"}, ctx)
+    assert path.read_bytes() == "naïve café, 2".encode() + b"\xe9\n"
+
+
+def test_a_file_that_holds_no_text_is_said_to_be_one(ctx):
+    path = ctx.root / "tool.dat"
+    path.write_bytes(bytes(range(256)))
+    assert "not a text file" in t_read_file({"path": "tool.dat"}, ctx)
+    out = t_write_file({"path": "tool.dat", "content": "x"}, ctx)
+    assert out.startswith("ERROR"), out
+    assert path.read_bytes() == bytes(range(256))
+
+
+def test_line_numbers_are_the_ones_an_editor_shows(ctx):
+    # splitlines() also breaks at a form feed, and then line 2 was a different line in read_file,
+    # in replace_lines and in the person's editor.
+    path = ctx.root / "old.c"
+    path.write_text("a\fb\nc\nd\n", encoding="utf-8", newline="")
+    assert "    2  c\n" in t_read_file({"path": "old.c"}, ctx)
+    t_replace_lines({"path": "old.c", "start_line": 2, "end_line": 2, "new_content": "C"}, ctx)
+    assert path.read_bytes() == b"a\fb\nC\nd\n"
+
+
+def test_grep_reads_them_too(ctx, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    (ctx.root / "a.txt").write_bytes("x\r\ncafé\r\n".encode("utf-16"))
+    (ctx.root / "b.txt").write_bytes("café\n".encode("cp1252"))
+    assert t_grep({"pattern": "café"}, ctx).splitlines() == ["a.txt:2: café", "b.txt:1: café"]
+
+
+def test_a_write_that_fails_leaves_the_file_as_it_was(ctx, monkeypatch):
+    path = ctx.root / "notes.txt"
+    path.write_bytes(b"one\n")
+    t_read_file({"path": "notes.txt"}, ctx)
+    real = open
+
+    class Full:
+        """A disk with no room left: the file is emptied, then the text doesn't fit."""
+
+        def __init__(self, *args):
+            self.file = real(*args)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.file.close()
+
+        def write(self, _data):
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(
+        text_files,
+        "open",
+        lambda p, mode="r", **kw: Full(p, mode) if "w" in mode else real(p, mode, **kw),
+        raising=False,
+    )
+    out = t_edit_file({"path": "notes.txt", "old_string": "one", "new_string": "two"}, ctx)
+    assert "No space left" in out
+    assert path.read_bytes() == b"one\n"

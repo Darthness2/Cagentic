@@ -1,0 +1,183 @@
+"""Small local models get a call nearly right. Where it is clear what was meant, do that; where it
+isn't, answer with what is wrong and what to send instead.
+
+A refusal costs the person a wrong turn: the model tries the same thing again, gives up, or says
+that it did something it did not do.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from cagentic.state import AppState
+from cagentic.tools import ToolContext, dispatch, preview_change
+
+PY = "def f():\n    if x:\n        return 1\n    return 2\n"
+
+
+@pytest.fixture()
+def ctx(tmp_path: Path) -> ToolContext:
+    root = tmp_path.resolve()
+    return ToolContext(root=root, state=AppState(workspace=root, home=root), read_cache={})
+
+
+def change(ctx: ToolContext, tool: str, before: str, **args) -> tuple[str, str]:
+    """(answer, file afterwards). Also checks that the approval prompt showed exactly that."""
+    path = ctx.root / "f.py"
+    path.write_bytes(before.encode())
+    dispatch("read_file", {"path": "f.py"}, ctx)
+    args = {"path": "f.py", **args}
+    preview = preview_change(tool, args, ctx.root)
+    out = dispatch(tool, args, ctx)
+    after = path.read_bytes().decode()
+    assert (preview is None) == out.startswith("ERROR"), out
+    if preview is not None:
+        assert preview == ("f.py", before, after), "the diff that was approved is not what happened"
+    return out, after
+
+
+@pytest.mark.parametrize(
+    "old, new, expected",
+    [
+        # read_file's line numbers copied along
+        ("    3          return 1", "    3          return 3", PY.replace("1", "3")),
+        (
+            "    3          return 1\n    4      return 2\n",
+            "        return 3\n",
+            PY[:19] + "        return 3\n",
+        ),
+        # the indentation left out
+        (
+            "if x:\n    return 1",
+            "if x:\n    y()\n    return 1",
+            PY.replace("        r", "        y()\n        r"),
+        ),
+        # spaces at the line ends, blank lines around
+        ("    if x:  \n        return 1 ", "    if y:\n        return 1", PY.replace("x", "y")),
+        ("\n    return 2\n\n", "\n    return 3\n\n", PY.replace("2", "3")),
+    ],
+)
+def test_an_edit_that_is_clear_is_made(ctx, old, new, expected):
+    out, after = change(ctx, "edit_file", PY, old_string=old, new_string=new)
+    assert out.startswith("OK"), out
+    assert after == expected
+
+
+def test_the_same_edits_work_in_a_batch_and_on_windows_line_endings(ctx):
+    crlf = PY.replace("\n", "\r\n")
+    edits = [
+        {"old_string": "if x:\n    return 1", "new_string": "if y:\n    return 1"},
+        {"old_string": "    4      return 2", "new_string": "    4      return 3"},
+    ]
+    out, after = change(ctx, "multi_edit", crlf, edits=edits)
+    assert out.startswith("OK"), out
+    assert after == crlf.replace("x", "y").replace("2", "3")
+
+
+@pytest.mark.parametrize(
+    "old, new, says",
+    [
+        ("", "z", "old_string is empty"),
+        ("return", "yield", "matches 2 times (lines 3, 4)"),
+        ("return 1", "return 1", "are the same"),
+        ("return 7", "return 8", "    3          return 1"),  # shows the closest lines
+        ("  if x:\n    return 1", "  pass", "not found"),  # no single shift makes that fit
+    ],
+)
+def test_an_edit_that_is_not_clear_changes_nothing_and_says_why(ctx, old, new, says):
+    out, after = change(ctx, "edit_file", PY, old_string=old, new_string=new)
+    assert out.startswith("ERROR") and says in out, out
+    assert after == PY
+
+
+def test_a_batch_is_all_or_nothing(ctx):
+    edits = [
+        {"old_string": "return 1", "new_string": "return 5"},
+        {"old_string": "return 1", "new_string": "return 6"},
+    ]
+    out, after = change(ctx, "multi_edit", PY, edits=edits)
+    assert "edit #2 of 2 failed" in out and "already changed that text" in out
+    assert after == PY
+
+
+def test_replace_lines(ctx):
+    out, after = change(
+        ctx,
+        "replace_lines",
+        PY,
+        start_line="3",
+        end_line="3",
+        new_content="    3          return 9",
+    )
+    assert after == PY.replace("1", "9"), out
+    # What comes after has moved, and the model still has the old numbers.
+    out, after = change(ctx, "replace_lines", PY, start_line=1, end_line=1, new_content="a\nb\n")
+    assert "what was line 2 is now line 3" in out
+    out, after = change(ctx, "replace_lines", PY, start_line=5, end_line=5, new_content="end")
+    assert after == PY + "end\n"
+    out, after = change(ctx, "replace_lines", PY[:-1], start_line=4, end_line=4, new_content="end")
+    assert after == PY[:-1].replace("    return 2", "end")
+    # Left out, new_content used to count as "", which deletes the lines.
+    out, after = change(ctx, "replace_lines", PY, start_line=1, end_line=3)
+    assert "missing argument 'new_content'" in out and after == PY
+
+
+def test_numbers_that_belong_to_the_text_stay(ctx):
+    contents = "1  Introduction\n2  Method\n"
+    dispatch("write_file", {"path": "toc.txt", "content": contents}, ctx)
+    assert (ctx.root / "toc.txt").read_text() == contents
+
+
+@pytest.mark.parametrize("name", ["essay.docx", "table.xlsx", "report.pdf", "cat.png"])
+def test_text_is_not_saved_as_something_no_program_opens(ctx, name):
+    out = dispatch("write_file", {"path": name, "content": "Hello"}, ctx)
+    assert out.startswith("ERROR") and "." in out
+    assert not (ctx.root / name).exists()
+
+
+def test_a_word_document_survives_an_edit(ctx):
+    import zipfile
+
+    path = ctx.root / "letter.docx"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Hello wrold</w:t></w:r></w:p></w:body></w:document>",
+        )
+    before = path.read_bytes()
+    assert "Hello wrold" in dispatch("read_file", {"path": "letter.docx"}, ctx)
+    calls = {
+        "write_file": {"content": "Hello world"},
+        "edit_file": {"old_string": "wrold", "new_string": "world"},
+        "replace_lines": {"start_line": 1, "end_line": 1, "new_content": "Hello world"},
+        "multi_edit": {"edits": [{"old_string": "wrold", "new_string": "world"}]},
+    }
+    for tool, args in calls.items():
+        out = dispatch(tool, {"path": "letter.docx", **args}, ctx)
+        assert out.startswith("ERROR") and ".docx document" in out, out
+    assert path.read_bytes() == before
+
+
+def test_a_wrong_path_says_which_one_was_probably_meant(ctx):
+    (ctx.root / "src").mkdir()
+    (ctx.root / "src" / "config.yaml").write_text("a: 1\n")
+    assert "Did you mean src/config.yaml?" in dispatch("read_file", {"path": "config.yaml"}, ctx)
+    assert "Did you mean src/config.yaml?" in dispatch(
+        "edit_file", {"path": "src/confg.yaml", "old_string": "a", "new_string": "b"}, ctx
+    )
+    assert "is a folder" in dispatch("read_file", {"path": "src"}, ctx)
+    assert "is a file" in dispatch("list_dir", {"path": "src/config.yaml"}, ctx)
+
+
+def test_a_long_file_is_cut_between_lines_and_says_where_to_go_on(ctx):
+    (ctx.root / "big.txt").write_text("".join(f"line {i}\n" for i in range(1, 5001)))
+    out = dispatch("read_file", {"path": "big.txt"}, ctx)
+    last = int(out.splitlines()[-2].split()[0])
+    assert out.splitlines()[-2].endswith(f"line {last}")
+    assert f"start_line={last + 1}" in out.splitlines()[-1]
+    more = dispatch("read_file", {"path": "big.txt", "start_line": last + 1}, ctx)
+    assert f"line {last + 1}\n" in more
+    assert "only 5,000 lines" in dispatch("read_file", {"path": "big.txt", "start_line": 9999}, ctx)
