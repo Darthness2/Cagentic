@@ -4107,6 +4107,12 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         ui.error("interrupted")
         return 1
+    except storage.InUse as exc:  # says what to do, and there is nothing in it to debug
+        if json_output:
+            _json_error(str(exc), 1)
+            return 1
+        ui.error(str(exc))
+        return 1
     except Exception as exc:
         if _DEBUG_ACTIVE:
             raise

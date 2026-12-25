@@ -306,7 +306,7 @@ def test_whoever_asks_what_is_wrong_hears_about_the_database(tmp_path, monkeypat
     assert __version__ in said and "was damaged" in said
 
 
-def test_a_database_that_another_program_holds_is_said_in_words(tmp_path, monkeypatch):
+def test_a_database_that_another_program_holds_is_said_in_words(tmp_path, monkeypatch, capsys):
     # "database is locked" was all there was, and "--doctor" itself died of it.
     monkeypatch.setattr(storage, "_WAIT", 0.05)
     _chat("hello")
@@ -318,4 +318,8 @@ def test_a_database_that_another_program_holds_is_said_in_words(tmp_path, monkey
         assert not checks["sqlite"]["ok"]
         assert "Another program is using" in checks["sqlite"]["detail"]
         assert "git" in checks  # the rest of it comes all the same
+        capsys.readouterr()
+        assert cli.main(["--sessions"]) == 1
+        said = capsys.readouterr().err
+        assert "Another program is using" in said and "unexpected" not in said
     assert _titles() == {"a chat"}
