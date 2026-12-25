@@ -512,8 +512,9 @@ def test_a_model_that_cant_run_here_says_so_in_the_menu(gw, pg) -> None:
     pg.evaluate("openSettings('models')")
     expect(pg.locator("#setModel option")).to_have_text(["Qwen3 0.6B", "Llama 3.2 3B"])
     # Also before the list has come: Ctrl+K is quicker than Ollama.
-    pg.evaluate("mm.catalog=null; state.settings.models=['qwen3:0.6b','llama3.2:3b']")
-    assert pg.evaluate("paletteActions().filter(a=>a.group==='Models').length") == 2
+    offered = """() => { mm.catalog = null; state.settings.models = ['qwen3:0.6b', 'llama3.2:3b'];
+        return paletteActions().filter(a => a.group === 'Models').length; }"""
+    assert pg.evaluate(offered) == 2
 
 
 TOO_BIG = "This model ran out of memory. Lower the context length in Settings > Tuning, or use a smaller model."

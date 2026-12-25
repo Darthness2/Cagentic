@@ -591,8 +591,8 @@ def test_the_page_says_when_ollama_is_off_and_when_it_is_starting(app, page, mon
     up.clear()
     installed = None
     pg.evaluate("memPoll()")
-    sync_api.expect(strip).to_have_text("Ollama isn't installed on this computer.Start Ollama")
-    sync_api.expect(strip.locator("button")).to_be_hidden()
+    sync_api.expect(strip.locator("span")).to_have_text("Ollama isn't installed on this computer.")
+    sync_api.expect(strip.locator("button:visible")).to_have_text("Get Ollama")
     sync_api.expect(header).to_have_text("Ollama is off")
     assert errors == []
 
