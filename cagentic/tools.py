@@ -57,11 +57,16 @@ def last_truncated() -> dict | None:
 _ASK_FOR_LESS = "ask for a smaller part if you need them"
 
 
+def was_cut(result: str) -> bool:
+    """Whether part of this tool result was left out, so the terminal can offer the rest."""
+    return _ASK_FOR_LESS in result
+
+
 def _truncate(s: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     if len(s) <= limit:
         return s
     _remember_truncated(s)
-    # For the model, the only one who reads this: "Ctrl-O to expand" told it to press a key.
+    # Written for the model, which can't press Ctrl-O. The terminal names the key on its own line.
     return s[:limit] + f"\n…[{len(s) - limit:,} more characters left out; {_ASK_FOR_LESS}]"
 
 

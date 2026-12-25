@@ -15,7 +15,7 @@ from . import ui
 from .engine import Message, QueryEngine
 from .ollama_client import OllamaClient
 from .state import AppState
-from .tools import ToolContext
+from .tools import ToolContext, was_cut
 
 
 class Agent:
@@ -432,6 +432,9 @@ def render_event(event: Message, rs: _RenderState) -> None:
                 return
 
         meta = _extract_meta(first_line, summary)
+        if was_cut(result):
+            # First, because the end of a line that is too long for the window is not shown.
+            meta = "Ctrl-O shows all of it" + (f" · {meta}" if meta else "")
         short_summary = _short_path(summary)
 
         if ok and rs.run is not None and rs.run.name == name and ui.supports_cursor_control():
