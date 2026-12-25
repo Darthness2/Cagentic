@@ -39,6 +39,8 @@ publishes a release.
   to a window with four tabs.
 - **Write your first message while the model downloads.** It waits and is sent when the model is
   ready, and the model is chosen by itself.
+- The start screen offers what helps: getting Ollama when it isn't there, and trying again when it is
+  installed or on another computer but doesn't answer. It offered the download for all three.
 
 ### Finding and downloading models
 

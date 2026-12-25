@@ -1014,8 +1014,8 @@ class DesktopApp:
             self.splash(
                 "ollama",
                 title="Ollama didn't start",
-                detail="Ollama is installed but isn't responding. Open it from the Start menu, "
-                "or reinstall it, and Cagentic will continue on its own.",
+                detail="It is installed but doesn't answer. Open it yourself, or install it again, "
+                "and Cagentic carries on by itself.",
             )
         else:
             self.splash("ollama")

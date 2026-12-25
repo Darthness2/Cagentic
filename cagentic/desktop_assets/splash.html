@@ -55,9 +55,7 @@ body {
   color: var(--text);
   font-family: var(--ui);
   -webkit-font-smoothing: antialiased;
-  display: grid;
-  place-items: center;
-  overflow: hidden;
+  overflow: hidden auto;
   user-select: none;
   cursor: default;
   transition: opacity .28s ease;
@@ -66,9 +64,12 @@ body.leaving { opacity: 0; }
 /* No wash behind the mark. It was a tint of the accent, and with a neutral accent it is a grey
    smudge on white — the flat page is the brand now. */
 
+/* Hung from a fixed height rather than centred: with every new line under it the mark moved, so
+   "Looking for Ollama" jumped when it turned into "Ollama is missing". */
 main {
-  position: relative;
   width: min(480px, calc(100vw - 48px));
+  margin: 0 auto;
+  padding: clamp(48px, 27vh, 280px) 0 48px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -94,13 +95,15 @@ main {
 .view.on { display: flex; animation: rise .42s var(--ease-out) both; }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
-.status {
+.status, .slow {
   margin-top: 10px;
   min-height: 20px;
   font-family: var(--reading);
   font-size: 14px;
   color: var(--text-dim);
 }
+.slow { margin-top: 4px; opacity: 0; transition: opacity .4s ease; }
+.slow.on { opacity: 1; }
 
 h1 { text-wrap: balance; margin: 28px 0 8px; font-size: 19px; font-weight: 600; letter-spacing: -.005em; }
 p.detail {
@@ -112,14 +115,21 @@ p.detail {
   max-width: 400px;
   text-wrap: balance;
 }
-p.detail.error { color: var(--text-2); word-break: break-word; }
+/* The words of the system, for whoever helps with it: they can be selected and copied. */
+pre.error {
+  margin: 14px 0 0; padding: 10px 14px; max-width: 100%; max-height: clamp(64px, 14vh, 140px); overflow: auto;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--card);
+  color: var(--text-2); font: 12.5px/1.55 "Geist Mono", Consolas, ui-monospace, monospace;
+  text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; cursor: text;
+}
+pre.error:empty { display: none; }
 
 .actions { display: flex; gap: 10px; margin-top: 24px; justify-content: center; flex-wrap: wrap; }
 button {
   font: 500 14px/1 var(--ui);
   height: 38px;
   padding: 0 18px;
-  border-radius: 10px;
+  border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--card);
   color: var(--text);
@@ -132,7 +142,10 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 button.primary:hover { filter: brightness(1.06); background: var(--accent); }
 button:disabled { opacity: .5; cursor: default; }
-.hint { margin-top: 16px; font-family: var(--reading); font-size: 12.5px; color: var(--text-dim); }
+button.quiet { border-color: transparent; background: transparent; color: var(--text-2); }
+button.quiet:hover { background: var(--card-h); color: var(--text); }
+[hidden] { display: none !important; }
+.hint { margin-top: 22px; font-family: var(--reading); font-size: 13px; color: var(--text-dim); }
 
 /* Starter models: two choices, presented as cards rather than a dropdown, because the trade
    (size against capability) is the whole decision and should be visible at a glance. */
@@ -186,6 +199,8 @@ footer {
   color: var(--text-dim);
   opacity: .7;
 }
+/* In a low window it lay across the buttons. */
+@media (max-height: 640px) { footer { display: none; } }
 </style>
 </head>
 <body class="busy">
@@ -197,16 +212,18 @@ footer {
 
   <section class="view on" data-view="starting" aria-live="polite">
     <div class="status" id="status">Starting&#8230;</div>
+    <div class="slow" id="slow">It can take a minute when the computer has just started.</div>
   </section>
 
   <section class="view" data-view="ollama">
-    <h1 id="ollamaTitle">Cagentic needs Ollama</h1>
-    <p class="detail" id="ollamaDetail">Ollama runs AI models privately on this computer. Install it and Cagentic will pick it up on its own &#8212; no restart needed.</p>
+    <h1 id="ollamaTitle">First, get Ollama</h1>
+    <p class="detail" id="ollamaDetail">It is the free program that runs AI models on this computer. Install it, and Cagentic carries on by itself.</p>
     <div class="actions">
-      <button class="primary" type="button" data-action="get_ollama">Download Ollama</button>
-      <button type="button" data-action="retry">Try again</button>
+      <button class="primary" type="button" id="getOllama" data-action="get_ollama">Get Ollama</button>
+      <button class="primary" type="button" id="retryOllama" data-action="retry" hidden>Try again</button>
+      <button type="button" id="skipOllama" data-action="skip_setup" hidden>Use ChatGPT or Claude instead</button>
     </div>
-    <div class="hint">Waiting for Ollama&#8230;</div>
+    <div class="hint" id="ollamaHint" role="status">Waiting for Ollama&#8230;</div>
   </section>
 
   <section class="view" data-view="models">
@@ -232,7 +249,8 @@ footer {
 
   <section class="view" data-view="error">
     <h1 id="errorTitle">Cagentic couldn't start</h1>
-    <p class="detail error" id="errorDetail"></p>
+    <p class="detail">Trying again often helps. If it doesn't, the log says what went wrong.</p>
+    <pre class="error" id="errorDetail"></pre>
     <div class="actions">
       <button class="primary" type="button" data-action="retry">Try again</button>
       <button type="button" data-action="open_logs">Open log folder</button>
@@ -257,8 +275,10 @@ footer {
   var defaults = {
     ollamaTitle: $('ollamaTitle').textContent,
     ollamaDetail: $('ollamaDetail').textContent,
+    ollamaHint: $('ollamaHint').textContent,
     errorTitle: $('errorTitle').textContent
   };
+  var slowly = null;
 
   // pywebview injects its bridge asynchronously; a click that lands before it does is queued
   // rather than dropped, because the first thing a person does on a stalled screen is click.
@@ -309,10 +329,25 @@ footer {
     });
   }
 
+  // Which way on is offered depends on what is wrong: a download is no help when Ollama is
+  // installed but asleep, or runs on another computer.
+  function ollama(s) {
+    var missing = !s.title, api = window.pywebview && window.pywebview.api;
+    $('ollamaTitle').textContent = s.title || defaults.ollamaTitle;
+    $('ollamaDetail').textContent = s.detail || defaults.ollamaDetail;
+    $('ollamaHint').textContent = missing ? defaults.ollamaHint : 'Checking again every few seconds…';
+    $('getOllama').hidden = !missing;
+    $('retryOllama').hidden = missing;
+    $('skipOllama').hidden = !(api && typeof api.skip_setup === 'function');
+    $('skipOllama').textContent = missing ? 'Use ChatGPT or Claude instead' : 'Open Cagentic anyway';
+  }
+
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('[data-action]');
     if (!btn || btn.disabled) return;
     var action = btn.dataset.action;
+    if (action === 'get_ollama') $('ollamaHint').textContent = 'The download page is open in your browser. Waiting for Ollama…';
+    if (action === 'skip_setup') { $('status').textContent = 'Opening Cagentic…'; view('starting'); }
     if (action === 'pull') { if (selectedModel) call('pull_model', selectedModel); return; }
     if (action === 'retry') view('starting');
     call(action);
@@ -322,11 +357,12 @@ footer {
   // or repeated update can never leave the screen half-drawn.
   window.cagenticSplash = {
     show: function (s) {
-      if (s.view === 'starting') { $('status').textContent = s.status || 'Starting…'; }
-      if (s.view === 'ollama') {
-        $('ollamaTitle').textContent = s.title || defaults.ollamaTitle;
-        $('ollamaDetail').textContent = s.detail || defaults.ollamaDetail;
+      clearTimeout(slowly);
+      if (s.view === 'starting') {
+        $('status').textContent = s.status || 'Starting…'; $('slow').classList.remove('on');
+        slowly = setTimeout(function () { $('slow').classList.add('on'); }, 9000);
       }
+      if (s.view === 'ollama') ollama(s);
       if (s.view === 'models') renderModels(s.models || []);
       if (s.view === 'pulling') {
         $('pullTitle').textContent = 'Downloading ' + (s.name || 'model');
