@@ -30,6 +30,7 @@ from . import (
     model_choice,
     sessions,
     ui,
+    workspaces,
 )
 from . import diff as _diff
 from . import logs as _logs
@@ -2741,6 +2742,9 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         problems += _settings_put_right(cfg, damaged=bool(damage))
 
     raw_workspace = args.cwd or Path(".")
+    if desktop_mode:
+        raw_workspace, gone = workspaces.at_start(cfg, raw_workspace)
+        problems += [gone] if gone else []
     root = raw_workspace.expanduser().resolve()
     if not root.is_dir():
         ui.error(f"workspace not a directory: {root}")

@@ -8,12 +8,25 @@ the app's inside to be understood.
 
 from __future__ import annotations
 
+import base64
 import sqlite3
+import sys
 import time
+import types
+from pathlib import Path
 
 import pytest
 
-from cagentic import config, personal_os, proactive, reminders, sessions, storage
+from cagentic import (
+    config,
+    desktop,
+    personal_os,
+    proactive,
+    reminders,
+    sessions,
+    storage,
+    workspaces,
+)
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -272,3 +285,153 @@ def test_a_reminder_in_any_language_reaches_the_screen(monkeypatch, platform):
         )
     else:
         assert ran[0] == ["notify-send", "--", '-- "M\u00fcll" rausbringen', "a\nb"]
+
+
+# -- the folder Cagentic works in ----------------------------------------------
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """A home folder of the test's own."""
+    folder = tmp_path / "home"
+    folder.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: folder)
+    return folder
+
+
+def _attach(gw: Gateway, name: str = "cat.png") -> str:
+    """Send a picture in the open chat, and keep the chat. Returns where the page finds it."""
+    sent, status = gw.save_upload(name, base64.b64encode(b"a picture").decode())
+    assert status == 200, sent
+    gw.engine.messages.append({"role": "user", "content": f"@{sent['path']} what is this?"})
+    gw._save_current()
+    return sent["path"]
+
+
+def test_a_folder_picked_in_settings_is_where_cagentic_works_from_then_on(
+    make_gateway, tmp_path, home
+):
+    chosen = tmp_path / "elsewhere" / "Work"
+    chosen.mkdir(parents=True)
+    cfg = config.load()
+    gw = make_gateway(cfg)
+    with pytest.raises(workspaces.WorkspaceError):
+        gw.set_workspace(str(chosen))  # a path that comes over HTTP is held to the allowed ones
+
+    assert gw.choose_workspace(str(chosen)) == {"workspace": str(chosen)}
+
+    assert gw.agent.state.workspace == chosen
+    assert str(chosen) in gw.engine.messages[0]["content"], "the model is told"
+    assert gw.new_chat()["id"] and gw.agent.state.workspace == chosen
+    assert workspaces.at_start(config.load(), home) == (chosen, "")
+    # A chat that belongs to a folder in the home folder goes on opening after the next start.
+    (home / "garden").mkdir()
+    allowed = workspaces.WorkspacePolicy.from_config(config.load(), chosen)
+    assert allowed.validate(str(home / "garden")) == home / "garden"
+
+    assert "error" not in gw.choose_workspace(str(home))
+    assert config.load()["gateway"]["workspace"] is None, "the home folder is what it starts with"
+
+
+def test_a_folder_that_is_not_there_at_a_start_is_named_and_stays_chosen(tmp_path, home):
+    drive = tmp_path / "usb" / "Work"
+    cfg = {"gateway": {"workspace": str(drive)}}
+
+    folder, said = workspaces.at_start(cfg, home)
+    assert folder == home
+    assert str(drive) in said and "home folder" in said
+
+    drive.mkdir(parents=True)
+    assert workspaces.at_start(cfg, home) == (drive, "")
+
+
+def test_folders_somebody_wrote_down_as_the_limit_stay_the_limit(make_gateway, tmp_path):
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    limit = {"workspace_roots": [str(work)]}
+    gw = make_gateway({"gateway": dict(limit)})
+
+    assert "allows only" in gw.choose_workspace(str(outside))["error"]
+    assert gw.agent.state.workspace == work
+    picked_before = {"gateway": {**limit, "workspace": str(outside)}}
+    assert workspaces.at_start(picked_before, work)[0] == work
+
+
+def test_the_folder_does_not_change_under_a_running_reply(make_gateway, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    gw = make_gateway()
+    with gw._turn_lock:
+        assert "still working" in gw.choose_workspace(str(other))["error"]
+    assert gw.agent.state.workspace == tmp_path / "work"
+    assert "error" not in gw.choose_workspace(str(other))
+
+
+def test_pictures_of_earlier_chats_are_found_and_deleted_after_the_folder_changed(
+    make_gateway, tmp_path, home
+):
+    other = tmp_path / "other"
+    other.mkdir()
+    gw = make_gateway()
+    chats = {}
+    for name in ("first", "second"):
+        path = _attach(gw)
+        chats[name] = (gw.session["id"], path)
+        gw.new_chat()
+    chat_id, path = chats["first"]
+    copy = tmp_path / "work" / path
+    assert copy.is_file()
+
+    gw.choose_workspace(str(other))
+    gw.load_chat(chat_id)
+    assert gw.read_picture(path) == (b"a picture", "image/png")
+
+    gw.delete_chat(chat_id)
+    assert not copy.parent.exists()
+    gw.delete_all_chats()
+    assert not (tmp_path / "work" / ".cagentic" / "uploads").exists()
+    assert gw._folders_with_uploads() == []
+
+
+def test_the_window_asks_for_a_folder_in_the_systems_own_way(tmp_path, monkeypatch):
+    asked: list[tuple] = []
+
+    class Window:
+        picks: object = None
+
+        def create_file_dialog(self, kind, directory=""):
+            asked.append((kind, directory))
+            return self.picks
+
+    class Working:
+        chosen: list[str] = []
+
+        def workspace_folder(self) -> Path:
+            return tmp_path
+
+        def choose_workspace(self, path: str) -> dict:
+            self.chosen.append(path)
+            return {"workspace": path}
+
+    app = desktop.DesktopApp(tmp_path / "desktop.log")
+    app.window, app.gateway = Window(), Working()
+    api = desktop.DesktopApi(app)
+
+    # pywebview 6 names its kinds of windows in one place, 5 had a constant for each.
+    six = types.SimpleNamespace(FileDialog=types.SimpleNamespace(FOLDER=20))
+    five = types.SimpleNamespace(FOLDER_DIALOG=20)
+    for library in (six, five):
+        monkeypatch.setitem(sys.modules, "webview", library)
+        for nothing in (None, (), ("",)):
+            app.window.picks = nothing
+            assert api.choose_workspace() == {}
+        app.window.picks = ("/there/Work",)
+        assert api.choose_workspace() == {"workspace": "/there/Work"}
+    assert set(asked) == {(20, str(tmp_path))}
+    assert app.gateway.chosen == ["/there/Work"] * 2
+
+    opened: list[Path] = []
+    monkeypatch.setattr(desktop, "open_folder", opened.append)
+    api.open_workspace()
+    assert opened == [tmp_path]

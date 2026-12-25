@@ -420,6 +420,7 @@ _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 # Browser attachments live inside the workspace so the existing @path mention
 # pipeline can read them back; see Gateway.save_upload.
 UPLOAD_DIR = ".cagentic/uploads"
+_UPLOAD_FOLDERS = "upload_folders"  # in the store: every folder that has one of those
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 # One page of browser context; a whole article would swamp the turn.
 MAX_PAGE_CONTEXT = 8000
@@ -2095,6 +2096,7 @@ class Gateway:
             mention = str(target.relative_to(workspace.resolve())).replace("\\", "/")
         except ValueError:  # pragma: no cover - _resolve_contained guarantees it
             mention = str(target)
+        self._note_upload_folder(workspace)
         kind = _upload_kind(target)
         original = str(name).replace("\\", "/").rsplit("/", 1)[-1].strip()
         self.session.setdefault("uploads", {})[mention] = {
@@ -2118,16 +2120,28 @@ class Gateway:
         wrote, and only pictures: this is not a way to read the workspace."""
         from .tools import PathEscapeError, _resolve_contained
 
-        workspace = self.agent.state.workspace
         kind = _PICTURE_TYPES.get(Path(path).suffix.lower())
-        try:
-            target = _resolve_contained(path, workspace)
-            uploads = _resolve_contained(UPLOAD_DIR, workspace)
-            if kind and target.is_relative_to(uploads):
-                return target.read_bytes(), kind
-        except (PathEscapeError, OSError, ValueError):
-            pass
+        if kind is None:
+            return None
+        # The chat may have been held while Cagentic worked in another folder.
+        for workspace in dict.fromkeys([self.agent.state.workspace, *self._folders_with_uploads()]):
+            try:
+                target = _resolve_contained(path, workspace)
+                if target.is_relative_to(_resolve_contained(UPLOAD_DIR, workspace)):
+                    return target.read_bytes(), kind
+            except (PathEscapeError, OSError, ValueError):
+                continue
         return None
+
+    def _note_upload_folder(self, workspace: Path) -> None:
+        """Remember that chats keep attachments in this folder. Once Cagentic works in another one,
+        their pictures still have to be found, and deleted with them."""
+        if str(workspace) not in storage.list_values(_UPLOAD_FOLDERS):
+            storage.put(_UPLOAD_FOLDERS, str(workspace), str(workspace))
+
+    @staticmethod
+    def _folders_with_uploads() -> list[Path]:
+        return [Path(folder) for folder in map(str, storage.list_values(_UPLOAD_FOLDERS))]
 
     def context_status(self) -> dict:
         """The context meter for the open chat, whether or not a reply is running."""
@@ -4042,8 +4056,10 @@ class Gateway:
         }
 
     def _upload_folders(self) -> list[Path]:
-        """Where chats kept their attachments: in the workspace and in each project's folder."""
+        """Where chats kept their attachments: in the workspace, in the ones before it and in each
+        project's folder."""
         folders = {self._default_workspace, self.agent.state.workspace}
+        folders.update(self._folders_with_uploads())
         for entry in sessions.list_all():
             project = entry.get("project") or {}
             if project.get("kind") == "gatewayFolder":
@@ -4060,6 +4076,9 @@ class Gateway:
         folders = self._upload_folders()
         for folder in folders:
             shutil.rmtree(folder, ignore_errors=True)
+            # One on a drive that isn't there now stays on the list for the next time.
+            if folder.parent.parent.is_dir() and not folder.exists():
+                storage.delete(_UPLOAD_FOLDERS, str(folder.parent.parent))
         return not any(folder.exists() for folder in folders)
 
     # Folders and files under the config folder that hold the person's data.
@@ -4300,14 +4319,50 @@ class Gateway:
     # -- Collama-compat surface (alternate paths/shapes) ---------------------
 
     def set_workspace(self, path: object) -> dict:
-        p = self.workspace_policy.validate(path)
-        self._default_workspace = p
+        self._work_in(self.workspace_policy.validate(path))
+        return {"ok": True, "workspace": str(self._default_workspace)}
+
+    def _work_in(self, folder: Path) -> None:
+        if (self._default_workspace / UPLOAD_DIR).is_dir():
+            self._note_upload_folder(self._default_workspace)
+        self._default_workspace = folder
         self._activate_session_project()
         try:
             self.engine.refresh_system_prompt()
         except Exception:
             _log.warning("failed to refresh prompt after workspace switch", exc_info=True)
-        return {"ok": True, "workspace": str(p.resolve())}
+
+    def workspace_folder(self) -> Path:
+        """The folder Cagentic works in. One chat's project can have a folder of its own."""
+        return self._default_workspace
+
+    def choose_workspace(self, path: str) -> dict:
+        """Settings > General > Workspace > Change…: from now on Cagentic works in this folder.
+
+        Only the desktop shell calls it, with what the person picked in the system's own folder
+        window. That may lie anywhere, unlike a path that comes in over HTTP (`set_workspace`).
+        """
+        if not self._turn_lock.acquire(blocking=False):
+            return {"error": "Cagentic is still working on a reply. Change the folder after it."}
+        try:
+            try:
+                folder = self.workspace_policy.allow(path)
+            except WorkspaceError as exc:
+                _log.warning("can't work in %s: %s", path, exc)
+                if self.workspace_policy.fixed and exc.status == 403:
+                    return {"error": "The settings file allows only other folders."}
+                return {"error": "Cagentic isn't allowed to open this folder."}
+            self._work_in(folder)
+            with self._actors_lock:  # a chat answered from a phone was set up in the old folder
+                self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
+            home = folder == Path.home().resolve()
+            _config.set_value(self.config, "gateway.workspace", None if home else str(folder))
+            result = {"workspace": str(folder)}
+            if problem := self._persist_command_config():
+                result["error"] = problem
+            return result
+        finally:
+            self._turn_lock.release()
 
     def browse_workspace(self, path: str) -> dict:
         return self.workspace_policy.browse(path)

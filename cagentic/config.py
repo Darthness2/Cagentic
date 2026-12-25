@@ -111,6 +111,7 @@ _DEFAULTS: dict[str, Any] = {
     "gateway": {
         "port": 8700,
         "auto_port": True,  # try the next 20 ports when the preferred one is occupied
+        "workspace": None,  # the folder the app works in; None is the home folder
         "workspace_roots": None,
     },  # the gateway, which runs inside the desktop app
     "proactive": {
