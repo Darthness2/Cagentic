@@ -1920,7 +1920,7 @@ function drawCards(cards){
   list.querySelectorAll('.qcard').forEach((c,i)=>{ c.onclick=()=>cards[i].run(); });
 }
 function waysToAModel(){
-  const have=mmModels().filter(m=>!m.unsupported&&!m.missing).length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
+  const have=readyModels().length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
   // The best one for a strong computer is a download of an hour on a slow line.
   const pull=firstPull(), quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||pull.state==='error'&&mbKey(pull.model)!==mbKey(small.model));
   return [
@@ -4544,6 +4544,9 @@ function modelFacts(m){
 function fitWords(fit){ return fit==='no'?'Too big for this computer':(FIT[fit]||[''])[0]; }
 // Every model that can be chosen: one list for the menu, the settings and the command palette.
 function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.models); }
+// Those of them that can answer. The menu has the others too, with the reason.
+function canAnswer(m){ return !m.unsupported&&!m.missing; }
+function readyModels(){ return mmModels().filter(canAnswer); }
 function renderModelMenu(){
   const list=$('#mmList'); if(!list) return;
   const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
@@ -5609,7 +5612,7 @@ function stFillModels(){
   const s=state.settings||{}, sel=$('#setModel'); if(!sel||sel===document.activeElement) return;
   // Always among them, also when it is gone or none is chosen: a list without it would show its
   // first model as the default.
-  const chosen=s.default_model||'', all=mmModels().map(m=>m.spec);
+  const chosen=s.default_model||'', all=readyModels().map(m=>m.spec);
   if(!all.includes(chosen)) all.unshift(chosen);
   sel.innerHTML='';
   all.forEach(m=>{
@@ -6245,7 +6248,7 @@ function paletteActions(){
     {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
     {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
   ];
-  mmModels().map(m=>m.spec).forEach(m=>{
+  mmModels().filter(m=>canAnswer(m)||m.spec===state.settings.model).map(m=>m.spec).forEach(m=>{
     const chosen=m===state.settings.model;
     acts.push({icon:'i-cube',label:(chosen?'':'Use ')+modelTitle(m),hint:chosen?'Selected':'',group:'Models',run:()=>{ if(!chosen) switchModel(m); }});
   });

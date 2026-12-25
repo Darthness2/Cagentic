@@ -489,6 +489,17 @@ def test_a_model_that_cant_run_here_says_so_in_the_menu(gw, pg) -> None:
     pg.keyboard.press("Escape")
     expect(pg.locator("#modelMenu")).to_be_hidden()
 
+    # Nor is it offered where there is no room for the reason.
+    pg.keyboard.press("Control+k")
+    pg.keyboard.type("Gemma 3 4B")
+    expect(pg.locator("#paletteList .pal-item:has-text('Use Gemma')")).to_have_count(0)
+    pg.keyboard.press("Escape")
+    pg.evaluate("openSettings('models')")
+    expect(pg.locator("#setModel option")).to_have_text(["Qwen3 0.6B", "Llama 3.2 3B"])
+    # Also before the list has come: Ctrl+K is quicker than Ollama.
+    pg.evaluate("mm.catalog=null; state.settings.models=['qwen3:0.6b','llama3.2:3b']")
+    assert pg.evaluate("paletteActions().filter(a=>a.group==='Models').length") == 2
+
 
 TOO_BIG = "This model ran out of memory. Lower the context length in Settings > Tuning, or use a smaller model."
 DAMAGED = (
