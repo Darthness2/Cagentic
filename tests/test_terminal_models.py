@@ -8,6 +8,9 @@ showed what the app shows. These hold them to the one list in `model_choice`.
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+
 import pytest
 import requests
 
@@ -982,6 +985,78 @@ def test_unload_right_away_does(chat, ollama, waits) -> None:
     talker.keep_alive = 0
     chat("hello", client=talker)
     assert ollama.inside == []
+
+
+# -- what went wrong ---------------------------------------------------------------------------
+
+
+def sentences(module: str) -> list[str]:
+    """Every text in the source of *module* that isn't a comment on it, "X" for what is put in."""
+    tree = ast.parse((Path(cli.__file__).parent / module).read_text(encoding="utf-8"))
+    beside = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+    whole = [n for n in ast.walk(tree) if isinstance(n, ast.JoinedStr)]
+    beside |= {id(part) for n in whole for part in ast.walk(n) if part is not n}
+    said = [
+        "".join(p.value if isinstance(p, ast.Constant) else "X" for p in n.values) for n in whole
+    ]
+    return said + [
+        n.value
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in beside
+    ]
+
+
+def test_no_failure_sends_somebody_in_a_terminal_to_a_page_of_the_app(capsys) -> None:
+    """ "Lower the context length in Settings > Tuning", "Check it in Settings > Models": the app
+    and the terminal share these sentences, and a terminal has no settings to open."""
+    pages = ("Settings >", "under Models")
+    shared = "ollama_client openai_client anthropic_client magnitude magnitude_client engine"
+    shared += " model_memory model_hub ollama_support desktop providers local_models hardware"
+    found = [s for name in shared.split() for s in sentences(f"{name}.py")]
+    found = [s for s in found if any(page in s for page in pages) and "/groups in the" not in s]
+    assert len(found) > 10
+    for sentence in found:
+        ui.error(sentence.replace("raise the X", "raise the longest reply"))
+        said = " ".join(capsys.readouterr().err.split())
+        assert not any(page in said for page in pages), said
+
+
+@pytest.mark.parametrize(
+    ("said", "here"),
+    [
+        (
+            "This model ran out of memory: it needs 21 GB and 15 GB is free. Unload other models, "
+            "lower the context length in Settings > Tuning, or use a smaller model.",
+            "This model ran out of memory: it needs 21 GB and 15 GB is free. Unload other models "
+            "(/unload), lower the context length (/set ollama.num_ctx 8192), or use a smaller "
+            "model.",
+        ),
+        (
+            "OpenAI refused the API key. Check it in Settings > Models.",
+            "OpenAI refused the API key. Put it in again: /login openai.",
+        ),
+        (
+            "Nothing answers at localhost:1234. Start the program that runs there, or change the "
+            "address in Settings > Models.",
+            "Nothing answers at localhost:1234. Start the program that runs there, or change the "
+            "address: /set providers.openai.base_url.",
+        ),
+        (
+            "Nothing answers at http://pc:11434. Check that Ollama is running there, or change the "
+            "address in Settings > Models.",
+            "Nothing answers at http://pc:11434. Check that Ollama is running there, or change the "
+            "address: /host.",
+        ),
+        (
+            '"qwen3:8b" isn\'t installed. Download it under Models, or in a terminal with: '
+            "ollama pull qwen3:8b",
+            '"qwen3:8b" isn\'t installed. Download it with: /pull qwen3:8b',
+        ),
+    ],
+)
+def test_a_failure_says_what_to_type(capsys, said: str, here: str) -> None:
+    ui.error(said)
+    assert " ".join(capsys.readouterr().err.split()) == f"× {here}"
 
 
 # -- models that can't chat --------------------------------------------------------------------

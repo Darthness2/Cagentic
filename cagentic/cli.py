@@ -868,6 +868,8 @@ def repl(
         spec = _active_spec()
         if trouble:
             ui.warn(str(trouble))
+            if trouble.in_chat:
+                ui.meta(trouble.in_chat)
         elif _parse_model_provider(spec)[0] == "ollama" and not any(
             model_choice.same(m.spec, spec) for m in models
         ):

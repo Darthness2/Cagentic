@@ -1242,11 +1242,41 @@ def meta(msg: str) -> None:
 
 
 def warn(msg: str) -> None:
-    _message("!", msg, WARN, WARN)
+    _message("!", _said_here(msg), WARN, WARN)
 
 
 def error(msg: str) -> None:
-    _message("×", msg, ERR, ERR, stream=sys.stderr)
+    _message("×", _said_here(msg), ERR, ERR, stream=sys.stderr)
+
+
+# The app and the terminal share what they say about a failure. What is a page of the app there is a
+# command here: nobody finds "Settings > Tuning" in a terminal.
+_TUNING, _MODELS = " in Settings > Tuning", " in Settings > Models"
+_HERE: list[tuple[str, str]] = [
+    (_TUNING + r" \(in the terminal: ", " ("),
+    ("ower the context length" + _TUNING, "ower the context length (/set ollama.num_ctx 8192)"),
+    ("Unload other models(?=,)", "Unload other models (/unload)"),
+    ("Turn thinking off(?=, or raise)", "Turn thinking off (/set ollama.think false)"),
+    ("raise the context length," + _TUNING, "raise the context length (/set ollama.num_ctx 65536)"),
+    ("raise the longest reply," + _TUNING, "raise the longest reply (/set ollama.num_predict -1)"),
+    ('"Give up after"' + _TUNING, "the time limit (/set ollama.read_timeout 7200)"),
+    ("the limit" + _TUNING, "the limit (/set context.max_steps 1000)"),
+    ("(?<=Anthropic refused the API key. )Check it" + _MODELS, "Put it in again: /login anthropic"),
+    ("Check it" + _MODELS, "Put it in again: /login openai"),
+    (
+        "(OpenAI-style service.*|that runs there, .*)" + _MODELS,
+        r"\1: /set providers.openai.base_url",
+    ),
+    ("the address" + _MODELS, "the address: /host"),
+    ("Download it under Models, or in a terminal with: ollama pull", "Download it with: /pull"),
+    ("Open its page under Models and pick a size from the list", "Try another size of it"),
+]
+
+
+def _said_here(text: str) -> str:
+    for there, here in _HERE:
+        text = re.sub(there, here, text)
+    return text
 
 
 def assistant(msg: str) -> None:
