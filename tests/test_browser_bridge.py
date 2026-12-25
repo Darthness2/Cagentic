@@ -262,6 +262,26 @@ def test_the_app_and_a_terminal_both_have_the_browser(bridge):
     chrome.close()
 
 
+def test_a_site_blocked_in_the_popup_is_blocked_for_every_cagentic(bridge):
+    """The one that had Chrome at that moment knew the rule, and the others opened the site."""
+    bridge.place_extension()
+    sent: list[dict] = []
+    chrome = _FromTheFolder(bridge, answer=lambda command: (True, sent.append(command["sites"])))
+    terminal = BrowserBridge(port=bridge.port)
+    assert terminal.start()
+    try:
+        assert terminal.send("tabs")["ok"]
+        rules = {"allow": [], "deny": ["bank.example"]}
+        chrome.ask("POST", "/sites", rules, port=terminal.port)
+        assert bridge.send("tabs")["ok"]
+        assert sent == [{"allow": [], "deny": []}, rules]
+        assert "blocked" in bridge.send("open", {"url": "https://bank.example"})["error"]
+        assert bridge.status()["sites"] == rules
+    finally:
+        terminal.stop()
+        chrome.close()
+
+
 def test_a_poll_that_was_on_its_way_goes_to_the_one_who_called(bridge):
     """It had read where to go just before that changed, and stayed for the 25 seconds of a poll."""
     bridge.place_extension()

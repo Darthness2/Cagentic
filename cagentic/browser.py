@@ -58,7 +58,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import hang_up
+from . import config, hang_up
 from .config import _write as _replace_file
 from .config import config_dir
 
@@ -257,6 +257,7 @@ class BrowserBridge:
         # on the *current* tab — only the extension knows that tab's URL, and
         # asking for it first would cost a round trip on every single call.
         self.site_rules: dict = _clean_site_rules(site_rules)
+        self._rules_read: int | None = None  # which state of the settings file they are from
         # Shared secret required on /next, /result and /status. Generated lazily
         # in start(); the user copies it from the token file into the extension.
         self.token: str = ""
@@ -602,11 +603,9 @@ class BrowserBridge:
         with self._lock:
             self.site_rules = rules
         try:
-            from . import config as _config
-
-            cfg = _config.load()
-            _config.set_value(cfg, "browser.sites", rules)
-            _config.save(cfg)
+            cfg = config.load()
+            config.set_value(cfg, "browser.sites", rules)
+            config.save(cfg)
         except Exception:
             # A failed save must not lose the in-memory change for this
             # session; the user just has to re-set it next launch.
@@ -614,7 +613,26 @@ class BrowserBridge:
             return {"ok": True, "sites": rules, "persisted": False}
         return {"ok": True, "sites": rules, "persisted": True}
 
+    def _read_site_rules(self) -> None:
+        """Take over the rules that were stored since.
+
+        The popup gives a new one to whichever Cagentic has Chrome at that moment. A site that was
+        blocked while a terminal had it stayed open to the app.
+        """
+        try:
+            state = config.config_path().stat().st_mtime_ns
+        except OSError:
+            return
+        if state == self._rules_read:
+            return
+        stored = config.get_value(config.load(), "browser.sites")
+        with self._lock:
+            self._rules_read = state
+            if isinstance(stored, dict):
+                self.site_rules = _clean_site_rules(stored)
+
     def status(self, browser: str = "") -> dict:
+        self._read_site_rules()
         with self._lock:
             return {
                 "ok": True,
@@ -646,6 +664,7 @@ class BrowserBridge:
         self.call_chrome()
         if self.outdated():
             return {"ok": False, "error": OUTDATED}
+        self._read_site_rules()
         if action in URL_ACTIONS:
             ok, why = host_allowed(str(params.get("url") or ""), self.site_rules)
             if not ok:

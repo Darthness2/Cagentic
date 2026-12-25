@@ -3026,7 +3026,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
             bridge.set_status(model=model, activity="idle")
             agent.state.update(browser=bridge)
         else:
-            ui.warn(f"browser bridge: {bridge.error}")
+            ui.warn(bridge.error)
 
     # The gateway, when this run is the desktop app (it is the gateway).
     gateway_holder: dict = {"server": None}
