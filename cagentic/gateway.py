@@ -2831,6 +2831,8 @@ class Gateway:
             "reason": found.problem,
             "models": models,
             "active": self._as_listed(self._model_spec),
+            # What answers next once the active one is deleted, for the question before that.
+            "after_delete": self._model_after(self._model_spec, models),
         }
 
     # How long the Installed tab waits for `_ask_what_runs`. Ollama answers that after whatever it
@@ -3248,7 +3250,9 @@ class Gateway:
             why = "reply" if answering else "room"
             time.sleep(0.1)
 
-    def delete_local_model(self, model: str) -> tuple[dict, int]:
+    def delete_local_model(self, model: str, then: str = "") -> tuple[dict, int]:
+        """Delete a model from this computer. *then* is the one the question before it named as
+        the next to answer."""
         model = (model or "").strip()
         big = local_models.is_big(model)
         if not (
@@ -3272,7 +3276,7 @@ class Gateway:
             client.delete_model(model)
 
         try:
-            changed, status = self._delete_model(model, remove)
+            changed, status = self._delete_model(model, remove, then)
         except (OllamaError, RuntimeError) as exc:
             return {"error": str(exc)}, 502
         if status != 200:
@@ -3294,7 +3298,9 @@ class Gateway:
         provider, name = _parse_model((spec or "").strip())
         return model_memory.model_key(name) if provider == "ollama" else f"{provider}:{name}"
 
-    def _delete_model(self, spec: str, remove: Callable[[], None]) -> tuple[dict, int]:
+    def _delete_model(
+        self, spec: str, remove: Callable[[], None], then: str = ""
+    ) -> tuple[dict, int]:
         """Delete a local model with *remove*, switching to another if it is the selected one.
 
         Only a reply being written counts as "in use". Until Dec 2026 being the selected model
@@ -3317,9 +3323,15 @@ class Gateway:
                     del self._actors[chat_id]
             self._end_errands("Its model was deleted meanwhile.", only=spec)
             remove()
-            if not selected:
+            default = key == self._model_id(self.default_model)
+            if not (selected or default):
                 return {}, 200
-            following = self._model_after(key)
+            following = self._model_after(spec, self.installed_models()["models"], then)
+            if not selected:
+                # Another chat's model, but what new chats begin with. They would have begun with
+                # the open chat's instead, which can be one of a cloud provider.
+                self._set_default(following)
+                return {}, 200
             if following:
                 error = self.set_model(following).get("error")
                 if error:
@@ -3332,22 +3344,44 @@ class Gateway:
                 self._turn_lock.release()
             self._refresh_model_list()
 
-    def _model_after(self, deleted: str) -> str:
-        """The model to select once *deleted* is gone, or "" when no other is on this computer.
+    def _model_after(self, deleted: str, models: list[dict], named: str = "") -> str:
+        """The one of *models* that answers once *deleted* is gone, "" when no other can.
+
+        One that is in memory now; else the one last used; else the best that runs well here; and
+        only then the rest, the lightest first. It was the newest one, which left somebody who
+        deleted a small model with a 70B one, at a word per second (Dec 2026). The one *named* in
+        the question before the delete stands, whatever has changed since.
 
         Never a cloud one: that would send the next message off this computer, and maybe bill
         for it, because of a delete.
         """
         # From the list people see: Magnitude also knows the files in Ollama's folder, and
         # picking its copy would select a model that no list shows.
-        models = [
-            m["name"]
-            for m in self.installed_models()["models"]
+        able = {
+            self._model_id(m["name"]): m
+            for m in models
             if m["can_chat"] and not (m.get("remote") or m["unsupported"])
+        }
+        able.pop(self._model_id(deleted), None)
+        if self._model_id(named) in able:
+            return able[self._model_id(named)]["name"]
+        inside = [
+            self._model_id(row["name"])
+            for row in (self.memory_status()["models"] if len(able) > 1 else [])
+            if row["state"] == "loaded"
         ]
-        # The engine that ran the deleted one first: it is already going.
-        models.sort(key=lambda m: local_models.is_big(m) != local_models.is_big(deleted))
-        return next((m for m in models if self._model_id(m) != deleted), "")
+        able = {key: able[key] for key in inside if key in able} or able
+        if len(able) > 1:
+            for chat in sessions.list_all():  # the last one first
+                if self._model_id(chat["model"]) in able:
+                    return able[self._model_id(chat["model"])]["name"]
+
+        def rank(m: dict) -> tuple[int, int]:
+            if m["fit"] == "good":
+                return 0, -m["size"]
+            return {"no": 2}.get(m["fit"], 1), m["size"]
+
+        return min(able.values(), key=rank)["name"] if able else ""
 
     def _select_no_model(self) -> None:
         """The last model is gone. An empty choice is one the app opens with, where the deleted
@@ -4319,7 +4353,7 @@ class Gateway:
         if not self._model_spec:
             return
         # Without a key none of its models can answer, as if this one had been deleted.
-        following = self._model_after(self._model_spec)
+        following = self._model_after(self._model_spec, self.installed_models()["models"])
         if not following or self.set_model(following).get("error"):
             self._select_no_model()
 
@@ -6133,7 +6167,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/models/delete":
             data = self._body()
-            result, status = self._gw().delete_local_model(str(data.get("model") or ""))
+            result, status = self._gw().delete_local_model(
+                str(data.get("model") or ""), str(data.get("then") or "")
+            )
             self._json(result, status=status)
             return
         if path == "/api/model":

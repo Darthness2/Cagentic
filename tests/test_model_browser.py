@@ -2559,11 +2559,12 @@ def installed(monkeypatch):
 
     class Store:
         names = ["llama3.2:3b", "qwen3:8b"]
+        sizes: dict[str, int] = {}
         loaded: list[str] = []
         order: list[tuple[str, str]] = []
 
     store = Store()
-    store.names, store.loaded, store.order = list(Store.names), [], []
+    store.names, store.loaded, store.order, store.sizes = list(Store.names), [], [], {}
 
     def delete(_self, name):
         assert name not in store.loaded, "Windows keeps a file a running model has open"
@@ -2577,7 +2578,12 @@ def installed(monkeypatch):
 
     def detailed(_self):
         return [
-            {"name": n, "size": 1, "remote_host": "x" * n.endswith("cloud")} for n in store.names
+            {
+                "name": n,
+                "size": store.sizes.get(n, 1),
+                "remote_host": "x" * n.endswith("cloud"),
+            }
+            for n in store.names
         ]
 
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
@@ -2670,6 +2676,85 @@ def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, ins
     assert "error" not in gateway.new_chat()
     installed.names.append("qwen3:8b")
     assert "error" not in gateway.set_model("qwen3:8b")
+
+
+GB = hardware.GB
+
+
+def _said_with(model: str, updated: float) -> None:
+    """A saved chat in which *model* answered at *updated*."""
+    from cagentic import sessions, storage
+
+    chat = {**sessions.make(model), "messages": [{"role": "user", "content": "hi"}]}
+    storage.put("sessions", chat["id"], {**chat, "updated_at": updated}, updated)
+
+
+def test_after_a_delete_the_most_useful_model_answers(gateway, installed, monkeypatch):
+    # It was the newest of the list: with Qwen3 0.6B deleted, a 70B one, at a word per second.
+    pc = hardware.Hardware(ram=63 * GB, vram=16 * GB, gpu="RTX 5080")
+    monkeypatch.setattr(hardware, "detect", lambda refresh=False: pc)
+    sizes = {
+        "llama3.3:70b": 43 * GB,
+        "qwen3:8b": 5 * GB,
+        "gemma4:12b": 8 * GB,
+        "mistral-small:24b": 25 * GB,
+        "glm-5:cloud": 0,
+        "nomic-embed-text:latest": GB // 4,
+    }
+
+    def after(*names: str) -> str:
+        installed.names = ["llama3.2:3b", *names]
+        return gateway.installed_models()["after_delete"]
+
+    everything = list(sizes)
+    installed.sizes = {**sizes, "llama3.2:3b": 2 * GB}
+    # Nothing known but the sizes: the best that runs well, then the least slow, then none.
+    assert after(*everything) == "gemma4:12b"
+    assert after("llama3.3:70b", "mistral-small:24b") == "mistral-small:24b"
+    assert after("glm-5:cloud", "nomic-embed-text:latest") == ""
+    # One that has answered before is one they like, also when it is a slow one.
+    _said_with("qwen3:8b", 100.0)
+    _said_with("mistral-small:24b", 200.0)
+    _said_with("openai:gpt-5", 300.0)  # a delete never sends the next message off this computer
+    _said_with("llama3.2:3b", 400.0)  # and this is the one that goes
+    assert after(*everything) == "mistral-small:24b"
+    assert after("llama3.3:70b", "qwen3:8b", "gemma4:12b") == "qwen3:8b"
+    # One that is in memory answers at once.
+    installed.loaded = ["llama3.2:3b", "gemma4:12b"]
+    gateway.model_memory._ollama.look(1.0)
+    assert after(*everything) == "gemma4:12b"
+
+    result, status = gateway.delete_local_model("llama3.2:3b")
+    assert status == 200 and result["model"] == gateway.default_model == "gemma4:12b"
+
+
+def test_a_delete_keeps_to_the_model_the_question_named(gateway, installed):
+    installed.names = ["llama3.2:3b", "qwen3:8b", "gemma4:12b"]
+    named = gateway.installed_models()["after_delete"]
+    other = {"qwen3:8b": "gemma4:12b", "gemma4:12b": "qwen3:8b"}[named]
+    # What is in memory, and with it the best one to go on with, changed while the question stood.
+    installed.loaded = [other]
+    gateway.model_memory._ollama.look(1.0)
+    assert gateway.installed_models()["after_delete"] == other
+    result, _ = gateway.delete_local_model("llama3.2:3b", then=named)
+    assert result["model"] == named
+    # Unless that one is gone as well by now.
+    result, _ = gateway.delete_local_model(named, then="deleted-too:1b")
+    assert result["model"] == other
+
+
+def test_a_deleted_model_is_not_what_new_chats_begin_with(gateway, installed):
+    # An old chat was open, with a model of its own. Settings went on showing the deleted one as
+    # the default, and the next chat took the open chat's model, also one of a cloud provider.
+    gateway._refresh_model_list()
+    assert "error" not in gateway.set_model("qwen3:8b")
+    gateway._activate_model("llama3.2:3b")  # as opening a chat does
+    installed.names.append("gemma4:12b")
+    result, status = gateway.delete_local_model("qwen3:8b")
+    assert status == 200 and "switched" not in result and gateway.model == "llama3.2:3b"
+    assert gateway.default_model == result["settings"]["default_model"] != "qwen3:8b"
+    assert gateway.default_model in installed.names
+    assert gateway.new_chat()["model"] == gateway.default_model
 
 
 @pytest.fixture

@@ -489,6 +489,33 @@ def test_the_question_before_a_delete_names_the_model_that_answers_next(
         assert "only one here" in asked
 
 
+def test_the_model_named_before_a_delete_is_the_one_that_answers(gw, pg, ollama) -> None:
+    """The page had a rule of its own for that name, and the gateway another one."""
+    ollama.load(GEMMA)  # in memory, so it goes on at once, where the list begins with Llama
+    pg.evaluate("openModels('installed')")
+    pg.click(f'#mbList [data-dots="{QWEN}"]')
+    pg.click("#ctxMenu [data-do=delete]")
+    expect(pg.locator("#confirmMsg")).to_contain_text("goes on with Gemma 3 4B.")
+    ollama.unload(GEMMA)
+    ollama.load(LLAMA)  # another window did that, while the question stood there
+    pg.click("#confirmOk")
+    until(pg, f"state.settings.model === '{GEMMA}'")
+    assert gw._model_spec == GEMMA
+
+    # What is deleted now is only what new chats would have begun with.
+    pg.keyboard.press("Escape")
+    gw._activate_model(LLAMA)  # an old chat is open
+    pg.reload()
+    pg.wait_for_selector("#modelSwitch:enabled")
+    pg.evaluate("openModels('installed')")
+    pg.click(f'#mbList [data-dots="{GEMMA}"]')
+    pg.click("#ctxMenu [data-do=delete]")
+    assert "selected" not in pg.inner_text("#confirmMsg")
+    pg.click("#confirmOk")
+    expect(pg.locator("#mbToast")).to_contain_text("New chats begin with Llama 3.2 3B now.")
+    assert gw.default_model == LLAMA
+
+
 # -- when the app itself doesn't answer -------------------------------------------------------
 
 

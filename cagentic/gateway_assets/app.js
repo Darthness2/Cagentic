@@ -6822,6 +6822,7 @@ function mbTakeInstalled(r){
   const had=mb.installed.filter(m=>!isBig(m.name)).map(m=>m.name);
   mb.asleep=r.available?[]:mb.known?had.concat(mb.asleep):(state.settings.models||[]).filter(n=>!isBig(n));
   mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
+  mb.after={active:r.active||'',next:r.after_delete||''};
   mb.known=true; mb.listError='';
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
   // Asked again and again while the dialog is open, so only a change may redraw it.
@@ -6941,13 +6942,14 @@ async function mbUse(model,button){
   if(mbIsOpen()) closeModels();
   input.focus();
 }
-// Deleting the selected model is allowed: the gateway goes on with another one on this computer, the
-// newest that the same engine runs, or with none when that was the last.
+// Deleting the selected model is allowed: the gateway goes on with another one on this computer, or
+// with none when that was the last. Which one is the gateway's to say, and is then kept to.
+function mbAfterDelete(spec){ return mb.after&&mbKey(mb.after.active)===mbKey(spec)?mb.after.next:null; }
 function mbDeleteNote(spec){
   if(mbKey(state.settings.model)!==mbKey(spec)) return '';
-  const others=mb.installed.filter(m=>mbKey(m.name)!==mbKey(spec)&&m.can_chat!==false&&!m.unsupported&&!m.remote);
-  const next=others.find(m=>isBig(m.name)===isBig(spec))||others[0];
-  return next?' It’s the selected model, so Cagentic goes on with '+modelTitle(next.name)+'.':' It’s the selected model and the only one here, so you’ll need another to keep chatting.';
+  const next=mbAfterDelete(spec);
+  if(next===null) return ' It’s the selected model, so Cagentic goes on with another one on this computer.';
+  return next?' It’s the selected model, so Cagentic goes on with '+modelTitle(next)+'.':' It’s the selected model and the only one here that can chat, so you’ll need another to keep chatting.';
 }
 async function mbSwitched(done,model){
   adoptModel(model); refreshContextMeter();
@@ -6957,18 +6959,20 @@ async function mbSwitched(done,model){
 }
 function mbDelete(model){
   model=mbOwnName(model);
-  const label=modelTitle(model), row=mbInstalledRow(model);
+  const label=modelTitle(model), row=mbInstalledRow(model), then=mbAfterDelete(model)||'';
   showConfirm((row&&row.size?'This frees '+fmtSize(row.size)+'.':'It is removed from this computer.')+' You can download it again later.'+mbDeleteNote(model),async()=>{
     const since=mm.changes, key=mbKey(model), redraw=()=>{ mbRerender(); mbRenderDownloads(); refreshModelMenu(); };
+    const forNew=mbKey(state.settings.default_model)===key;
     // A model has to leave the memory first, and its files are large: seconds in which the row stood
     // there with Load, Use and Delete, as if nothing had been pressed.
     mb.deleting.add(key); redraw();
     try{
-      const r=await api('/api/models/delete',{model});
+      const r=await api('/api/models/delete',{model,then});
       mb.deleting.delete(key);
       if(r.settings) adoptSettings(r.settings,since);
       mbTakeInstalled(r); redraw();
-      if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.');
+      const first=forNew&&r.settings&&r.settings.default_model;
+      if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.'+(first?' New chats begin with '+modelTitle(first)+' now.':''));
     }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'The model could not be deleted.',true); }
   },{title:'Delete '+label+'?',ok:'Delete'});
 }
