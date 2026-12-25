@@ -354,8 +354,15 @@ def _poke_browser(state, *, model: str | None = None, activity: str | None = Non
             pass
 
 
-def _load_memory(workspace: Path, home: Path) -> str:
-    """Load any CAGENTIC.md / AGENTS.md memory files."""
+def _fit(text: str, room: int) -> str:
+    """The start of a file that is longer than the prompt has *room* for, and a word about it."""
+    if len(text) <= room:
+        return text
+    return text[:room].rstrip() + "\n[The rest is left out: too long for this model.]"
+
+
+def _load_memory(workspace: Path, home: Path, room: int) -> str:
+    """Load any CAGENTIC.md / AGENTS.md memory files, the nearest first, in *room* characters."""
     seen: set[Path] = set()
     chunks: list[str] = []
     cur = workspace.resolve()
@@ -369,7 +376,9 @@ def _load_memory(workspace: Path, home: Path) -> str:
                     text = p.read_text(errors="replace")
                 except OSError:
                     continue
-                chunks.append(f"--- {p} ---\n{text.strip()}")
+                text = _fit(text.strip(), room)
+                room = max(0, room - len(text))
+                chunks.append(f"--- {p} ---\n{text}")
         if cur == cur.parent or cur == home.parent:
             break
         cur = cur.parent
@@ -656,6 +665,15 @@ def chosen_groups(state: AppState) -> set[str]:
     return resolve_groups(state.tool_groups) if state.tool_groups else set(DEFAULT_GROUPS)
 
 
+def groups_for_window(chosen: set[str], window: int) -> set[str]:
+    """The *chosen* tool groups a model with this *window* (0: unknown) has room for."""
+    from .tools import ASSISTANT_GROUPS
+
+    if not 0 < window < SMALL_WINDOW:
+        return chosen
+    return chosen & (SMALL_WINDOW_GROUPS | ASSISTANT_GROUPS) if window >= TINY_WINDOW else set()
+
+
 def _memories(workspace: Path) -> dict[str, str]:
     """Every memory that applies here, shown in the prompt or not, by its id."""
     from . import memory as _memory
@@ -765,7 +783,11 @@ After the call, STOP. The harness emits tool outputs; you must NOT.
 
     # Personal-context memory: CAGENTIC.md / AGENTS.md in workspace + parents,
     # plus any persistent profile / preferences notes the user has stashed.
-    memory = _load_memory(workspace, home)
+    # They go along with every message, so a long one gets a quarter of the window at most (three
+    # characters to a token, to be on the safe side): in full, 100 KB of it left a 32K model
+    # nothing for the chat.
+    room = window // 4 * 3 if window > 0 else sys.maxsize
+    memory = _load_memory(workspace, home, room)
     if memory:
         base += "\n\n=== PROJECT / WORKSPACE MEMORY ===\n" + memory
 
@@ -777,7 +799,8 @@ After the call, STOP. The harness emits tool outputs; you must NOT.
         for profile_name in ("profile", "about-me", "me"):
             n = _notes.get(profile_name)
             if n:
-                base += f"\n\n=== USER PROFILE (note: {n.name}) ===\n{n.body.strip()}"
+                profile = _fit(n.body.strip(), room)
+                base += f"\n\n=== USER PROFILE (note: {n.name}) ===\n{profile}"
                 break
     except Exception:
         pass
@@ -1442,13 +1465,7 @@ class QueryEngine:
 
     def tool_groups(self) -> set[str]:
         """The tool groups the model is given: the chosen ones, as far as its window has room."""
-        from .tools import ASSISTANT_GROUPS
-
-        chosen = chosen_groups(self.state)
-        window = self.context_window(ask=False)
-        if not 0 < window < SMALL_WINDOW:
-            return chosen
-        return chosen & (SMALL_WINDOW_GROUPS | ASSISTANT_GROUPS) if window >= TINY_WINDOW else set()
+        return groups_for_window(chosen_groups(self.state), self.context_window(ask=False))
 
     def _tool_schemas(self) -> list[dict]:
         """The schemas actually offered to the model this turn."""

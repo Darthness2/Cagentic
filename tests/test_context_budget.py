@@ -9,7 +9,11 @@ away context it never needed to lose, while an 8k local model never reached
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
 import unittest
+from unittest import mock
 
 from cagentic import command_utils
 from cagentic.config import _DEFAULTS, set_model_capability
@@ -26,6 +30,19 @@ def _cfg(**over):
     cfg = copy.deepcopy(_DEFAULTS)
     cfg.update(over)
     return cfg
+
+
+def _use_empty_folders(test: unittest.TestCase) -> None:
+    """Keep *test* away from the settings and the AGENTS.md of whoever runs it: an engine opens
+    the database, and `--doctor` writes a probe and reads the project's instructions."""
+    folder = tempfile.mkdtemp()
+    # Windows can't delete a database that is still open.
+    test.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+    test.addCleanup(os.chdir, os.getcwd())
+    os.chdir(folder)
+    settings = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": folder})
+    settings.start()
+    test.addCleanup(settings.stop)
 
 
 class TestContextWindowFor(unittest.TestCase):
@@ -93,6 +110,9 @@ class TestCommandUtilsBridge(unittest.TestCase):
 class TestCompactThreshold(unittest.TestCase):
     """The threshold has to track the model, not a module constant."""
 
+    def setUp(self) -> None:
+        _use_empty_folders(self)
+
     def _engine(self, model_spec: str, cfg: dict):
         from pathlib import Path
 
@@ -141,6 +161,9 @@ class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):
     These tests pin the relationship, not the numbers, so retuning either side
     stays free as long as the floor keeps its room.
     """
+
+    def setUp(self) -> None:
+        _use_empty_folders(self)
 
     def _floor(self, groups=None) -> int:
         from pathlib import Path
@@ -191,6 +214,17 @@ class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):
         )
         check = next(c for c in report["checks"] if c["name"] == "context_floor")
         self.assertFalse(check["ok"], "an unusable floor must be a failing check")
+
+    def test_doctor_measures_what_a_small_model_is_really_given(self) -> None:
+        # An 8K model gets fewer tools. Counting all of them called a setup broken that works. A
+        # 4K one gets none, and that is worth a warning although its prompt is short.
+        from cagentic import diagnostics
+
+        for window, fits, says in ((8192, True, "tools + system"), (4096, False, "only chat")):
+            report = diagnostics.run({"model": "ollama:llama3.2", "ollama": {"num_ctx": window}})
+            check = next(c for c in report["checks"] if c["name"] == "context_floor")
+            self.assertEqual(check["ok"], fits, check["detail"])
+            self.assertIn(says, check["detail"])
 
     def test_doctor_passes_on_the_shipped_defaults(self) -> None:
         from cagentic import diagnostics

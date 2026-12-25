@@ -238,3 +238,31 @@ def test_a_helper_keeps_its_role_when_the_prompt_is_written_again(tmp_path, monk
     parent = QueryEngine(Client(), state, "qwen3:8b", config={}, stream=False)
     fork_subagent(parent, "Look around", role="You are the tester.")
     assert "You are the tester." in seen[0]
+
+
+def test_a_long_project_file_leaves_room_for_the_chat(tmp_path):
+    # AGENTS.md goes along with every message. All of a 100 KB one was 27,700 tokens of
+    # instructions for a model that reads 8,192.
+    from cagentic.services.compact import approx_tokens
+
+    inner = tmp_path / "project" / "app"
+    inner.mkdir(parents=True)
+    (inner / "AGENTS.md").write_text("Use tabs here. " * 7000, encoding="utf-8")
+    (tmp_path / "project" / "AGENTS.md").write_text("Older rules. " * 7000, encoding="utf-8")
+    state = AppState(workspace=inner, home=tmp_path)
+
+    def prompt(window):
+        return fetch_system_prompt_parts(state, groups={"files"}, window=window)
+
+    for window in (8192, 32768):
+        text = prompt(window)
+        assert "Use tabs here." in text and "[The rest is left out" in text
+        assert approx_tokens([{"role": "system", "content": text}]) < window / 2
+    # The nearest file comes first, so it is the one that is read when there isn't room for both.
+    assert "Older rules." not in prompt(8192)
+
+    (inner / "AGENTS.md").write_text("Use tabs here.\n", encoding="utf-8")
+    (tmp_path / "project" / "AGENTS.md").write_text("Older rules.\n", encoding="utf-8")
+    short = prompt(8192)
+    assert "Use tabs here." in short and "Older rules." in short
+    assert "left out" not in short
