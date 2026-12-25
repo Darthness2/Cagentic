@@ -4064,24 +4064,16 @@ class Gateway:
             return {"ok": True, "text": f"name set to: {full_arg}"}
 
         if cmd == "host":
-            from .ollama_client import OllamaClient
-
-            if not isinstance(agent.client, OllamaClient):
-                return {
-                    "ok": False,
-                    "text": "/host applies to Ollama only; switch to a local model first",
-                }
             if not full_arg:
-                return {"ok": True, "text": f"ollama host: {agent.client.host}"}
-            try:
-                agent.client.host = full_arg
-                cfg["host"] = agent.client.host
-                save_error = self._persist_command_config()
-                if save_error:
-                    return {"ok": False, "text": save_error}
-                return {"ok": True, "text": f"host → {agent.client.host}"}
-            except Exception as e:
-                return {"ok": False, "text": f"error: {e}"}
+                host = getattr(_build_client(cfg, "ollama"), "host", "")
+                return {"ok": True, "text": f"ollama host: {host}"}
+            problem = self._update_ollama_host(full_arg)
+            if problem:
+                return {"ok": False, "text": problem}
+            save_error = self._persist_command_config()
+            if save_error:
+                return {"ok": False, "text": save_error}
+            return {"ok": True, "text": f"host → {cfg['host']}"}
 
         if cmd == "token":
             if arg1.lower() in ("off", "cancel", "stop"):
