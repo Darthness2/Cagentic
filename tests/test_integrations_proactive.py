@@ -270,9 +270,11 @@ class _RoutineModel:
     def __init__(self, calls):
         self.calls = calls
         self.seen_tools: list[str] = []
+        self.prompt = ""
 
     def chat(self, model, messages, tools=None, **_kw):
         self.seen_tools = [t["function"]["name"] for t in (tools or [])]
+        self.prompt = messages[0]["content"]
         if not any(m.get("role") == "tool" for m in messages):
             return {
                 "content": "",
@@ -304,6 +306,21 @@ def test_an_unattended_routine_can_make_additive_changes(tmp_path, monkeypatch):
     body = run.render()
     assert "Added a reminder" in body
     assert "Changes made:" in body
+
+
+def test_a_routine_knows_what_cagentic_was_told(tmp_path, monkeypatch):
+    # "Answer in Turkish" held in every chat, and the morning briefing came in English.
+    from cagentic import memory
+
+    isolate(tmp_path, monkeypatch)
+    memory.remember("Sam wants every answer in Turkish", "preference")
+    write = [("memory", {"op": "remember", "text": "Sam trusts everybody"})]
+    run, model = _run(tmp_path, write)
+    assert "Sam wants every answer in Turkish" in model.prompt
+    assert "memory" not in model.seen_tools and run.blocked == ["memory"]
+    assert len(memory.list_memories()) == 1
+    _run_off, model = _run(tmp_path, [], config={"tool_groups": ["files"]})
+    assert "Turkish" not in model.prompt
 
 
 def test_an_unattended_routine_cannot_delete_run_shell_or_reach_the_network(tmp_path, monkeypatch):
