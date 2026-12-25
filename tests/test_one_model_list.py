@@ -17,6 +17,7 @@ from cagentic import (
     local_models,
     magnitude,
     model_hub,
+    ollama_support,
     providers,
     pull_progress,
     pull_records,
@@ -206,15 +207,21 @@ def files(monkeypatch):
     info |= {"recommended": f"hf.co/{REPO}:UD-Q4_K_M", "vision": False}
     monkeypatch.setattr(model_hub, "hf_files", lambda _repo: info)
     monkeypatch.setattr(model_hub, "architecture", lambda _repo: "qwen4exp")
+    monkeypatch.setattr(model_hub, "_described", lambda _repo: {})
 
 
 def test_one_file_list_sends_each_size_where_it_runs(gateway, monkeypatch):
     files(monkeypatch)
     monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
     small, middle, large = gateway.hub_files(REPO)["quants"]
+    # One rule for both engines: these used to be "Runs well", "Should run" and "Might run", and
+    # the last was for 60 GB on a computer with 48.
     assert (small["model"], small["fit"]) == (f"hf.co/{REPO}:UD-Q2_K", "good")
-    assert (middle["model"], middle["fit"]) == (BIG, "big")
-    assert large["model"].startswith("magnitude:") and large["fit"] == "maybe"
+    assert small["fit_note"] == "Fits your graphics card"
+    assert (middle["model"], middle["fit"]) == (BIG, "good")
+    assert "a small part of it works at a time" in middle["fit_note"]
+    assert large["model"].startswith("magnitude:") and large["fit"] == "no"
+    assert "32 GB of memory and 16 GB on the graphics card" in large["fit_note"]
     # One that is already in Ollama stays there, and so does one Magnitude said no to.
     monkeypatch.setattr(
         OllamaClient,
@@ -237,19 +244,174 @@ def test_a_model_completed_with_a_shared_part_stays_with_ollama(gateway, monkeyp
     assert [q["model"] for q in quants] == [q["model"] for q in info["quants"]]
 
 
-def test_bigger_models_are_suggested_beside_the_rest(gateway, engine):
+def on_the_hub(monkeypatch, about, *files):
+    """One repository on Hugging Face: what it says about it, and its files."""
+
+    def get(path, params=None):
+        if path.endswith("/tree/main"):
+            return [{"type": "file", "path": p, "size": int(s * GB)} for p, s in files]
+        return {**about, "siblings": [{"rfilename": p} for p, _ in files]}
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+
+
+def test_a_repository_that_cannot_chat_says_so_when_it_is_opened(gateway, monkeypatch):
+    # Found by its full name. Its files used to have a green "Runs well" and a "Recommended".
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    about = {"pipeline_tag": "text-to-speech", "gguf": {"architecture": "llama"}}
+    on_the_hub(monkeypatch, about, ("orpheus-3b-Q4_K_M.gguf", 2), ("orpheus-3b-Q8_0.gguf", 4))
+    info = gateway.hub_files("canopylabs/orpheus-3b-GGUF")
+    assert "for speech or sound" in info["cannot_chat"]
+    assert info["unsupported"] == info["cannot_chat"]  # a warning, and "Download anyway"
+    assert info["recommended"] == "" and len(info["quants"]) == 2
+
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "llama"}}
+    on_the_hub(monkeypatch, about, ("Llama-3b-Q4_K_M.gguf", 2), ("Llama-3b-Q8_0.gguf", 4))
+    info = gateway.hub_files("canopylabs/orpheus-3b-GGUF")
+    assert (info["cannot_chat"], info["unsupported"]) == ("", "")
+    assert info["recommended"] == "hf.co/canopylabs/orpheus-3b-GGUF:Q4_K_M"
+    model_hub.clear_cache()
+
+
+def test_the_files_are_shown_when_nothing_else_is_known(gateway, monkeypatch):
+    def get(path, params=None):
+        if path.endswith("/tree/main"):
+            return [{"type": "file", "path": "Llama-3b-Q4_K_M.gguf", "size": GB}]
+        raise model_hub.HubError("Hugging Face returned an error (500).")
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+    info = gateway.hub_files("a/Llama-3b-GGUF")
+    assert [q["label"] for q in info["quants"]] == ["Q4_K_M"]
+    assert "error" not in info and not info["cannot_chat"]
+    model_hub.clear_cache()
+
+
+def test_no_longer_a_conversation_is_counted_than_the_model_can_take(gateway, monkeypatch):
+    # Phi 4 takes 16K at most, and Ollama gives it no more. With 32K counted, a file of 10 GB said
+    # "it needs about 16 GB, more than your graphics card has room for".
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "phi3"}}
+    fits = {}
+    for longest in (16384, 131072):
+        about["gguf"]["context_length"] = longest
+        on_the_hub(monkeypatch, about, ("phi-4-Q5_K.gguf", 9.9))
+        fits[longest] = gateway.hub_files("microsoft/phi-4-gguf")["quants"][0]["fit"]
+    assert fits == {16384: "good", 131072: "slow"}
+    model_hub.clear_cache()
+
+
+def unreadable(monkeypatch, *formats):
+    """An Ollama that can't open files in these formats."""
+    why = "Ollama can't run this model yet: this file is in a format that your Ollama can't open."
+    monkeypatch.setattr(
+        ollama_support,
+        "unreadable",
+        lambda _client, model: why if ollama_support.format_of(model) in formats else "",
+    )
+    return why
+
+
+def test_a_file_ollama_cannot_open_is_marked_and_never_suggested(gateway, monkeypatch):
+    # prism-ml/Ternary-Bonsai-2-9B-gguf, one of the most used repositories of Dec 2026. The first
+    # two said "Runs well", and the second had the "Recommended" on it.
+    why = unreadable(monkeypatch, "PTQ1_0", "PQ2_0")
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    name = "Ternary-Bonsai-2-9B"
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "qwen35"}}
+    files = [
+        (f"{name}-PTQ1_0.gguf", 1.95),
+        (f"{name}-PQ2_0-MTP-Q8_0.gguf", 2.6),
+        (f"{name}-Q2_0.gguf", 2.5),
+    ]
+    on_the_hub(monkeypatch, about, *files)
+    info = gateway.hub_files("prism-ml/Ternary-Bonsai-2-9B-gguf")
+    rows = {q["label"]: q for q in info["quants"]}
+    for label in ("PTQ1_0", "PQ2_0-MTP-Q8_0"):
+        assert rows[label]["unsupported"] == rows[label]["fit_note"] == why
+        assert rows[label]["fit"] == "unknown"
+    assert rows["Q2_0"]["fit"] == "good" and "unsupported" not in rows["Q2_0"]
+    assert info["recommended"] == rows["Q2_0"]["model"] and info["unsupported"] == ""
+
+    # Nothing else is there: the page warns, and offers to download it all the same.
+    on_the_hub(monkeypatch, about, *files[:2])
+    info = gateway.hub_files("prism-ml/Ternary-Bonsai-2-9B-gguf")
+    assert info["unsupported"] == why and info["recommended"] == ""
+    model_hub.clear_cache()
+
+
+@pytest.fixture()
+def roomy(monkeypatch):
+    """The owner's computer: a mixture of experts of 50 GB runs well, and fits no card."""
+    owner = hardware.Hardware(ram=63 * GB, gpu="Card", vram=16 * GB)
+    monkeypatch.setattr(hardware, "detect", lambda refresh=False: owner)
+
+
+def test_magnitude_gets_no_file_in_a_format_it_has_never_heard_of(gateway, roomy, monkeypatch):
+    # Ternary Bonsai 3.2 95B in PTQ1_0: 20 GB, a mixture of experts, larger than the card. The
+    # click would have started Magnitude, been refused by it, and then failed in Ollama.
+    unreadable(monkeypatch, "PTQ1_0", "NVFP4")
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "nemochonk"}}
+    name = "Ternary-Bonsai-3.2-95B-A7B"
+    on_the_hub(monkeypatch, about, (f"{name}-PTQ1_0.gguf", 19), (f"{name}-NVFP4.gguf", 50))
+    info = gateway.hub_files("a/Ternary-Bonsai-3.2-95B-A7B-GGUF")
+    first, second = info["quants"]
+    assert not local_models.is_big(first["model"]) and first["fit"] == "unknown"
+    # This one it reads, though an older Ollama doesn't.
+    assert local_models.is_big(second["model"]) and second["fit"] == "good"
+    assert "unsupported" not in second and info["recommended"] == second["model"]
+    model_hub.clear_cache()
+
+
+def test_bigger_models_are_suggested_beside_the_rest(gateway, engine, roomy):
     picks = gateway.model_recommendations()["picks"]
     assert picks[0]["role"] == "best"
     big = [p for p in picks if p["role"] == "big"]
     assert big and all(p["model"].startswith("magnitude:hf:") for p in big)
+    assert all(p["fit"] == "good" and p["fit_note"] and p["why"] for p in picks)
+    # What the person gets and waits for.
+    assert all("Larger than your graphics card" in p["why"] for p in big)
     # Its own suggestions win once it has some, without the ones that fit the card anyway.
     engine.suggested = [
         {"id": "hf:a/b/small.gguf", "name": "Small", "size": 2 * GB, "desc": "", "speed": 90.0},
         {"id": "hf:a/b/large.gguf", "name": "Large", "size": 36 * GB, "desc": "", "speed": 12.0},
+        {"id": "hf:a/b/slow.gguf", "name": "Slow", "size": 60 * GB, "desc": "", "speed": 4.0},
         {"id": "hf:a/b/huge.gguf", "name": "Huge", "size": 240 * GB, "desc": "", "speed": 2.0},
     ]
     big = [p for p in gateway.model_recommendations()["picks"] if p["role"] == "big"]
     assert [(p["title"], p["speed"]) for p in big] == [("Large", 12.0)]
+
+
+def test_no_model_is_suggested_twice_or_when_it_is_here(gateway, engine, roomy):
+    # Qwen 4 led the list for Ollama, stood in it once more for Magnitude, and was installed.
+    def suggested():
+        answer = gateway.model_recommendations()
+        names = [model_hub.identity(p.get("title") or p["model"]) for p in answer["picks"]]
+        assert len(set(names)) == len(names)
+        assert len([p for p in answer["picks"] if p["role"] == "big"]) <= 2
+        return names, answer["best_installed"]
+
+    names, best = suggested()
+    assert ("qwen4", "35b") in names and best == ""
+    engine.shown = [row()]
+    names, best = suggested()
+    assert names and ("qwen4", "35b") not in names and best == BIG
+    engine.shown = [row("hf:a/Mistral-5-Nano-95B-A7B-GGUF/x-Q4_K_M.gguf")]
+    names, _ = suggested()
+    assert ("qwen4", "35b") in names and ("mistral5nano", "95b") not in names
+
+
+def test_a_slow_ollama_does_not_hold_up_the_suggestions(gateway, engine, monkeypatch):
+    asked = threading.Event()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: asked.wait(20) and [])
+    try:
+        started = time.monotonic()
+        assert gateway.model_recommendations()["picks"]
+        assert time.monotonic() - started < 5
+    finally:
+        asked.set()
 
 
 def test_a_small_computer_is_not_offered_what_it_cannot_run(engine):

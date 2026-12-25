@@ -11,6 +11,7 @@ import json
 import threading
 import time
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 
@@ -40,6 +41,14 @@ def _fresh_cache():
         ("gpt-oss-20b-MXFP4.gguf", "MXFP4"),
         ("Q4_K_M/big-model-Q4_K_M-00001-of-00003.gguf", "Q4_K_M"),
         ("ggml-model.gguf", ""),
+        ("Muse-Glimmer-1.5-30B-NVFP4.gguf", "NVFP4"),
+        ("Ternary-Bonsai-2.5-27B-Uncensored-PTQ1_0.gguf", "PTQ1_0"),
+        # What follows is the quantization of a part of it, not of the model.
+        ("Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf", "PQ2_0"),
+        ("maple-preview-TQ1_0-head-F16.gguf", "TQ1_0"),
+        ("DeepSeek-V4.1-Flash-GSQ-RCO-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf", "IQ2_XS"),
+        # Made from a file with 16 bits.
+        ("GLM-5.4-BF16.f16.gguf.Q6_K.gguf", "Q6_K"),
     ],
 )
 def test_quant_label_is_read_from_the_filename(filename, quant):
@@ -49,8 +58,11 @@ def test_quant_label_is_read_from_the_filename(filename, quant):
 # ----------------------------------------------------------- Hugging Face --
 
 
-def _tree(*entries):
-    return [{"type": "file", "path": p, "size": s} for p, s in entries]
+MB, GB = 10**6, 10**9
+
+
+def _tree(*entries, unit=1):
+    return [{"type": "file", "path": p, "size": int(s * unit)} for p, s in entries]
 
 
 def test_files_are_grouped_by_quant_with_an_ollama_tag_each(monkeypatch):
@@ -89,6 +101,7 @@ def test_draft_heads_are_not_quants_and_split_ones_are_recommended(monkeypatch):
         ("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 240),
         ("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_010),
         ("mmproj-BF16.gguf", 903),
+        unit=MB,
     )
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
 
@@ -117,6 +130,7 @@ def test_a_quant_name_hugging_face_refuses_is_pulled_by_its_filename(monkeypatch
         ("Muse-Glimmer-1.5-30B-FP16.gguf", 56_000),
         ("Muse-Glimmer-1.5-30B-Q8_0.gguf", 30_000),
         ("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", 15_000),
+        unit=MB,
     )
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
     repo = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
@@ -130,10 +144,11 @@ def test_a_quant_name_hugging_face_refuses_is_pulled_by_its_filename(monkeypatch
     assert all(model_hub.valid_model_name(m) for m in models.values())
 
 
-def _rows(monkeypatch, repo, *entries):
+def _rows(monkeypatch, repo, *entries, unit=1):
     """What the page lists for a repository with these files, by label."""
-    tree = _tree(*entries)
+    tree = _tree(*entries, unit=unit)
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+    monkeypatch.setattr(model_hub, "_file_head", lambda repo, path: b"")
     model_hub.clear_cache()
     info = model_hub.hf_files(repo)
     rows = {q["label"]: q for q in info["quants"]}
@@ -154,6 +169,7 @@ def test_two_files_with_one_quant_are_two_models_not_a_broken_one(monkeypatch):
         ("LFM2-350M-Q4_K_M-hip-optimized.gguf", 254),
         ("LFM2-350M-Q4_K_M.gguf", 229),
         ("LFM2-350M-Q8_0.gguf", 379),
+        unit=MB,
     )
     assert {label: q["model"] for label, q in rows.items()} == {
         "Q4_0": f"hf.co/{repo}:Q4_0",
@@ -162,7 +178,7 @@ def test_two_files_with_one_quant_are_two_models_not_a_broken_one(monkeypatch):
         "Q8_0": f"hf.co/{repo}:Q8_0",
     }
     assert all(q["downloadable"] and len(q["files"]) == 1 for q in rows.values())
-    assert rows["Q4_K_M"]["size"] == 229
+    assert rows["Q4_K_M"]["size"] == 229 * MB
     assert recommended == f"hf.co/{repo}:Q4_K_M"
 
     repo = "LiquidAI/LFM2.5-350M-GGUF"
@@ -172,6 +188,7 @@ def test_two_files_with_one_quant_are_two_models_not_a_broken_one(monkeypatch):
         ("LFM2.5-350M-Q4_0.gguf", 219),
         ("LFM2.5-350M-Q8_0.gguf", 379),
         ("LFM2.5-350M-QAD-Q4_0.gguf", 220),
+        unit=MB,
     )
     # The endpoint gives ":Q4_0" to the first file by name that ends that way.
     assert rows["Q4_0"]["model"] == f"hf.co/{repo}:Q4_0"
@@ -193,10 +210,11 @@ def test_a_model_kept_whole_and_in_parts_is_listed_once(monkeypatch):
         (f"{name}-q4_k_m.gguf", 4_700),
         (f"{name}-q5_0-00001-of-00002.gguf", 4_000),
         (f"{name}-q5_0-00002-of-00002.gguf", 1_300),
+        unit=MB,
     )
     assert list(rows) == ["Q2_K", "Q4_K_M", "Q5_0"]
     assert rows["Q4_K_M"]["files"] == [f"{name}-q4_k_m.gguf"]
-    assert rows["Q4_K_M"]["size"] == 4_700 and rows["Q4_K_M"]["split"] is False
+    assert rows["Q4_K_M"]["size"] == 4_700 * MB and rows["Q4_K_M"]["split"] is False
     # ":Q4_K_M" would be answered with the parts, which the endpoint refuses to serve.
     assert rows["Q4_K_M"]["model"] == f"hf.co/{repo}:{name}-q4_k_m.gguf"
     assert rows["Q5_0"]["split"] is True and rows["Q5_0"]["downloadable"] is True
@@ -215,6 +233,7 @@ def test_a_download_name_means_the_file_it_is_shown_for(monkeypatch):
         (f"{name}-F16.gguf", 6_430),
         (f"{name}-Q4_K_M.gguf", 2_020),
         (f"{name}-MTP-Q4_K_M.gguf", 2_100),
+        unit=MB,
     )
     assert rows["BF16"]["model"] == f"hf.co/{repo}:BF16"
     assert rows["F16"]["model"] == f"hf.co/{repo}:{name}-F16.gguf"
@@ -247,9 +266,6 @@ def test_several_models_in_one_repository_are_told_apart(monkeypatch):
     )
     assert list(rows) == ["earth-Q4_K_M", "fire-Q4_K_M", "fire-Q8_0"]
     assert rows["fire-Q4_K_M"]["files"] == ["tiny-aya-fire-Q4_K_M.gguf"]
-
-
-GB = 10**9
 
 
 @pytest.mark.parametrize(
@@ -338,6 +354,10 @@ GB = 10**9
             },
             ["chat-v2-imatrix", "BF16"],
         ),
+        # What a quantizer worked from, uploaded before the files that were made with it
+        # (mradermacher/Voidspark-26B-A4B-i1-GGUF).
+        ({"Voidspark-26B-A4B.imatrix.gguf": 0.02}, []),
+        ({"imatrix.gguf": 0.02, "Holo-3.1-35B-A3B-Q4_K_M.gguf": 22}, ["Q4_K_M"]),
         # A kind of helper that no list knows yet is still named after its model and tiny beside
         # it (unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF). A distilled model isn't one.
         (
@@ -388,6 +408,7 @@ def test_a_model_in_a_folder_is_offered_like_any_other(monkeypatch):
         ("v1/gguf/model-Q4_0.gguf", 1),
         ("v2/gguf/model-Q4_0.gguf", 2),
         ("refused/Yi-1.5-34B-UD-Q8_K_L.gguf", 34),
+        unit=GB,
     )
     names = {label: (q["model"].partition(":")[2], q["direct"]) for label, q in rows.items()}
     assert names == {
@@ -423,6 +444,33 @@ def test_what_ollama_cannot_fetch_by_itself_cagentic_does(monkeypatch):
     assert parts("Q4_0") is None  # Hugging Face hands out the first one
 
 
+def test_a_pasted_address_of_a_file_downloads_that_file(monkeypatch):
+    # "….gguf" is a tag for Hugging Face only where the file isn't in a folder and is a whole
+    # model. For any other the address failed with "not a valid quantization scheme".
+    tree = _tree(
+        ("Tiny-7B-Q4_K_M.gguf", 4),
+        ("UD-Q8_0/Tiny-7B-UD-Q8_0-00001-of-00002.gguf", 5),
+        ("UD-Q8_0/Tiny-7B-UD-Q8_0-00002-of-00002.gguf", 3),
+        ("more/Tiny 7B (long)-Q6_K.gguf", 6),
+        ("en/Same-7B-Q5_K_M.gguf", 5),
+        ("fr/Same-7B-Q5_K_M.gguf", 5.1),
+        unit=GB,
+    )
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+
+    def parts(path):
+        name = model_hub.clean_model_name(f"https://huggingface.co/a/b/blob/main/{quote(path)}")
+        assert model_hub.valid_model_name(name)
+        found = model_hub.split_files(name)
+        return found and [part["path"] for part in found["parts"]]
+
+    whole, first, second, odd, *same = (f["path"] for f in tree)
+    assert parts(whole) is None  # Ollama can
+    assert parts(first) == parts(second) == [first, second]
+    assert parts(odd) == [odd]
+    assert parts(same[0]) is None  # which of the two, the name doesn't say
+
+
 def test_no_download_name_is_longer_than_ollama_takes(monkeypatch):
     # Ollama refuses a tag of more than 80 characters as an "invalid model name".
     long = "Qwen3.8-27B-" + "Heretic-Uncensored-" * 4
@@ -432,6 +480,7 @@ def test_no_download_name_is_longer_than_ollama_takes(monkeypatch):
         (f"{long}NEO-MAX-Q4_K_M.gguf", 17),
         (f"{long}LOW-MAX-Q4_K_M.gguf", 16),
         (f"{long}LOW-MAX-Q5_K_P.gguf", 19),
+        unit=GB,
     )
     tags = {label: q["model"].partition(":")[2] for label, q in rows.items()}
     assert tags == {
@@ -542,6 +591,39 @@ def test_only_a_set_with_a_missing_part_cannot_be_downloaded(monkeypatch):
     assert recommended == rows["v2-Q4_K_M"]["model"]
 
 
+def test_files_in_a_format_nobody_reads_any_more_are_left_out(monkeypatch):
+    # bartowski made these three for years, and llama.cpp dropped them in 2024: it makes them
+    # from Q4_0 now, while it loads. They had a green "Runs well", and after the download came
+    # 'unsupported tensor "blk.0.attn_k.weight" size overflows'.
+    repo = "bartowski/SmolLM2-135M-Instruct-GGUF"
+    old = [(f"SmolLM2-135M-Instruct-Q4_0_{n}.gguf", 91_000_000) for n in ("4_4", "4_8", "8_8")]
+    rows, _ = _rows(monkeypatch, repo, ("SmolLM2-135M-Instruct-Q4_0.gguf", 91_000_000), *old)
+    assert list(rows) == ["Q4_0"]
+    # Where there is nothing else, they are shown, and `Gateway.hub_files` says why not.
+    rows, _ = _rows(monkeypatch, repo, *old)
+    assert sorted(rows) == ["Q4_0_4_4", "Q4_0_4_8", "Q4_0_8_8"]
+
+
+def test_a_file_far_too_small_for_its_name_is_not_that_model(monkeypatch):
+    # Steering vectors, a "refusal direction" and pieces for an engine of its own, each offered
+    # as a 35B model that "Runs well" (all three are real repositories of Dec 2026).
+    repo = "Cudecnik/Qwen4-35B-A3B-steering-matrix"
+    assert _rows(monkeypatch, repo, ("vectors/lang/ar/greedy.raw.gguf", 0.3 * MB))[0] == {}
+    rows, _ = _rows(
+        monkeypatch,
+        "EldanRing/Winnow-12B",
+        ("gguf/Winnow-12B-Q8_0.gguf", 12_700 * MB),
+        ("gguf/Gemma-4-12B-IT-Assistant-BF16.gguf", 861 * MB),
+        ("gguf/Qwen3-0.6B-Q4_K_M.gguf", 397 * MB),  # small, and says so
+    )
+    assert sorted(m["files"][0] for m in rows.values()) == [
+        "gguf/Qwen3-0.6B-Q4_K_M.gguf",
+        "gguf/Winnow-12B-Q8_0.gguf",
+    ]
+    # Packed as tightly as models get.
+    assert _rows(monkeypatch, "a/b", ("Bonsai-27B-Q1_0.gguf", 3_800 * MB))[0]
+
+
 @pytest.mark.parametrize("repo", ["", "nouser", "a/b/c", "../etc", "a/..", "a/b c", "a/b?x=1"])
 def test_invalid_repo_ids_never_reach_the_network(monkeypatch, repo):
     def boom(*_a, **_k):
@@ -591,8 +673,80 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
             "architecture": "",
             "context_length": 32768,
             "vision": True,
+            "cannot_chat": "",
         }
     ]
+
+
+def _found(repo, *files, purpose="", tags=(), context=0, **gguf):
+    """A search result as Hugging Face sends it."""
+    return {
+        "id": repo,
+        "pipeline_tag": purpose or None,
+        "tags": ["gguf", *tags],
+        "gguf": {**gguf, "context_length": context},
+        "siblings": [{"rfilename": name} for name in ("README.md", *files)],
+    }
+
+
+CHATS = [
+    _found("a/Qwen3-8B-GGUF", "q-Q4_K_M.gguf", purpose="text-generation", context=9),
+    # Models that read images, listen or translate answer in words all the same.
+    _found("a/gemma-4-GGUF", "g-Q4_K_M.gguf", "mmproj-F16.gguf", purpose="any-to-any", context=9),
+    _found("a/Hy-MT3-GGUF", "h-Q4_K_M.gguf", purpose="translation", context=9),
+    # Nobody said what it is for, and the file Hugging Face looked at goes with the model.
+    _found("a/Total-9B-GGUF", "t-Q4_K_M.gguf", context=9, architecture="qwen35"),
+    _found("a/Coder-MTP-GGUF", "mmproj.gguf", "c-Q4_K_M.gguf", architecture="clip"),
+    _found("a/X-GGUF", "lora/x.gguf", "x-Q4_K_M.gguf", purpose="text-generation", tags=["lora"]),
+    _found("a/L3-8B-Stheno-GGUF", "L3-8B-Stheno-Q4_K_M.gguf"),
+    _found("a/Voice-Actor-12B-GGUF", "v-Q4_K_M.gguf", tags=["conversational"], context=9),
+    _found("a/genesis", "g-00001-of-00002.gguf", purpose="text-generation", architecture="qwen35"),
+]
+CANNOT_CHAT = [
+    (_found("a/neutts-mini-1", "n-Q4_0.gguf", purpose="text-to-speech"), "speech"),
+    (_found("a/Orpheus-GGUF", "o-Q4_0.gguf", purpose="text-to-speech", context=9), "speech"),
+    (_found("a/whisper-GGUF", "w-Q8_0.gguf", purpose="automatic-speech-recognition"), "speech"),
+    (_found("a/Qwen3-TTS-GGUF", "t-Q8_0.gguf", architecture="qwen3tts", context=9), "speech"),
+    (_found("a/Z3", "z.gguf", purpose="any-to-any", tags=["text-to-speech"], context=9), "speech"),
+    (_found("a/YuE2-GGUF", "y-Q8_0.gguf", architecture="mert2", tags=["music"]), "sound"),
+    (_found("a/Qwen-Image-GGUF", "i-Q4_K_M.gguf", purpose="text-to-image"), "pictures"),
+    (_found("a/MiniMax-H3-GGUF", "h-Q4_K_M.gguf", purpose="image-text-to-video"), "pictures"),
+    (_found("a/FLUX.1-schnell-gguf", "flux1-q4_0.gguf", tags=["stable-diffusion.cpp"]), "pictures"),
+    (_found("a/Wan2.2-I2V-GGUF", "wan-Q4_K_M.gguf", architecture="wan"), "pictures"),
+    (_found("a/Kimodo", "k-Q4_K.gguf", architecture="llm2vec", total=7 * GB), "Nothing here says"),
+    (_found("a/Embed-GGUF", "e-Q8_0.gguf", purpose="feature-extraction", context=9), "text"),
+    (_found("a/bge-GGUF", "b-Q8_0.gguf", architecture="bert", context=9), "text"),
+    (_found("a/Qwen3-Embedding-GGUF", "e-Q8_0.gguf", architecture="qwen3", context=9), "text"),
+    (_found("a/Rank-GGUF", "r-Q8_0.gguf", architecture="qwen3", context=9, pooling_type=4), "text"),
+    # A purpose of chatting, taken over from the model that these go with.
+    (_found("a/Fix-LoRA", "fix.gguf", purpose="text-generation", architecture="qwen4exp"), "part"),
+    (_found("a/X-DFlash-GGUF", "dflash-x-Q8_0.gguf", purpose="text-generation", context=9), "part"),
+    (_found("a/X-GGUF", "mmproj-F16.gguf", purpose="image-text-to-text"), "part"),
+    (_found("a/X-i1-GGUF", "X.imatrix.gguf"), "part"),
+    (
+        _found("a/steer", "a.raw.gguf", purpose="text-generation", architecture="controlvector"),
+        "part",
+    ),
+    (_found("a/X-loom", purpose="text-generation"), "no GGUF"),
+]
+
+
+def test_only_models_to_chat_with_are_found(monkeypatch):
+    # Trending showed speech, pictures and a 1M "LoRA" among the models, with nothing to tell
+    # them apart. They download fine, and then can't answer.
+    everything = [*CHATS, *(repo for repo, _ in CANNOT_CHAT)]
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: everything)
+    found = model_hub.search_hf("")
+    assert [r["id"] for r in found] == [repo["id"] for repo in CHATS]
+    assert not any(r["cannot_chat"] for r in found)
+
+
+@pytest.mark.parametrize(("repo", "why"), CANNOT_CHAT)
+def test_a_model_that_cannot_chat_is_found_by_its_full_name_and_says_so(monkeypatch, repo, why):
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [repo])
+    (found,) = model_hub.search_hf(repo["id"].upper())
+    assert why in found["cannot_chat"]
+    assert model_hub.search_hf(repo["id"].partition("/")[2]) == []
 
 
 def test_search_results_are_cached_briefly(monkeypatch):
@@ -608,12 +762,231 @@ def test_search_results_are_cached_briefly(monkeypatch):
     assert count["n"] == 1
 
 
+# The page reads what is pasted by the same rules: `PASTED` in e2e/test_models_dialog.py.
+TINY = "acme/Tiny-GGUF"
+FOLDER = "UD-Q8_0/Tiny-UD-Q8_0-00001-of-00002.gguf"
+PASTED: dict[str, dict] = {
+    # A Hugging Face page, as it is copied from a browser, a chat or a post.
+    "https://huggingface.co/acme/Tiny-GGUF": {"hub": TINY, "file": ""},
+    "https://huggingface.co/acme/Tiny-GGUF/tree/main": {"hub": TINY, "file": ""},
+    "HTTPS://www.HuggingFace.co/acme/Tiny-GGUF/?library=ollama": {"hub": TINY, "file": ""},
+    "<https://hf.co/acme/Tiny-GGUF>,": {"hub": TINY, "file": ""},
+    "Try https://huggingface.co/acme/Tiny-GGUF.": {"hub": TINY, "file": ""},
+    "[Tiny, 4 bits](https://huggingface.co/acme/Tiny-GGUF)": {"hub": TINY, "file": ""},
+    "huggingface.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "hf://acme/Tiny-GGUF/Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
+    "https://huggingface.co/acme/Tiny-GGUF/resolve/main/Tiny-Q8_0.gguf?download=true": {
+        "hub": TINY,
+        "file": "Tiny-Q8_0.gguf",
+    },
+    f"https://huggingface.co/acme/Tiny-GGUF/blob/main/{FOLDER}": {"hub": TINY, "file": FOLDER},
+    "https://huggingface.co/acme/Tiny-GGUF?show_file_info=Tiny-Q8_0.gguf": {
+        "hub": TINY,
+        "file": "Tiny-Q8_0.gguf",
+    },
+    f"huggingface.co/acme/Tiny-GGUF?show_file_info={FOLDER.replace('/', '%2F')}": {
+        "hub": TINY,
+        "file": FOLDER,
+    },
+    # The commands its pages offer to copy, with or without the prompt in front.
+    "ollama run hf.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "$ docker model run hf.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "llama-server -hf acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "llama-cli --hf-repo acme/Tiny --hf-file Tiny-Q8_0.gguf -c 2048": {
+        "hub": "acme/Tiny",
+        "file": "Tiny-Q8_0.gguf",
+    },
+    "hf download acme/Tiny-GGUF Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
+    'hf download acme/Tiny --include "*Q4_K_M*.gguf"': {"hub": "acme/Tiny", "file": ""},
+    "lms get acme/Tiny-GGUF": {"hub": TINY, "file": ""},
+    "acme/Tiny-GGUF": {"hub": TINY, "file": ""},
+    # Addresses there that aren't a model's.
+    "https://huggingface.co": {"words": ""},
+    "https://huggingface.co/unsloth": {"words": "unsloth"},
+    "https://huggingface.co/models?library=gguf&search=qwen3": {"words": "qwen3"},
+    "https://huggingface.co/datasets/acme/chats": {"words": ""},
+    # Ollama's library.
+    "ollama run qwen3:8b": {"name": "qwen3:8b"},
+    "  C:\\Users\\me> ollama.exe  run  qwen3:8b --verbose": {"name": "qwen3:8b"},
+    "C:\\Users\\me>ollama run qwen3:8b": {"name": "qwen3:8b"},
+    "`$ ollama pull --insecure qwen3:8b`": {"name": "qwen3:8b"},
+    'ollama run --keepalive 5m qwen3:8b "Why is the sky blue?"': {"name": "qwen3:8b"},
+    "ollama launch claude --model qwen4:35b-a3b": {"name": "qwen4:35b-a3b"},
+    "ollama launch claude": {"words": ""},
+    "https://ollama.com/library/qwen3": {"name": "qwen3"},
+    "https://ollama.com/library/qwen3/tags": {"name": "qwen3"},
+    "https://ollama.com/library/qwen3%3A8b": {"name": "qwen3:8b"},
+    "https://ollama.com/library/qwen3:8b/blobs/a3de86cd1c13": {"name": "qwen3:8b"},
+    "https://registry.ollama.ai/library/qwen3:8b": {"name": "qwen3:8b"},
+    "library/qwen3:8b": {"name": "qwen3:8b"},
+    "ollama.com/someone/tuned-qwen:8b": {"name": "someone/tuned-qwen:8b"},
+    "https://ollama.com/search?q=gemma": {"words": "gemma"},
+    "https://ollama.com/search?c=vision&q=gemma%204": {"words": "gemma 4"},
+    "https://ollama.com/library?sort=newest": {"words": ""},
+    "https://ollama.com/download": {"words": ""},
+    # Any other page. Without its scheme it could be a registry of somebody's own.
+    "https://github.com/ggml-org/llama.cpp": {"words": ""},
+    "registry.example.com/team/model:8b": {"name": "registry.example.com/team/model:8b"},
+    # Names and words.
+    "“qwen3:8b”": {"name": "qwen3:8b"},
+    "someone/tuned-qwen:8b": {"name": "someone/tuned-qwen:8b"},
+    "../../etc": {"name": "../../etc"},
+    "magnitude:hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf": {
+        "name": "magnitude:hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf"
+    },
+    "gpt oss": {"words": "gpt oss"},
+    # Typed on a Chinese keyboard, and with the dashes and gaps that web pages and phones make.
+    "ｑｗｅｎ３：８ｂ": {"name": "qwen3:8b"},
+    "qwen3.5\u201135b\u200b": {"name": "qwen3.5-35b"},
+    "": {"words": ""},
+}
+
+
+@pytest.mark.parametrize("text", PASTED)
+def test_what_a_pasted_text_names(text):
+    assert model_hub.read_pasted(text) == PASTED[text]
+
+
+@pytest.mark.parametrize(
+    "pasted, name",
+    [
+        (
+            f"https://huggingface.co/acme/Tiny-GGUF/blob/main/{FOLDER}",
+            "Tiny-UD-Q8_0-00001-of-00002.gguf",
+        ),
+        ("hf download acme/Tiny-GGUF Tiny-Q8_0.gguf", "Tiny-Q8_0.gguf"),
+        ("https://huggingface.co/acme/Tiny-GGUF:Q4_K_M", "Q4_K_M"),
+        # Ollama takes no tag of more than 80 characters. Hugging Face goes by the end of it.
+        (
+            f"hf.co/acme/Tiny-GGUF/blob/main/Tiny-{'Heretic-Uncensored-' * 5}NEO-Q4_K_M.gguf",
+            f"Uncensored-{'Heretic-Uncensored-' * 3}NEO-Q4_K_M",
+        ),
+    ],
+)
+def test_a_pasted_file_is_the_tag_to_download_it_by(pasted, name):
+    assert model_hub.clean_model_name(pasted) == f"hf.co/acme/Tiny-GGUF:{name}"
+
+
+@pytest.mark.parametrize(
+    "text, name",
+    [
+        # What no model is called: these were sent to Ollama, which looked for a model "unsloth".
+        ("https://huggingface.co/unsloth", ""),
+        ("https://huggingface.co/models?search=qwen3", ""),
+        ("https://hf.co/datasets/acme/chats", ""),
+        ("https://ollama.com/search?q=gemma", ""),
+        ("https://ollama.com/download", ""),
+        # Words are looked for among the installed models (`model_choice.find`).
+        ("gpt oss", "gpt oss"),
+        ("“qwen4 uncensored”", "qwen4 uncensored"),
+        # Ollama keeps a model under the host it was pulled from.
+        ("huggingface.co/acme/Tiny-GGUF:Q4_K_M", "huggingface.co/acme/Tiny-GGUF:Q4_K_M"),
+    ],
+)
+def test_only_a_name_is_taken_for_a_model(text, name):
+    assert model_hub.clean_model_name(text) == name
+
+
 def test_library_search_matches_name_and_description():
     names = [m["name"] for m in model_hub.search_library("embedding")]
     assert "nomic-embed-text" in names
     assert all(
         m["url"].startswith("https://ollama.com/library/") for m in model_hub.search_library("")
     )
+
+
+@pytest.mark.parametrize(
+    "typed, first",
+    [
+        # As people remember a name. Each of these found nothing, or only a description.
+        ("gpt oss", "gpt-oss"),
+        ("GPT-OSS 20B", "gpt-oss"),
+        ("deepseek r1", "deepseek-r1"),
+        ("Deep Seek R1", "deepseek-r1"),
+        ("r1", "deepseek-r1"),
+        ("mistral nemo", "mistral-nemo"),
+        ("phi 4", "phi4"),
+        ("phi-4", "phi4"),
+        ("llama 3.1", "llama3.1"),
+        ("llama 3.1 8b", "llama3.1"),
+        ("Llama-3.1-8B-Instruct", "llama3.1"),
+        ("qwen 2.5 coder", "qwen2.5-coder"),
+        ("glm 4.7", "glm-4.7-flash"),
+        ("qwen 3 vl 8b", "qwen3-vl"),
+        ("chat gpt", "gpt-oss"),
+        # The name that was typed, before longer ones that begin with it.
+        ("qwen 3", "qwen3"),
+        ("qwen3", "qwen3"),
+        ("qwen 4", "qwen4"),
+        ("Gemma 4", "gemma4"),
+        ("mistral", "mistral"),
+        # With a size, first the families that come in it.
+        ("llama 3b", "llama3.2"),
+        ("qwen 9b", "qwen3.5"),
+        ("671b", "deepseek-r1"),
+        # What people paste.
+        ("ollama run qwen3:8b", "qwen3"),
+        ("https://ollama.com/library/qwen3", "qwen3"),
+        ("https://ollama.com/library/llama3.1:8b-instruct-q4_K_M", "llama3.1"),
+        ("https://ollama.com/search?q=gpt%20oss", "gpt-oss"),
+        ("https://huggingface.co/unsloth/gemma-4-12B-it-GGUF", "gemma4"),
+        # A slip of the finger, or a version that isn't there.
+        ("lama 3.2", "llama3.2"),
+        ("deepsek r1", "deepseek-r1"),
+        ("qwem3", "qwen3"),
+        ("gemma 2", "gemma4"),
+    ],
+)
+def test_the_library_is_searched_the_way_people_remember_a_name(typed, first):
+    assert [m["name"] for m in model_hub.search_library(typed)][:1] == [first]
+
+
+def test_a_library_search_puts_names_before_descriptions():
+    def names(typed):
+        return [m["name"] for m in model_hub.search_library(typed)]
+
+    # "Mistral" is in the description of four more, and the first three were not called that.
+    found = names("mistral")
+    assert found[:3] == ["mistral", "mistral-5-nano", "mistral-nemo"]
+    assert {"ministral-3", "devstral-small-2"} <= set(found[3:])
+    assert names("google")[0] == "gemma4"
+    assert "llama3.2" in names("meta")
+    # One word, however it ends.
+    assert set(names("code")) == set(names("coding")) == set(names("coder"))
+    assert names("coder")[:2] == ["qwen3-coder", "qwen2.5-coder"]
+    assert "qwen3-vl" in names("qwen vision")
+    assert names("a model nobody ever made") == names("пример") == []
+
+
+def test_the_library_says_how_big_every_download_is():
+    # Nobody could tell what "qwen3:32b · Download" would cost them: the size was nowhere.
+    families = {m["name"]: m for m in model_hub.search_library("")}
+    for family in families.values():
+        # A family that comes in one size has no size in its name, and "" stands for it.
+        assert list(family["about"]) == (family["sizes"] or [""])
+        assert list(family["about"]) == list(family["fits"]) == list(family["fit_notes"])
+        sizes = list(family["about"].values())
+        assert all(isinstance(n, int) and 100e6 < n < 1e12 for n in sizes)
+    # What ollama.com shows for them. All of these were a guess of 0.65 bytes for a parameter,
+    # which made 7.2 GB of Gemma "about 1.3 GB".
+    assert families["qwen3"]["about"]["32b"] == 20_000_000_000
+    assert families["gemma4"]["about"]["e2b"] == 7_200_000_000
+    assert families["glm-ocr"]["about"] == {"": 2_200_000_000}
+
+
+def test_the_library_knows_the_models_of_today():
+    # Qwen 4 is what the owner of this app runs, and it wasn't in the list (Dec 2026).
+    have = {f"{m['name']}:{s}" for m in model_hub.search_library("") for s in m["about"]}
+    assert {"qwen4:35b-a3b", "muse-glimmer-1.5:30b", "inkling-2-mini:26b-a5b"} <= have
+    assert {"qwen3.8:27b", "ornith-1.5:9b", "mistral-5-nano:95b-a7b", "lfm2.5:8b"} <= have
+
+
+def test_a_model_that_cannot_chat_is_listed_only_for_who_asks():
+    everything = [m["name"] for m in model_hub.search_library("")]
+    assert not any("embed" in name for name in everything) and "bge-m3" not in everything
+    for asked in ("nomic-embed-text", "bge", "embedding"):
+        found = model_hub.search_library(asked)
+        assert found and all(m["caps"] == ["embedding"] for m in found)
 
 
 # ------------------------------------------------------------- downloads --

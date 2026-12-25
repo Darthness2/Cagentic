@@ -17,7 +17,7 @@ A model is told apart by its spec alone: `magnitude:<id>` is Magnitude's, anythi
 The trades made here:
 
   * **Ollama is the default and Magnitude the exception.** It gets a model only when the model is a
-    mixture of experts that doesn't run well in Ollama. While Magnitude isn't installed it gets
+    mixture of experts that doesn't fit the graphics card. While Magnitude isn't installed it gets
     only those Ollama can't run at all, so nobody is asked to install a second program for
     something that already worked.
   * **Installing it is part of the first download that needs it**, after a yes on the page
@@ -35,7 +35,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from . import hardware, magnitude, model_hub, pull_progress, pull_records
+from . import hardware, magnitude, model_hub, ollama_support, pull_progress, pull_records
 from .magnitude_client import PREFIX, MagnitudeClient
 from .model_memory import seconds_left
 from .ollama_client import OllamaClient, model_key
@@ -64,25 +64,29 @@ def hub_parts(model: str) -> tuple[str, str]:
 # ------------------------------------------------------------- which engine ----
 
 
-def _at_once(hw: hardware.Hardware) -> float:
-    """The largest file that fits in the graphics card and system memory together."""
-    if hw.unified or hw.ram <= 0:
-        return hw.ram * 0.75
-    return hw.ram * 0.75 + hw.vram
-
-
 def engine_for(
-    architecture: str, name: str, size: int, hw: hardware.Hardware, *, installed: bool
+    architecture: str, name: str, size: int, hw: hardware.Hardware, *, installed: bool, **about: Any
 ) -> str:
-    """ "magnitude" or "ollama" for one Hugging Face file."""
-    fit = hardware.fit(hw, size)
-    if fit in ("good", "unknown") or not magnitude.suits(architecture, name):
+    """ "magnitude" or "ollama" for one Hugging Face file; *about* is for `hardware.verdict`."""
+    model = {"name": name, "architecture": architecture, **about}
+    if not magnitude.suits(architecture, name) or hardware.in_graphics_memory(hw, size, **model):
         return "ollama"
-    return "magnitude" if installed or fit == "no" else "ollama"
+    fit = hardware.fit(hw, size, **model)
+    return "magnitude" if fit == "no" or installed and fit != "unknown" else "ollama"
+
+
+# Of the formats that some version of Ollama can't open, those that Magnitude can (0.3.51 names
+# them). The usual ones, which every engine reads, are "".
+_READS = frozenset({"", "TQ1_0", "TQ2_0", "NVFP4", "FP8"})
 
 
 def route_quants(
-    info: dict, architecture: str, hw: hardware.Hardware, have: set[str], refused: set[str]
+    info: dict,
+    architecture: str,
+    hw: hardware.Hardware,
+    have: set[str],
+    refused: set[str],
+    **about: Any,
 ) -> dict:
     """`model_hub.hf_files` output where the files Magnitude should run carry its spec.
 
@@ -102,72 +106,85 @@ def route_quants(
             and q.get("downloadable", True)
             # Magnitude looks for the other parts by the first one's name.
             and not q.get("shared")
-            and engine_for(architecture, info["repo"], q["size"], hw, installed=installed)
+            and ollama_support.format_of(q["model"]) in _READS
+            and engine_for(architecture, info["repo"], q["size"], hw, installed=installed, **about)
             == "magnitude"
         ):
             swapped[q["model"]] = spec
-            q = {**q, "model": spec, "fit": "big" if q["size"] <= _at_once(hw) else "maybe"}
+            q = {**q, "model": spec}
         quants.append(q)
     recommended = info.get("recommended") or ""
     return {**info, "quants": quants, "recommended": swapped.get(recommended, recommended)}
 
 
-# Shown until Magnitude has measured this computer and has something of its own to suggest. Its own catalog
-# names all of them, and the sizes are Hugging Face's (Dec 2026). Largest last.
+# Shown until Magnitude has measured this computer and has something of its own to suggest. Its own
+# catalog names all of them, and the sizes are Hugging Face's (Dec 2026). The most capable first.
 _BIG: tuple[dict[str, Any], ...] = (
+    {
+        "id": "hf:unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/"
+        "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+        "name": "Mistral 5 Nano 95B",
+        "size": 53_382_844_864,
+        "desc": "Mistral's 95B model. Only 7B of it works at a time.",
+    },
     {
         "id": "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/"
         "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
         "name": "Nemotron 3.5 Bolt 74B",
-        "size": int(20.5 * _GB),
-        "desc": "NVIDIA's 74B model, packed small. Only 9B of it works at a time.",
+        "size": 22_018_326_528,
+        "desc": "NVIDIA's 74B model, trained to be packed this small. Only 9B of it works at a time.",
     },
     {
         "id": "hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
         "name": "Qwen4 35B A3B",
-        "size": int(32.8 * _GB),
+        "size": 35_184_587_040,
         "desc": "Quick for its size, because only 3B of it works at a time.",
-    },
-    {
-        "id": "hf:unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF/UD-Q2_K_XL/"
-        "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-UD-Q2_K_XL-00001-of-00003.gguf",
-        "name": "Nemotron 3.5 Super 120B",
-        "size": int(53.8 * _GB),
-        "desc": "A very large model for a home computer. Slower, and it needs a lot of memory.",
     },
 )
 
 
-def big_picks(hw: hardware.Hardware, limit: int = 2) -> list[dict]:
-    """Models larger than what runs well in Ollama here, for the same page as its picks."""
-    if hw.ram <= 0:
-        return []
+def big_picks(
+    hw: hardware.Hardware,
+    limit: int = 2,
+    context: int = hardware.DEFAULT_CONTEXT,
+    known: Iterable[str] = (),
+) -> list[dict]:
+    """Models larger than the graphics card that run well here all the same, beside Ollama's picks.
 
-    def suitable(rows: Iterable[dict]) -> list[dict]:
-        # What fits the card is left out, as Ollama's own picks cover that, and so is what only
-        # runs off the SSD: Magnitude's one idea for a 64 GB computer was a 240 GB download.
-        return [
-            m
-            for m in rows
-            if hardware.fit(hw, m["size"]) in ("slow", "no") and m["size"] <= _at_once(hw)
-        ]
-
-    rows = suitable(magnitude.engine.picks()) or suitable(_BIG)
-    return [
-        {
-            "model": PREFIX + m["id"],
-            "title": m["name"],
-            "family": "",
-            "role": "big",
-            "why": "",
-            "desc": m["desc"],
-            "caps": ["tools"] if m.get("tools", True) else [],
-            "size": m["size"],
-            "speed": m.get("speed"),
-            "fit": "big",
-        }
-        for m in rows[:limit]
-    ]
+    *known* are names of models that are here or suggested already.
+    """
+    seen = {model_hub.identity(name) for name in known}
+    picks: list[dict] = []
+    for rows in (magnitude.engine.picks(), _BIG):
+        for m in rows:
+            # Magnitude suggests nothing but mixtures of experts, whatever they are called.
+            model: dict[str, Any] = {"name": m["name"], "architecture": "moe", "context": context}
+            verdict = hardware.verdict(hw, m["size"], **model)
+            # What fits the card is left out, as Ollama's own picks cover that, and so is what only
+            # runs off the SSD: Magnitude's one idea for a 64 GB computer was a 240 GB download.
+            if verdict["fit"] != "good" or hardware.in_graphics_memory(hw, m["size"], **model):
+                continue
+            names = {model_hub.identity(m["name"]), model_hub.identity(PREFIX + m["id"])}
+            if names & seen:
+                continue
+            seen |= names
+            picks.append(
+                {
+                    "model": PREFIX + m["id"],
+                    "title": m["name"],
+                    "family": "",
+                    "role": "big",
+                    "why": hardware.patience(hw),
+                    "desc": m["desc"],
+                    "caps": ["tools"] if m.get("tools", True) else [],
+                    "size": m["size"],
+                    "speed": m.get("speed"),
+                    **verdict,
+                }
+            )
+        if picks:
+            break
+    return picks[:limit]
 
 
 # --------------------------------------------------------------- the list ----

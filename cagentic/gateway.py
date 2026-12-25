@@ -2490,45 +2490,94 @@ class Gateway:
             return magnitude.executable() is None or magnitude.alive(magnitude.base_url())
         return provider == "ollama" and ollama_answered
 
+    def _computer(self) -> tuple[hardware.Hardware, int]:
+        """What `hardware.verdict` needs to know: the computer that runs the models, and how many
+        tokens of context they are loaded with."""
+        from .desktop import _is_local_host
+
+        context = int(tuning.read(self.config, "num_ctx") or hardware.DEFAULT_CONTEXT)
+        # With Ollama on another computer, this one's memory says nothing about what fits.
+        if not _is_local_host(str(_build_client(self.config, "ollama").host)):
+            return hardware.Hardware(elsewhere=True), context
+        return hardware.detect(), context
+
     def model_recommendations(self) -> dict:
         """This machine and the library models picked for it, for the browser's first tab."""
-        hw = hardware.detect()
-        picks = [*model_hub.recommend(hw), *local_models.big_picks(hw)]
-        return {"hardware": hardware.describe(hw), "picks": picks}
+        hw, context = self._computer()
+        here = self._models_here()
+        found = model_hub.recommend(hw, context, here)
+        picks = [p for p in found if not p["have"]]
+        # The bigger ones of both engines are two at most, and none that is on the page already.
+        limit = 2 - sum(p["role"] == "big" for p in picks)
+        known = [str(m["name"]) for m in (*here, *({"name": p["model"]} for p in found))]
+        picks += local_models.big_picks(hw, limit, context, known)
+        return {
+            "hardware": hardware.describe(hw, context),
+            "picks": picks,
+            # The best one for this computer, when it needs no suggesting any more.
+            "best_installed": next((p["have"] for p in found if p["role"] == "best"), ""),
+        }
+
+    def _models_here(self) -> list[dict]:
+        """The installed models of both engines, as far as they say so at once.
+
+        For a page that only marks what is here: it isn't worth waiting for an engine that is slow.
+        """
+        found: list[dict] = []
+
+        def ask() -> None:
+            here = _on_this_computer(self.config, hurry=True)
+            found.extend([*here.ollama, *here.magnitude])
+
+        asking = threading.Thread(target=ask, name="cagentic-models-here", daemon=True)
+        asking.start()
+        asking.join(1.5)
+        return list(found)
 
     def hub_search(self, query: str, sort: str) -> dict:
         try:
-            # Twice the rows that are shown: re-uploads of one model fold into a single entry,
-            # and a page of thirty must not shrink to a handful because of it.
-            found = model_hub.search_hf(query, sort, limit=60)
+            # Three times the rows that are shown: what can't chat is left out and re-uploads of
+            # one model fold into a single entry, and a page of thirty must not shrink to a handful.
+            found = model_hub.search_hf(query, sort, limit=100)
             return {"results": model_hub.group_repos(found)[:30]}
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}
 
     def hub_files(self, repo: str) -> dict:
         try:
-            hw = hardware.detect()
-            architecture = model_hub.architecture(repo)
+            hw, context = self._computer()
+            info = model_hub.repository(repo)
+            architecture = info["architecture"]
+            about = {"context": context, "longest": info["context_length"]}
             info = local_models.route_quants(
-                model_hub.fit_quants(model_hub.hf_files(repo), hw),
+                model_hub.fit_quants(info, hw, architecture=architecture, **about),
                 architecture,
                 hw,
                 {m["name"] for m in self.installed_models()["models"]},
                 self.big_pulls.refused,
+                **about,
             )
+            if info["cannot_chat"]:
+                return {**info, "unsupported": info["cannot_chat"], "recommended": ""}
             # What Ollama can't run says nothing about the files Magnitude would.
-            ours = [q for q in info["quants"] if not local_models.is_big(q["model"])]
-            return {**info, "unsupported": self._unsupported(architecture) if ours else ""}
+            ours = {q["model"] for q in info["quants"] if not local_models.is_big(q["model"])}
+            client = _build_client(self.config, "ollama")
+            info = model_hub.mark_unreadable(
+                info,
+                lambda model: ollama_support.unreadable(client, model) if model in ours else "",
+            )
+            problems = [q.get("unsupported") or "" for q in info["quants"]]
+            return {
+                **info,
+                "unsupported": (self._unsupported(architecture) if ours else "")
+                # Every file has a problem of its own: then it is the whole model's.
+                or (problems[0] if problems and all(problems) else ""),
+            }
         except model_hub.HubError as exc:
             return {"error": str(exc), "quants": []}
 
     def library_search(self, query: str) -> dict:
-        hw = hardware.detect()
-        results = []
-        for entry in model_hub.search_library(query):
-            fits, best = model_hub.library_fits(entry, hw)
-            results.append({**entry, "fits": fits, "best": best})
-        return {"results": results}
+        return {"results": model_hub.search_library(query, *self._computer())}
 
     def _unsupported(self, architecture: str) -> str:
         """Why the installed Ollama can't run this kind of model; "" if it can or may."""
