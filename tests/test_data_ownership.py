@@ -30,6 +30,9 @@ class _NullClient:
         return []
 
 
+DAY = 24 * 3600
+
+
 def _gateway(tmp_path, monkeypatch) -> Gateway:
     monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -65,11 +68,9 @@ def test_backups_happen_at_most_daily_and_keep_a_week(tmp_path, monkeypatch):
     assert storage.maybe_backup(start) is not None
     assert storage.maybe_backup(start + 60) is None  # too soon
 
-    for day in range(1, storage.BACKUP_KEEP + 4):
-        made = storage.backup_now(start + day * 86400)
-        assert made is not None
-        os.utime(made, (start + day * 86400, start + day * 86400))
-    assert len(storage.list_backups()) == storage.BACKUP_KEEP
+    for day in range(1, 12):  # each day a little later than the day before
+        assert storage.maybe_backup(start + day * (DAY + 60)) is not None
+    assert len(storage.list_backups()) == 7
 
 
 def test_a_failed_backup_never_raises(tmp_path, monkeypatch):
