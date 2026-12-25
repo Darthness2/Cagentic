@@ -228,55 +228,87 @@ def test_arguments_that_are_nearly_right(tool, sent, meant):
     assert tidy_arguments(tool, sent) == meant
 
 
-def test_the_rules_judge_what_the_tool_will_really_get(ctx, tmp_path, monkeypatch):
+@pytest.fixture()
+def run(ctx, tmp_path, monkeypatch):
+    """Let a scripted model make these calls, one after the other; gives the events."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    def go(*calls: tuple[str, dict], resolver=None) -> list:
+        left = list(calls)
+
+        class Client:
+            def chat(self, **_kwargs):
+                if not left:
+                    return {"role": "assistant", "content": "done"}
+                name, args = left.pop(0)
+                call = {"function": {"name": name, "arguments": args}}
+                return {"role": "assistant", "content": "", "tool_calls": [call]}
+
+        engine = QueryEngine(
+            client=Client(),
+            state=ctx.state,
+            model="m",
+            stream=False,
+            config={},
+            permission_resolver=resolver,
+        )
+        engine.learning = False
+        return [e for e in engine.submit_message("go") if e.kind.startswith("tool_")]
+
+    return go
+
+
+def results(events) -> list[str]:
+    return [e.data["result"] for e in events if e.kind == "tool_result"]
+
+
+def test_the_rules_judge_what_the_tool_will_really_get(ctx, run):
     """Tidied after the check, `file` would have read what a rule on `path` forbids."""
     (ctx.root / "secret.txt").write_text("TOP\n")
     (ctx.root / "open.txt").write_text("FREE\n")
-    sent = [{"file": "secret.txt"}, {"file": "open.txt"}]
-
-    class Client:
-        def __init__(self):
-            self.answers = [
-                {"content": "", "tool_calls": [{"function": {"name": "read_file", "arguments": a}}]}
-                for a in sent
-            ] + [{"content": "done"}]
-
-        def chat(self, **_kwargs):
-            return {"role": "assistant", **self.answers.pop(0)}
-
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     ctx.state.update(permission_rules={"deny": ["read_file(secret*)"]})
-    engine = QueryEngine(client=Client(), state=ctx.state, model="m", stream=False, config={})
-    engine.learning = False
-    results = [m.data for m in engine.submit_message("read them") if m.kind == "tool_result"]
-    assert [r["ok"] for r in results] == [False, True]
-    assert "denied by rule" in results[0]["result"] and "FREE" in results[1]["result"]
+    out = results(run(("read_file", {"file": "secret.txt"}), ("read_file", {"file": "open.txt"})))
+    assert "denied by rule" in out[0] and "TOP" not in out[0]
+    assert "FREE" in out[1]
 
 
-def test_switching_folders_works_by_any_name_and_with_the_file_itself(ctx, tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+def test_switching_folders_works_by_any_name_and_with_the_file_itself(ctx, run):
     (ctx.root / "here").mkdir()
     (ctx.root / "there").mkdir()
     wanted = ctx.root / "there" / "a.txt"
     wanted.write_text("found it\n")
     ctx.state.update(workspace=ctx.root / "here", yolo=True)
-    calls = [("read_file", {"path": str(wanted)}), ("cd", {"path": str(wanted)})]
-    calls += [("read_file", {"path": "a.txt"})]
-
-    class Client:
-        def chat(self, **_kwargs):
-            if not calls:
-                return {"role": "assistant", "content": "done"}
-            name, args = calls.pop(0)
-            call = {"function": {"name": name, "arguments": args}}
-            return {"role": "assistant", "content": "", "tool_calls": [call]}
-
-    engine = QueryEngine(client=Client(), state=ctx.state, model="m", stream=False, config={})
-    engine.learning = False
-    out = [m.data["result"] for m in engine.submit_message("read it") if m.kind == "tool_result"]
+    there = {"path": str(wanted)}
+    out = results(run(("read_file", there), ("cd", there), ("read_file", {"path": "a.txt"})))
     assert "set_workspace switches to its folder" in out[0]
     assert "found it" in out[2], out
     assert ctx.state.workspace == ctx.root / "there"
+
+
+def test_nobody_is_asked_about_a_change_that_cannot_be_made(ctx, run):
+    (ctx.root / "a.txt").write_text("one\n")
+    (ctx.root / "b.txt").write_text("PRIVATE\n")
+    ctx.state.update(permission_rules={"deny": ["edit_file(b.txt)"]})
+    asked = []
+
+    def resolver(name, args, _state):
+        asked.append((name, args.get("new_string")))
+        return "yes"
+
+    events = run(
+        ("read_file", {"path": "a.txt"}),
+        ("edit_file", {"path": "a.txt", "old_string": "zzz", "new_string": "1"}),
+        ("write_file", {"path": "essay.docx", "content": "Hello"}),
+        ("edit_file", {"path": "a.txt", "old_string": "one", "new_string": "2"}),
+        ("edit_file", {"path": "b.txt", "old_string": "PRIVATf", "new_string": "3"}),
+        resolver=resolver,
+    )
+    out = results(events)
+    assert asked == [("edit_file", "2")]
+    assert "old_string not found" in out[1] and ".html" in out[2] and out[3].startswith("OK")
+    # Nobody refused the first two. The last one was, and its text must not leak out that way.
+    assert [e.data["name"] for e in events if e.kind == "tool_denied"] == ["edit_file"]
+    assert "denied by rule" in out[4] and "PRIVATE" not in out[4]
 
 
 def test_the_model_reads_every_description_to_the_end():

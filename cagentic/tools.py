@@ -1039,6 +1039,20 @@ def plan_change(name: str, args: dict, root: Path, ctx: ToolContext | None = Non
     return change
 
 
+def change_problem(name: str, args: dict, ctx: ToolContext) -> str:
+    """What the tool would answer if this change to a file can't be made, "" when it can."""
+    name = TOOL_ALIASES.get(name.lower(), name)
+    if name != "write_file" and name not in _EDIT_PLANS:
+        return ""
+    try:
+        plan_change(name, args, ctx.root, ctx)
+    except (PathEscapeError, ToolError) as exc:
+        return f"ERROR: {exc}"
+    except Exception:  # whatever it is, the tool itself reports it
+        return ""
+    return ""
+
+
 def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
     """The body of every tool that changes one text file."""
     try:

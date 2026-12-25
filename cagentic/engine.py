@@ -48,7 +48,14 @@ from .services.transcript import record as record_transcript
 from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import label_pair
-from .tools import TOOL_ALIASES, ToolContext, all_tool_schemas, dispatch, tidy_arguments
+from .tools import (
+    TOOL_ALIASES,
+    ToolContext,
+    all_tool_schemas,
+    change_problem,
+    dispatch,
+    tidy_arguments,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -1005,16 +1012,32 @@ class StreamingToolExecutor:
             )
             return
 
+        impossible: list[str] = []
+
+        def ask(name: str, args: dict, state: AppState) -> str:
+            # Nobody should be asked about a change that can't be made. They approved an edit
+            # that came without a diff, and then read that its text wasn't in the file.
+            if problem := change_problem(name, args, ToolContext(state.workspace, state=state)):
+                impossible.append(problem)
+                return "no"
+            return self.resolver(name, args, state)
+
         allowed, reason = can_use_tool(
             name,
             args,
             self.state,
-            self.resolver,
+            # The gate treats the one that never asks differently, so it goes in as itself.
+            self.resolver if self.resolver is auto_deny_resolver else ask,
             messages=getattr(self.engine, "messages", None),
         )
         if not allowed:
             err = f"ERROR: permission denied ({reason})"
-            yield Message("tool_denied", {"id": tid, "name": name, "reason": reason}, task_id=tid)
+            if impossible:
+                err = impossible[0]
+            else:
+                yield Message(
+                    "tool_denied", {"id": tid, "name": name, "reason": reason}, task_id=tid
+                )
             yield Message(
                 "tool_result",
                 {
@@ -1024,7 +1047,7 @@ class StreamingToolExecutor:
                     "label_plural": _labels[1],
                     "result": err,
                     "ok": False,
-                    "first_line": err,
+                    "first_line": err.splitlines()[0],
                     "role": role,
                 },
                 task_id=tid,
