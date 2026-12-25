@@ -68,7 +68,9 @@ from . import (
 )
 from . import config as _config
 from . import learn as _learn
+from .browser import bridge_from, extension_folder
 from .fmt import fmt_bytes
+from .github import whose_token
 from .ollama_client import OllamaError, can_chat
 from .providers import (
     MissingKeyError,
@@ -104,7 +106,7 @@ from .services.compact import (
 )
 from .token_count import count_messages
 from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups
-from .workspaces import WorkspaceError, WorkspacePolicy
+from .workspaces import WorkspaceError, WorkspacePolicy, in_words
 
 if TYPE_CHECKING:
     from .discovery import ServiceAdvertiser
@@ -201,7 +203,7 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("tools", "", "List the tools that are on"),
     ("groups", "[enable|disable <name>]", "Turn groups of tools on or off"),
     ("plan", "[on|off]", "Plan first, without changing anything"),
-    ("yolo", "[on|off]", "Run tools without asking each time"),
+    ("yolo", "[on|off]", "Act without asking you first"),
     ("notes", "", "List saved notes"),
     ("mcp", "[server]", "List connected MCP servers and their tools"),
     ("name", "[name]", "Show or set your name"),
@@ -737,6 +739,10 @@ def _pasted_key(text: str) -> str:
     return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
 
 
+def _looks_like_a_key(key: str) -> bool:
+    return len(key) <= 512 and key.isascii() and not any(ch.isspace() for ch in key)
+
+
 def _skill_steps(path: object) -> str:
     """The instructions of a skill file, without its front matter."""
     from . import skills as _skills
@@ -856,6 +862,7 @@ class Gateway:
         self._routine_waits: dict[str, float] = {}  # since when, by id: see _routine_may_load
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
+        self._github_said: dict[str, str] = {}  # about the token saved last: see _use_github_token
         # The app-wide approval switches, kept here while a chat with its own mode runs.
         self._lent_flags: dict[str, bool] | None = None
         self._thread_context = threading.local()
@@ -1196,6 +1203,13 @@ class Gateway:
             "sandbox": "Can only change files in this folder" + ("" if network else ", no network"),
             "network": bool(args.get("network")),
         }
+
+    def _commands_confined(self) -> bool:
+        """Whether every command that can run on this computer is held to the workspace."""
+        shells = ["run_bash"]
+        if shutil.which("pwsh") or shutil.which("powershell"):
+            shells.append("powershell")
+        return not any(self._confinement(name, {}).get("unconfined") for name in shells)
 
     def _waiting_engine(self) -> Any:
         """The engine whose turn is running on this thread."""
@@ -1559,6 +1573,18 @@ class Gateway:
             self.proactive_monitor.interval = value
             return True
         return applied
+
+    def _act_without_asking(self, enabled: bool) -> None:
+        """Turn "Act without asking" on or off, for every chat without a mode of its own.
+
+        On is never saved. It ends when the app quits, like everything that is allowed on an
+        approval card: the app stays in the tray for weeks, and a switch turned on for one job in
+        March was still on in June. Off is saved, because the file may say on, from the terminal
+        or an older version.
+        """
+        self._apply_shared_runtime_setting("yolo", enabled)
+        if not enabled:
+            self.config["yolo"] = False
 
     def _persist_command_config(self) -> str | None:
         """Save the settings. Returns what to tell the person when that fails."""
@@ -2688,67 +2714,134 @@ class Gateway:
             "response_style": self._response_style,
             "effort": getattr(self.agent.state, "effort", "medium"),
             "tool_groups": self._tool_group_settings(),
-            "memory_enabled": "memory"
-            in set(
-                self.agent.state.tool_groups
-                if self.agent.state.tool_groups is not None
-                else DEFAULT_GROUPS
-            ),
+            "connections": self.connections(),
+            "commands_confined": self._commands_confined(),
+            "memory_enabled": "memory" in active_groups(self.agent.state.tool_groups),
             "memory_learn": _learn.enabled(self.config),
             "providers": self._provider_settings(all_provider_models),
             "lan": command_utils.boolean_value(gw_cfg.get("lan", False), False),
             "lan_active": self.lan,
             "lan_url": self.lan_url() if self.lan else "",
             "workspace": str(self.agent.state.workspace),
+            # Where chats work that have no folder of their own, and its name for a sentence.
+            "workspace_folder": str(self._default_workspace),
+            "workspace_words": in_words(self._default_workspace),
             "version": __import__("cagentic").__version__,
             "file_problem": _config.file_problem(),
         }
 
-    # The settings page shows the tool groups by what they let the assistant do,
-    # not by their internal names. A group missing from this table still appears
-    # (under its own name), so adding one to TOOL_GROUPS cannot hide it.
-    _TOOL_GROUP_LABELS: dict[str, tuple[str, str]] = {
-        "files": ("Files", "Read, search and edit files in the workspace"),
-        "web": ("Web", "Search the web and fetch pages"),
-        "shell": ("Shell", "Run commands, each one confined to the workspace"),
-        "coding": ("Coding", "Code-aware edits, diffs and project checks"),
-        "git": ("Git", "Status, diffs, commits and branches"),
-        "github": ("GitHub", "Issues, pull requests and repository files"),
-        "workspace": ("Workspaces", "Switch folders and work in isolated copies"),
-        "tasks": ("Tasks", "Keep a task list for longer jobs"),
-        "planning": ("Planning", "Draft a plan before acting"),
-        "subagent": ("Sub-agents", "Hand part of a job to a helper"),
-        "teams": ("Teams", "Long-lived teammates with their own inbox"),
-        "memory": ("Memory", "Remember things about you between chats"),
-        "notes": ("Notes", "Save and search notes and past chats"),
-        "reminders": ("Reminders", "Set and manage reminders"),
-        "life": ("Goals and calendar", "Goals, deadlines and calendar events"),
-        "browser": ("Browser", "See and act in Chrome through the extension"),
-        "mcp": ("MCP servers", "Tools from the MCP servers you configured"),
-        "interaction": ("Questions", "Ask you a question when a choice is yours"),
-        "widgets": ("Charts and tables", "Draw charts, tables and cards in replies"),
-        "system": ("System", "Time, diagnostics and environment facts"),
+    # Settings > Tools: what each group of tools is called there and what a person gets from it, in
+    # the order of the page. The rest is folded away under "More": it is how Cagentic works, not
+    # what it is for. A group missing here still shows, there and under its own name, so adding
+    # one to TOOL_GROUPS can't hide it.
+    _TOOLS_SHOWN: dict[str, tuple[str, str]] = {
+        "files": ("Files", "Read, search and change files in the workspace."),
+        "web": ("Web", "Search the web and read pages."),
+        "shell": ("Commands", ""),  # see _commands_reach
+        "memory": ("Memory", "Remember things about you from one chat to the next."),
+        "notes": ("Notes", "Write notes, and look things up in them and in past chats."),
+        "reminders": ("Reminders", "Remind you at the time you say."),
+        "life": ("Calendar and goals", "Keep your events, goals and inbox, and run routines."),
+        "browser": ("Browser", "Read and use pages in your Chrome."),
+        "github": ("GitHub", "Look through repositories, issues and pull requests."),
+        "widgets": ("Charts and tables", "Draw charts, tables and cards in replies."),
+    }
+    _TOOLS_FOLDED: dict[str, tuple[str, str]] = {
+        "mcp": ("MCP servers", "Use other services, such as Notion or Slack."),
+        "tasks": ("Task list", "Keep track of the steps of a longer job."),
+        "planning": ("Plans", "Show you a plan before starting on a big job."),
+        "interaction": ("Questions", "Ask you when a choice is yours."),
+        "coding": ("Code", "Edit code and notebooks, and check them for mistakes."),
+        "git": ("Git", "See what changed in a project, and commit it."),
+        "workspace": ("Project copies", "Try changes in a copy of a project first."),
+        "subagent": ("Helpers", "Hand parts of a job to a helper."),
+        "teams": ("Teams", "Set up helpers that stay and write to each other."),
+        "system": ("Skills and settings", "Use skills, and look up or change its own settings."),
     }
 
     def _tool_group_settings(self) -> list[dict]:
-        active = (
-            self.agent.state.tool_groups
-            if self.agent.state.tool_groups is not None
-            else DEFAULT_GROUPS
-        )
+        active = active_groups(self.agent.state.tool_groups)
+        servers = list(command_utils.mcp_server_config(self.config))
+        known = {**self._TOOLS_SHOWN, **self._TOOLS_FOLDED}
         groups = []
-        for name, names in TOOL_GROUPS.items():
-            label, hint = self._TOOL_GROUP_LABELS.get(name, (name.capitalize(), ""))
+        for name in dict.fromkeys([*known, *TOOL_GROUPS]):
+            if name not in TOOL_GROUPS:
+                continue
+            label, hint = known.get(name, (name.capitalize(), ""))
+            if name == "shell":
+                hint = self._commands_reach()
+            elif name == "mcp" and servers:
+                hint = f"Use {', '.join(servers)}."
             groups.append(
                 {
                     "name": name,
                     "label": label,
                     "hint": hint,
-                    "tools": len(names),
                     "enabled": self.panels_enabled if name == "widgets" else name in active,
+                    # One that somebody set up is no longer a detail.
+                    "more": name not in self._TOOLS_SHOWN and not (name == "mcp" and servers),
                 }
             )
         return groups
+
+    def _commands_reach(self) -> str:
+        """The Commands row. It said "each one confined to the workspace" on every computer, also
+        on those where the approval card said that a command can change any file."""
+        if self._commands_confined():
+            return "Run commands. They can only change files in the workspace."
+        return "Run commands. They can change any of your files."
+
+    def connections(self) -> dict:
+        """What the tools that reach outside still need before they can do anything.
+
+        Browser, GitHub and MCP could be switched on and said "Saved", and nothing told the
+        person that each one needs something else as well."""
+        bridge = self.agent.state.browser
+        if bridge is None or not bridge.running:
+            chrome = "closed"
+        elif bridge.is_connected():
+            chrome = "connected"
+        else:
+            chrome = "refused" if bridge.auth_failing() else "waiting"
+        folder = extension_folder()
+        from_env = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        token = self.agent.state.github_token or from_env
+        return {
+            "browser": {"state": chrome, "extension": str(folder) if folder else ""},
+            "github": {
+                "token": bool(token),
+                "hint": self._key_hint(token),
+                "from_env": bool(from_env) and not self.agent.state.github_token,
+                **self._github_said,
+            },
+            "mcp": {"servers": list(command_utils.mcp_server_config(self.config))},
+        }
+
+    def browser_code(self) -> dict:
+        """The code the Chrome extension has to be given once, for the person to copy."""
+        bridge = self.agent.state.browser
+        return {"code": bridge.token if bridge is not None else ""}
+
+    def _open_browser_bridge(self) -> None:
+        """Let the Chrome extension connect, now that Browser was switched on. The bridge may be
+        off in the settings file, or its port was taken when the app started."""
+        state = self.agent.state
+        _config.set_value(self.config, "browser.enabled", True)
+        if state.browser is None:
+            bridge = bridge_from(self.config)
+            if bridge.start():
+                bridge.set_status(model=self.agent.model, activity="idle")
+                state.update(browser=bridge)
+            else:
+                _log.warning("browser bridge: %s", bridge.error)
+
+    def _use_github_token(self, token: str | None) -> None:
+        """Save a GitHub access token, and ask GitHub whose it is: one that was only half copied
+        would otherwise fail much later, in the middle of a chat."""
+        _config.set_value(self.config, "github.token", token)
+        self._apply_shared_runtime_setting("github.token", token)
+        self._drop_idle_actors()
+        self._github_said = whose_token(token, self.agent.state.insecure_ssl) if token else {}
 
     @staticmethod
     def _key_hint(key: object) -> str:
@@ -3616,8 +3709,7 @@ class Gateway:
         if "yolo" in data:
             enabled = incoming_bool("yolo")
             if enabled is not None:
-                self._apply_shared_runtime_setting("yolo", enabled)
-                cfg["yolo"] = enabled
+                self._act_without_asking(enabled)
         if "gateway_port" in data:
             try:
                 raw_port = data["gateway_port"]
@@ -3720,13 +3812,21 @@ class Gateway:
                 continue
             # Empty removes the saved key. The key is stored and never sent back.
             key = _pasted_key(raw_key or "") or None
-            if key and (len(key) > 512 or not key.isascii() or any(ch.isspace() for ch in key)):
+            if key and not _looks_like_a_key(key):
                 errors.append(
                     "That doesn't look like an API key. Copy it again and paste only the key."
                 )
                 continue
             _config.set_value(cfg, f"providers.{provider}.api_key", key)
             providers_changed = True
+        if "github_token" in data:
+            token = _pasted_key(str(data["github_token"] or "")) or None
+            if token and not _looks_like_a_key(token):
+                errors.append(
+                    "That doesn't look like an access token. Copy it again and paste only the token."
+                )
+            else:
+                self._use_github_token(token)
         if "openai_base_url" in data:
             base_url = str(data.get("openai_base_url") or "").strip()
             if not base_url:
@@ -3905,6 +4005,8 @@ class Gateway:
         _config.set_value(self.config, "tool_groups", sorted(groups))
         if "widgets" in changes:
             _config.set_value(self.config, "gateway.panels", changes["widgets"])
+        if changes.get("browser"):
+            self._open_browser_bridge()
         self._refresh_shared_prompts()
         return None
 
@@ -4332,6 +4434,11 @@ class Gateway:
         except Exception:
             _log.warning("failed to refresh prompt after workspace switch", exc_info=True)
 
+    def _drop_idle_actors(self) -> None:
+        """Set up chats that are answered from a phone anew, after what they were given changed."""
+        with self._actors_lock:
+            self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
+
     def workspace_folder(self) -> Path:
         """The folder Cagentic works in. One chat's project can have a folder of its own."""
         return self._default_workspace
@@ -4353,8 +4460,7 @@ class Gateway:
                     return {"error": "The settings file allows only other folders."}
                 return {"error": "Cagentic isn't allowed to open this folder."}
             self._work_in(folder)
-            with self._actors_lock:  # a chat answered from a phone was set up in the old folder
-                self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
+            self._drop_idle_actors()
             home = folder == Path.home().resolve()
             _config.set_value(self.config, "gateway.workspace", None if home else str(folder))
             result = {"workspace": str(folder)}
@@ -5293,15 +5399,20 @@ class Gateway:
             enabled = command_utils.switch_value(arg1, self._approval_flags()["yolo"])
             if enabled is None:
                 return {"ok": False, "text": "usage: /yolo [on|off]"}
-            self._apply_shared_runtime_setting("yolo", enabled)
-            cfg["yolo"] = enabled
-            save_error = self._persist_command_config()
-            if save_error:
+            self._act_without_asking(enabled)
+            if enabled:
+                reach = (
+                    "" if self._commands_confined() else " Commands can change any of your files."
+                )
+                return {
+                    "ok": True,
+                    "text": "Cagentic changes files and runs commands without asking in "
+                    f"{in_words(self._default_workspace)}, until you quit it or type /yolo off."
+                    f"{reach}",
+                }
+            if save_error := self._persist_command_config():
                 return {"ok": False, "text": save_error}
-            return {
-                "ok": True,
-                "text": f"yolo mode: {'ON (auto-approve)' if enabled else 'OFF (ask every time)'}",
-            }
+            return {"ok": True, "text": "Cagentic asks before it changes files or runs commands."}
 
         if cmd == "effort":
             if not arg1:
@@ -5698,6 +5809,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"error": "not found"}, status=404)
         elif path == "/api/settings":
             self._json(self._gw().get_settings())
+        elif path == "/api/connections":
+            self._json(self._gw().connections())
         elif path == "/api/tuning":
             self._json(self._gw().tuning_status())
         elif path == "/api/context":
@@ -5786,6 +5899,14 @@ class _Handler(BaseHTTPRequestHandler):
         gw = self._gw()
         if path == "/api/pair/open":
             self._json(gw.begin_pairing())
+            return
+        if path == "/api/browser/code":
+            # Only for the page on this computer: a paired phone has no Chrome to connect.
+            supplied = self.headers.get("X-Cagentic-Token") or ""
+            if secrets.compare_digest(supplied.encode(), gw.token.encode()):
+                self._json(gw.browser_code())
+            else:
+                self._deny()
             return
         if path == "/api/pair/cancel":
             gw.cancel_pairing()

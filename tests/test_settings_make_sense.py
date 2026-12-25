@@ -9,17 +9,25 @@ the app's inside to be understood.
 from __future__ import annotations
 
 import base64
+import json
+import os
 import sqlite3
 import sys
 import time
 import types
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
+import requests
 
 from cagentic import (
+    browser,
     config,
     desktop,
+    github,
+    paired_devices,
     personal_os,
     proactive,
     reminders,
@@ -435,3 +443,227 @@ def test_the_window_asks_for_a_folder_in_the_systems_own_way(tmp_path, monkeypat
     monkeypatch.setattr(desktop, "open_folder", opened.append)
     api.open_workspace()
     assert opened == [tmp_path]
+
+
+# -- acting without asking -----------------------------------------------------
+
+
+def test_acting_without_asking_ends_when_the_app_quits(make_gateway):
+    # One click, no sign of it anywhere, and it was still on after a restart, for good.
+    cfg = config.load()
+    gw = make_gateway(cfg)
+
+    assert gw.update_settings({"yolo": True})["yolo"] is True
+    assert gw.agent.state.yolo
+    gw.update_settings({"user_name": "Mete"})  # a save of something else doesn't take it along
+    assert config.load()["yolo"] is False
+
+    assert gw.update_settings({"yolo": False})["yolo"] is False
+    assert gw.handle_cmd("yolo", "on")["ok"]
+    assert gw.get_settings()["yolo"] and config.load()["yolo"] is False
+
+
+def test_turning_it_off_also_takes_back_what_was_saved_elsewhere(make_gateway):
+    # The terminal keeps it, and so did the app before.
+    config.save({**config.load(), "yolo": True})
+    gw = make_gateway(config.load())
+    gw.update_settings({"yolo": True})
+    gw.update_settings({"yolo": False})
+    assert config.load()["yolo"] is False
+
+
+def test_the_command_says_what_it_means_and_for_which_folder(make_gateway, monkeypatch, home):
+    gw = make_gateway()
+    monkeypatch.setattr(gw, "_commands_confined", lambda: True)
+    said = gw.handle_cmd("yolo", "on")["text"]
+    assert (
+        "\u201cwork\u201d" in said and "until you quit" in said and "any of your files" not in said
+    )
+
+    gw.choose_workspace(str(home))
+    monkeypatch.setattr(gw, "_commands_confined", lambda: False)
+    said = gw.handle_cmd("yolo", "on")["text"]
+    assert "your home folder" in said and "any of your files" in said
+
+
+# -- tools: what a person gets, what is missing, and the truth about commands ----
+
+
+@pytest.mark.parametrize(
+    "backend, powershell, confined",
+    [
+        ("seatbelt", False, True),
+        ("bwrap", False, True),
+        ("appcontainer", True, True),
+        ("none", False, False),
+        ("bwrap", True, False),  # PowerShell is confined on Windows only
+    ],
+)
+def test_the_commands_row_says_what_a_command_can_reach_here(
+    make_gateway, monkeypatch, backend, powershell, confined
+):
+    # It said "each one confined to the workspace" on every computer, also where the approval
+    # card said "it can change any file you can".
+    monkeypatch.setattr("cagentic.sandbox.backend", lambda _config=None: backend)
+    monkeypatch.setattr(
+        gateway_module.shutil, "which", lambda name: "/bin/pwsh" if powershell else None
+    )
+    gw = make_gateway()
+
+    settings = gw.get_settings()
+    row = next(g for g in settings["tool_groups"] if g["name"] == "shell")
+    assert settings["commands_confined"] is confined
+    assert ("only change files in the workspace" in row["hint"]) is confined
+    assert ("any of your files" in row["hint"]) is not confined
+    assert gw._confinement("run_bash", {}).get("unconfined", False) is (backend == "none")
+
+    gw.config["shell"] = {"sandbox": "off"}
+    assert gw.get_settings()["commands_confined"] is False
+
+
+def test_tools_are_listed_by_what_a_person_gets_and_the_insides_are_folded(make_gateway):
+    from cagentic.tools import TOOL_GROUPS
+
+    gw = make_gateway()
+    groups = gw.get_settings()["tool_groups"]
+    assert {g["name"] for g in groups} == set(TOOL_GROUPS), "none can go missing"
+    assert [g["label"] for g in groups if not g["more"]] == [
+        "Files",
+        "Web",
+        "Commands",
+        "Memory",
+        "Notes",
+        "Reminders",
+        "Calendar and goals",
+        "Browser",
+        "GitHub",
+        "Charts and tables",
+    ]
+    assert all(g["hint"].endswith(".") for g in groups)
+
+    gw.config["mcp"] = {"servers": {"notion": {"command": ["x"]}, "slack": {"command": ["y"]}}}
+    mcp = next(g for g in gw.get_settings()["tool_groups"] if g["name"] == "mcp")
+    assert not mcp["more"] and "notion, slack" in mcp["hint"]
+
+
+def test_browser_says_whether_chrome_is_there(make_gateway, monkeypatch):
+    gw = make_gateway({"browser": {"enabled": False, "port": 0}})
+    assert gw.connections()["browser"]["state"] == "closed"
+    assert gw.browser_code() == {"code": ""}
+
+    opened: list[browser.BrowserBridge] = []
+
+    def start(self) -> bool:
+        self.token, self._server = "a-code", object()
+        opened.append(self)
+        return True
+
+    monkeypatch.setattr(browser.BrowserBridge, "start", start)
+    # Switching it on is what somebody does who wants it, whatever the settings file said.
+    state = gw.update_settings({"tool_groups": {"browser": True}})["connections"]["browser"]
+    assert state["state"] == "waiting" and gw.config["browser"]["enabled"] is True
+    assert gw.browser_code() == {"code": "a-code"}
+    gw.update_settings({"tool_groups": {"browser": True}})
+    assert len(opened) == 1
+
+    opened[0].note_auth_failure()
+    assert gw.connections()["browser"]["state"] == "refused", "it has another code"
+    opened[0]._heartbeat()
+    assert gw.connections()["browser"]["state"] == "connected"
+    assert "a-code" not in json.dumps(gw.get_settings())
+
+
+def test_the_extension_comes_with_the_app():
+    folder = browser.extension_folder()
+    assert folder is not None and json.loads((folder / "manifest.json").read_text())["name"]
+    root = Path(__file__).resolve().parent.parent
+    for spec in ("windows", "macos"):
+        text = (root / "packaging" / spec / "cagentic.spec").read_text(encoding="utf-8")
+        assert '(str(ROOT / "extension"), "extension")' in text
+
+
+def test_only_this_computers_page_gets_the_code_for_chrome(make_gateway, monkeypatch):
+    gw = make_gateway({"gateway": {"auto_port": True}})
+    monkeypatch.setattr(gw, "browser_code", lambda: {"code": "a-code"})
+    phone, _device = paired_devices.pair("phone")
+    assert gw.start()
+    try:
+
+        def ask(token: str) -> tuple[int, str]:
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{gw.port}/api/browser/code",
+                data=b"{}",
+                headers={"X-Cagentic-Token": token},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=10) as answer:
+                    return answer.status, answer.read().decode()
+            except urllib.error.HTTPError as refused:
+                return refused.code, ""
+
+        assert ask(gw.token) == (200, json.dumps({"code": "a-code"}))
+        assert ask(phone) == (403, "")
+    finally:
+        gw.stop()
+
+
+class _GitHub:
+    """What api.github.com answers to one question."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.asked: list[str] = []
+        self.status, self.body = 200, {"login": "octocat"}
+        monkeypatch.setattr(github.requests, "get", self.get)
+        for name in ("GITHUB_TOKEN", "GH_TOKEN"):
+            monkeypatch.delenv(name, raising=False)
+
+    def get(self, url, headers=None, **_kw):
+        self.asked.append(headers["Authorization"])
+        if self.status == 0:
+            raise requests.ConnectionError("offline")
+        return types.SimpleNamespace(status_code=self.status, json=lambda: self.body)
+
+
+def test_a_github_token_is_asked_for_checked_and_never_sent_back(make_gateway, monkeypatch):
+    hub = _GitHub(monkeypatch)
+    gw = make_gateway(config.load())
+    assert gw.connections()["github"] == {"token": False, "hint": "", "from_env": False}
+
+    secret = "github_pat_0123456789WXYZ"
+    answer = gw.update_settings({"github_token": f"GITHUB_TOKEN={secret}"})
+
+    assert answer["connections"]["github"] == {
+        "token": True,
+        "hint": "WXYZ",
+        "from_env": False,
+        "login": "octocat",
+    }
+    assert hub.asked == [f"Bearer {secret}"]
+    assert secret not in json.dumps(answer) + json.dumps(gw.bootstrap())
+    assert gw.agent.state.github_token == secret and config.load()["github"]["token"] == secret
+
+    assert not gw.update_settings({"github_token": ""})["connections"]["github"]["token"]
+    assert gw.agent.state.github_token is None and config.load()["github"]["token"] is None
+    assert len(hub.asked) == 1
+
+
+def test_a_github_token_that_github_refuses_says_so_at_once(make_gateway, monkeypatch):
+    hub = _GitHub(monkeypatch)
+    gw = make_gateway()
+    hub.status = 401
+    said = gw.update_settings({"github_token": "half-a-token"})["connections"]["github"]
+    assert "didn't accept" in said["problem"]
+
+    hub.status = 0  # offline: that says nothing about the token
+    said = gw.update_settings({"github_token": "another-token"})["connections"]["github"]
+    assert said["token"] and "problem" not in said and "login" not in said
+
+    assert "token" in gw.update_settings({"github_token": "two words"})["error"]
+    assert gw.agent.state.github_token == "another-token"
+
+
+def test_a_github_token_from_the_environment_is_named_as_that(make_gateway, monkeypatch):
+    _GitHub(monkeypatch)
+    monkeypatch.setitem(os.environ, "GH_TOKEN", "from-the-shell-0123")
+    said = make_gateway().connections()["github"]
+    assert said["token"] and said["from_env"] and said["hint"] == "0123"

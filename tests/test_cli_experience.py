@@ -1313,7 +1313,7 @@ def test_gateway_config_write_failure_is_a_command_error(tmp_path, monkeypatch):
         "save",
         lambda _cfg: (_ for _ in ()).throw(OSError("disk full")),
     )
-    result = gateway.handle_cmd("yolo", "on")
+    result = gateway.handle_cmd("yolo", "off")
     assert result["ok"] is False
     assert result["text"].startswith("Not saved (disk full)")
 

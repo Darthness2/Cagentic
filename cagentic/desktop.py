@@ -1406,6 +1406,10 @@ def self_test() -> int:
             pass
         else:
             failures.append("Pillow's ImageMath is in the build")
+        from .browser import extension_folder
+
+        if extension_folder() is None:
+            failures.append("the Chrome extension is not in the build")
 
     if sys.platform == "darwin":
         # The Cocoa side a packager can lose: pywebview's backend, pystray's macOS backend

@@ -20,6 +20,14 @@ def _within(path: Path, root: Path) -> bool:
         return False
 
 
+def in_words(folder: Path) -> str:
+    """The folder as it stands in a sentence. A home folder is named after its owner, so its name
+    alone reads as a person."""
+    if folder == Path.home().resolve():
+        return "your home folder"
+    return f"the folder \u201c{folder.name or folder}\u201d"
+
+
 def at_start(config: dict, home: Path) -> tuple[Path, str]:
     """The folder the app starts in, and what to tell the person when it isn't the one they chose.
 

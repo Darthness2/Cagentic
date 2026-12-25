@@ -2128,21 +2128,10 @@ def _browser(ctx: ToolContext):
     if state is None:
         return None
     if getattr(state, "browser", None) is None:
-        from .browser import BrowserBridge
+        from .browser import bridge_from
 
         engine = getattr(ctx, "engine", None)
-        cfg = (engine.config if engine is not None else {}) or {}
-        browser_cfg = cfg.get("browser")
-        if not isinstance(browser_cfg, dict):
-            browser_cfg = {}
-        raw_port = browser_cfg.get("port", 8765)
-        try:
-            port = 0 if isinstance(raw_port, bool) else int(raw_port)
-        except (TypeError, ValueError):
-            port = 8765
-        if not 1 <= port <= 65535:
-            port = 8765
-        bridge = BrowserBridge(port=port, site_rules=browser_cfg.get("sites"))
+        bridge = bridge_from(engine.config if engine is not None else {})
         if bridge.start():
             state.update(browser=bridge)
         return bridge
@@ -2152,9 +2141,8 @@ def _browser(ctx: ToolContext):
 def _browser_setup_hint(bridge) -> str:
     return (
         f"the Cagentic Chrome extension isn't connected (bridge listening on "
-        f"port {bridge.port}). To connect it: open chrome://extensions, turn on "
-        f"Developer mode, click 'Load unpacked', and select the 'extension/' "
-        f"folder in the Cagentic repo. Run /browser for the exact path."
+        f"port {bridge.port}). How to connect it is shown step by step in Settings > "
+        f"Tools > Browser in the app, and by /browser in the terminal."
     )
 
 
