@@ -5705,8 +5705,9 @@ function mbKeep(){
 }
 function mbSelectTab(tab,{focus=true,go=''}={}){
   // A search still in its pause belongs to the tab being left, which keeps the words in mb.query.
-  // It ran on whatever tab was open by then: Installed listed the Ollama library as its own.
-  clearTimeout(mb.searchTimer); mbKeep();
+  // It ran on whatever tab was open by then: Installed listed the Ollama library as its own. So did
+  // one that was already asked, when its answer came.
+  clearTimeout(mb.searchTimer); mbKeep(); ++mb.seq;
   const kept=go?null:mb.kept[tab];
   mb.tab=tab; mb.selected=null; mb.group=null; mb.error=''; mb.loading=false;
   mb.results=[]; mb.goTo=go; // what was found belongs to the tab it was found in

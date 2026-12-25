@@ -250,6 +250,16 @@ def test_a_search_typed_just_before_changing_tab_stays_in_its_own_tab(dialog: Di
     dialog.page.click("#mbTabHf")
     dialog.until(lambda: (SEARCH, {"q": "qwen", "sort": "trending"}) in dialog.asked, "the search")
 
+    # One that was asked already belongs there too: its answer took the installed models' place.
+    dialog.hold(LIBRARY)
+    dialog.page.click("#mbTabLib")
+    dialog.wait_for_request(LIBRARY)
+    dialog.page.click("#mbTabInstalled")
+    dialog.until(lambda: dialog.rows() == ["Llama 3.2 3B"], "the installed models")
+    dialog.let_go(LIBRARY)
+    dialog.page.wait_for_timeout(300)
+    assert dialog.rows() == ["Llama 3.2 3B"]
+
 
 def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dialog) -> None:
     """The library left the last tab's rows on screen until it answered: installed models with Use
@@ -428,7 +438,7 @@ def test_a_late_list_cannot_bring_a_deleted_model_back(dialog: Dialog) -> None:
     dialog.page.wait_for_selector("#mbList .mb-empty:has-text('No models yet')")
     dialog.let_oldest_go(INSTALLED, dialog.says[INSTALLED])  # the list from before the delete
     assert dialog.page.inner_text("#mbInstalledCount") == ""
-    dialog.page.fill("#mbSearch", "llama")
+    dialog.page.evaluate("mbRerender()")  # with nothing to filter there is no box to type in
     assert dialog.rows() == []
 
 

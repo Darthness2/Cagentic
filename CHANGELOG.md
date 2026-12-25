@@ -52,6 +52,8 @@ publishes a release.
 - Installed is a plain list: name, size, and Use. Loading, deleting, the model's page and its
   exact name are behind "⋮". It can be sorted by age, size or name.
 - Each tab comes back as you left it, with your search and the model you had open.
+- Installed no longer turns into a list of search results when a slow search is answered after you
+  have gone there.
 - Searching Hugging Face for "qwen3 8b" puts Qwen3 8B first, not whatever is trending.
 - A name that isn't in Ollama's list leads to Hugging Face, and an empty list to what runs well here.
 - On a small window an opened model takes the place of the list, and Esc goes back to it.
