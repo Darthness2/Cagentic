@@ -6660,7 +6660,7 @@ function mbActionButton(model,opts={}){
   const pull=mbPull(model), name=modelTitle(model);
   if(pull&&(pull.state==='running'||mb.settling.has(mbKey(model)))){
     const pct=mbPercent(pull);
-    return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+(pull.total?pct+'%':'Starting')+'</b></span>';
+    return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+mbShort(pull)+'</b></span>';
   }
   if(mbInstalledSet().has(mbKey(model))) return mbUseButton(model);
   return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
@@ -7018,7 +7018,7 @@ function mbTakePulls(pulls,asked=''){
     mb.pulls=mb.pulls.filter(mbPullStands);
     // Re-render only when a download starts, ends or says something new after it ended; while one
     // runs its bar is moved in place, so a 700ms poll never steals focus or hover.
-    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?!!p.stopping:p.status,p.error,p.warning].join('\u0000')).join('\u0001');
+    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?[!!p.stopping,!!p.waiting].join():p.status,p.error,p.warning].join('\u0000')).join('\u0001');
     if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); mbRecheckFiles(); }
     else { mbUpdateProgress(); mbPaintPulls(); }
     mbLookAgain();
@@ -7055,14 +7055,17 @@ function mbLeft(seconds){
   return min<1?'less than a minute left':'about '+(min<60?min+' min':Math.floor(tens/60)+' h'+(tens%60?' '+tens%60+' min':''))+' left';
 }
 // What a download is doing: how far it is, how fast, how much longer. Before its size is known, and
-// once everything has arrived, it is the step it is at.
+// once everything has arrived, it is the step it is at; while it waits (for the internet, for its next
+// try, for Ollama), what for.
 function mbProgress(p){
   if(p.stopping) return 'Stopping…';
-  if(!p.total||p.completed>=p.total||!/^Downloading/.test(p.status)) return p.status;
-  const done=fmtSize(p.completed)||'0 GB', all=fmtSize(p.total), unit=all.slice(all.indexOf(' '));
-  return [(done.endsWith(unit)?done.slice(0,-unit.length):done)+' of '+all,
-    p.stalled?'waiting for the connection':p.rate?fmtSize(p.rate)+'/s':'',p.stalled?'':mbLeft(p.eta)].filter(Boolean).join(' \u00b7 ');
+  const all=fmtSize(p.total), unit=all.slice(all.indexOf(' ')), done=fmtSize(p.completed)||'0 GB';
+  const far=p.total?(done.endsWith(unit)?done.slice(0,-unit.length):done)+' of '+all:'';
+  if(p.waiting) return (far&&p.completed<p.total?far+'. ':'')+p.status;
+  if(!far||p.completed>=p.total||!/^Downloading/.test(p.status)) return p.status;
+  return [far,p.stalled?'waiting for the connection':p.rate?fmtSize(p.rate)+'/s':'',p.stalled?'':mbLeft(p.eta)].filter(Boolean).join(' \u00b7 ');
 }
+function mbShort(p){ return p.waiting?'Waiting':p.total?mbPercent(p)+'%':'Starting'; }
 function mbUpdateProgress(){
   for(const p of mb.pulls){
     if(p.state!=='running') continue;
@@ -7071,8 +7074,8 @@ function mbUpdateProgress(){
       if(mbKey(el.dataset.model)!==mbKey(p.model)) return;
       const bar=el.querySelector('i'); if(bar) bar.style.width=pct+'%';
       el.setAttribute('aria-valuenow',pct);
-      el.classList.toggle('indeterminate',!p.total);
-      const label=el.querySelector('b'); if(label) label.textContent=p.total?pct+'%':'Starting';
+      el.classList.toggle('indeterminate',!p.total&&!p.waiting);
+      const label=el.querySelector('b'); if(label) label.textContent=mbShort(p);
       const meta=el.closest('.mb-dl')?.querySelector('.mb-dl-meta');
       if(meta&&meta.textContent!==text) meta.textContent=text;
     });
@@ -7083,7 +7086,7 @@ function mbUpdateProgress(){
 function mbPaintPulls(){
   const running=mb.pulls.filter(p=>p.state==='running'), ready=mb.pulls.find(p=>p.state==='done'&&!p.warning);
   const total=running.reduce((a,p)=>a+p.total,0), pct=total?Math.floor(running.reduce((a,p)=>a+p.completed,0)/total*100)+'%':'';
-  const one=running.length===1?'Downloading '+modelTitle(running[0].model):running.length?'Downloading '+running.length+' models':ready?modelTitle(ready.model)+' is ready to use':'';
+  const one=running.length===1?(running[0].waiting?modelTitle(running[0].model)+' waits to go on':'Downloading '+modelTitle(running[0].model)):running.length?'Downloading '+running.length+' models':ready?modelTitle(ready.model)+' is ready to use':'';
   const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
   const short=running.length?pct||'\u2026':ready?'Ready':'';
   badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
@@ -7104,12 +7107,12 @@ function mbDownloadRow(p){
   const button=(act,text,cls='')=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(text+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
   // Downloaded, but Ollama can't start it (a model newer than its llama.cpp): say why and offer
   // Delete, rather than a button whose first reply would fail.
-  const action=running?(p.stopping?'':button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
+  const action=running?(p.stopping?'':(p.waiting?button('pull','Try now'):'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
     :p.blocked?button('pull','Download anyway'):p.can_retry===false?'':button('pull','Try again');
   return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
     '<span class="mb-dl-meta">'+esc(running?mbProgress(p):p.state==='error'?(p.error||p.status):(p.warning||p.status))+'</span>'+
     '<span class="mb-dl-actions">'+action+(running?'':'<button class="icon-btn mb-dl-x" type="button" data-dismiss'+of+'Dismiss '+esc(name)+'" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>')+'</span></div>'+
-    (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+mbPercent(p)+'" aria-label="'+esc(name)+'"><i style="width:'+mbPercent(p)+'%"></i></div>':'')+
+    (running?'<div class="mb-bar'+(p.total||p.waiting?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+mbPercent(p)+'" aria-label="'+esc(name)+'"><i style="width:'+mbPercent(p)+'%"></i></div>':'')+
     // The exact words, for searching or a bug report; the sentence above is for reading.
     (p.state==='error'&&p.detail?'<details class="mb-dl-raw"><summary>Technical details</summary><code>'+esc(p.detail)+'</code></details>':'')+'</div>';
 }

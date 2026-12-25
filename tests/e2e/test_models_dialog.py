@@ -1087,12 +1087,49 @@ def test_downloading_and_stopping_show_the_moment_they_are_pressed(dialog: Dialo
     dialog.let_go(cancel, 500)  # it goes on, and can be stopped again
     sync_api.expect(row.get_by_role("button", name="Cancel")).to_be_visible()
     failed = {"pulls": [pull("qwen3:8b", "error", error="The disk is full.")]}
-    dialog.says[cancel] = dialog.says[PULLS] = failed
+    dialog.hold(cancel)
     row.get_by_role("button", name="Cancel").click()
+    dialog.wait_held(cancel)
+    dialog.says[PULLS] = failed
+    dialog.let_go(cancel, failed)
+    sync_api.expect(row).to_contain_text("The disk is full.")
     dismiss = "/api/models/pull/dismiss"
     dialog.hold(dismiss)
     row.get_by_role("button", name="Dismiss").click()
     sync_api.expect(row).to_have_count(0)
+
+
+def test_a_download_that_waits_says_for_what_and_can_go_on_now(dialog: Dialog) -> None:
+    """Without the internet the row said a speed or "waiting for the connection", its bar went on
+    moving, and there was nothing to press for somebody whose cable was back in."""
+    why = "The connection to the download server dropped. Trying again in 5s…"
+    waits = pull("qwen3:8b", total=8 * GB, completed=2 * GB, status=why, waiting=True, stalled=9)
+    dialog.says[PULLS] = {"pulls": [waits]}
+    dialog.open()
+    row = dialog.page.locator("#mbDownloads .mb-dl")
+    sync_api.expect(row).to_contain_text(f"2 of 8 GB. {why}")
+    assert row.get_by_role("button").all_inner_texts() == ["Try now", "Cancel"]
+    dialog.says[PULLS] = {"pulls": [{**waits, "status": why.replace("5s", "4s")}]}
+    sync_api.expect(row).to_contain_text("in 4s…")
+    # Before its size is known there is nothing to show either, and nothing is moving.
+    dialog.says[PULLS] = {"pulls": [{**waits, "total": 0, "completed": 0}]}
+    sync_api.expect(row).not_to_contain_text("GB")
+    assert "indeterminate" not in row.get_by_role("progressbar").get_attribute("class")
+
+    dialog.says[PULLS] = {"pulls": [waits]}
+    sync_api.expect(row).to_contain_text("2 of 8 GB")
+    dialog.hold(PULL)
+    row.get_by_role("button", name="Try now").click()
+    sync_api.expect(row).to_contain_text("Trying again…")
+    assert row.get_by_role("progressbar").get_attribute("aria-valuenow") == "25"
+    dialog.wait_held(PULL)
+    assert dialog.held[PULL][0][1]["model"] == "qwen3:8b"
+    goes = {**waits, "waiting": False, "status": "Downloading…", "stalled": 0, "rate": 9_000_000}
+    goes = {"pulls": [goes]}
+    dialog.says[PULLS] = goes
+    dialog.let_go(PULL, goes)
+    sync_api.expect(row).to_contain_text("9 MB/s")
+    assert row.get_by_role("button").all_inner_texts() == ["Cancel"]
 
 
 def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -> None:
