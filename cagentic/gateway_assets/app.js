@@ -4994,6 +4994,7 @@ function mbSelectTab(tab,{focus=true}={}){
   // It ran on whatever tab was open by then: Installed listed the Ollama library as its own.
   clearTimeout(mb.searchTimer);
   mb.tab=tab; mb.selected=null; mb.group=null; mb.narrowDetail=false; mb.error='';
+  mb.results=[]; // what was found belongs to the tab it was found in
   $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   document.querySelectorAll('.mb-tab').forEach(b=>{
     const on=b.dataset.tab===tab; b.setAttribute('aria-selected',on?'true':'false'); b.tabIndex=on?0:-1;
@@ -5006,7 +5007,7 @@ function mbSelectTab(tab,{focus=true}={}){
   $('#modelsModal .mb-card').dataset.tab=tab;
   if(tab==='recommended') mbLoadRecommended();
   else if(tab==='hf') mbSearchHf();
-  else if(tab==='library') mbSearchLibrary();
+  else if(tab==='library'){ $('#mbList').innerHTML=mbSkeleton(7); mbSearchLibrary(); }
   else { mbRenderInstalled(); memPoll(); }
   if(focus&&tab!=='recommended') search.focus();
 }
@@ -5212,14 +5213,14 @@ function mbRenderQuants(repo){
 
 // -- Ollama library --
 async function mbSearchLibrary(){
-  const seq=++mb.seq;
+  const seq=++mb.seq; mb.loading=true;
+  if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
   try{
     const r=await api('/api/models/library?q='+encodeURIComponent(mb.query.library||''));
     if(seq!==mb.seq) return;
     mb.results=r.results||[];
   }catch(e){ if(seq!==mb.seq) return; mb.results=[]; }
-  mbRenderLibraryList();
-  if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
+  mb.loading=false; mbRenderLibraryList();
 }
 function mbLibraryIntro(){
   return '<div class="mb-intro"><span class="mb-intro-mark" aria-hidden="true"><svg class="ico"><use href="#i-cube"/></svg></span>'+
@@ -5328,7 +5329,7 @@ function mbRerender(){
   if(mb.tab==='installed'){ mbRenderInstalled(); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
   if(mb.tab==='hf'&&mb.selected){ if(mb.files[mb.selected]) mbRenderQuants(mb.selected); else mbLoadFiles(mb.selected); }
-  if(mb.tab==='library'){ mbRenderLibraryList(); if(mb.selected) mbRenderFamily(); }
+  if(mb.tab==='library'&&!mb.loading){ mbRenderLibraryList(); if(mb.selected) mbRenderFamily(); }
 }
 
 // -- actions --

@@ -214,3 +214,29 @@ def test_a_search_typed_just_before_changing_tab_stays_in_its_own_tab(dialog: Di
     assert dialog.rows() == ["llama3.2:3b"]
     dialog.page.click("#mbTabHf")
     dialog.until(lambda: (SEARCH, {"q": "qwen", "sort": "trending"}) in dialog.asked, "the search")
+
+
+def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dialog) -> None:
+    """The library left the last tab's rows on screen until it answered: installed models with Use
+    and Delete under a library heading. Redrawn meanwhile, it read Hugging Face rows as families and
+    the script stopped there."""
+    dialog.open("Installed")
+    dialog.page.wait_for_selector("#mbList .mb-installed")
+    dialog.hold(LIBRARY)
+    dialog.page.click("#mbTabLib")
+    dialog.wait_for_request(LIBRARY)
+    assert dialog.rows() == []
+    assert dialog.page.locator("#mbList .mb-skel").count() > 0
+    dialog.let_go(LIBRARY)
+    dialog.until(lambda: dialog.rows() == ["qwen3", "gemma3"], "the library's own rows")
+
+    dialog.page.click("#mbTabHf")
+    dialog.until(lambda: "Tiny-GGUF" in dialog.rows(), "Hugging Face's rows")
+    dialog.hold(LIBRARY)
+    dialog.page.click("#mbTabLib")
+    dialog.wait_for_request(LIBRARY, 2)
+    dialog.says[PULLS] = {"pulls": [pull("gemma3:4b")]}  # any change redraws the open tab
+    dialog.page.wait_for_selector("#mbDownloads .mb-dl", timeout=8000)
+    assert dialog.rows() == []
+    dialog.let_go(LIBRARY)
+    dialog.until(lambda: dialog.rows() == ["qwen3", "gemma3"], "the library's own rows")
