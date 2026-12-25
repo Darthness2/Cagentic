@@ -42,7 +42,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +50,7 @@ import requests
 
 from . import magnitude_files, storage
 from .fmt import fmt_bytes
-from .magnitude_client import note_model
+from .magnitude_client import NOT_RUNNING, explain, note_model
 from .model_hub import DAMAGED, IN_THE_WAY, PERHAPS, STAYS, WAIT, PullProblem
 from .model_memory import Answer, Latest
 from .ollama_client import OllamaError
@@ -179,13 +179,38 @@ def _unheard() -> dict[str, Any]:
 
 
 def alive(url: str) -> bool:
+    """Whether Magnitude answers at *url*, and not some other program."""
+    health = _health(url)
+    return health is not None and health.ok and b"magnitude" in health.content.lower()
+
+
+def _health(url: str) -> requests.Response | None:
     session = requests.Session()
     session.trust_env = False
     try:
         with session, session.get(f"{url}/health", timeout=2.0) as r:
-            return r.status_code == 200
+            return r if len(r.content) < 100_000 else None
     except requests.RequestException:
-        return False
+        return None
+
+
+def _finish(
+    line: list[str], timeout: float, wanted: Callable[[], bool]
+) -> subprocess.CompletedProcess[bytes]:
+    """`subprocess.run`, for as long as the outcome is *wanted*."""
+    pipe, deadline = subprocess.PIPE, time.monotonic() + timeout
+    process = subprocess.Popen(  # noqa: S603 - as in `Engine._run`
+        line, stdin=subprocess.DEVNULL, stdout=pipe, stderr=pipe, **_quiet()
+    )
+    while True:
+        try:
+            out, err = process.communicate(timeout=0.25)
+            return subprocess.CompletedProcess(line, process.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            if not wanted() or time.monotonic() > deadline:
+                process.kill()
+                process.communicate()
+                raise
 
 
 def install_command(script: str = "") -> list[str]:
@@ -284,6 +309,12 @@ def _error(message: str, code: str = "") -> MagnitudeError:
         return said(_NO_ANSWER, WAIT)
     if code == "no_service_running":
         return said("Magnitude closed or restarted.")
+    known, kind = explain({"code": code, "message": message})
+    if known:
+        _log.warning("Magnitude said %s: %s", code, message[:1000])
+        failure = said(known)
+        failure.code = kind
+        return failure
     return said(_plain(message) or _UNKNOWN)
 
 
@@ -320,7 +351,7 @@ def _failure(raw: Any) -> PullProblem:
     }
     if tag in known:
         return known[tag]
-    return said(_plain(str(raw.get("message") or "")) or _UNKNOWN, PERHAPS)
+    return said(explain(raw)[0] or _plain(str(raw.get("message") or "")) or _UNKNOWN, PERHAPS)
 
 
 def simplify(model: dict) -> dict:
@@ -387,11 +418,14 @@ def simplify(model: dict) -> dict:
             or 0
         ),
         "tools": bool(capabilities.get("tools")),
+        "vision": capabilities.get("vision"),  # None while it doesn't say
         "always_thinks": bool(thoughts) and "none" not in thoughts,
         "state": state,
         # Trying out what makes a new model quickest here. Nothing can use the model before that.
         "tuning": tag in ("Optimizing", "OptimizationPending"),
         "error": problem.text if problem else "",
+        "code": explain(memory.get("failure"))[1] if problem else "",
+        "said": str((memory.get("failure") or {}).get("message") or "")[:1000],  # for the log
         "problem": problem,
         # Of a download: queued, resolving, checking_space, downloading, verifying, publishing.
         "stage": str(progress.get("stage") or ""),
@@ -435,6 +469,8 @@ class Engine:
     # each second while something loads, and a download more often than that. So one look answers
     # everybody for this long, and for longer where looks are slow.
     FRESH = 1.5
+    # Its service starts its engine again when that has crashed. That took 3 to 5 seconds.
+    COMES_BACK = 20.0
 
     def __init__(self) -> None:
         self._models = Latest(self._look)
@@ -444,18 +480,20 @@ class Engine:
         self._start_lock = threading.Lock()
         self._lock = threading.Lock()
         self._process: subprocess.Popen | None = None
+        self.trouble = NOT_RUNNING  # why it didn't start the last time that was tried
         self._install_lock = threading.Lock()
         self._live: set[str] = set()  # what this process is downloading right now
+        self._ours: set[str] = set()  # what is in memory because this process asked for it
+        self._over = False  # the app quits, and nobody would end a Magnitude started now
         self._own_memory: bool | None = None
         self._known: list[dict] | None = None
-        self._uses = 0
         self._sized: set[str] = set()
 
     # -- running it -----------------------------------------------------------
 
     def ensure(self) -> bool:
-        """Make sure Magnitude answers, starting it if it is installed. Can take a minute."""
-        self._uses += 1
+        """Make sure Magnitude answers, starting it if it is installed. Can take a minute. When it
+        doesn't, `trouble` says why."""
         url = base_url()
         if alive(url):
             return True
@@ -463,9 +501,11 @@ class Engine:
         if not command:
             return False
         with self._start_lock:
-            if alive(url):
+            if alive(url) or self._answers(url, self.COMES_BACK):
                 return True
             self._end_process()
+            if self._over:
+                return False
             _log.info("starting Magnitude")
             try:
                 process = subprocess.Popen(  # noqa: S603 - a located binary, fixed arguments
@@ -474,30 +514,51 @@ class Engine:
             except OSError:
                 _log.warning("could not start Magnitude", exc_info=True)
                 return False
-            self._process = process
-            deadline = time.monotonic() + START_TIMEOUT
-            while time.monotonic() < deadline and process.poll() is None:
-                if alive(url):
-                    self._discard_cut_off()
-                    return True
-                time.sleep(0.5)
-            _log.warning("Magnitude did not start (exit code %s)", process.poll())
+            self._process = process  # before the look at `_over`: `stop` does it in reverse
+            if self._answers(url, START_TIMEOUT):
+                self._discard_cut_off()
+                return True
+            if not self._over:
+                _log.warning("Magnitude did not start (exit code %s)", process.poll())
             self._end_process()
+            self.trouble = NOT_RUNNING
+            if _health(url) is not None and not alive(url):
+                self.trouble = (
+                    f"Another program is using the port of Magnitude, which runs this model "
+                    f"({url.rpartition(':')[2]}). Close that program, or pick another model."
+                )
             return False
 
+    def _answers(self, url: str, within: float) -> bool:
+        """Wait for the copy this process started, while it runs."""
+        process = self._process
+        deadline = time.monotonic() + within
+        while process is not None and process.poll() is None and time.monotonic() < deadline:
+            if self._over:
+                break
+            if alive(url):
+                return True
+            time.sleep(0.25)
+        return False
+
     def stop(self) -> None:
-        """The app quits: end its downloads, and the copy of Magnitude it started.
+        """The app quits: end its downloads, and the copy of Magnitude it started. One that isn't
+        ours, such as its own app, goes on, without the models that this process put in memory.
 
         Within about eight seconds, whatever hangs: the program ends soon after, and a Magnitude
         that is still there then keeps the memory of its model until the computer restarts.
         """
+        self._over = True
         with self._lock:
             downloads = set(self._live)
         deadline = time.monotonic() + GOODBYE
         called_off, busy = set(), set()
-        if downloads and alive(base_url()):
-            called_off = self._all_at_once([("cancel", model) for model in downloads], deadline)
-        if not self._end_process() and called_off:
+        asked = [("cancel", model) for model in downloads]
+        if self._process is None or self._process.poll() is not None:
+            asked += [("stop", model) for model in self._ours]
+        if asked and alive(base_url()):
+            called_off = self._all_at_once(asked, deadline)
+        if not self._end_process() and called_off & downloads:
             # One that isn't ours goes on, maybe with somebody else's download from there.
             try:
                 left = max(0.5, deadline - time.monotonic())
@@ -551,18 +612,24 @@ class Engine:
 
     # -- its command line -----------------------------------------------------
 
-    def _run(self, *args: str, timeout: float = 60.0) -> dict:
+    def _run(
+        self, *args: str, timeout: float = 60.0, wanted: Callable[[], bool] | None = None
+    ) -> dict:
         command = executable()
         if not command:
             raise MagnitudeError("Magnitude isn't installed.")
+        line = [command, *args, "--json"]
         try:
-            done = subprocess.run(  # noqa: S603 - a located binary; ids pass valid_model
-                [command, *args, "--json"],
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                timeout=timeout,
-                **_quiet(),
-            )
+            if wanted is not None:
+                done = _finish(line, timeout, wanted)
+            else:
+                done = subprocess.run(  # noqa: S603 - a located binary; ids pass valid_model
+                    line,
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=timeout,
+                    **_quiet(),
+                )
         except subprocess.TimeoutExpired as exc:
             raise MagnitudeError("Magnitude took too long to answer. Try again.") from exc
         except OSError as exc:
@@ -580,19 +647,23 @@ class Engine:
             raise _error(str(message or ""), str(error.get("code") or "") if error else "")
         return data if isinstance(data, dict) else {}
 
-    def act(self, action: str, model: str) -> None:
-        """Pull, cancel, load, stop or rm, on one model."""
+    def act(self, action: str, model: str, wanted: Callable[[], bool] | None = None) -> None:
+        """Pull, cancel, load, stop or rm, on one model. A load is over when it isn't *wanted* any
+        more: Magnitude answers it only once the model before has finished what it is writing."""
         if action not in ("pull", "cancel", "load", "stop", "rm"):
             raise ValueError(action)
         if not valid_model(model):
             raise MagnitudeError("That isn't a model Magnitude can use.")
         if action == "load":
             self.limit_context(model)
+        elif action in ("stop", "rm"):
+            self._ours.discard(model)
         try:
             # A pull answers once it is queued, but looks the files up on Hugging Face first.
-            self._run("models", action, model, timeout=180.0 if action == "pull" else 60.0)
+            limit = {"pull": 180.0, "load": 3600.0 if wanted else 60.0}.get(action, 60.0)
+            self._run("models", action, model, timeout=limit, wanted=wanted)
         finally:
-            self._outdated = self._models.mark()
+            self.changed()
 
     def delete(self, model: str) -> None:
         """Remove a model, freeing its memory first: Windows keeps a file that is still open."""
@@ -616,6 +687,9 @@ class Engine:
         A size somebody chose in Magnitude is theirs and stays. Best-effort: without this the
         model still answers, only slower.
         """
+        listed = {m["id"]: m["state"] for m in self._models.last().value or []}
+        if listed.get(model) not in _RESIDENT:
+            self._ours.add(model)
         if model in self._sized or not valid_model(model) or not alive(base_url()):
             return
         try:
@@ -623,7 +697,7 @@ class Engine:
             chosen = (sizes.get("current") or {}).get("_tag")
             if chosen == "Auto" and int(sizes.get("autoRung") or 0) > MAX_CONTEXT:
                 self._run("models", "context", model, str(MAX_CONTEXT))
-                self._outdated = self._models.mark()
+                self.changed()
                 note_model(model, MAX_CONTEXT)
         except (MagnitudeError, TypeError, ValueError):
             _log.warning("could not limit the context of %s", model, exc_info=True)
@@ -764,17 +838,24 @@ class Engine:
 
     def _remember(self, rows: list[dict]) -> None:
         keep = ("id", "name", "quant", "size", "params", "external", "found_in")
-        before = {m["id"]: m.get("context") for m in self.known_models()}
-        known = [
-            # It says how long a chat a model takes only once it has tried it out here, and starts
-            # over with that whenever something changed.
-            {**{key: m[key] for key in keep}, "context": m["context"] or before.get(m["id"]) or 0}
-            for m in rows
-            if m["state"] in HAVE
-        ]
+        before = {m["id"]: m for m in self.known_models()}
+        known = []
+        for m in rows:
+            if m["state"] not in HAVE:
+                continue
+            # It says how long a chat a model takes, and whether it can see, only once it has tried
+            # it out here, and starts over with that whenever something changed.
+            last = before.get(m["id"]) or {}
+            sees = last.get("vision") if m["vision"] is None else m["vision"]
+            context = m["context"] or last.get("context") or 0
+            known.append({**{key: m[key] for key in keep}, "context": context, "vision": sees})
         if known != self.known_models():
             self._known = known
             storage.put(_NAMESPACE, "models", known)
+
+    def changed(self) -> None:
+        """Something happened that the last look can't know of, such as a crash."""
+        self._outdated = self._models.mark()
 
     def look(self, patience: float) -> Answer:
         """Every model Magnitude knows of here (`simplify`), without waiting long for it.

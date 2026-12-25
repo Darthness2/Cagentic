@@ -2598,7 +2598,7 @@ function waysOut({how,code,text},note){
   if(code==='not_installed') return note.looked&&modelState(spec).kind!=='missing'?[again,other]:[other,['Download it',()=>findModel(spec,true)]];
   if(code==='cant_run'||says('Pick another model.')) return [other];
   if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
-  if(code==='no_memory') return [other,tune('Lower the context length','num_ctx'),again];
+  if(code==='no_memory') return isBig(spec)?[other,again]:[other,tune('Lower the context length','num_ctx'),again];
   if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],...(says('context length')&&_ctxUsage?.adjustable?[tune('Raise the context length','num_ctx')]:[])];
   if(says('Turn thinking off')) return [tune('Change it in Tuning','think'),again,other];
   if(says('"Give up after"')) return [again,other,tune('Wait longer','read_timeout')];

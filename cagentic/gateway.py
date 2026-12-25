@@ -914,7 +914,7 @@ class Gateway:
         )
         self.big_pulls.recall()
         self.big_memory = local_models.Memory(
-            make_room=lambda *hold: self._make_room("magnitude", *hold)
+            make_room=lambda hold: self._make_room("magnitude", hold), answering=self._in_use
         )
         self._what_runs = model_memory.Latest(self._ask_what_runs)
 
@@ -3192,7 +3192,10 @@ class Gateway:
         status = self.model_memory.status(wait)
         if magnitude.executable() is None:
             return {**status, "big": False}
-        rows = [*status["models"], *self.big_memory.rows()]
+        rows = [
+            *status["models"],
+            *self.big_memory.rows(model_memory.PATIENCE if wait else 0),
+        ]
         return {**status, "big": True, "models": rows, "total": sum(r["size"] for r in rows)}
 
     def unload_model(self, model: str, everything: bool = False) -> tuple[dict, int]:

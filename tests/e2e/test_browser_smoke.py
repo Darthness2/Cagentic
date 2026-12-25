@@ -411,6 +411,22 @@ def test_a_failed_reply_is_put_right_where_it_failed(page, app):
     assert errors == []
 
 
+def test_a_model_magnitude_runs_is_not_sent_to_a_setting_that_does_nothing(page):
+    # Magnitude chooses the context length itself; the one in Tuning is Ollama's.
+    pg, errors = page
+    ways = pg.evaluate(
+        """specs => specs.map(spec => { state.settings.model=spec;
+          return waysOut({how:'failed',code:'no_memory',text:'This model ran out of memory.'})
+            .map(w => w[0]); })""",
+        ["magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf", "qwen4:35b"],
+    )
+    assert ways == [
+        ["Try another model", "Try again"],
+        ["Try another model", "Lower the context length", "Try again"],
+    ]
+    assert errors == []
+
+
 def test_a_reply_stopped_while_it_only_thought_can_be_tried_again(page):
     # It ended in "This reply was stopped." and nothing to press: Regenerate was hidden until the
     # pointer found it, beside a thought and no answer.
