@@ -390,7 +390,7 @@ class TestEditNamesOneMessage(_GatewayCase):
         before = self._shown()
         self.gw.edit_and_resend(0, "one again", self._emit, "an id that is gone")
         self.assertEqual(self._shown(), before)
-        self.assertIn("condensed", self.events[-1][1]["text"])
+        self.assertIn("no longer in the saved chat", self.events[-1][1]["text"])
         self.assertIn("error", self.gw.delete_message(0, "an id that is gone"))
         self.assertEqual(self._shown(), before)
 
@@ -424,6 +424,19 @@ class TestEditNamesOneMessage(_GatewayCase):
         self.gw.edit_and_resend(0, action["message"], self._emit, action["id"])
         self.assertEqual(self.client.users()[0].count("FILE BODY"), 1)
         self.assertEqual(self._shown()[0], "sum up @notes.txt")
+
+    def test_a_message_whose_page_is_gone_stays_in_the_chat(self) -> None:
+        # Stop, or a closed window, before the first event: the page had shown the message, and
+        # it was in no saved chat.
+        from cagentic.gateway import _ClientGone
+
+        def gone(_kind: str, _data: dict) -> None:
+            raise _ClientGone()
+
+        self._say("one")
+        with self.assertRaises(_ClientGone):
+            self.gw.run_turn("two", gone)
+        self.assertEqual(self._shown(), ["one", "re: one", "two"])
 
     def test_a_regenerated_reply_that_is_stopped_keeps_what_was_written(self) -> None:
         from cagentic.engine import Message

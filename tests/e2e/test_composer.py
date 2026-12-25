@@ -28,7 +28,8 @@ PORT = 18981
 
 
 class EchoClient:
-    """Answers "re: <last line>". A last line with "slow" streams for a while; "fail" fails."""
+    """Answers "re: <last line>". A last line with "slow" streams for a while, "quiet" says
+    nothing for a while first, and "fail" fails."""
 
     def __init__(self) -> None:
         self.requests: list[list[dict]] = []
@@ -54,6 +55,8 @@ class EchoClient:
 
     def chat_stream_assembled(self, model=None, messages=(), **_k):
         said = self._answer(messages)
+        if "quiet" in said:
+            time.sleep(1.5)
         if "slow" in said:
             for i in range(60):
                 yield ("delta", f"word{i} ")
@@ -185,6 +188,133 @@ def test_a_condensed_message_keeps_its_text_and_so_does_the_edit(page, app):
     page.fill(".edit-area", "one again")
     page.press(".edit-area", "Enter")
     page.click("#confirmOk")
-    assert until(lambda: page.query_selector(".note-row.err:has-text('were condensed')"))
+    assert until(
+        lambda: page.query_selector(".note-row.err:has-text('no longer in the saved chat')")
+    )
     assert rows(page) == ["one", "re: one", "two", "re: two"]
     assert page.input_value("#input") == "one again"
+
+
+# -- queueing, stopping and drafts ----------------------------------------------
+
+
+def start(pg, text: str) -> None:
+    say(pg, text, wait=False)
+    assert until(lambda: busy(pg))
+
+
+def attach(pg, name: str, data: bytes) -> None:
+    pg.set_input_files(
+        "#fileInput", files=[{"name": name, "mimeType": "text/plain", "buffer": data}]
+    )
+    assert until(lambda: name in attached(pg) and not pg.query_selector(".attach-chip.pending"))
+
+
+def attached(pg) -> str:
+    return " ".join(pg.locator(".attach-chip").all_inner_texts())
+
+
+def test_everything_written_during_a_reply_is_sent(page, app):
+    # A second message replaced the first one, and a file attached meanwhile was left behind.
+    gw, _workspace = app
+    start(page, "slow")
+    attach(page, "one.txt", b"what the file says")
+    say(page, "first thought", wait=False)
+    say(page, "second thought", wait=False)
+    assert until(lambda: len(saved(gw)) >= 4 and not busy(page) and "re: slow" in rows(page)[1])
+    sent = " ".join(m for m in saved(gw) if "thought" in m)
+    assert "first thought" in sent and "second thought" in sent and "what the file says" in sent
+
+
+def test_a_waiting_message_never_goes_to_another_chat(page, app):
+    # Opening another chat ended the reply, and the message waiting for it was sent there.
+    gw, _workspace = app
+    say(page, "chat one")
+    one = page.evaluate("state.currentId")
+    page.evaluate("newChat()")
+    assert until(lambda: not rows(page))
+    say(page, "chat two")
+    two = page.evaluate("state.currentId")
+    start(page, "slow")
+    say(page, "for chat two", wait=False)
+    page.evaluate(f"loadChat('{one}')")
+    assert until(lambda: rows(page) == ["chat one", "re: chat one"] and not busy(page))
+    time.sleep(0.5)
+    assert rows(page) == ["chat one", "re: chat one"]
+    assert page.input_value("#input") == ""
+    page.evaluate(f"loadChat('{two}')")
+    assert until(lambda: page.input_value("#input") == "for chat two")
+
+
+def test_what_was_not_sent_is_still_there_after_a_reload(page):
+    say(page, "hello")
+    start(page, "slow")
+    attach(page, "one.txt", b"what the file says")
+    say(page, "waiting", wait=False)
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    assert until(lambda: page.input_value("#input") == "waiting")
+    assert "one.txt" in attached(page)
+
+
+def test_an_attached_file_stays_with_its_chat(page):
+    # It stayed in the box and went out with the next message of whichever chat was opened.
+    say(page, "chat one")
+    one = page.evaluate("state.currentId")
+    attach(page, "for-one.txt", b"1")
+    page.evaluate("newChat()")
+    assert until(lambda: not rows(page))
+    assert attached(page) == ""
+    page.evaluate(f"loadChat('{one}')")
+    assert until(lambda: "for-one.txt" in attached(page))
+
+
+def test_what_is_typed_during_the_first_reply_does_not_reach_the_next_new_chat(page):
+    start(page, "slow")
+    page.type("#input", "typed meanwhile")
+    assert until(lambda: not busy(page))
+    page.evaluate("newChat()")
+    assert until(lambda: not rows(page))
+    assert page.input_value("#input") == ""
+
+
+def test_a_message_right_after_stop_is_sent(page, app):
+    # A model that is still reading only notices Stop at its first word, and until then the next
+    # message was refused with "Cagentic is still working on the previous message."
+    gw, _workspace = app
+    say(page, "hello")
+    start(page, "quiet")
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+    say(page, "next")
+    assert rows(page)[-2:] == ["next", "re: next"]
+    assert until(lambda: saved(gw)[-2:] == ["next", "re: next"])
+
+
+def test_a_message_stopped_while_it_waited_stays_in_the_chat(page, app):
+    gw, _workspace = app
+    say(page, "hello")
+    start(page, "quiet")
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+    start(page, "slow after stop")
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+    assert until(lambda: saved(gw)[2:4] == ["quiet", "slow after stop"])
+
+
+def test_stop_never_sends_the_waiting_message(page):
+    # The page told the gateway first and let go of the reply after that. A reply that ended by
+    # itself in between sent the waiting message, and Stop then cut off its answer.
+    say(page, "hello")
+    start(page, "quiet")
+    say(page, "waiting", wait=False)
+    page.evaluate(
+        "() => { const f = window.fetch; window.fetch = (u, o) => String(u).includes('/api/abort')"
+        " ? new Promise(r => setTimeout(() => r(f(u, o)), 2500)) : f(u, o); }"
+    )
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+    time.sleep(0.5)
+    assert page.input_value("#input") == "waiting"
+    assert rows(page) == ["hello", "re: hello", "quiet"]

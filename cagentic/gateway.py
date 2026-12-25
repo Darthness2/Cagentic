@@ -109,9 +109,9 @@ LAN_PAUSED = (
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
 
-# What Edit and Regenerate get when the message is no longer in the chat's history.
-CONDENSED = (
-    "Older messages in this chat were condensed to save space, so this one can't be sent again. "
+# What Edit and Regenerate get for a message the page still shows and the chat no longer has.
+NOT_IN_CHAT = (
+    "This message is no longer in the saved chat, so it can't be sent again. "
     "Write a new message instead."
 )
 
@@ -1278,6 +1278,15 @@ class Gateway:
             # don't pretend we interrupted it.
             self.engine._abort_turn = False
         return got
+
+    def _claim_turn(self, timeout: float = 20.0) -> bool:
+        """Take the turn lock for a new message, or say that a reply is running.
+
+        A reply that was stopped is waited for: a model still reading the prompt only notices
+        at its first word, and the message sent right after Stop was refused until then."""
+        if self._turn_lock.acquire(blocking=False):
+            return True
+        return self.engine._abort_turn and self._turn_lock.acquire(timeout=timeout)
 
     def is_busy(self) -> bool:
         """Is a turn in flight, on the main engine or any saved-session actor?
@@ -3613,7 +3622,7 @@ class Gateway:
         target = _find_user_message(self.engine.messages, index, message_id)
         if target is None:
             self._turn_lock.release()
-            emit("error", {"text": CONDENSED})
+            emit("error", {"text": NOT_IN_CHAT})
             return
         # The web page it was sent with belongs to the question, not to one answer.
         page = str(self.engine.messages[target].get("_page_context") or "")
@@ -3659,7 +3668,7 @@ class Gateway:
         try:
             target = _find_user_message(self.engine.messages, index, message_id)
             if target is None:
-                return {"error": "That message is no longer in this chat."}
+                return {"error": "This message is no longer in the saved chat."}
             # Truncate everything from this user message onward
             self.engine.messages = self.engine.messages[:target]
             self._save_current()
@@ -4627,7 +4636,7 @@ class _Handler(BaseHTTPRequestHandler):
             elif not gw._model_spec:
                 self._json({"error": NO_MODEL}, status=409)
                 return
-            elif not gw._turn_lock.acquire(blocking=False):
+            elif not gw._claim_turn():
                 # Reject before beginning an SSE response. The browser can
                 # then roll back its optimistic user bubble and restore the
                 # draft instead of displaying a rejected message as sent.
@@ -4653,7 +4662,7 @@ class _Handler(BaseHTTPRequestHandler):
             message_id = str(b.get("id") or "")
             if message_id and _find_user_message(gw.engine.messages, -1, message_id) is None:
                 # Answered before the stream begins, so the page can leave the chat as it is.
-                self._json({"error": CONDENSED}, status=409)
+                self._json({"error": NOT_IN_CHAT}, status=409)
                 return
             self._stream_chat_edit(
                 int(b.get("index") or 0), str(b.get("message", "")).strip(), message_id

@@ -1535,13 +1535,15 @@ class QueryEngine:
             # reads rather than as chat the user has to scroll past.
             prompt = f"{prompt}\n\n[hook] {prompt_note}"
         user_msg, attachment_count = self.user_message(prompt, visible_prompt, page_context)
+        # In the chat before anyone is told: a front end that is gone by then (Stop pressed, window
+        # closed) ends the turn at the next line, and the message was on the page but never saved.
+        self.messages.append(user_msg)
         yield Message("user", {"text": visible_prompt, "id": user_msg["_id"]})
         if attachment_count:
             noun = "file" if attachment_count == 1 else "files"
             yield Message("info", {"text": f"attached {attachment_count} {noun} to this turn"})
 
         self._record_transcript("user", visible_prompt)
-        self.messages.append(user_msg)
         # Stamp edits made from here on with this turn's number, so /rewind can
         # restore "everything since turn N" as one unit.
         self.state.update(turn_index=int(getattr(self.state, "turn_index", 0)) + 1)
