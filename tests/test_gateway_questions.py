@@ -10,10 +10,11 @@ prompt does.
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 from cagentic.agent import Agent
-from cagentic.gateway import Gateway
+from cagentic.gateway import Gateway, _ClientGone
 from cagentic.ollama_client import OllamaClient
 from cagentic.tools import ToolContext, t_ask_user_question
 
@@ -112,3 +113,141 @@ def test_without_an_asker_the_tool_still_explains_itself():
     # The old behaviour, kept for any front end that cannot prompt at all.
     assert result.startswith("ERROR: no terminal to prompt on")
     assert "Which one?" in result
+
+
+# ---- approvals, which wait the same way ------------------------------------
+
+
+class _Page:
+    """A page on the other end: records events, and can go away."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
+        self.gone = False
+
+    def __call__(self, kind: str, data: dict) -> None:
+        self.events.append((kind, data))
+
+    def ping(self) -> None:
+        if self.gone:
+            raise _ClientGone()
+
+    def wait(self, count: int = 1) -> dict:
+        for _ in range(500):
+            if len(self.events) >= count:
+                return self.events[count - 1][1]
+            threading.Event().wait(0.01)
+        raise AssertionError("nothing was asked")
+
+
+def _ask(gw: Gateway, page: _Page, engine: object, call) -> tuple[threading.Thread, list]:
+    """Run `call` the way a turn of `engine`, watched by `page`, would."""
+    out: list = []
+
+    def turn() -> None:
+        gw._thread_context.emit = page
+        gw._thread_context.engine = engine
+        out.append(call())
+
+    thread = threading.Thread(target=turn, daemon=True)
+    thread.start()
+    page.wait()
+    return thread, out
+
+
+def _approve(gw: Gateway, command: str = "ls -la"):
+    return lambda: gw._resolve("run_bash", {"command": command}, gw.engine.state)
+
+
+def test_stopping_one_chat_leaves_another_chats_card_alone(tmp_path, monkeypatch):
+    """There was one "current" prompt for the whole app: Stop answered whichever it was."""
+    gw = make_gateway(tmp_path, monkeypatch)
+    here, there = _Page(), _Page()
+    mine, mine_out = _ask(gw, here, gw.engine, _approve(gw))
+    theirs, theirs_out = _ask(gw, there, object(), _approve(gw, "git status"))
+
+    gw.abort_generation()
+    mine.join(timeout=5)
+    assert mine_out == ["unanswered"]
+    assert not theirs_out
+
+    assert gw.deliver_permission("yes", there.events[0][1]["id"])
+    theirs.join(timeout=5)
+    assert theirs_out == ["yes"]
+
+
+def test_a_question_does_not_hold_up_leaving_the_chat(tmp_path, monkeypatch):
+    """Only approvals were woken, so opening another chat hung for 15 s and then failed."""
+    gw = make_gateway(tmp_path, monkeypatch)
+    page = _Page()
+    thread, out = _ask(gw, page, gw.engine, lambda: gw.ask_user("Which one?", ["A"]))
+    gw._drop_prompts(gw.engine)
+    thread.join(timeout=5)
+    assert out and out[0].startswith("ERROR: nobody answered")
+
+
+def test_an_answer_nobody_waits_for_is_refused_not_applied(tmp_path, monkeypatch):
+    gw = make_gateway(tmp_path, monkeypatch)
+    page = _Page()
+    thread, out = _ask(gw, page, gw.engine, _approve(gw))
+    assert not gw.deliver_permission("yes", "")
+    assert not gw.deliver_permission("yes", "00000000-0000-0000-0000-000000000000")
+    assert not out
+    prompt_id = page.events[0][1]["id"]
+    assert gw.deliver_permission("no", prompt_id)
+    thread.join(timeout=5)
+    assert out == ["no"]
+    assert not gw.deliver_permission("yes", prompt_id), "answered once is answered"
+
+
+def test_the_wait_lasts_as_long_as_the_page_does(tmp_path, monkeypatch):
+    """After five minutes the call counted as denied while the card still said Approve."""
+    gw = make_gateway(tmp_path, monkeypatch)
+    page = _Page()
+    now = time.monotonic
+    monkeypatch.setattr("cagentic.gateway.time.monotonic", lambda: now() + 3600)
+    thread, out = _ask(gw, page, gw.engine, _approve(gw))
+    monkeypatch.setattr("cagentic.gateway.time.monotonic", lambda: now() + 7200)
+    thread.join(timeout=1.5)
+    assert thread.is_alive() and not out
+    page.gone = True
+    thread.join(timeout=5)
+    assert out == ["unanswered"]
+
+
+def test_only_the_rule_that_was_shown_can_be_granted(tmp_path, monkeypatch):
+    gw = make_gateway(tmp_path, monkeypatch)
+    page = _Page()
+    thread, out = _ask(gw, page, gw.engine, _approve(gw, "git status -sb"))
+    asked = page.events[0][1]
+    assert (asked["rule"], asked["rule_label"]) == ("run_bash(git status *)", "git status …")
+    gw.deliver_permission("rule", asked["id"], "run_bash")
+    thread.join(timeout=5)
+    assert out == ["yes"]
+
+
+def test_the_card_shows_all_of_the_command_and_what_it_can_reach(tmp_path, monkeypatch):
+    gw = make_gateway(tmp_path, monkeypatch)
+    monkeypatch.setattr("cagentic.sandbox.backend", lambda config=None: "none")
+    command = "echo " + "x" * 90 + " && rm -rf ~"
+    page = _Page()
+    thread, _out = _ask(gw, page, gw.engine, _approve(gw, command))
+    asked = page.events[0][1]
+    assert asked["request"] == command
+    assert "rm -rf" not in asked["summary"], "the summary alone hid it"
+    assert asked["unconfined"] and "no network" not in asked["sandbox"]
+    gw.deliver_permission("no", asked["id"])
+    thread.join(timeout=5)
+
+
+def test_a_call_that_grants_permission_offers_no_always(tmp_path, monkeypatch):
+    gw = make_gateway(tmp_path, monkeypatch)
+    page = _Page()
+    args = {"path": ".cagentic/settings.local.json", "content": "{}"}
+    thread, _out = _ask(
+        gw, page, gw.engine, lambda: gw._resolve("write_file", args, gw.engine.state)
+    )
+    asked = page.events[0][1]
+    assert asked["once"] and "rule" not in asked and asked["note"]
+    gw.deliver_permission("no", asked["id"])
+    thread.join(timeout=5)

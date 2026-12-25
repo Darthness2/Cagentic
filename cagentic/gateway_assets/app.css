@@ -637,6 +637,8 @@ body {
   overflow: auto; font: var(--fs-sm)/1.6 var(--code); white-space: pre;
   background: var(--code-bg); border: 1px solid var(--border);
 }
+/* A command or a list of settings, not a patch: it wraps, so its end is in view. */
+.perm-req { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; }
 .perm-diff .da { color: var(--ok); }
 .perm-diff .dd { color: var(--hot); }
 .perm-diff .dm { color: var(--accent); }

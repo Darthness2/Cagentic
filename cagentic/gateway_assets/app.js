@@ -2142,7 +2142,7 @@ function showPermission(d){
   // know it. The id alone meant nothing to anyone who had not read the source.
   const what=d.label||('Use '+String(d.tool||'a tool').replace(/_/g,' '));
   box.innerHTML='<div class="pq"><span class="pq-kicker">Approval needed</span><strong class="pq-what">'+esc(what)+'</strong>'+
-    (d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
+    (d.summary&&!d.request?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
   // Show the patch before the buttons — approving a file change you can't see
   // is exactly what this preview exists to prevent.
   if(d.diff){
@@ -2156,12 +2156,17 @@ function showPermission(d){
       span.textContent=line+'\n'; pre.appendChild(span);
     });
     box.appendChild(pre);
+  } else if(d.request){
+    // The whole of it. The summary is one cut line, and the end of a long command
+    // is exactly the part that matters.
+    const pre=document.createElement('pre'); pre.className='perm-diff perm-req';
+    pre.textContent=d.request; pre.tabIndex=0; box.appendChild(pre);
   }
-  // What the user needs to know before deciding, not after: which sandbox a
-  // command will run under, and whether it asked for network access.
+  // What the user needs to know before deciding, not after: what a command can
+  // reach, and whether it asked for the network.
   const facts=[];
-  if(d.sandbox) facts.push({text:d.sandbox, warn:/unconfined/.test(d.sandbox)});
-  if(d.network) facts.push({text:'requests network access', warn:true});
+  if(d.sandbox) facts.push({text:d.sandbox, warn:!!d.unconfined});
+  if(d.network) facts.push({text:'Asks for the network', warn:true});
   if(d.note) facts.push({text:d.note, warn:true});
   if(facts.length){
     const row=document.createElement('div'); row.className='perm-facts';
@@ -2173,25 +2178,34 @@ function showPermission(d){
     box.appendChild(row);
   }
   const btns=document.createElement('div'); btns.className='perm-btns';
-  const answer=(a,past,rule)=>{
-    const denied=a==='no';
+  const summary=d.summary||String(d.request||'').split('\n')[0].slice(0,120);
+  const decide=(past,denied)=>{
     box.classList.add('decided');
-    box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'</div>'+
+    box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(summary?'<span class="pq-sum">'+esc(summary)+'</span>':'')+'</div>'+
       '<div class="perm-decided'+(denied?' denied':'')+'"><svg class="ico sm" aria-hidden="true"><use href="#'+(denied?'i-close':'i-check')+'"/></svg>'+esc(past)+'</div>';
+  };
+  const answer=(a,past,rule)=>{
+    decide(past,a==='no');
     // The buttons that had focus are gone; go back to the composer, not <body>.
     if(!_visibleDialog()) input.focus();
-    fetch('/api/permission',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})});
+    // "Approved" is only true once Cagentic has taken the answer.
+    postAnswer('/api/permission',rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})
+      .then(taken=>{ if(!taken&&a!=='no') decide('Too late: this was no longer waiting, so nothing ran',true); });
   };
   const choices=[['yes','Approve','Approved',null]];
   // Offer the narrow standing grant ahead of the blanket one — "always allow
   // git status" is a far smaller decision than "always allow every command".
-  if(d.rule) choices.push(['rule','Always allow '+d.rule,'Always allowed: '+d.rule,d.rule]);
-  choices.push(['always','Always allow this tool','Always allowed',null]);
+  // Both end when Cagentic closes, and say so.
+  if(d.rule){
+    const covers=d.rule_label||d.rule;
+    choices.push(['rule','Always allow '+covers,'Approved. Won’t ask again for '+covers+' until you close Cagentic',d.rule]);
+  }
+  if(!d.once) choices.push(['always',d.any_label||'Always allow this tool','Approved. Won’t ask again for this until you close Cagentic',null]);
   choices.push(['no','Deny','Denied',null]);
   choices.forEach(([a,l,p,rule])=>{
     const b=document.createElement('button'); b.type='button';
     b.className=a==='rule'?'rule':a; b.textContent=l;
+    if(a==='rule'||a==='always') b.title='Until you close Cagentic';
     if(a==='yes') b.innerHTML=esc(l)+'<kbd>Enter</kbd>';
     if(a==='no') b.innerHTML=esc(l)+'<kbd>Esc</kbd>';
     b.onclick=()=>answer(a,p,rule); btns.appendChild(b);
@@ -2208,6 +2222,14 @@ function showPermission(d){
   if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) btns.querySelector('.yes').focus({preventScroll:true});
 }
 
+// Whether the turn that asked was still waiting for this answer.
+async function postAnswer(url,body){
+  try{
+    const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    return r.ok;
+  }catch(e){ return false; }
+}
+
 // The model asking *us* something. Distinct from an approval: it wants information, not
 // permission, and the turn is parked on the answer exactly the same way. Before this the tool
 // was terminal-only, so on the web the model was told to ask in its reply instead — which turned
@@ -2217,12 +2239,16 @@ function showQuestion(d){
   box.setAttribute('role','group'); box.setAttribute('aria-label','Question');
   box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>';
 
-  const send=(text)=>{
+  const settle=(text,failed)=>{
     box.classList.add('decided');
     box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>'
-      +'<div class="perm-decided">'+esc(text)+'</div>';
-    fetch('/api/answer',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({id:d.id,answer:text})});
+      +'<div class="perm-decided'+(failed?' denied':'')+'">'+esc(text)+'</div>';
+  };
+  const send=(text)=>{
+    settle(text);
+    if(!_visibleDialog()) input.focus();
+    postAnswer('/api/answer',{id:d.id,answer:text})
+      .then(taken=>{ if(!taken) settle('Too late: this was no longer waiting for an answer',true); });
   };
 
   const options=Array.isArray(d.options)?d.options.filter(Boolean):[];
@@ -2237,7 +2263,7 @@ function showQuestion(d){
   }
 
   // Always offer free text, even with options: a list the model wrote may not contain the
-  // answer, and being unable to say so would park the turn for five minutes.
+  // answer, and the turn is parked until there is one.
   const row=document.createElement('div'); row.className='ask-row';
   const field=document.createElement('input');
   field.type='text'; field.className='ask-input';
@@ -2251,7 +2277,9 @@ function showQuestion(d){
   row.appendChild(field); row.appendChild(go); box.appendChild(row);
 
   getThread().appendChild(box); scrollDown(true);
-  field.focus();
+  // Not while the person is typing something else: the rest of that sentence landed in
+  // here, and their Enter sent it as the answer.
+  if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) field.focus({preventScroll:true});
 }
 
 // ---- SSE STREAM READER (shared) -------------------------------------------
