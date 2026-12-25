@@ -29,7 +29,9 @@ from . import (
     ui,
 )
 from . import diff as _diff
+from . import learn as _learn
 from . import logs as _logs
+from . import memory as _memory
 from . import (
     notes as _notes,
 )
@@ -802,12 +804,15 @@ def _settle_in(agent: Agent) -> None:
     """First thing Cagentic says — a short, warm orientation rather than a
     log dump. Mentions overdue reminders and how much it remembers, so the
     user knows it's picked up where they left off."""
-    name = agent.state.user_name
+    from .tools import ASSISTANT_GROUPS, active_groups
+
+    name, groups = agent.state.user_name, active_groups(agent.state.tool_groups)
     try:
         rems = _reminders.list_all()
         notes_n = len(_notes.list_all())
+        known_n = len(_memory.list_memories(agent.state.workspace))
     except Exception:
-        rems, notes_n = [], 0
+        rems, notes_n, known_n = [], 0, 0
     import time as _t
 
     overdue = [r for r in rems if r.due_at and r.due_at < _t.time() and r.status == "pending"]
@@ -816,7 +821,7 @@ def _settle_in(agent: Agent) -> None:
     if rems:
         bits.append(f"{len(rems)} reminder{'s' if len(rems) != 1 else ''} on your list")
     if notes_n:
-        bits.append(f"{notes_n} note{'s' if notes_n != 1 else ''} I remember")
+        bits.append(f"{notes_n} note{'s' if notes_n != 1 else ''}")
     if bits:
         ui.info("I've got " + " and ".join(bits) + ".")
         # The assistant tool groups are off by default because their schemas cost
@@ -824,14 +829,15 @@ def _settle_in(agent: Agent) -> None:
         # notes and reminders saved came here for them, so say plainly that the
         # data is still there but the model cannot reach it yet — otherwise this
         # line reads as a promise the next turn quietly fails to keep.
-        from .tools import ASSISTANT_GROUPS, active_groups
-
-        missing = sorted(ASSISTANT_GROUPS - active_groups(agent.state.tool_groups))
+        missing = sorted(ASSISTANT_GROUPS - groups)
         if missing:
             ui.meta(f"ask me to use them with /groups enable {' '.join(missing)}")
     else:
         opener = f"I'm here, {name}." if name else "I'm here."
-        ui.info(opener + " Tell me what you need — or ask me to remember something.")
+        offer = " — or ask me to remember something" if "memory" in groups and not known_n else ""
+        ui.info(f"{opener} Tell me what you need{offer}.")
+    if known_n and "memory" in groups:
+        ui.meta(f"I know {known_n} thing{'s' if known_n != 1 else ''} about you  (/memory)")
 
     if overdue:
         print()
@@ -969,6 +975,7 @@ def repl(
     # When the last unconfirmed Ctrl-C arrived at the prompt, so a second press
     # within the window exits and a stray one does not.
     interrupted_at: float = 0.0
+    told_until = time.time()
     while True:
         if queued is not None:
             # Submitted mid-turn via type-ahead — run it straight away rather
@@ -981,6 +988,11 @@ def repl(
             print(ui.prompt_prefix() + line)
         else:
             ui.prepare_for_input()
+            if news := _learn.noticed_since(told_until):
+                # Kept while nobody was here, so nobody saw it happen. The app says it too.
+                told_until = time.time()
+                what = f"{len(news)} things" if len(news) > 1 else news[0]
+                ui.meta(f"noticed in your chats: {what}  (/memory, /skills)")
             print()
             try:
                 line = prompt.ask(ui.prompt_prefix(), default=carried).strip()
@@ -1024,6 +1036,11 @@ def repl(
             arg1 = parts[1] if len(parts) > 1 else ""
             arg2 = parts[2] if len(parts) > 2 else ""
             full_arg = command_utils.full_argument(arg1, arg2)
+
+            if cmd == "learn":
+                # "Did you mean /clear?" is what it said, and that empties the chat.
+                cmd, arg1, arg2 = "memory", "learn", full_arg
+                full_arg = f"learn {full_arg}".strip()
 
             no_argument_commands = {
                 "browser",
@@ -1084,6 +1101,7 @@ def repl(
                     and arg1.lower() in {"add", "done", "delete", "clear"}
                 )
                 or (cmd in {"effort", "host", "model", "name", "stream"} and bool(full_arg))
+                or (cmd == "memory" and arg1.lower() not in {"", "all"} and full_arg != "learn")
             )
             if agent.state.dry_run and dry_run_mutation:
                 ui.warn(f"dry run: would execute {line!r} · no changes made")
@@ -1238,8 +1256,6 @@ def repl(
                     ui.meta("notes are switched off  (/groups enable notes)")
                 continue
             if cmd == "memory":
-                from . import learn as _learn
-                from . import memory as _memory
                 from .tools import active_groups
 
                 mem_action, _, mem_rest = full_arg.partition(" ")
@@ -1251,7 +1267,7 @@ def repl(
                         continue
                     gone = _memory.forget(mem_rest)
                     if gone is None:
-                        ui.warn(f"no memory '{mem_rest}'")
+                        ui.warn(f"no memory has the id '{mem_rest}'  (/memory shows them)")
                     else:
                         ui.info(f"forgot: {gone.text}")
                         agent.engine.refresh_system_prompt()
@@ -1267,6 +1283,18 @@ def repl(
                         ui.warn(str(exc))
                         continue
                     ui.info(f"now: {fixed.text}")
+                    agent.engine.refresh_system_prompt()
+                    continue
+                if mem_action == "undo":
+                    try:
+                        taken_back = _learn.undo_last(agent.messages)
+                    except ValueError as exc:  # MemoryRefused, SkillRefused
+                        ui.warn(str(exc))
+                        continue
+                    if not taken_back:
+                        ui.warn("this chat has changed no memory or skill that can be taken back")
+                        continue
+                    ui.info(taken_back)
                     agent.engine.refresh_system_prompt()
                     continue
                 if mem_action == "clear":
@@ -1293,7 +1321,7 @@ def repl(
                 if mem_action not in {"", "all"}:
                     ui.warn(
                         "usage: /memory [all]  |  /memory edit <id> <text>  |  /memory forget <id>"
-                        "  |  /memory learn on|off  |  /memory clear"
+                        "  |  /memory undo  |  /memory learn on|off  |  /memory clear"
                     )
                     continue
                 if "memory" not in active_groups(agent.state.tool_groups):
@@ -1318,6 +1346,7 @@ def repl(
                         where = "  (this folder)" if mem.scope else ""
                         noticed = "  · noticed" if mem.source == "noticed" else ""
                         ui.list_item(f"{mem.id}  {mem.text}{where}{noticed}")
+                ui.meta("/memory edit <id> <text> corrects one, /memory forget <id> removes one")
                 if not _learn.enabled(cfg):
                     ui.meta("learning from chats is off  (/memory learn on)")
                 continue
@@ -1656,7 +1685,7 @@ def repl(
                     continue
                 ui.warn("usage: /todo  |  /todo add <text>  |  /todo done <n>  |  /todo clear")
                 continue
-            if cmd == "skill":
+            if cmd in ("skill", "skills"):
                 from .config import config_dir
                 from .project_scope import describe_skills, project_dir
 
@@ -1771,7 +1800,8 @@ def repl(
                 _row("mcp", f"{len(mcp_servers)} configured ({', '.join(mcp_servers) or 'none'})")
                 notes_n = len(_notes.list_all())
                 rems_n = len(_reminders.list_all())
-                _row("data", f"{notes_n} notes · {rems_n} active reminders")
+                known_n = len(_memory.list_memories(everything=True))
+                _row("data", f"{known_n} memories · {notes_n} notes · {rems_n} active reminders")
                 _row("github", "logged in" if agent.state.github_token else "no token")
                 from . import sandbox as _sandbox
 

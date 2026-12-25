@@ -385,6 +385,41 @@ def learn(
     return changed
 
 
+def noticed_since(moment: float) -> list[str]:
+    """What was kept of the chats since then without being asked to, the newest first."""
+    from . import memory as _memory
+    from . import skills as _skills
+
+    memories, own_skills = _memory.list_memories(everything=True), _skills.learned_skills()
+    kept = [(m.updated_at, m.text) for m in memories if m.source == "noticed"]
+    for skill in own_skills:
+        if skill.source == "noticed":
+            with contextlib.suppress(OSError):
+                kept.append((skill.path.stat().st_mtime, f"how to do '{skill.name}'"))
+    return [text for at, text in sorted(kept, reverse=True) if at > moment]
+
+
+def kept_by(done: dict) -> Any:
+    """Who can take back what a call did (the `_undo` of its message): memory or skills."""
+    from . import memory as _memory
+    from . import skills as _skills
+
+    return _skills if "skill" in done else _memory
+
+
+def undo_last(messages: list[dict]) -> str:
+    """Take back the last thing a chat did to a memory or a skill. Returns what that was, or
+    nothing when there is none that still holds."""
+    for done in (m["_undo"] for m in reversed(messages) if m.get("_undo")):
+        if kept_by(done).still_holds(done):
+            kept_by(done).undo(done)
+            if "skill" in done:
+                return f"the skill '{done['skill']}' is as it was before"
+            before = done.get("before")
+            return f"back to: {before['text']}" if before else f"forgot: {done['now']}"
+    return ""
+
+
 class Learner:
     """Which part of an engine's chat still has to be learned from.
 

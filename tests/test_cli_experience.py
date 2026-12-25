@@ -203,6 +203,79 @@ def test_the_terminal_can_correct_a_memory(tmp_path, monkeypatch, capsys):
     assert "looks like a password" in said and "memory is switched off" in said
 
 
+def test_the_terminal_says_what_was_noticed_and_takes_back_what_was_kept(
+    tmp_path, monkeypatch, capsys
+):
+    """The app has a line with Undo and a notice; the terminal had neither."""
+    from cagentic import memory
+    from cagentic.tools import dispatch
+
+    agent = _agent(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
+    for text in ("Sam likes tea", "Sam likes black tea", "Sam lives in Izmir"):
+        ctx = agent.ctx
+        said = dispatch("memory", {"op": "remember", "text": text}, ctx)
+        agent.messages.append({"role": "tool", "content": said, "_undo": ctx.undo})
+
+    class _Away(_ScriptedPrompt):
+        def ask(self, prefix: str, default: str = "") -> str:
+            line = super().ask(prefix, default)
+            if line == "/cost":
+                memory.remember("Sam studies physics", source="noticed")  # nobody is typing
+            return line
+
+    lines = ("/cost", "/memory undo", "/memory undo", "/memory undo", "/memory undo", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _Away(*lines))
+    assert cli.repl(agent, {}) == 0
+    out = capsys.readouterr().out
+    assert out.count("noticed in your chats: Sam studies physics") == 1
+    steps = ["forgot: Sam lives in Izmir", "back to: Sam likes tea", "forgot: Sam likes tea"]
+    assert [out.index(step) for step in steps] == sorted(out.index(step) for step in steps)
+    assert "changed no memory or skill that can be taken back" in out
+    assert [m.text for m in memory.list_memories()] == ["Sam studies physics"]
+
+
+def test_memory_commands_change_nothing_in_a_dry_run(tmp_path, monkeypatch, capsys):
+    """`/memory forget` and `/memory clear` really deleted, whatever the start screen said."""
+    from cagentic import learn, memory
+
+    agent = _agent(tmp_path, monkeypatch)
+    kept, _ = memory.remember("Sam lives in Izmir")
+    agent.state.update(dry_run=True)
+    changes = (
+        f"/memory forget {kept.id}",
+        f"/memory edit {kept.id} Sam lives in Berlin",
+        "/memory clear --yes",
+        "/memory undo",
+        "/memory learn off",
+        "/learn off",
+    )
+    cfg: dict = {}
+    lines = (*changes, "/memory", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda **_: _ScriptedPrompt(*lines))
+    assert cli.repl(agent, cfg) == 0
+    out = capsys.readouterr().out
+    assert out.count("dry run: would execute") == len(changes)
+    assert f"{kept.id}  Sam lives in Izmir" in out  # looking is fine
+    assert [m.text for m in memory.list_memories()] == ["Sam lives in Izmir"] and learn.enabled(cfg)
+
+
+def test_the_terminal_offers_to_remember_only_when_it_can(tmp_path, monkeypatch, capsys):
+    from cagentic import memory
+    from cagentic.tools import active_groups
+
+    agent = _agent(tmp_path, monkeypatch)
+    cli._settle_in(agent)
+    assert "ask me to remember something" in capsys.readouterr().out
+    memory.remember("Sam lives in Izmir")
+    cli._settle_in(agent)
+    assert "I know 1 thing about you  (/memory)" in capsys.readouterr().out
+    agent.state.update(tool_groups=active_groups(None) - {"memory"})
+    cli._settle_in(agent)
+    out = capsys.readouterr().out
+    assert "remember" not in out and "I know" not in out
+
+
 def test_a_skill_loaded_by_hand_reaches_the_model(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     folder = tmp_path / ".cagentic" / "skills"
@@ -1541,12 +1614,16 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         assert cli.repl(agent, {}) == 0, name
 
 
-def test_terminal_command_aliases_have_safe_smoke_paths(tmp_path, monkeypatch):
+def test_terminal_command_aliases_have_safe_smoke_paths(tmp_path, monkeypatch, capsys):
     agent = _agent(tmp_path, monkeypatch)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli._reminders, "list_all", lambda **_kwargs: [])
-    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/reminders", "/quit"))
+    lines = ("/reminders", "/skills", "/learn", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
     assert cli.repl(agent, {}) == 0
+    # "Did you mean /clear?" was the answer to /learn, and that empties the chat.
+    out = capsys.readouterr().out
+    assert "learning from chats is on" in out and "unknown command" not in out
 
 
 def test_exit_command_is_removed_and_quit_is_the_only_leave_command(tmp_path, monkeypatch, capsys):

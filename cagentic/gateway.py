@@ -506,13 +506,6 @@ def _attachments(text: str, uploads: dict) -> list[dict]:
     return found
 
 
-def _undo_module(done: dict) -> Any:
-    """Who takes back what a call did: memory or skills."""
-    from . import memory, skills
-
-    return skills if "skill" in done else memory
-
-
 def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> list[dict]:
     """Pair an assistant message's stored tool_calls with the result
     messages recorded right after it, in call order.
@@ -579,7 +572,7 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
         }
         if undo:
             # False once the memory or the skill has been changed again since.
-            detail["undo"] = undo if _undo_module(undo).still_holds(undo) else False
+            detail["undo"] = undo if _learn.kept_by(undo).still_holds(undo) else False
         # What these two put on the page besides their row. The stream sends it as an event of
         # its own; a chat opened again has only the call to rebuild it from.
         if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
@@ -3557,7 +3550,7 @@ class Gateway:
     def memory_undo(self, data: dict) -> dict:
         """Take back what one call in a chat did to a memory or a skill."""
         try:
-            _undo_module(data).undo(data)
+            _learn.kept_by(data).undo(data)
         except ValueError as exc:  # MemoryRefused, SkillRefused
             return {"error": str(exc)[:1].upper() + str(exc)[1:]}
         self._refresh_shared_prompts()

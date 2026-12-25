@@ -264,6 +264,12 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 ### Personal
 | | |
 |---|---|
+| `/memory` | what Cagentic knows about you (`/memory all`: in every folder) |
+| `/memory edit <id> <text>` | correct one memory |
+| `/memory forget <id>` | remove one |
+| `/memory undo` | take back the last thing this chat did to a memory or skill |
+| `/memory learn on\|off` | whether it learns from your chats while you are away |
+| `/memory clear` | forget everything (asks first) |
 | `/notes` | list saved notes |
 | `/note <name>` | show one note |
 | `/remind` | list active reminders |
