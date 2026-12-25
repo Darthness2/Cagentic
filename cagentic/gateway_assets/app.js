@@ -2222,8 +2222,74 @@ function addNote(text, how){
 }
 // Why a reply ends where it does: stopped, failed or cut off. Saved with the chat (`ending`), so
 // this line is the same live and after coming back to it, where the reason used to be gone and
-// only the question was left. A failure's `code` says which way out to offer beside it.
-function addEnding(e){ return e&&e.text?addNote(e.text,{bad:e.how==='failed'}):null; }
+// only the question was left. The sentences are written for the terminal too, so the part that only
+// says what a button here does is left out.
+const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Turn thinking off, or raise|Then send your message again\.$|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
+function endingText(text,ways){
+  if(!ways.length) return text;
+  return text.replace(SAID_BY_BUTTON,'').replace(/^"([^"]+)"(?= isn't installed)/,(all,name)=>modelTitle(name));
+}
+function addEnding(e){
+  if(!e||!e.text) return null;
+  const failed=e.how==='failed', n=document.createElement('div');
+  n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
+  n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
+  getThread().appendChild(n); paintEnding(n); scrollDown();
+  // Until it has looked again, the page still believes what this failure just disproved.
+  const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'?memPoll():null;
+  if(look) look.then(()=>{ n.looked=true; paintEnding(n); });
+  return n;
+}
+// Drawn again when a model comes, goes or loads: once the missing model is back or Ollama is
+// running, what is left to do is to ask again.
+function paintEnding(n){
+  const ways=waysOut(n.ending,n), box=n.querySelector('.note-acts'), now=ways.map(w=>w[0]).join('|');
+  if(n.busy||n.shown===now) return;
+  n.shown=now;
+  n.querySelector('.note-text').textContent=endingText(n.ending.text,ways);
+  box.replaceChildren(...ways.map(([label,run,during])=>{
+    const b=document.createElement('button'); b.type='button'; b.className='note-act'; b.textContent=label;
+    b.onclick=async()=>{
+      if(state.busy||n.busy) return;
+      if(during){ n.busy=b.disabled=true; b.textContent=during; }
+      await run();
+      if(during){ n.busy=false; n.shown=''; paintEnding(n); }
+    };
+    return b;
+  }));
+}
+function paintLastEnding(){ const n=log.querySelector('.j-thread > .ending:last-child'); if(n&&n.ending) paintEnding(n); }
+// What can be done about an ending, the likeliest first: by its `code` (see ERROR_CODES in
+// ollama_client.py), and by what its text says. Each of these ended with advice to follow elsewhere.
+function waysOut({how,code,text},note){
+  const spec=state.settings.model||'', says=what=>text.includes(what);
+  const again=['Try again',()=>regenerate(note)], go=['Continue',()=>send('Continue')];
+  const other=['Try another model',()=>toggleModelMenuSoon(0,()=>regenerate(note))];
+  const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:'#tn-'+dial})];
+  const setup=(label,at)=>[label,()=>openSettings('models',{focus:at})];
+  if(how==='stopped') return note.previousElementSibling?.matches('.msg-row.assistant')?[]:[again];
+  if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
+  if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
+  if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
+    :[['Start Ollama',async()=>{ if(await startOllama()){ note.busy=false; regenerate(note); } },'Starting…'],other];
+  if(code==='not_installed') return note.looked&&modelState(spec).kind!=='missing'?[again,other]:[other,['Download it',()=>findModel(spec,true)]];
+  if(code==='cant_run'||says('Pick another model.')) return [other];
+  if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
+  if(code==='no_memory') return [other,tune('Lower the context length','num_ctx'),again];
+  if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],...(says('context length')&&_ctxUsage?.adjustable?[tune('Raise the context length','num_ctx')]:[])];
+  if(says('Turn thinking off')) return [tune('Change it in Tuning','think'),again,other];
+  if(says('"Give up after"')) return [again,other,tune('Wait longer','read_timeout')];
+  if(says('refused the API key')) return [setup('Change the key','#stProviders'),other];
+  if(/address in Settings > Models/.test(text)) return [again,setup('Change the address',modelParts(spec).provider==='openai'?'#setOpenaiBase':'#setOllamaHost')];
+  return [again,other];
+}
+// The question goes along: a chat that is full is no use, but what was just asked still is.
+async function askInNewChat(note){
+  let row=note; while(row&&!row.matches('.msg-row.user')) row=row.previousElementSibling;
+  await newChat();
+  if(row&&!getThread().contains(row)) restoreComposerDraft(row._rawMessage||row.querySelector('.bubble')?.textContent||'',{attachments:row._attachments});
+  input.focus();
+}
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
   box.setAttribute('role','group'); box.setAttribute('aria-label','Approval needed');
@@ -3608,12 +3674,20 @@ function fallbackCatalog(){
   return {active:state.settings.model,effort:state.settings.effort||'',local_available:true,
     groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
 }
+// Ollama lists its cloud models with the rest, but they aren't "On this computer".
+function cloudApart(groups){
+  return groups.flatMap(g=>{
+    if(g.id!=='local') return [g];
+    const [here,away]=[false,true].map(far=>g.models.filter(m=>!!m.remote===far));
+    return [{...g,models:here},{...g,id:'ollama-cloud',label:'Ollama cloud',models:away}].filter(x=>x.models.length);
+  });
+}
 async function loadModelCatalog(){
   const seq=++mm.seq, since=mm.changes;
   try{
     const c=await api('/api/models/catalog');
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
-    mm.catalog=c;
+    c.groups=cloudApart(c.groups); mm.catalog=c;
     state.settings.effort=c.effort||state.settings.effort;
     adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels();
   }catch(e){}
@@ -3654,7 +3728,7 @@ const PROVIDER_NAMES={openai:'OpenAI',anthropic:'Anthropic'};
 function describeModel(spec){
   const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
   if(st.kind==='none') return {dot:'',text:'',tip:'Choose a model to chat with'};
-  if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'someone else')+'’s servers. Your messages are sent there.'};
+  if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'Ollama')+'’s servers. Your messages are sent there.'};
   if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':'Ollama runs the models on this computer, and it isn’t running.'};
   if(st.kind==='loading') return {dot:'busy',text:'Loading'+(secs>=2?' '+fmtSeconds(secs*1000):'…'),tip:name+' is being put into memory.'};
@@ -3672,6 +3746,7 @@ function paintModelState(){
   text.classList.toggle('hidden',!now.text); text.classList.toggle('is-bad',now.dot==='bad');
   sw.title=now.tip+(spec?'\n'+spec.replace(/^ollama:/,''):'');
   sw.setAttribute('aria-label',(spec?'Model: '+modelTitle(spec):'Choose a model')+(now.text?', '+now.text:''));
+  paintLastEnding();
 }
 function memPending(){ return [...mem.rows.values()].some(r=>r.state==='loading'||r.state==='unloading'); }
 function memWatched(){
@@ -3724,7 +3799,7 @@ function memPaint(){
   const chosen=mbKey(String(state.settings.model||'').replace(/^ollama:/,''));
   document.querySelectorAll('[data-mem]').forEach(b=>{
     const row=memRow(b.dataset.mem), state=row?row.state:'', name=modelTitle(b.dataset.mem);
-    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':'Load';
+    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':state==='error'?'Try again':'Load';
     // Choosing a model already loads it, so only the one in use offers Load.
     const spare=(!state||state==='error')&&mbKey(b.dataset.mem.replace(/^ollama:/,''))!==chosen;
     b.classList.toggle('hidden',!memCan(b.dataset.mem)||spare);
@@ -3932,9 +4007,11 @@ async function takeModel(m){
 }
 async function switchModel(m){
   if(!state.bootReady) return;
+  const then=mm.then;
   closeModelMenu(); input.focus(); mm.chosenAt=performance.now();
   const r=await takeModel(m);
   if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
+  else if(r&&then) then();
 }
 async function setMenuEffort(level){
   const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
@@ -3958,9 +4035,11 @@ function toggleModelMenu(open){
   requestAnimationFrame(()=>$('#mmSearch').focus());
 }
 // From inside a click: the same click, on its way up, would close the menu again.
-function toggleModelMenuSoon(ms=0){ setTimeout(()=>toggleModelMenu(true),ms); }
+// *then* runs once a model has been chosen in it ("Try another model" under a failed reply).
+function toggleModelMenuSoon(ms=0,then=null){ setTimeout(()=>{ toggleModelMenu(true); mm.then=then; },ms); }
 function modelMenuOpen(){ return !$('#modelMenu').classList.contains('hidden'); }
 function closeModelMenu(){
+  mm.then=null;
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
 }
@@ -4010,7 +4089,7 @@ $('#mmList').addEventListener('click',e=>{
   if(!get&&!first&&!find) return;
   const query=$('#mmSearch').value.trim();
   closeModelMenu();
-  if(first) openModels(); else findModel(get?get.dataset.mmGet:query);
+  if(first) openModels(); else findModel(get?get.dataset.mmGet:query,!!get);
 });
 $('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
 $('#mmTuning').onclick=()=>{ closeModelMenu(); openSettings('tuning'); };
@@ -5599,21 +5678,22 @@ function mbCaps(caps){
 }
 function mbLine(parts){ return parts.filter(Boolean).map(esc).join(' \u00b7 '); }
 
-function openModels(tab){
+function openModels(tab,go){
   closeHeaderMenu(); closeModelMenu();
   if(!mbIsOpen()) mb.query.installed=''; // a filter from last time looked like missing models
   openDialog('#modelsModal','#mbSearch');
-  mbSelectTab(tab||mb.tab,{focus:false});
+  mbSelectTab(tab||mb.tab,{focus:false,go});
   if(mb.tab==='recommended') requestAnimationFrame(()=>$('#mbTabRec').focus());
   mbRefreshInstalled();
   mbPoll(); memPoll();
 }
-// Looks for a model by whatever is known of it: the name of one that was deleted, or what somebody
-// typed into the model menu.
-function findModel(text){
-  const repo=/^(?:hf\.co|huggingface\.co)\/([^/]+\/[^:]+)/.exec(text);
-  const tab=repo?'hf':'library', query=repo?repo[1]:text.replace(/^ollama:/,'').split(':')[0];
-  mb.query[tab]=query; openModels(tab);
+// Looks for a model by what is known of it: what somebody typed into the model menu or, when it is
+// the *exact* name of one that isn't here any more, the page it came from with that build on top.
+function findModel(text,exact){
+  const big=/^magnitude:hf:([^/]+\/[^/]+)\/(.+)$/.exec(text);
+  const name=big?'https://huggingface.co/'+big[1]+'/blob/main/'+big[2]:text.replace(/^ollama:/,'');
+  const tab=/^(?:https:\/\/)?(?:hf\.co|huggingface\.co)\//.test(name)?'hf':'library';
+  mb.query[tab]=name; openModels(tab,exact?'paste':'');
 }
 function closeModels(){ closeDialog('#modelsModal'); }
 // Each search tab comes back as it was left: what was found, what was open, how far down. A look at
@@ -5776,7 +5856,7 @@ function mbRenderChoices(box,rows,o){
   const top=[wanted,best].filter((r,i,all)=>r&&all.indexOf(r)===i), rest=rows.filter(r=>!top.includes(r));
   const size=r=>r.size?(r.about?'about ':'')+fmtSize(r.size):'';
   const row=(r,lead)=>'<div class="mb-quant'+(lead?' lead':'')+'" data-row="'+esc(r.model)+'"><div class="mb-quant-text">'+
-      (lead?'<span class="mb-eyebrow">'+(r===wanted?'From your link':r.fit==='slow'?'Best choice for this computer':'Recommended for this computer')+'</span>':'')+
+      (lead?'<span class="mb-eyebrow">'+(r===wanted?'The one you asked for':r.fit==='slow'?'Best choice for this computer':'Recommended for this computer')+'</span>':'')+
       '<span class="mb-quant-name"><code>'+esc(r.name)+'</code></span></div>'+
       '<span class="mb-quant-fit">'+mbFit(r.fit,r.note)+'</span><span class="mb-quant-size">'+esc(size(r))+'</span>'+
       '<span class="mb-quant-action">'+(r.cant?'<span class="mb-state-pill" title="These files don’t add up to one model.">Incomplete</span>'
@@ -5950,7 +6030,7 @@ async function mbSearchLibrary(){
   mb.loading=false; mbShowLibrary();
   if(!mb.goTo||mb.error) return;
   const family=mb.results.find(m=>m.name.toLowerCase()===q.toLowerCase());
-  if(family) mbOpenFamily(family);
+  if(family) mbOpenFamily(family,false,(at.name||'').split(':')[1]);
   else if(mb.goTo==='enter') $('#mbList .mb-direct button')?.focus();
   mb.goTo='';
 }
@@ -6012,10 +6092,10 @@ function mbRenderLibraryList(){
   list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenFamily(mb.results[+b.dataset.i],!e.detail));
   const hub=list.querySelector('[data-hub]'); if(hub) hub.onclick=()=>{ mb.query.hf=typed; mbSelectTab('hf'); };
 }
-function mbOpenFamily(m,byKey){
+function mbOpenFamily(m,byKey,want){
   if(!m) return;
   if(m.name!==mb.selected) mb.more.clear();
-  mb.selected=m.name; mb.lead=!!byKey;
+  mb.selected=m.name; mb.want=want||''; mb.lead=!!byKey;
   $('#modelsModal .mb-card').classList.add('mb-show-detail');
   document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mb.results[+b.dataset.i]?.name===m.name; b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
   const caps=m.caps||[], box=$('#mbDetail');
@@ -6029,7 +6109,7 @@ function mbOpenFamily(m,byKey){
 function mbRenderFamily(){
   const m=mb.results.find(r=>r.name===mb.selected), box=$('#mbQuants'); if(!m||!box) return;
   const sizes=m.sizes.length?m.sizes:[''];
-  mbRenderChoices(box,sizes.map(s=>({model:s?m.name+':'+s:m.name,name:s?s.toUpperCase():'Standard',size:(m.about||{})[s],about:true,fit:(m.fits||{})[s],best:!!s&&s===m.best})),
+  mbRenderChoices(box,sizes.map(s=>({model:s?m.name+':'+s:m.name,name:s?s.toUpperCase():'Standard',size:(m.about||{})[s],about:true,fit:(m.fits||{})[s],best:!!s&&s===m.best,wanted:!!s&&s===mb.want})),
     {sizes:'Bigger models answer better, but more slowly.'});
 }
 
@@ -6058,6 +6138,7 @@ function mbTakeInstalled(r){
   if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])===before) return;
   mb.pulls=mb.pulls.filter(mbPullStands);
   mbRenderDownloads(); mbRerender(); mbRecheckFiles();
+  loadModelCatalog(); // or the header goes on saying "Not installed" of a model that just arrived
 }
 function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }
 // A model can be removed in a terminal or another window, and Ollama can stop or start, while the

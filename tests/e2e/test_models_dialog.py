@@ -631,7 +631,7 @@ def test_a_pasted_link_opens_its_repository_at_the_file_it_names(dialog: Dialog)
     assert title.inner_text() == "Tiny"
     assert dialog.page.locator("#mbTabHf").get_attribute("aria-selected") == "true"
     assert names.all_inner_texts() == [
-        "From your link\nUD-Q8_0",
+        "The one you asked for\nUD-Q8_0",
         "Recommended for this computer\nQ4_K_M",
     ]
     dialog.page.click("#mbTabLib")

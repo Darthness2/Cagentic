@@ -26,6 +26,11 @@ publishes a release.
   this computer, the model in use on top, and Load only where it means something. If Ollama is off
   there is a button to start it, and a name you don't have leads to its download.
 - Ctrl+Shift+M (Cmd on a Mac), "Switch model" in the Ctrl+K window and `/model` open the menu.
+- **A reply that failed has buttons for what it advises:** start Ollama, try another model with the
+  same question, download the missing model, lower the context length, change the key, continue, or
+  try again. It ended with a sentence about where to go in Settings, and the message had to be sent
+  once more by hand.
+- Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
 
 ### Without a model yet
 

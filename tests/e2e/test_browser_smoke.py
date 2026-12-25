@@ -24,6 +24,7 @@ sync_api = pytest.importorskip("playwright.sync_api")
 from cagentic import gateway as gateway_module  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
+from cagentic.ollama_client import ModelMemoryError  # noqa: E402
 
 PORT = 18984
 # A model thinking about its own instructions, markup and all.
@@ -39,6 +40,8 @@ class ScriptedClient:
         self.title_delay = 0.0
         # Seconds before a reply starts streaming.
         self.reply_delay = 0.0
+        # What a reply fails with, in place of an answer.
+        self.fail: Exception | None = None
 
     def list_models(self):
         return [{"name": "test-model"}]
@@ -108,6 +111,8 @@ class ScriptedClient:
     def chat_stream_assembled(self, model=None, messages=(), **_k):
         self.calls += 1
         time.sleep(self.reply_delay)
+        if self.fail:
+            raise self.fail
         msg = self._reply(messages)
         # Small pieces, so the page sees reasoning whose closing tag has not
         # arrived yet, the way a real model streams it.
@@ -362,6 +367,41 @@ def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, m
     pg.wait_for_selector("#msName:has-text('GPT-5.5')")
     assert gw.get_settings()["model"] == "openai:gpt-5.5"
     pg.wait_for_selector(".j-empty-title:has-text('What should we work on')")
+    assert errors == []
+
+
+def test_a_failed_reply_is_put_right_where_it_failed(page, app):
+    """It said what to do (lower the context length, unload something, send it again) and left the
+    finding of each to you. The buttons are there after a restart too, and only under the last
+    message: they act on that one."""
+    pg, errors = page
+    client = app[0].engine.client
+    client.fail = ModelMemoryError(
+        "This model ran out of memory: it needs 24.1 GB and 11.2 GB is free. Unload other models, "
+        "lower the context length in Settings > Tuning, or use a smaller model."
+    )
+    buttons = ".ending .note-act:visible"
+    ways = ["Try another model", "Lower the context length", "Try again"]
+    send(pg, "hello there")
+    pg.wait_for_selector(buttons, timeout=15000)
+    said = "This model ran out of memory: it needs 24.1 GB and 11.2 GB is free."
+    assert pg.inner_text(".ending .note-text") == said
+    assert pg.locator(buttons).all_inner_texts() == ways
+    pg.reload()
+    pg.wait_for_selector(buttons, timeout=15000)
+    assert pg.inner_text(".ending .note-text") == said
+    assert pg.locator(buttons).all_inner_texts() == ways
+
+    pg.click(f"{buttons} >> text=Lower the context length")
+    pg.wait_for_function("document.activeElement.id==='tn-num_ctx'", timeout=5000)
+    pg.keyboard.press("Escape")
+    pg.wait_for_selector("#settingsModal", state="hidden", timeout=5000)
+
+    client.fail = None
+    pg.click(f"{buttons} >> text=Try again")
+    pg.wait_for_selector(".msg-row.assistant:has-text('Hello from the fake model')", timeout=15000)
+    assert pg.locator(".ending").count() == 0
+    assert pg.locator(".msg-row.user").count() == 1, "the message was not sent a second time"
     assert errors == []
 
 

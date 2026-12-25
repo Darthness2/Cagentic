@@ -3759,3 +3759,21 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .msg-row.user + .msg-row.assistant { margin-top: var(--s-1); }
 /* The row under the box is there from the first message on, or the box jumps when the first reply ends. */
 #app:not(.empty-chat) .cmd-footer { display: grid; min-height: 24px; }
+
+/* ===== How a reply ended ===================================================
+   Stopped, failed or cut off: one line in the reply's own column, and buttons for the ways out of
+   it. It was a small red paragraph that told people where else to go. */
+.note-row.ending {
+  display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 0 var(--s-3); align-items: start;
+  padding: var(--s-1) 0; color: var(--text-2); font-size: var(--fs-sm); line-height: 1.55;
+}
+.j-thread > .note-row.ending { padding-left: 0; }
+.note-row.ending > .ico { width: 18px; height: 18px; margin: 2px 6px 0; color: var(--hot); }
+.note-row.ending > :is(.note-text, .note-acts) { grid-column: 2; }
+.note-row.ending.err .note-text { color: var(--text); max-width: var(--measure); overflow-wrap: anywhere; }
+.note-row.ending .note-acts { margin: var(--s-3) 0 0; }
+.note-row.ending .note-act { font-size: var(--fs-sm); }
+.note-row.ending .note-act:disabled { color: var(--text-dim); cursor: default; }
+/* They act on the last message, so an older reply that failed only says so. */
+.note-row.ending:not(:last-child) .note-acts { display: none; }
+@media (max-width: 600px) { .note-row.ending { grid-template-columns: 28px minmax(0, 1fr); gap: 0 var(--s-2); } }
