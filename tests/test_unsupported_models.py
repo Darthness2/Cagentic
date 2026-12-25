@@ -5,6 +5,7 @@ error, twice over, with advice (update, or another download) that couldn't have 
 """
 
 import json
+import struct
 import time
 
 import pytest
@@ -184,4 +185,38 @@ def test_the_architecture_comes_from_hugging_face(monkeypatch):
     assert model_hub.architecture("nvidia/Dory-GGUF") == "dory2"
     assert model_hub.architecture("qwen3:8b") == ""  # Ollama's own library
     assert asked == ["/models/nvidia/Dory-GGUF"]
+    model_hub.clear_cache()
+
+
+def _gguf_start(architecture):
+    def text(value):
+        return struct.pack("<Q", len(value)) + value.encode()
+
+    head = b"GGUF" + struct.pack("<IQQ", 3, 1, 1) + text("general.architecture")
+    return head + struct.pack("<I", 8) + text(architecture) + text("general.name")
+
+
+@pytest.mark.parametrize("reported", ["dflash", "clip", "controlvector", ""])
+def test_the_architecture_is_the_models_not_that_of_a_file_beside_it(monkeypatch, reported):
+    # Hugging Face looks at one file of a repository, often the first. For
+    # prism-ml/Ternary-Bonsai-2-9B-gguf (2.8 million downloads) that is a draft head, so all
+    # its models were blocked: "built in a new way ("dflash") that your Ollama doesn't know".
+    read = []
+
+    def get(path, params=None):
+        if path.endswith("/tree/main"):
+            files = {"Bonsai-9B-DFlash2-Q8_0.gguf": 1, "Bonsai-9B-Q2_0.gguf": 2, "a.gguf": 3}
+            return [{"type": "file", "path": p, "size": s} for p, s in files.items()]
+        return {"gguf": {"architecture": reported}}
+
+    def head(repo, path):
+        read.append((repo, path))
+        return _gguf_start("qwen35")
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+    monkeypatch.setattr(model_hub, "_file_head", head)
+    assert model_hub.architecture("prism/Bonsai-gguf") == "qwen35"
+    assert model_hub.architecture("hf.co/prism/Bonsai-gguf:Q2_0") == "qwen35"
+    assert len(read) == 1 and "DFlash" not in read[0][1]
     model_hub.clear_cache()

@@ -101,6 +101,8 @@ def route_quants(
             or not mine
             and spec not in refused
             and q.get("downloadable", True)
+            # Magnitude looks for the other parts by the first one's name.
+            and not q.get("shared")
             and engine_for(architecture, info["repo"], q["size"], hw, installed=installed)
             == "magnitude"
         ):

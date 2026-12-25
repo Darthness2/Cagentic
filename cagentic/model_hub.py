@@ -23,10 +23,16 @@ it must find the progress where it was.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
+from bisect import bisect_left
+from collections import Counter
+from functools import cache
+from itertools import islice
 from typing import Any, Callable
+from urllib.parse import quote
 
 import requests
 
@@ -85,8 +91,14 @@ _HF_TAG_QUANTS = frozenset(
         "TQ1_0", "TQ2_0", "MXFP4", "MXFP4_MOE",
     }
 )  # fmt: skip
+# What it takes as the end of a longer tag ("NEO-Q6_K_L"), asked of it in Dec 2026: these too.
+_HF_SCHEMES = _HF_TAG_QUANTS | {
+    "NVFP4", "NVFP4_MOE", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0",
+    "Q2_K_M", "Q2_K_L", "Q2_K_XL", "Q3_K_XL", "Q4_K_XL", "Q5_K_XL",
+    "Q6_K_S", "Q6_K_M", "Q6_K_L", "Q6_K_XL", "Q8_0_L", "Q8_K_XL",
+}  # fmt: skip
 # Ollama's own rule for the part after ":".
-_OLLAMA_TAG_RX = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}$")
+_OLLAMA_TAG_RX = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,79}$")
 _SHARD_RX = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.IGNORECASE)
 
 
@@ -150,12 +162,12 @@ def clear_cache() -> None:
         _cache.clear()
 
 
-def _hf_get(path: str, params: Any = None) -> Any:
+def _hf_ask(url: str, params: Any = None) -> requests.Response:
     from . import __version__
 
     try:
         r = requests.get(
-            f"{HF_API}{path}",
+            url,
             params=params,
             timeout=_HF_TIMEOUT,
             headers={"User-Agent": f"cagentic/{__version__}", "Accept": "application/json"},
@@ -172,8 +184,24 @@ def _hf_get(path: str, params: Any = None) -> Any:
         raise HubError("That repository is private or gated on Hugging Face.")
     if r.status_code != 200:
         raise HubError(f"Hugging Face returned an error ({r.status_code}).")
+    return r
+
+
+def _hf_get(path: str, params: Any = None) -> Any:
     try:
-        return r.json()
+        r = _hf_ask(f"{HF_API}{path}", params)
+        data = r.json()
+        # Files are listed 1,000 at a time, each page naming the next. The limit is for a
+        # repository somebody writes to all day; the longest of 3,210 had 23 pages.
+        pages = 1
+        while "/tree/" in path and isinstance(data, list) and pages < 30:
+            following = str(r.links.get("next", {}).get("url") or "")
+            if not following.startswith(f"{HF_API}/"):
+                break
+            r = _hf_ask(following)
+            data += r.json()
+            pages += 1
+        return data
     except ValueError as exc:
         raise HubError("Hugging Face returned an unreadable response.") from exc
 
@@ -346,45 +374,207 @@ def _quant_rank(quant: str) -> int:
         return len(_PREFERRED_QUANTS)
 
 
-def _bits(quant: str) -> float:
-    """Rough bits per weight, only used to order the list small → large."""
-    q = quant.replace("UD-", "")
-    if q in ("F32",):
-        return 32
-    if q in ("F16", "BF16", "FP16"):
-        return 16
-    if q.startswith("MXFP4"):
-        return 4.25
-    m = re.match(r"I?Q(\d)", q) or re.match(r"TQ(\d)", q)
-    return float(m.group(1)) if m else 99
-
-
-# Files a repo ships beside the model that are not a model to chat with: draft heads
-# for speculative decoding (unsloth's MTP/ folder, `mtp-…`, `dflash-…`, `draft-…`).
+# Files a repo ships beside the model that are not a model to chat with: draft heads for
+# speculative decoding, adapters, partial files, the data a quantizer worked from.
 # unsloth/Qwen4-35B-A3B-GGUF (Dec 2026) had a 240 MB `MTP/dflash-…-Q4_K_M.gguf`
 # that became the "Q4_K_M" row and the recommendation, beside 35 GB split models.
-_HELPER_DIRS = {"mtp", "draft", "drafts"}
-_HELPER_PREFIXES = ("mtp-", "dflash-", "draft-")
+# These say so in their name:
+_HELPER_DIRS = frozenset(
+    {"mtp", "draft", "drafts", "dflash", "dflash2", "dspark", "lora", "loras", "adapters"}
+)
+_HELPER_PREFIXES = ("mtp-", "dflash-", "draft-", "dspark-", "eagle-", "eagle3-", "imatrix")
+_HELPER_WORDS = frozenset(
+    {"draft", "drafter", "dflash", "dflash2", "dspark", "lora", "loras", "adapter"}
+)
+# Tables of n-grams, as large as a model. After the quantization the same words say that a
+# model has its table inside: "…-PLE-Q4" is the table, "…-IQ2_XS-PLE" the model.
+_TABLE_WORDS = frozenset({"ngram", "engram", "ple"})
+# Words of a part ("tokenizer-LFM2.5-Audio-…") and of whole models ("LFM2.5-Audio-…"): only a
+# file much smaller than the repository's models is a part.
+_PART_WORDS = frozenset(
+    {"mtp", "fastmtp", "vision", "visual", "audio", "encoder", "decoder", "vocoder", "codec"}
+    | {"tokenizer", "vocab", "vae", "projector", "head", "support", "talker", "token2wav", "tts"}
+    | {"imatrix", "skeleton", "delta", "cvec", "direction", "directions", "steer", "steering"}
+    | {"activations", "probe"}
+)
+
+
+def _words(text: str) -> list[str]:
+    return [w for w in re.split(r"[^a-z0-9]+", text.lower()) if w]
+
+
+def _name_words(path: str) -> list[str]:
+    """The words of a file's name up to its quantization."""
+    words: list[str] = []
+    for token in re.split(r"[.\-]", _stem(path)):
+        if _QUANT_TOKEN_RX.match(token):
+            break
+        words += _words(token)
+    return words
+
+
+def _is_table_file(path: str) -> bool:
+    """Whether a file's name says that it holds only the table of n-grams of some model."""
+    *folders, name = path.lower().split("/")
+    if any(_words(folder)[:1] == [w] for folder in folders for w in _TABLE_WORDS):
+        return True
+    words = _name_words(name)
+    return any(w in _TABLE_WORDS and before != "no" for before, w in zip(["", *words], words))
 
 
 def _is_helper_file(path: str) -> bool:
-    parts = path.lower().split("/")
-    return any(d in _HELPER_DIRS for d in parts[:-1]) or parts[-1].startswith(_HELPER_PREFIXES)
+    """Whether a file's name says that it goes with a model and isn't one."""
+    *folders, name = path.lower().split("/")
+    return bool(
+        _HELPER_DIRS.intersection(folders)
+        or name.startswith(_HELPER_PREFIXES)
+        or any(folder.startswith("patch-") for folder in folders)
+        or _HELPER_WORDS.intersection(_words(_stem(name)))
+        or _is_table_file(path)
+    )
 
 
-def _hf_tag(repo: str, group: dict) -> str:
-    """The Ollama name that pulls this group's file ('' when none can)."""
-    quant = group["quant"]
-    if quant and (quant in _HF_TAG_QUANTS or quant.startswith("UD-")):
-        return f"hf.co/{repo}:{quant}"
-    path = group["files"][0]
-    # One file at the top of the repo: its filename is a tag Hugging Face resolves exactly.
-    if not group["split"] and "/" not in path and _OLLAMA_TAG_RX.match(path):
-        return f"hf.co/{repo}:{path}"
-    # Several files are registered by Cagentic itself, so any name Ollama accepts will do.
-    if group["split"] and not quant and _OLLAMA_TAG_RX.match(group["label"]):
-        return f"hf.co/{repo}:{group['label']}"
-    return f"hf.co/{repo}:{quant}" if quant else ""
+def _parameters(model: dict, unlabelled: float = 16) -> float:
+    """Roughly how many parameters a model's files hold, by their size and quantization."""
+    quant = model["quant"]
+    digit = re.search(r"\d", quant)
+    if quant.endswith(("16", "32")):
+        bits = float(quant[-2:])
+    else:
+        bits = float(digit[0]) + 0.7 if digit else unlabelled
+    return model["size"] * 8 / bits
+
+
+def _without_parts(models: list[dict]) -> list[dict]:
+    """*models* without the files that are a part of another one: a voice, an encoder, a head."""
+    largest = max(map(_parameters, models), default=0)
+    if not largest:
+        return models
+    # A name without a quantization could be any: take the one that makes it the largest.
+    shares = [_parameters(m, unlabelled=2) / largest for m in models]
+    words = [set(_name_words(m["files"][0])) for m in models]
+    title = set.intersection(*(w for w, share in zip(words, shares) if share >= 0.25))
+
+    def unknown_part(own: set[str], share: float) -> bool:
+        # Named after the model, with something added and a tenth of its size: a kind of part
+        # that this file hasn't heard of. "R1-Distill-7B" beside "R1" names a size of its own.
+        added = own - title
+        size = any(re.fullmatch(r"\d+[bm]", word) for word in added)
+        return bool(title and added) and title < own and share < 0.1 and not size
+
+    def named_part(path: str, share: float) -> bool:
+        return share < 0.25 and bool(_PART_WORDS.intersection(_words(path)))
+
+    whole: list[dict] = []
+    small: list[tuple[dict, set[str], float]] = []
+    names: set[str] = set()
+    for model, own, share in zip(models, words, shares):
+        if named_part(model["files"][0], share):
+            small.append((model, own, share))
+        elif not unknown_part(own, share):
+            whole.append(model)
+            names |= own
+    for model, own, share in small:
+        # In a collection of different models "granite-vision-4b" is one more of them.
+        folder = model["files"][0].rpartition("/")[0]
+        if own - _PART_WORDS - names and share > 0.02 and not named_part(folder, share):
+            whole.append(model)
+    return whole
+
+
+def _stem(path: str) -> str:
+    """A file's name without its folder, its part number and `.gguf`."""
+    name = _SHARD_RX.sub("", path.rsplit("/", 1)[-1])
+    return re.sub(r"\.gguf$", "", name, flags=re.IGNORECASE)
+
+
+def _is_mtp(path: str) -> bool:
+    return "mtp" in re.split(r"[^a-z0-9]+", _stem(path).lower())
+
+
+def _tag_targets(paths: list[str]) -> Callable[[str], str]:
+    """Which of a repository's *paths* Hugging Face hands to Ollama for a tag, as a function.
+
+    Asked of the real endpoint for every file of 124 repositories (Dec 2026): it takes the
+    first file, in path order, whose name *ends* in the tag, whatever its folder or case. So
+    "F16" gets a BF16 file where there are both. If the first one is a part of a split model it
+    refuses, though the same model may be there whole. Names with "mtp" in them are only
+    considered when there is nothing else.
+    """
+    paths = [p for p in paths if not _is_mtp(p)] or paths
+    # Names read backwards and sorted, so that all with one ending lie side by side: a
+    # repository can have thousands of files, and each may need several tries.
+    names = sorted((_stem(p).lower()[::-1], p) for p in paths)
+
+    @cache
+    def target(tag: str) -> str:
+        ending = tag.lower()[::-1]
+        found = []
+        for name, path in islice(names, bisect_left(names, (ending,)), None):
+            if not name.startswith(ending):
+                break
+            found.append(path)
+        first = min(found, default="")
+        return "" if _SHARD_RX.search(first) else first
+
+    return target
+
+
+def _hf_tag(model: dict, target: Callable[[str], str]) -> str:
+    """The tag that makes Ollama download a *model* of one file; "" if none does.
+
+    *target* is from `_tag_targets`.
+    """
+    path, quant = model["files"][0], model["quant"]
+    scheme = quant.removeprefix("UD-")
+    if (quant in _HF_TAG_QUANTS or quant != scheme in _HF_SCHEMES) and target(quant) == path:
+        return quant
+    # At the top of a repository the whole filename is a tag too, and always that file's.
+    if "/" not in path and _OLLAMA_TAG_RX.match(path):
+        return path
+    # For the rest the end of the name is one, if it ends in the quantization: the label, or
+    # as many words as it takes to have an ending no earlier file has.
+    stem = _stem(path)
+    if scheme in _HF_SCHEMES and stem.upper().endswith(quant):
+        words = [m.start() for m in re.finditer(r"[^-_.]+", stem)]
+        for tag in (model["label"], *(stem[at:] for at in reversed(words))):
+            if _OLLAMA_TAG_RX.match(tag) and target(tag) == path:
+                return tag
+    return ""
+
+
+def _own_tag(model: dict, taken: set[str]) -> str:
+    """A tag for a model Ollama can't fetch by itself, so any that isn't *taken* will do."""
+    path = re.sub(r"\.gguf$", "", model["files"][0], flags=re.IGNORECASE)
+    for text in (model["label"], path, *(f"{path}-{n}" for n in range(2, len(taken) + 3))):
+        tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", text).strip("-.")
+        while len(tag) > 80:  # Ollama's limit; the end is where the quantization is
+            tag = tag.partition("-")[2] or tag[-80:]
+        tag = tag.lstrip("-.")
+        if tag and tag.lower() not in taken:
+            return tag
+    return ""
+
+
+def _file_head(repo: str, path: str) -> bytes:
+    """The first 64 KB of a file on Hugging Face, where a GGUF describes itself."""
+    from . import __version__
+
+    url = f"{HF_API.removesuffix('/api')}/{repo}/resolve/main/{quote(path)}"
+    headers = {"User-Agent": f"cagentic/{__version__}", "Range": "bytes=0-65535"}
+    try:
+        with requests.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
+            return next(r.iter_content(65536), b"") if r.status_code == 206 else b""
+    except requests.RequestException as exc:
+        raise HubError(
+            "Hugging Face could not be reached. Check your internet connection."
+        ) from exc
+
+
+# What Hugging Face reports when the one file it looked at goes with a model and isn't one.
+_HELPER_ARCHITECTURES = frozenset(
+    {"clip", "mmproj", "controlvector", "dflash", "dflash2", "eagle3", "imatrix", "strata-ple"}
+)
 
 
 def architecture(model: str) -> str:
@@ -397,7 +587,19 @@ def architecture(model: str) -> str:
     def fetch() -> str:
         info = _hf_get(f"/models/{repo}", [("expand[]", "gguf")])
         gguf = info.get("gguf") if isinstance(info, dict) else None
-        return str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
+        reported = str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
+        if reported and reported not in _HELPER_ARCHITECTURES:
+            return reported
+        listing = hf_files(repo)
+        offered = [q for q in listing["quants"] if q["model"] == listing["recommended"]]
+        if not offered:
+            return reported
+        head = _file_head(repo, offered[0]["files"][0])
+        # A text (type 8) with its length before it.
+        found = re.search(rb"general\.architecture\x08\0\0\0(.{8})", head, re.DOTALL)
+        length = int.from_bytes(found[1], "little") if found else 0
+        name = head[found.end() : found.end() + length] if found and length < 64 else b""
+        return name.decode("utf-8", "replace")
 
     try:
         return _cached(f"architecture\0{repo}", fetch)
@@ -415,6 +617,113 @@ def _is_complete_set(paths: list[str]) -> bool:
         and {total for _, _, total in found} == {count}
         and sorted(number for _, number, _ in found) == list(range(1, count + 1))
     )
+
+
+def _models(files: list[dict]) -> list[dict]:
+    """One entry per model among a repository's *files*, the parts of a split one together.
+
+    The quantization alone doesn't say which files belong together: a repository can hold two
+    builds of one size, several models, or the same model both whole and in parts.
+    """
+    whole: dict[str, dict] = {}
+    split: dict[str, dict[str, dict]] = {}
+    for f in files:
+        shard = _SHARD_RX.search(f["path"])
+        name = _SHARD_RX.sub("", f["path"]).lower()
+        sets = split.setdefault(name, {}) if shard else whole
+        entry = sets.setdefault(
+            shard[2] if shard else name,
+            {"quant": quant_of(f["path"]), "size": 0, "files": [], "shared": False},
+        )
+        entry["size"] += f["size"]
+        entry["files"].append(f["path"])
+    for name, sets in split.items():
+        # The same model in one file is simpler to fetch. And of two sets with one name, the
+        # other is what a broken upload left behind ("…-00001-of-00006" beside seven parts).
+        if name not in whole:
+            whole[name] = max(
+                sets.values(), key=lambda s: (_is_complete_set(s["files"]), s["size"])
+            )
+    for model in whole.values():
+        model["files"].sort()
+    return list(whole.values())
+
+
+def _part_number(repo: str, path: str) -> tuple[int, int]:
+    """Which part of how many a GGUF file on Hugging Face says it is; (0, 0) if it doesn't."""
+    head = _file_head(repo, path)
+    # llama.cpp writes both as 16-bit numbers (type 2), and counts the parts from 0.
+    number = re.search(rb"split\.no\x02\0\0\0(..)", head, re.DOTALL)
+    count = re.search(rb"split\.count\x02\0\0\0(..)", head, re.DOTALL)
+    if not number or not count:
+        return 0, 0
+    return int.from_bytes(number[1], "little") + 1, int.from_bytes(count[1], "little")
+
+
+def _add_shared_part(repo: str, models: list[dict], tables: list[dict]) -> None:
+    """Complete the *models* whose last part is one file that serves all of them.
+
+    Models with a table of n-grams keep that in the last part, and it is the same for every
+    quantization. ISTA-DASLab's builds of Qwen4 35B, the most used GGUF repository of all in
+    Dec 2026, therefore have it once, in a folder, and tell people to rename a copy. The file
+    itself says which part it is. Where there are several, the smallest will do.
+    """
+    says = cache(lambda path: _part_number(repo, path))
+    for model in models:
+        parts = [m for path in model["files"] if (m := _SHARD_RX.search(path))]
+        total = int(parts[0][2]) if parts else 0
+        if [int(m[1]) for m in parts] != list(range(1, total)):
+            continue
+        for table in sorted(tables, key=lambda f: f["size"]):
+            if says(table["path"]) == (total, total):
+                model["files"].append(table["path"])
+                model["size"] += table["size"]
+                model["shared"] = True
+                break
+
+
+def _shared_start(names: list[str]) -> str:
+    """What all *names* begin with, up to the end of a word."""
+    start = os.path.commonprefix(names)
+    if all(n == start or n[len(start)] in "-_. " for n in names):
+        return start
+    return start[: max(start.rfind(c) for c in "-_ ") + 1]
+
+
+def _label(models: list[dict]) -> None:
+    """Give each of a repository's *models* a `label` that no other has.
+
+    Usually that is the quantization. Files that differ in more than that get the words that
+    tell them apart as well: "Q4_0" and "QAD-Q4_0", or "earth-Q4_K_M" and "fire-Q4_K_M".
+    """
+    names = []
+    for model in models:
+        stem, quant = _stem(model["files"][0]), model["quant"]
+        at = stem.upper().rfind(quant) if quant else -1
+        rest = stem if at < 0 else stem[:at].rstrip("-_. ") + stem[at + len(quant) :]
+        names.append((stem, at if at >= 0 else len(stem), rest.lower()))
+    rests = [rest for _, _, rest in names]
+    usual, count = Counter(rests).most_common(1)[0] if rests else ("", 0)
+    # One file with a name of its own doesn't make the others' labels longer.
+    if count * 4 < len(rests) * 3:
+        usual = _shared_start(rests)
+    for model, (stem, at, rest) in zip(models, names):
+        words = stem[min(at, len(_shared_start([rest, usual]))) :].lstrip("-_. ")
+        file = _SHARD_RX.sub("", model["files"][0].rsplit("/", 1)[-1])
+        model["label"] = (model["quant"] if rest == usual else words) or file
+    # The same words in two folders: the folder tells them apart, and if not, the whole path.
+    for widen in (_in_folder, lambda path, _: re.sub(r"\.gguf$", "", path, flags=re.IGNORECASE)):
+        taken = Counter(m["label"].lower() for m in models)
+        for model in models:
+            if taken[model["label"].lower()] > 1:
+                model["label"] = widen(_SHARD_RX.sub("", model["files"][0]), model["label"])
+
+
+def _in_folder(path: str, label: str) -> str:
+    folders = [f for f in path.split("/")[:-1] if f.lower() not in ("gguf", "ggufs", "models")]
+    if not folders or folders[-1].lower().endswith(label.lower()):
+        return folders[-1] if folders else label
+    return f"{folders[-1]}/{label}"
 
 
 def _pick_projector(files: list[dict]) -> dict | None:
@@ -442,7 +751,7 @@ def split_files(model: str) -> dict | None:
     repo = match[1]
     wanted = f"hf.co/{repo}:{match[2]}".lower()
     for group in hf_files(repo)["quants"]:
-        if group["model"].lower() == wanted and group["split"] and group["downloadable"]:
+        if group["model"].lower() == wanted and not group["direct"] and group["downloadable"]:
             break
     else:
         return None
@@ -462,7 +771,7 @@ def split_files(model: str) -> dict | None:
             }
     if any(path not in files for path in group["files"]):
         raise HubError("The files of this model changed on Hugging Face. Open its page again.")
-    parts = [files[path] for path in sorted(group["files"])]
+    parts = [files[path] for path in group["files"]]
     projector = _pick_projector(
         [f for path, f in files.items() if "mmproj" in path.lower().rsplit("/", 1)[-1]]
     )
@@ -480,7 +789,9 @@ def hf_files(repo: str) -> dict:
         tree = _hf_get(f"/models/{repo}/tree/main", {"recursive": "true"})
         if not isinstance(tree, list):
             raise HubError("Hugging Face returned an unexpected file list.")
-        groups: dict[str, dict] = {}
+        files: list[dict] = []
+        tables: list[dict] = []
+        paths: list[str] = []
         projector = False
         for entry in tree:
             if not isinstance(entry, dict) or entry.get("type") != "file":
@@ -493,34 +804,39 @@ def hf_files(repo: str) -> dict:
             if "mmproj" in path.lower().rsplit("/", 1)[-1]:
                 projector = True
                 continue
-            if _is_helper_file(path):
-                continue
+            # Hugging Face hands out the helpers too, if a tag happens to name one first.
+            paths.append(path)
             raw_lfs = entry.get("lfs")
             lfs: dict = raw_lfs if isinstance(raw_lfs, dict) else {}
-            size = int(entry.get("size") or lfs.get("size") or 0)
-            quant = quant_of(path)
-            key = quant or _SHARD_RX.sub("", path.rsplit("/", 1)[-1])
-            group = groups.setdefault(
-                key, {"quant": quant, "label": quant or key, "size": 0, "files": []}
-            )
-            group["size"] += size
-            group["files"].append(path)
-        quants = []
-        for group in groups.values():
-            group["split"] = len(group["files"]) > 1
-            # Two different models can share a label; only the parts of one belong together.
-            group["downloadable"] = not group["split"] or _is_complete_set(group["files"])
-            group["model"] = _hf_tag(repo, group)
-            quants.append(group)
-        # A file whose name can't be a tag can only be pulled untagged, which
-        # Ollama resolves itself — offer that only when it's unambiguous.
-        if len(quants) == 1 and not quants[0]["model"]:
-            quants[0]["model"] = f"hf.co/{repo}"
-        quants = [q for q in quants if q["model"]]
-        quants.sort(key=lambda q: (_bits(q["quant"]), q["size"]))
+            file = {"path": path, "size": int(entry.get("size") or lfs.get("size") or 0)}
+            if _is_table_file(path):
+                tables.append(file)
+            elif not _is_helper_file(path):
+                files.append(file)
+        models = _without_parts(_models(files))
+        _add_shared_part(repo, models, tables)
+        _label(models)
+        target = _tag_targets(paths)
+        for model in models:
+            parts = model["files"]
+            sharded = bool(_SHARD_RX.search(parts[0]))
+            tag = "" if sharded else _hf_tag(model, target)
+            model["split"] = len(parts) > 1
+            # Whether Ollama can fetch it by itself. What it can't, Cagentic does: models in
+            # parts, and files in folders that no tag reaches (`split_files`).
+            model["direct"] = bool(tag)
+            model["downloadable"] = not sharded or model["shared"] or _is_complete_set(parts)
+            model["model"] = tag
+        taken = {m["model"].lower() for m in models if m["model"]}
+        for model in models:
+            if not model["model"]:
+                model["model"] = _own_tag(model, taken)
+                taken.add(model["model"].lower())
+            model["model"] = f"hf.co/{repo}:{model['model']}"
+        quants = sorted(models, key=lambda m: (m["size"], m["label"]))
         recommended = min(
             (q for q in quants if q["downloadable"]),
-            key=lambda q: (_quant_rank(q["quant"]), q["size"]),
+            key=lambda q: (_quant_rank(q["quant"]), len(q["label"]), q["size"]),
             default=None,
         )
         return {
