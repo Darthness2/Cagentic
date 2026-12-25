@@ -116,7 +116,11 @@ class Dialog:
     def _answer(self, route: Any) -> None:
         url = urlsplit(route.request.url)
         posted = route.request.method == "POST"
-        asked = route.request.post_data_json if posted else dict(parse_qsl(url.query))
+        asked = (
+            route.request.post_data_json
+            if posted
+            else dict(parse_qsl(url.query, keep_blank_values=True))
+        )
         self.asked.append((url.path, asked))
         if url.path in self.held:
             self.held[url.path].append((route, asked))
@@ -171,6 +175,15 @@ class Dialog:
         self.page.click("#sidebarModelsBtn")
         if tab:
             self.page.click(f"#mbTab{tab}")
+
+    def paste(self, text: str) -> None:
+        """Put *text* in the search box the way Ctrl+V does (that event says it was a paste)."""
+        self.page.evaluate(
+            """text => { const box = document.querySelector('#mbSearch'); box.focus(); box.value = text;
+              const how = { bubbles: true, inputType: 'insertFromPaste' };
+              box.dispatchEvent(new InputEvent('input', how)); }""",
+            text,
+        )
 
     def rows(self) -> list[str]:
         return self.page.locator("#mbList .mb-row-title").all_inner_texts()
@@ -523,6 +536,105 @@ def test_the_recommended_file_comes_first(dialog: Dialog) -> None:
     names = dialog.page.locator("#mbQuants .mb-quant code")
     names.first.wait_for()
     assert names.all_inner_texts() == ["Q4_K_M", "Q2_K", "Q3_K_M", "Q8_0"]
+
+
+# -- what people paste ----------------------------------------------------------------
+
+TINY = "acme/Tiny-GGUF"
+FOLDER = "UD-Q8_0/Tiny-UD-Q8_0-00001-of-00002.gguf"
+
+
+PASTED: dict[str, dict] = {
+    # A Hugging Face page, as it is copied from a browser, a chat or a post.
+    "https://huggingface.co/acme/Tiny-GGUF": {"hub": TINY, "file": ""},
+    "https://huggingface.co/acme/Tiny-GGUF/tree/main": {"hub": TINY, "file": ""},
+    "HTTPS://www.HuggingFace.co/acme/Tiny-GGUF/?library=ollama": {"hub": TINY, "file": ""},
+    "<https://hf.co/acme/Tiny-GGUF>,": {"hub": TINY, "file": ""},
+    "huggingface.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "hf://acme/Tiny-GGUF/Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
+    "https://huggingface.co/acme/Tiny-GGUF/resolve/main/Tiny-Q8_0.gguf?download=true": {
+        "hub": TINY,
+        "file": "Tiny-Q8_0.gguf",
+    },
+    f"https://huggingface.co/acme/Tiny-GGUF/blob/main/{FOLDER}": {"hub": TINY, "file": FOLDER},
+    "https://huggingface.co/acme/Tiny-GGUF?show_file_info=Tiny-Q8_0.gguf": {
+        "hub": TINY,
+        "file": "Tiny-Q8_0.gguf",
+    },
+    # The commands its pages offer to copy, with or without the prompt in front.
+    "ollama run hf.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "$ docker model run hf.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "llama-server -hf acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "hf download acme/Tiny-GGUF Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
+    "acme/Tiny-GGUF": {"hub": TINY, "file": ""},
+    # Addresses there that aren't a model's.
+    "https://huggingface.co/unsloth": {"words": "unsloth"},
+    "https://huggingface.co/models?library=gguf&search=qwen3": {"words": "qwen3"},
+    "https://huggingface.co/datasets/acme/chats": {"words": ""},
+    # Ollama's library.
+    "ollama run qwen3:8b": {"name": "qwen3:8b"},
+    "  C:\\Users\\me> ollama.exe  run  qwen3:8b --verbose": {"name": "qwen3:8b"},
+    "`$ ollama pull --insecure qwen3:8b`": {"name": "qwen3:8b"},
+    'ollama run --keepalive 5m qwen3:8b "Why is the sky blue?"': {"name": "qwen3:8b"},
+    "https://ollama.com/library/qwen3": {"name": "qwen3"},
+    "https://ollama.com/library/qwen3/tags": {"name": "qwen3"},
+    "https://ollama.com/library/qwen3:8b/blobs/a3de86cd1c13": {"name": "qwen3:8b"},
+    "https://registry.ollama.ai/library/qwen3:8b": {"name": "qwen3:8b"},
+    "ollama.com/someone/tuned-qwen:8b": {"name": "someone/tuned-qwen:8b"},
+    "https://ollama.com/search?q=gemma": {"words": "gemma"},
+    "https://ollama.com/download": {"words": ""},
+    # Names and words.
+    "“qwen3:8b”": {"name": "qwen3:8b"},
+    "someone/tuned-qwen:8b": {"name": "someone/tuned-qwen:8b"},
+    "gpt oss": {"words": "gpt oss"},
+    "": {"words": ""},
+}
+
+
+def test_what_a_pasted_text_names(dialog: Dialog) -> None:
+    """What people paste is a command or a page's address more often than a name."""
+    read = dialog.page.evaluate("texts => texts.map(mbRead)", list(PASTED))
+    assert dict(zip(PASTED, read)) == PASTED
+
+
+def test_a_pasted_link_opens_its_repository_at_the_file_it_names(dialog: Dialog) -> None:
+    """A Hugging Face link found "No GGUF models" in the Hugging Face search, and in the other tabs
+    it was looked up in Ollama's library or among the installed models."""
+    dialog.says[SEARCH] = lambda q: {
+        "results": [repo("popular/Tiny-GGUF", variants=[repo(TINY)])] if q["q"] == TINY else []
+    }
+    dialog.says[FILES] = lambda q: {
+        "quants": [file(q["repo"], "Q4_K_M"), file(q["repo"], "UD-Q8_0", files=[FOLDER])],
+        "recommended": f"hf.co/{q['repo']}:Q4_K_M",
+    }
+    title = dialog.page.locator("#mbDetail h3")
+    names = dialog.page.locator("#mbQuants .mb-quant-name")
+    dialog.open("Lib")
+    dialog.paste(f"https://huggingface.co/{TINY}/blob/main/{FOLDER}")
+    names.first.wait_for()
+    assert title.inner_text() == "Tiny-GGUF"
+    assert dialog.page.locator("#mbTabHf").get_attribute("aria-selected") == "true"
+    assert names.all_inner_texts() == ["UD-Q8_0\nFrom your link", "Q4_K_M\nRecommended"]
+    dialog.page.click("#mbTabLib")
+    assert dialog.page.input_value("#mbSearch") == ""
+
+    # Typed, it waits for Enter: a pause in the middle of a name is not a choice.
+    dialog.page.click("#mbTabHf")
+    dialog.page.fill("#mbSearch", TINY)
+    dialog.until(lambda: dialog.rows() == ["Tiny-GGUF"], "the search's row")
+    assert title.inner_text() != "Tiny-GGUF"
+    dialog.page.press("#mbSearch", "Enter")
+    dialog.until(lambda: title.inner_text() == "Tiny-GGUF", "the repository")
+
+
+def test_a_pasted_link_to_the_original_weights_finds_their_gguf_versions(dialog: Dialog) -> None:
+    """What people link to is usually the maker's own repository, which has no GGUF files."""
+    found = {"maker/Tiny": [repo("maker/Tiny-Extra-GGUF")], "Tiny": [repo(TINY)]}
+    dialog.says[SEARCH] = lambda q: {"results": found.get(q["q"], [])}
+    dialog.open("Hf")
+    dialog.paste("https://huggingface.co/maker/Tiny")
+    dialog.until(lambda: dialog.rows() == ["Tiny-GGUF"], "the versions others made")
+    assert "No GGUF files in maker/Tiny" in dialog.page.inner_text("#mbList")
 
 
 # -- one model, written two ways ----------------------------------------------------

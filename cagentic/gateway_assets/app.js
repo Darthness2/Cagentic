@@ -4937,7 +4937,7 @@ $('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.sla
 const mb={
   tab:'recommended', rec:null, group:null, query:{hf:'',library:''}, sort:'trending', results:[], selected:null,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
-  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, shape:null, loading:false, error:'', narrowDetail:false, settling:new Set(),
+  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', narrowDetail:false, settling:new Set(),
 };
 function mbBytes(n){
   n=+n||0; if(!n) return '';
@@ -4996,12 +4996,12 @@ function openModels(tab){
   mbPoll(); memPoll();
 }
 function closeModels(){ closeDialog('#modelsModal'); }
-function mbSelectTab(tab,{focus=true}={}){
+function mbSelectTab(tab,{focus=true,go=''}={}){
   // A search still in its pause belongs to the tab being left, which keeps the words in mb.query.
   // It ran on whatever tab was open by then: Installed listed the Ollama library as its own.
   clearTimeout(mb.searchTimer);
   mb.tab=tab; mb.selected=null; mb.group=null; mb.narrowDetail=false; mb.error='';
-  mb.results=[]; // what was found belongs to the tab it was found in
+  mb.results=[]; mb.goTo=go; // what was found belongs to the tab it was found in
   $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   document.querySelectorAll('.mb-tab').forEach(b=>{
     const on=b.dataset.tab===tab; b.setAttribute('aria-selected',on?'true':'false'); b.tabIndex=on?0:-1;
@@ -5086,19 +5086,34 @@ function mbRenderRecommended(){
 
 // -- Hugging Face --
 async function mbSearchHf(){
-  const seq=++mb.seq; mb.loading=true; mb.error='';
+  const seq=++mb.seq, at=mbRead(mb.query.hf); mb.loading=true; mb.error='';
   $('#mbList').innerHTML=mbSkeleton(7);
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
+  const ask=async q=>(await api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(mb.sort))).results||[];
+  let exact=null, instead=false;
   try{
-    const q=encodeURIComponent(mb.query.hf||''), sort=encodeURIComponent(mb.sort);
-    const r=await api('/api/models/hf/search?q='+q+'&sort='+sort);
+    let found=await ask(at.hub||at.words||(at.name||'').replace(/:/g,' '));
+    exact=at.hub?mbFindRepo(found,at.hub):null;
+    // Links mostly lead to the maker's own repository, which has the original weights and no GGUF
+    // files. Other people's conversions carry the model's name, not the maker's.
+    if(seq===mb.seq&&at.hub&&!exact&&mb.goTo){
+      const others=await ask(at.hub.split('/')[1]);
+      if(others.length){ found=others; instead=true; }
+    }
     if(seq!==mb.seq) return;
-    mb.results=r.results||[];
+    mb.results=found;
   }catch(e){
     if(seq!==mb.seq) return;
     mb.results=[]; mb.error=mbWhy(e);
   }
   mb.loading=false; mbRenderHfList();
+  if(instead) $('#mbList').insertAdjacentHTML('afterbegin','<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg><span>No GGUF files in '+esc(at.hub)+'. These come closest by name.</span></div>');
+  if(mb.goTo&&!mb.error){ mb.goTo=''; if(exact) mbOpenRepo(exact.repo,exact.group,at.file); }
+}
+// One repository among search rows, each of which can stand for several.
+function mbFindRepo(rows,id){
+  for(const group of rows) for(const repo of [group,...(group.variants||[])]) if(repo.id.toLowerCase()===id.toLowerCase()) return {repo,group};
+  return null;
 }
 function mbHfIntro(){
   return '<div class="mb-intro">'+
@@ -5140,10 +5155,10 @@ function mbVariantsHtml(group,currentId){
     '<span class="mb-row-stats"><span title="Downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+'</div>'+
     '<p class="mb-footnote">Other versions are the same model packaged by someone else. The files and sizes on offer can differ.</p>';
 }
-async function mbOpenRepo(m,group){
+async function mbOpenRepo(m,group,want){
   if(!m) return;
   group=group||mb.results.find(r=>mbGroupHas(r,m.id))||m;
-  mb.group=group; mb.selected=m.id; mb.narrowDetail=true;
+  mb.group=group; mb.selected=m.id; mb.want=(want||'').toLowerCase(); mb.narrowDetail=true;
   $('#modelsModal .mb-card').classList.add('mb-show-detail');
   document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mbGroupHas(mb.results[+b.dataset.i],m.id); b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
   const head='<div class="mb-detail-head">'+
@@ -5167,22 +5182,29 @@ async function mbOpenRepo(m,group){
 // what Magnitude has refused; the gateway keeps Hugging Face's part, so asking costs little.
 async function mbLoadFiles(repo){
   const had=mb.files[repo], seq=++mb.fileSeq; let r=null;
-  if(had) mbRenderQuants(repo);
+  if(had) mbShowFiles(repo);
   try{ r=await api('/api/models/hf/files?repo='+encodeURIComponent(repo)); }
   catch(e){
     if(mb.selected===repo&&seq===mb.fileSeq&&!had) mbFail($('#mbQuants'),'Files couldn’t be listed',mbWhy(e),()=>{ $('#mbQuants').innerHTML=mbSkeleton(4); mbLoadFiles(repo); });
     return;
   }
   if(mb.selected===repo&&seq!==mb.fileSeq) return; // asked again meanwhile, and that answer is newer
-  r.quants=mbOrdered(r);
-  mb.files[repo]=r;
-  if(mb.selected===repo&&JSON.stringify(r)!==JSON.stringify(had)) mbRenderQuants(repo);
+  r.raw=JSON.stringify(r); mb.files[repo]=r;
+  if(mb.selected===repo&&(!had||had.raw!==r.raw)) mbShowFiles(repo);
 }
-// By size, except that the recommended file comes first. It could be the 16th of 23 and out of sight,
-// and somebody who doesn't know the names takes the first one they see, which is the worst.
-function mbOrdered(info){
-  const first=q=>q.model===info.recommended&&!info.unsupported?0:1;
-  return [...(info.quants||[])].sort((a,b)=>first(a)-first(b));
+// By size, except that the file a link named comes first, then the recommended one. It could be the
+// 16th of 23 and out of sight, and somebody who doesn't know the names takes the first one they see,
+// which is the worst.
+function mbShowFiles(repo){
+  const info=mb.files[repo]; if(!info) return;
+  const place=q=>mbIsWanted(q)?0:q.model===info.recommended&&!info.unsupported?1:2;
+  info.quants=[...(info.quants||[])].sort((a,b)=>place(a)-place(b));
+  mbRenderQuants(repo);
+  if(info.quants.some(mbIsWanted)) $('#mbQuants .mb-quant-name').insertAdjacentHTML('beforeend','<span class="mb-rec">From your link</span>');
+}
+function mbIsWanted(q){
+  const names=[q.label,(q.model||'').split(':').pop(),...(q.files||[]).flatMap(f=>[f,f.split('/').pop()])];
+  return !!mb.want&&names.some(n=>(n||'').toLowerCase()===mb.want);
 }
 // Something changed on this computer that the open repository's files may depend on.
 function mbRecheckFiles(){ if(mbIsOpen()&&mb.tab==='hf'&&mb.selected) mbLoadFiles(mb.selected); }
@@ -5269,14 +5291,41 @@ function mbLibraryIntro(){
     '<ul class="mb-tips"><li>Smaller sizes (1b to 8b) run on most laptops.</li><li>Models marked <strong>Tools</strong> can use Cagentic’s tools: files, web, calendar and more.</li>'+
     '<li>Know the exact name? Type it in the search box, like <code>qwen3:8b</code>.</li></ul></div>';
 }
-// What people paste is often the command or the page's address, not the name. The server
-// cleans it the same way (model_hub.clean_model_name); this copy is so the row can offer it.
+// What people paste is often a command or a page's address, not the name. Says what a text names:
+// {hub:'owner/repo', file} on Hugging Face (the file by its path or quantization, if it says one),
+// {name} for one of Ollama's, or {words} to search for, which is all a text naming neither can be.
+const MB_HUB_PAGES=/^(?:api|blog|chat|collections|datasets|docs|enterprise|join|learn|login|models|new|organizations|papers|posts|pricing|search|settings|spaces|tasks)$/i;
+const MB_OLLAMA_PAGES=/^(?:about|blog|cloud|connect|contact|docs|download|library|models|pricing|privacy|public|search|settings|signin|signup|terms|turbo)$/i;
+function mbRead(text){
+  const words=(text||'').trim().split(/\s+/).map(w=>w.replace(/^[`"'“”‘’(<[]+|[`"'“”‘’)>\],;]+$/g,'')).filter(Boolean);
+  const file=w=>/\.gguf$/i.test(w||'')?w:'';
+  for(let i=0;i<words.length;i++){
+    // `-hf` and `download` are how llama.cpp and Hugging Face's own tool name a repository.
+    const bare=words.length===1?/^([^/:]+\/[^/:]+-gguf)(?::([^/:]+))?$/i.exec(words[i])
+      :/^(?:-hfr?|--hf-repo|download)$/.test(words[i-1])&&/^([^/:]+\/[^/:]+)(?::([^/:]+))?$/.exec(words[i]);
+    if(bare) return {hub:bare[1],file:bare[2]||file(words[i+1])};
+    const at=/^(?:hf:\/\/|(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf\.co)\/)([^?#]*)\??([^#]*)/i.exec(words[i]); if(!at) continue;
+    const path=at[1].split('/').filter(Boolean), asked=new URLSearchParams(at[2]);
+    if(path.length<2||MB_HUB_PAGES.test(path[0])) return {words:asked.get('search')||(path.length===1&&!MB_HUB_PAGES.test(path[0])?path[0]:'')};
+    const [name,tag]=path[1].split(':'), inside=/^(?:blob|resolve|raw)$/i.test(path[2])?path.slice(4):path.slice(2);
+    return {hub:path[0]+'/'+name,file:tag||file(inside.join('/'))||file(asked.get('show_file_info'))};
+  }
+  const run=words.findIndex((w,i)=>/^(?:run|pull|show)$/i.test(w)&&/^ollama(?:\.exe)?$/i.test(words[i-1]));
+  let name=words.length===1?words[0]:run<0?'':words.slice(run+1).find((w,i,all)=>!w.startsWith('-')&&!/^--(?:keepalive|format)$/.test(all[i-1]))||'';
+  const at=/^(?:https?:\/\/)?(?:www\.)?(?:registry\.)?ollama\.(?:com|ai)(?:\/([^?#]*))?\??([^#]*)/i.exec(name);
+  if(at){
+    const path=(at[1]||'').split('/').filter(Boolean);
+    if(path.length>1&&/^library$/i.test(path[0])) name=path[1];
+    else if(path.length>1&&!MB_OLLAMA_PAGES.test(path[0])) name=path[0]+'/'+path[1];
+    else return {words:new URLSearchParams(at[2]).get('q')||(path.length&&!MB_OLLAMA_PAGES.test(path[0])?path[0]:'')};
+  }
+  name=name.replace(/^library\//i,'');
+  return name?{name}:{words:run<0?words.join(' '):''};
+}
+// A name Ollama can download, or "" when the text names no model.
 function mbCleanName(text){
-  let n=text.trim().replace(/^ollama\s+(pull|run)\s+/i,'').replace(/^["'`]+|["'`]+$/g,'').replace(/^https?:\/\/(www\.)?/i,'').split(/[?#]/)[0].replace(/\/+$/,'');
-  const hub=n.match(/^(?:huggingface\.co|hf\.co)\/([^/:]+\/[^/:]+)(\/.*)?$/i);
-  if(hub){ const f=(hub[2]||'').match(/\/(?:blob|resolve)\/[^/]+\/([^/]+\.gguf)$/i); return 'hf.co/'+hub[1]+(f?':'+f[1]:''); }
-  n=n.replace(/^ollama\.com\/(library\/)?/i,'');
-  return /^[^/:]+\/[^/:]+-gguf(:[^/]+)?$/i.test(n)?'hf.co/'+n:n;
+  const at=mbRead(text), tag=(at.file||'').split('/').pop();
+  return at.hub?'hf.co/'+at.hub+(tag?':'+tag:''):at.name||'';
 }
 function mbRenderLibraryList(){
   const list=$('#mbList'), q=mbCleanName(mb.query.library||'');
@@ -5403,7 +5452,7 @@ function mbRerender(){
   if(!mbIsOpen()) return;
   if(mb.tab==='installed'){ mbShowInstalled(); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
-  if(mb.tab==='hf'&&mb.selected) mbRenderQuants(mb.selected);
+  if(mb.tab==='hf'&&mb.selected) mbShowFiles(mb.selected);
   if(mb.tab==='library'&&!mb.loading){ mbShowLibrary(); if(mb.selected) mbRenderFamily(); }
 }
 
@@ -5573,14 +5622,24 @@ $('.mb-tabs').addEventListener('keydown',e=>{
   const next=tabs[(at+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];
   e.preventDefault(); mbSelectTab(next.dataset.tab,{focus:false}); next.focus();
 });
+function mbSearchNow(go){ clearTimeout(mb.searchTimer); mb.goTo=go||''; return mb.tab==='hf'?mbSearchHf():mbSearchLibrary(); }
 $('#mbSearch').addEventListener('input',e=>{
   const v=e.target.value;
   if(mb.tab==='installed'){ mbShowInstalled(); return; }
+  // A pasted link or command names one model in one place, so it goes there and opens it. The box it
+  // was pasted into keeps what it had.
+  if(/^insertFrom(?:Paste|Drop)$/.test(e.inputType||'')){
+    const at=mbRead(v), home=at.hub?'hf':at.name&&/\bollama\b/i.test(v)?'library':mb.tab;
+    if(home!==mb.tab){ mb.query[home]=v; mbSelectTab(home,{go:'paste'}); return; }
+    mb.query[mb.tab]=v; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
+    mbSearchNow('paste'); return;
+  }
   mb.query[mb.tab]=v; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
-  clearTimeout(mb.searchTimer);
-  mb.searchTimer=setTimeout(()=>mb.tab==='hf'?mbSearchHf():mbSearchLibrary(), mb.tab==='hf'?350:80);
+  clearTimeout(mb.searchTimer); mb.goTo='';
+  mb.searchTimer=setTimeout(mbSearchNow, mb.tab==='hf'?350:80);
 });
 $('#mbSearch').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.isComposing&&(mb.tab==='hf'||mb.tab==='library')){ e.preventDefault(); mbSearchNow('enter'); return; }
   if(e.key==='ArrowDown'){ const first=$('#mbList .mb-row, #mbList button'); if(first){ e.preventDefault(); first.focus(); } }
 });
 $('#mbList').addEventListener('keydown',e=>{
