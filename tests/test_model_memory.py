@@ -8,6 +8,7 @@ purpose, and Unload pressed while a model is still loading has to win.
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,7 @@ import requests
 
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
+from cagentic.hang_up import Call
 from cagentic.model_memory import ModelMemory
 from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
@@ -28,10 +30,14 @@ class FakeOllama:
         self.gate.set()
         self.load_error: Exception | None = None
         self.up = True
+        self.asked: list[str] = []
         self.unloads: list[str] = []
 
-    def load(self, model: str) -> None:
-        self.gate.wait(5)
+    def load(self, model: str, call: Call | None = None) -> None:
+        self.asked.append(model)
+        while not self.gate.wait(0.01):
+            if call is not None and call.ended:
+                raise OllamaError("hung up")
         if self.load_error:
             raise self.load_error
         self.inside[model] = {"name": model, "size": 100, "size_vram": 75}
@@ -49,6 +55,10 @@ class FakeOllama:
 
 def _states(memory: ModelMemory) -> dict[str, str]:
     return {m["name"]: m["state"] for m in memory.status()["models"]}
+
+
+def _loading_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "cagentic-model-load"]
 
 
 def _until(check) -> None:
@@ -73,16 +83,73 @@ def test_a_load_is_reported_while_it_runs_and_when_it_is_in() -> None:
     assert _states(memory) == {}
 
 
-def test_unload_pressed_during_a_load_wins() -> None:
+def test_cancel_ends_a_load_at_once() -> None:
+    # It used to be only noted: Ollama went on loading for minutes, and nothing else could load.
     fake = FakeOllama()
     fake.gate.clear()
     memory = ModelMemory(lambda: fake)
     memory.load("big")
+    _until(lambda: fake.asked == ["big"])
     memory.unload("big")
-    assert _states(memory) == {"big": "unloading"}
+    assert _states(memory) == {}
+    _until(lambda: not _loading_threads())
+    assert fake.inside == {} and _states(memory) == {}
     fake.gate.set()
+    memory.load("big")  # and a second try is an ordinary load
+    _until(lambda: _states(memory) == {"big": "loaded"})
+
+
+def test_cancel_before_ollama_was_even_asked() -> None:
+    # Making room in the other engine comes first and can take a while.
+    fake, room = FakeOllama(), threading.Event()
+    memory = ModelMemory(lambda: fake, make_room=lambda: room.wait(5) and None)
+    memory.load("big")
+    memory.unload("big")
+    room.set()
+    _until(lambda: not _loading_threads())
+    assert fake.asked == [] and _states(memory) == {}
+
+
+def test_cancel_that_comes_too_late_still_frees_the_model() -> None:
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake)
+    load = fake.load
+
+    def slow_answer(model: str, call: Call | None = None) -> None:
+        load(model, call)
+        memory.unload(model)  # it is in, but the answer hasn't reached us yet
+
+    fake.load = slow_answer  # type: ignore[method-assign]
+    memory.load("big")
     _until(lambda: fake.unloads == ["big"])
     assert _states(memory) == {}
+
+
+def test_hanging_up_ends_a_request_on_both_sides() -> None:
+    server = socket.create_server(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{server.getsockname()[1]}/api/generate"
+    call, ended = Call(), threading.Event()
+
+    def ask() -> None:
+        with pytest.raises(OllamaError):
+            OllamaClient(url.removesuffix("/api/generate")).load("m", call)
+        ended.set()
+
+    threading.Thread(target=ask, daemon=True).start()
+    conn, _ = server.accept()
+    conn.settimeout(5)
+    assert conn.recv(4096).startswith(b"POST /api/generate")
+    call.hang_up()
+    assert ended.wait(2), "the call went on waiting for an answer"
+    while conn.recv(4096):  # b"" is how Ollama learns that nobody is waiting any more
+        pass
+    conn.close()
+    with pytest.raises(requests.ConnectionError):
+        call.post(url, json={}, timeout=5)  # ended before it began: nothing is sent
+    server.settimeout(0.2)
+    with pytest.raises(TimeoutError):
+        server.accept()
+    server.close()
 
 
 def test_a_failed_load_says_why_and_can_be_retried() -> None:
@@ -147,7 +214,7 @@ class _Answer:
 @pytest.mark.parametrize(("keep", "sent"), [("1h", "1h"), (0, "30m"), ("0", "30m"), (-1, -1)])
 def test_a_load_sends_the_options_a_message_sends(monkeypatch, keep, sent) -> None:
     calls: list[dict] = []
-    monkeypatch.setattr(requests, "post", lambda url, **kw: calls.append(kw["json"]) or _Answer())
+    monkeypatch.setattr(Call, "post", lambda _, url, **kw: calls.append(kw["json"]) or _Answer())
     OllamaClient(num_ctx=4096, keep_alive=keep, load_options={"num_gpu": 20}).load("m")
     assert calls[0]["options"] == {"num_ctx": 4096, "num_gpu": 20}
     assert calls[0]["keep_alive"] == sent
@@ -156,7 +223,7 @@ def test_a_load_sends_the_options_a_message_sends(monkeypatch, keep, sent) -> No
 
 def test_too_big_says_how_much_is_missing(monkeypatch) -> None:
     body = '{"error":"model requires more system memory (62.1 GiB) than is available (31.9 GiB)"}'
-    monkeypatch.setattr(requests, "post", lambda url, **kw: _Answer(500, body))
+    monkeypatch.setattr(Call, "post", lambda _, url, **kw: _Answer(500, body))
     with pytest.raises(OllamaError, match="needs 62.1 GB and 31.9 GB is free"):
         OllamaClient().load("m")
 
