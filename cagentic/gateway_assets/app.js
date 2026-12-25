@@ -6311,6 +6311,7 @@ const mb={
   kept:{}, shownFor:'', more:new Set(), lead:false,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
   searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(),
+  said:[], pressed:new Map(), // the gateway's list of downloads, and what was pressed since (see mbPress)
 };
 function mbCount(n){
   n=+n||0;
@@ -6917,15 +6918,11 @@ function mbRerender(){
 
 // -- actions --
 async function mbStartPull(model,label,anyway,setup){
-  try{
-    const r=await api('/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
-    if(r.needs_setup){
-      showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
-        ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
-      return;
-    }
-    mbTakePulls(r.pulls);
-  }catch(e){ mbToast(e.message||'The download could not start.',true); }
+  const had=mbPull(model), kept=had&&had.waiting?{completed:had.completed,total:had.total,status:'Trying again…'}:{};
+  const row={model,label:label||'',state:'running',status:'Starting download…',completed:0,total:0,error:'',warning:'',...kept};
+  const r=await mbPress(model,{row},'/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
+  if(r&&r.needs_setup) showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
+    ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
 }
 // After choosing a model comes a message, so the dialog makes way for the composer, as the model menu
 // does. Left open, it got the first words of that message in its search box.
@@ -6993,19 +6990,35 @@ async function mbPoll(){
   try{ pulls=(await api('/api/models/pulls')).pulls; }catch(e){} // nothing new, so ask again later
   if(seq===mb.pullSeq) mbTakePulls(pulls);
 }
-function mbTakePulls(pulls){
+// Download, Cancel and the cross show at once. With the app busy nothing changed for seconds, and
+// people pressed again. Until the gateway has answered, the press goes over whatever its list says.
+async function mbPress(model,press,path,body){
+  const key=mbKey(model); mb.pressed.set(key,press); mbTakePulls(null);
+  let r=null, error=null;
+  try{ r=await api(path,body); }catch(e){ error=e; }
+  if(mb.pressed.get(key)===press) mb.pressed.delete(key);
+  mbTakePulls(r&&r.pulls,r&&press.row?key:'');
+  if(error){ mbToast(mbWhy(error),true); mbPoll(); }
+  return r;
+}
+function mbPressed(pulls){
+  const press=p=>mb.pressed.get(mbKey(p.model))||{};
+  const asked=[...mb.pressed.values()].map(p=>p.row).filter(row=>row&&!pulls.some(p=>mbKey(p.model)===mbKey(row.model)&&p.state==='running'&&!p.waiting));
+  return [...asked,...pulls.filter(p=>!press(p).gone&&!asked.some(row=>mbKey(row.model)===mbKey(p.model))).map(p=>press(p).stop?{...p,stopping:true}:p)];
+}
+function mbTakePulls(pulls,asked=''){
   clearTimeout(mb.pollTimer); ++mb.pullSeq;
-  const before=mb.pulls; mb.pulls=pulls||mb.pulls;
+  const before=mb.said; mb.said=pulls||before; mb.pulls=mbPressed(mb.said);
   const running=mb.pulls.some(p=>p.state==='running');
   try{
-    for(const p of mb.pulls){
-      const was=before.find(b=>mbKey(b.model)===mbKey(p.model));
-      if(was&&was.state==='running'&&p.state!=='running') mbEnded(p);
+    for(const p of mb.said){
+      const key=mbKey(p.model), was=before.find(b=>mbKey(b.model)===key);
+      if(p.state!=='running'&&(key===asked||was&&was.state==='running')) mbEnded(p);
     }
     mb.pulls=mb.pulls.filter(mbPullStands);
     // Re-render only when a download starts, ends or says something new after it ended; while one
     // runs its bar is moved in place, so a 700ms poll never steals focus or hover.
-    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?'':p.status,p.error,p.warning].join('\u0000')).join('\u0001');
+    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?!!p.stopping:p.status,p.error,p.warning].join('\u0000')).join('\u0001');
     if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); mbRecheckFiles(); }
     else { mbUpdateProgress(); mbPaintPulls(); }
     mbLookAgain();
@@ -7044,6 +7057,7 @@ function mbLeft(seconds){
 // What a download is doing: how far it is, how fast, how much longer. Before its size is known, and
 // once everything has arrived, it is the step it is at.
 function mbProgress(p){
+  if(p.stopping) return 'Stopping…';
   if(!p.total||p.completed>=p.total||!/^Downloading/.test(p.status)) return p.status;
   const done=fmtSize(p.completed)||'0 GB', all=fmtSize(p.total), unit=all.slice(all.indexOf(' '));
   return [(done.endsWith(unit)?done.slice(0,-unit.length):done)+' of '+all,
@@ -7090,7 +7104,7 @@ function mbDownloadRow(p){
   const button=(act,text,cls='')=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(text+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
   // Downloaded, but Ollama can't start it (a model newer than its llama.cpp): say why and offer
   // Delete, rather than a button whose first reply would fail.
-  const action=running?button('cancel','Cancel',' quiet'):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
+  const action=running?(p.stopping?'':button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
     :p.blocked?button('pull','Download anyway'):p.can_retry===false?'':button('pull','Try again');
   return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
     '<span class="mb-dl-meta">'+esc(running?mbProgress(p):p.state==='error'?(p.error||p.status):(p.warning||p.status))+'</span>'+
@@ -7107,14 +7121,12 @@ function mbBindDownloads(box){
 // Cancelling deletes what has arrived, so past a gigabyte it takes a second yes.
 function mbCancel(model){
   const p=mbPull(model), name=modelTitle(model);
-  const stop=async()=>{ try{ mbTakePulls((await api('/api/models/pull/cancel',{model})).pulls); }catch(e){ mbToast(mbWhy(e),true); } };
+  const stop=()=>mbPress(model,{stop:true},'/api/models/pull/cancel',{model});
   if(!p||p.completed<1e9){ stop(); return; }
   showConfirm(fmtSize(p.completed)+' has arrived so far. Stopping deletes it, and a new download starts from the beginning.',stop,
     {title:'Stop downloading '+name+'?',ok:'Stop download',cancel:'Keep downloading'});
 }
-async function mbDismiss(model){
-  try{ mbTakePulls((await api('/api/models/pull/dismiss',{model})).pulls); }catch(e){}
-}
+function mbDismiss(model){ mbPress(model,{gone:true},'/api/models/pull/dismiss',{model}); }
 
 // -- wiring --
 $('#modelsClose').onclick=closeModels;

@@ -189,6 +189,13 @@ class Dialog:
             text,
         )
 
+    def choose(self, name: str) -> None:
+        """Make *name* the model in use, as the gateway's list says it."""
+        row = {"spec": name, "name": name, "size": 2 * GB, "fit": "good"}
+        groups = [{"id": "local", "label": "On this computer", "models": [row]}]
+        self.says[CATALOG] = {"active": name, "groups": groups}
+        self.page.evaluate("loadModelCatalog()")
+
     def rows(self) -> list[str]:
         return self.page.locator("#mbList .mb-row-title").all_inner_texts()
 
@@ -944,6 +951,7 @@ def test_load_and_unload_show_the_moment_they_are_pressed(dialog: Dialog) -> Non
         row = {"name": "llama3.2:3b", "state": state, "size": 2 * GB, "error": "", **more}
         return {"available": True, "ollama": "running", "big": False, "models": [row]}
 
+    dialog.choose("llama3.2:3b")
     dialog.open("Installed")
     button = dialog.page.locator('#mbList [data-mem="llama3.2:3b"]')
     sync_api.expect(button).to_have_text("Load")
@@ -1044,6 +1052,47 @@ def test_stopping_a_download_that_has_come_far_asks_first(dialog: Dialog) -> Non
     dialog.wait_for_request(stop)
     dialog.says[PULLS] = {"pulls": []}
     dialog.page.wait_for_selector("#mbDownloads .mb-dl", state="detached")
+
+
+def test_downloading_and_stopping_show_the_moment_they_are_pressed(dialog: Dialog) -> None:
+    """With Cagentic busy nothing changed for seconds after Download, Cancel or the cross: people
+    pressed again, or thought that it hadn't worked."""
+    page = dialog.page
+    dialog.open()
+    card = page.locator('.mb-pick[data-row="qwen3:8b"]')
+    dialog.hold(PULL)
+    card.get_by_role("button", name="Download").click()
+    sync_api.expect(card.get_by_role("progressbar")).to_be_visible()
+    row = page.locator("#mbDownloads .mb-dl")
+    sync_api.expect(row).to_contain_text("Starting download…")
+    page.evaluate("mbPoll()")  # knows nothing of it yet, and must not take it away
+    page.wait_for_timeout(200)
+    assert row.count() == 1
+    # Refused: it is as it was, and the reason is said.
+    dialog.let_go(PULL, {"error": "That name can't be downloaded."})
+    sync_api.expect(card.get_by_role("button", name="Download")).to_be_visible()
+    sync_api.expect(page.locator("#mbToast.show")).to_have_text("That name can't be downloaded.")
+    assert row.count() == 0
+
+    running = {"pulls": [pull("qwen3:8b", total=5 * GB, completed=GB // 2)]}
+    dialog.says[PULL] = dialog.says[PULLS] = running
+    card.get_by_role("button", name="Download").click()
+    sync_api.expect(row).to_contain_text("500 MB of 5 GB")
+    cancel = "/api/models/pull/cancel"
+    dialog.hold(cancel)
+    row.get_by_role("button", name="Cancel").click()
+    sync_api.expect(row).to_contain_text("Stopping…")
+    assert row.get_by_role("button").count() == 0
+    dialog.wait_held(cancel)
+    dialog.let_go(cancel, 500)  # it goes on, and can be stopped again
+    sync_api.expect(row.get_by_role("button", name="Cancel")).to_be_visible()
+    failed = {"pulls": [pull("qwen3:8b", "error", error="The disk is full.")]}
+    dialog.says[cancel] = dialog.says[PULLS] = failed
+    row.get_by_role("button", name="Cancel").click()
+    dismiss = "/api/models/pull/dismiss"
+    dialog.hold(dismiss)
+    row.get_by_role("button", name="Dismiss").click()
+    sync_api.expect(row).to_have_count(0)
 
 
 def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -> None:
