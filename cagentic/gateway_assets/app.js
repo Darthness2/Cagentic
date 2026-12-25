@@ -4990,6 +4990,9 @@ function openModels(tab){
 }
 function closeModels(){ closeDialog('#modelsModal'); }
 function mbSelectTab(tab,{focus=true}={}){
+  // A search still in its pause belongs to the tab being left, which keeps the words in mb.query.
+  // It ran on whatever tab was open by then: Installed listed the Ollama library as its own.
+  clearTimeout(mb.searchTimer);
   mb.tab=tab; mb.selected=null; mb.group=null; mb.narrowDetail=false; mb.error='';
   $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   document.querySelectorAll('.mb-tab').forEach(b=>{

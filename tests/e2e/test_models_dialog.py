@@ -1,0 +1,216 @@
+"""The Models dialog while its answers are slow, late, wrong or missing.
+
+test_browser_smoke.py walks the paths a person takes first, with every answer there at once. This
+file is about the rest: a search answered after the next tab was opened, a request that never came
+back, a model deleted in a terminal while the dialog is open. That is where the dialog showed
+things that weren't so.
+
+One gateway and one browser serve the whole file. Each test gets a fresh page whose model requests
+are answered here, so a test decides when an answer arrives instead of waiting for one.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Iterator
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic.agent import Agent  # noqa: E402
+from cagentic.gateway import Gateway  # noqa: E402
+
+PORT = 18960
+GB = 10**9
+
+INSTALLED = "/api/models/installed"
+LIBRARY = "/api/models/library"
+SEARCH = "/api/models/hf/search"
+FILES = "/api/models/hf/files"
+RECOMMENDED = "/api/models/recommended"
+PULLS = "/api/models/pulls"
+PULL = "/api/models/pull"
+
+
+class _Client:
+    """The chat's model. Nothing here chats; the page only needs one to be selected."""
+
+    def list_models(self) -> list[dict]:
+        return [{"name": "test-model"}]
+
+
+def model(name: str, size: int = 5 * GB, **more: Any) -> dict:
+    """A row of the installed list."""
+    source = "huggingface" if name.startswith(("hf.co/", "huggingface.co/")) else "ollama"
+    return {"name": name, "size": size, "source": source, "params": "8B", "quant": "Q4_K_M", **more}
+
+
+def repo(name: str, **more: Any) -> dict:
+    """A row of the Hugging Face search."""
+    owner, short = name.split("/")
+    row = {"id": name, "author": owner, "name": short, "downloads": 1200, "likes": 30}
+    return {**row, "variants": [], **more}
+
+
+def file(repo_id: str, label: str, size: int = 2 * GB, **more: Any) -> dict:
+    """A row of a repository's file list."""
+    row = {"label": label, "model": f"hf.co/{repo_id}:{label}", "files": [f"m-{label}.gguf"]}
+    return {**row, "size": size, "split": False, "downloadable": True, "fit": "good", **more}
+
+
+def pull(name: str, state: str = "running", **more: Any) -> dict:
+    """A row of the downloads list."""
+    row = {"model": name, "label": name, "state": state, "status": "Downloading", "error": ""}
+    return {
+        **row,
+        "completed": 0,
+        "total": 0,
+        "detail": "",
+        "warning": "",
+        "blocked": False,
+        **more,
+    }
+
+
+FAMILIES = [
+    {"name": "qwen3", "desc": "Alibaba’s general model.", "caps": ["tools"], "sizes": ["4b", "8b"]},
+    {"name": "gemma3", "desc": "Google’s open model.", "caps": ["vision"], "sizes": ["4b"]},
+]
+for _family in FAMILIES:
+    _family["url"] = f"https://ollama.com/library/{_family['name']}"
+
+
+class Dialog:
+    """The page, and the answers it gets."""
+
+    def __init__(self, page: Any) -> None:
+        self.page = page
+        self.errors: list[str] = []
+        # path -> the answer, or a function of what was asked. An int is that HTTP status, and
+        # None is no answer at all: the connection fails.
+        self.says: dict[str, Any] = {
+            PULLS: {"pulls": []},
+            INSTALLED: {"available": True, "reason": "", "models": [model("llama3.2:3b")]},
+            "/api/models/loaded": {"available": True, "big": False, "models": []},
+            RECOMMENDED: {
+                "hardware": {"known": True, "comfortable": 14 * GB, "dedicated": True},
+                "picks": [{"model": "qwen3:8b", "title": "Qwen 3 8B", "role": "best", "caps": []}],
+            },
+            LIBRARY: lambda q: {
+                "results": [f for f in FAMILIES if q.get("q", "").strip().lower() in f["name"]]
+            },
+            SEARCH: {"results": [repo("acme/Tiny-GGUF"), repo("other/Big-GGUF")]},
+            FILES: lambda q: {"quants": [file(q["repo"], "Q4_K_M")], "recommended": ""},
+        }
+        self.asked: list[tuple[str, dict]] = []
+        self.held: dict[str, list[Any]] = {}
+        page.on("pageerror", lambda exc: self.errors.append(str(exc)))
+        page.route("**/api/model*/**", self._answer)
+        page.route("**/api/model", self._answer)
+
+    def _answer(self, route: Any) -> None:
+        url = urlsplit(route.request.url)
+        posted = route.request.method == "POST"
+        asked = route.request.post_data_json if posted else dict(parse_qsl(url.query))
+        self.asked.append((url.path, asked))
+        if url.path in self.held:
+            self.held[url.path].append((route, asked))
+        elif url.path in self.says:
+            self._send(route, self.says[url.path], asked)
+        else:
+            route.continue_()
+
+    def _send(self, route: Any, answer: Any, asked: dict) -> None:
+        if callable(answer):
+            answer = answer(asked)
+        if answer is None:
+            route.abort("connectionrefused")
+        elif isinstance(answer, int):
+            route.fulfill(status=answer, json={"error": "the server said no"})
+        else:
+            route.fulfill(json=answer)
+
+    def hold(self, path: str) -> None:
+        """Keep the next answers on this path back until `let_go`."""
+        self.held[path] = []
+
+    def let_go(self, path: str, *answers: Any) -> None:
+        """Send what was held back, oldest first, with these answers or the usual one."""
+        for i, (route, asked) in enumerate(self.held.pop(path)):
+            self._send(route, answers[i] if i < len(answers) else self.says[path], asked)
+
+    def until(self, test: Callable[[], Any], what: str, seconds: float = 5) -> None:
+        """Wait for something only the test can see (the page forbids eval, so no JS waits)."""
+        for _ in range(int(seconds * 50)):
+            if test():
+                return
+            self.page.wait_for_timeout(20)
+        raise AssertionError(f"never happened: {what}")
+
+    def wait_for_request(self, path: str, count: int = 1) -> None:
+        def seen() -> bool:
+            return sum(1 for p, _ in self.asked if p == path) >= count
+
+        self.until(seen, f"{count} request(s) to {path}")
+
+    def open(self, tab: str = "") -> None:
+        self.page.click("#sidebarModelsBtn")
+        if tab:
+            self.page.click(f"#mbTab{tab}")
+
+    def rows(self) -> list[str]:
+        return self.page.locator("#mbList .mb-row-title").all_inner_texts()
+
+
+@pytest.fixture(scope="module")
+def browser(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Any, int]]:
+    folder = tmp_path_factory.mktemp("dialog")
+    patch = pytest.MonkeyPatch()
+    patch.setenv("XDG_CONFIG_HOME", str(folder / "config"))
+    patch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(folder))
+    patch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    gw = Gateway(Agent(_Client(), "test-model", folder), {"gateway": {"port": PORT}}, port=PORT)
+    assert gw.start()
+    try:
+        with sync_api.sync_playwright() as p:
+            exe = os.environ.get("CAGENTIC_E2E_CHROMIUM") or None
+            chromium = p.chromium.launch(executable_path=exe)
+            yield chromium, gw.port
+            chromium.close()
+    finally:
+        gw.stop()
+        patch.undo()
+
+
+@pytest.fixture()
+def dialog(browser: tuple[Any, int]) -> Iterator[Dialog]:
+    chromium, port = browser
+    page = chromium.new_page()
+    page.set_default_timeout(5000)
+    models = Dialog(page)
+    page.goto(f"http://127.0.0.1:{port}/")
+    page.wait_for_selector("#sidebarModelsBtn:not([disabled])")
+    yield models
+    page.unroute_all(behavior="ignoreErrors")
+    page.close()
+    assert models.errors == []
+
+
+# -- an answer that belongs to another tab ------------------------------------------
+
+
+def test_a_search_typed_just_before_changing_tab_stays_in_its_own_tab(dialog: Dialog) -> None:
+    """The pause before a search ran its timer on whatever tab was open by then, so Installed
+    listed the Ollama library as if all of it were on this computer."""
+    dialog.open("Hf")
+    dialog.page.locator("#mbSearch").press_sequentially("qwen", delay=5)
+    dialog.page.click("#mbTabInstalled")
+    dialog.page.wait_for_selector("#mbList .mb-installed")
+    dialog.page.wait_for_timeout(450)
+    assert dialog.rows() == ["llama3.2:3b"]
+    dialog.page.click("#mbTabHf")
+    dialog.until(lambda: (SEARCH, {"q": "qwen", "sort": "trending"}) in dialog.asked, "the search")
