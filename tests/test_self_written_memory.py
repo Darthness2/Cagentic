@@ -64,6 +64,52 @@ def test_different_facts_stay_separate() -> None:
     assert len(memory.list_memories()) == 4
 
 
+def test_saying_it_again_with_less_in_it_keeps_the_exact_fact() -> None:
+    # The newer wording always won, so "uses Windows" took "11 at home" away again.
+    exact, _ = memory.remember("Mete uses Windows 11 at home")
+    assert memory.remember("Mete uses Windows") == (exact, "unchanged")
+    # Less in it, but it says the opposite.
+    memory.remember("Mete no longer eats meat")
+    assert memory.remember("Mete eats meat")[1] == "updated"
+    # Every word of it is in the other one, which is about somebody else.
+    memory.remember("Mete likes tea")
+    memory.remember("Mete's colleague Jan likes tea")
+    assert sorted(m.text for m in memory.list_memories()) == [
+        "Mete eats meat",
+        "Mete likes tea",
+        "Mete uses Windows 11 at home",
+        "Mete's colleague Jan likes tea",
+    ]
+
+
+@pytest.mark.parametrize(
+    "fact, other, query",
+    [
+        ("Mete İzmir'de yaşıyor", "Mete çayı şekersiz içiyor", "izmir"),
+        ("Mete çayı şekersiz içiyor", "Mete İzmir'de yaşıyor", "şekersiz çay iç"),
+        ("Мете живёт в Берлине", "У Мете есть кошка", "берлине"),
+        ("メテはベルリンに住んでいます", "メテは猫を飼っています", "ベルリン"),
+        ("メテ住在柏林", "メテ有一只猫", "柏林"),
+        ("Ο Μέτε ζει στο Βερολίνο", "Ο Μέτε έχει μια γάτα", "βερολινο"),
+        ("ميتي يعيش في برلين", "ميتي لديه قطة", "برلين"),
+    ],
+)
+def test_memories_are_found_and_told_apart_in_any_language(fact, other, query) -> None:
+    # Words were a-z only: a search in Russian or Chinese found nothing, and so did "forget that".
+    mine, _ = memory.remember(fact)
+    assert memory.remember(other)[1] == "added"
+    assert memory.search(query)[0] == mine
+    assert memory.remember(fact.upper())[1] in ("unchanged", "updated")
+    assert len(memory.list_memories()) == 2
+
+
+def test_an_id_is_not_guessed_from_its_first_letter() -> None:
+    # Every id begins with "m", so with one memory left "forget m" forgot that one.
+    only, _ = memory.remember("Mete has a cat named Miso")
+    assert memory.get("m") is None and memory.forget("m") is None
+    assert memory.get(only.id[:5]) == only
+
+
 @pytest.mark.parametrize(
     "text",
     [

@@ -17,7 +17,7 @@ What it trades:
 * **Near-duplicates are updates.** "Mete uses Windows 11" after "Mete uses
   Windows" replaces it instead of adding a second line; a model saving the same
   fact twice, or a correction to an old fact, would otherwise pile up and
-  contradict itself. The newer wording wins.
+  contradict itself. The newer wording wins, unless it only says less.
 * **Secrets are refused at the door.** A password, an API key or a card number
   in a memory would be pasted into every future prompt — including prompts to
   a cloud provider the user picked for a different chat. The check is a cheap
@@ -40,6 +40,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import storage
+from .sessions import fold
 
 NAMESPACE = "memories"
 
@@ -157,14 +158,36 @@ def looks_secret(text: str) -> bool:
 
 _STOPWORDS = frozenset(
     "a an the is are was were be been am to of in on at for and or but with as by "
-    "their his her its they he she it user them this that these those has have had "
-    "do does did very really just".split()
+    "i my me we our us their his her its they he she it user them this that these those has have "
+    "had do does did very really just s t m d re ve ll".split()
 )
-_WORD_RX = re.compile(r"[a-z0-9']+")
+# Thai, Japanese and Chinese are written without spaces, so there each pair of characters counts.
+_UNSPACED = "\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff"
+_UNSPACED_RX = re.compile(rf"[{_UNSPACED}]{{3,}}")
+_WORD_RX = re.compile(rf"[{_UNSPACED}]+|[^\W_{_UNSPACED}]+")
+_NEGATIONS = frozenset(
+    "no not never longer without don doesn didn isn aren wasn won can cannot stopped "
+    "nicht kein keine keinen nie pas jamais nunca non degil yok artik".split()
+)
+
+
+def words(text: str) -> list[str]:
+    """The words of a text in any script; capitals, accents and the dot on an i don't matter.
+
+    It used to be a-z only. A search in Turkish compared the pieces between the letters it didn't
+    know, and one in Russian or Chinese found nothing, so "forget that" had nothing to forget.
+    """
+    out: list[str] = []
+    for run in _WORD_RX.findall(fold(text or "")):
+        if _UNSPACED_RX.fullmatch(run):
+            out += [run[i : i + 2] for i in range(len(run) - 1)]
+        else:
+            out.append(run)
+    return out
 
 
 def _words(text: str) -> set[str]:
-    return {w for w in _WORD_RX.findall((text or "").lower()) if w not in _STOPWORDS}
+    return {w for w in words(text) if w not in _STOPWORDS}
 
 
 def similarity(a: str, b: str) -> float:
@@ -175,11 +198,18 @@ def similarity(a: str, b: str) -> float:
     return len(wa & wb) / len(wa | wb)
 
 
-def is_refinement(old: str, new: str) -> bool:
-    """True when one sentence says everything the other does, and more:
-    "uses Windows" → "uses Windows 11 at home"."""
-    wa, wb = _words(old), _words(new)
-    return bool(wa and wb) and (wa <= wb or wb <= wa)
+def covers(a: str, b: str) -> bool:
+    """Whether *a* says everything *b* does: "uses Windows 11 at home" and "uses Windows".
+
+    Only about the same one: "Mete's colleague likes tea" has every word of "Mete likes tea".
+    """
+    wb = _words(b)
+    return bool(wb) and wb <= _words(a) and _subject(a) == _subject(b)
+
+
+def _subject(text: str) -> str:
+    found = re.match(r"\s*(?:the\s+)?\S+", fold(text))
+    return found.group().strip(" ,.:;") if found else ""
 
 
 def normalize_kind(kind: object) -> str:
@@ -254,6 +284,8 @@ def get(memory_id: str) -> Memory | None:
     raw = storage.get(NAMESPACE, memory_id)
     if isinstance(raw, dict):
         return Memory.from_dict(raw)
+    if len(memory_id) < 4:
+        return None  # "m" begins every id, and with one memory left it named that one
     matches = [m for m in _all() if m.id.startswith(memory_id)]
     return matches[0] if len(matches) == 1 else None
 
@@ -283,7 +315,14 @@ def remember(
             continue
         if existing.text.casefold() == cleaned.casefold():
             return existing, "unchanged"
-        score = 1.0 if is_refinement(existing.text, cleaned) else similarity(existing.text, cleaned)
+        said_all = covers(existing.text, cleaned)
+        if said_all and not (_words(existing.text) - _words(cleaned)) & _NEGATIONS:
+            # Saying it again with less in it must not take away the rest: "uses Windows" came
+            # after "uses Windows 11 at home" and replaced it. ("Eats meat" after "no longer
+            # eats meat" says the opposite, not less.)
+            return existing, "unchanged"
+        same = said_all or covers(cleaned, existing.text)
+        score = 1.0 if same else similarity(existing.text, cleaned)
         if score > best_score:
             best, best_score = existing, score
     if best is not None and best_score >= DUPLICATE_SIMILARITY:
@@ -310,13 +349,17 @@ def remember(
     return m, "added"
 
 
-def update(memory_id: str, text: str, kind: str | None = None) -> Memory:
+def update(
+    memory_id: str, text: str, kind: str | None = None, *, source: str | None = None
+) -> Memory:
     m = get(memory_id)
     if m is None:
         raise MemoryRefused(f"no memory '{memory_id}'")
     m.text = _clean_text(text)
     if kind:
         m.kind = normalize_kind(kind)
+    if source in SOURCES:
+        m.source = source
     m.updated_at = time.time()
     _save(m)
     return m
