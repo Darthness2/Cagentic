@@ -1250,15 +1250,27 @@ def terminal_resolver(name: str, args: dict, state: AppState) -> str:
             # usually means when they approve `git status`.
             ui.meta(f"rule: always allow {rule_title(rule)}")
         ui.meta("advanced: never deny this tool going forward · yolo auto-approves all changes")
-    try:
-        prompt_hint = "y/N" if every_time else "y/N/a/rule" if rule else "y/N/a"
-        ans = ui.input_prompt("Decision", prompt_hint).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        ui.meta("approval cancelled · denied")
+    prompt_hint = "y/N" if every_time else "y/N/a/rule" if rule else "y/N/a"
+    choices = ("", "n", "no", "y", "yes", "a", "always", "r", "rule", "never", "yolo", "all")
+    ans = ""
+    for attempt in range(3):
+        try:
+            ans = ui.input_prompt("Decision", prompt_hint).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            ui.meta("approval cancelled · denied")
+            return "no"
+        if ans in choices:
+            break
+        # A slip of the finger used to count as "no", and the model was told that
+        # the user had refused.
+        if attempt < 2:
+            ui.warn(f"{ans!r} is not one of the choices")
+    else:
+        ui.warn(f"unknown approval choice {ans!r} · denied")
         return "no"
 
-    if ans == "rule" and rule:
+    if ans in ("r", "rule") and rule:
         ui.info(
             f"always allowed until you quit: {rule_title(rule)} · keep it with /rules allow {rule}"
         )
@@ -1273,6 +1285,4 @@ def terminal_resolver(name: str, args: dict, state: AppState) -> str:
         return "never"
     if ans in ("y", "yes"):
         return "yes"
-    if ans not in ("", "n", "no"):
-        ui.warn(f"unknown approval choice {ans!r} · denied")
     return "no"

@@ -2211,9 +2211,7 @@ def repl(
             if cmd == "rules":
                 from .permissions import effective_rules, session_rules
 
-                parts = arg1.split(maxsplit=1)
-                action = parts[0].lower() if parts else ""
-                rule = parts[1].strip() if len(parts) > 1 else ""
+                action, rule = arg1.lower(), arg2.strip()
                 cfg_rules = cfg.setdefault("permissions", {"allow": [], "deny": []})
                 if action in ("allow", "deny"):
                     if not rule:

@@ -190,6 +190,17 @@ def test_unknown_permission_choice_is_visibly_denied(tmp_path, monkeypatch, caps
     assert "unknown approval choice 'maybe' · denied" in capsys.readouterr().out
 
 
+def test_a_mistyped_permission_choice_is_asked_again(tmp_path, monkeypatch, capsys):
+    """One wrong key was a "no", and the model was told that the user had refused."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    typed = iter(["t", "y"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(typed))
+    state = AppState(workspace=tmp_path, home=tmp_path)
+
+    assert terminal_resolver("write_file", {"path": "important.txt"}, state) == "yes"
+    assert "'t' is not one of the choices" in capsys.readouterr().out
+
+
 def test_help_reflows_and_advertises_only_quit(monkeypatch, capsys):
     monkeypatch.setenv("NO_COLOR", "1")
     _set_terminal(monkeypatch, 48)
