@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
+import requests
 
 from cagentic import hardware, model_hub, pull_progress, pull_repair
 from cagentic.hardware import Hardware
@@ -86,10 +87,68 @@ def test_files_are_grouped_by_quant_with_an_ollama_tag_each(monkeypatch):
     assert labels == ["Q2_K", "Q4_K_M", "Q8_0", "F16"]  # small → large
     assert info["recommended"] == "hf.co/someone/Model-GGUF:Q4_K_M"
     f16 = info["quants"][-1]
-    assert f16["split"] is True and f16["size"] == 16_000
-    # The vision projector is noted, not offered as a model to download.
+    # The vision projector is not offered as a model to download, but it comes along with each:
+    # Muse Glimmer 1.5 was listed with 15.7 GB and downloaded 19.5.
     assert info["vision"] is True
     assert all("mmproj" not in f for q in info["quants"] for f in q["files"])
+    assert f16["split"] is True and f16["size"] == 16_000 + 900
+    assert info["quants"][0]["size"] == 2_000 + 900
+
+
+@pytest.mark.parametrize(
+    "headers, wait",
+    [
+        ({"RateLimit": '"api";r=0;t=174'}, "3 minutes"),  # as Hugging Face sends it, Dec 2026
+        ({"RateLimit": '"api";r=0;t=55'}, "a minute"),
+        ({"Retry-After": "90"}, "2 minutes"),
+        ({}, "5 minutes"),
+        ({"RateLimit": "soon", "Retry-After": "Fri, 25 Dec 2026 23:59:59 GMT"}, "5 minutes"),
+    ],
+)
+def test_hugging_faces_limit_says_how_long_it_lasts(monkeypatch, headers, wait):
+    # "Hugging Face is rate limiting requests. Try again in a minute." That was mostly too soon.
+    refusal = requests.Response()
+    refusal.status_code = 429
+    refusal.headers.update(headers)
+    monkeypatch.setattr(model_hub.requests, "get", lambda *a, **k: refusal)
+    model_hub.clear_cache()
+    with pytest.raises(model_hub.HubError) as told:
+        model_hub.find("qwen")
+    assert str(told.value) == (
+        "Hugging Face has had too many requests from your internet connection. "
+        f"Try again in {wait}."
+    )
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_a_name_that_does_not_exist_is_no_question_of_a_licence(monkeypatch, status):
+    # "unsloth/Qwen3-0.6-GGUF", a slip for Qwen3-0.6B: Hugging Face says 401 to somebody without an
+    # account, and the app said that the repository was gated.
+    refusal = requests.Response()
+    refusal.status_code = status
+    monkeypatch.setattr(model_hub.requests, "get", lambda *a, **k: refusal)
+    model_hub.clear_cache()
+    with pytest.raises(model_hub.NoSuchRepo, match="no such repository .*, or it is private"):
+        model_hub.repository("unsloth/Qwen3-0.6-GGUF")
+
+
+def test_a_file_is_as_large_as_what_its_download_fetches(monkeypatch):
+    # Muse Glimmer 1.5, Dec 2026: "15.7 GB" in the list, 19.5 GB in the download bar. The part
+    # that reads images comes along, one of them, and it takes its place on the graphics card.
+    tree = _tree(
+        ("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", 15_686_273_120),
+        ("BF16/Muse-Glimmer-1.5-30B-BF16-00001-of-00002.gguf", 49_000_000_000),
+        ("BF16/Muse-Glimmer-1.5-30B-BF16-00002-of-00002.gguf", 6_000_000_000),
+        ("mmproj-F16.gguf", 3_852_786_720),
+        ("mmproj-F32.gguf", 7_700_000_000),
+    )
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+
+    small, large = model_hub.hf_files("a/Muse-Glimmer-1.5-30B-GGUF")["quants"]
+
+    assert small["size"] == 19_539_059_840
+    fetched = model_hub.split_files(large["model"])["parts"]
+    assert large["size"] == sum(part["size"] for part in fetched) == 58_852_786_720
 
 
 def test_draft_heads_are_not_quants_and_split_ones_are_recommended(monkeypatch):
@@ -1112,6 +1171,23 @@ def test_a_build_that_fits_stands_for_one_that_does_not(monkeypatch):
     assert leader(LAPTOP) == ("bartowski", "unknown", ["no"])
 
 
+def test_a_part_of_a_model_says_nothing_about_the_model(monkeypatch):
+    # antirez/deepseek-v4.1-flash-gguf, Dec 2026. Hugging Face read the part that sees, a kind that
+    # Ollama doesn't know, and so none of the models beside it could run: they all can.
+    eyes = {"architecture": "deepseek4-vision", "total": 485_268_480}
+    files = ("DeepSeek-V4.1-Flash-Vision.gguf", "DeepSeek-V4.1-Flash-Q2.gguf")
+    repo = {**_found("antirez/deepseek-v4.1-flash-gguf", *files), "gguf": eyes}
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [repo])
+    here = BIG_PC._replace(cannot_run=lambda kind, _repo: f"no {kind}")
+    row = model_hub.find("deepseek", here=lambda: here)["results"][0]
+    assert (row["unsupported"], row["fit_note"]) == ("", "")
+    # What has the length of a conversation is a model, and one of these no Ollama knows yet.
+    repo["gguf"] = {"architecture": "deepseek9", "context_length": 1048576}
+    model_hub.clear_cache()
+    row = model_hub.find("deepseek", here=lambda: here)["results"][0]
+    assert row["unsupported"] == "no deepseek9"
+
+
 def test_what_cannot_run_is_marked_and_comes_last(monkeypatch):
     _deepseek(monkeypatch)
 
@@ -1124,7 +1200,13 @@ def test_what_cannot_run_is_marked_and_comes_last(monkeypatch):
     assert list(names)[0] == "DeepSeek-7B-GGUF"
     marked = names["DeepSeek-Q-14B-GGUF"]
     assert marked["unsupported"] == marked["fit_note"] == "Ollama can't run this model yet: why"
-    assert marked["fit"] == "unknown"  # "Too big" beside "Can't run" would be one too many
+    assert marked["fit"] == "unknown"
+
+    # What is too big stays that, whatever an update of Ollama brings.
+    nothing_runs = BIG_PC._replace(cannot_run=lambda *_: "why")
+    found = model_hub.find("", here=lambda: nothing_runs)["results"]
+    giant = next(row for row in found if row["name"] == "DeepSeek-R1-GGUF")
+    assert (giant["fit"], giant["unsupported"]) == ("no", "why") and "132 GB" in giant["fit_note"]
 
 
 def test_search_results_are_cached_briefly(monkeypatch):
@@ -3173,7 +3255,7 @@ def test_model_routes_need_the_token_and_validate_input(gateway, monkeypatch):
         assert call("/api/models/pull", {"model": "x"}, token=False)[0] == 403
         assert call("/api/models/hf/search?q=qwen&sort=likes") == (
             200,
-            {"results": [], "left_out": 0},
+            {"results": [], "left_out": 0, "asking": False},
         )
         assert call("/api/models/pull", {"model": "../../etc"})[0] == 400
         status, payload = call("/api/models/library?q=gemma")

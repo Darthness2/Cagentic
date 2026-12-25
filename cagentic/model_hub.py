@@ -108,6 +108,10 @@ class HubError(RuntimeError):
     """A catalogue request failed; the message is fit to show the user."""
 
 
+class NoSuchRepo(HubError):
+    """Hugging Face has no such repository, or doesn't show it to everybody."""
+
+
 def valid_repo(repo: str) -> bool:
     return bool(_REPO_RX.match(repo or "")) and ".." not in repo
 
@@ -257,6 +261,18 @@ def clear_cache() -> None:
         _cache.clear()
 
 
+def _until_it_answers(refusal: requests.Response) -> str:
+    """How long Hugging Face takes no more requests, by its own word: "3 minutes".
+
+    It counts 500 in five minutes for everybody behind one connection, so an office or a dormitory
+    can use them up together. "Try again in a minute" was mostly too soon.
+    """
+    told = re.search(r"(?:^|;)\s*t=(\d+)", refusal.headers.get("RateLimit", ""))
+    seconds = told[1] if told else refusal.headers.get("Retry-After", "")
+    minutes = -(-int(seconds) // 60) if seconds.isdecimal() else 5
+    return f"{minutes} minutes" if minutes > 1 else "a minute"
+
+
 def _hf_ask(url: str, params: Any = None) -> requests.Response:
     from . import __version__
 
@@ -271,12 +287,15 @@ def _hf_ask(url: str, params: Any = None) -> requests.Response:
         raise HubError(
             "Hugging Face could not be reached. Check your internet connection."
         ) from exc
-    if r.status_code == 404:
-        raise HubError("That repository was not found on Hugging Face.")
+    # Without an account a name that doesn't exist gets 401, and one that wants its terms accepted
+    # answers: "private or gated" sent whoever had mistyped looking for a licence.
+    if r.status_code in (401, 403, 404):
+        raise NoSuchRepo("There is no such repository on Hugging Face, or it is private.")
     if r.status_code == 429:
-        raise HubError("Hugging Face is rate limiting requests. Try again in a minute.")
-    if r.status_code in (401, 403):
-        raise HubError("That repository is private or gated on Hugging Face.")
+        raise HubError(
+            "Hugging Face has had too many requests from your internet connection. "
+            f"Try again in {_until_it_answers(r)}."
+        )
     if r.status_code != 200:
         raise HubError(f"Hugging Face returned an error ({r.status_code}).")
     return r
@@ -995,10 +1014,13 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         model = {"name": row["id"], "architecture": kind, "longest": row["context_length"]}
         # The kinds differ in the room that a conversation takes, so without one that is left out.
         model["context"] = here.context if kind else 0
-        why = here.cannot_run(kind, row["id"]) if kind else ""
+        # A model has a longest conversation. What has none goes with a model, whatever it is called:
+        # "deepseek4-vision" said "Can't run yet" of a DeepSeek V4.1 that runs.
+        why = here.cannot_run(kind, row["id"]) if kind and row["context_length"] else ""
+        # What is too big stays that, also when an update of Ollama brings support for its kind.
         fit, note = "unknown", why
         verdict = hardware.verdict(here.hw, least, **model)
-        if verdict["fit"] == "no" and not why:
+        if verdict["fit"] == "no":
             fit, note = "no", re.sub(r"(?<=eeds )about", "at least", verdict["fit_note"])
         guess = "no" if why else hardware.fit(here.hw, likely or known.get(key, 0), **model)
         marks = {"fit": fit, "fit_note": note, "unsupported": why, "fit_guess": guess}
@@ -1500,11 +1522,32 @@ def _is_helper_kind(architecture: str) -> bool:
     return kind in _HELPER_ARCHITECTURES or bool(re.search(ends, kind))
 
 
+def is_kind(architecture: str) -> bool:
+    """Whether an architecture is known, and that of a model rather than of a part of one."""
+    return bool(architecture) and not _is_helper_kind(architecture)
+
+
 def _described(repo: str) -> dict:
     """What Hugging Face says about a repository, as in a search result."""
     expand = [("expand[]", field) for field in _EXPAND]
     found = _cached(f"about\0{repo}", lambda: _hf_get(f"/models/{repo}", expand))
     return found if isinstance(found, dict) else {}
+
+
+def _row_of(repo: str) -> dict:
+    """What is known of a repository, as a row of a search; {} if there is no such repository.
+
+    Most are opened from a list, and Hugging Face has said it all for that list.
+    """
+    now = time.monotonic()
+    with _cache_lock:
+        lists = [
+            rows
+            for key, (at, rows) in _cache.items()
+            if key.startswith("search\0") and now - at < _CACHE_TTL
+        ]
+    known = (row for rows in lists for row in rows if row["id"] == repo)
+    return next(known, None) or next(iter(_summary_of(repo)), {})
 
 
 def architecture(model: str) -> str:
@@ -1515,9 +1558,9 @@ def architecture(model: str) -> str:
     repo = match[1]
 
     def fetch() -> str:
-        gguf = _described(repo).get("gguf")
-        reported = str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
-        if reported and not _is_helper_kind(reported):
+        row = _row_of(repo)
+        reported = str(row.get("architecture") or "")
+        if reported and row["context_length"] and not _is_helper_kind(reported):
             return reported
         listing = hf_files(repo)
         offered = [q for q in listing["quants"] if q["model"] == listing["recommended"]]
@@ -1728,23 +1771,23 @@ def hf_files(repo: str) -> dict:
         files: list[dict] = []
         tables: list[dict] = []
         paths: list[str] = []
-        projector = False
+        projectors: list[dict] = []
         for entry in tree:
             if not isinstance(entry, dict) or entry.get("type") != "file":
                 continue
             path = str(entry.get("path") or "")
             if not path.lower().endswith(".gguf"):
                 continue
-            # Vision projectors ride along with the model; Ollama fetches the
-            # one it needs, so they aren't a choice the user makes.
-            if _is_projector(path):
-                projector = True
-                continue
-            # Hugging Face hands out the helpers too, if a tag happens to name one first.
-            paths.append(path)
             raw_lfs = entry.get("lfs")
             lfs: dict = raw_lfs if isinstance(raw_lfs, dict) else {}
             file = {"path": path, "size": int(entry.get("size") or lfs.get("size") or 0)}
+            # Vision projectors ride along with the model; Ollama fetches the
+            # one it needs, so they aren't a choice the user makes.
+            if _is_projector(path):
+                projectors.append(file)
+                continue
+            # Hugging Face hands out the helpers too, if a tag happens to name one first.
+            paths.append(path)
             if _is_table_file(path):
                 tables.append(file)
             elif not _is_helper_file(path):
@@ -1773,13 +1816,18 @@ def hf_files(repo: str) -> dict:
                 model["model"] = _own_tag(model, taken)
                 taken.add(model["model"].lower())
             model["model"] = f"hf.co/{repo}:{model['model']}"
+        # The part that reads images is fetched with each of them and loaded beside it. Without it
+        # a file "of 15.7 GB" downloaded as 19.5 (Muse Glimmer 1.5).
+        projector = _pick_projector(projectors) or {"size": 0}
+        for model in models:
+            model["size"] += projector["size"]
         quants = sorted(models, key=lambda m: (m["size"], m["label"]))
         return {
             "repo": repo,
             "url": f"https://huggingface.co/{repo}",
             "quants": quants,
             "recommended": _recommended(quants),
-            "vision": projector,
+            "vision": bool(projectors),
         }
 
     return _cached(f"files\0{repo}", fetch)
@@ -1791,18 +1839,19 @@ def repository(repo: str) -> dict:
     Its `architecture`, the longest context it takes (`context_length`), and why one `cannot_chat`
     with it; "" or 0 where nothing is known.
     """
-    info = hf_files(repo)
-    try:
-        about = {**_described(repo), "id": repo}
-    except HubError as exc:
-        _log.info("could not read about %s: %s", repo, exc)
-        about = {"id": repo}
-    gguf = about.get("gguf")
+    # At the same time: from a slow line, one after the other took twice as long.
+    info, row = _side_by_side(partial(hf_files, repo), partial(_row_of, repo))
+    if isinstance(info, HubError):
+        raise info
+    unknown = isinstance(row, HubError)
+    if unknown:
+        _log.info("could not read about %s: %s", repo, row)
+        row = _repo_summary({"id": repo}) or {}
     return {
         **info,
-        "architecture": architecture(repo),
-        "context_length": int(gguf.get("context_length") or 0) if isinstance(gguf, dict) else 0,
-        "cannot_chat": cannot_chat(about, _gguf_names(about.get("siblings"), "rfilename")),
+        "architecture": "" if unknown else architecture(repo),
+        "context_length": row.get("context_length", 0),
+        "cannot_chat": row.get("cannot_chat", ""),
     }
 
 
@@ -1833,7 +1882,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "inkling-2-mini",
-        "desc": "Thinking Machines' small mixture of experts for chat, code and images.",
+        "desc": "Thinking Machines' smaller model for chat, code and images, quick for its size.",
         "sizes": {"26b-a5b": 18},
         "caps": ["vision", "tools", "thinking"],
         "arch": "inkling2_loop",
@@ -1847,7 +1896,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "gemma4",
-        "desc": "Google's open family beside Gemini: reasoning, coding and images, from laptops up.",
+        "desc": "Google's open models for chat, code and images, in sizes from laptops up.",
         "sizes": {"e2b": 7.2, "e4b": 9.6, "12b": 7.7, "26b": 18, "31b": 20},
         "caps": ["vision", "tools", "thinking"],
         "arch": "gemma4",
@@ -1855,7 +1904,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "qwen3.5",
-        "desc": "Alibaba's multimodal family in every size: chat, code, vision and reasoning.",
+        "desc": "Alibaba's all-rounders for chat, code and images, in every size.",
         "sizes": {"0.8b": 1.0, "2b": 2.7, "4b": 3.4, "9b": 6.6, "27b": 17, "35b": 24, "122b": 81},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
@@ -1870,7 +1919,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "ornith-1.5",
-        "desc": "Trained for coding agents, and strong at it for its size.",
+        "desc": "Trained to write and fix code in many steps, and strong at it for its size.",
         "sizes": {"9b": 6.7, "35b": 23, "122b": 77},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
@@ -1878,14 +1927,14 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "mistral-5-nano",
-        "desc": "Mistral AI's 95B mixture of experts, for computers with a lot of memory.",
+        "desc": "Mistral AI's model for computers with a lot of memory, quick for its size.",
         "sizes": {"95b-a7b": 58},
         "caps": ["vision", "tools", "thinking"],
         "arch": "nemochonk",
     },
     {
         "name": "qwen3.6",
-        "desc": "Qwen update focused on agentic coding.",
+        "desc": "Alibaba's update of Qwen 3.5, better at code and at using tools.",
         "sizes": {"27b": 17, "35b": 24},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
@@ -1893,21 +1942,21 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "nemotron-3.5-lightning",
-        "desc": "NVIDIA's quick mixture of experts for agents.",
+        "desc": "NVIDIA's quick model for work in many steps, with tools.",
         "sizes": {"30b": 25},
         "caps": ["tools", "thinking"],
         "arch": "nemotron_h_moe",
     },
     {
         "name": "nemotron-3.5-bolt",
-        "desc": "NVIDIA's 74B mixture of experts, packed to fit in 24 GB.",
+        "desc": "NVIDIA's 74B model, trained to be packed into 24 GB, and quick for its size.",
         "sizes": {"74b-a9b-iq2": 24},
         "caps": ["vision", "tools", "thinking"],
         "arch": "nemotron_h_moe",
     },
     {
         "name": "qwen3",
-        "desc": "Dense and mixture-of-experts models with a switchable thinking mode.",
+        "desc": "Alibaba's models of 2025, which can think first or answer at once.",
         "sizes": {
             **{"0.6b": 0.523, "1.7b": 1.4, "4b": 2.5, "8b": 5.2, "14b": 9.3},
             **{"30b": 19, "32b": 20, "235b": 142},
@@ -1918,7 +1967,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "qwen3-coder",
-        "desc": "Alibaba's coding and agentic models, built for long tool-calling sessions.",
+        "desc": "Alibaba's models for code, built for long work with tools.",
         "sizes": {"30b": 19, "480b": 290},
         "caps": ["tools"],
         "arch": "qwen3moe",
@@ -1946,14 +1995,14 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "lfm2.5",
-        "desc": "Liquid AI's mixtures of experts, quick even without a graphics card.",
+        "desc": "Liquid AI's models, quick even without a graphics card.",
         "sizes": {"8b": 5.2, "24b": 14.5},
         "caps": ["tools", "thinking"],
         "arch": "lfm2moe",
     },
     {
         "name": "glm-4.7-flash",
-        "desc": "Z.ai's 30B mixture of experts for code and tools.",
+        "desc": "Z.ai's 30B model for code and tools, quick for its size.",
         "sizes": {"": 19},
         "caps": ["tools", "thinking"],
         "arch": "deepseek2",
@@ -2267,12 +2316,11 @@ def recommend(
     code = next((m for m in _CODE if m not in (best, alt, fast) and runs_well(m)), "")
     vision = "" if sees(best) or sees(alt or best) else next(filter(sees, others), "")
     big = general[0] if general[0] != best else ""
+    goes = "stays quick" if big else "runs well"
     chosen = {
         "best": (
             best,
-            "The most capable model that runs well on this computer."
-            if known and not big
-            else "The most capable model that stays quick on this computer."
+            f"The most capable model that {goes} on this computer. {hardware.loading(about(best))}"
             if known
             else "A safe start for most computers.",
         ),
@@ -2280,7 +2328,7 @@ def recommend(
         "fast": (fast, "Answers quicker, for everyday questions."),
         "code": (code, "Trained for writing and fixing code."),
         "vision": (vision, "Reads images and screenshots."),
-        "big": (big, hardware.patience(machine)),
+        "big": (big, hardware.patience(machine, about(big)) if big else ""),
     }
     picks = []
     for role, (model, why) in chosen.items():
@@ -2292,7 +2340,7 @@ def recommend(
                 "model": model,
                 "family": entry["name"],
                 "role": role,
-                "why": why,
+                "why": why.strip(),
                 "desc": entry["desc"],
                 "caps": list(entry["caps"]),
                 "size": about(model),

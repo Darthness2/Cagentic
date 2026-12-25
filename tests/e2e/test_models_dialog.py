@@ -702,6 +702,91 @@ def test_a_repositorys_files_can_be_asked_for_again(dialog: Dialog) -> None:
     assert dialog.page.locator("#mbQuants [data-pull]").count() == 1
 
 
+def test_a_suggestion_says_each_thing_once(dialog: Dialog) -> None:
+    """ "For writing code. Trained for writing and fixing code. Trained for coding agents." """
+
+    def pick(role: str, why: str, desc: str) -> dict:
+        return {"model": f"m-{role}:8b", "role": role, "why": why, "desc": desc, "caps": []}
+
+    hardware = {"known": True, "summary": "Models up to about 14 GB run well here"}
+    picks = [
+        pick("best", "The most capable model that runs well.", "Alibaba's newest."),
+        pick("code", "Trained for writing and fixing code.", "Writes code in many steps."),
+        pick("fast", "Answers quicker.", ""),
+        pick("big", "It takes a minute or more to load.", "NVIDIA's 74B model."),
+    ]
+    dialog.says[RECOMMENDED] = {"hardware": hardware, "picks": picks}
+    dialog.open("Rec")
+    dialog.page.wait_for_selector(".mb-pick")
+    said = [card.inner_text() for card in dialog.page.locator(".mb-pick > p").all()]
+    assert said == [
+        "The most capable model that runs well. Alibaba's newest.",
+        "Writes code in many steps.",
+        "Answers quicker.",
+        "It takes a minute or more to load. NVIDIA's 74B model.",
+    ]
+
+
+def test_the_results_say_what_cannot_run_as_soon_as_it_is_known(dialog: Dialog) -> None:
+    """NVIDIA's Dory2.0 looked like any other in Trending until it was opened, because nobody had
+    asked this Ollama about its kind yet. It is asked while the list is already there."""
+    why = 'Ollama can\'t run this model yet: it is built in a new way ("dory2").'
+    names = ("acme/Tiny-GGUF", "nvidia/Dory-GGUF", "other/Big-GGUF", "voice/Speaks-GGUF")
+    big = {"fit": "no", "fit_note": "Needs at least 132 GB; this computer has 64 GB of memory"}
+    speaks = {"cannot_chat": "This is a model for speech or sound, so you can't chat with it."}
+    tiny, dory, giant, voice = (repo(n) for n in names)
+    first = [tiny, dory, giant | big, voice | speaks]
+    copy = repo("copy/Dory-GGUF", unsupported=why)
+    # A search would put it last now. The open list stays as it is, with the label.
+    known = [tiny, giant | big | {"unsupported": why}, dory | {"unsupported": why}]
+    known[2]["variants"] = [copy]
+    dialog.says[SEARCH] = {"results": first, "asking": True}
+    dialog.open("Hf")
+    rows = dialog.page.locator("#mbList .mb-row")
+    rows.nth(3).wait_for()
+    labels = [rows.nth(n).locator(".mb-fit") for n in range(4)]
+    assert labels[0].count() == labels[1].count() == 0
+    assert labels[2].inner_text() == "Too big" and labels[3].inner_text() == "Not for chat"
+    assert "132 GB" in labels[2].get_attribute("title")
+
+    dialog.page.click("#mbList .mb-row >> nth=0")
+    dialog.says[SEARCH] = {"results": known, "asking": False}
+    labels[1].wait_for()
+    assert labels[1].inner_text() == "Can’t run yet" and labels[1].get_attribute("title") == why
+    assert labels[2].inner_text() == "Too big"  # an update of Ollama wouldn't change that
+    assert [rows.nth(n).get_attribute("data-row") for n in range(4)] == list(names)
+    assert rows.nth(0).get_attribute("aria-selected") == "true"
+    # With everything said, it isn't asked again.
+    asked = sum(path == SEARCH for path, _ in dialog.asked)
+    dialog.page.wait_for_timeout(1700)
+    assert sum(path == SEARCH for path, _ in dialog.asked) == asked
+
+
+def test_labels_that_are_still_to_come_survive_a_look_at_another_tab(dialog: Dialog) -> None:
+    dialog.says[SEARCH] = {"results": [repo("nvidia/Dory-GGUF")], "asking": True}
+    dialog.open("Hf")
+    dialog.page.wait_for_selector("#mbList .mb-row")
+    dialog.page.click("#mbTabLib")
+    dialog.page.wait_for_selector("#mbList [data-row='qwen3']")
+    dory = repo("nvidia/Dory-GGUF", unsupported="Ollama can't run this model yet.")
+    dialog.says[SEARCH] = {"results": [dory], "asking": False}
+    dialog.page.wait_for_timeout(900)
+    assert dialog.page.locator("#mbList .mb-fit").count() == 0
+    dialog.page.click("#mbTabHf")
+    dialog.page.wait_for_selector("#mbList .mb-fit >> text=Can’t run yet")
+
+
+def test_files_are_there_before_ollama_has_said_whether_it_can_run_them(dialog: Dialog) -> None:
+    listed = {"quants": [file("acme/Tiny-GGUF", "Q4_K_M")], "recommended": ""}
+    dialog.says[FILES] = {**listed, "unsupported": "", "asking": True}
+    dialog.open("Hf")
+    dialog.page.click("#mbList .mb-row >> nth=0")
+    dialog.page.wait_for_selector("#mbQuants .mb-quant")
+    assert dialog.page.locator("#mbQuants .mb-callout").count() == 0
+    dialog.says[FILES] = {**listed, "unsupported": "Ollama can't run this model yet."}
+    dialog.page.wait_for_selector("#mbQuants .mb-callout >> text=can't run")
+
+
 def test_a_repositorys_files_follow_what_changes_on_this_computer(dialog: Dialog) -> None:
     """The answer was kept until a download started or ended. "Your Ollama can't run this" outlived
     the Ollama update that could, and a file kept the engine it no longer went to."""

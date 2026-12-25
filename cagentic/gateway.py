@@ -944,9 +944,15 @@ class Gateway:
             start_ollama=self.start_ollama,
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
-        # The kinds of model that Ollama has refused, for lists that must not wait for it.
-        self._refused = model_memory.Latest(
-            lambda: ollama_support.refused(_build_client(self.config, "ollama"))
+        # What is installed, for pages that only mark it and don't wait for a slow engine.
+        self._here = model_memory.Latest(lambda: _on_this_computer(self.config, hurry=True))
+        # What Ollama has said about kinds of model, for lists that must not wait for it, and
+        # whoever asks it about the others.
+        self._kinds = model_memory.Latest(
+            lambda: ollama_support.known_kinds(_build_client(self.config, "ollama"))
+        )
+        self._asking = ollama_support.Asking(
+            lambda: _build_client(self.config, "ollama"), self._ollama_rests
         )
         self.big_pulls = local_models.Downloads(
             on_change=self._refresh_model_list,
@@ -3063,86 +3069,112 @@ class Gateway:
             "best_installed": next((p["have"] for p in found if p["role"] == "best"), ""),
         }
 
-    def _models_here(self) -> list[dict]:
-        """The installed models of both engines, as far as they say so at once.
+    def _models_here(self, after: int | None = None) -> list[dict]:
+        """The installed models of both engines, as far as they say so at once, or said last.
 
         For a page that only marks what is here: it isn't worth waiting for an engine that is slow.
+        *after* is a mark of `self._here` from when the question was asked, if it was already.
         """
-        found: list[dict] = []
+        answer = self._here.look(1.5, after=self._here.mark() if after is None else after)
+        found = answer.value
+        return [*found.ollama, *found.magnitude] if found else []
 
-        def ask() -> None:
-            here = _on_this_computer(self.config, hurry=True)
-            found.extend([*here.ollama, *here.magnitude])
-
-        asking = threading.Thread(target=ask, name="cagentic-models-here", daemon=True)
-        asking.start()
-        asking.join(1.5)
-        return list(found)
+    def _ollama_rests(self) -> bool:
+        """Whether nobody waits for something from Ollama right now: a reply, or a load."""
+        rows = self.model_memory.status(wait=False)["models"]
+        return not self._answering() and all(row["state"] == "loaded" for row in rows)
 
     def hub_search(self, query: str, sort: str) -> dict:
+        """What Hugging Face has for *query*. With `asking`, the same question has more to say in a
+        moment: Ollama is being asked whether it runs the kinds of model that were found."""
         # Ollama is asked for its version while Hugging Face searches, so that a slow one keeps
         # nobody waiting. Without an answer in time nothing is said against a model.
-        before = self._refused.mark()
-        self._refused.look(0)
+        before = self._kinds.mark()
+        self._kinds.look(0)
+
+        @functools.cache
+        def known() -> model_memory.Answer:
+            return self._kinds.look(0.5, after=before)
+
+        def for_ollama(architecture: str, repo: str) -> bool:
+            # What Ollama can't run says nothing about the files Magnitude would.
+            return not magnitude.suits(architecture, repo)
 
         @functools.cache
         def here() -> model_hub.Here:
-            answer = self._refused.look(0.5, after=before)
-            refused = {} if answer.late or answer.error else answer.value
+            told = {} if known().late or known().error else known().value
 
             def cannot_run(architecture: str, repo: str) -> str:
-                # What Ollama can't run says nothing about the files Magnitude would.
-                either = magnitude.suits(architecture, repo)
-                return "" if either else refused.get(architecture, "")
+                return told.get(architecture, "") if for_ollama(architecture, repo) else ""
 
             return model_hub.Here(*self._computer(), cannot_run)
 
         try:
-            return model_hub.find(query, sort, here)
+            found = model_hub.find(query, sort, here)
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}
+        if known().late or known().error:
+            return {**found, "asking": known().late}
+        kinds = [
+            row["architecture"]
+            for shown in found["results"]
+            for row in (shown, *shown["variants"])
+            if for_ollama(row["architecture"], row["id"])
+        ]
+        new = [kind for kind in kinds if model_hub.is_kind(kind) and kind not in known().value]
+        return {**found, "asking": self._asking.about(new)}
 
     def hub_files(self, repo: str) -> dict:
+        """What can be downloaded of one repository. With `asking`, Ollama hasn't said yet whether
+        it runs this kind of model, and the same question has more to say in a moment."""
+        # Both engines are asked while Hugging Face answers. What they say only marks the files,
+        # so a slow or frozen one keeps nobody from seeing them: that took half a minute.
+        before, installed = self._kinds.mark(), self._here.mark()
+        self._kinds.look(0)
+        self._here.look(0)
         try:
-            hw, context = self._computer()
             info = model_hub.repository(repo)
-            architecture = info["architecture"]
-            about = {"context": context, "longest": info["context_length"]}
-            info = local_models.route_quants(
-                model_hub.fit_quants(info, hw, architecture=architecture, **about),
-                architecture,
-                hw,
-                {str(m["name"]) for m in self._models_here()},
-                self.big_pulls.refused,
-                **about,
-            )
-            if info["cannot_chat"]:
-                return {**info, "unsupported": info["cannot_chat"], "recommended": ""}
-            # What Ollama can't run says nothing about the files Magnitude would.
-            ours = {q["model"] for q in info["quants"] if not local_models.is_big(q["model"])}
-            client = _build_client(self.config, "ollama")
-            info = model_hub.mark_unreadable(
-                info,
-                lambda model: ollama_support.unreadable(client, model) if model in ours else "",
-            )
-            problems = [q.get("unsupported") or "" for q in info["quants"]]
-            return {
-                **info,
-                "unsupported": (self._unsupported(architecture) if ours else "")
-                # Every file has a problem of its own: then it is the whole model's.
-                or (problems[0] if problems and all(problems) else ""),
-            }
         except model_hub.HubError as exc:
             return {"error": str(exc), "quants": []}
+        hw, context = self._computer()
+        architecture = info["architecture"]
+        about = {"context": context, "longest": info["context_length"]}
+        info = local_models.route_quants(
+            model_hub.fit_quants(info, hw, architecture=architecture, **about),
+            architecture,
+            hw,
+            {str(m["name"]) for m in self._models_here(installed)},
+            self.big_pulls.refused,
+            **about,
+        )
+        if info["cannot_chat"]:
+            return {**info, "unsupported": info["cannot_chat"], "recommended": "", "asking": False}
+        # What Ollama can't run says nothing about the files Magnitude would.
+        ours = {q["model"] for q in info["quants"] if not local_models.is_big(q["model"])}
+        known = self._kinds.look(1.0, after=before)
+        if not ours or known.late or known.error:
+            return {**info, "unsupported": "", "asking": bool(ours) and known.late}
+        client = _build_client(self.config, "ollama")
+        info = model_hub.mark_unreadable(
+            info,
+            lambda model: ollama_support.unreadable(client, model) if model in ours else "",
+        )
+        asking = False
+        if model_hub.is_kind(architecture) and architecture not in known.value:
+            before = self._kinds.mark()
+            asking = self._asking.about([architecture], patience=1.0)
+            known = self._kinds.look(0.5, after=before)
+        problems = [q.get("unsupported") or "" for q in info["quants"]]
+        return {
+            **info,
+            "unsupported": known.value.get(architecture, "")
+            # Every file has a problem of its own: then it is the whole model's.
+            or (problems[0] if problems and all(problems) else ""),
+            "asking": asking,
+        }
 
     def library_search(self, query: str) -> dict:
         return {"results": model_hub.search_library(query, *self._computer())}
-
-    def _unsupported(self, architecture: str) -> str:
-        """Why the installed Ollama can't run this kind of model; "" if it can or may."""
-        if not architecture:
-            return ""
-        return ollama_support.why_not(_build_client(self.config, "ollama"), architecture)
 
     def _memory_unused(self, besides: str = "") -> bool:
         """Whether nothing but *besides* is in memory or on its way there, in either engine, and

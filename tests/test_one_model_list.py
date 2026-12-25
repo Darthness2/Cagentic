@@ -24,7 +24,7 @@ from cagentic import (
 )
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
-from cagentic.model_memory import Answer
+from cagentic.model_memory import Answer, Latest
 from cagentic.ollama_client import OllamaClient
 
 GB = 1024**3
@@ -199,6 +199,12 @@ def test_a_family_with_both_kinds_is_told_apart_by_its_name():
     assert not magnitude.suits("gemma4", "unsloth/gemma-4-12B-it-GGUF")
 
 
+def runs_all(gateway):
+    """An Ollama that has been asked about every kind of model here, and can run them."""
+    kinds = dict.fromkeys(("qwen4exp", "llama", "phi3", "qwen35", "nemochonk"), "")
+    gateway._kinds = Latest(lambda: kinds)
+
+
 def files(monkeypatch):
     def quant(label, size):
         name = f"UD-{label}/Qwen4-35B-A3B-UD-{label}"
@@ -217,7 +223,7 @@ def files(monkeypatch):
 
 def test_one_file_list_sends_each_size_where_it_runs(gateway, monkeypatch):
     files(monkeypatch)
-    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    runs_all(gateway)
     small, middle, large = gateway.hub_files(REPO)["quants"]
     # One rule for both engines: these used to be "Runs well", "Should run" and "Might run", and
     # the last was for 60 GB on a computer with 48.
@@ -241,7 +247,7 @@ def test_a_model_completed_with_a_shared_part_stays_with_ollama(gateway, monkeyp
     # Magnitude finds the parts of a model by the first one's name, and the last one has another
     # (see `model_hub._add_shared_part`).
     files(monkeypatch)
-    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    runs_all(gateway)
     info = model_hub.hf_files(REPO)
     for quant in info["quants"]:
         quant.update({"shared": True, "files": [quant["files"][1], "ngram/Qwen4-ngram-Q8_0.gguf"]})
@@ -255,7 +261,8 @@ def on_the_hub(monkeypatch, about, *files):
     def get(path, params=None):
         if path.endswith("/tree/main"):
             return [{"type": "file", "path": p, "size": int(s * GB)} for p, s in files]
-        return {**about, "siblings": [{"rfilename": p} for p, _ in files]}
+        gguf = {"context_length": 262144, **about.get("gguf", {})}
+        return {**about, "gguf": gguf, "siblings": [{"rfilename": p} for p, _ in files]}
 
     model_hub.clear_cache()
     monkeypatch.setattr(model_hub, "_hf_get", get)
@@ -263,7 +270,7 @@ def on_the_hub(monkeypatch, about, *files):
 
 def test_a_repository_that_cannot_chat_says_so_when_it_is_opened(gateway, monkeypatch):
     # Found by its full name. Its files used to have a green "Runs well" and a "Recommended".
-    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    runs_all(gateway)
     about = {"pipeline_tag": "text-to-speech", "gguf": {"architecture": "llama"}}
     on_the_hub(monkeypatch, about, ("orpheus-3b-Q4_K_M.gguf", 2), ("orpheus-3b-Q8_0.gguf", 4))
     info = gateway.hub_files("canopylabs/orpheus-3b-GGUF")
@@ -277,6 +284,42 @@ def test_a_repository_that_cannot_chat_says_so_when_it_is_opened(gateway, monkey
     assert (info["cannot_chat"], info["unsupported"]) == ("", "")
     assert info["recommended"] == "hf.co/canopylabs/orpheus-3b-GGUF:Q4_K_M"
     model_hub.clear_cache()
+
+
+def test_a_kind_of_model_that_is_new_is_asked_about_when_it_is_opened(gateway, monkeypatch):
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "dory2"}}
+    on_the_hub(monkeypatch, about, ("Dory2.0-4B-Q4_K_M.gguf", 2))
+    monkeypatch.setattr(OllamaClient, "version", lambda _self: (0, 40, 25))
+    asked = []
+
+    def probe(_client, kind):
+        asked.append(kind)
+        return False
+
+    monkeypatch.setattr(ollama_support, "_probe", probe)
+    info = gateway.hub_files("nvidia/Dory2.0-4B-GGUF")
+    assert '"dory2"' in info["unsupported"] and not info["asking"]
+    assert "dory2" in gateway.hub_files("nvidia/Dory2.0-4B-GGUF")["unsupported"]
+    assert asked == ["dory2"]
+    model_hub.clear_cache()
+
+
+def test_a_frozen_ollama_keeps_nobody_from_seeing_the_files(gateway, monkeypatch):
+    # It was asked for its version once for the kind of model and once for each file in an unusual
+    # format, and each time half a minute was waited for that.
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "dory2"}}
+    on_the_hub(monkeypatch, about, ("Dory2.0-4B-NVFP4.gguf", 2), ("Dory2.0-4B-Q4_K_M.gguf", 2))
+    awake = threading.Event()
+    monkeypatch.setattr(OllamaClient, "version", lambda _self: awake.wait(20) and (0, 40, 25))
+    began = time.monotonic()
+    try:
+        info = gateway.hub_files("nvidia/Dory2.0-4B-GGUF")
+        assert time.monotonic() - began < 6
+        assert len(info["quants"]) == 2 and info["unsupported"] == ""
+        assert info["asking"]  # so the page asks again, and gets the rest when there is more
+    finally:
+        awake.set()
+        model_hub.clear_cache()
 
 
 def test_the_files_are_shown_when_nothing_else_is_known(gateway, monkeypatch):
@@ -293,10 +336,46 @@ def test_the_files_are_shown_when_nothing_else_is_known(gateway, monkeypatch):
     model_hub.clear_cache()
 
 
+def test_a_repository_is_opened_with_as_few_and_as_quick_questions_as_possible(monkeypatch):
+    both = threading.Barrier(2, timeout=20)
+    asked = []
+    about = {
+        "id": "a/Llama-3b-GGUF",
+        "pipeline_tag": "text-generation",
+        "gguf": {"architecture": "llama", "context_length": 8192},
+        "siblings": [{"rfilename": "Llama-3b-Q4_K_M.gguf"}],
+    }
+
+    def get(path, params=None):
+        asked.append(path)
+        if path == "/models":
+            return [about]
+        both.wait()  # raises unless the other question is asked before this one is answered
+        if path.endswith("/tree/main"):
+            return [{"type": "file", "path": "Llama-3b-Q4_K_M.gguf", "size": 2 * GB}]
+        return about
+
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+    model_hub.clear_cache()
+    info = model_hub.repository("a/Llama-3b-GGUF")
+    assert (info["architecture"], info["context_length"], len(info["quants"])) == ("llama", 8192, 1)
+    assert len(asked) == 2
+
+    # Opened from a list, the list has said what kind of model it is.
+    model_hub.clear_cache()
+    asked.clear()
+    both = threading.Barrier(1)
+    model_hub.find("llama 3b")
+    listed = len(asked)
+    assert model_hub.repository("a/Llama-3b-GGUF") == info
+    assert asked[listed:] == ["/models/a/Llama-3b-GGUF/tree/main"]
+    model_hub.clear_cache()
+
+
 def test_no_longer_a_conversation_is_counted_than_the_model_can_take(gateway, monkeypatch):
     # Phi 4 takes 16K at most, and Ollama gives it no more. With 32K counted, a file of 10 GB said
     # "it needs about 16 GB, more than your graphics card has room for".
-    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    runs_all(gateway)
     about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "phi3"}}
     fits = {}
     for longest in (16384, 131072):
@@ -322,7 +401,7 @@ def test_a_file_ollama_cannot_open_is_marked_and_never_suggested(gateway, monkey
     # prism-ml/Ternary-Bonsai-2-9B-gguf, one of the most used repositories of Dec 2026. The first
     # two said "Runs well", and the second had the "Recommended" on it.
     why = unreadable(monkeypatch, "PTQ1_0", "PQ2_0")
-    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    runs_all(gateway)
     name = "Ternary-Bonsai-2-9B"
     about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "qwen35"}}
     files = [
@@ -357,7 +436,7 @@ def test_magnitude_gets_no_file_in_a_format_it_has_never_heard_of(gateway, roomy
     # Ternary Bonsai 3.2 95B in PTQ1_0: 20 GB, a mixture of experts, larger than the card. The
     # click would have started Magnitude, been refused by it, and then failed in Ollama.
     unreadable(monkeypatch, "PTQ1_0", "NVFP4")
-    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    runs_all(gateway)
     about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "nemochonk"}}
     name = "Ternary-Bonsai-3.2-95B-A7B"
     on_the_hub(monkeypatch, about, (f"{name}-PTQ1_0.gguf", 19), (f"{name}-NVFP4.gguf", 50))

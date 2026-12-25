@@ -15,12 +15,14 @@ import re
 import threading
 import time
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from cagentic import gateway as gateway_module
-from cagentic import hardware, model_hub, ollama_support, storage, tuning
+from cagentic import hardware, local_models, model_hub, ollama_support, storage, tuning
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hardware import Hardware
@@ -144,6 +146,39 @@ def test_detection_never_raises(monkeypatch) -> None:
     monkeypatch.setattr(hardware, "_read_gpu", boom)
     hw = hardware.detect(refresh=True)
     assert hw.ram == 0 and hw.vram == 0
+    hardware.detect(refresh=True)  # leave the cache honest for other tests
+
+
+def test_a_graphics_card_that_takes_its_time_is_found_all_the_same(monkeypatch) -> None:
+    # nvidia-smi took 9 s. "Without a graphics card, models up to about 4.5 GB run well here", said
+    # a computer with an RTX 5080 until the app was restarted.
+    answers = threading.Event()
+
+    def run(command, patience=4.0):
+        if patience < 10:
+            return None
+        assert answers.wait(20)
+        return "NVIDIA GeForce RTX 5080, 16303\n"
+
+    monkeypatch.setattr(hardware, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(hardware.shutil, "which", lambda name: name)
+    monkeypatch.setattr(hardware, "_linux_cards", lambda: [])
+    monkeypatch.setattr(hardware, "_run", run)
+    hw = hardware.detect(refresh=True)
+    assert hw.unread and "graphics memory unknown" in hardware.describe(hw)["facts"]
+    assert hardware.verdict(replace(hw, ram=64 * GB), 12 * GB)["fit"] == "unknown"
+    answers.set()
+    deadline = time.monotonic() + 20
+    while hardware.detect().unread:
+        assert time.monotonic() < deadline, "it was never asked again"
+        time.sleep(0.01)
+    found = hardware.detect()
+    assert (found.gpu, found.vram, found.ram) == (
+        "NVIDIA GeForce RTX 5080",
+        16303 * 1024**2,
+        hw.ram,
+    )
+    monkeypatch.undo()
     hardware.detect(refresh=True)  # leave the cache honest for other tests
 
 
@@ -414,17 +449,27 @@ def test_the_quicker_pick_is_quicker_than_the_best_one() -> None:
     # Where the best one fits the card as well, only one that has much less to do is quicker.
     best, fast = (_picks(BIG_CARD)[role] for role in ("best", "fast"))
     assert best["fit_note"] == fast["fit_note"] == "Fits your graphics card"
-    assert "mixture" not in best["desc"] and "mixture" in fast["desc"]
+    assert not hardware.is_mixture(best["model"], "") and hardware.is_mixture(fast["model"], "")
 
 
 def test_a_better_model_that_takes_patience_is_not_the_first_suggestion() -> None:
     picks = _picks(BIG_CARD)
     # 58 GB, of which two thirds are read from memory: worth offering, not worth starting with.
     assert picks["best"]["size"] < 24e9 < 40e9 < picks["big"]["size"]
-    assert "Loading it can take a minute or more" in picks["big"]["why"]
+    assert "a minute or more to load" in picks["big"]["why"]
     # With 128 GB for models it is the best one and nothing special.
     apple = _picks(MAC_128)
     assert apple["best"]["model"] == picks["big"]["model"] and "big" not in apple
+
+
+def test_a_long_load_is_said_of_whatever_takes_one() -> None:
+    # The 22 GB one said "Loading it can take a minute or more", the 36 GB one above it nothing,
+    # and both "Runs well".
+    best = _picks(OWNER)["best"]
+    assert best["size"] > 30e9 and "a minute or more to load, and then" in best["why"]
+    big = local_models.big_picks(OWNER, 2)
+    assert {p["size"] > 30e9: "minute" in p["why"] for p in big} == {True: True, False: False}
+    assert "minute" not in _picks(GAMING_PC)["best"]["why"]
 
 
 def test_a_model_for_code_is_offered_where_there_is_a_good_one() -> None:
@@ -848,20 +893,65 @@ def _said(gw) -> dict[str, str]:
     return {row["name"]: row["unsupported"] for row in results}
 
 
-def test_a_search_marks_the_kinds_of_model_this_ollama_has_refused(gw, monkeypatch) -> None:
-    # NVIDIA's Dory2.0 was fourth in Trending, and looked like any other until it was opened.
+def _asked(gw) -> dict[str, str]:
+    """The same once Ollama has said what it can run, which the page looks for a moment later."""
+    deadline = time.monotonic() + 5
+    while gw.hub_search("", "trending")["asking"]:
+        assert time.monotonic() < deadline, "it never said"
+        time.sleep(0.01)
+    return _said(gw)
+
+
+def test_a_search_marks_the_kinds_of_model_this_ollama_cannot_run(gw, monkeypatch) -> None:
+    # NVIDIA's Dory2.0 was sixth in Trending, and looked like any other until it was opened.
     _dory(monkeypatch)
     version = [0, 40, 25]
     monkeypatch.setattr(OllamaClient, "version", lambda self: tuple(version))
-    assert set(_said(gw).values()) == {""}  # nobody has asked yet, and a search doesn't
-    for kind in ("dory2", "qwen4exp", "llama"):
-        ollama_support.can_run(gateway_module._build_client(gw.config, "ollama"), kind)
-    marked = _said(gw)
+    asked: list[str] = []
+
+    def probe(client, kind):
+        asked.append(kind)
+        return version[1] > 40
+
+    monkeypatch.setattr(ollama_support, "_probe", probe)
+    first = gw.hub_search("", "trending")
+    assert first["asking"] and {row["unsupported"] for row in first["results"]} == {""}
+    marked = _asked(gw)
     assert "can't run this model yet" in marked["Dory2.0-4B-GGUF"]
     assert marked["Qwen4-4B-A1B-GGUF"] == ""  # Magnitude may
-    # After an update nothing is known any more.
+    assert _asked(gw) == marked and asked == ["dory2"]  # once is enough
+    # An update can bring support, so it is asked again after one.
     version[1] = 41
-    assert set(_said(gw).values()) == {""}
+    assert set(_asked(gw).values()) == {""} and asked == ["dory2"] * 2
+
+
+@pytest.mark.parametrize("needed", ["reply", "load"])
+def test_nothing_is_asked_about_a_list_while_somebody_needs_ollama(gw, monkeypatch, needed) -> None:
+    _dory(monkeypatch)
+    monkeypatch.setattr(OllamaClient, "version", lambda self: (0, 40, 25))
+    asked: list[str] = []
+    monkeypatch.setattr(ollama_support, "_probe", lambda client, kind: asked.append(kind) or False)
+    status = {"models": [{"state": "loading"}] if needed == "load" else []}
+    monkeypatch.setattr(gw.model_memory, "status", lambda wait=True: status)
+    if needed == "reply":
+        gw._turn_lock.acquire()
+    for _ in range(5):
+        assert gw.hub_search("", "trending")["asking"]  # there is something to know yet
+        time.sleep(0.02)
+    assert asked == []
+    status["models"] = []
+    if needed == "reply":
+        gw._turn_lock.release()
+    assert "can't run" in _asked(gw)["Dory2.0-4B-GGUF"]
+
+
+def test_a_question_without_a_clear_answer_is_not_repeated_at_once(gw, monkeypatch) -> None:
+    _dory(monkeypatch)
+    monkeypatch.setattr(OllamaClient, "version", lambda self: (0, 40, 25))
+    asked: list[str] = []
+    monkeypatch.setattr(ollama_support, "_probe", lambda client, kind: asked.append(kind))
+    assert set(_asked(gw).values()) == {""}
+    assert not gw.hub_search("", "trending")["asking"] and asked == ["dory2"]
 
 
 @pytest.mark.parametrize("fault", ["silent", "off"])
@@ -924,7 +1014,7 @@ def test_a_shorter_context_lets_more_models_run_well(gw) -> None:
 def test_an_ollama_on_another_computer_is_not_judged_by_this_one(gw, monkeypatch) -> None:
     monkeypatch.delenv("OLLAMA_HOST", raising=False)
     gw.config["host"] = "http://192.168.1.20:11434"
-    monkeypatch.setattr(gw, "_models_here", lambda: [])
+    monkeypatch.setattr(gw, "_models_here", lambda *_: [])
     family = next(r for r in gw.library_search("llama3.1")["results"] if r["name"] == "llama3.1")
     assert set(family["fits"].values()) == {"unknown"} and family["best"] == ""
     told = gw.model_recommendations()

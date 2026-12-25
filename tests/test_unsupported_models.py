@@ -16,6 +16,7 @@ from cagentic.ollama_client import (
     CANT_RUN,
     PROBE_MODEL,
     OllamaClient,
+    OllamaError,
     _error_text,
     _explain_http_error,
     explain_unknown_architecture,
@@ -71,10 +72,13 @@ class _Ollama:
 
     def __init__(self, knows=("llama",), version=(0, 40, 25)):
         self.knows, self._version = knows, version
-        self.tries, self.deleted = 0, []
+        self.tries, self.deleted, self.inside = 0, [], []
 
     def version(self):
         return self._version
+
+    def loaded_models(self, strict, timeout):
+        return [{"name": name} for name in self.inside]
 
     def put_blob(self, _digest, data):
         assert data.startswith(b"GGUF") and len(data) < 200
@@ -109,6 +113,62 @@ def test_ollama_is_asked_once_per_version():
     assert old.tries == 2 and old.deleted == [PROBE_MODEL] * 2
     # An update may bring support, so the old answer doesn't outlive it.
     assert ollama_support.can_run(_Ollama(("dory2",), (0, 41, 0)), "dory2") is True
+
+
+def test_a_test_model_that_was_left_behind_is_deleted():
+    # Ollama was ended while it was asked. `ollama list` showed "cagentic-architecture-check" from
+    # then on, among the person's own models.
+    class Ended(_Ollama):
+        def delete_model(self, name):
+            raise OllamaError("Ollama isn't running.")
+
+    ollama_support.can_run(Ended(), "dory2")
+    ollama_support.known_kinds(Ended())  # it still can't
+    ollama = _Ollama()
+    ollama_support.known_kinds(ollama)
+    ollama_support.known_kinds(ollama)
+    assert ollama.deleted == [PROBE_MODEL]  # once, and never without a reason
+
+
+@pytest.mark.parametrize(
+    "told, inside, asks",
+    [
+        ("", 0, True),
+        ("", 1, True),
+        ("", 3, False),  # as many as Ollama keeps by itself
+        ("0", 1, True),
+        ("1", 0, True),
+        ("1", 1, False),
+        ("4", 3, True),
+    ],
+)
+def test_asking_costs_no_loaded_model_its_place(monkeypatch, told, inside, asks):
+    # With OLLAMA_MAX_LOADED_MODELS=1, Ollama 0.40.25 freed the 36 GB model somebody was chatting
+    # with for a test file of fifty bytes, because they had opened a repository on Hugging Face.
+    monkeypatch.setenv("OLLAMA_MAX_LOADED_MODELS", told)
+    ollama = _Ollama()
+    ollama.inside = [f"model-{n}" for n in range(inside)]
+    assert ollama_support.can_run(ollama, "dory2") is (False if asks else None)
+    assert ollama.tries == asks
+    ollama.inside = []  # what couldn't be asked isn't taken for an answer
+    assert ollama_support.can_run(ollama, "dory2") is False
+
+
+def test_what_another_computers_ollama_keeps_is_not_known(monkeypatch):
+    monkeypatch.setenv("OLLAMA_MAX_LOADED_MODELS", "4")
+    ollama = _Ollama()
+    ollama.host, ollama.inside = "http://192.168.1.20:11434", ["one"]
+    assert ollama_support.can_run(ollama, "dory2") is None and not ollama.tries
+
+
+def test_an_answer_about_another_file_is_no_answer():
+    # The app and a terminal asked at the same moment, under the same test name.
+    class Shared(_Ollama):
+        def load_error(self, _name, _options):
+            return "error loading model: unknown model architecture: 'dory2'"
+
+    assert ollama_support.can_run(Shared(), "llama") is None
+    assert ollama_support.can_run(Shared(), "dory2") is False
 
 
 def test_an_unclear_answer_never_blocks_a_model():
@@ -283,7 +343,7 @@ def test_the_architecture_comes_from_hugging_face(monkeypatch):
 
     def get(path, params=None):
         asked.append(path)
-        return {"gguf": {"architecture": "dory2"}}
+        return {"gguf": {"architecture": "dory2", "context_length": 262144}}
 
     model_hub.clear_cache()
     monkeypatch.setattr(model_hub, "_hf_get", get)
@@ -302,7 +362,7 @@ def _gguf_start(architecture):
     return head + struct.pack("<I", 8) + text(architecture) + text("general.name")
 
 
-@pytest.mark.parametrize("reported", ["dflash", "clip", "controlvector", ""])
+@pytest.mark.parametrize("reported", ["dflash", "clip", "controlvector", "deepseek4-vision", ""])
 def test_the_architecture_is_the_models_not_that_of_a_file_beside_it(monkeypatch, reported):
     # Hugging Face looks at one file of a repository, often the first. For
     # prism-ml/Ternary-Bonsai-2-9B-gguf (2.8 million downloads) that is a draft head, so all

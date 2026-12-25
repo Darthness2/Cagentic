@@ -6454,7 +6454,7 @@ function closeModels(){ closeDialog('#modelsModal'); }
 function mbKeep(){
   if(mb.tab!=='hf'&&mb.tab!=='library') return;
   mb.kept[mb.tab]=mb.loading||mb.error||!mb.results.length?null:{results:mb.results,selected:mb.selected,group:mb.group,
-    query:mb.shownFor,sort:mb.sort,list:$('#mbList').scrollTop,detail:$('#mbDetail').scrollTop};
+    query:mb.shownFor,sort:mb.sort,later:mb.later,list:$('#mbList').scrollTop,detail:$('#mbDetail').scrollTop};
 }
 function mbSelectTab(tab,{focus=true,go=''}={}){
   // A search still in its pause belongs to the tab being left, which keeps the words in mb.query.
@@ -6483,7 +6483,7 @@ function mbSelectTab(tab,{focus=true,go=''}={}){
 }
 function mbBringBack(kept){
   ++mb.seq; mb.results=kept.results; mb.shownFor=kept.query;
-  if(mb.tab==='hf') mbRenderHfList(); else mbShowLibrary();
+  if(mb.tab==='hf'){ mbRenderHfList(); mbLabelLater(kept.later); } else mbShowLibrary();
   $('#mbDetail').innerHTML=mb.tab==='hf'?mbHfIntro():mbLibraryIntro();
   if(kept.selected&&mb.tab==='hf') mbOpenRepo(mbGroupRepos(kept.group).find(r=>r.id===kept.selected),kept.group);
   else if(kept.selected) mbOpenFamily(kept.results.find(m=>m.name===kept.selected));
@@ -6521,6 +6521,11 @@ function mbFit(fit,note){
   const is=FIT[fit];
   return is?'<span class="mb-fit mb-fit-'+fit+'" title="'+esc(note||is[1])+'"><i aria-hidden="true"></i>'+is[0]+'</span>':'';
 }
+// What speaks against a search result before it is opened.
+function mbAgainst(m){
+  const no=m.cannot_chat?['Not for chat',m.cannot_chat]:m.unsupported&&m.fit!=='no'?['Can’t run yet',m.unsupported]:null;
+  return no?'<span class="mb-fit mb-fit-no" title="'+esc(no[1])+'"><i aria-hidden="true"></i>'+no[0]+'</span>':mbFit(m.fit,m.fit_note);
+}
 async function mbFetchRecommended(){
   try{ mb.rec=await api('/api/models/recommended'); mb.recError=false; }
   catch(e){ mb.recError=true; throw e; }
@@ -6554,10 +6559,12 @@ function mbRenderRecommended(){
       '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):''])+'</span>'+mbUseButton(best,'Use',true)+'</div></div>':'')+picks.map((p,i)=>{
     // Two cards under one heading left it open what tells them apart.
     const says=!had.has(p.role)?role[p.role]||'':p.role==='big'?'Another big one':'Another choice'; had.add(p.role);
+    // For the others the heading has said it: "For writing code. Trained for writing and fixing code."
+    const why=p.role==='best'||p.role==='big'||!p.desc?p.why:'';
     return '<div class="mb-pick'+(i||best?'':' lead')+'" data-row="'+esc(p.model)+'">'+
       '<div class="mb-pick-head"><span class="mb-eyebrow">'+esc(says)+'</span>'+mbFit(p.fit,p.fit_note)+'</div>'+
       '<h4 title="'+esc(p.model)+'">'+esc(modelTitle(p.model))+'</h4>'+
-      '<p>'+esc([p.why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
+      '<p>'+esc([why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
       '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([p.size?'About '+fmtSize(p.size):'',...mbCaps((p.caps||[]).filter(c=>c==='vision'))])+'</span>'+
       mbActionButton(p.model,{primary:!i&&!best,fit:p.fit})+'</div></div>';
   }).join('');
@@ -6578,10 +6585,14 @@ function mbRenderRecommended(){
 async function mbSearchHf(){
   // The words are noted now: by the time the answer comes, more may have been typed, and what was
   // found for "" was then kept as what "qwen" had found.
-  const seq=++mb.seq, words=mb.query.hf, at=mbRead(words); mb.loading=true; mb.error='';
+  const seq=++mb.seq, words=mb.query.hf, at=mbRead(words), sort=mb.sort; mb.loading=true; mb.error=''; mb.later=null;
   $('#mbList').innerHTML=mbSkeleton(7);
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
-  const ask=async q=>(await api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(mb.sort))).results||[];
+  let later=null;
+  const ask=async q=>{
+    const again=()=>api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(sort)), r=await again();
+    later=r.asking?again:null; return r.results||[];
+  };
   let exact=null, instead=false;
   try{
     let found=await ask(at.hub||at.words||(at.name||'').replace(/:/g,' '));
@@ -6602,9 +6613,25 @@ async function mbSearchHf(){
     if(seq!==mb.seq) return;
     mb.results=[]; mb.error=mbWhy(e);
   }
-  mb.loading=false; mbRenderHfList();
+  mb.loading=false; mbRenderHfList(); mbLabelLater(later);
   if(instead) $('#mbList').insertAdjacentHTML('afterbegin','<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg><span>No GGUF files in '+esc(at.hub)+'. These come closest by name.</span></div>');
   if(mb.goTo&&!mb.error){ mb.goTo=''; if(exact) mbOpenRepo(exact.repo,exact.group,at.file); }
+}
+// Whether this Ollama can run a new kind of model is asked while the list is already there. The rows
+// get their label when that is known, and nothing else in the list moves.
+function mbLabelLater(ask,wait=700){
+  const seq=mb.seq; mb.later=ask;
+  if(ask) setTimeout(async()=>{
+    if(seq!==mb.seq||!mbIsOpen()) return;
+    const r=await ask().catch(()=>null); if(!r||seq!==mb.seq) return;
+    const now=new Map((r.results||[]).flatMap(mbGroupRepos).map(m=>[m.id,m])); let news=false;
+    for(const m of mb.results.flatMap(mbGroupRepos)){
+      const is=now.get(m.id); if(!is||is.unsupported===m.unsupported&&is.fit===m.fit) continue;
+      Object.assign(m,{unsupported:is.unsupported,fit:is.fit,fit_note:is.fit_note}); news=true;
+    }
+    if(news) mbRenderHfList();
+    mbLabelLater(r.asking&&wait<15000?ask:null,wait*2);
+  },wait);
 }
 function mbShowFiles(repo){
   const info=mb.files[repo], box=$('#mbQuants'); if(!info||!box) return;
@@ -6670,7 +6697,7 @@ function mbRenderHfList(){
   if(!mb.results.length){ list.innerHTML=mbEmpty('Nothing found','Try a shorter name, such as qwen, gemma or llama.'); return; }
   mbDraw(list,mb.results.map((m,i)=>mbRow({i,raw:m.id,title:mbRepoTitle(m),on:mbGroupHas(m,mb.selected),have:mbHaveRepo(m),
     line:[m.author,...mbCaps([m.vision?'vision':'',m.gated?'gated':''].filter(Boolean)),m.updated?'updated '+mbAgo(m.updated):''],
-    side:mbFit(m.fit,m.fit_note)+'<span title="'+mbCount(m.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'})).join(''));
+    side:mbAgainst(m)+'<span title="'+mbCount(m.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'})).join(''));
   list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenRepo(mb.results[+b.dataset.i],null,'',!e.detail));
 }
 function mbGroupHas(group,id){ return !!id&&!!group&&(group.id===id||(group.variants||[]).some(v=>v.id===id)); }
@@ -6682,7 +6709,7 @@ function mbVariantsHtml(group,currentId){
   if(!all.length) return '';
   return '<h4 class="mb-section">The same model from others</h4><div class="mb-variants">'+all.map((v,i)=>
     '<button class="mb-variant'+(i<few?'':' hidden')+'" type="button" data-variant="'+esc(v.id)+'" title="'+esc(v.id)+'"><span class="mb-variant-main"><span class="mb-variant-author">'+esc(v.author)+'</span><span class="mb-variant-name">'+esc(v.name.replace(/[-_.]gguf$/i,''))+'</span></span>'+
-    '<span class="mb-row-side"><span title="'+mbCount(v.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+
+    '<span class="mb-row-side">'+mbAgainst(v)+'<span title="'+mbCount(v.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+
     (all.length>few?'<button class="mb-variant mb-all" type="button" data-all>Show all '+all.length+'</button>':'')+'</div>';
 }
 // The top of an opened model, the same for both sources.
@@ -6714,7 +6741,7 @@ async function mbOpenRepo(m,group,want,byKey){
 // The files known from last time are shown at once and asked for again. Which engine a file goes to
 // and whether this Ollama can run it change with Ollama's version, with what is installed and with
 // what Magnitude has refused; the gateway keeps Hugging Face's part, so asking costs little.
-async function mbLoadFiles(repo){
+async function mbLoadFiles(repo,wait=1500){
   const had=mb.files[repo], seq=++mb.fileSeq; let r=null;
   if(had) mbShowFiles(repo);
   try{ r=await api('/api/models/hf/files?repo='+encodeURIComponent(repo)); }
@@ -6725,6 +6752,8 @@ async function mbLoadFiles(repo){
   if(mb.selected===repo&&seq!==mb.fileSeq) return; // asked again meanwhile, and that answer is newer
   r.raw=JSON.stringify(r); mb.files[repo]=r;
   if(mb.selected===repo&&(!had||had.raw!==r.raw)) mbShowFiles(repo);
+  // Ollama was busy, and hasn't said yet whether it can run this kind of model.
+  if(r.asking&&wait<30000) setTimeout(()=>{ if(seq===mb.fileSeq&&mbIsOpen()&&mb.tab==='hf'&&mb.selected===repo) mbLoadFiles(repo,wait*2); },wait);
 }
 function mbIsWanted(q){
   const names=[q.label,(q.model||'').split(':').pop(),...(q.files||[]).flatMap(f=>[f,f.split('/').pop()])];

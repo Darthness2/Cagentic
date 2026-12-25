@@ -124,20 +124,23 @@ _BIG: tuple[dict[str, Any], ...] = (
         "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
         "name": "Mistral 5 Nano 95B",
         "size": 53_382_844_864,
-        "desc": "Mistral's 95B model. Only 7B of it works at a time.",
+        "desc": "This is Mistral 5 Nano, as its makers call it on Hugging Face. It uses 7 of its "
+        "95 billion parameters for each word, which keeps it quick.",
     },
     {
         "id": "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/"
         "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
         "name": "Nemotron 3.5 Bolt 74B",
         "size": 22_018_326_528,
-        "desc": "NVIDIA's 74B model, trained to be packed this small. Only 9B of it works at a time.",
+        "desc": "NVIDIA trained it to be packed this small. It uses 9 of its 74 billion parameters "
+        "for each word, which keeps it quick.",
     },
     {
         "id": "hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
         "name": "Qwen4 35B A3B",
         "size": 35_184_587_040,
-        "desc": "Quick for its size, because only 3B of it works at a time.",
+        "desc": "Alibaba's newest, for long tasks, code and images. It uses 3 of its 35 billion "
+        "parameters for each word, which keeps it quick.",
     },
 )
 
@@ -173,7 +176,7 @@ def big_picks(
                     "title": m["name"],
                     "family": "",
                     "role": "big",
-                    "why": hardware.patience(hw),
+                    "why": hardware.patience(hw, m["size"]),
                     "desc": m["desc"],
                     "caps": ["tools"] if m.get("tools", True) else [],
                     "size": m["size"],
