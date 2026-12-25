@@ -52,11 +52,8 @@ from . import (
     personal_os,
     proactive,
     projects,
-    pull_cleanup,
-    pull_repair,
     routines,
     sessions,
-    split_models,
     tuning,
 )
 from . import config as _config
@@ -570,22 +567,11 @@ class Gateway:
         )
         # Model downloads (the model browser). They run on their own threads so
         # a pull survives the dialog — and the browser tab — that started it.
-        self.pulls = model_hub.PullManager(
+        self.pulls = model_hub.ollama_downloads(
             lambda: _build_client(self.config, "ollama"),
             on_change=self._refresh_model_list,
             ensure_ollama=self._ensure_ollama_running,
-            load_check=self._check_download,
-            check=lambda name: self._unsupported(model_hub.architecture(name)),
-            prepare=lambda name, cancel: pull_repair.hand_over_small_files(
-                _build_client(self.config, "ollama"), name, cancel
-            ),
-            repair=lambda: pull_repair.clear_damaged_leftovers(
-                str(getattr(_build_client(self.config, "ollama"), "host", ""))
-            ),
-            track=lambda name: pull_cleanup.Unfinished(_build_client(self.config, "ollama"), name),
-            split=lambda name, cancel: split_models.pull(
-                _build_client(self.config, "ollama"), name, cancel
-            ),
+            may_load=self._can_load_beside,
         )
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client, make_room=lambda: self._make_room("ollama")
@@ -2149,17 +2135,6 @@ class Gateway:
         if not architecture:
             return ""
         return ollama_support.why_not(_build_client(self.config, "ollama"), architecture)
-
-    def _check_download(self, model: str, cancel: threading.Event | None = None) -> str | None:
-        """Why Ollama can't run what it has just downloaded; None when it can, or may."""
-        client = _build_client(self.config, "ollama")
-        problem = self._unsupported(client.architecture(model)) or None
-        # Ollama's own library holds what Ollama runs. A file from Hugging Face can hold anything.
-        hub = model.lower().startswith(("hf.co/", "huggingface.co/"))
-        if problem is None and hub and self._can_load_beside(client, model):
-            problem = client.load_check(model, cancel)
-        ollama_support.remember_failure(client, model, problem)
-        return problem
 
     def _can_load_beside(self, client: Any, model: str) -> bool:
         """Whether loading a model for a moment leaves the ones in memory where they are.

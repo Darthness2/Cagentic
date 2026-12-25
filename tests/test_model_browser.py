@@ -251,6 +251,33 @@ def test_pull_sums_layer_progress_and_refreshes_models_when_done():
     assert not manager.active()
 
 
+def test_the_bar_knows_the_whole_size_from_the_start():
+    # Ollama names a file only when it comes to it: "100% of 167 MB", then "63% of 266 MB".
+    here, big, small = ("sha256:" + c * 64 for c in "abc")
+    gate = threading.Event()
+
+    class _Client(_FakeClient):
+        def list_models_detailed(self):
+            return []
+
+        def has_blob(self, digest):
+            return digest == here
+
+    bytes_come = {"status": "pulling b", "digest": big, "total": 160, "completed": 160}
+    client = _Client([{"status": "pulling manifest"}, bytes_come], gate)
+    plan = pull_repair.Plan("https://registry/v2/a", {here: 30, big: 160, small: 10})
+    manager = model_hub.PullManager(lambda: client, plan=lambda _name: plan, retry_delays=())
+    manager.start("qwen3:8b")
+    deadline = time.time() + 5
+    while manager.list()[0]["total"] != 200 and time.time() < deadline:
+        time.sleep(0.01)
+    entry = manager.list()[0]
+    assert (entry["completed"], entry["total"]) == (30, 200)
+    gate.set()
+    entry = _wait(manager, "qwen3:8b", "error")
+    assert (entry["completed"], entry["total"]) == (190, 200)
+
+
 def test_pull_error_lands_in_a_final_state_with_a_readable_message():
     events = [{"status": "pulling manifest"}, {"error": "pull model manifest: file does not exist"}]
     manager = model_hub.PullManager(lambda: _FakeClient(events))
@@ -1070,7 +1097,7 @@ def test_the_check_after_a_download_never_pushes_a_model_out_of_memory(
     client = _Downloaded(name)
     rows = [{"name": "x", "state": "loaded", "size": n * 1024**3} for n in in_memory]
     monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
-    monkeypatch.setattr(gateway, "_unsupported", lambda _kind: "")
+    monkeypatch.setattr(gateway_module.ollama_support, "why_not", lambda *_a: "")
     monkeypatch.setattr(gateway, "memory_status", lambda: {"models": rows})
     monkeypatch.setattr(gateway, "_answering", lambda: answering)
     monkeypatch.setattr(
@@ -1079,7 +1106,7 @@ def test_the_check_after_a_download_never_pushes_a_model_out_of_memory(
         lambda: gateway_module.hardware.Hardware(ram=63 * 1024**3),
     )
     monkeypatch.setattr(gateway_module.ollama_support, "remember_failure", lambda *_a: None)
-    assert gateway._check_download(name) is None
+    assert gateway.pulls._load_check(name, threading.Event()) is None
     assert client.loads == loads
 
 
@@ -1088,9 +1115,10 @@ def test_a_library_model_ollama_does_not_know_says_so_without_being_loaded(gatew
 
     client = _Downloaded("dory9:7b", architecture="dory")
     monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
-    monkeypatch.setattr(gateway, "_unsupported", lambda kind: f"can't run {kind}")
+    monkeypatch.setattr(gateway_module.ollama_support, "why_not", lambda _c, kind: f"no {kind}")
     monkeypatch.setattr(gateway_module.ollama_support, "remember_failure", lambda *_a: None)
-    assert gateway._check_download("dory9:7b") == "can't run dory" and client.loads == 0
+    assert gateway.pulls._load_check("dory9:7b", threading.Event()) == "no dory"
+    assert client.loads == 0
 
 
 def test_a_running_download_holds_off_the_auto_reloader(gateway):

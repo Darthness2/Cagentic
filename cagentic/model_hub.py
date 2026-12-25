@@ -31,6 +31,7 @@ from typing import Any, Callable
 import requests
 
 from . import hardware, pull_cleanup, pull_repair
+from .fmt import fmt_bytes
 
 _log = logging.getLogger(__name__)
 
@@ -857,12 +858,17 @@ class _Run:
         # mentioned gives one bar that only moves forward, instead of a bar that
         # refills for each blob. It lives across retries for the same reason.
         self.layers: dict[str, tuple[int, int]] = {}
+        self.plan: pull_repair.Plan | None = None  # every file and its size, if that is known
         # Whether the model was installed before this download; None if Ollama can't say.
         self.had: bool | None = None
         # Every byte is here. From now on Ollama sees it through, whoever hangs up.
         self.finishing = False
         self.installed = False  # and now it has: only our own check is left
         self.over = False
+
+    def progress(self) -> dict[str, int]:
+        done, sizes = zip(*self.layers.values()) if self.layers else ((), ())
+        return {"completed": sum(done), "total": sum(sizes)}
 
 
 class PullManager:
@@ -883,13 +889,15 @@ class PullManager:
     by waiting (no such model, a gated repo, a full disk, an Ollama too old for
     the model) fails at once with a sentence saying what to do.
     `ensure_ollama`, when given, is asked to start Ollama when nothing answers.
-    `prepare` runs before every attempt and `repair` when Ollama trips over its own
-    damaged leftovers (it returns whether it fixed any): see `pull_repair`.
+    `plan` says what a model is made of before any of it is fetched, `prepare` runs before
+    every attempt, and `repair` when Ollama trips over its own damaged leftovers (it returns
+    whether it fixed any): see `pull_repair`.
     `split` returns the event stream for a model stored in several files, which Ollama
     can't pull by itself, and None for any other: see `split_models`.
     `check` says why a model can't run here ("" if it can), before gigabytes are spent on
     finding out; `start(anyway=True)` skips it.
     `track` returns the `pull_cleanup.Unfinished` that notes a download's files.
+    `ollama_downloads` puts all of these together for a real Ollama.
     """
 
     # Seconds a finished entry stays visible. A failed one stays until it is dismissed or
@@ -909,6 +917,7 @@ class PullManager:
         ensure_ollama: Callable[[], bool] | None = None,
         retry_delays: tuple[float, ...] | None = None,
         load_check: Callable[[str, threading.Event], str | None] | None = None,
+        plan: Callable[[str], pull_repair.Plan | None] | None = None,
         prepare: Callable[[str, threading.Event], Any] | None = None,
         repair: Callable[[], Any] | None = None,
         split: Callable[[str, threading.Event], Any] | None = None,
@@ -921,6 +930,7 @@ class PullManager:
         # After a download: can Ollama actually start it? (None = yes, else why not.) It is
         # given the cancel event, because loading a big model can take longer than anyone waits.
         self._load_check = load_check
+        self._plan = plan
         self._prepare = prepare
         self._repair = repair
         self._split = split
@@ -1253,6 +1263,43 @@ class PullManager:
         with self._files:
             return pull_cleanup.clear_interrupted(lambda model: model in self._tracked)
 
+    def _look_ahead(self, run: _Run, client: Any) -> None:
+        """Learn every file of the download before it begins; raises when they can't fit."""
+        # Ollama has to be up: only it knows which files are here, and where.
+        if self._plan is None or run.plan is not None or run.had is None:
+            return
+        plan = self._plan(run.model)
+        if plan is None:
+            return
+        room = None
+        try:
+            have = {digest for digest in plan.files if client.has_blob(digest)}
+            tracked = self._tracked.get(run.model)
+            if tracked is not None:
+                tracked.saw(*plan.files)
+                room = tracked.room(plan.files)
+        except Exception:
+            _log.warning("could not look ahead at %s", run.model, exc_info=True)
+            return
+        run.plan = plan
+        for digest, size in plan.files.items():
+            run.layers[digest] = (size if digest in have else 0, size)
+        self._update(run, **run.progress())
+        if room is not None:
+            needed, free, folder = room
+            free = max(0, free - self._promised(run))
+            if needed > free:
+                raise RuntimeError(pull_repair.no_room(needed, free, folder))
+
+    def _promised(self, run: _Run) -> int:
+        """Bytes the other running downloads are still going to write."""
+        with self._lock:
+            return sum(
+                max(0, e["total"] - e["completed"])
+                for name, e in self._pulls.items()
+                if e["state"] == "running" and self._runs.get(name) is not run
+            )
+
     def _was_installed(self, client: Any, model: str) -> bool | None:
         try:
             names = {pull_key(str(m.get("name"))) for m in client.list_models_detailed()}
@@ -1264,18 +1311,20 @@ class PullManager:
     def _attempt(self, run: _Run) -> str:
         """One connection to Ollama: "done" or "cancelled", or an exception."""
         model, cancel, layers = run.model, run.cancel, run.layers
+        client = self._client_factory()
+        if run.had is None:
+            run.had = self._was_installed(client, model)
         stream = self._split(model, cancel) if self._split is not None else None
-        if stream is None and self._prepare is not None:
-            try:
-                self._prepare(model, cancel)
-            except Exception:
-                _log.warning("preparing the pull of %s failed", model, exc_info=True)
+        if stream is None:
+            self._look_ahead(run, client)
+            if self._prepare is not None and not cancel.is_set():
+                try:
+                    self._prepare(model, cancel)
+                except Exception:
+                    _log.warning("preparing the pull of %s failed", model, exc_info=True)
+        try:
             if cancel.is_set():
                 return "cancelled"
-        try:
-            client = self._client_factory()
-            if run.had is None:
-                run.had = self._was_installed(client, model)
             if stream is None:
                 stream = client.pull_stream(model)
             for event in stream:
@@ -1299,9 +1348,7 @@ class PullManager:
                         int(event.get("completed") or 0),
                         int(event.get("total") or 0),
                     )
-                completed = sum(c for c, _ in layers.values())
-                total = sum(t for _, t in layers.values())
-                self._update(run, status=_friendly_status(status), completed=completed, total=total)
+                self._update(run, status=_friendly_status(status), **run.progress())
                 if status == "success":
                     return "done"
             if cancel.is_set():
@@ -1316,6 +1363,60 @@ class PullManager:
                     stream.close()
                 except Exception:
                     pass
+
+
+def ollama_downloads(
+    client: Callable[[], Any],
+    *,
+    on_change: Callable[[], None] | None = None,
+    ensure_ollama: Callable[[], bool] | None = None,
+    may_load: Callable[[Any, str], bool] | None = None,
+) -> PullManager:
+    """The downloads of the Ollama that *client* returns, with all the help they get.
+
+    In one place, because the app, its first-run screen and the terminal each put this
+    together for themselves, and each lacked something the others had learned.
+
+    `may_load(client, model)` says whether a model may be loaded for a moment to see that it
+    runs. Without it, only while nothing else is in memory.
+    """
+    from . import ollama_support, split_models  # both import this module
+
+    plans: dict[str, pull_repair.Plan | None] = {}
+
+    def plan(name: str) -> pull_repair.Plan | None:
+        plans[name] = found = pull_repair.plan(name)
+        return found
+
+    def repair() -> int:
+        ollama = client()
+        return pull_repair.clear_damaged_leftovers(ollama.host, folder=ollama.models_folder())
+
+    def runs(name: str, cancel: threading.Event) -> str | None:
+        """Why Ollama can't run what it has just downloaded; None when it can, or may."""
+        ollama = client()
+        problem = ollama_support.why_not(ollama, ollama.architecture(name)) or None
+        # Ollama's own library holds what Ollama runs. A file from Hugging Face can hold anything.
+        if problem is None and name.lower().startswith(("hf.co/", "huggingface.co/")):
+            if may_load(ollama, name) if may_load else not ollama.loaded_models():
+                problem = ollama.load_check(name, cancel)
+        ollama_support.remember_failure(ollama, name, problem)
+        return problem
+
+    return PullManager(
+        client,
+        on_change,
+        ensure_ollama=ensure_ollama,
+        load_check=runs,
+        check=lambda name: ollama_support.why_not(client(), architecture(name)),
+        plan=plan,
+        prepare=lambda name, cancel: pull_repair.hand_over_small_files(
+            client(), name, cancel, plans.get(name)
+        ),
+        repair=repair,
+        track=lambda name: pull_cleanup.Unfinished(client(), name),
+        split=lambda name, cancel: split_models.pull(client(), name, cancel),
+    )
 
 
 def _friendly_status(status: str) -> str:
@@ -1364,6 +1465,18 @@ def explain_pull_error(message: str, model: str = "") -> tuple[str, bool]:
     m = (message or "").lower()
     hub = _has(f"{model} {message}".lower(), "hf.co", "huggingface")
     # -- this computer --
+    room = re.search(
+        r"not enough space: (\d+) bytes needed in (.*), (\d+) bytes free", message or ""
+    )
+    if room:
+        drive = re.match(r"([A-Za-z]:)", room[2])
+        where = f"drive {drive[1].upper()}" if drive else "the drive Ollama saves models on"
+        return (
+            f"This download needs {fmt_bytes(int(room[1]))} of disk space, and {where} has "
+            f"{fmt_bytes(int(room[3]))} free. Free some space or delete a model you no longer "
+            "use, then try again.",
+            False,
+        )
     if _has(m, "no space left", "not enough space", "disk full", "disk quota", "insufficient"):
         return (
             "There isn't enough disk space for this model. Free some space or delete "

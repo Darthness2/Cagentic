@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -608,17 +609,42 @@ class OllamaClient:
         return tuple(int(n or 0) for n in match.groups()) if match else (0,)
 
     def models_folder(self) -> Path | None:
-        """The folder this Ollama keeps its models in, read off an installed one."""
+        """The folder this Ollama keeps its models in, read off an installed one.
+
+        With none installed yet, off a test model of some fifty bytes: on Windows it is often a
+        folder chosen in Ollama's own settings, and no variable tells which.
+        """
         try:
-            for name in self.list_models()[:5]:
-                r = requests.post(f"{self.host}/api/show", json={"model": name}, timeout=30)
-                text = str(r.json().get("modelfile") or "")
-                match = re.search(r"^FROM (.+)[\\/]blobs[\\/]sha256-", text, re.MULTILINE)
-                if match:
-                    return Path(match[1].strip('"'))
+            here = [m["name"] for m in self.list_models_detailed() if not m.get("remote_host")]
+            for name in here[:5]:
+                if folder := self._folder_of(name):
+                    return folder
+            return self._folder_of_a_test_model()
         except (OllamaError, requests.RequestException, ValueError, AttributeError):
-            pass
-        return None
+            return None
+
+    def _folder_of(self, model: str) -> Path | None:
+        r = requests.post(f"{self.host}/api/show", json={"model": model}, timeout=30)
+        text = str(r.json().get("modelfile") or "")
+        match = re.search(r"^FROM (.+)[\\/]blobs[\\/]sha256-", text, re.MULTILINE)
+        return Path(match[1].strip('"')) if match else None
+
+    def _folder_of_a_test_model(self) -> Path | None:
+        from . import ollama_support  # imports this module, and has such a model already
+
+        data = ollama_support._header("llama")
+        digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
+        with ollama_support._lock:  # both use the one name that is never listed
+            self.put_blob(digest, data)
+            try:
+                for _event in self.create_stream(PROBE_MODEL, {"model.gguf": digest}):
+                    pass
+                return self._folder_of(PROBE_MODEL)
+            finally:
+                try:
+                    self.delete_model(PROBE_MODEL)
+                except OllamaError:
+                    _log.debug("the test model could not be deleted", exc_info=True)
 
     def create_stream(self, model: str, files: dict[str, str]) -> Iterator[dict]:
         """Register files already in Ollama's store (name -> digest) as *model*."""
