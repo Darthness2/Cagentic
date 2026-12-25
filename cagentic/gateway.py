@@ -2599,6 +2599,23 @@ class Gateway:
                 continue
         return False
 
+    def start_ollama(self) -> tuple[dict, int]:
+        """What the page's Start Ollama buttons ask for."""
+        from . import desktop
+
+        host = str(getattr(_build_client(self.config, "ollama"), "host", ""))
+        if _on_this_computer(self.config).running:
+            return {"ok": True}, 200
+        if not desktop._is_local_host(host):
+            why = "Ollama is set to run on another computer. Start it there."
+        elif not desktop.ollama_launch_command():
+            why = "Ollama isn't installed on this computer. Get it from ollama.com, then try again."
+        elif self._ensure_ollama_running():
+            return {"ok": True}, 200
+        else:
+            why = "Ollama didn't start. Open it yourself, then try again."
+        return {"error": why}, 409
+
     def _refresh_model_list(self) -> None:
         """Re-ask every provider for its models, so a fresh download shows up."""
         _all_models(self.config, max_age=0)
@@ -5645,6 +5662,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/models/pull/dismiss":
             self._json(self._gw().dismiss_pull(str(self._body().get("model") or "")))
+            return
+        if path == "/api/ollama/start":
+            result, status = gw.start_ollama()
+            self._json(result, status=status)
             return
         if path == "/api/models/load":
             result, status = gw.load_model(str(self._body().get("model") or ""))

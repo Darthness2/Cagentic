@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -156,3 +158,35 @@ def test_a_full_disk_is_the_reason_given_when_the_open_chat_can_not_be_left(gw, 
     assert gw.session["id"] == before
     assert [m["content"] for m in gw.engine.messages if m["role"] == "user"] == ["keep me"]
     assert not gw._turn_lock.locked()
+
+
+def test_start_ollama_starts_it_or_says_why_not(gw, monkeypatch) -> None:
+    from cagentic import desktop
+
+    away = SimpleNamespace(running=False)
+    monkeypatch.setattr(gateway_module, "_on_this_computer", lambda _config: away)
+    started: list[list[str]] = []
+    monkeypatch.setattr(desktop, "start_ollama", lambda command: started.append(command) or False)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    status, answer = ask(gw, "POST", "/api/ollama/start", {})
+    assert status == 409 and "isn't installed" in answer["error"]
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
+    status, answer = ask(gw, "POST", "/api/ollama/start", {})
+    assert status == 409 and "Open it yourself" in answer["error"]
+    assert started == [["ollama", "serve"]]
+    monkeypatch.setattr(gw, "_ensure_ollama_running", lambda: True)
+    assert ask(gw, "POST", "/api/ollama/start", {}) == (200, {"ok": True})
+    gw.config["host"] = "http://192.168.7.7:11434"
+    status, answer = ask(gw, "POST", "/api/ollama/start", {})
+    assert status == 409 and "another computer" in answer["error"]
+
+
+def test_the_page_only_asks_for_what_the_gateway_answers() -> None:
+    # "Start Ollama" stood in four places, and pressing it said "The gateway returned an
+    # unreadable response": its address was in the page and nowhere else.
+    package = Path(gateway_module.__file__).parent
+    served = set(re.findall(r'"(/api/[^"?]+)"', (package / "gateway.py").read_text("utf-8")))
+    page = (package / "gateway_assets" / "app.js").read_text("utf-8")
+    asked = set(re.findall(r"/api/[a-z_/-]+", page))
+    assert len(asked) > 40
+    assert asked <= served, sorted(asked - served)
