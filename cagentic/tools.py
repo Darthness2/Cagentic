@@ -5498,6 +5498,116 @@ TOOL_ALIASES: dict[str, str] = {
 }
 
 
+# What models call an argument when they misremember its name.
+_ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
+    "path": (
+        "file_path",
+        "filepath",
+        "file",
+        "filename",
+        "file_name",
+        "directory",
+        "dir",
+        "folder",
+    ),
+    "paths": ("files", "file_paths", "path", "file"),
+    "content": ("text", "contents", "file_content", "file_text"),
+    "new_content": ("content", "text", "new_text", "new_string"),
+    "old_string": ("old_str", "old_text", "old"),
+    "new_string": ("new_str", "new_text", "new"),
+    "start_line": ("start", "line_start"),
+    "end_line": ("end", "line_end"),
+    "pattern": ("query", "regex"),
+    "command": ("cmd",),
+}
+
+
+@lru_cache(maxsize=1)
+def _argument_schemas() -> dict[str, dict]:
+    """What each tool takes, from the same schemas the model is shown."""
+    schemas = _cached_tool_schemas(frozenset(TOOL_GROUPS), False)
+    return {s["function"]["name"]: s["function"].get("parameters") or {} for s in schemas}
+
+
+def tidy_arguments(name: str, args: dict) -> dict:
+    """The arguments the way the tool wants them, where a model got them nearly right.
+
+    Small local models send "10" for 10, "false" for false, `file` for `path`, a list as text,
+    null for what they mean to leave out, and a path with quotes or a line break around it.
+    Every one of those was an error, or worse: "false" counts as true, so an edit meant for one
+    place was made everywhere. Only what can mean one thing is changed.
+    """
+    schema = _argument_schemas().get(TOOL_ALIASES.get(name.lower(), name), {})
+    return _tidy(args, schema) if args and isinstance(args, dict) else args
+
+
+def _tidy(args: dict, schema: dict) -> dict:
+    takes = schema.get("properties") or {}
+    tidy = dict(args)
+    for right, wrong in _ARGUMENT_ALIASES.items():
+        if right in takes and tidy.get(right) is None:
+            sent = next((w for w in wrong if w not in takes and tidy.get(w) is not None), None)
+            if sent:
+                tidy[right] = tidy.pop(sent)
+    for key, spec in takes.items():
+        if key not in tidy:
+            continue
+        tidy[key] = _as_type(tidy[key], spec)
+        if tidy[key] is None and key not in schema.get("required", ()):
+            del tidy[key]
+        elif key == "path" and isinstance(tidy[key], str):
+            tidy[key] = _plain_path(tidy[key])
+        elif key == "paths" and isinstance(tidy[key], list):
+            tidy[key] = [_plain_path(p) if isinstance(p, str) else p for p in tidy[key]]
+    return tidy
+
+
+def _as_type(value: Any, spec: dict) -> Any:
+    """`value` as the type the schema asks for, or as it is when that isn't clear."""
+    kind, items = spec.get("type"), spec.get("items") or {}
+    if isinstance(value, str) and kind not in (None, "string"):
+        word = value.strip().lower()
+        if word in ("", "null", "none"):
+            return None
+        if kind == "boolean":
+            return {
+                "true": True,
+                "yes": True,
+                "1": True,
+                "false": False,
+                "no": False,
+                "0": False,
+            }.get(word, value)
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = value
+        # One path where a list of them is wanted.
+        value = value if kind == "array" and isinstance(parsed, (int, float)) else parsed
+    if kind == "integer" and isinstance(value, float) and value.is_integer():
+        return int(value)
+    if kind == "string" and isinstance(value, (int, float)):
+        return json.dumps(value)
+    if kind == "array" and isinstance(value, (str, dict)):
+        value = [value]
+    if kind == "array" and isinstance(value, list) and items.get("properties"):
+        return [_tidy(item, items) if isinstance(item, dict) else item for item in value]
+    return value
+
+
+def _plain_path(path: str) -> str:
+    """A path without what models wrap around it."""
+    path = path.strip()
+    if len(path) > 2 and path[0] == path[-1] and path[0] in "\"'`":
+        path = path[1:-1].strip()
+    if path.lower().startswith("file://"):
+        from urllib.parse import urlsplit
+        from urllib.request import url2pathname
+
+        path = url2pathname(urlsplit(path).path)
+    return path
+
+
 def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
     all_tools = _all_tools()
     fn = all_tools.get(name)

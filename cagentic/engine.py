@@ -48,7 +48,7 @@ from .services.transcript import record as record_transcript
 from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import label_pair
-from .tools import ToolContext, all_tool_schemas, dispatch
+from .tools import ToolContext, all_tool_schemas, dispatch, tidy_arguments
 
 _log = logging.getLogger(__name__)
 
@@ -1846,6 +1846,9 @@ class QueryEngine:
                 self._plan_shown_this_turn = True
 
             calls, narration = self._extract_calls(msg, content)
+            # Here, before anything looks at a call: the rules, the approval prompt and the tool
+            # must all judge the same arguments.
+            calls = [(name, tidy_arguments(name, args), role) for name, args, role in calls]
 
             if not calls and not narration and not nudged:
                 # Small and heavily quantised models do this: a minute of reasoning, or a tool

@@ -11,8 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from cagentic.engine import QueryEngine
 from cagentic.state import AppState
-from cagentic.tools import ToolContext, dispatch, preview_change
+from cagentic.tools import ToolContext, dispatch, preview_change, tidy_arguments
 
 PY = "def f():\n    if x:\n        return 1\n    return 2\n"
 
@@ -181,3 +182,65 @@ def test_a_long_file_is_cut_between_lines_and_says_where_to_go_on(ctx):
     more = dispatch("read_file", {"path": "big.txt", "start_line": last + 1}, ctx)
     assert f"line {last + 1}\n" in more
     assert "only 5,000 lines" in dispatch("read_file", {"path": "big.txt", "start_line": 9999}, ctx)
+
+
+@pytest.mark.parametrize(
+    "tool, sent, meant",
+    [
+        (
+            "read_file",
+            {"file_path": " a.txt\n", "start_line": "2"},
+            {"path": "a.txt", "start_line": 2},
+        ),
+        ("read_file", {"path": '"a b.txt"', "end_line": None}, {"path": "a b.txt"}),
+        ("cat", {"filename": "`a.txt`"}, {"path": "a.txt"}),
+        ("write_file", {"file": "a.txt", "text": "hi"}, {"path": "a.txt", "content": "hi"}),
+        (
+            "edit_file",
+            {"path": "a", "old_str": "x", "new_str": "y", "replace_all": "false"},
+            {"path": "a", "old_string": "x", "new_string": "y", "replace_all": False},
+        ),
+        (
+            "multi_edit",
+            {"path": "a", "edits": '[{"old_str": "x", "new_string": "y"}]'},
+            {"path": "a", "edits": [{"old_string": "x", "new_string": "y"}]},
+        ),
+        ("git_diff", {"path": "a.py", "staged": "true"}, {"paths": ["a.py"], "staged": True}),
+        ("git_commit", {"message": 5, "paths": "a.py"}, {"message": "5", "paths": ["a.py"]}),
+        # Right already, or not clear: as it was.
+        (
+            "edit_file",
+            {"old_string": "null", "new_string": " 1 "},
+            {"old_string": "null", "new_string": " 1 "},
+        ),
+        ("replace_lines", {"start_line": "10-20"}, {"start_line": "10-20"}),
+        ("mcp_call", {"server": "x", "file": "a"}, {"server": "x", "file": "a"}),
+    ],
+)
+def test_arguments_that_are_nearly_right(tool, sent, meant):
+    assert tidy_arguments(tool, sent) == meant
+
+
+def test_the_rules_judge_what_the_tool_will_really_get(ctx, tmp_path, monkeypatch):
+    """Tidied after the check, `file` would have read what a rule on `path` forbids."""
+    (ctx.root / "secret.txt").write_text("TOP\n")
+    (ctx.root / "open.txt").write_text("FREE\n")
+    sent = [{"file": "secret.txt"}, {"file": "open.txt"}]
+
+    class Client:
+        def __init__(self):
+            self.answers = [
+                {"content": "", "tool_calls": [{"function": {"name": "read_file", "arguments": a}}]}
+                for a in sent
+            ] + [{"content": "done"}]
+
+        def chat(self, **_kwargs):
+            return {"role": "assistant", **self.answers.pop(0)}
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    ctx.state.update(permission_rules={"deny": ["read_file(secret*)"]})
+    engine = QueryEngine(client=Client(), state=ctx.state, model="m", stream=False, config={})
+    engine.learning = False
+    results = [m.data for m in engine.submit_message("read them") if m.kind == "tool_result"]
+    assert [r["ok"] for r in results] == [False, True]
+    assert "denied by rule" in results[0]["result"] and "FREE" in results[1]["result"]
