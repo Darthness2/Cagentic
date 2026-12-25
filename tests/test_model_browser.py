@@ -773,6 +773,9 @@ class _Resp:
     def iter_lines(self):
         yield from self._lines
 
+    def json(self):
+        return json.loads(self.text)
+
     def close(self):
         self.closed = True
 
@@ -822,9 +825,13 @@ def test_pull_stream_says_when_nothing_is_listening(monkeypatch):
         list(OllamaClient().pull_stream("qwen3:8b"))
 
 
-def test_delete_model_reports_a_missing_model(monkeypatch):
-    monkeypatch.setattr("cagentic.ollama_client.requests.delete", lambda *a, **k: _Resp(status=404))
-    with pytest.raises(OllamaError, match="not installed"):
+def test_deleting_a_model_that_is_already_gone_is_no_failure(monkeypatch):
+    # Deleted in a terminal a second ago, or by the other window: gone is what was asked for.
+    said = _Resp(status=404, text='{"error":"model \'nope:1b\' not found"}')
+    monkeypatch.setattr("cagentic.ollama_client.requests.delete", lambda *a, **k: said)
+    OllamaClient().delete_model("nope:1b")
+    said.text = "404 page not found"  # and this isn't Ollama's
+    with pytest.raises(OllamaError, match="isn't Ollama"):
         OllamaClient().delete_model("nope:1b")
 
 

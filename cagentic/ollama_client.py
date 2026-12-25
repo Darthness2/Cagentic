@@ -484,13 +484,35 @@ class OllamaClient:
         """
         try:
             r = requests.get(f"{self.host}/api/tags", timeout=10)
-            r.raise_for_status()
-            models = r.json().get("models", [])
-        except (requests.RequestException, ValueError) as e:
+        except requests.Timeout as e:
+            raise OllamaError(f"Ollama at {self.host} is taking too long to answer.") from e
+        except requests.RequestException as e:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
+        said = self._said(r)
+        if r.status_code != 200 and said.get("error"):
+            raise OllamaError(f"Ollama at {self.host} couldn't list its models: {_reason(r.text)}")
+        models = said.get("models", "")
+        if r.status_code != 200 or not isinstance(models, (list, type(None))):
+            raise self._not_ollama()
         # Some proxies and custom builds omit "name"; an entry that can't be identified
         # is skipped rather than crashing the whole listing.
-        return [m for m in models if _is_listed(m)]
+        return [m for m in models or [] if _is_listed(m)]
+
+    def _said(self, r: requests.Response) -> dict:
+        """The JSON object in an answer; whatever answers with anything else isn't Ollama."""
+        try:
+            said = r.json()
+        except ValueError:
+            said = None
+        if not isinstance(said, dict):
+            raise self._not_ollama()
+        return said
+
+    def _not_ollama(self) -> OllamaError:
+        return OllamaError(
+            f"Something answers at {self.host}, but it isn't Ollama. Another program may be using "
+            "its port."
+        )
 
     def pull_stream(self, model: str) -> Iterator[dict]:
         """Stream `/api/pull` progress events for *model*.
@@ -674,15 +696,24 @@ class OllamaClient:
         return "" if r.status_code == 200 else _error_text(r.text)
 
     def delete_model(self, model: str) -> None:
-        """Remove *model* from Ollama's store. Raises OllamaError on failure."""
+        """Remove *model* from Ollama's store. Raises OllamaError when it couldn't.
+
+        One that isn't there any more is no failure: gone is what was asked for.
+        """
         try:
             r = requests.delete(f"{self.host}/api/delete", json={"model": model}, timeout=30)
         except requests.RequestException as e:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
+        if r.status_code == 200:
+            return
+        said = self._said(r)
         if r.status_code == 404:
-            raise OllamaError(f"'{model}' is not installed.")
-        if r.status_code != 200:
-            raise OllamaError(_explain_http_error(r.status_code, r.text[:500]))
+            return
+        # "remove C:\\…\\sha256-ab…: Access is denied." The path in front helps nobody.
+        why = str(said.get("error") or "no reason given").rsplit(": ", 1)[-1].rstrip(".")
+        if "used by another process" in why or "user-mapped section" in why:
+            why = "its file is still in use"
+        raise OllamaError(f"Ollama couldn't delete {model}: {why}.")
 
     def load(self, model: str) -> None:
         """Load *model* into memory and leave it there. Returns once it is ready.

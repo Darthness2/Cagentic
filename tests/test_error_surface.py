@@ -576,3 +576,77 @@ def test_an_address_nobody_can_use_does_not_keep_the_app_from_starting(typed, mo
     assert build_client({"host": typed}).host == "http://localhost:11434"
     monkeypatch.setenv("OLLAMA_HOST", typed)
     assert build_client({}).host == "http://localhost:11434"
+
+
+class _Reply:
+    def __init__(self, status: int, body: str) -> None:
+        self.status_code, self.text = status, body
+
+    def json(self):
+        return json.loads(self.text)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "says"),
+    [
+        (200, "<html>Sign in</html>", "isn't Ollama"),
+        (200, "[]", "isn't Ollama"),
+        (200, '"hello"', "isn't Ollama"),
+        (404, "404 page not found", "isn't Ollama"),
+        (401, "", "isn't Ollama"),
+        (500, '{"error":"open manifests: permission denied"}', "manifests: permission denied"),
+        (502, "<html><h1>502 Bad Gateway</h1></html>", "isn't Ollama"),
+    ],
+)
+def test_an_answer_that_is_not_a_list_of_models(status, body, says, monkeypatch):
+    # Another program on Ollama's port, or a proxy's sign-in page. A list or a word instead of
+    # an object ended in an AttributeError nobody expected.
+    from cagentic.ollama_client import OllamaClient, OllamaError
+
+    monkeypatch.setattr("requests.get", lambda *_a, **_k: _Reply(status, body))
+    for ask in (OllamaClient().list_models, OllamaClient().list_models_detailed):
+        with pytest.raises(OllamaError) as caught:
+            ask()
+        text = str(caught.value)
+        assert says in text and "http://localhost:11434" in text
+        assert not any(raw in text for raw in ("<h", "{", "HTTP", "Error", "for url"))
+
+
+def test_no_models_and_nameless_ones_are_not_an_error(monkeypatch):
+    from cagentic.ollama_client import OllamaClient
+
+    for body, names in (
+        ('{"models":null}', []),
+        ('{"models":[]}', []),
+        ('{"models":[{"size":1},{"name":"qwen3:8b"},null]}', ["qwen3:8b"]),
+    ):
+        monkeypatch.setattr("requests.get", lambda *_a, body=body, **_k: _Reply(200, body))
+        assert OllamaClient().list_models() == names
+
+
+def test_an_ollama_that_is_slow_is_not_called_off(monkeypatch):
+    from cagentic.ollama_client import OllamaClient, OllamaError
+
+    def slow(*_a, **_k):
+        raise requests.ReadTimeout("read timed out")
+
+    monkeypatch.setattr("requests.get", slow)
+    with pytest.raises(OllamaError, match="taking too long to answer"):
+        OllamaClient().list_models()
+
+
+def test_a_delete_that_fails_is_not_told_as_a_failed_chat(monkeypatch):
+    from cagentic.ollama_client import OllamaClient, OllamaError
+
+    jammed = (
+        "remove C:\\\\Users\\\\me\\\\.ollama\\\\models\\\\blobs\\\\sha256-ab: The process cannot access "
+        "the file because it is being used by another process."
+    )
+    monkeypatch.setattr(
+        "requests.delete", lambda *_a, **_k: _Reply(500, '{"error":"' + jammed + '"}')
+    )
+    with pytest.raises(OllamaError) as caught:
+        OllamaClient().delete_model("qwen3:8b")
+    text = str(caught.value)
+    assert "qwen3:8b" in text and "still in use" in text
+    assert "HTTP" not in text and "sha256" not in text
