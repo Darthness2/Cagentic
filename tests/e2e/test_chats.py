@@ -1,0 +1,160 @@
+"""Moving between chats in the page, in a real browser.
+
+Which chat a window shows is known only to the page, and the gateway has to be told: these are the
+journeys that put a message in the wrong chat or lost it.
+
+Skipped unless Playwright is installed, like test_browser_smoke.py.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic import sessions  # noqa: E402
+from cagentic.agent import Agent  # noqa: E402
+from cagentic.gateway import Gateway  # noqa: E402
+
+PORT = 18979
+
+
+class EchoClient:
+    """Answers "re: <question>" and calls a chat "About <question>" once `title` is set."""
+
+    def __init__(self) -> None:
+        self.title = threading.Event()
+        self.title.set()
+
+    def list_models(self):
+        return ["test-model"]
+
+    def list_models_detailed(self):
+        return [{"name": "test-model", "size": 5}]
+
+    def loaded_models(self, **_k):
+        return []
+
+    def chat(self, model=None, messages=(), **_k):
+        self.title.wait(20)
+        return {"content": "About " + str(messages[-1]["content"]).rsplit("user: ", 1)[-1]}
+
+    def chat_stream(self, *_a, **_k):
+        yield ""
+
+    def chat_stream_assembled(self, model=None, messages=(), **_k):
+        text = "re: " + str(messages[-1]["content"])
+        yield "delta", text
+        yield "done", {"message": {"role": "assistant", "content": text}}
+
+
+@pytest.fixture()
+def app(tmp_path, monkeypatch):
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    client = EchoClient()
+    # Opening a chat makes a client for its model.
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, _provider: client)
+    agent = Agent(client, "test-model", tmp_path, stream=True)
+    gw = Gateway(agent, {"model": "test-model", "gateway": {"port": PORT}}, port=PORT)
+    monkeypatch.setattr(gw, "_model_for_chat", lambda spec: spec)
+    assert gw.start()
+    try:
+        yield gw
+    finally:
+        gw.stop()
+
+
+@pytest.fixture()
+def window(app):
+    """Opens a window on the app; each call is another one."""
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=os.environ.get("CAGENTIC_E2E_CHROMIUM") or None)
+
+        def another():
+            page = browser.new_context().new_page()
+            page.goto(f"http://127.0.0.1:{app.port}/")
+            page.wait_for_selector("#input:enabled")
+            return page
+
+        yield another
+        browser.close()
+
+
+def until(read, wanted, seconds=10.0):
+    """Wait for `read()` to be `wanted`, and fail with what it was instead."""
+    end = time.monotonic() + seconds
+    while read() != wanted and time.monotonic() < end:
+        time.sleep(0.05)
+    assert read() == wanted
+
+
+def send(page, text):
+    page.fill("#input", text)
+    page.press("#input", "Enter")
+
+
+def say(page, text):
+    send(page, text)
+    page.wait_for_selector(f".msg-row.assistant:has-text('re: {text}')")
+    page.wait_for_selector("#stopBtn", state="hidden")
+
+
+def listed(page):
+    return page.locator("#sessionList .ci-title").all_inner_texts()
+
+
+def test_each_window_stays_in_the_chat_it_shows(app, window):
+    here, there = window(), window()
+    say(here, "apples")
+    there.click("#sidebarNewChatBtn")
+    say(there, "pears")
+
+    say(here, "more apples")
+
+    chats = {c["title"]: sessions.load(c["id"])["messages"] for c in sessions.list_all()}
+    said = {title: [m["content"] for m in messages] for title, messages in chats.items()}
+    assert said == {
+        "About apples": ["apples", "re: apples", "more apples", "re: more apples"],
+        "About pears": ["pears", "re: pears"],
+    }
+    assert here.inner_text("#conversationTitle") == "About apples"
+
+
+def test_a_new_chat_is_in_the_list_before_it_has_a_name(app, window):
+    page = window()
+    say(page, "one")
+    app.engine.client.title.clear()  # the model is still loading
+    page.click("#sidebarNewChatBtn")
+    send(page, "two")
+    until(lambda: listed(page), ["two", "About one"])
+
+    page.click(".ci-title:has-text('About one')")
+    page.wait_for_selector(".msg-row.assistant:has-text('re: one')")
+    app.engine.client.title.set()
+    page.click(".ci-title:text-is('two')")
+    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two"])
+    assert listed(page) == ["two", "About one"]
+
+
+def test_a_question_typed_while_the_new_chat_opens_goes_into_it(app, window):
+    """A model can take seconds to stop, and the new chat opens only then."""
+    page = window()
+    say(page, "one")
+    app._turn_lock.acquire()  # still stopping
+    page.click("#sidebarNewChatBtn")
+    time.sleep(0.3)
+    send(page, "two")
+    app._turn_lock.release()
+
+    until(lambda: listed(page), ["About two", "About one"])
+    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two"])
+    page.click(".ci-title:has-text('About one')")
+    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["one"])
+    assert page.input_value("#input") == ""

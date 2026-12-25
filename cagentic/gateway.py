@@ -1633,6 +1633,31 @@ class Gateway:
         self.engine.project_context = "\n\n".join(context_parts)
         self.engine.refresh_system_prompt()
 
+    def open_shown_chat(self, chat_id: str, empty: bool = False) -> str:
+        """Open the chat a window is showing, before that window does something in it.
+
+        Every window of the app works on one open chat: the desktop app, a browser tab, the side
+        panel in Chrome. What was typed in one went into whatever another had opened last, and
+        Regenerate there deleted messages from it. `empty` means the window shows a new chat,
+        which is in no file yet. Returns why it can't be opened, or "".
+        """
+        if not chat_id or chat_id == self.session.get("id"):
+            return ""
+        if not self._turn_lock.acquire(blocking=False):
+            return "Cagentic is still writing a reply in another window."
+        try:
+            if empty and sessions.load(chat_id) is None:
+                self._new_chat_unlocked()
+                if re.fullmatch(r"[0-9a-f]{12}", chat_id):  # the window goes on under its own id
+                    self.session["id"] = self.engine.session_id = chat_id
+                return ""
+            error = self._load_chat_unlocked(chat_id).get("error")
+            if error and sessions.load(chat_id) is None:
+                return "This chat was deleted in another window."
+            return error or ""
+        finally:
+            self._turn_lock.release()
+
     def load_chat(self, chat_id: str) -> dict:
         locked = self._interrupt_turn()
         if not locked:
@@ -1709,10 +1734,7 @@ class Gateway:
             self._turn_lock.release()
 
     @staticmethod
-    def _needs_autotitle(session: dict, messages: list[dict]) -> bool:
-        """Return True only before the first authored turn in an unnamed chat."""
-        if session.get("title") not in (None, "", "untitled", "New chat"):
-            return False
+    def _is_first_message(messages: list[dict]) -> bool:
         return not any(m.get("role") == "user" for m in messages)
 
     def _generate_chat_title(
@@ -1809,7 +1831,8 @@ class Gateway:
             asked["_display_content"] = message
         first = [{"role": "user", "content": message}]
         engine.messages.append(asked)
-        words = session["title"] = sessions.derive_title(first)
+        named = session.get("title") not in (None, "", "untitled", "New chat")
+        words = session["title"] = session["title"] if named else sessions.derive_title(first)
 
         def listed() -> None:
             save()
@@ -1817,6 +1840,9 @@ class Gateway:
             emit("chat_titled", about)
 
         listed()
+        if named:  # with "/new My title"
+            engine.messages.pop()
+            return True
         result: dict[str, str] = {}
         client, model = engine.client, engine.model
 
@@ -3751,7 +3777,7 @@ class Gateway:
         # that: a Stop left over from the last turn would end this one unseen.
         self.engine._abort_turn = False
         self._catch_up()
-        should_autotitle = self._needs_autotitle(self.session, self.engine.messages)
+        is_first = self._is_first_message(self.engine.messages)
         completed = False
         partial = _PartialReply()
 
@@ -3774,7 +3800,7 @@ class Gateway:
             with self._chat_settings_applied(
                 self.session, self.engine, self.agent.state, panels=panels
             ):
-                if should_autotitle and not self._title_before_reply(
+                if is_first and not self._title_before_reply(
                     self.engine, self.session, display_message, emit, save_step, model_message
                 ):
                     return
@@ -3903,7 +3929,7 @@ class Gateway:
             actor["session"] = newer
             engine.load_messages(newer["messages"])
         data = actor["session"]
-        should_autotitle = self._needs_autotitle(data, engine.messages)
+        is_first = self._is_first_message(engine.messages)
         engine._abort_turn = False
         self._thread_context.emit = emit
         completed = False
@@ -3919,7 +3945,7 @@ class Gateway:
             # A saved-session actor has its own engine and state, so its chat's profile and mode
             # apply here without touching the primary engine at all.
             with self._chat_settings_applied(data, engine, engine.state, panels=panels):
-                if should_autotitle and not self._title_before_reply(
+                if is_first and not self._title_before_reply(
                     engine, data, message, emit, save_step
                 ):
                     return
@@ -4686,6 +4712,8 @@ class _Handler(BaseHTTPRequestHandler):
             message = str(b.get("message") or b.get("prompt") or "").strip()
             prelocked = False
             session_id = str(b.get("id") or "")
+            if self._refuse_other_chat(b):
+                return
             if b.get("client") == "collama":
                 if session_id and session_id != gw.session.get("id"):
                     result, status = gw.validate_session_turn(session_id, b.get("project"))
@@ -4731,6 +4759,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chat/edit":
             b = self._body()
+            if self._refuse_other_chat(b):
+                return
             self._stream_chat_edit(int(b.get("index", 0)), str(b.get("message", "")).strip())
             return
         if path == "/api/chat/delete-msg":
@@ -4968,6 +4998,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/cmd":
             b = self._body()
+            if self._refuse_other_chat(b):
+                return
             self._json(
                 gw.handle_cmd(
                     str(b.get("cmd", "")),
@@ -4977,6 +5009,14 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         self._send(b"not found", "text/plain", status=404)
+
+    def _refuse_other_chat(self, body: dict) -> bool:
+        """Open the chat the window shows (see `open_shown_chat`). When that isn't possible the
+        request is answered here, and nothing is done in another chat instead."""
+        error = self._gw().open_shown_chat(str(body.get("chat") or ""), bool(body.get("empty")))
+        if error:
+            self._json({"error": error}, status=409)
+        return bool(error)
 
     def _begin_sse(self):
         """Set up SSE response headers and return an emit callback."""

@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -369,6 +371,61 @@ def test_a_chat_that_cannot_be_saved_says_so_and_can_go_on(home, monkeypatch):
 def test_half_of_an_emoji_does_not_stop_a_chat_from_being_saved(home):
     chat_id = seed("cut \ud83d", "ok")
     assert said(chat_id) == ["cut \ud83d", "ok"]
+
+
+# -- two windows ---------------------------------------------------------------------
+
+
+def post(gw: Gateway, path: str, body: dict) -> tuple[int, str]:
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{gw.port}{path}",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "X-Cagentic-Token": gw.token},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            return reply.status, reply.read().decode()
+    except urllib.error.HTTPError as reply:
+        return reply.code, reply.read().decode()
+
+
+def test_what_a_window_does_happens_in_the_chat_it_shows(home):
+    """The desktop app and the side panel in Chrome work on one open chat. A message typed in one
+    went into whatever chat the other had opened last, and Regenerate cut that one short."""
+    gw = make_gateway(home)
+    app, panel = seed("app", "1", "app again", "2"), seed("panel", "1")
+    assert gw.start()
+    try:
+        gw.load_chat(app)
+        gw.load_chat(panel)  # in the other window
+
+        assert post(gw, "/api/chat", {"message": "hi", "chat": app})[0] == 200
+        assert said(app)[-2:] == ["hi", "re: hi"] and said(panel) == ["panel", "1"]
+
+        gw.load_chat(panel)
+        assert post(gw, "/api/chat/edit", {"index": 1, "message": "app", "chat": app})[0] == 200
+        assert said(app) == ["app", "1", "app", "re: app"] and said(panel) == ["panel", "1"]
+
+        gw.load_chat(panel)
+        post(gw, "/api/cmd", {"cmd": "clear", "chat": app})
+        assert said(app) == [] and said(panel) == ["panel", "1"]
+
+        # A window with a new chat in it, which is in no file yet, after the other moved on.
+        gw.load_chat(panel)
+        fresh = {"chat": sessions.new_id(), "empty": True}
+        assert post(gw, "/api/chat", {"message": "first", **fresh})[0] == 200
+        assert said(fresh["chat"]) == ["first", "re: first"] and said(panel) == ["panel", "1"]
+
+        gw.load_chat(panel)
+        gw.delete_chat(app)
+        status, answer = post(gw, "/api/chat", {"message": "hi", "chat": app})
+        assert status == 409 and "deleted" in answer and said(panel) == ["panel", "1"]
+
+        with gw._turn_lock:  # the other window is being answered
+            status, answer = post(gw, "/api/chat", {"message": "hi", "chat": fresh["chat"]})
+        assert status == 409 and "another window" in answer
+    finally:
+        gw.stop()
 
 
 # -- looking is not changing ---------------------------------------------------------

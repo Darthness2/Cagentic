@@ -1857,8 +1857,9 @@ function withReason(summary,reason){
 }
 async function reconcileCurrent(message){
   try{
-    const b=await api('/api/bootstrap'), current=requireCurrent(b);
+    const b=await api('/api/bootstrap'); let current=requireCurrent(b);
     state.chats=b.chats||[]; state.projects=b.projects||[];
+    if(current.id!==state.currentId&&state.chats.some(c=>c.id===state.currentId)) current=requireCurrent(await api('/api/chats/load',{id:state.currentId}));
     clearViewport(); setCurrent(current); renderSessions(); setConnectionState('online');
     if(message) addNote(message,true);
     return true;
@@ -1872,7 +1873,7 @@ async function streamEdit(idx,text){
   resetLive();
   showThinking(); setBusy(true); compactOrb(true);
   try{
-    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:idx,message:text})});
+    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:idx,message:text,...shownChat()})});
     if(!response.ok||!response.body) throw new Error('Edit request failed'+(response?' ('+response.status+')':'')+'.');
     const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
     if(target){
@@ -3207,6 +3208,9 @@ function showBootState(kind){
   }
   log.appendChild(wrap);
 }
+// Which chat this window shows. Another window may have opened a different one since, and what is
+// typed here must not go into that one.
+function shownChat(){ return {chat:state.currentId,empty:!getThread().querySelector('.msg-row')}; }
 async function api(path,body){
   let r;
   try{
@@ -3357,15 +3361,22 @@ async function boot(){
 async function newChat(){
   if(!state.bootReady||state.creatingChat) return;
   state.creatingChat=true; setBootReady(true);
+  const from=_draftKey;
   try{
     // Starting over while a response is streaming first asks the engine to
     // stop, then lets the server serialize the session swap behind that turn.
     // This avoids the intermittent lock conflict users saw from a direct swap.
     if(state.busy) await abortGeneration({announce:false,refresh:false});
+    // What is typed from here on is for the new chat. A model can take seconds to stop, and by the
+    // time the new chat opened, the next question had gone into the old one or into its box.
+    switchDraft({});
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
     if(current.model){state.settings.model=current.model;setModelBadge(current.model);renderModelMenu();}
     clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
   }catch(e){
+    state.sendInNewChat=false;
+    // Still in the old chat, so its box comes back, unless something has been typed since.
+    if(input.value.trim()) _draftKey=from; else if(from&&from!=='new') switchDraft({id:from,messages:[1]});
     if(e&&e.isNetworkError){
       setConnectionState('offline'); addNote('The local gateway could not be reached. Try New chat again.',true);
     }else if(e&&e.status===409){
@@ -3375,6 +3386,7 @@ async function newChat(){
     }
   }finally{
     state.creatingChat=false; setBootReady(state.bootReady);
+    if(state.sendInNewChat){ state.sendInNewChat=false; submit(); }
   }
 }
 async function loadChat(id){
@@ -3393,8 +3405,8 @@ async function deleteChat(id){
 }
 async function refreshChats(){
   try{
-    const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
-    renderSessions(); setConversationTitle(current.title); setOrbLabel(current.title||'New Chat');
+    const b=await api('/api/bootstrap'); requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
+    renderSessions(); setConversationTitle(currentTitle());
     setConnectionState('online');
   }catch(e){ setConnectionState('offline'); }
 }
@@ -3885,7 +3897,7 @@ async function send(text,presentation={}){
     const arg2=parts.slice(2).join(' ')||'';
     setBusy(true);
     try{
-      const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2})});
+      const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2,...shownChat()})});
       const d=await r.json();
       if(!r.ok||d.error) throw new Error(d.error||('Command failed ('+r.status+').'));
       if(d.current){ if(d.current.error) throw new Error(d.current.error); setCurrent(d.current); }
@@ -3903,13 +3915,14 @@ async function send(text,presentation={}){
     clearThinking(); setBusy(false);
     return;
   }
+  const shown=shownChat();
   if(log.querySelector('.j-empty')) clearLog();
   const optimistic=addUser(text,presentation);
   resetLive();
   showThinking(); setBusy(true); compactOrb(true);
   _abortCtrl=new AbortController();
   let res;
-  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text}),signal:_abortCtrl.signal}); }
+  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal:_abortCtrl.signal}); }
   catch(e){
     if(e.name==='AbortError'){if(state.busy)finishTurn(false);return;}
     setConnectionState('offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
@@ -4164,6 +4177,7 @@ function syncHint(){
 }
 function submit(){
   if(!state.bootReady) return;
+  if(state.creatingChat){ state.sendInNewChat=true; return; }
   if(state.busy){
     if(!queueMessage()){
       // Nothing to queue (empty, or a command that can't wait): draw the eye to
