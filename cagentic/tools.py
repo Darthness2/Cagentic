@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -32,6 +33,12 @@ from . import ui
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_CHARS = 16000
+
+# For subprocess calls: the desktop app has no console, so without this Windows flashes a black
+# window on the screen every time the model looks at git or searches a folder.
+NO_WINDOW: dict[str, Any] = (
+    {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
+)
 
 
 # Ctrl-O reprints the most recent truncated tool result. Only the newest is
@@ -908,7 +915,9 @@ def t_grep(args: dict, ctx: ToolContext) -> str:
     total = 0
     MAX_SCAN = 2000
     for f in targets:
-        if not f.is_file():
+        # A link inside the workspace can point anywhere, and read_file refuses to follow one
+        # that leaves it. ripgrep doesn't follow links either.
+        if f.is_symlink() or not f.is_file():
             continue
         if ignores.is_ignored(f):
             continue
