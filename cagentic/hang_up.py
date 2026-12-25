@@ -33,6 +33,7 @@ class Call:
     def __init__(self) -> None:
         self.ended = False
         self.adapter: HTTPAdapter | None = None  # `listen()`'s, kept for its open connection
+        self._over = threading.Event()
         self._lock = threading.Lock()
         self._socket: socket.socket | None = None
 
@@ -50,6 +51,11 @@ class Call:
         with self._lock:
             self.ended = True
             _shut(self._socket)
+        self._over.set()
+
+    def wait(self, seconds: float) -> bool:
+        """Sleep, but not on after `hang_up()`. Whether that has come."""
+        return self._over.wait(seconds)
 
     def connected(self, sock: Any) -> None:
         with self._lock:

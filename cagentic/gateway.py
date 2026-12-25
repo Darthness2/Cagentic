@@ -303,6 +303,10 @@ class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
 
+class _NoReply(Exception):
+    """There won't be an answer to this message, and why, in words for the person."""
+
+
 from .engine import _PLAN_RX, _extract_plan, normalize_messages_for_api
 
 _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
@@ -650,6 +654,8 @@ class Gateway:
         self._turn_lock = threading.Lock()
         # The call each engine's turn is on, by id(engine), so that Stop can hang up on it.
         self._calls: dict[int, hang_up.Call] = {}
+        # The open chat's turn is waiting for its model to be loaded, so nothing is asked yet.
+        self._waiting = False
         # Held while a scheduled routine runs; separate from the turn lock so a
         # routine never makes chat answer "still working" (see
         # _run_proactive_routine), but still visible to is_busy.
@@ -2419,7 +2425,7 @@ class Gateway:
     def _make_room(self, engine: str) -> None:
         """Before a load by *engine*: free what the other one holds, as Ollama does among its own
         models. Never while something is being answered, by whichever model."""
-        if self._answering():
+        if self._answering() and not self._waiting:
             return
         try:
             (self.model_memory if engine == "magnitude" else self.big_memory).unload_all()
@@ -3306,7 +3312,7 @@ class Gateway:
         save_error = self._persist_command_config()
         if save_error:
             return {"error": save_error, "model": self._model_spec}
-        if self._active_emit is not None:
+        if self._active_emit is not None and not self._waiting:
             # The reply on screen is still the other model's, so the page can say from when on.
             return {"model": self._model_spec, "after_reply": True}
         return {"model": self._model_spec}
@@ -3778,6 +3784,92 @@ class Gateway:
             if wrote_it:
                 self._hand_over_memory(wrote_it)
 
+    def _in_memory(self, spec: str) -> tuple[dict | None, bool]:
+        """What the model menu says about a local model, and whether its engine tells at all."""
+        big = local_models.is_big(spec)
+        status = {} if big else self.model_memory.status()
+        rows = self.big_memory.rows() if big else status["models"]
+        key = self._model_id(spec)
+        row = next((r for r in rows if self._model_id(r["name"]) == key), None)
+        return row, big or status["ollama"] != "slow"
+
+    def _bring_in_model(self, engine, emit, call: hang_up.Call) -> None:
+        """Have this turn's local model in memory before anything is asked of it.
+
+        Asked while it isn't, its engine loads it first and says nothing until that is done:
+        minutes for a model bigger than the graphics card. Until Dec 2026 the page said "Thinking"
+        all that time, and a model that can't be loaded was tried twice, for the chat's name and
+        for the reply. So it is loaded the way the Load button does it: once, where the model menu
+        shows it and can cancel it, and with the reason when it fails. The page is told with
+        `model` events. Raises _NoReply when no answer will come.
+        """
+        spec = waiting = began = ""
+        told: dict = {}
+
+        def tell(state: str, waits_for: str = "", size: int = 0) -> None:
+            nonlocal told
+            name = model_display_name(spec)[0]
+            now = {"state": state, "waits_for": waits_for, "model": spec, "name": name}
+            now["size"] = size or (told.get("size", 0) if told.get("model") == spec else 0)
+            if now != told:
+                told = now
+                emit("model", dict(now))
+
+        while not call.ended:
+            if engine is self.engine:
+                # Somebody tired of waiting picks another model, and wants the answer from that.
+                self._use_chosen_model()
+            chosen = engine.state.active_model_spec or engine.model
+            if chosen != spec:
+                if began:
+                    self._stop_loading(began)
+                spec, waiting, began = chosen, "", ""
+                if not self._runs_here(engine):
+                    break
+            row, known = self._in_memory(spec)
+            state = row["state"] if row else ""
+            if state == "loaded" and (waiting or not row.get("reload")):
+                break
+            if not row and not known:
+                break  # a server that doesn't say what is loaded: just ask the model
+            if waiting and state == "error":
+                raise _NoReply(row["error"])
+            if waiting and not row:
+                name = model_display_name(spec)[0]
+                raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
+            if state == "loading":
+                waiting = spec
+                tell("loading", row.get("waits_for") or "", row.get("file_size") or 0)
+            elif not waiting:
+                waiting = began = spec
+                self._memory_of(spec).load(_parse_model(spec)[1])
+                continue
+            call.wait(1.0 if local_models.is_big(spec) else 0.25)
+        if call.ended:
+            if began:
+                self._stop_loading(began)
+        elif told:
+            tell("ready")
+
+    @staticmethod
+    def _runs_here(engine) -> bool:
+        """Is this engine's model one that has to be in this computer's (or its server's) memory?"""
+        from .magnitude_client import MagnitudeClient
+        from .ollama_client import OllamaClient
+
+        if isinstance(engine.client, OllamaClient):
+            return not re.search(r"[:-]cloud$", engine.model)
+        return isinstance(engine.client, MagnitudeClient)
+
+    def _memory_of(self, spec: str) -> Any:
+        return self.big_memory if local_models.is_big(spec) else self.model_memory
+
+    def _stop_loading(self, spec: str) -> None:
+        try:
+            self._memory_of(spec).unload(_parse_model(spec)[1])
+        except Exception:
+            _log.warning("could not stop loading %s", spec, exc_info=True)
+
     def _answer(
         self, engine, session: dict, message: str, shown: str, emit, panels: bool | None = None
     ) -> None:
@@ -3794,6 +3886,13 @@ class Gateway:
                     # Refresh the user's live goals/calendar context before every turn.
                     self._rebuild_suffix()
                 nameless = self._needs_autotitle(session, engine.messages)
+                self._waiting = engine is self.engine
+                try:
+                    self._bring_in_model(engine, emit, call)
+                finally:
+                    self._waiting = False
+                if call.ended:
+                    return
                 # Inside the turn lock, so the chat's own profile and approval mode apply to this
                 # turn and are put back before anything else uses the shared engine.
                 with self._chat_settings_applied(session, engine, engine.state, panels=panels):
@@ -3818,6 +3917,8 @@ class Gateway:
                     taken = True
             except _ClientGone:
                 raise
+            except _NoReply as e:
+                emit("error", {"text": str(e)})
             except Exception as e:
                 # The emit callback may discard this (a headless caller, a dead SSE
                 # client, a test stub), so log the traceback too. Flattening every

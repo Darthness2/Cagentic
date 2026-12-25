@@ -14,6 +14,7 @@ CAGENTIC_E2E_CHROMIUM to use a browser binary that's already on the machine.
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -345,6 +346,34 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
     assert "520" in pg.inner_text(".mb-dl-raw code")
     if os.environ.get("CAGENTIC_E2E_SHOT"):
         pg.screenshot(path=os.environ["CAGENTIC_E2E_SHOT"])
+    assert errors == []
+
+
+def test_the_page_says_what_a_message_waits_for(app, page, monkeypatch) -> None:
+    """A 36 GB model takes minutes to load, and the page called that "Thinking 185s"."""
+    gw, _ = app
+    pg, errors = page
+    steps = {name: threading.Event() for name in ("engine", "loading", "loaded")}
+    model = {"model": "qwen3:8b", "name": "qwen3:8b", "size": 5_200_000_000}
+
+    def bring_in(_engine, emit, _call) -> None:
+        emit("model", {"state": "loading", "waits_for": "engine", **model, "size": 0})
+        steps["engine"].wait(10)
+        emit("model", {"state": "loading", "waits_for": "", **model})
+        steps["loading"].wait(10)
+        emit("model", {"state": "ready", "waits_for": "", **model})
+        steps["loaded"].wait(10)
+
+    monkeypatch.setattr(gw, "_bring_in_model", bring_in)
+    send(pg, "hi there")
+    label = pg.locator(".thinking-label")
+    sync_api.expect(label).to_have_text("Starting Ollama")
+    steps["engine"].set()
+    sync_api.expect(label).to_have_text("Loading qwen3:8b into memory (5.2 GB)")
+    steps["loading"].set()
+    sync_api.expect(label).not_to_contain_text("Loading")
+    steps["loaded"].set()
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=10000)
     assert errors == []
 
 

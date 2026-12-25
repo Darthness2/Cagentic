@@ -311,6 +311,7 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
 
     monkeypatch.setattr(gw.engine.client, "short_answer", fake_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: None)  # there is no Ollama here
 
     events = []
 
@@ -357,6 +358,7 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     old_id = gw.session["id"]
     monkeypatch.setattr(gw.engine.client, "short_answer", slow_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: None)  # there is no Ollama here
     turn = threading.Thread(target=gw.run_turn, args=("First message", lambda *_args: None))
     turn.start()
     assert title_started.wait(1)

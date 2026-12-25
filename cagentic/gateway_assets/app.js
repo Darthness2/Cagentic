@@ -2400,7 +2400,7 @@ function settleLiveBody(discard=false){
 // model only once it is in memory, so "not listed yet" is loading and "listed, but silent" is
 // reading. Each label is something that is really going on (see `showThinking`'s old verbs:
 // "hello" was answered with "Reviewing…").
-const wait={phase:'',spec:'',since:0,timer:0,again:false};
+const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0};
 const LOAD_TIMES_KEY='cagentic_load_times';
 function loadTimes(){ try{ return JSON.parse(localStorage.getItem(LOAD_TIMES_KEY))||{}; }catch(e){ return {}; } }
 function noteLoadTime(spec,seconds){
@@ -2411,7 +2411,10 @@ function noteLoadTime(spec,seconds){
 }
 function usualLoadTime(spec){ return loadTimes()[mbKey(String(spec||'').replace(/^ollama:/,''))]||0; }
 function waitLabel(){
-  if(wait.phase==='loading') return 'Loading '+modelParts(wait.spec).title+' into memory';
+  if(wait.phase==='loading') return wait.waitsFor==='engine'?'Starting '+(isBig(wait.spec)?'Magnitude':'Ollama')
+    :wait.waitsFor==='room'?'Making room in memory'
+    :wait.waitsFor==='load'?'Waiting for another model to finish loading'
+    :'Loading '+modelParts(wait.spec).title+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
   if(wait.phase==='reading') return wait.again?'Reading the result':'Reading your message';
   return 'Thinking';
 }
@@ -2438,10 +2441,17 @@ function setWaitPhase(phase,since){
 }
 // What the last look at the engines says about the model being waited for.
 function syncWait(){
-  if(!wait.phase||wait.phase==='thinking') return;
+  if(!wait.phase||wait.phase==='thinking'||wait.told) return;
   const row=memRow(wait.spec);
   if(row&&row.state==='loaded') setWaitPhase('reading');
   else if(memCan(wait.spec)&&mem.known) setWaitPhase('loading',memSince(wait.spec));
+}
+// The gateway loads the model before it asks it anything, and says so. That is worth more than
+// what the last look at the engines says: it knows of a load that waits for something else.
+function waitForModel(d){
+  if(!live.thinking) return;
+  wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0;
+  setWaitPhase(d.state==='ready'?'reading':'loading'); paintWait();
 }
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
@@ -2457,7 +2467,7 @@ function showThinking(again){
   getThread().appendChild(t); scrollDown(); live.thinking=t;
   if(!live.turnStart) live.turnStart=Date.now();
   const spec=state.settings.model, row=memRow(spec);
-  wait.spec=spec; wait.again=!!again; wait.phase='';
+  wait.spec=spec; wait.again=!!again; wait.phase=''; wait.told=false; wait.waitsFor=''; wait.size=0;
   const local=spec&&!isCloudModel(spec)&&(!mem.known||memCan(spec));
   setWaitPhase(!local?'thinking':row&&row.state==='loaded'?'reading':'loading',local?memSince(spec):0);
   clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
@@ -2495,6 +2505,7 @@ function placeStats(reply,stats){
 }
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
+  if(k==='model'){ waitForModel(d); return; }
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
   if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
