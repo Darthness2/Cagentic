@@ -30,6 +30,7 @@ gateway, routines and the extension keep running; quitting stops the gateway wit
 from __future__ import annotations
 
 import atexit
+import errno
 import ipaddress
 import json
 import logging
@@ -428,42 +429,89 @@ def _hold_running_mutex() -> None:
 
 
 class SingleInstance:
-    """One window per user. A second launch asks the first to come forward, then exits.
+    """One Cagentic per person. A second launch asks the first to come forward, then ends.
 
-    The running instance listens on an ephemeral loopback port and writes that port, with a
-    random key, to a file only this user can read. A fixed port would collide with whatever
-    else picked the same number; the key means nothing else on the machine can poke the window.
+    The running one listens on an ephemeral loopback port and writes that port, with a random key,
+    to a file only this user can read. A fixed port would collide with whatever else picked the
+    same number; the key means nothing else on the machine can poke the window.
+
+    It also holds a lock, which the system takes back when the process ends, however it ends. Of
+    two launches in the same moment only one gets it, where both used to find nobody and stay.
+    And a launch that comes while the last Cagentic is still quitting waits for it: that one stops
+    its downloads, frees its models, ends its Magnitude and writes the chat down, and a new one
+    beside it had its model taken away and its usual port in use.
     """
 
-    def __init__(self, on_show: Callable[[], None]) -> None:
+    def __init__(self, on_show: Callable[[], None], ending: Callable[[], str] = lambda: "") -> None:
         self._on_show = on_show
+        self._ending = ending  # why this one doesn't come forward any more, or ""
         self._path = _desktop_dir() / "instance.json"
         self._server: socket.socket | None = None
         self._key = secrets.token_hex(16)
+        self._lock_file: Any = None
 
-    def signal_existing_quietly(self) -> bool:
-        """True if another instance is running, without asking it to show its window."""
-        return self._send("ping")
+    def stays(self, quietly: bool = False) -> bool:
+        """Whether this launch is the one that goes on; else the running one has been told.
 
-    def signal_existing(self) -> bool:
-        """True if another instance answered and was asked to show itself."""
-        return self._send("show")
+        *quietly* is for a launch at sign-in, which nobody asked to see a window of.
+        """
+        deadline = time.monotonic() + 5
+        while True:
+            answer = self._ask("ping" if quietly else "show")
+            if answer in ("ok", "updating"):  # an update opens the new version by itself
+                return False
+            if answer == "quitting" or self._lock() or time.monotonic() > deadline:
+                self._claim()
+                return True
+            # Somebody has the lock and doesn't answer: it was launched in the same moment.
+            time.sleep(0.05)
 
-    def _send(self, verb: str) -> bool:
+    def alone(self) -> bool:
+        """Whether no other Cagentic is left, not even one that is quitting."""
+        return self._lock()
+
+    def _ask(self, verb: str) -> str:
+        """What a running Cagentic says: "ok", "quitting", "updating"; "" when there is none."""
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
             port, key = int(data["port"]), str(data["key"])
         except (OSError, ValueError, KeyError, TypeError):
-            return False
+            return ""
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1.0) as conn:
                 conn.sendall(f"{key} {verb}\n".encode())
                 conn.settimeout(2.0)
-                return conn.recv(16).strip() == b"ok"
-        except OSError:
-            return False  # stale file from a crash: this launch takes over
+                return conn.recv(16).decode("ascii", "replace").strip()
+        except (OSError, OverflowError):
+            return ""  # stale file from a crash: this launch takes over
 
-    def claim(self) -> None:
+    def _lock(self) -> bool:
+        """Get the lock, or see that it is ours already. True as well where nothing can be locked."""
+        if self._lock_file is not None:
+            return True
+        try:
+            file = open(self._path.with_suffix(".lock"), "a+b")  # noqa: SIM115 - held until the end
+        except OSError:
+            return True
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+                file.close()
+                return False
+            _log.debug("no lock for the running instance", exc_info=True)
+        self._lock_file = file
+        return True
+
+    def _claim(self) -> None:
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.bind(("127.0.0.1", 0))
         server.listen(4)
@@ -488,11 +536,14 @@ class SingleInstance:
                 try:
                     conn.settimeout(2.0)
                     line = conn.recv(128).decode("utf-8", "replace").strip()
-                    if line == f"{self._key} ping":
-                        conn.sendall(b"ok\n")
-                    elif line == f"{self._key} show":
-                        conn.sendall(b"ok\n")
-                        self._on_show()
+                    if line not in (f"{self._key} ping", f"{self._key} show"):
+                        continue
+                    ending = self._ending()
+                    conn.sendall(f"{ending or 'ok'}\n".encode())
+                    if line.endswith("show") and not ending:
+                        # On a thread of its own: a window that is only just coming up holds it for
+                        # seconds, and the next launch would take that silence for nobody.
+                        threading.Thread(target=self._on_show, daemon=True).start()
                 except OSError:
                     pass
 
@@ -507,8 +558,11 @@ class SingleInstance:
             data = json.loads(self._path.read_text(encoding="utf-8"))
             if data.get("key") == self._key:
                 self._path.unlink()
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             pass
+        if self._lock_file is not None:
+            self._lock_file.close()
+            self._lock_file = None
 
 
 # ------------------------------------------------------------------------------ logging -----
@@ -676,7 +730,9 @@ class DesktopApp:
         self._runtime_code: int | None = None
         self._geometry: dict[str, int] = {}
         self.tray: desktop_background.Tray | None = None
+        self.instance: SingleInstance | None = None
         self._quitting = False
+        self._updating = False  # quitting so that an update can replace the app
         self._asking = threading.Lock()  # held while "Quit anyway?" is open
         self._answered = threading.Event()
         self._agreed = False
@@ -847,6 +903,7 @@ class DesktopApp:
 
     def _restart_for_update(self) -> None:
         """The installer is running: quit for real so it can replace the files, then it reopens us."""
+        self._updating = True
         self._quit_now()
 
     def _restart_cuts_off(self) -> str:
@@ -1004,6 +1061,12 @@ class DesktopApp:
             self.tray.stop()
         self._end()
 
+    def ending(self) -> str:
+        """What another launch is told: "" while this Cagentic is here to come forward."""
+        if self._updating:
+            return "updating"
+        return "quitting" if self._stop.is_set() else ""
+
     def _end(self) -> None:
         """Tell everything that is running or waiting to come to an end."""
         self._stop.set()
@@ -1037,6 +1100,7 @@ class DesktopApp:
             # tray then failed to start there was no way to reach the app at all short of
             # launching it a second time, so it shows itself instead.
             self.bring_forward()
+        self._let_the_last_one_finish()
         while not self._stop.is_set():
             try:
                 model = self._prepare()
@@ -1049,6 +1113,14 @@ class DesktopApp:
                 return  # it ran, and has come to its end; or the app is quitting
             self._retry.wait()
             self._retry.clear()
+
+    def _let_the_last_one_finish(self) -> None:
+        if self.instance is None or self.instance.alone():
+            return
+        self.status("Waiting for Cagentic to finish closing…")
+        deadline = time.monotonic() + SHUTDOWN_GRACE + 3
+        while not (self.instance.alone() or self._stop.is_set() or time.monotonic() > deadline):
+            self._stop.wait(0.1)
 
     def _prepare(self) -> str | None:
         """The model to open with: the chosen one, else one that is installed, else "".
@@ -1376,6 +1448,8 @@ def _leave(app: DesktopApp) -> None:
     for thread in others:
         thread.join(max(0.0, deadline - time.monotonic()))
     stuck = [thread.name for thread in others if thread.is_alive()]
+    if app.instance is not None:
+        app.instance.release()  # not before: a launch that comes meanwhile waits for all of this
     if stuck:
         _log.info("ending the process; still waiting: %s", ", ".join(stuck))
         atexit._run_exitfuncs()
@@ -1412,13 +1486,10 @@ def main(argv: list[str] | None = None) -> int:
 
     app = DesktopApp(log_path)
     app._window_hidden = background and desktop_background.tray_supported()
-    instance = SingleInstance(on_show=app.bring_forward)
-    if background and instance.signal_existing_quietly():
-        return 0  # a sign-in launch while Cagentic is already running: nothing to do
-    if instance.signal_existing():
-        _log.info("another window is already open; brought it forward")
+    app.instance = instance = SingleInstance(on_show=app.bring_forward, ending=app.ending)
+    if not instance.stays(quietly=background):
+        _log.info("Cagentic is already running; this launch ends")
         return 0
-    instance.claim()
     _hold_running_mutex()
     # After the single-instance check, so only the copy that actually runs rewrites it.
     desktop_background.repair_autostart()
@@ -1515,9 +1586,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         app.on_closed()
-        instance.release()
-
-    _leave(app)
+        _leave(app)
     return 0
 
 

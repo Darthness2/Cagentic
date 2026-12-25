@@ -586,15 +586,94 @@ def test_the_page_api_exposes_nothing_but_its_methods(tmp_path):
 def test_a_second_launch_brings_the_first_window_forward():
     shown = threading.Event()
     first = desktop.SingleInstance(on_show=shown.set)
-    assert not first.signal_existing()
-    first.claim()
+    assert first.stays()
     try:
         second = desktop.SingleInstance(on_show=lambda: None)
-        assert second.signal_existing()
+        assert not second.stays()
         assert shown.wait(2)
     finally:
         first.release()
-    assert not desktop.SingleInstance(on_show=lambda: None).signal_existing()
+    third = desktop.SingleInstance(on_show=lambda: None)
+    assert third.stays()
+    third.release()
+
+
+def test_of_two_launches_in_the_same_moment_one_stays():
+    """Both found nobody and stayed: two windows, two tray icons, two gateways."""
+    launches = [desktop.SingleInstance(on_show=lambda: None) for _ in range(8)]
+    stayed = []
+    line = threading.Barrier(len(launches))
+
+    def launch(instance):
+        line.wait(5)
+        if instance.stays():
+            stayed.append(instance)
+
+    threads = [threading.Thread(target=launch, args=(one,)) for one in launches]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    try:
+        assert len(stayed) == 1
+    finally:
+        for instance in launches:
+            instance.release()
+
+
+def test_a_window_that_is_slow_to_come_up_does_not_look_like_nobody():
+    """The one that was asked to come forward did so before it listened again. A third launch got
+    no answer for two seconds, took it for a crashed one and opened a second Cagentic."""
+    up = threading.Event()
+    first = desktop.SingleInstance(on_show=lambda: up.wait(10))
+    assert first.stays()
+    try:
+        for _ in range(3):  # somebody clicks until something happens
+            assert not desktop.SingleInstance(on_show=lambda: None).stays()
+    finally:
+        up.set()
+        first.release()
+
+
+def test_a_launch_while_the_last_cagentic_still_quits_waits_for_it(tmp_path, monkeypatch):
+    """It got a window that was going away to come forward, and nothing opened. Half a second
+    later it opened beside the quitting one, which stopped the Magnitude it had found, freed the
+    model it had just loaded and still had its port."""
+    old, _ = make_app(tmp_path)
+    old.instance = desktop.SingleInstance(old.bring_forward, old.ending)
+    assert old.instance.stays()
+    old.on_closed()
+
+    new, window = make_app(tmp_path)
+    new.instance = desktop.SingleInstance(new.bring_forward, new.ending)
+    started = threading.Event()
+    monkeypatch.setattr(new, "_prepare", lambda: started.set() or new._stop.set())
+    boot = threading.Thread(target=new.boot)
+    try:
+        assert new.instance.stays(), "the one that is there is going away"
+        boot.start()
+        assert not started.wait(0.5)
+        assert "closing" in window.scripts[-1], "it says what it waits for"
+        old.instance.release()  # its process has come to its end
+        assert started.wait(10)
+        assert desktop.SingleInstance(on_show=lambda: None)._ask("ping"), "the new one is there"
+    finally:
+        old.instance.release()
+        new._stop.set()
+        boot.join(10)
+        new.instance.release()
+
+
+def test_a_launch_while_an_update_goes_in_leaves_it_alone(tmp_path):
+    """The installer waits until no Cagentic runs, and opens the new one itself."""
+    app, _ = make_app(tmp_path)
+    app.instance = desktop.SingleInstance(app.bring_forward, app.ending)
+    assert app.instance.stays()
+    app._restart_for_update()
+    try:
+        assert not desktop.SingleInstance(on_show=lambda: None).stays()
+    finally:
+        app.instance.release()
 
 
 def test_window_preferences_round_trip():
@@ -952,9 +1031,9 @@ def test_a_hidden_launch_whose_tray_failed_shows_the_window(tmp_path, monkeypatc
 def test_a_sign_in_launch_does_not_pop_an_open_window():
     shown = threading.Event()
     first = desktop.SingleInstance(on_show=shown.set)
-    first.claim()
+    assert first.stays(quietly=True)
     try:
-        assert desktop.SingleInstance(on_show=lambda: None).signal_existing_quietly()
+        assert not desktop.SingleInstance(on_show=lambda: None).stays(quietly=True)
         assert not shown.wait(0.3)
     finally:
         first.release()
@@ -1123,8 +1202,13 @@ def test_the_process_ends_although_pywebview_still_waits_for_a_closed_page(tmp_p
         "import atexit, pathlib, threading\n"
         "from cagentic import desktop\n"
         f"app = desktop.DesktopApp(pathlib.Path({str(tmp_path)!r}) / 'desktop.log')\n"
+        "app.instance = desktop.SingleInstance(app.bring_forward, app.ending)\n"
+        "app.instance.stays(), app.on_closed()\n"
         "atexit.register(print, 'cleaned up', flush=True)\n"
-        "app._runtime = threading.Thread(target=print, args=('model freed',), kwargs={'flush': True})\n"
+        "def free():\n"
+        "    other = desktop.SingleInstance(on_show=lambda: None)\n"
+        "    print('model freed', other._ask('show'), other.alone(), flush=True)\n"
+        "app._runtime = threading.Thread(target=free)\n"
         "app._runtime.start()\n"
         "threading.Thread(target=threading.Event().wait, name='generate_js_object').start()\n"
         "desktop._leave(app)\n",
@@ -1134,7 +1218,10 @@ def test_the_process_ends_although_pywebview_still_waits_for_a_closed_page(tmp_p
         [sys.executable, str(script)], capture_output=True, text=True, timeout=30, cwd=ROOT
     )
     assert done.returncode == 0, done.stderr
-    assert done.stdout.split("\n")[:2] == ["model freed", "cleaned up"]
+    assert done.stdout.split("\n")[:2] == ["model freed quitting False", "cleaned up"]
+    after = desktop.SingleInstance(on_show=lambda: None)
+    assert after._ask("show") == "" and after.alone(), "nothing is left that the next one waits for"
+    after.release()
 
 
 def test_the_start_does_not_wait_for_a_page_that_never_loads(tmp_path):
