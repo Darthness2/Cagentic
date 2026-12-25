@@ -1255,6 +1255,7 @@ class _Run:
         self.failures = 0  # in a row, without anything new arriving
         self.damaged: Counter[str] = Counter()  # by file, how often it arrived damaged
         self.next_try = 0.0
+        self.away_since = 0.0  # when Ollama stopped answering
         self.woke_ollama = False
         # Whether the model was installed before this download; None if Ollama can't say.
         self.had: bool | None = None
@@ -1335,6 +1336,11 @@ class PullManager:
     # Seconds before each new try. The last one repeats for as long as it takes; what may not
     # pass at all gets this many tries. A try costs one small request.
     RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 15.0, 15.0)
+    # Whether Ollama is back is asked more often: it is on this computer, and the row says that it
+    # isn't running to somebody who may just have opened it.
+    SOON = 3.0
+    # Seconds one that was here a moment ago gets to come back by itself. It restarts to update.
+    COMES_BACK = 25.0
     # Waits between tries at deleting files Ollama (or antivirus) still has open.
     CLEANUP_DELAYS: tuple[float, ...] = (1.0, 3.0, 10.0, 30.0, 60.0)
     # A registry that takes this long to name a model's files isn't going to. Ollama asks it
@@ -1660,9 +1666,11 @@ class PullManager:
             if not self._goes_on(run, problem):
                 return "error", problem, raw[:600]
             self._update(run, attempt=attempt + 1, detail=raw[:600])
+            run.away_since = (run.away_since or time.monotonic()) if away else 0.0
             if away and self._wake_ollama(run):
                 continue
             pause = self._delays[min(run.failures, len(self._delays)) - 1] if self._delays else 1.0
+            pause = min(pause, self.SOON) if away else pause
             run.problem, run.next_try, run.at = problem, time.monotonic() + pause, WAITING
             run.nudge.wait(pause)
             run.nudge.clear()
@@ -1682,13 +1690,12 @@ class PullManager:
     def _wake_ollama(self, run: _Run) -> bool:
         """Start an Ollama that doesn't answer; whether it does now.
 
-        One that was here a moment ago is given the first waits to come back by itself: it
-        restarts to update, and an old one started into that gets in the update's way. Once
-        only, because somebody may have closed it on purpose.
+        Not at once when it was here a moment ago: an old one started into its own update gets in
+        the way of that. And once only, because somebody may have closed it on purpose.
         """
         if self._ensure_ollama is None or run.woke_ollama:
             return False
-        if run.had is not None and run.failures < len(self._delays) - 1:
+        if run.had is not None and time.monotonic() - run.away_since < self.COMES_BACK:
             return False
         run.woke_ollama = True
         self._busy(run, "Starting Ollama…")

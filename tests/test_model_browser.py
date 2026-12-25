@@ -1179,20 +1179,40 @@ def test_an_ollama_that_stopped_is_started_again():
 
 def test_an_ollama_that_goes_away_mid_download_gets_the_time_to_come_back_by_itself(monkeypatch):
     # It restarts for its own update, and the old one started into that is in the update's way.
+    # That took it longer than the seven seconds it got at first.
     from cagentic.ollama_client import OllamaUnreachableError
 
     gone = OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434")
     monkeypatch.setattr(model_hub.PullManager, "_was_installed", lambda *_a: False)
+    monkeypatch.setattr(model_hub.PullManager, "COMES_BACK", 0.3)
+    monkeypatch.setattr(model_hub.PullManager, "SOON", 0.02)
     started = []
-    script = _Script([_some(40)], gone, [_some(40)], gone, gone, gone, gone, gone)
+    script = _Script([_some(40), gone], *[gone] * 200)
+    began = time.monotonic()
     manager = model_hub.PullManager(
         script,
-        retry_delays=(0, 0, 0, 0),
-        ensure_ollama=lambda: started.append(script.connections) and False,
+        retry_delays=(60.0,),
+        ensure_ollama=lambda: started.append(time.monotonic()) and False,
     )
     manager.start("llama3.2")
+    _until(lambda: started)
+    assert started[0] - began >= 0.3
+    _until(lambda: script.connections > 40)
+    assert len(started) == 1  # not again and again: somebody may have closed it on purpose
+    manager.cancel("llama3.2")
+
+
+def test_an_ollama_that_is_back_is_noticed_at_once(monkeypatch):
+    # "Ollama isn't running. If it doesn't start by itself, open it." It was opened, and the row
+    # went on saying so until the next try, up to 15 seconds later.
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    monkeypatch.setattr(model_hub.PullManager, "SOON", 0.02)
+    gone = OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434")
+    script = _Script(*[gone] * 5, [{"status": "success"}])
+    manager = model_hub.PullManager(script, retry_delays=(60.0,))
+    manager.start("llama3.2")
     _wait(manager, "llama3.2", "done")
-    assert len(started) == 1  # not after the first, and not again and again
 
 
 def test_cancel_is_immediate_and_a_new_start_is_not_overwritten_by_the_old_worker():
