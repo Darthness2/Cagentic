@@ -50,6 +50,13 @@ def models_asked_for() -> list[tuple[str, str]]:
     return list(_LAST_ASKED)
 
 
+def used_briefly(host: str) -> list[str]:
+    """The models used under "Unload right away" since this was last asked."""
+    used = [(where, model) for where, model in list(_BRIEFLY_USED) if where == host]
+    _BRIEFLY_USED.difference_update(used)
+    return [model for _, model in used]
+
+
 def known_facts(host: str, model: str) -> dict[str, Any]:
     """`OllamaClient.facts` as far as they are known already, for a caller that can't wait."""
     return _FACTS.get((host, model_key(model))) or {"can": None, "context": 0}
@@ -609,15 +616,9 @@ class OllamaClient:
         client._alone = True
         return client
 
-    def used_briefly(self) -> list[str]:
-        """The models used under "Unload right away" since this was last asked."""
-        used = [(host, model) for host, model in list(_BRIEFLY_USED) if host == self.host]
-        _BRIEFLY_USED.difference_update(used)
-        return [model for _, model in used]
-
     def reply_over(self) -> None:
         """Call this after every reply: with "Unload right away", now is when that is."""
-        for model in self.used_briefly():
+        for model in used_briefly(self.host):
             self.unload(model)
 
     def loads_again(self, m: dict) -> bool:

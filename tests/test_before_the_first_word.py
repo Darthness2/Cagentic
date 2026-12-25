@@ -39,6 +39,9 @@ class FakeOllama:
         self.can_load.set()
         self.can_answer = threading.Event()  # cleared: the prompt is being read, no word yet
         self.can_answer.set()
+        self.can_learn = threading.Event()  # cleared: the same for the pass after a reply
+        self.can_learn.set()
+        self.loads: list[str] = []
         self.load_error = ""
         self.tells_loaded = True  # /api/ps is answered
         self.asked: list[tuple[str, dict]] = []
@@ -78,6 +81,7 @@ class FakeOllama:
                     self.answer({"error": fake.load_error}, 500)
                     return False
                 fake.loaded = {model: window}
+                fake.loads.append(model)
                 return True
 
             def do_GET(self) -> None:  # noqa: N802
@@ -85,7 +89,13 @@ class FakeOllama:
                     return self.answer({"error": "404 page not found"}, 404)
                 if self.path == "/api/ps":
                     rows = [
-                        {"name": n, "size": 10, "size_vram": 10, "context_length": c}
+                        {
+                            "name": n,
+                            "size": 10,
+                            "size_vram": 10,
+                            "context_length": c,
+                            "expires_at": "2100-01-01T00:00:00Z",
+                        }
                         for n, c in fake.loaded.items()
                     ]
                     return self.answer({"models": rows})
@@ -135,8 +145,13 @@ class FakeOllama:
                 for ability, wanted in asked_for.items():
                     if wanted and ability not in known["capabilities"]:
                         return self.answer({"error": f"{model} does not support {ability}"}, 400)
-                if not self.load(model, body) or not self.wait(fake.can_answer):
+                learning = "You maintain the long-term memory" in str(body["messages"][0])
+                if not self.load(model, body) or not self.wait(
+                    fake.can_learn if learning else fake.can_answer
+                ):
                     return None
+                if body.get("keep_alive") == 0:
+                    fake.loaded.pop(model, None)
                 if not body.get("stream"):
                     message = {"role": "assistant", "content": "A short name"}
                     return self.answer({"message": message, "done": True})
@@ -165,6 +180,7 @@ class FakeOllama:
     def close(self) -> None:
         self.can_load.set()
         self.can_answer.set()
+        self.can_learn.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -173,7 +189,9 @@ class FakeOllama:
         return [
             body
             for path, body in self.asked
-            if path == "/api/chat" and "short title" not in str(body["messages"][-1])
+            if path == "/api/chat"
+            and "short title" not in str(body["messages"][-1])
+            and "You maintain the long-term memory" not in str(body["messages"][0])
         ]
 
 
@@ -366,7 +384,7 @@ def test_a_failed_load_is_told_once_and_tried_once(gw, ollama) -> None:
 def test_stop_cancels_the_load_its_message_began(gw, ollama) -> None:
     ollama.can_load.clear()
     turn = Turn(gw)
-    _until(lambda: turn.events)
+    _until(lambda: ollama.asked)
     gw.abort_generation()
     assert turn.ends_within(2)
     _until(lambda: ollama.hung_up == ["/api/generate"])
@@ -505,6 +523,66 @@ def test_an_attachment_is_in_the_name_without_its_path(gw, ollama) -> None:
     assert Turn(gw, asked).ends_within(5)
     [ask] = [b for _, b in ollama.asked if "short title" in str(b.get("messages"))]
     assert "What is cat.png and dog.png?" in ask["messages"][-1]["content"]
+
+
+# -- what the model learns from a chat ---------------------------------------------------------
+
+
+@pytest.fixture
+def learning(gw, ollama):
+    """A chat whose next message is followed by a pass that finds nothing to say for now."""
+    gw.engine.learning = True
+    assert Turn(gw, "I have a dog").ends_within(5)
+    gw.engine.learner.turns = 9
+    asked = len(ollama.asked)
+    ollama.can_learn.clear()
+    assert Turn(gw, "She is called Rex").ends_within(5)
+    _until(
+        lambda: any("You maintain the long-term memory" in str(b) for _, b in ollama.asked[asked:])
+    )
+    assert gw.engine.learner.busy()
+
+
+def test_a_message_does_not_wait_for_what_the_model_learns_from_the_last(
+    gw, ollama, learning
+) -> None:
+    # A local model answers one at a time, and this one was busy thinking about the last answer.
+    following = Turn(gw, "And how old is she?")
+    assert following.ends_within(5)
+    assert following.text("delta") == "Hello there."
+    assert "/api/chat" in ollama.hung_up
+    [passed] = [b for _, b in ollama.asked if "You maintain the long-term memory" in str(b)]
+    assert passed["think"] is False  # it only has to fill in a form
+
+
+@pytest.mark.parametrize(
+    "need",
+    [
+        lambda gw: gw.unload_model("big"),
+        lambda gw: gw.load_model("small"),
+        lambda gw: gw.delete_local_model("big"),
+    ],
+    ids=["unload", "load another", "delete"],
+)
+def test_memory_does_not_wait_for_it_either(gw, ollama, learning, need) -> None:
+    began = time.monotonic()
+    need(gw)
+    _until(lambda: "/api/chat" in ollama.hung_up and "big" not in ollama.loaded)
+    assert time.monotonic() - began < 2
+
+
+def test_unload_right_away_waits_for_it_and_does_not_load_twice(gw, ollama) -> None:
+    gw.update_settings({"tuning": {"keep_alive": 0}})
+    gw.engine.learning = True
+    gw.engine.learner.turns = 9
+    ollama.can_learn.clear()
+    assert Turn(gw).ends_within(5)
+    _until(lambda: any("You maintain the long-term memory" in str(b) for _, b in ollama.asked))
+    time.sleep(0.4)
+    assert ollama.loaded  # it reads the chat, and would have been loaded again for that
+    ollama.can_learn.set()
+    _until(lambda: not ollama.loaded)
+    assert ollama.loads == ["big"]
 
 
 # -- a model that can't do everything ---------------------------------------------------------

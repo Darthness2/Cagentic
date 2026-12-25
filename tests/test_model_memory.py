@@ -41,7 +41,6 @@ class FakeOllama:
         self.awake = threading.Event()  # cleared: the program is there, but answers nothing
         self.awake.set()
         self.files: list[dict] = []
-        self.brief: list[str] = []
         self.replying = False
         self.cuts = 0  # so many loads lose their connection
         self.asked: list[str] = []
@@ -75,10 +74,6 @@ class FakeOllama:
 
     def loads_again(self, m: dict) -> bool:
         return False
-
-    def used_briefly(self) -> list[str]:
-        used, self.brief = self.brief, []
-        return used
 
     def loaded_models(self, strict: bool = False, timeout: float = 5) -> list[dict]:
         assert self.awake.wait(5)
@@ -594,7 +589,7 @@ class _Answer:
 def _kept(keep) -> tuple[object, list[str]]:
     client, payload = OllamaClient("http://h:1", keep_alive=keep), {"model": "m"}
     client._apply_keep_alive(payload)
-    return payload.get("keep_alive"), client.used_briefly()
+    return payload.get("keep_alive"), ollama_client.used_briefly("http://h:1")
 
 
 @pytest.mark.parametrize("keep", [0, 0.0, "0", "0s", "0m", "0.0s", "0h0m"])
@@ -606,7 +601,7 @@ def test_unload_right_away_is_about_the_reply_not_each_request(keep) -> None:
     alone = OllamaClient("http://h:1", keep_alive=keep).for_one_request()
     payload = {"model": "m"}
     alone._apply_keep_alive(payload)
-    assert payload["keep_alive"] == 0 and alone.used_briefly() == []
+    assert payload["keep_alive"] == 0 and ollama_client.used_briefly("http://h:1") == []
 
 
 def test_a_chats_name_does_not_keep_a_model_that_should_go(monkeypatch) -> None:
@@ -616,9 +611,10 @@ def test_a_chats_name_does_not_keep_a_model_that_should_go(monkeypatch) -> None:
     monkeypatch.setattr(requests, "post", lambda url, **kw: sent.append(kw["json"]) or _Answer())
     client = OllamaClient("http://h:1", keep_alive=0)
     client.short_answer("m", "name this")
-    assert sent[0]["keep_alive"] == ollama_client.BRIEF_STAY and client.used_briefly() == ["m"]
+    assert sent[0]["keep_alive"] == ollama_client.BRIEF_STAY
+    assert ollama_client.used_briefly("http://h:1") == ["m"]
     client.for_one_request().short_answer("m", "name an old chat")
-    assert sent[1]["keep_alive"] == 0 and client.used_briefly() == []
+    assert sent[1]["keep_alive"] == 0 and ollama_client.used_briefly("http://h:1") == []
 
 
 @pytest.mark.parametrize("keep", ["30m", "1.5h", -1, "-1m", 90, 0.5, None])
@@ -638,7 +634,7 @@ def test_unload_right_away_frees_the_model_when_the_reply_ends() -> None:
     fake.inside = {n: {"name": n, "size": 1, "expires_at": _in(300)} for n in ("m", "other")}
     memory.reply_over()
     assert _states(memory) == {"m": "loaded", "other": "loaded"}
-    fake.brief = ["m"]
+    ollama_client._BRIEFLY_USED.add((fake.host, "m"))
     memory.reply_over()
     time.sleep(0.4)
     assert fake.unloads == []

@@ -26,7 +26,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .hang_up import Call
-from .ollama_client import OllamaError, OllamaUnreachableError, _is_apple_silicon, model_key
+from .ollama_client import (
+    OllamaError,
+    OllamaUnreachableError,
+    _is_apple_silicon,
+    model_key,
+    used_briefly,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -254,7 +260,7 @@ class ModelMemory:
     def reply_over(self) -> None:
         """Call this when a reply has ended, or is about to: with "Unload right away" its models
         go as soon as nothing uses them any more. Never waits."""
-        for model in self._client().used_briefly():
+        for model in used_briefly(getattr(self._client(), "host", "")):
             if self._ops.get(model_key(model), {}).get("state") != "loading":
                 self._begin_unload(model)
 

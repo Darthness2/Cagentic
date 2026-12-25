@@ -617,6 +617,13 @@ def _skill_steps(path: object) -> str:
     return body if len(body) <= _SKILL_STEPS_CHARS else body[:_SKILL_STEPS_CHARS].rstrip() + "\n\n…"
 
 
+def _spec_for(client: Any, model: str) -> str:
+    """A local model as it is chosen, from the client that talks to its engine."""
+    from .magnitude_client import MagnitudeClient
+
+    return f"{local_models.PREFIX}{model}" if isinstance(client, MagnitudeClient) else model
+
+
 class Gateway:
     def __init__(self, agent, config: dict, port: int = 8700) -> None:
         self.agent = agent
@@ -729,7 +736,7 @@ class Gateway:
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
             make_room=lambda hold: self._make_room("ollama", hold),
-            answering=self._answering_with,
+            answering=self._in_use,
             start_ollama=self._ensure_ollama_running,
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
@@ -1411,6 +1418,21 @@ class Gateway:
         if self._routine_lock.locked() and key == self._model_id(self._routine_model):
             return "routine"
         return ""
+
+    def _in_use(self, spec: str) -> bool:
+        """At work, or learning from the reply it has just written? Then it isn't freed yet."""
+        learning = [e.learner.using for e in self._engines()]
+        models = [_spec_for(*using) for using in learning if using is not None]
+        return bool(self._at_work(spec)) or self._model_id(spec) in map(self._model_id, models)
+
+    def _engines(self) -> list:
+        with self._actors_lock:
+            return [self.engine, *(a["engine"] for a in self._actors.values())]
+
+    def _stop_learning(self) -> None:
+        """What a model learns from a chat never keeps anybody waiting for the model."""
+        for engine in self._engines():
+            engine.learner.stop()
 
     def _answering_with(self, spec: str) -> bool:
         """Is this very model writing a reply? The other ones can leave memory meanwhile."""
@@ -2478,6 +2500,7 @@ class Gateway:
 
     def load_model(self, model: str) -> tuple[dict, int]:
         """Start putting a local model in memory; the page follows it in `model_memory.status`."""
+        self._stop_learning()
         provider, name = _parse_model((model or "").strip())
         if provider == "magnitude":
             if not magnitude.valid_model(name):
@@ -2508,6 +2531,7 @@ class Gateway:
             provider != "ollama" or not model_hub.valid_model_name(name)
         ):
             return {"error": "That isn't a model on this computer."}, 400
+        self._stop_learning()
         try:
             if everything:
                 self.big_memory.unload_all()
@@ -2575,6 +2599,7 @@ class Gateway:
             client = _build_client(self.config, "ollama")
             # Ollama deletes the files without freeing the model first, and Windows won't
             # remove a file a running model still has open.
+            self._stop_learning()
             self.model_memory.free(model)
             client.delete_model(model)
 
@@ -4001,6 +4026,7 @@ class Gateway:
         """
         taken = completed = False
         partial = _PartialReply()
+        self._stop_learning()
         with self._stoppable(engine, emit) as call:
             try:
                 if engine is self.engine:
@@ -4065,6 +4091,8 @@ class Gateway:
                     self._keep_question(engine, message, shown)
                 if not completed:
                     partial.keep(engine.messages)
+                if call.ended:  # Stop is for everything the model does
+                    self._stop_learning()
 
     @staticmethod
     def _keep_question(engine, message: str, shown: str) -> None:

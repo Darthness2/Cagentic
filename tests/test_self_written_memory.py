@@ -11,11 +11,12 @@ never learns from tool output.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
 
-from cagentic import learn, memory, skills
+from cagentic import hang_up, learn, memory, skills
 from cagentic.engine import QueryEngine, fetch_system_prompt_parts
 from cagentic.permissions import auto_deny_resolver, can_use_tool
 from cagentic.project_scope import describe_skills, find_skill
@@ -425,8 +426,10 @@ def test_learning_never_loads_a_model(monkeypatch) -> None:
 
     asked: list[str] = []
     monkeypatch.setattr(ollama_client, "_LAST_ASKED", {})
-    monkeypatch.setattr(OllamaClient, "chat", lambda self, model, **kw: asked.append(model) or {})
-    monkeypatch.setattr(MagnitudeClient, "chat", OllamaClient.chat)
+    for kind in (OllamaClient, MagnitudeClient):
+        monkeypatch.setattr(
+            kind, "chat_stream_assembled", lambda self, model, **kw: asked.append(model) or iter(())
+        )
     chat = [{"role": "user", "content": "I have a dog called Rex"}]
 
     def learned_with(client, model: str) -> bool:
@@ -519,6 +522,46 @@ def test_a_new_chat_learns_from_the_one_that_ended(tmp_path) -> None:
     assert "Pasha" in client.requests[-1][1]["content"]
     # The new chat starts with nothing unlearned.
     assert engine.learner.turns == 0 and engine.learner.mark == 1
+
+
+def test_what_an_ended_pass_was_reading_is_read_with_the_next_by_the_same_model() -> None:
+    class Client(_Client):
+        host = "http://localhost:11434"
+        gate = threading.Event()
+
+        def chat(self, model, messages, tools=None, options=None, **_kw):
+            super().chat(model, messages)
+            assert self.gate.wait(5)
+            if hang_up.stopped():
+                raise ConnectionError("hung up")
+            return {"content": "{}"}
+
+    client, learner = Client([]), learn.Learner()
+
+    def said(*texts: str) -> list[dict]:
+        return [{"role": "user", "content": text} for text in texts]
+
+    def read_by(model: str, *texts: str) -> str:
+        assert learner.run_async(client, model, said(*texts), user_name="", workspace=None)
+        learner.thread.join(5)
+        return client.requests[-1][1]["content"]
+
+    assert learner.run_async(client, "m", said("I have a cat"), user_name="", workspace=None)
+    learner.stop()
+    client.gate.set()
+    learner.thread.join(5)
+    assert not learner.busy() and learner.using is None
+    both = read_by("m", "and a dog")
+    assert "cat" in both and "dog" in both
+    assert "cat" not in read_by("m", "nothing new")
+
+    client.gate.clear()
+    learner.run_async(client, "m", said("a private matter"), user_name="", workspace=None)
+    learner.stop()
+    client.gate.set()
+    learner.thread.join(5)
+    assert "private" not in read_by("somebody-elses", "hello")
+    assert "private" not in read_by("m", "hello again")
 
 
 @pytest.mark.parametrize("cloud", ["openai:gpt-4o", "gpt-oss:120b-cloud"])
