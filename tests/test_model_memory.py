@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import requests
 
-from cagentic import desktop, hang_up, model_memory, ollama_client
+from cagentic import desktop, hang_up, hardware, model_memory, ollama_client
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hang_up import Call
@@ -795,6 +795,9 @@ class _Answer:
     def json(self) -> dict:
         return json.loads(self.text)
 
+    def raise_for_status(self) -> None:
+        pass
+
     def __enter__(self) -> _Answer:
         return self
 
@@ -1023,6 +1026,37 @@ def test_a_model_made_for_something_else_is_called_what_it_is(monkeypatch) -> No
     monkeypatch.setattr(client, "facts", lambda _model, **kw: {"can": ["embedding"], "context": 0})
     with pytest.raises(OllamaError, match="only makes embeddings"):
         client.chat("m", [])
+
+
+GB = hardware.GB
+
+
+@pytest.mark.parametrize(
+    ("computer", "size", "said", "host", "on_the_processor"),
+    [
+        # Without a card: what Ollama 0.40.25 says of SmolLM2 135M there. It was called 86%.
+        (hardware.Hardware(ram=16 * GB), 374131915, 53802434, "http://localhost:1", 100),
+        (hardware.Hardware(ram=64 * GB, vram=16 * GB), 32 * GB, 30 * GB, "http://localhost:1", 50),
+        (hardware.Hardware(ram=64 * GB, vram=16 * GB), 32 * GB, 8 * GB, "http://localhost:1", 75),
+        (hardware.Hardware(ram=64 * GB, vram=16 * GB), 8 * GB, 8 * GB, "http://localhost:1", 0),
+        # Nothing is known about the card there, so what Ollama says stays.
+        (hardware.Hardware(ram=16 * GB), 374131915, 53802434, "http://192.168.1.9:1", 86),
+        (hardware.Hardware(ram=16 * GB, unread=True), 374131915, 53802434, "http://[::1]:1", 86),
+        (hardware.Hardware(ram=16 * GB, unified=True), 10, 10, "http://localhost:1", 0),
+        # Graphics inside the processor, which Ollama was told to use.
+        (hardware.Hardware(ram=16 * GB), 10, 10, "http://localhost:1", 0),
+    ],
+)
+def test_no_more_of_a_model_is_on_the_card_than_the_card_holds(
+    monkeypatch, computer, size, said, host, on_the_processor
+) -> None:
+    # Ollama counts weights it rewrote for the processor among those on the graphics card.
+    monkeypatch.setattr(hardware, "detect", lambda: computer)
+    told = {"models": [{"name": "m", "size": size, "size_vram": said}]}
+    monkeypatch.setattr(requests, "get", lambda url, **kw: _Answer(200, json.dumps(told)))
+    client = OllamaClient(host)
+    assert ModelMemory(lambda: client).status()["models"][0]["cpu_percent"] == on_the_processor
+    assert round(client.model_vram_status("m")["cpu_percent"]) == on_the_processor
 
 
 def test_a_load_without_an_end_is_not_called_a_request() -> None:

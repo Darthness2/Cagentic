@@ -144,6 +144,26 @@ def can_chat(entry: dict) -> bool:
     )
 
 
+def _shared_out(m: dict, host: str) -> dict:
+    """A model in memory as `/api/ps` has it, with no more of it on the graphics card than that
+    holds.
+
+    Ollama counts weights that it rewrote for the processor among those on the card ("AMX model
+    buffer", or CPU_REPACK). So on a computer without any card a model was 86% on the processor,
+    "because the graphics card is too small" (Dec 2026).
+    """
+    from . import hardware
+    from .desktop import _is_local_host
+
+    size, there = int(m.get("size") or 0), int(m.get("size_vram") or 0)
+    if not there or not _is_local_host(host):
+        return m
+    computer = hardware.detect()
+    if computer.unified or computer.unread or not computer.vram and there >= size:
+        return m  # the last: graphics that Ollama was told to use, and that nobody counts as a card
+    return {**m, "size_vram": min(there, computer.vram)}
+
+
 def _limit(shown: dict, name: str) -> int:
     """One of a model's own limits, from `/api/show`; 0 when it isn't there."""
     info = shown.get("model_info")
@@ -1229,7 +1249,7 @@ class OllamaClient:
         try:
             r = requests.get(f"{self.host}/api/ps", timeout=timeout)
             r.raise_for_status()
-            return r.json().get("models", []) or []
+            return [_shared_out(m, self.host) for m in r.json().get("models", []) or []]
         except (requests.RequestException, ValueError, AttributeError) as e:
             if not strict:
                 return []
