@@ -336,26 +336,26 @@ def test_a_double_click_does_only_what_one_click_does(gw, pg, ollama) -> None:
     # On Load the second click hit "Cancel", the button's next word: loading stopped again at once.
     ollama.loading = 0.4
     pg.click("#modelSwitch")
-    button = pg.locator(f'#mmList [data-mem="{LLAMA}"]')
+    button = pg.locator(f'#mmList [data-mem="{QWEN}"]')
     expect(button).to_have_text("Load")
-    double_click(pg, f'#mmList [data-mem="{LLAMA}"]')
+    double_click(pg, f'#mmList [data-mem="{QWEN}"]')
     expect(button).to_have_text("Unload")
-    assert list(ollama.inside) == [LLAMA]
+    assert list(ollama.inside) == [QWEN]
     # Later clicks count, also quick ones by keyboard.
     button.press("Enter")
     expect(button).to_have_text("Load")
 
     # On a model the menu was gone after the first click, and the second one pressed what lay
     # under it: "Try asking: Review this workspace" wrote itself into the message box.
-    box = pg.locator(f'#mmList [data-m="{GEMMA}"]').bounding_box()
+    box = pg.locator(f'#mmList [data-m="{LLAMA}"]').bounding_box()
     pg.evaluate(
         """box => { const b = document.createElement('button'); b.id = 'under'; b.textContent = 'x';
         b.style.cssText = `position:fixed;left:${box.x}px;top:${box.y}px;width:${box.width}px;height:${box.height}px`;
         b.onclick = () => { b.textContent = 'pressed'; }; document.body.appendChild(b); }""",
         box,
     )
-    double_click(pg, f'#mmList [data-m="{GEMMA}"]')
-    expect(pg.locator("#msName")).to_have_text("Gemma 3 4B")
+    double_click(pg, f'#mmList [data-m="{LLAMA}"]')
+    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
     assert pg.inner_text("#under") == "x"
     assert pg.evaluate("document.activeElement.id") == "input"
     pg.wait_for_timeout(600)

@@ -1720,30 +1720,44 @@ $('#workspacePane').addEventListener('keydown',e=>{
 /* Suggestions use the same icon family as the rest of the UI and stay short
    enough to feel like directions rather than a feature catalogue. The live
    composer remains the only composer and precedes these buttons in DOM order. */
-const QUICK = [
-  {icon:'i-folder', title:'Review this workspace', sub:'Map the codebase, recent work, and likely next steps', prompt:'Review this workspace and help me decide what to do next'},
-  {icon:'i-search', title:'Research a question', sub:'Compare sources and return a clear, useful answer', prompt:'Research and summarize '},
-  {icon:'i-edit', title:'Draft and refine', sub:'Turn rough notes into polished, purposeful writing', prompt:'Help me draft '},
+// Three things most people come for. "Review this workspace: map the codebase" was the first thing
+// anybody read here, developer or not.
+const QUICK=[
+  {icon:'i-attach',title:'Ask about a file',sub:'Get a summary, or find something in it',run:()=>{ _fileQuestion=true; $('#fileInput').click(); }},
+  {icon:'i-search',title:'Look something up',sub:'Search the web and compare what it says',run:()=>startWith('Look up ')},
+  {icon:'i-edit',title:'Write something',sub:'An email, a post, a plan, a first draft',run:()=>startWith('Help me write ')},
 ];
+// Without a model there is nobody to talk to, so the first screen is about getting one.
+const NO_MODEL=[
+  {icon:'i-cube',title:'Get a model for this computer',sub:'Free and private. See which ones run well here',run:()=>openModels('recommended')},
+  {icon:'i-plus',title:'Use ChatGPT or Claude',sub:'With your own OpenAI or Anthropic key',run:()=>openSettings('models',{focus:'#stProviders'})},
+];
+let _fileQuestion=false;
+function startWith(text){ input.value=text; autoGrow(); syncComposerState(); input.focus(); input.setSelectionRange(text.length,text.length); }
 function showEmpty() {
   clearLog();
   setEmptyMode(true);
   const wrap=document.createElement('div'); wrap.className='j-empty';
-  const who=(state.userName||'').trim().split(/\s+/)[0];
-  wrap.innerHTML=
-    '<h1 class="j-empty-title">What should we work on'+(who?', '+esc(who):'')+'?</h1>'+
-    '<p class="j-empty-sub">Start with a thought or choose a direction below.</p>';
+  const who=(state.userName||'').trim().split(/\s+/)[0], none=!state.settings.model;
+  wrap.innerHTML=none
+    ?'<h1 class="j-empty-title">Choose a model to start</h1><p class="j-empty-sub">A model is what answers you. It can run on this computer or in the cloud.</p>'
+    :'<h1 class="j-empty-title">What should we work on'+(who?', '+esc(who):'')+'?</h1>'+
+      '<p class="j-empty-sub">Ask anything, or start with one of these.</p>';
   log.appendChild(wrap);
+  syncModelNeed();
   const promptList=$('#starterPromptList');
   if(!promptList) return;
-  promptList.innerHTML=QUICK.map((q,i)=>`<button class="qcard" type="button" style="--i:${i}" data-prompt="${esc(q.prompt)}">`+
+  const have=(state.settings.models||[]).length, cards=none
+    ?[...(have?[{icon:'i-check',title:'Pick one you already have',sub:have===1?'1 model is ready':have+' models are ready',run:()=>toggleModelMenuSoon()}]:[]),...NO_MODEL]:QUICK;
+  $('#starterPromptsTitle').hidden=none;
+  promptList.innerHTML=cards.map((q,i)=>`<button class="qcard" type="button" style="--i:${i}">`+
       `<svg class="ico qcard-icon" aria-hidden="true"><use href="#${q.icon}"/></svg>`+
       `<span class="qcard-text"><span class="qcard-title">${esc(q.title)}</span>`+
       `<span class="qcard-sub">${esc(q.sub)}</span></span></button>`).join('');
-  promptList.querySelectorAll('.qcard').forEach(c=>{
-    c.onclick=()=>{ input.value=c.dataset.prompt; autoGrow(); syncComposerState(); input.focus(); };
-  });
+  promptList.querySelectorAll('.qcard').forEach((c,i)=>{ c.onclick=()=>cards[i].run(); });
 }
+// "Ask Cagentic…" with nobody there to ask.
+function syncModelNeed(){ input.placeholder=state.settings.model?'Ask Cagentic\u2026':'Choose a model first'; }
 
 // ---- RENDERING --------------------------------------------------------------
 let _userMsgIdx=0;
@@ -1829,7 +1843,17 @@ function addUser(text,presentation={}){
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText);
-  getThread().appendChild(r); trimThread(); scrollDown(true); return r;
+  getThread().appendChild(r); foldLong(r); trimThread(); scrollDown(true); return r;
+}
+// A pasted log or file filled several screens before the answer. It folds, and opens on request.
+function foldLong(row){
+  const text=row.querySelector('.user-message-text');
+  // Measuring forces a layout, so only what could be long is measured.
+  if(!text||(text.textContent.length<700&&text.textContent.split('\n').length<12)||text.scrollHeight<=340) return;
+  const b=document.createElement('button'); b.type='button'; b.className='fold-btn';
+  const set=folded=>{ text.classList.toggle('folded',folded); b.textContent=folded?'Show all':'Show less'; b.setAttribute('aria-expanded',folded?'false':'true'); };
+  b.onclick=()=>set(!text.classList.contains('folded'));
+  text.after(b); set(true);
 }
 // ---- DOM HELPERS (shared) ---------------------------------------------------
 function truncateAfter(row, includeSelf){
@@ -1935,7 +1959,7 @@ function editMsg(idx,row,origText){
   actions.querySelector('.edit-cancel').onclick=cancel;
   ta.addEventListener('keydown',e=>{
     if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();save();}
-    if(e.key==='Escape'){e.preventDefault();cancel();}
+    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();cancel();}
   });
 }
 function addAssistant(html, tools, raw){
@@ -2552,6 +2576,9 @@ function handle(ev){
     live.tokensIn=+d.used||0;
     showContextMeter(d);
   } else if(k==='compact'){
+    // Dropping old reasoning and joining two unanswered messages lose nothing of the chat, and said
+    // "Older messages condensed" on the third message of a new one.
+    if(d.strategy==='snipCompact'||d.strategy==='contextCollapse') return;
     // One quiet line where it happened. The terminal's "compacting context (~96,412 \u2192
     // \u226496,000 tokens)\u2026" used to be printed into the chat, and what it freed never was.
     settleLiveBody(false); addCompactMark(d); keepThinkingLast();
@@ -2817,7 +2844,7 @@ $('#ctxMenu').addEventListener('keydown',e=>{
     e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
   } else if(e.key==='Home'){ e.preventDefault(); items[0].focus(); }
   else if(e.key==='End'){ e.preventDefault(); items[items.length-1].focus(); }
-  else if(e.key==='Escape'){ e.preventDefault(); hideCtx(true); }
+  else if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); hideCtx(true); }
 });
 $('#ctxMenu').addEventListener('focusout',e=>{
   if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget)) hideCtx();
@@ -3020,7 +3047,7 @@ function renderSessions(){
   // --- Projects expandable group ---
   const projGrp=document.createElement('div'); projGrp.className='sess-group';
   const projHead=document.createElement('div'); projHead.className='sess-group-head'+(state._openProjectsRoot?' open':'');
-  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Projects</span><span class="sg-count">'+state.projects.length+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
+  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Projects</span><span class="sg-count">'+(state.projects.length||'')+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
   wireDisclosure(projHead.querySelector('.sg-disclosure'),state._openProjectsRoot,'projects','projects-root',()=>{
     state._openProjectsRoot=!state._openProjectsRoot; renderSessions();
   });
@@ -3134,7 +3161,7 @@ function clearDrafts(){ try{ localStorage.removeItem(DRAFTS_KEY); }catch(e){} }
 function switchDraft(cur){
   const key=(cur.messages&&cur.messages.length)?cur.id:'new';
   if(key===_draftKey) return;
-  if(_draftKey) saveDraft();
+  if(_draftKey){ stashQueue(); saveDraft(); }
   _draftKey=key;
   input.value=_drafts()[key]||'';
   autoGrow(); syncComposerState();
@@ -3340,13 +3367,16 @@ function modelTitle(spec){
 function fmtSize(n){
   n=+n||0;
   if(n>=1e11) return Math.round(n/1e9)+' GB';
-  if(n>=1e9) return (n/1e9).toFixed(1)+' GB';
+  if(n>=1e9) return (n/1e9).toFixed(1).replace('.0','')+' GB';
   if(n>=1e6) return Math.round(n/1e6)+' MB';
   return n>0?Math.max(1,Math.round(n/1e3))+' KB':'';
 }
 function setModelBadge(m){
   const n=$('#msName'); if(!n) return;
   n.textContent=m?modelTitle(m):'Choose a model'; paintModelState();
+  // Having a model or not changes what the first screen is for.
+  const had=input.placeholder!=='Choose a model first'; syncModelNeed();
+  if(had!==!!m&&log.querySelector('.j-empty')) showEmpty();
 }
 // Which model answers is the gateway's to say: an opened chat brings its own along, another window
 // or /model changes it, a deleted one is replaced. Every answer that names it ends here, so the
@@ -3409,11 +3439,14 @@ async function newChat(){
     state.creatingChat=false; setBootReady(state.bootReady);
   }
 }
+// Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
+// the conversation, so there the conversation gets the focus.
+function focusChat(){ (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
 async function loadChat(id){
   if(!state.bootReady) return;
   try{
     const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); closeSessions(false,false);
-    setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
+    setConnectionState('online'); requestAnimationFrame(focusChat);
   }catch(e){ noteFailure('That chat could not be opened.',e); }
 }
 async function deleteChat(id){
@@ -3436,7 +3469,7 @@ async function refreshChats(){
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,seq:0,at:0,rows:[],changes:0,switching:false,wish:'',chosenAt:-1e9};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',chosenAt:-1e9};
 const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -3498,6 +3531,7 @@ function describeModel(spec){
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':'Ollama runs the models on this computer, and it isn’t running.'};
   if(st.kind==='loading') return {dot:'busy',text:'Loading'+(secs>=2?' '+fmtSeconds(secs*1000):'…'),tip:name+' is being put into memory.'};
   if(st.kind==='unloading') return {dot:'busy',text:'Freeing memory…',tip:name+' is leaving memory.'};
+  if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||name+' could not be loaded.'};
   if(st.kind==='loaded') return {dot:'ready',text:'',tip:name+' is in memory and ready.'};
   return {dot:'idle',text:'',tip:name+' isn’t in memory yet. Your next message loads it.'};
 }
@@ -3539,20 +3573,33 @@ function memApply(r){
 }
 function memDetail(row){
   if(!row) return '';
-  if(row.state==='loading') return isBig(row.name)?'Loading. Takes minutes the first time.':'Loading into memory…';
+  if(row.state==='loading') return isBig(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
   if(row.state==='unloading') return 'Freeing its memory…';
-  if(row.state==='error') return 'Couldn’t load. '+(row.error||'');
+  if(row.state==='error') return row.error||'It could not be loaded.';
   if(row.state!=='loaded') return '';
-  const min=row.expires_in==null?0:Math.max(1,Math.round(row.expires_in/60));
-  return ['In memory',fmtSize(row.size),
-    row.cpu_percent>0&&!mem.unified?row.cpu_percent+'% on CPU':'',
-    min?(min>=90?Math.round(min/60)+' h':min+' min')+' left':''].filter(Boolean).join(' · ');
+  // One line: how long it stays, or, when part of it is on the processor, why it is slow.
+  return ['In memory',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
+}
+function memSlow(row){ return row.cpu_percent>0&&!mem.unified?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
+function memStays(row){
+  if(row.expires_in==null) return '';
+  const min=Math.max(1,Math.round(row.expires_in/60));
+  return 'unloads in '+(min>=90?Math.round(min/60)+' h':min+' min');
+}
+function memTip(row){
+  if(!row||row.state!=='loaded') return '';
+  const slow=memSlow(row), stays=memStays(row);
+  return [slow?row.cpu_percent+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.':'',
+    stays?'It '+stays+' if you don’t use it. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
 }
 function memPaint(){
+  const chosen=mbKey(String(state.settings.model||'').replace(/^ollama:/,''));
   document.querySelectorAll('[data-mem]').forEach(b=>{
     const row=memRow(b.dataset.mem), state=row?row.state:'', name=modelTitle(b.dataset.mem);
     const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':'Load';
-    b.classList.toggle('hidden',!memCan(b.dataset.mem));
+    // In the menu a click on a model already loads it, so only the one in use offers Load.
+    const spare=b.classList.contains('mm-mem')&&(!state||state==='error')&&mbKey(b.dataset.mem.replace(/^ollama:/,''))!==chosen;
+    b.classList.toggle('hidden',!memCan(b.dataset.mem)||spare);
     b.classList.toggle('is-in',!!state&&state!=='error');
     // aria-disabled, not disabled: a disabled button loses the keyboard focus it was pressed with.
     b.setAttribute('aria-disabled',state==='unloading'?'true':'false');
@@ -3563,16 +3610,40 @@ function memPaint(){
   });
   document.querySelectorAll('[data-mem-detail]').forEach(el=>{
     const row=memCan(el.dataset.memDetail)?memRow(el.dataset.memDetail):null, text=memDetail(row);
-    el.textContent=text; el.title=text; el.classList.toggle('hidden',!text);
+    el.textContent=text; el.title=memTip(row)||text; el.classList.toggle('hidden',!text);
     el.classList.toggle('is-bad',!!row&&row.state==='error');
     el.classList.toggle('is-in',!!row&&row.state==='loaded');
   });
   const inside=[...mem.rows.values()].filter(r=>r.state==='loaded'), total=inside.reduce((a,r)=>a+r.size,0);
   document.querySelectorAll('[data-mem-total]').forEach(el=>{
-    el.classList.toggle('hidden',!inside.length);
-    if(inside.length) el.querySelector('span').textContent=inside.length+(inside.length===1?' model':' models')+' in memory'+(total?' · '+fmtSize(total):'');
+    // One model in memory has its own Unload right there; a second button for it is only a puzzle.
+    el.classList.toggle('hidden',inside.length<2);
+    if(inside.length>1) el.querySelector('span').textContent=inside.length+' models in memory'+(total?' · '+fmtSize(total):'');
+  });
+  paintOllamaStrip();
+}
+// -- Ollama itself --
+// "Some models may be missing" said nothing about why or what to do. One line, one button, and it
+// goes away by itself when Ollama is back.
+function ollamaOff(){ return mem.known&&!mem.available; }
+function paintOllamaStrip(){
+  const off=ollamaOff();
+  document.querySelectorAll('[data-ollama-off]').forEach(el=>{
+    if(el.classList.contains('hidden')===!off) return;
+    el.classList.toggle('hidden',!off);
+    if(!off){ loadModelCatalog(); if(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed') mbRefreshInstalled(); }
   });
 }
+async function startOllama(){
+  const all=document.querySelectorAll('[data-ollama-start]');
+  all.forEach(b=>{ b.disabled=true; b.textContent='Starting…'; });
+  try{ await api('/api/ollama/start',{}); }
+  catch(e){ toast(e.message||'Ollama could not be started. Open it yourself, then try again.',true); }
+  all.forEach(b=>{ b.disabled=false; b.textContent='Start Ollama'; });
+  await memPoll();
+  return mem.available;
+}
+document.addEventListener('click',e=>{ if(e.target.closest&&e.target.closest('[data-ollama-start]')) startOllama(); },true);
 async function memPoll(){
   clearTimeout(mem.timer); const seq=++mem.seq;
   // An older gateway has no such route, and Ollama can stop: either way the buttons just go.
@@ -3601,6 +3672,11 @@ async function memAct(path,body){
   catch(e){ mbToast(e.message||'That didn’t work. Try again.',true); }
   memPoll();
 }
+// Into memory now, so that the first reply doesn't wait for it. Nothing happens for a cloud model or
+// one that is already there.
+function loadModel(spec){
+  if(/^(idle|error|off)$/.test(modelState(spec).kind)) memAct('/api/models/load',{model:spec.replace(/^ollama:/,'')});
+}
 // One listener for every Load and Unload button, in the menu and in the Models dialog.
 document.addEventListener('click',e=>{
   const b=e.target.closest&&e.target.closest('[data-mem],[data-mem-all]'); if(!b) return;
@@ -3619,37 +3695,50 @@ function modelMenuFilter(catalog,query){
     return terms.every(t=>hay.includes(t));
   })})).filter(g=>g.models.length);
 }
+// The line under a name says what the model asks of this computer, in words. The codes (35B, Q4_K_M)
+// stood beside the name and pushed it out of sight ("unsloth/Qwen4-35B-A3…"); they are in the tooltip.
+const FIT_WORDS={good:'Runs well',slow:'Runs slowly',no:'Too big for this computer',big:'Should run',maybe:'Might run'};
+function modelFacts(m){
+  if(m.missing) return 'Not installed';
+  return [m.remote?'':fmtSize(m.size),FIT_WORDS[m.fit]||'',m.owner].filter(Boolean).join(' · ');
+}
 // Every model that can be chosen: one list for the menu, the settings and the command palette.
 function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.models); }
 function renderModelMenu(){
   const list=$('#mmList'); if(!list) return;
-  const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value;
+  const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
   const groups=modelMenuFilter(catalog,query);
   let html='', n=0;
-  if(catalog.local_available===false&&!query.trim()) html+='<div class="mm-note">Ollama isn’t running, so some models on this computer may be missing.</div>';
   groups.forEach(g=>{
     html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';
-    g.models.forEach(m=>{
-      const on=m.spec===active;
-      const sub=[m.owner,m.source==='huggingface'?'Hugging Face':''].filter(Boolean).join(' · ');
-      const meta=[m.params,m.quant,fmtSize(m.size)].filter(Boolean).join(' · ');
-      const local=g.id==='local'&&!m.remote;
-      html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+'" type="button" role="option" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(m.spec)+'">'+
+    // The one in use leads its group: it is what most visits here are about.
+    [...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active)).forEach(m=>{
+      const on=m.spec===active, local=g.id==='local'&&!m.remote, facts=modelFacts(m);
+      const tip=[m.spec.replace(/^ollama:/,''),m.params?m.params+' parameters':'',m.quant].filter(Boolean).join('\n');
+      html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+'" type="button" role="option" tabindex="-1" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(tip)+'">'+
         '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
-        '<span class="mm-text"><span class="mm-name">'+esc(m.name)+'</span>'+(sub?'<span class="mm-sub">'+esc(sub)+'</span>':'')+
-        (local?'<span class="mm-sub mem-detail hidden" data-mem-detail="'+esc(m.spec)+'"></span>':'')+'</span>'+
-        (meta?'<span class="mm-meta">'+esc(meta)+'</span>':'')+'</button>'+
-        (local?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
+        '<span class="mm-text"><span class="mm-name">'+esc(modelTitle(m.spec))+'</span>'+
+        (local&&!m.missing?'<span class="mm-sub mem-detail hidden" data-mem-detail="'+esc(m.spec)+'"></span>':'')+
+        (facts?'<span class="mm-sub mm-facts'+(m.missing?' is-bad':'')+'">'+esc(facts)+'</span>':'')+'</span></button>'+
+        (m.missing?'<button class="mm-mem" type="button" data-mm-get="'+esc(m.spec)+'">Download</button>'
+          :local?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
       n++;
     });
   });
-  if(!n) html+='<div class="mm-empty">'+(query.trim()?'No models match “'+esc(query.trim())+'”.':'No models yet. Download one, or add a provider.')+'</div>';
-  list.innerHTML=html;
-  mm.rows=[...list.querySelectorAll('.mm-item')];
-  mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.parentElement.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
+  if(!n) html=query
+    ?'<div class="mm-empty">Not on this computer<button type="button" class="mm-mem" data-mm-find>Search for “'+esc(query)+'” to download</button></div>'
+    :'<div class="mm-empty">No models yet<button type="button" class="mm-mem" data-mm-first>See what runs well here</button></div>';
+  // Drawn again only when something changed: a click whose row is replaced halfway never arrives.
+  if(html!==mm.html){
+    list.innerHTML=mm.html=html;
+    mm.rows=[...list.querySelectorAll('.mm-item')];
+    mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.parentElement.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
+  }
   memPaint();
   const current=mm.rows.findIndex(it=>it.dataset.m===active);
-  modelMenuMark(query.trim()||current<0?0:current,true);
+  modelMenuMark(query||current<0?0:current,true);
+  const cloud=catalog.groups.some(g=>g.id==='openai'||g.id==='anthropic');
+  $('#mmProviders').textContent=cloud?'Cloud models':'Use ChatGPT or Claude';
   stSetRadio($('#mmEffort'),catalog.effort||state.settings.effort||'');
 }
 function modelMenuMark(i,scroll){
@@ -3687,13 +3776,32 @@ async function chooseModel(spec){
   adoptModel(model===undefined?state.settings.model:model);
   return {error};
 }
+// Reading a model from the disk is the longest wait there is, and it only began when a message was
+// sent. It begins with the first words typed now, so much of it is over by then. Once per model and
+// message: someone who cancels or unloads it while writing doesn't get it back at the next key.
+let _warmed='';
+function warmModel(){
+  const spec=state.settings.model, text=input.value.trim();
+  if(!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||modelState(spec).kind!=='idle'||!mem.known) return;
+  _warmed=spec; loadModel(spec);
+}
+// Choosing a model means wanting to use it, so it goes into memory at once and the first message
+// doesn't wait for it. (It took two clicks, Use and then Load, and the difference was a riddle.)
+// Null when another choice came after this one, else {error} with what went wrong, if anything did.
+async function takeModel(m){
+  const before=state.settings.model;
+  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error) return r; }
+  // Two models at once would fight over the memory in the middle of a reply.
+  if(state.busy){ if(m!==before) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
+  if(m!==before&&modelState(before).kind==='loading') await memAct('/api/models/unload',{model:before.replace(/^ollama:/,'')});
+  loadModel(state.settings.model);
+  return {};
+}
 async function switchModel(m){
   if(!state.bootReady) return;
   closeModelMenu(); input.focus(); mm.chosenAt=performance.now();
-  if(m===state.settings.model&&!mm.switching) return;
-  const r=await chooseModel(m); if(!r) return;
-  if(r.error) toast(r.error.message||'The model could not be switched.',true);
-  else toast('Now using '+modelTitle(state.settings.model));
+  const r=await takeModel(m);
+  if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
 }
 async function setMenuEffort(level){
   const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
@@ -3703,8 +3811,9 @@ async function setMenuEffort(level){
     state.settings.effort=r.effort; if(mm.catalog) mm.catalog.effort=r.effort;
   }catch(e){ stSetRadio(group,before); toast(e.message||'Effort could not be changed.',true); }
 }
-function toggleModelMenu(){
-  const menu=$('#modelMenu'), opening=menu.classList.contains('hidden');
+function toggleModelMenu(open){
+  if(!state.bootReady) return;
+  const menu=$('#modelMenu'), opening=open===true||menu.classList.contains('hidden');
   if(!opening){ closeModelMenu(); return; }
   closeHeaderMenu();
   $('#mmSearch').value='';
@@ -3714,6 +3823,8 @@ function toggleModelMenu(){
   loadModelCatalog(); memPoll();
   requestAnimationFrame(()=>$('#mmSearch').focus());
 }
+// From inside a click: the same click, on its way up, would close the menu again.
+function toggleModelMenuSoon(ms=0){ setTimeout(()=>toggleModelMenu(true),ms); }
 function modelMenuOpen(){ return !$('#modelMenu').classList.contains('hidden'); }
 function closeModelMenu(){
   $('#modelMenu').classList.add('hidden');
@@ -3743,7 +3854,10 @@ $('#mmSearch').addEventListener('keydown',e=>{
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); modelMenuMark(mm.at+(e.key==='ArrowDown'?1:-1),true); }
   else if(e.key==='Home'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(0,true); }
   else if(e.key==='End'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(mm.rows.length-1,true); }
-  else if(e.key==='Enter'){ e.preventDefault(); const it=mm.rows[mm.at]; if(it) switchModel(it.dataset.m); }
+  else if(e.key==='Enter'){
+    e.preventDefault();
+    const it=mm.rows[mm.at]||$('#mmList .mm-empty button'); if(it) it.click();
+  }
 });
 $('#modelMenu').addEventListener('keydown',e=>{
   if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); $('#modelSwitch').focus(); }
@@ -3757,9 +3871,16 @@ $('#mmEffort').addEventListener('keydown',e=>{
   const next=all[(at+(e.key==='ArrowRight'?1:-1)+all.length)%all.length];
   e.preventDefault(); next.focus(); setMenuEffort(next.dataset.effort);
 });
+$('#mmList').addEventListener('click',e=>{
+  const get=e.target.closest('[data-mm-get]'), first=e.target.closest('[data-mm-first]'), find=e.target.closest('[data-mm-find]');
+  if(!get&&!first&&!find) return;
+  const query=$('#mmSearch').value.trim();
+  closeModelMenu();
+  if(first) openModels(); else findModel(get?get.dataset.mmGet:query);
+});
 $('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
 $('#mmTuning').onclick=()=>{ closeModelMenu(); openSettings('tuning'); };
-$('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models'); };
+$('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models',{focus:'#stProviders'}); };
 
 // ---- COMPACT HEADER ACTIONS -------------------------------------------------
 function closeHeaderMenu(restoreFocus=false){
@@ -3786,7 +3907,7 @@ $('#headerMenu').addEventListener('keydown',e=>{
     e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
   } else if(e.key==='Home'){ e.preventDefault(); items[0].focus(); }
   else if(e.key==='End'){ e.preventDefault(); items[items.length-1].focus(); }
-  else if(e.key==='Escape'){ e.preventDefault(); closeHeaderMenu(true); }
+  else if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeHeaderMenu(true); }
   else if(e.key==='Tab'){
     e.preventDefault(); closeHeaderMenu();
     (e.shiftKey?$('#headerMenuBtn'):$('#mainContent')).focus();
@@ -3875,15 +3996,18 @@ function toggleVoiceOut(){
 
 // ---- SEND -------------------------------------------------------------------
 function syncComposerState(){
-  const ready=_attachments.some(a=>a.path&&!a.error&&!a.pending);
-  const uploading=_attachments.some(a=>a.pending);
-  // Keep the textarea available while a response streams so the next thought
-  // can be drafted immediately. Sending and input side effects stay gated
-  // until the current turn completes.
+  const ready=_attachments.some(a=>a.path&&!a.error&&!a.pending), uploading=_attachments.some(a=>a.pending);
+  const typed=input.value.trim(), something=!!typed||ready;
+  // The next message can be written, given files and sent while a reply is still coming; it waits its
+  // turn above the box. Only a command can't wait, because it acts on the chat as it is now.
+  const next=state.busy&&something&&!typed.startsWith('/');
   input.disabled=!state.bootReady;
-  $('#attachBtn').disabled=state.busy||!state.bootReady;
+  $('#attachBtn').disabled=!state.bootReady;
   $('#micBtn').disabled=state.busy||!state.bootReady;
-  sendBtn.disabled=state.busy||!state.bootReady||uploading||(!input.value.trim()&&!ready);
+  sendBtn.classList.toggle('hidden',state.busy&&!next);
+  $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
+  sendBtn.disabled=!state.bootReady||uploading||!something;
+  sendBtn.title=uploading?'Waiting for the file to upload':state.busy?'Send when this reply is done (Enter)':'Send (Enter)';
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
@@ -3892,9 +4016,7 @@ function setBusy(on){
   // second time under the composer was noise. The label stays for screen readers.
   const bl=$('#busyLabel');
   if(bl){ bl.textContent=on&&live.thinking?waitLabel()+'…':''; }
-  syncHint();
-  sendBtn.classList.toggle('hidden',on);
-  $('#stopBtn').classList.toggle('hidden',!on); syncComposerState(); _syncWorkspacePane();
+  syncHint(); syncComposerState(); renderQueue(); _syncWorkspacePane();
 }
 // A turn that ends early (Stop, an error, a dropped connection) can leave an
 // approval card with live buttons and a tool row that says "Running…" forever.
@@ -3917,7 +4039,7 @@ function settleStaleTurnUI(){
   live.toolRow=null;
 }
 function finishTurn(announce=true, refresh=true){
-  settleStaleTurnUI();
+  settleStaleTurnUI(); _warmed='';
   setBusy(false); refreshContextMeter();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
@@ -3962,6 +4084,8 @@ async function send(text,presentation={}){
   if(text.startsWith('/')){
     const parts=text.split(/\s+/);
     const cmd=parts[0].slice(1);
+    // Without a name it printed the model's tag into the chat; the menu shows it and can change it.
+    if(/^models?$/.test(cmd)&&!parts[1]){ toggleModelMenuSoon(); return; }
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
     setBusy(true);
@@ -4095,7 +4219,10 @@ function consumeAttachments(text){
   return {message:text?text+'\n\n'+mentions:mentions,attachments};
 }
 $('#attachBtn').onclick=()=>$('#fileInput').click();
-$('#fileInput').addEventListener('change',e=>{ addFiles(e.target.files); e.target.value=''; });
+$('#fileInput').addEventListener('change',e=>{
+  if(_fileQuestion&&e.target.files.length&&!input.value.trim()) startWith('Summarize this file');
+  _fileQuestion=false; addFiles(e.target.files); e.target.value='';
+});
 input.addEventListener('paste',e=>{
   const items=[...(e.clipboardData&&e.clipboardData.items||[])];
   const files=items.filter(it=>it.kind==='file').map(it=>it.getAsFile()).filter(Boolean);
@@ -4206,45 +4333,87 @@ if(THEME_MEDIA.addEventListener){
 }
 
 // ---- COMPOSER + WIRING ------------------------------------------------------
-function autoGrow(){ input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,130)+'px'; }
-// ---- QUEUED MESSAGE ---------------------------------------------------------
-// Enter while a reply is streaming used to do nothing at all, with the Send
-// button hidden behind Stop. Now the message waits and is sent when the reply
-// finishes. One at a time: a second Enter replaces the first rather than
-// building a backlog nobody can see. Stopping the reply, or a failed turn,
-// hands the text back to the composer instead of sending it into a conversation
-// that did not go the way the message assumed.
-let _queued=null;
-function renderQueued(){
-  const el=$('#queuedNote'); if(!el) return;
-  el.classList.toggle('hidden',!_queued);
-  if(_queued) $('#queuedText').textContent=_queued.presentation.displayText||_queued.message;
-  syncHint();
+// Up to two fifths of the window: at five lines the box began to scroll, so a longer message or a
+// pasted one was written through a slot.
+function autoGrow(){
+  input.style.height='auto';
+  input.style.height=Math.min(input.scrollHeight,Math.max(130,Math.round(window.innerHeight*.4)))+'px';
+  scrollDown();
+}
+// ---- QUEUED MESSAGES --------------------------------------------------------
+// Enter while a reply is written puts the message here, above the box, and it goes out when the reply
+// is done. There used to be room for one: a second replaced the first without a word, and the only
+// way to change it was to cancel it. Stopping the reply, or a failed turn, sends nothing, since the
+// conversation didn't go the way the message assumed: the first goes back into the box and the rest
+// wait for the next reply.
+let _queue=[], _queueAt=null;   // _queueAt: the place of the one being edited in the box
+function renderQueue(){
+  const box=$('#queueBox'); if(!box) return;
+  box.classList.toggle('hidden',!_queue.length);
+  if(!_queue.length){ $('#queueList').innerHTML=''; return; }
+  $('#queueHead').textContent=state.busy?'Sent when this reply is done':'Sent after your next message';
+  $('#queueList').innerHTML=_queue.map((q,i)=>{
+    const files=(q.presentation.attachments||[]).map(a=>a.name), text=q.presentation.displayText||files.join(', ');
+    return '<li class="queue-row"><span class="queue-text" title="'+esc(text)+'">'+esc(text)+'</span>'+
+      (files.length&&q.presentation.displayText?'<span class="queue-files">'+files.length+(files.length===1?' file':' files')+'</span>':'')+
+      '<button class="icon-btn sm" type="button" data-q-edit="'+i+'" title="Edit" aria-label="Edit this message"><svg class="ico" aria-hidden="true"><use href="#i-edit"/></svg></button>'+
+      '<button class="icon-btn sm" type="button" data-q-drop="'+i+'" title="Don’t send" aria-label="Don’t send this message"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button></li>';
+  }).join('');
+}
+function fromComposer(){
+  const typed=input.value.trim(), outgoing=consumeAttachments(typed);
+  if(!outgoing.message) return null;
+  input.value=''; autoGrow(); syncComposerState(); saveDraft();
+  return {message:outgoing.message,presentation:{displayText:typed,attachments:outgoing.attachments}};
 }
 function queueMessage(){
-  const typed=input.value.trim();
-  if(!typed||typed.startsWith('/')) return false;
-  _queued={message:typed,presentation:{displayText:typed,attachments:[]}};
-  input.value=''; autoGrow(); syncComposerState(); saveDraft(); renderQueued();
+  if(input.value.trim().startsWith('/')) return false;
+  const q=fromComposer(); if(!q) return false;
+  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null; renderQueue(); syncHint();
   const status=$('#responseStatus'); if(status) status.textContent='Message queued. It will be sent when this reply finishes.';
   return true;
 }
+// The next message to send or, after a stop or a failure (`restore`), the first one back in the box.
 function unqueue(restore){
-  const q=_queued; _queued=null; renderQueued();
-  if(q&&restore){ if(!input.value) input.value=q.message; autoGrow(); syncComposerState(); saveDraft(); }
+  if(!_queue.length||(restore&&(input.value.trim()||_attachments.length))){ renderQueue(); return null; }
+  const q=_queue.shift(); if(_queueAt) _queueAt--; renderQueue(); syncHint();
+  if(restore){ restoreComposerDraft(q.message,q.presentation); saveDraft(); }
   return q;
 }
+// Leaving a chat turns what was waiting into its draft: sending it later would send it to the chat
+// that is open by then.
+function stashQueue(){
+  if(!_queue.length) return;
+  const waiting=_queue.map(q=>q.presentation.displayText).filter(Boolean); _queue=[];
+  input.value=[...waiting,input.value.trim()].filter(Boolean).join('\n\n'); renderQueue();
+}
+$('#queueList').addEventListener('click',e=>{
+  const edit=e.target.closest('[data-q-edit]'), drop=e.target.closest('[data-q-drop]'); if(!edit&&!drop) return;
+  const i=+(edit||drop).dataset[edit?'qEdit':'qDrop'];
+  if(drop){
+    const [q]=_queue.splice(i,1); renderQueue(); syncHint(); input.focus();
+    toast('Message removed',false,{label:'Undo',run:()=>{ _queue.splice(Math.min(i,_queue.length),0,q); renderQueue(); syncHint(); }});
+    return;
+  }
+  // Whatever is in the box takes the place of the one being edited, so neither is lost.
+  const mine=fromComposer(), [q]=_queue.splice(i,1,...(mine?[mine]:[]));
+  _queueAt=mine?null:i;
+  restoreComposerDraft(q.message,q.presentation); saveDraft(); renderQueue(); syncHint();
+  input.focus(); input.setSelectionRange(input.value.length,input.value.length);
+});
 // The one line under the composer: which key sends, or what Enter does right now.
 function syncHint(){
   const el=$('#hintText'); if(!el) return;
   const mod=prefs.sendKey==='mod', key=mod?MOD_KEY+'+Enter':'Enter', other=mod?'Enter':'Shift+Enter';
   let text='';
-  if(state.busy) text=_queued?'':(key+' to send next \u00b7 Esc to stop');
+  if(state.busy) text=input.value.trim().startsWith('/')?'Commands work when the reply is done \u00b7 Esc to stop':key+' to send next \u00b7 Esc to stop';
   else if(document.activeElement===input&&!input.value) text=key+' to send \u00b7 '+other+' for a new line';
   el.textContent=text; el.classList.toggle('show',!!text);
 }
 function submit(){
   if(!state.bootReady) return;
+  // Enter went ahead without a file that was still uploading.
+  if(_attachments.some(a=>a.pending)){ toast('One moment, the file is still uploading'); return; }
   if(state.busy){
     if(!queueMessage()){
       // Nothing to queue (empty, or a command that can't wait): draw the eye to
@@ -4253,13 +4422,10 @@ function submit(){
     }
     return;
   }
-  const typed=input.value.trim();
-  const outgoing=consumeAttachments(typed);
-  if(!outgoing.message||state.busy)return;
-  input.value=''; autoGrow(); syncComposerState(); saveDraft();
-  send(outgoing.message,{displayText:typed,attachments:outgoing.attachments});
+  if(!state.settings.model&&!input.value.trim().startsWith('/')){ toggleModelMenuSoon(); return; }
+  const q=fromComposer(); if(q) send(q.message,q.presentation);
 }
-input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); });
+input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); warmModel(); });
 input.addEventListener('focus',()=>syncHint());
 input.addEventListener('blur',()=>syncHint());
 input.addEventListener('keydown', e=>{
@@ -4280,7 +4446,6 @@ function copyLastReply(){
   const btn=last&&last.querySelector('.msg-actions.reply [data-act="copy"]');
   if(btn){ btn.click(); toast('Reply copied'); } else toast('There is no reply to copy yet.',true);
 }
-$('#queuedCancel').onclick=()=>{ unqueue(true); input.focus(); };
 sendBtn.onclick=submit;
 $('#stopBtn').onclick=abortGeneration;
 $('#micBtn').onclick=toggleMic;
@@ -4355,6 +4520,7 @@ document.addEventListener('keydown',e=>{
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
   if((e.ctrlKey||e.metaKey)&&e.key==='m'){ e.preventDefault(); toggleMic(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='m'&&!_visibleDialog()){ e.preventDefault(); toggleModelMenu(); return; }
   // Ctrl+S used to open Settings too; it means "save" everywhere else, and
   // Ctrl+, is the settings key people already know.
   if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
@@ -4562,6 +4728,7 @@ function stRenderKeys(){
     ['Stop a response',['Esc']],
     ['Search and commands',[MOD_KEY,'K']],
     ['New chat',[MOD_KEY,'Shift','O']],
+    ['Switch model',[MOD_KEY,'Shift','M']],
     ['Search chats in the sidebar',[MOD_KEY,'F']],
     ['Show or hide the sidebar',[MOD_KEY,'B']],
     ['Jump to the message box',['/']],
@@ -5070,8 +5237,10 @@ function paletteActions(){
   const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
   const acts=[
     {icon:'i-plus',label:'New chat',hint:MOD_KEY+' ⇧ O',run:()=>newChat()},
+    // Once the palette has closed: closing hands focus back, and the menu's search box wants it.
+    {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' ⇧ M',run:()=>toggleModelMenuSoon(60)},
     {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
-    {icon:'i-cube',label:'Browse and download models',run:()=>openModels()},
+    {icon:'i-download',label:'Get models',run:()=>openModels()},
     {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
     {icon:'i-sidebar',label:'Show or hide the sidebar',hint:MOD_KEY+' B',run:()=>toggleSessions()},
     {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
@@ -5203,8 +5372,8 @@ input.addEventListener('keydown',e=>{
     slash.at=(slash.at+(e.key==='ArrowDown'?1:-1)+slash.items.length)%slash.items.length; slashUpdate();
   } else if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey)){
     const c=slash.items[slash.at];
-    // Enter on a fully typed, argument-free command just sends it.
-    if(e.key==='Enter'&&c&&!c.args&&input.value==='/'+c.name){ slashClose(); return; }
+    // Enter on a fully typed command sends it, unless it can't do without the rest ("<key>").
+    if(e.key==='Enter'&&c&&!/^</.test(c.args||'')&&input.value==='/'+c.name){ slashClose(); return; }
     e.preventDefault(); e.stopImmediatePropagation(); slashPick(slash.at);
   } else if(e.key==='Escape'){ e.preventDefault(); e.stopImmediatePropagation(); slashClose(); }
 },true);
@@ -5270,6 +5439,13 @@ function openModels(tab){
   if(mb.tab==='recommended') requestAnimationFrame(()=>$('#mbTabRec').focus());
   mbRefreshInstalled();
   mbPoll(); memPoll();
+}
+// Looks for a model by whatever is known of it: the name of one that was deleted, or what somebody
+// typed into the model menu.
+function findModel(text){
+  const repo=/^(?:hf\.co|huggingface\.co)\/([^/]+\/[^:]+)/.exec(text);
+  const tab=repo?'hf':'library', query=repo?repo[1]:text.replace(/^ollama:/,'').split(':')[0];
+  mb.query[tab]=query; openModels(tab);
 }
 function closeModels(){ closeDialog('#modelsModal'); }
 function mbSelectTab(tab,{focus=true,go=''}={}){
@@ -5764,10 +5940,10 @@ async function mbStartPull(model,label,anyway,setup){
 // does. Left open, it got the first words of that message in its search box.
 async function mbUse(model,button){
   if(!mbBusy(button,'Switching…')) return;
-  const r=await chooseModel(mbOwnName(model)); if(!r) return; // another choice came after this one
+  const r=await takeModel(mbOwnName(model)); if(!r) return; // another choice came after this one
   if(r.error){ mbToast(mbWhy(r.error),true); mbRenderDownloads(); mbRerender(); return; }
-  if(mbIsOpen()){ closeModels(); input.focus(); }
-  toast('Now using '+modelTitle(state.settings.model));
+  if(mbIsOpen()) closeModels();
+  input.focus();
 }
 // Deleting the selected model is allowed: the gateway moves to another one on this computer, and
 // says which, or selects none when that was the last.
