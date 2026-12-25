@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import re
 import threading
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 import requests
 
@@ -24,56 +26,39 @@ def _is_apple_silicon() -> bool:
 
 
 def _normalize_host(host: str) -> str:
-    """Make `host` into a valid Ollama base URL the client can connect to.
+    """The base URL to reach Ollama at, from what somebody typed, pasted or set OLLAMA_HOST to.
 
-    Accepts bare values like '0.0.0.0', 'localhost', 'localhost:11434',
-    'http://example' and rewrites them to include a scheme and (if missing)
-    Ollama's default port 11434. URLs that already include both — or a
-    custom path — keep their port/path.
+    A bare name or address gets a scheme and Ollama's port. An https one keeps https's own:
+    Ollama serves none itself, so what answers there is a proxy. A path stays too, because a
+    proxy may serve Ollama under one, except Ollama's own ("/api/tags", "/v1"), which stand for
+    the server they are on.
 
-    `0.0.0.0` (and the IPv6 equivalent `::`) mean "listen on every
-    interface" — they're valid for `ollama serve` to BIND to, but they are
-    NOT a routable destination for a client to CONNECT to (the connection
-    fails outright on macOS and Windows). Setting `OLLAMA_HOST=0.0.0.0` is
-    the standard way to expose the Ollama server on a LAN, so when we see
-    one of these as a target we rewrite it to the matching loopback address
-    (`127.0.0.1` / `::1`) that actually accepts connections.
+    `0.0.0.0`, `::`, `0` and no host at all (`:11434`) mean "listen on every interface". They
+    are for `ollama serve` to BIND to and the usual way to share Ollama on a network, but no
+    client can CONNECT to them (it fails outright on macOS and Windows), so they become this
+    computer's own address.
+
+    Raises ValueError for what can't be an address, such as a port above 65535.
     """
-    from urllib.parse import urlparse, urlunparse
-
-    s = (host or "").strip().rstrip("/")
-    if not s:
-        return "http://localhost:11434"
-    if "://" not in s:
-        s = "http://" + s
-    p = urlparse(s)
-
-    hostname = p.hostname or ""
-    # "Any interface" bind addresses -> the loopback a client can reach.
-    _LOOPBACK = {
-        "0.0.0.0": "127.0.0.1",
-        "::": "::1",
-        "[::]": "::1",
-        "0": "127.0.0.1",  # `OLLAMA_HOST=0` is shorthand some tools accept
-    }
-    rewritten = _LOOPBACK.get(hostname)
-
-    # Add Ollama's default port only when no port AND no custom path is set
-    # (a path implies a reverse-proxy mount, which has its own routing).
-    needs_default_port = not p.port and not p.path
-
-    if rewritten is not None or needs_default_port:
-        new_host = rewritten if rewritten is not None else hostname
-        # Bracket IPv6 literals so the netloc parses back correctly.
-        if ":" in new_host and not new_host.startswith("["):
-            new_host = f"[{new_host}]"
-        port = p.port or (11434 if needs_default_port else None)
-        netloc = f"{new_host}:{port}" if port else new_host
-        if p.username:
-            cred = p.username + (f":{p.password}" if p.password else "")
-            netloc = f"{cred}@{netloc}"
-        s = urlunparse((p.scheme, netloc, p.path, p.params, p.query, p.fragment))
-    return s
+    text = (host or "").strip().strip("\"'").strip()
+    text = re.sub(r"^(https?):/*", r"\1://", text, flags=re.IGNORECASE)
+    scheme, _, rest = text.partition("://") if "://" in text else ("http", "", text)
+    address, slash, path = rest.partition("/")
+    try:
+        ipaddress.IPv6Address(address)
+        address = f"[{address}]"  # "::1" is how it is written everywhere but in a URL
+    except ValueError:
+        pass
+    p = urlparse(f"{scheme}://{address}{slash}{path}")
+    if p.scheme not in ("http", "https") or re.search(r"\s", address):
+        raise ValueError(f"{host!r} is not an http address")
+    any_interface = {"": "localhost", "0": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}
+    name = any_interface.get(p.hostname or "", p.hostname or "")
+    path = re.sub(r"/(?:api|v1)(?:/.*)?$", "", p.path.rstrip("/"))
+    port = p.port or (11434 if p.scheme == "http" and not path else None)
+    login = p.netloc.rpartition("@")[0]
+    netloc = (f"{login}@" if login else "") + (f"[{name}]" if ":" in name else name)
+    return f"{p.scheme}://{netloc}{f':{port}' if port else ''}{path}"
 
 
 # How every "this Ollama is too old for this model" message starts; `ollama_support` reads it.

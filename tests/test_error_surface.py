@@ -21,6 +21,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+import requests
+
 
 class TestRequestErrorMessages(unittest.TestCase):
     """The model reads these strings and decides what to do next, so they have
@@ -522,3 +525,54 @@ class TestModelCrashMidReply(unittest.TestCase):
 
         errors = [t for k, t in self._run(Client()) if k == "error"]
         self.assertTrue(errors[0].startswith("the retry failed too: the model crashed"))
+
+
+# What each of these means to somebody who types it, or sets it as OLLAMA_HOST for `ollama serve`.
+ADDRESSES = [
+    ("", "http://localhost:11434"),
+    ("localhost", "http://localhost:11434"),
+    (' "http://localhost:11434/" ', "http://localhost:11434"),
+    ("0.0.0.0:11434", "http://127.0.0.1:11434"),
+    ("http://0.0.0.0:8080", "http://127.0.0.1:8080"),
+    (":11434", "http://localhost:11434"),
+    ("http://:8000", "http://localhost:8000"),
+    ("::", "http://[::1]:11434"),
+    ("::1", "http://[::1]:11434"),
+    ("[::]:11434", "http://[::1]:11434"),
+    ("fe80::1", "http://[fe80::1]:11434"),
+    ("192.168.1.20", "http://192.168.1.20:11434"),
+    ("http://192.168.1.20:8080/", "http://192.168.1.20:8080"),
+    ("http:/localhost:11434", "http://localhost:11434"),
+    ("http://", "http://localhost:11434"),
+    # Ollama serves no https of its own, so what does is a proxy, on https's own port.
+    ("https://ollama.example.com", "https://ollama.example.com"),
+    ("https://ollama.example.com:8443", "https://ollama.example.com:8443"),
+    ("https://example.com/ollama", "https://example.com/ollama"),
+    # Copied from a page about its API, or from another program's settings.
+    ("http://localhost:11434/api/tags", "http://localhost:11434"),
+    ("http://localhost:11434/v1/", "http://localhost:11434"),
+    ("https://example.com/ollama/api/", "https://example.com/ollama"),
+    ("HTTP://LocalHost:11434", "http://localhost:11434"),
+    ("http://me:secret@192.168.1.20", "http://me:secret@192.168.1.20:11434"),
+]
+
+
+@pytest.mark.parametrize(("typed", "address"), ADDRESSES)
+def test_an_address_means_what_the_person_meant(typed, address):
+    from cagentic.ollama_client import OllamaClient
+
+    assert OllamaClient(typed).host == address
+
+
+@pytest.mark.parametrize(
+    "typed", ["localhost:99999", "localhost:abc", "my computer", "tcp://localhost", "C:\\Ollama"]
+)
+def test_an_address_nobody_can_use_does_not_keep_the_app_from_starting(typed, monkeypatch):
+    # Saved by a version that checked too late, or set by hand: every client was refused, the
+    # app ended before its window opened, and nothing in it could repair the setting.
+    from cagentic.providers import build_client
+
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    assert build_client({"host": typed}).host == "http://localhost:11434"
+    monkeypatch.setenv("OLLAMA_HOST", typed)
+    assert build_client({}).host == "http://localhost:11434"

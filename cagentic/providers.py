@@ -323,12 +323,18 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
 
     if provider == "ollama":
         from . import tuning
-        from .ollama_client import OllamaClient
+        from .ollama_client import OllamaClient, _normalize_host
 
         raw_host = os.environ.get("OLLAMA_HOST") or cfg.get("host", "http://localhost:11434")
-        if not isinstance(raw_host, str):
-            _log.warning("ignoring invalid host=%r; using localhost", raw_host)
-            raw_host = "http://localhost:11434"
+        try:
+            if not isinstance(raw_host, str):
+                raise ValueError("not text")
+            host = _normalize_host(raw_host)
+        except ValueError as exc:
+            # One wrong digit in a saved port and the app didn't start any more, so nothing in it
+            # could put the setting right. Ollama itself falls back on its own port, too.
+            _log.warning("ignoring invalid host=%r (%s); using localhost", raw_host, exc)
+            host = "http://localhost:11434"
         keep_alive = _config.get_value(cfg, "ollama.keep_alive", "30m")
         if isinstance(keep_alive, bool) or not isinstance(
             keep_alive, (str, int, float, type(None))
@@ -336,7 +342,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             _log.warning("ignoring invalid ollama.keep_alive=%r; using 30m", keep_alive)
             keep_alive = "30m"
         return OllamaClient(
-            host=raw_host,
+            host=host,
             connect_timeout=_positive_float(cfg, "ollama.connect_timeout", 15.0),
             read_timeout=_positive_float(cfg, "ollama.read_timeout", 1800.0),
             nonstream_read_timeout=_positive_float(cfg, "ollama.nonstream_read_timeout", 1800.0),
