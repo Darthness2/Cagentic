@@ -25,6 +25,7 @@ from cagentic.magnitude_client import MagnitudeClient
 from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 MODEL = "hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf"
+OTHER = "hf:unsloth/Other-8B-A1B-GGUF/Other-8B-A1B-Q4_K_M.gguf"
 
 
 def record(state, **over):
@@ -803,6 +804,41 @@ def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):
     monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: pytest.fail("started"))
     assert magnitude.engine.ensure()
     magnitude.engine.stop()
+
+
+def test_nothing_starts_it_again_once_the_app_quits(monkeypatch):
+    # Whoever waited for its start tried again at once: a second Magnitude 2 ms after the quit had
+    # ended the first, and nobody was left to end that one.
+    started = []
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    monkeypatch.setattr(
+        magnitude.subprocess, "Popen", lambda *_a, **_k: started.append(_Process()) or started[-1]
+    )
+    monkeypatch.setattr(magnitude.subprocess, "run", lambda *_a, **_k: started[-1].terminate())
+    answers = []
+    waiting = threading.Thread(
+        target=lambda: answers.extend([magnitude.engine.ensure(), magnitude.engine.ensure()])
+    )
+    waiting.start()
+    while not started:
+        time.sleep(0.01)
+    magnitude.engine.stop()
+    waiting.join(5)
+    assert answers == [False, False] and len(started) == 1 and started[0].ended
+
+
+def test_quitting_frees_what_we_loaded_into_somebody_elses_magnitude(cli):
+    # Ours ends with the app, and the memory with it. One that its own app started goes on, and
+    # held the 35 GB that Cagentic had put there.
+    theirs = record({"_tag": "Installed", "residencyState": {"_tag": "Ready"}}, modelId=OTHER)
+    cli.models = [record(INSTALLED), theirs]
+    magnitude.engine.rows()
+    magnitude.engine.act("load", MODEL)
+    magnitude.engine.limit_context(OTHER)  # what a message to it does; it was there already
+    cli.calls.clear()
+    magnitude.engine.stop()
+    assert [c[1:3] for c in cli.calls if c[1] != "list"] == [["stop", MODEL]]
 
 
 def test_an_engine_that_comes_back_by_itself_is_waited_for(monkeypatch):

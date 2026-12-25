@@ -463,6 +463,8 @@ class Engine:
         self.trouble = NOT_RUNNING  # why it didn't start the last time that was tried
         self._install_lock = threading.Lock()
         self._live: set[str] = set()  # what this process is downloading right now
+        self._ours: set[str] = set()  # what is in memory because this process asked for it
+        self._over = False  # the app quits, and nobody would end a Magnitude started now
         self._own_memory: bool | None = None
         self._known: list[dict] | None = None
         self._sized: set[str] = set()
@@ -482,6 +484,8 @@ class Engine:
             if alive(url) or self._answers(url, self.COMES_BACK):
                 return True
             self._end_process()
+            if self._over:
+                return False
             _log.info("starting Magnitude")
             try:
                 process = subprocess.Popen(  # noqa: S603 - a located binary, fixed arguments
@@ -490,11 +494,12 @@ class Engine:
             except OSError:
                 _log.warning("could not start Magnitude", exc_info=True)
                 return False
-            self._process = process
+            self._process = process  # before the look at `_over`: `stop` does it in reverse
             if self._answers(url, START_TIMEOUT):
                 self._discard_cut_off()
                 return True
-            _log.warning("Magnitude did not start (exit code %s)", process.poll())
+            if not self._over:
+                _log.warning("Magnitude did not start (exit code %s)", process.poll())
             self._end_process()
             self.trouble = NOT_RUNNING
             if _health(url) is not None and not alive(url):
@@ -509,24 +514,31 @@ class Engine:
         process = self._process
         deadline = time.monotonic() + within
         while process is not None and process.poll() is None and time.monotonic() < deadline:
+            if self._over:
+                break
             if alive(url):
                 return True
             time.sleep(0.25)
         return False
 
     def stop(self) -> None:
-        """The app quits: end its downloads, and the copy of Magnitude it started.
+        """The app quits: end its downloads, and the copy of Magnitude it started. One that isn't
+        ours, such as its own app, goes on, without the models that this process put in memory.
 
         Within about eight seconds, whatever hangs: the program ends soon after, and a Magnitude
         that is still there then keeps the memory of its model until the computer restarts.
         """
+        self._over = True
         with self._lock:
             downloads = set(self._live)
         deadline = time.monotonic() + GOODBYE
         called_off, busy = set(), set()
-        if downloads and alive(base_url()):
-            called_off = self._all_at_once([("cancel", model) for model in downloads], deadline)
-        if not self._end_process() and called_off:
+        asked = [("cancel", model) for model in downloads]
+        if self._process is None or self._process.poll() is not None:
+            asked += [("stop", model) for model in self._ours]
+        if asked and alive(base_url()):
+            called_off = self._all_at_once(asked, deadline)
+        if not self._end_process() and called_off & downloads:
             # One that isn't ours goes on, maybe with somebody else's download from there.
             try:
                 left = max(0.5, deadline - time.monotonic())
@@ -617,6 +629,8 @@ class Engine:
             raise MagnitudeError("That isn't a model Magnitude can use.")
         if action == "load":
             self.limit_context(model)
+        elif action in ("stop", "rm"):
+            self._ours.discard(model)
         try:
             # A pull answers once it is queued, but looks the files up on Hugging Face first.
             self._run("models", action, model, timeout=180.0 if action == "pull" else 60.0)
@@ -645,6 +659,9 @@ class Engine:
         A size somebody chose in Magnitude is theirs and stays. Best-effort: without this the
         model still answers, only slower.
         """
+        listed = {m["id"]: m["state"] for m in self._models.last().value or []}
+        if listed.get(model) not in _RESIDENT:
+            self._ours.add(model)
         if model in self._sized or not valid_model(model) or not alive(base_url()):
             return
         try:
