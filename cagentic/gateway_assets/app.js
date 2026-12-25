@@ -1774,9 +1774,21 @@ function wireMsgActions(row, idx, rawText, displayText){
   _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row.querySelector('.bubble').textContent||'');
   row.querySelector('[data-act="edit"]').onclick=()=>editMsg(idx,row,displayText??rawText);
 }
+// Edit and Regenerate wait for the reply that is running. They used to do nothing at all then.
+function waitForReply(){
+  if(state.busy) toast('Wait for the reply to finish, or stop it first.');
+  return state.busy;
+}
+// Everything after the message goes with its old answer, and nothing brings it back. With later
+// messages there, say so first.
+function confirmRewind(row,opts,go){
+  const rows=[...getThread().querySelectorAll('.msg-row.user')], later=rows.length-1-rows.indexOf(row);
+  if(later<1){ go(); return; }
+  showConfirm((later===1?'The message you sent after it, and its reply,':'The '+later+' messages you sent after it, and their replies,')+' will be removed from this chat.',go,opts);
+}
 // Regenerate: find the user turn this reply answered and re-run it.
 function regenerate(replyRow){
-  if(state.busy) return;
+  if(waitForReply()) return;
   const thread=getThread();
   const kids=[...thread.children];
   let userRow=null;
@@ -1787,7 +1799,20 @@ function regenerate(replyRow){
   const rows=[...thread.querySelectorAll('.msg-row.user')];
   const idx=rows.indexOf(userRow);
   const text=userRow._rawMessage||userRow.querySelector('.bubble').textContent||'';
-  streamEdit(idx,text);
+  confirmRewind(userRow,{title:'Regenerate this reply?',ok:'Regenerate'},()=>streamEdit(idx,text));
+}
+// Edit and Regenerate name a message by the id the gateway gave it. Its place on the page is not
+// its place in the saved chat once a long chat has been trimmed here or condensed there: sending
+// that replaced an older message and deleted everything after it. A turn stopped early can end
+// before the page heard the id, so ids are also read back from the saved chat, newest first.
+function adoptIds(cur){
+  if(cur.id!==state.currentId) return;
+  const rows=[...log.querySelectorAll('.msg-row.user')], saved=(cur.messages||[]).filter(m=>m.role==='user');
+  while(rows.length&&saved.length){
+    const row=rows.pop(), m=saved.pop();
+    if(String(m.content||'').trim()!==String(row._rawMessage||'').trim()) return;
+    row._id=m.id;
+  }
 }
 const UPLOAD_MARKER='.cagentic/uploads/';
 function _splitUserPayload(raw, explicitAttachments){
@@ -1825,7 +1850,7 @@ function addUser(text,presentation={}){
   const displayText=presentation.displayText!==undefined?presentation.displayText:parsed.text;
   const idx=_userMsgIdx++;
   const r=document.createElement('div'); r.className='msg-row user'; r.dataset.idx=idx;
-  r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments;
+  r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText);
@@ -1868,13 +1893,20 @@ async function reconcileCurrent(message){
     return false;
   }
 }
+// Resolves to false when the gateway refused and nothing was changed.
 async function streamEdit(idx,text){
-  resetLive();
-  showThinking(); setOrbLabel(_curVerb+'\u2026'); setBusy(true); compactOrb(true);
+  const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
+  resetLive(); live.userRow=target;
+  showThinking(); setOrbLabel(_curVerb+'\u2026'); setBusy(true); compactOrb(true); input.focus({preventScroll:true});
+  _abortCtrl=new AbortController();
   try{
-    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:idx,message:text})});
+    if(target&&!target._id) adoptIds(requireCurrent(await api('/api/bootstrap')));
+    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text}),signal:_abortCtrl.signal});
+    if(response.status===409){
+      const why=String((await response.json().catch(()=>({}))).error||'');
+      clearThinking(); finishTurn(false,false); addNote(why||'This message can\u2019t be sent again.',true); return false;
+    }
     if(!response.ok||!response.body) throw new Error('Edit request failed'+(response?' ('+response.status+')':'')+'.');
-    const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
     if(target){
       // The indicator was appended after the turn being regenerated, so the
       // history truncation removes it along with the stale reply. Reattach the
@@ -1897,7 +1929,7 @@ async function streamEdit(idx,text){
 }
 
 function editMsg(idx,row,origText){
-  if(state.busy) return;
+  if(waitForReply()) return;
   row.classList.add('editing');
   const bubble=row.querySelector('.bubble');
   const actions=row.querySelector('.msg-actions');
@@ -1914,14 +1946,19 @@ function editMsg(idx,row,origText){
   actions.innerHTML='<button class="msg-act-btn edit-cancel" type="button" title="Cancel (Esc)"><span>Cancel</span></button>'+
     '<button class="msg-act-btn edit-save" type="button" title="Send (Enter)"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
   const save=()=>{
-    const newText=ta.value.trim(); if(!newText){cancel();return;}
+    if(!ta.value.trim()){cancel();return;}
+    if(!waitForReply()) confirmRewind(row,{title:'Send the edited message?',ok:'Send'},resend);
+  };
+  const resend=async()=>{
+    const newText=ta.value.trim();
     row.classList.remove('editing');
     const mentions=originalAttachments.filter(a=>a.path).map(a=>a.path.includes(' ')?'@"'+a.path+'"':'@'+a.path).join(' ');
     const newRaw=mentions?newText+'\n\n'+mentions:newText;
     row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=originalAttachments;
     bubble.innerHTML='<div class="user-message-text">'+esc(newText)+'</div>'+_userAttachmentsHTML(originalAttachments);
     actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText);
-    streamEdit(idx,newRaw);
+    // Refused: the message keeps its old text, and the new text is not lost.
+    if(await streamEdit(idx,newRaw)===false){ cancel(); restoreComposerDraft(newRaw,{displayText:newText,attachments:originalAttachments}); input.focus(); }
   };
   const cancel=()=>{
     row.classList.remove('editing');
@@ -2407,7 +2444,9 @@ function handle(ev){
   // anything and must not dismiss the thinking indicator.
   if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
   if(k!=='thinking'&&k!=='context'&&k!=='chat_titled') finishThinking();
-  if(k==='delta'){
+  if(k==='user'){
+    if(d.id&&live.userRow) live.userRow._id=d.id;
+  } else if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.row.classList.remove('tool-only');
     live.raw+=d.text||'';
@@ -3078,7 +3117,7 @@ function setCurrent(cur){
     let row;
     if(m.role==='user'){
       if(pendingTools.length||pendingThinks.length){ const toolsRow=withThinks(addAssistant('',pendingTools)); toolsRow.style.setProperty('--i',Math.min(idx++,5)); pendingTools=[]; }
-      row=addUser(m.content); idx++;
+      row=addUser(m.content,{id:m.id}); idx++;
     }
     else {
       pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim())); pendingMs+=m.thinking_ms||0;
@@ -3224,7 +3263,7 @@ async function refreshChats(){
   try{
     const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
     renderSessions(); setConversationTitle(current.title); setOrbLabel(current.title||'New Chat');
-    setConnectionState('online');
+    adoptIds(current); setConnectionState('online');
   }catch(e){ setConnectionState('offline'); }
 }
 
@@ -3671,8 +3710,9 @@ async function send(text,presentation={}){
       if(d.ok && d.action && d.action.type==='retry'){
         clearThinking(); setBusy(false);
         const rows=[...getThread().querySelectorAll('.msg-row.user')];
-        const idx=Number(d.action.index), row=rows[idx];
-        if(!Number.isInteger(idx)||!row){ addNote('Nothing to retry in this chat.',true); return; }
+        const idx=rows.length-1, row=rows[idx];
+        if(!row){ addNote('Nothing to retry in this chat.',true); return; }
+        row._id=d.action.id||row._id;
         streamEdit(idx,String(d.action.message||''));
         return;
       }
@@ -3683,7 +3723,7 @@ async function send(text,presentation={}){
   }
   if(log.querySelector('.j-empty')) clearLog();
   const optimistic=addUser(text,presentation);
-  resetLive();
+  resetLive(); live.userRow=optimistic;
   showThinking(); setOrbLabel(_curVerb+'\u2026'); setBusy(true); compactOrb(true);
   _abortCtrl=new AbortController();
   let res;

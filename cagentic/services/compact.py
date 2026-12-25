@@ -155,6 +155,7 @@ def snip_compact(messages: list[dict]) -> int:
             and kept[-1].get("role") == role
             and not kept[-1].get("tool_calls")
             and not tool_calls
+            and not m.get("_id")
             and (kept[-1].get("content") or "") == (m.get("content") or "")
         ):
             removed += 1
@@ -170,7 +171,13 @@ def snip_compact(messages: list[dict]) -> int:
 
 
 def context_collapse(messages: list[dict]) -> int:
-    """Merge consecutive same-role plain-text messages. Returns count merged."""
+    """Merge consecutive same-role plain-text messages. Returns count merged.
+
+    A message with an ``_id`` is one the user sent, so the saved chat keeps it as it is: two in a
+    row (the first got no reply) used to become one bubble, and from then on Edit and Regenerate
+    replaced a later message than the one picked. The request to the model has no ids, and there
+    they are merged (engine._request_messages).
+    """
     if len(messages) < 2:
         return 0
     out: list[dict] = []
@@ -185,11 +192,14 @@ def context_collapse(messages: list[dict]) -> int:
             and out[-1].get("role") == role
             and not out[-1].get("tool_calls")
             and not out[-1].get("name")
+            and not (m.get("_id") or out[-1].get("_id"))
         ):
             prev = out[-1]
             prev["content"] = (
                 (prev.get("content") or "") + "\n\n" + (m.get("content") or "")
             ).strip()
+            if m.get("images"):
+                prev["images"] = [*(prev.get("images") or []), *m["images"]]
             merged += 1
             continue
         out.append(m)

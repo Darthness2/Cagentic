@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import tempfile
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,7 +39,9 @@ from .services.compact import (
     BOUNDARY_MARKER,
     SUMMARY_MARKER,
     approx_schema_tokens,
+    context_collapse,
     manage_context,
+    snip_compact,
 )
 from .services.compact import (
     approx_tokens as estimate_tokens,
@@ -1404,6 +1407,7 @@ class QueryEngine:
         prompt: str,
         *,
         display_prompt: str | None = None,
+        page_context: str = "",
     ) -> Iterator[Message]:
         """Run one user turn, firing the Stop hook however the turn ends.
 
@@ -1414,18 +1418,42 @@ class QueryEngine:
         """
         start = len(self.messages)
         try:
-            yield from self._submit_message(prompt, display_prompt=display_prompt)
+            yield from self._submit_message(
+                prompt, display_prompt=display_prompt, page_context=page_context
+            )
         finally:
             hooks.emit("Stop", self._hook_payload(event="Stop"), self.config)
             tool_calls = sum(1 for m in self.messages[start:] if m.get("role") == "tool")
             self.learner.note_turn(tool_calls)
             self.maybe_learn()
 
+    def user_message(
+        self, prompt: str, visible_prompt: str, page_context: str = ""
+    ) -> tuple[dict, int]:
+        """The message a turn adds to the chat, and how many files came with it."""
+        user_msg = process_user_input(prompt, workspace=self.state.workspace, home=self.state.home)
+        attachment_count = int(user_msg.pop("_attachment_count", 0))
+        if page_context:
+            # Added after the @mentions are read: a web page that says "@~/notes.txt" must not
+            # attach that file. Kept by itself too, so Edit and Regenerate can send it again.
+            user_msg["content"] = f"{page_context}\n\n{user_msg['content']}"
+            user_msg["_page_context"] = page_context
+        if str(user_msg.get("content") or "") != visible_prompt:
+            # Display-only metadata is deliberately stripped by
+            # normalize_messages_for_api, so providers still receive the full
+            # model-facing content and never see this duplicate field.
+            user_msg["_display_content"] = visible_prompt
+        # What Edit and Regenerate name the message by. They used to send its position, which
+        # is a different message as soon as the page and the saved chat count differently.
+        user_msg["_id"] = uuid.uuid4().hex
+        return user_msg, attachment_count
+
     def _submit_message(
         self,
         prompt: str,
         *,
         display_prompt: str | None = None,
+        page_context: str = "",
     ) -> Iterator[Message]:
         """Run one user turn.
 
@@ -1433,7 +1461,8 @@ class QueryEngine:
         browser-page context. ``display_prompt`` is the text the user actually
         submitted. Keeping the two separate prevents a saved web chat from
         changing shape after reload and exposing a large inline attachment as
-        if the user had pasted it into the composer.
+        if the user had pasted it into the composer. ``page_context`` is the
+        text of the web pages added to the message.
         """
         # `_usage` accumulates for the whole session, so a per-turn figure has
         # to be a delta against this snapshot. Without it the "tokens ... in"
@@ -1477,14 +1506,8 @@ class QueryEngine:
             # Allowed, with something to say. It goes in as context the model
             # reads rather than as chat the user has to scroll past.
             prompt = f"{prompt}\n\n[hook] {prompt_note}"
-        user_msg = process_user_input(prompt, workspace=self.state.workspace, home=self.state.home)
-        attachment_count = int(user_msg.pop("_attachment_count", 0))
-        if str(user_msg.get("content") or "") != visible_prompt:
-            # Display-only metadata is deliberately stripped by
-            # normalize_messages_for_api, so providers still receive the full
-            # model-facing content and never see this duplicate field.
-            user_msg["_display_content"] = visible_prompt
-        yield Message("user", {"text": visible_prompt})
+        user_msg, attachment_count = self.user_message(prompt, visible_prompt, page_context)
+        yield Message("user", {"text": visible_prompt, "id": user_msg["_id"]})
         if attachment_count:
             noun = "file" if attachment_count == 1 else "files"
             yield Message("info", {"text": f"attached {attachment_count} {noun} to this turn"})
@@ -1874,6 +1897,10 @@ class QueryEngine:
 
     def _request_messages(self) -> list[dict]:
         messages = normalize_messages_for_api(self.messages)
+        # Two messages in a row (the first got no reply) stay two in the chat, but many chat
+        # templates insist that roles alternate, so the model reads them as one.
+        snip_compact(messages)
+        context_collapse(messages)
         if self._nudge:
             # Said to the model, not by the user, so it is never part of the chat.
             messages.append({"role": "user", "content": self._nudge})

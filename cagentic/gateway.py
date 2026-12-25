@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import inspect
 import json
 import logging
@@ -107,6 +108,12 @@ LAN_PAUSED = (
 
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
+
+# What Edit and Regenerate get when the message is no longer in the chat's history.
+CONDENSED = (
+    "Older messages in this chat were condensed to save space, so this one can't be sent again. "
+    "Write a new message instead."
+)
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
@@ -250,14 +257,46 @@ _HIDDEN_USER_PREFIXES = (
 
 
 def _visible_user_indices(messages: list[dict]) -> list[int]:
-    """Indices whose user messages are actually rendered in the web chat."""
+    """Indices whose user messages are actually rendered in the web chat.
+
+    A message with an id was sent by the user, however it begins: one that started with
+    "You called me yesterday" was taken for the engine's own note and vanished on reload.
+    """
     return [
         index
         for index, message in enumerate(messages)
         if message.get("role") == "user"
         and bool(str(message.get("content") or "").strip())
-        and not str(message.get("content") or "").strip().startswith(_HIDDEN_USER_PREFIXES)
+        and (
+            message.get("_id")
+            or not str(message.get("content") or "").strip().startswith(_HIDDEN_USER_PREFIXES)
+        )
     ]
+
+
+def _name_user_messages(messages: list[dict]) -> None:
+    """Give the user's messages ids in a chat saved before the engine did.
+
+    Worked out from the message, so a page that is still open after the app restarted
+    asks for the same ones.
+    """
+    for n, index in enumerate(_visible_user_indices(messages)):
+        message = messages[index]
+        if not message.get("_id"):
+            seed = f"{n}\n{message.get('content')}".encode("utf-8", "replace")
+            message["_id"] = hashlib.sha256(seed).hexdigest()[:32]
+
+
+def _find_user_message(messages: list[dict], index: int, message_id: str = "") -> int | None:
+    """Where the message a client means sits, or None when the chat no longer has it.
+
+    By id, which names one message whatever the page shows. Only a client that has no
+    ids is answered by position among the visible user messages.
+    """
+    if message_id:
+        return next((i for i, m in enumerate(messages) if m.get("_id") == message_id), None)
+    visible = _visible_user_indices(messages)
+    return visible[index] if 0 <= index < len(visible) else None
 
 
 class _GatewayHTTPServer(ThreadingHTTPServer):
@@ -1285,7 +1324,10 @@ class Gateway:
             content = (m.get("content") or "").strip()
             if role == "user":
                 if i in visible_users:
-                    out.append({"role": "user", "content": _display_user_content(m)})
+                    shown = {"role": "user", "content": _display_user_content(m)}
+                    if m.get("_id"):
+                        shown["id"] = m["_id"]
+                    out.append(shown)
             elif role == "assistant":
                 tool_calls = m.get("tool_calls") or []
                 tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]
@@ -1438,6 +1480,7 @@ class Gateway:
         return {"id": self.session["id"], **self.engine.context_usage()}
 
     def current_chat(self) -> dict:
+        _name_user_messages(self.engine.messages)
         current = {
             "id": self.session["id"],
             "title": self.session.get("title") or "New chat",
@@ -3555,33 +3598,40 @@ class Gateway:
 
     # -- a chat turn --------------------------------------------------------
 
-    def edit_and_resend(self, index: int, message: str, emit) -> None:
-        """Truncate history after the *index*-th user message, replace its text
-        with *message*, and re-run the turn from that point."""
+    def edit_and_resend(self, index: int, message: str, emit, message_id: str = "") -> None:
+        """Truncate history after the user message named by *message_id* (or, for a client
+        without ids, the *index*-th one), replace its text with *message*, and re-run the turn
+        from that point."""
         # Like delete_message and the other history-mutators, interrupt any
         # in-flight turn first so it can't keep appending into the history we
         # are about to rewrite.
         if not self._interrupt_turn():
             emit("error", {"text": "Cagentic is still working on the previous message."})
             return
-        # Find user messages in the engine's message list
-        user_indices = _visible_user_indices(self.engine.messages)
-        if index < 0 or index >= len(user_indices):
+        target = _find_user_message(self.engine.messages, index, message_id)
+        if target is None:
             self._turn_lock.release()
-            emit("error", {"text": f"invalid message index {index}"})
+            emit("error", {"text": CONDENSED})
             return
-        target = user_indices[index]
+        # The web page it was sent with belongs to the question, not to one answer.
+        page = str(self.engine.messages[target].get("_page_context") or "")
         # Truncate to before the target user message so submit_message adds it fresh
         self.engine.messages = self.engine.messages[:target]
         self._active_emit = emit
         self._thread_context.emit = emit
         self.engine.model = self.agent.model
+        completed = False
+        partial = _PartialReply()
         try:
             self._rebuild_suffix()
             # A re-run is still a turn in this chat, so it runs under the chat's own profile and
             # approval mode. Without this an edited message quietly ignored both.
             with self._chat_settings_applied(self.session, self.engine, self.agent.state):
-                for ev in self.engine.submit_message(message):
+                for ev in self.engine.submit_message(
+                    message, **({"page_context": page} if page else {})
+                ):
+                    completed = completed or ev.kind == "done"
+                    partial.note(ev)
                     emit(ev.kind, ev.data)
         except _ClientGone:
             raise
@@ -3591,22 +3641,23 @@ class Gateway:
         finally:
             self._active_emit = None
             self._thread_context.emit = None
+            if not completed:
+                partial.keep(self.engine.messages)
             try:
                 self._save_current()
             except Exception:
                 _log.warning("failed to save chat after edit_and_resend", exc_info=True)
             self._turn_lock.release()
 
-    def delete_message(self, index: int) -> dict:
-        """Delete the *index*-th user message and everything after it."""
+    def delete_message(self, index: int, message_id: str = "") -> dict:
+        """Delete a user message (see _find_user_message) and everything after it."""
         locked = self._interrupt_turn()
         if not locked:
             return {"error": "Cagentic is still working on the previous message."}
         try:
-            user_indices = _visible_user_indices(self.engine.messages)
-            if index < 0 or index >= len(user_indices):
-                return {"error": f"invalid message index {index}"}
-            target = user_indices[index]
+            target = _find_user_message(self.engine.messages, index, message_id)
+            if target is None:
+                return {"error": "That message is no longer in this chat."}
             # Truncate everything from this user message onward
             self.engine.messages = self.engine.messages[:target]
             self._save_current()
@@ -3633,7 +3684,8 @@ class Gateway:
             # Refresh the user's live goals/calendar context before every turn.
             self._rebuild_suffix()
             display_message = message
-            model_message = self._consume_pending_context(message)
+            page = self._consume_pending_context(message).removesuffix(message).strip()
+            extra = {"page_context": page} if page else {}
             # Inside the turn lock, so the chat's own profile and approval mode apply to this
             # turn and are put back before anything else uses the shared engine.
             with self._chat_settings_applied(
@@ -3642,10 +3694,16 @@ class Gateway:
                 if should_autotitle and not self._title_before_reply(
                     self.engine, self.session, display_message, emit
                 ):
+                    # Stopped before the reply began. The message stays in the chat, as after
+                    # any other Stop: the page showed it, and a reload lost it.
+                    stopped, _files = self.engine.user_message(message, display_message, page)
+                    self.engine.messages.append(stopped)
+                    emit("user", {"text": display_message, "id": stopped["_id"]})
                     return
                 for ev in self.engine.submit_message(
-                    model_message,
+                    message,
                     display_prompt=display_message,
+                    **extra,
                 ):
                     if ev.kind == "done":
                         completed = True
@@ -4199,13 +4257,17 @@ class Gateway:
             user_indices = _visible_user_indices(self.engine.messages)
             if not user_indices:
                 return {"ok": False, "text": "nothing to retry yet"}
-            visible_index = len(user_indices) - 1
-            content = str(self.engine.messages[user_indices[-1]].get("content") or "").strip()
-            return {
-                "ok": True,
-                "text": "retrying the most recent message",
-                "action": {"type": "retry", "index": visible_index, "message": content},
+            last = self.engine.messages[user_indices[-1]]
+            # What the user wrote, not what the model was sent: re-sending the text of an
+            # attached file as the message put the whole file in the bubble, and in the chat twice.
+            action = {
+                "type": "retry",
+                "index": len(user_indices) - 1,
+                "message": _display_user_content(last),
             }
+            if last.get("_id"):
+                action["id"] = last["_id"]
+            return {"ok": True, "text": "retrying the most recent message", "action": action}
 
         return {
             "ok": False,
@@ -4586,11 +4648,18 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chat/edit":
             b = self._body()
-            self._stream_chat_edit(int(b.get("index", 0)), str(b.get("message", "")).strip())
+            message_id = str(b.get("id") or "")
+            if message_id and _find_user_message(gw.engine.messages, -1, message_id) is None:
+                # Answered before the stream begins, so the page can leave the chat as it is.
+                self._json({"error": CONDENSED}, status=409)
+                return
+            self._stream_chat_edit(
+                int(b.get("index") or 0), str(b.get("message", "")).strip(), message_id
+            )
             return
         if path == "/api/chat/delete-msg":
             b = self._body()
-            self._json(self._gw().delete_message(int(b.get("index", 0))))
+            self._json(gw.delete_message(int(b.get("index") or 0), str(b.get("id") or "")))
             return
         if path == "/api/answer":
             b = self._body()
@@ -4876,7 +4945,7 @@ class _Handler(BaseHTTPRequestHandler):
         except _ClientGone:
             return
 
-    def _stream_chat_edit(self, index: int, message: str) -> None:
+    def _stream_chat_edit(self, index: int, message: str, message_id: str = "") -> None:
         emit = self._begin_sse()
         if not message:
             try:
@@ -4888,7 +4957,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._gw()._model_spec:
                 emit("error", {"text": NO_MODEL})
                 return
-            self._gw().edit_and_resend(index, message, emit)
+            self._gw().edit_and_resend(index, message, emit, message_id)
             emit("end", {})
         except _ClientGone:
             return
