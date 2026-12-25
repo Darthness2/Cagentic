@@ -9,11 +9,15 @@ away context it never needed to lose, while an 8k local model never reached
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
 import unittest
+from unittest import mock
 
-from cagentic import command_utils
+from cagentic import command_utils, tuning
 from cagentic.config import _DEFAULTS, set_model_capability
-from cagentic.engine import COMPACT_FRACTION, COMPACT_MIN_TOKENS
+from cagentic.engine import COMPACT_FRACTION
 from cagentic.providers import context_window_for
 from cagentic.tools import TOOL_GROUPS
 
@@ -26,6 +30,19 @@ def _cfg(**over):
     cfg = copy.deepcopy(_DEFAULTS)
     cfg.update(over)
     return cfg
+
+
+def _use_empty_folders(test: unittest.TestCase) -> None:
+    """Keep *test* away from the settings and the AGENTS.md of whoever runs it: an engine opens
+    the database, and `--doctor` writes a probe and reads the project's instructions."""
+    folder = tempfile.mkdtemp()
+    # Windows can't delete a database that is still open.
+    test.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+    test.addCleanup(os.chdir, os.getcwd())
+    os.chdir(folder)
+    settings = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": folder})
+    settings.start()
+    test.addCleanup(settings.stop)
 
 
 class TestContextWindowFor(unittest.TestCase):
@@ -93,6 +110,9 @@ class TestCommandUtilsBridge(unittest.TestCase):
 class TestCompactThreshold(unittest.TestCase):
     """The threshold has to track the model, not a module constant."""
 
+    def setUp(self) -> None:
+        _use_empty_folders(self)
+
     def _engine(self, model_spec: str, cfg: dict):
         from pathlib import Path
 
@@ -118,13 +138,14 @@ class TestCompactThreshold(unittest.TestCase):
         engine = self._engine("llama3:8b", cfg)
         threshold = engine.compact_threshold()
         self.assertLess(threshold, 8192, "would overflow the model's own window")
-        self.assertGreaterEqual(threshold, COMPACT_MIN_TOKENS)
+        self.assertGreater(threshold, 4096)
 
-    def test_tiny_window_does_not_produce_a_thrashing_threshold(self) -> None:
+    def test_a_tiny_window_still_leaves_room_for_the_reply(self) -> None:
         cfg = _cfg()
-        cfg["ollama"]["num_ctx"] = 512
+        cfg["ollama"]["num_ctx"] = 1024
         engine = self._engine("llama3:8b", cfg)
-        self.assertEqual(engine.compact_threshold(), COMPACT_MIN_TOKENS)
+        # A flat minimum of 4,000 tokens was eight times what this model can read.
+        self.assertEqual(engine.compact_threshold(), 1024 * 3 // 4)
 
 
 class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):
@@ -140,6 +161,9 @@ class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):
     These tests pin the relationship, not the numbers, so retuning either side
     stays free as long as the floor keeps its room.
     """
+
+    def setUp(self) -> None:
+        _use_empty_folders(self)
 
     def _floor(self, groups=None) -> int:
         from pathlib import Path
@@ -158,7 +182,7 @@ class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):
     def test_the_default_floor_fits_the_default_window(self) -> None:
         from cagentic.tools import DEFAULT_GROUPS
 
-        window = _DEFAULTS["ollama"]["num_ctx"]
+        window = tuning.context_length(_DEFAULTS)
         floor = self._floor(DEFAULT_GROUPS)
         self.assertLess(
             floor / window,
@@ -170,7 +194,7 @@ class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):
     def test_enabling_the_assistant_groups_still_leaves_room(self) -> None:
         from cagentic.tools import ASSISTANT_GROUPS, DEFAULT_GROUPS
 
-        window = _DEFAULTS["ollama"]["num_ctx"]
+        window = tuning.context_length(_DEFAULTS)
         floor = self._floor(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
         self.assertLess(
             floor / window,
@@ -190,6 +214,17 @@ class ShippedDefaultsLeaveRoomToWork(unittest.TestCase):
         )
         check = next(c for c in report["checks"] if c["name"] == "context_floor")
         self.assertFalse(check["ok"], "an unusable floor must be a failing check")
+
+    def test_doctor_measures_what_a_small_model_is_really_given(self) -> None:
+        # An 8K model gets fewer tools. Counting all of them called a setup broken that works. A
+        # 4K one gets none, and that is worth a warning although its prompt is short.
+        from cagentic import diagnostics
+
+        for window, fits, says in ((8192, True, "tools + system"), (4096, False, "only chat")):
+            report = diagnostics.run({"model": "ollama:llama3.2", "ollama": {"num_ctx": window}})
+            check = next(c for c in report["checks"] if c["name"] == "context_floor")
+            self.assertEqual(check["ok"], fits, check["detail"])
+            self.assertIn(says, check["detail"])
 
     def test_doctor_passes_on_the_shipped_defaults(self) -> None:
         from cagentic import diagnostics

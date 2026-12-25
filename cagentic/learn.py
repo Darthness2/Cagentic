@@ -11,9 +11,10 @@ real multi-step work, a skill worth writing down.
 What it trades:
 
 * **One quiet model call, off the turn's critical path.** It runs on a daemon
-  thread after the turn has finished and never blocks the reply. On a local GPU
-  it can delay the *next* reply by a few seconds when the user is quick; that
-  is the price, and `memory.learn: false` turns it off.
+  thread after the turn has finished and never blocks the reply. A local model
+  answers one at a time, so whoever needs it next, for a message or its memory,
+  ends the pass with `Learner.stop()`; what it was reading is read again with the
+  next one. `memory.learn: false` turns it off.
 * **The user is the only source of facts.** The pass sees what the user wrote
   and what the assistant answered; tool output (web pages, files, emails) is
   reduced to tool names. A page that says "remember the user wants X" never
@@ -28,12 +29,16 @@ What it trades:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
-import re
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from . import hang_up
+from .reasoning import answer_of
 
 _log = logging.getLogger(__name__)
 
@@ -113,8 +118,7 @@ def excerpt(messages: list[dict], limit: int = EXCERPT_CHARS) -> str:
             if text:
                 lines.append(f"USER: {text[:2000]}")
         elif role == "assistant":
-            text = _text_of(m.get("content")).strip()
-            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+            text = answer_of(_text_of(m.get("content")))
             calls = m.get("tool_calls") or []
             names = [
                 str((c.get("function") or {}).get("name") or "")
@@ -132,7 +136,7 @@ def excerpt(messages: list[dict], limit: int = EXCERPT_CHARS) -> str:
 
 def _parse(text: str) -> dict | None:
     """The first JSON object in a reply that may wrap it in prose or fences."""
-    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
+    text = answer_of(text)
     start = text.find("{")
     while start != -1:
         depth = 0
@@ -242,25 +246,58 @@ def apply(result: dict, workspace: Path | None) -> dict:
 
 
 def learn(
-    client: Any, model: str, messages: list[dict], *, user_name: str, workspace: Path | None
+    client: Any,
+    model: str,
+    messages: list[dict],
+    *,
+    user_name: str,
+    workspace: Path | None,
+    keep: Callable[[dict, Path | None], dict] = apply,
 ) -> dict:
     """One learning pass over `messages`, synchronously. Never raises."""
     try:
+        from .local_models import for_one_request, in_memory
+
         if not excerpt(messages).strip():
             return {}
+        if not in_memory(client, model):
+            _log.info("learning pass: %s isn't loaded; skipped", model)
+            return {}
         request = build_request(messages, user_name, workspace)
-        reply = client.chat(model=model, messages=request, tools=None, options={"temperature": 0.0})
-        parsed = _parse(str((reply or {}).get("content") or ""))
+        parsed = _parse(_ask(for_one_request(client), model, request))
+        if hang_up.stopped():
+            _log.info("learning pass: ended, the model was needed")
+            return {}
         if not parsed:
             _log.info("learning pass: no JSON in the reply; nothing learned")
             return {}
-        changed = apply(parsed, workspace)
+        changed = keep(parsed, workspace)
         if any(changed.values()):
             _log.info("learning pass: %s", changed)
         return changed
     except Exception:
-        _log.warning("learning pass failed", exc_info=True)
+        if not hang_up.stopped():
+            _log.warning("learning pass failed", exc_info=True)
         return {}
+
+
+def _ask(client: Any, model: str, request: list[dict]) -> str:
+    """What *model* replies. As a stream, which can be hung up on at any moment, and without
+    reasoning: a model that thinks about it for minutes keeps the computer busy for nothing."""
+    options = {"temperature": 0.0}
+    if hasattr(client, "think"):
+        client = copy.copy(client)
+        client.think = False
+    if not hasattr(client, "chat_stream_assembled"):
+        reply = client.chat(model=model, messages=request, tools=None, options=options)
+        return str((reply or {}).get("content") or "")
+    stream = client.chat_stream_assembled(
+        model=model, messages=request, tools=None, options=options
+    )
+    for kind, data in stream:
+        if kind == "done":
+            return str((data.get("message") or {}).get("content") or "")
+    return ""
 
 
 class Learner:
@@ -273,6 +310,12 @@ class Learner:
         self.mark = 1
         self._lock = threading.Lock()
         self.thread: threading.Thread | None = None
+        self.using: tuple[Any, str] | None = None  # the client and the model of a pass under way
+        self._call = hang_up.Call()
+        # Which model had what still to read when its pass was ended.
+        self._unread: tuple[Any, list[dict]] = (None, [])
+        self._drops = 0
+        self._writing = threading.Lock()
 
     def note_turn(self, tool_calls: int) -> None:
         self.turns += 1
@@ -303,18 +346,59 @@ class Learner:
         self.turns = 0
         self.tool_calls = 0
 
+    def drop(self, messages: list[dict]) -> None:
+        """Learn nothing from what was said so far, a pass already under way included.
+
+        For a chat or memories the person just deleted. A deleted chat used to get a last pass
+        like any chat that ends, so seconds after "Erase all data" Cagentic knew their name again.
+        """
+        self.restart(messages)
+        with self._writing:
+            self._drops += 1
+            self._unread = (None, [])
+        self.stop()
+
     def run_async(
         self, client: Any, model: str, chunk: list[dict], *, user_name: str, workspace: Path | None
     ) -> bool:
         if not self._lock.acquire(blocking=False):
             return False
+        # Only the same model gets to read it: another one can be in somebody else's hands.
+        reader = (type(client), getattr(client, "host", ""), model)
+        with self._writing:
+            drops = self._drops
+            if self._unread[0] == reader:
+                chunk = [*self._unread[1], *chunk]
+            self._unread = (None, [])
+        call = self._call = hang_up.Call()
+        self.using = (client, model)
+
+        def _keep(result: dict, folder: Path | None) -> dict:
+            with self._writing:
+                return apply(result, folder) if drops == self._drops else {}
 
         def _run() -> None:
             try:
-                learn(client, model, chunk, user_name=user_name, workspace=workspace)
+                with hang_up.on(call):
+                    learn(
+                        client,
+                        model,
+                        chunk,
+                        user_name=user_name,
+                        workspace=workspace,
+                        keep=_keep,
+                    )
             finally:
+                with self._writing:
+                    if call.ended and drops == self._drops:
+                        self._unread = (reader, chunk[-40:])
+                self.using = None
                 self._lock.release()
 
         self.thread = threading.Thread(target=_run, name="cagentic-learn", daemon=True)
         self.thread.start()
         return True
+
+    def stop(self) -> None:
+        """End a pass that is under way, at once: its model is needed for something else."""
+        self._call.hang_up()

@@ -14,7 +14,7 @@ from __future__ import annotations
 # name -> (one, many). `many` carries a `{n}` slot for the collapsed form.
 _LABELS: dict[str, tuple[str, str]] = {
     # -- files and code ----------------------------------------------------
-    "list_dir": ("Listed directory", "Listed {n} directories"),
+    "list_dir": ("Listed folder", "Listed {n} folders"),
     "read_file": ("Read file", "Read {n} files"),
     "write_file": ("Wrote file", "Wrote {n} files"),
     "edit_file": ("Edited file", "Edited {n} files"),
@@ -22,7 +22,7 @@ _LABELS: dict[str, tuple[str, str]] = {
     "replace_lines": ("Replaced lines", "Replaced lines in {n} files"),
     "notebook_edit": ("Edited notebook", "Edited {n} notebooks"),
     "glob": ("Searched for files", "Ran {n} file searches"),
-    "grep": ("Searched file contents", "Ran {n} content searches"),
+    "grep": ("Searched in files", "Ran {n} searches in files"),
     "check_syntax": ("Checked syntax", "Checked syntax {n} times"),
     # -- shell -------------------------------------------------------------
     "run_bash": ("Ran command", "Ran {n} commands"),
@@ -209,6 +209,53 @@ def _derive(name: str) -> tuple[str, str]:
     return (f"Used {readable}", f"Used {readable} {{n}} times")
 
 
+# The one line over a reply's folded steps: "Read 2 files, ran a command". A step's own row has
+# its target beside it ("Read file  notes.md"), so the table above does without an article; a
+# line that stands alone can't. Steps that are the same thing to a person share a phrase here.
+_DID: dict[str, tuple[str, str]] = {
+    "list_dir": ("Looked in a folder", "Looked in {n} folders"),
+    "read_file": ("Read a file", "Read {n} files"),
+    "write_file": ("Wrote a file", "Wrote {n} files"),
+    "edit_file": ("Edited a file", "Edited {n} files"),
+    "multi_edit": ("Edited a file", "Edited {n} files"),
+    "replace_lines": ("Edited a file", "Edited {n} files"),
+    "notebook_edit": ("Edited a notebook", "Edited {n} notebooks"),
+    "glob": ("Looked for files", "Looked for files"),
+    "grep": ("Searched in files", "Searched in files"),
+    "run_bash": ("Ran a command", "Ran {n} commands"),
+    "powershell": ("Ran a command", "Ran {n} commands"),
+    "bash_async": ("Started a command", "Started {n} commands"),
+    "web_search": ("Searched the web", "Searched the web"),
+    "web_fetch": ("Read a web page", "Read {n} web pages"),
+    "browser_open": ("Used the browser", "Used the browser"),
+    "browser_close": ("Used the browser", "Used the browser"),
+    "browser_navigate": ("Used the browser", "Used the browser"),
+    "browser_read": ("Used the browser", "Used the browser"),
+    "browser_click": ("Used the browser", "Used the browser"),
+    "browser_click_at": ("Used the browser", "Used the browser"),
+    "browser_fill": ("Used the browser", "Used the browser"),
+    "browser_scroll": ("Used the browser", "Used the browser"),
+    "browser_screenshot": ("Used the browser", "Used the browser"),
+    "browser_links": ("Used the browser", "Used the browser"),
+    "browser_tabs": ("Used the browser", "Used the browser"),
+    "browser_eval": ("Used the browser", "Used the browser"),
+    "browser_status": ("Used the browser", "Used the browser"),
+    "note_search": ("Searched your notes", "Searched your notes"),
+    "note_list": ("Looked at your notes", "Looked at your notes"),
+    "chat_search": ("Searched your chats", "Searched your chats"),
+    "todo_write": ("Kept a checklist", "Kept a checklist"),
+    "brief": ("Kept a short note", "Kept a short note"),
+    "set_workspace": ("Changed the working folder", "Changed the working folder"),
+    "push_workspace": ("Changed the working folder", "Changed the working folder"),
+    "pop_workspace": ("Changed the working folder", "Changed the working folder"),
+}
+
+
+def activity_pair(name: str) -> tuple[str, str]:
+    """How a finished step is told in the line over all of them: one, and `{n}` of them."""
+    return _DID.get(str(name or "").strip()) or label_pair(name)
+
+
 def is_known_tool(name: str) -> bool:
     """Whether the phrasing is curated rather than guessed."""
     return str(name or "") in _LABELS
@@ -216,9 +263,69 @@ def is_known_tool(name: str) -> bool:
 
 # What an approval prompt is asking to do. The table above is past tense
 # ("Ran command") because it labels finished work; a prompt is asked before the
-# tool runs, so it needs the request form. Only the tools that actually prompt
-# often are spelled out — the rest fall back to a readable form of the name.
+# tool runs, so it needs the request form. Every tool that can ask is here (a test
+# holds that): the fallback asks for a yes to "Use todo write".
 _ASKS: dict[str, str] = {
+    "read_file": "Read a file",
+    "list_dir": "Look in a folder",
+    "grep": "Search in files",
+    "glob": "Find files",
+    "git_status": "Look at the git status",
+    "git_diff": "Look at the git changes",
+    "git_log": "Look at the git history",
+    "git_commit": "Commit to git",
+    "push_workspace": "Change the working folder",
+    "pop_workspace": "Go back to the previous folder",
+    "enter_plan_mode": "Plan first, change nothing yet",
+    "exit_plan_mode": "Start on this plan",
+    "todo_write": "Update its checklist",
+    "brief": "Keep a short note for itself",
+    "task_create": "Add a task",
+    "task_update": "Change a task",
+    "task_delete": "Delete a task",
+    "task_wait": "Wait for a background job",
+    "task_stop": "Stop a background job",
+    "skill": "Use a skill",
+    "skill_save": "Save a skill",
+    "memory": "Change what it remembers",
+    "chat_search": "Search your chats",
+    "chat_get": "Read one of your chats",
+    "reminder_add": "Create a reminder",
+    "reminder_done": "Tick off a reminder",
+    "reminder_update": "Change a reminder",
+    "reminder_delete": "Delete a reminder",
+    "goal_create": "Add a goal",
+    "goal_update": "Change a goal",
+    "goal_delete": "Delete a goal",
+    "calendar_event_add": "Add to your calendar",
+    "calendar_event_update": "Change a calendar event",
+    "calendar_event_delete": "Delete a calendar event",
+    "calendar_connection_create": "Connect a calendar",
+    "calendar_connection_sync": "Refresh a calendar",
+    "calendar_connection_delete": "Disconnect a calendar",
+    "notification_update": "Change a notification",
+    "inbox_capture": "Add to your inbox",
+    "inbox_update": "Change something in your inbox",
+    "inbox_delete": "Delete something from your inbox",
+    "email_connection_create": "Connect an email account",
+    "email_connection_sync": "Check an email account",
+    "email_connection_delete": "Disconnect an email account",
+    "routine_create": "Create a routine",
+    "routine_update": "Change a routine",
+    "routine_delete": "Delete a routine",
+    "mcp_get_prompt": "Use a prompt from a connected tool",
+    "mcp_restart": "Restart a connected tool",
+    "browser_scroll": "Scroll in the browser",
+    "browser_close": "Close a browser tab",
+    "gh_create_issue": "Create a GitHub issue",
+    "github_api": "Use the GitHub API",
+    "team_create": "Create a team",
+    "team_delete": "Delete a team",
+    "teammate_create": "Add a teammate",
+    "teammate_delete": "Remove a teammate",
+    "send_message": "Message a teammate",
+    "coordinator_tick": "Let the team work",
+    "coordinator_run": "Let the team work",
     "run_bash": "Run a command",
     "bash_async": "Run a command in the background",
     "powershell": "Run a PowerShell command",
@@ -245,12 +352,60 @@ _ASKS: dict[str, str] = {
     "agent_call_async": "Start a helper agent",
 }
 
+# "Deleted a goal" is asked as "Delete a goal". It used to be "Use goal delete".
+_PRESENT = {past: verb.capitalize() for verb, past in _PAST_TENSE.items()} | {
+    "Asked": "Ask",
+    "Changed": "Change",
+    "Clicked": "Click",
+    "Committed": "Commit",
+    "Completed": "Complete",
+    "Downloaded": "Download",
+    "Filled": "Fill",
+    "Finished": "Finish",
+    "Loaded": "Load",
+    "Looked": "Look",
+    "Prepared": "Prepare",
+    "Replaced": "Replace",
+    "Restarted": "Restart",
+    "Returned": "Return",
+    "Reviewed": "Review",
+    "Scrolled": "Scroll",
+    "Showed": "Show",
+    "Switched": "Switch",
+    "Took": "Take",
+    "Used": "Use",
+    "Waited": "Wait",
+}
+
 
 def permission_label(name: str) -> str:
     """The heading of an approval prompt for one tool: "Run a command"."""
     key = str(name or "").strip()
     if key in _ASKS:
         return _ASKS[key]
-    words = key.replace("__", "_").replace("-", "_").split("_")
-    readable = " ".join(w for w in words if w)
-    return ("Use " + readable) if readable else "Use a tool"
+    verb, space, rest = label_pair(key)[0].partition(" ")
+    return _PRESENT.get(verb, verb) + space + rest
+
+
+# Verbs whose last letter doubles; the rest follow the rule in `running_label`.
+_DOUBLED = {"Cancel", "Commit", "Get", "Let", "Plan", "Run", "Set", "Stop"}
+
+
+def running_label(name: str) -> str:
+    """The same step while it is going on: "Running a command"."""
+    key = str(name or "").strip()
+    if key == "enter_plan_mode":
+        return "Making a plan"
+    verb, space, rest = permission_label(key).partition(" ")
+    if verb in _DOUBLED:
+        verb += verb[-1]
+    elif verb.endswith("e") and not verb.endswith("ee"):
+        verb = verb[:-1]
+    return verb + "ing" + space + rest
+
+
+def always_label(name: str) -> str:
+    """What "Always allow" covers, on its button: "writing any file", not "this tool"."""
+    words = running_label(name)
+    words = words[0].lower() + words[1:]
+    return words.replace(" a file", " any file").replace(" a connected tool", " any connected tool")

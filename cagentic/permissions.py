@@ -1,21 +1,28 @@
 """can_use_tool(): formal permission gate.
 
-Decision sources, in order:
+Decision sources, in order (a tool called by an alias is the tool it runs):
     1. Dry-run hard gate for every mutating tool.
     2. Deny rules — beat everything below, including the cache and yolo. A
        deny list that any later source could override wouldn't be a deny list.
-    3. Per-tool cache in AppState.permissions ('always'/'never').
+    3. 'never' in AppState.permissions.
     4. Plan-mode gate.
-    5. Read-only tools — always allowed without prompting.
-    6. Allow rules — pattern matches like run_bash(git status*).
-    7. accept_edits mode — workspace-contained file changes go through.
-    8. yolo mode — always allowed.
-    9. Resolver callback — interactive y/n/a prompt for the REPL,
+    5. 'always' in AppState.permissions: a whole tool, or one rule the person
+       approved at a prompt. Neither covers a call that hands out permission
+       itself (see asks_every_time).
+    6. Read-only tools — always allowed without prompting.
+    7. Allow rules — pattern matches like run_bash(git status*).
+    8. accept_edits mode — workspace-contained file changes go through.
+    9. yolo mode — always allowed.
+   10. Resolver callback — interactive y/n/a prompt for the REPL,
        or auto-decide for the SDK / headless caller.
+"Ask for everything" (ask_all) switches 6 to 8 off.
 
 Rules are `tool` or `tool(glob)`, where the glob is matched against the one
 argument that decides what the call actually does — the command for a shell
 tool, the path for a file tool, "server/tool" for mcp_call (see _subjects).
+The two halves err in opposite directions on purpose: an allow rule covers one
+command and its arguments, never a second command chained to it, while a deny
+rule is looked for in every part of the line.
 They live under "permissions" in config, and are merged from the user's
 config.json plus the workspace's .cagentic/settings.json and
 .cagentic/settings.local.json — with one asymmetry: a project may *deny*
@@ -30,6 +37,9 @@ import fnmatch
 import json
 import logging
 import os
+import re
+import subprocess
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -127,6 +137,16 @@ CONCURRENT_SAFE: set[str] = set(READ_ONLY)
 SELF_MANAGED: set[str] = {"memory", "skill_save"}
 
 
+# The model's own bookkeeping: its checklist, its list of tasks, waiting for a job it
+# was allowed to start, switching to the stricter mode. None of it touches anything of
+# the person's, and "Use todo write: approve or deny?" came up in the middle of every
+# longer piece of work. Not READ_ONLY either: "ask for everything" asks and a deny rule
+# wins, and they must not run side by side.
+OWN_BOOKKEEPING: frozenset[str] = frozenset(
+    {"todo_write", "brief", "task_create", "task_update", "task_wait", "enter_plan_mode"}
+)
+
+
 def _self_managed_ok(name: str, args: dict, state: AppState) -> bool:
     if name == "memory":
         return True
@@ -210,13 +230,14 @@ def fetch_is_novel(args: dict, messages: list | None) -> bool:
     return read_something
 
 
-# Resolver: (tool_name, args, state) -> 'yes' | 'always' | 'no' | 'never'
+# Resolver: (tool_name, args, state) -> 'yes' | 'always' | 'rule' | 'no' | 'never' | 'unanswered'
+# 'rule' is "yes, and always allow what suggest_rule() names for this call".
 Resolver = Callable[[str, dict, AppState], str]
 
 
 def auto_deny_resolver(name: str, args: dict, state: AppState) -> str:
     """Default for headless / SDK use: never prompt, deny mutating ops."""
-    return "no"
+    return "unanswered"
 
 
 # Tools allowed in plan mode even though they aren't strictly read-only —
@@ -254,59 +275,236 @@ EDIT_TOOLS: frozenset[str] = frozenset(
 # JSON files on every single tool call.
 _PROJECT_CACHE: dict[str, tuple[float, dict]] = {}
 
+# The three tools that take a command line. run_bash and bash_async are one
+# shell under two names.
+SHELL_TOOLS: frozenset[str] = frozenset({"run_bash", "bash_async", "powershell"})
 
-def _subjects(name: str, args: dict) -> list[str]:
-    """The strings a rule's glob is matched against for this call.
+# What starts another command, redirects a file, or runs something inside an
+# argument, in sh, cmd and PowerShell alike. Quotes are not taken into account:
+# cmd doesn't know the single ones, so a quoted operator just asks once more.
+# `${` and `$'` are here because bash can hide a whole command in them; a plain
+# `$HOME` can't.
+_SHELL_OPERATORS = re.compile(r"[;&|<>()`\r\n]|\$[{'\"\[]")
 
-    More than one because a path is worth matching both as the model wrote it
-    and as an absolute path — a rule saying `edit_file(src/*)` should hold
-    whether the model passed "src/a.py" or "/home/me/proj/src/a.py".
+# What can stand in front of the command that really runs. A deny rule looks
+# past these, or `sudo rm -rf /` would not be `rm -rf*`.
+_WRAPPERS: frozenset[str] = frozenset(
+    "sudo doas su env nohup time timeout nice command builtin exec eval call start xargs find "
+    "sh bash zsh dash ksh cmd powershell pwsh wsl if then elif else while until do not !".split()
+)
+
+
+def _subjects(name: str, args: dict, workspace: Path) -> tuple[list[str], list[str]]:
+    """(where this call really goes, every way of writing it), as strings a
+    rule's glob is matched against: the first for an allow rule, the second for
+    a deny rule.
+
+    They only differ for paths. `src/../.env` is inside `src/*` as text and
+    nowhere near it on disk, so an allow rule goes by the file itself, while a
+    deny rule for `.env` has to hold whichever way the file is spelled.
     """
-    if name in ("run_bash", "bash_async", "powershell"):
-        return [str(args.get("command") or "")]
     if name == "mcp_call":
-        return [f"{args.get('server', '')}/{args.get('tool', '')}"]
-    if name.startswith("browser_"):
-        return [str(args.get("url") or args.get("selector") or "")]
-    if name.startswith("gh_") or name == "github_api":
-        return [str(args.get("repo") or args.get("repository") or "")]
+        subjects = [f"{args.get('server', '')}/{args.get('tool', '')}"]
+        return subjects, subjects
+    # Only the argument the tool acts on. A call may carry others the tool
+    # ignores, and matching one of those let `name` approve any `url`.
+    key = {
+        "web_fetch": "url",
+        "browser_open": "url",
+        "browser_navigate": "url",
+        "browser_download": "url",
+        "browser_eval": "code",
+        "github_api": "path",
+    }.get(name)
+    if key is None and name.startswith("browser_"):
+        key = "selector"
+    if key is None and name.startswith("gh_"):
+        key = "repo"
+    if key is not None:
+        subjects = [str(args.get(key) or "")]
+        return subjects, subjects
     path = args.get("path")
     if isinstance(path, str) and path:
-        subjects = [path]
-        try:
-            resolved = str(Path(path).expanduser())
-        except (OSError, ValueError, RuntimeError):
-            resolved = ""
-        if resolved and resolved != path:
-            subjects.append(resolved)
-        return subjects
+        return _path_subjects(path, workspace)
     for key in ("name", "query", "url", "text"):
         value = args.get(key)
         if isinstance(value, str) and value:
-            return [value]
-    return [""]
+            return [value], [value]
+    return [""], [""]
 
 
-def _rule_matches(rule: str, name: str, args: dict) -> bool:
-    """Does `rule` (either "tool" or "tool(glob)") cover this call?"""
-    rule = (rule or "").strip()
-    if not rule:
-        return False
-    if "(" not in rule or not rule.endswith(")"):
-        return rule == name
-    tool, _, pattern = rule[:-1].partition("(")
-    if tool.strip() != name:
-        return False
-    pattern = pattern.strip()
-    if not pattern or pattern == "*":
+def _path_subjects(path: str, workspace: Path) -> tuple[list[str], list[str]]:
+    from .tools import _resolve
+
+    try:
+        root = Path(workspace)
+        written = Path(os.path.normpath(_resolve(path, root)))
+        real, real_root = written.resolve(), root.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return [], [path]
+    leads_to = [str(real)]
+    try:
+        inside = real.relative_to(real_root).as_posix()
+        # The workspace as it was opened, too: a rule for /home/me/app must hold
+        # when that folder is a link to another disk.
+        leads_to += [inside, str(root / inside)]
+    except ValueError:
+        pass
+    spellings = [*leads_to, path, str(written)]
+    try:
+        spellings.append(written.relative_to(root).as_posix())
+    except ValueError:
+        pass
+    return leads_to, spellings
+
+
+# Options that turn a harmless git command into one that writes a file or runs a
+# program: `git log --output=.git/hooks/pre-commit` is not looking at the log.
+_GIT_DOES_MORE = re.compile(
+    r"\s(--output|--ext-diff|--textconv|--upload-pack|--exec|--open-files-in-pager|-O)", re.I
+)
+
+
+def _command_allowed(command: str, pattern: str) -> bool:
+    """Whether an allow rule's glob covers this command line and all of it.
+
+    `*` stands for more arguments, never for more commands. As a plain glob,
+    `git status*` also covered `git status && rm -rf ~`, which made every
+    standing approval an approval for anything. So the operators in the line
+    must be exactly the ones the rule spells out.
+    """
+    command = command.strip()
+    if command == pattern:
         return True
-    for subject in _subjects(name, args):
-        # fnmatch, not re: a glob is what a user can write correctly in a
-        # config file, and '*' spanning '/' is the behaviour people expect
-        # from `src/*`.
-        if fnmatch.fnmatch(subject, pattern):
-            return True
+    if _SHELL_OPERATORS.findall(command) != _SHELL_OPERATORS.findall(pattern):
+        return False
+    if (
+        pattern.startswith("git ")
+        and _GIT_DOES_MORE.search(command)
+        and not _GIT_DOES_MORE.search(pattern)
+    ):
+        return False
+    # "git status *" is git status with or without arguments, and not
+    # "git statusx" the way "git status*" would be.
+    if pattern.endswith(" *") and fnmatch.fnmatch(command, pattern[:-2]):
+        return True
+    return fnmatch.fnmatch(command, pattern)
+
+
+def _program(word: str) -> str:
+    """`/bin/rm`, `"rm"` and `RM.EXE` are all rm."""
+    base = re.split(r"[/\\]", word.strip("\"'"))[-1].lower()
+    return re.sub(r"\.(exe|cmd|bat|com)$", "", base)
+
+
+def _command_parts(command: str) -> list[str]:
+    """Every command in a shell line, for deny rules: chained, piped, in a
+    subshell, or behind sudo, a variable or `bash -c`.
+
+    This stops a model from walking past a rule in the ordinary ways. It can't
+    stop one that sets out to disguise a command, which is what the sandbox and
+    a deny rule for the whole tool are for.
+    """
+    parts = [command]
+    for piece in re.split(r"[;&|<>(){}`\r\n]", command):
+        words = piece.split()
+        while words and re.match(r"[\"']?[A-Za-z_]\w*=", words[0]):
+            words = words[1:]
+        while words:
+            program = _program(words[0])
+            rest = words[1:]
+            if program == "git":
+                # `git -C other push` is a push.
+                while rest and rest[0].startswith("-"):
+                    rest = rest[2 if rest[0] in ("-C", "-c") else 1 :]
+            parts.append(" ".join(words))
+            parts.append(" ".join([program, *rest]))
+            if program not in _WRAPPERS:
+                break
+            # The wrapped command starts somewhere in here; which of sudo's
+            # options take a value isn't worth knowing.
+            words = words[1:]
+            while words and _program(words[0]) not in _WRAPPERS:
+                parts.append(" ".join([_program(words[0]), *words[1:]]))
+                words = words[1:]
+    return parts
+
+
+def _command_denied(command: str, pattern: str) -> bool:
+    pattern = " ".join(pattern.lower().split())
+    parts = _command_parts(command)
+    if "^" in command:
+        # cmd drops its escape character first: `r^m` is rm there.
+        parts += _command_parts(command.replace("^", ""))
+    for part in parts:
+        text = " ".join(part.lower().split())
+        for candidate in (text, text.rstrip("\"'")):
+            if fnmatch.fnmatchcase(candidate, pattern):
+                return True
+            if pattern.endswith(" *") and candidate == pattern[:-2]:
+                return True
     return False
+
+
+def _split_rule(rule: str) -> tuple[str, str]:
+    """("tool", "glob") — the glob is "" when the rule is for the whole tool."""
+    from .tools import canonical_name
+
+    rule = (rule or "").strip()
+    if "(" not in rule or not rule.endswith(")"):
+        return canonical_name(rule), ""
+    tool, _, pattern = rule[:-1].partition("(")
+    pattern = pattern.strip()
+    return canonical_name(tool.strip()), "" if pattern == "*" else pattern
+
+
+def _path_pattern(pattern: str) -> str:
+    if pattern.startswith("~"):
+        pattern = os.path.expanduser(pattern)
+    return pattern[2:] if pattern.startswith("./") else pattern
+
+
+def _allow_rule_covers(rule: str, name: str, args: dict, workspace: Path) -> bool:
+    """Does `rule` ("tool" or "tool(glob)") approve this call?"""
+    tool, pattern = _split_rule(rule)
+    if not tool or tool != name:
+        return False
+    if not pattern:
+        return True
+    if name in SHELL_TOOLS:
+        return _command_allowed(str(args.get("command") or ""), pattern)
+    if name in FETCH_TOOLS:
+        # Not fnmatch(): on Windows it turns "/" into "\\" on both sides, and
+        # "https://ok.example\\@other.example" is a different site.
+        return fnmatch.fnmatchcase(str(args.get("url") or ""), pattern)
+    # fnmatch, not re: a glob is what a user can write correctly in a config
+    # file, and '*' spanning '/' is the behaviour people expect from `src/*`.
+    pattern = _path_pattern(pattern)
+    leads_to, _spellings = _subjects(name, args, workspace)
+    if pattern.endswith("/*") and any(s.startswith(pattern[:-1]) for s in leads_to):
+        # A folder can be called `[id]`, which as a glob is one letter, i or d.
+        return True
+    return any(fnmatch.fnmatch(subject, pattern) for subject in leads_to)
+
+
+def _deny_rule_covers(rule: str, name: str, args: dict, workspace: Path) -> bool:
+    """Does `rule` ("tool" or "tool(glob)") forbid this call?"""
+    tool, pattern = _split_rule(rule)
+    if not tool:
+        return False
+    if name in SHELL_TOOLS and tool in SHELL_TOOLS:
+        if not pattern:
+            return tool == name or (tool == "run_bash" and name == "bash_async")
+        # A glob names a command, and the command is just as unwanted from the
+        # shell next door.
+        return _command_denied(str(args.get("command") or ""), pattern)
+    if tool != name:
+        return False
+    if not pattern:
+        return True
+    pattern = _path_pattern(pattern).replace("\\", "/").lower()
+    _leads_to, spellings = _subjects(name, args, workspace)
+    return any(fnmatch.fnmatchcase(s.replace("\\", "/").lower(), pattern) for s in spellings)
 
 
 def _read_rules(blob: object) -> dict[str, list[str]]:
@@ -354,6 +552,46 @@ def project_settings(workspace: Path | None) -> list[tuple[str, dict]]:
     return out
 
 
+# settings file -> (when it was checked, whether git tracks it)
+_TRACKED_CACHE: dict[str, tuple[float, bool]] = {}
+_TRACKED_TTL = 30.0
+
+
+def is_own_settings(filename: str, workspace: Path) -> bool:
+    """Whether a project settings file is the person's own, and so may grant.
+
+    Being called settings.local.json doesn't make it so: a repository can commit
+    one all the same, and its `run_bash(*)` then arrived with the clone, exactly
+    what keeping grants out of settings.json was meant to prevent.
+    """
+    if filename not in LOCAL_SETTINGS_FILES:
+        return False
+    path = Path(workspace) / PROJECT_SETTINGS_DIR / filename
+    if not any((folder / ".git").exists() for folder in path.parents):
+        return True
+    now = time.monotonic()
+    cached = _TRACKED_CACHE.get(str(path))
+    if cached is None or now - cached[0] > _TRACKED_TTL:
+        try:
+            proc = subprocess.run(
+                # No fsmonitor: that is a command the folder's own git config names.
+                ["git", "-c", "core.fsmonitor=false", "ls-files", "--error-unmatch", filename],
+                cwd=str(path.parent),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            # 1 is "not one of ours". Anything else is git not being able to say,
+            # and then asking once too often is the better mistake.
+            tracked = proc.returncode != 1
+        except (OSError, subprocess.SubprocessError):
+            tracked = True
+        cached = (now, tracked)
+        _TRACKED_CACHE[str(path)] = cached
+    return not cached[1]
+
+
 def _project_rules(workspace: Path | None) -> dict[str, list[str]]:
     """Rules declared by the workspace itself, if any.
 
@@ -376,12 +614,14 @@ def _project_rules(workspace: Path | None) -> dict[str, list[str]]:
     for filename, data in project_settings(workspace):
         rules = _read_rules(data.get("permissions"))
         merged["deny"].extend(rules["deny"])
-        if filename in LOCAL_SETTINGS_FILES:
+        if not rules["allow"] or workspace is None:
+            continue
+        if is_own_settings(filename, workspace):
             merged["allow"].extend(rules["allow"])
-        elif rules["allow"]:
+        else:
             _log.warning(
                 "ignoring %d allow rule(s) in %s: a committed file cannot grant "
-                "permissions — move them to settings.local.json",
+                "permissions — move them to a settings.local.json that git ignores",
                 len(rules["allow"]),
                 filename,
             )
@@ -403,11 +643,74 @@ def effective_rules(state: AppState) -> dict[str, list[str]]:
     }
 
 
-def _matching_rule(rules: list[str], name: str, args: dict) -> str | None:
-    for rule in rules:
-        if _rule_matches(rule, name, args):
-            return rule
-    return None
+def session_rules(state: AppState) -> list[str]:
+    """The narrow rules the person approved at a prompt since the app started.
+
+    They sit in the same cache as "always allow this tool", not among the
+    configured rules: they are answers given just now, so they hold in "ask for
+    everything" too, which the configured ones do not.
+    """
+    cache = getattr(state, "permissions", None) or {}
+    return [key for key, answer in cache.items() if "(" in key and answer == "always"]
+
+
+def standing_answers(state: AppState) -> list[dict]:
+    """What runs, or never runs, without asking: the answers given at a prompt since the
+    app started and the saved rules. For a list the person can take them back from."""
+    out: list[dict] = []
+    for key, answer in (getattr(state, "permissions", None) or {}).items():
+        if answer in ("always", "never"):
+            out.append({"key": key, "allowed": answer == "always", "saved": False})
+    saved = _read_rules(getattr(state, "permission_rules", None))
+    for bucket in ("allow", "deny"):
+        for rule in saved[bucket]:
+            out.append({"key": rule, "allowed": bucket == "allow", "saved": True})
+    for entry in out:
+        tool, pattern = _split_rule(entry["key"])
+        if pattern or tool not in SHELL_TOOLS:
+            entry["text"] = rule_title(entry["key"])
+        else:
+            entry["text"] = "any PowerShell command" if tool == "powershell" else "any command"
+    return out
+
+
+EVERY_TIME_NOTE = (
+    "This can change what Cagentic may do without asking, so you are asked every time."
+)
+
+
+def asks_every_time(name: str, args: dict, state: AppState) -> bool:
+    """True for the few calls that hand out permission themselves, which no
+    standing approval covers.
+
+    "Always allow write_file" is a yes to files being written. It is not a yes
+    to the model adding `run_bash(*)` to .cagentic/settings.local.json, or a
+    hook to git's own config, and never having to ask again. The same goes for
+    approving a plan: the next plan is a different one.
+    """
+    if name == "exit_plan_mode":
+        return True
+    if name == "config_set":
+        return str(args.get("key") or "").strip() == "yolo"
+    path = args.get("path")
+    if name in READ_ONLY or not isinstance(path, str) or not path:
+        return False
+    from .config import config_dir
+    from .tools import _resolve
+
+    try:
+        real = _resolve(path, Path(state.workspace)).resolve()
+        folders = [part.lower() for part in real.parts[:-1]]
+        return (
+            real.is_relative_to(config_dir().resolve())
+            or ".git" in folders
+            or (
+                folders[-1:] == [PROJECT_SETTINGS_DIR]
+                and real.name.lower() in PROJECT_SETTINGS_FILES
+            )
+        )
+    except (OSError, ValueError, RuntimeError):
+        return True
 
 
 def _is_workspace_edit(name: str, args: dict, state: AppState) -> bool:
@@ -482,11 +785,10 @@ def tool_is_enabled(name: str, state: AppState) -> bool:
 
     Aliases resolve first, or `bash` walks straight past a check on `run_bash`.
     """
-    from .tools import DEFAULT_GROUPS, TOOL_ALIASES, TOOL_GROUPS, resolve_groups
+    from .tools import TOOL_GROUPS, active_groups, canonical_name
 
-    groups = state.tool_groups
-    groups = resolve_groups(groups) if groups else set(DEFAULT_GROUPS)
-    canonical = TOOL_ALIASES.get(name, name)
+    groups = active_groups(state.tool_groups)
+    canonical = canonical_name(name)
     allowlist = getattr(state, "tool_allowlist", None)
     if allowlist is not None and canonical not in allowlist:
         return False
@@ -506,6 +808,13 @@ def can_use_tool(
     decides whether a web_fetch is to an address the conversation already
     showed (see fetch_is_novel).
     """
+    from .tools import canonical_name
+
+    # Everything below goes by the tool that will run. dispatch() resolves
+    # aliases by itself, so a rule or a "never" for run_bash used to be skipped
+    # by a model that simply called it `bash`.
+    name = canonical_name(name)
+
     # Before any permission question: is this tool even available to this agent?
     # A group the caller does not have is not a thing to approve or deny, it is
     # a thing that does not exist for them.
@@ -515,45 +824,60 @@ def can_use_tool(
     # Dry-run is stronger than every cached/session permission and cannot be
     # bypassed by yolo mode or by leaving plan mode.
     if getattr(state, "dry_run", False) and name not in READ_ONLY:
-        return False, "dry run active — mutating tools blocked"
+        return False, DRY_RUN
 
     rules = effective_rules(state)
+    workspace = Path(getattr(state, "workspace", None) or ".")
 
     # Deny rules outrank everything below, including the session cache and
     # yolo. A "never run rm -rf" that yolo could switch off would be useless.
-    denied = _matching_rule(rules["deny"], name, args)
-    if denied is not None:
-        return False, f"denied by rule {denied}"
+    for rule in rules["deny"]:
+        if _deny_rule_covers(rule, name, args, workspace):
+            return False, f"denied by rule {rule}"
 
     cached = state.permissions.get(name)
-    if cached == "always":
-        return True, "permission cache: always"
-    if cached == "never":
-        return False, "permission cache: never"
+    if cached == "never" or (name == "bash_async" and state.permissions.get("run_bash") == "never"):
+        return False, NEVER_ALLOWED
 
-    # Plan-mode gate: only read-only tools are allowed. Above the allow rules
-    # deliberately — plan mode is an explicit "not right now" and a standing
-    # project approval must not quietly override it.
+    # Plan-mode gate: only read-only tools are allowed. Above every kind of
+    # approval deliberately — plan mode is an explicit "not right now", and
+    # neither a project's allow rule nor an "always" from earlier in the session
+    # may quietly override it.
     if getattr(state, "plan_mode", False) and name != "exit_plan_mode":
         if name not in READ_ONLY and name not in PLAN_MODE_EXTRAS:
-            return False, "plan mode active — mutating tools blocked"
+            return False, PLAN_MODE
     # exit_plan_mode deliberately falls through to the resolver rather than
     # being waved past here. Leaving plan mode is the moment the agent stops
     # proposing and starts changing things, so it is the one decision that
     # should be the user's — the plan itself is rendered at the prompt.
 
+    every_time = asks_every_time(name, args, state)
+    if not every_time:
+        if cached == "always":
+            return True, "permission cache: always"
+        for rule in session_rules(state):
+            # "Changes to files in src" is what the button said, whichever of
+            # the editing tools makes the next one.
+            tool = _split_rule(rule)[0]
+            same = tool if tool in EDIT_TOOLS and name in EDIT_TOOLS else name
+            if _allow_rule_covers(rule, same, args, workspace):
+                return True, f"approved earlier: {rule}"
+
     # Reading is normally silent — a turn can open a dozen files and prompting for
     # each would make approval meaningless through sheer volume. "Ask for
     # everything" is the deliberate opt-out, for watching exactly what a model
-    # touches. It sits above the allow rules so a standing approval cannot quietly
-    # switch it back off, the same way plan mode does.
+    # touches. Configured allow rules and accept-edits don't apply in it either:
+    # a standing approval must not quietly switch it back off.
+    ask_all = bool(getattr(state, "ask_all", False))
     novel_fetch = name in FETCH_TOOLS and fetch_is_novel(args, messages)
-    if name in READ_ONLY and not getattr(state, "ask_all", False) and not novel_fetch:
+    if name in READ_ONLY and not ask_all and not novel_fetch:
         return True, "read-only tool"
+    if name in OWN_BOOKKEEPING and not ask_all:
+        return True, "the model's own bookkeeping"
 
     if (
         name in SELF_MANAGED
-        and not getattr(state, "ask_all", False)
+        and not ask_all
         # Headless agents (sub-agents) answer every question "no"; they don't
         # get to write the user's memory or skills behind that either.
         and resolver is not auto_deny_resolver
@@ -561,28 +885,80 @@ def can_use_tool(
     ):
         return True, "Cagentic's own memory and skills"
 
-    allowed = _matching_rule(rules["allow"], name, args)
-    if allowed is not None:
-        return True, f"allowed by rule {allowed}"
+    if not every_time and not ask_all:
+        for rule in rules["allow"]:
+            if _allow_rule_covers(rule, name, args, workspace):
+                return True, f"allowed by rule {rule}"
 
-    if getattr(state, "approval_mode", "ask") == "accept_edits" and _is_workspace_edit(
-        name, args, state
-    ):
-        return True, "accept-edits mode (workspace file change)"
+        if getattr(state, "approval_mode", "ask") == "accept_edits" and _is_workspace_edit(
+            name, args, state
+        ):
+            return True, "accept-edits mode (workspace file change)"
 
     if state.yolo:
         return True, "yolo mode"
 
     answer = resolver(name, args, state) or "no"
+    if answer in ("always", "rule") and every_time:
+        # Neither is offered for these; an older client may still send one.
+        return True, "user approved"
+    if answer == "rule":
+        # The same rule the prompt showed, worked out again here rather than
+        # taken from the answer, so a front end can't install another one.
+        rule = suggest_rule(name, args, workspace)
+        if rule:
+            state.permissions[rule] = "always"
+            return True, f"user approved (always: {rule})"
+        return True, "user approved"
     if answer == "always":
         state.permissions[name] = "always"
         return True, "user approved (always)"
     if answer == "never":
         state.permissions[name] = "never"
-        return False, "user denied (never)"
+        return False, NEVER_ALLOWED
     if answer == "yes":
         return True, "user approved"
-    return False, "user denied"
+    if answer == "unanswered":
+        return False, NOT_ANSWERED
+    return False, USER_DENIED
+
+
+# Reasons people see, in a tool row or after "permission denied:".
+USER_DENIED = "denied by the user"
+NEVER_ALLOWED = "denied by the user, who said never"
+ALREADY_DENIED = "denied by the user a moment ago"
+NOT_ANSWERED = "not approved, because nobody answered"
+PLAN_MODE = "plan mode is on, so nothing can be changed yet"
+DRY_RUN = "dry run is on, so nothing is changed"
+
+
+def denial_text(reason: str, tool: str = "") -> str:
+    """The result a refused call gets: what happened on the first line, which is
+    also the one people see, and below it what the model should do about it.
+
+    "permission denied (user denied)" alone reads like a passing failure, and
+    small models answered it by making the same call again, prompt and all.
+    """
+    if tool == "exit_plan_mode" and reason in (USER_DENIED, ALREADY_DENIED):
+        # A no to a plan is not a no to planning.
+        reason = "the user did not approve this plan"
+        advice = "Ask what should be different. You are still in plan mode: change nothing yet."
+    elif reason in (USER_DENIED, NEVER_ALLOWED, ALREADY_DENIED):
+        advice = (
+            "Do not try this again, and do not get the same effect another way. Carry on "
+            "without it, or say what you wanted to do and ask the user what they prefer."
+        )
+    elif reason == NOT_ANSWERED:
+        advice = (
+            "Do not try this again now. Say what you wanted to do and why, and let the user decide."
+        )
+    elif reason == PLAN_MODE:
+        advice = (
+            "Read what you need, then call exit_plan_mode with your plan for the user to approve."
+        )
+    else:
+        advice = "The same call will be refused again. Carry on without it, or tell the user."
+    return f"ERROR: {reason}\n{advice}"
 
 
 # Tools whose effect is a file change we can show as a diff before approving.
@@ -623,23 +999,119 @@ def describe_change(name: str, args: dict, state: AppState, *, colorize: bool = 
         return ""
 
 
-def suggest_rule(name: str, args: dict) -> str:
+# Longest request shown whole at a prompt. The middle is what goes, never the end:
+# that is where a long command would hide its last step.
+REQUEST_MAX_CHARS = 4000
+
+_SECRET_ARG = re.compile(r"password|passwd|secret|token|api_?key", re.IGNORECASE)
+# Direction marks and zero-width characters can make a command read as another one.
+_INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+
+
+def describe_request(name: str, args: dict) -> str:
+    """Everything the call would do, in full, for an approval prompt.
+
+    The one-line summary stops at 77 characters and is empty for a dozen tools,
+    so "Run a PowerShell command", "Commit" or "Change a setting" was all there
+    was to say yes to, without the command, the message or the setting.
+    """
+    if name in SHELL_TOOLS:
+        text = str(args.get("command") or "")
+    elif name == "exit_plan_mode":
+        text = str(args.get("plan") or "")
+    else:
+        lines = []
+        for key, value in args.items():
+            if value in (None, "", [], {}):
+                continue
+            if _SECRET_ARG.search(str(key)):
+                value = "••••"
+            elif not isinstance(value, str):
+                value = json.dumps(value, ensure_ascii=False, default=str)
+            lines.append(f"{key}: {value}")
+        text = "\n".join(lines)
+    text = _INVISIBLE.sub(lambda m: f"\\u{ord(m.group()):04x}", text).strip()
+    if len(text) > REQUEST_MAX_CHARS:
+        keep = REQUEST_MAX_CHARS // 2
+        hidden = len(text) - 2 * keep
+        text = f"{text[:keep]}\n… {hidden:,} more characters …\n{text[-keep:]}"
+    return text
+
+
+# Where "always allow anything that starts like this" is not a small thing to
+# agree to: commands that run whatever they are handed, delete, overwrite, or
+# send something out. For these the exact command is offered, nothing broader.
+_EXACT_ONLY: frozenset[str] = _WRAPPERS | frozenset(
+    "rm rmdir rd del erase ri remove-item unlink shred dd format mkfs diskpart "
+    "cp mv ln tee sed awk copy move ren rename xcopy robocopy copy-item move-item set-content "
+    "add-content out-file chmod chown icacls reg curl wget iwr irm invoke-webrequest "
+    "invoke-restmethod scp sftp rsync ssh nc kill killall pkill taskkill stop-process shutdown "
+    "reboot iex invoke-expression start-process source".split()
+)
+_EXACT_ONLY_GIT: frozenset[str] = frozenset(
+    "push clean reset checkout restore rebase rm branch stash config".split()
+)
+# Here the arguments only say what to look at, so "ls src" is a yes to ls. With
+# the second word in the rule, `ls tests` asked all over again.
+_ONLY_LOOKS: frozenset[str] = frozenset(
+    "ls dir tree pwd echo wc which where whoami hostname date du df stat ps get-childitem "
+    "get-location get-date get-process test-path".split()
+)
+_INTERPRETERS: frozenset[str] = frozenset("python python3 py node deno bun perl ruby php".split())
+_SUBCOMMANDS: frozenset[str] = frozenset(
+    "git gh npm pnpm yarn docker kubectl cargo go dotnet pip uv poetry conda winget choco".split()
+)
+# Here the second word says nothing yet: "npm run" is every script there is.
+_THIRD_WORD: frozenset[tuple[str, str]] = frozenset(
+    {(tool, "run") for tool in ("npm", "pnpm", "yarn", "bun")}
+    | {(tool, "dlx") for tool in ("pnpm", "yarn")}
+    | {(tool, "-m") for tool in ("python", "python3", "py")}
+    | {("npm", "exec"), ("deno", "task"), ("docker", "compose")}
+)
+_RUNS_A_PROGRAM: frozenset[tuple[str, str]] = frozenset(
+    (tool, "run") for tool in ("uv", "poetry", "pipenv", "pdm", "hatch")
+)
+
+
+def _command_head(words: list[str]) -> list[str]:
+    """The leading words that say what a command does: "git status", "npm run
+    build". [] when no such prefix is safe to approve in general."""
+    program = _program(words[0])
+    second = words[1] if len(words) > 1 else ""
+    if program in _EXACT_ONLY or (program == "git" and second in _EXACT_ONLY_GIT):
+        return []
+    if program in _ONLY_LOOKS:
+        return words[:1]
+    if (program, second) in _RUNS_A_PROGRAM:
+        inner = _command_head(words[2:]) if len(words) > 2 else []
+        return [*words[:2], *inner] if inner else []
+    if (program, second) in _THIRD_WORD:
+        return words[:3] if len(words) > 2 and not words[2].startswith("-") else []
+    if program in _INTERPRETERS | _SUBCOMMANDS and (not second or second.startswith("-")):
+        return []
+    return words[:2]
+
+
+def suggest_rule(name: str, args: dict, workspace: Path | None = None) -> str:
     """A narrow allow-rule covering this call, or "" if none reads naturally.
 
     Offered at the prompt so approving `git status` grants `git status`, not
     every shell command the model ever wants to run.
     """
-    if name in ("run_bash", "bash_async", "powershell"):
+    if name in SHELL_TOOLS:
         command = str(args.get("command") or "").strip()
-        if not command:
+        # Anything with a shell operator is too varied to generalise safely, so
+        # don't offer a rule at all. A line break is one too.
+        if not command or _SHELL_OPERATORS.search(command):
             return ""
-        # First two words is the useful granularity: "git status", "npm test",
-        # "pytest -q" → "pytest". Anything with a shell operator is too varied
-        # to generalise safely, so don't offer a rule at all.
-        if any(ch in command for ch in "|;&><$`"):
-            return ""
-        head = " ".join(command.split()[:2])
-        return f"{name}({head}*)" if head else ""
+        words = command.split()
+        head = _command_head(words)
+        # Quotes and wildcards would mean something else inside a rule.
+        if head and re.fullmatch(r"[\w./\\:@%+=, -]+", " ".join(head)):
+            return f"{name}({' '.join(head)} *)"
+        if len(command) <= 80 and not re.search(r"[*?\[]", command):
+            return f"{name}({command})"
+        return ""
     if name == "mcp_call":
         server = str(args.get("server") or "").strip()
         return f"mcp_call({server}/*)" if server else ""
@@ -648,18 +1120,50 @@ def suggest_rule(name: str, args: dict) -> str:
 
         try:
             parsed = urlparse(str(args.get("url") or ""))
+            port = f":{parsed.port}" if parsed.port else ""
         except ValueError:
             return ""
         if parsed.scheme in ("http", "https") and parsed.hostname:
-            return f"{name}({parsed.scheme}://{parsed.hostname}/*)"
+            return f"{name}({parsed.scheme}://{parsed.hostname}{port}/*)"
         return ""
     if name in EDIT_TOOLS or name == "read_file":
         path = args.get("path")
         if isinstance(path, str) and path:
+            if workspace is not None:
+                # Where the file really is; a folder outside the workspace is
+                # refused by the tool anyway, so a rule for one would be noise.
+                inside = [s for s in _path_subjects(path, workspace)[0] if not _is_absolute(s)]
+                path = inside[0] if inside else ""
             parent = str(Path(path).parent).replace(os.sep, "/")
-            if parent and parent not in (".", "/"):
+            if parent and parent != "." and not _is_absolute(parent) and ".." not in parent:
                 return f"{name}({parent}/*)"
     return ""
+
+
+def _is_absolute(path: str) -> bool:
+    return path.startswith(("/", "\\", "~")) or bool(re.match(r"[A-Za-z]:", path))
+
+
+def rule_title(rule: str) -> str:
+    """A rule in words, for a button or a list: "git status …", not
+    "run_bash(git status *)"."""
+    tool, pattern = _split_rule(rule)
+    if not pattern:
+        from .tool_labels import permission_label
+
+        return permission_label(tool).lower()
+    if tool in SHELL_TOOLS:
+        return f"{pattern[:-2]} …" if pattern.endswith(" *") else pattern
+    place = pattern[:-2] if pattern.endswith("/*") else pattern
+    if tool in EDIT_TOOLS:
+        return f"changes to files in {place}"
+    if tool == "read_file":
+        return f"reading files in {place}"
+    if tool in FETCH_TOOLS:
+        return f"pages on {place.split('://')[-1]}"
+    if tool == "mcp_call":
+        return f"everything in {place}"
+    return f"{tool.replace('_', ' ')}: {pattern}"
 
 
 def terminal_resolver(name: str, args: dict, state: AppState) -> str:
@@ -668,69 +1172,51 @@ def terminal_resolver(name: str, args: dict, state: AppState) -> str:
     Choices (case-insensitive):
         y, yes          → allow this one call
         n, no, <Enter>  → deny this one call
+        rule            → allow, and always allow what suggest_rule() names
         a, always       → always allow THIS tool
         yolo, all       → flip yolo mode ON: allow EVERYTHING this session
         never           → never allow THIS tool again
     """
     from . import ui
+    from .tool_labels import permission_label
 
     ui.prepare_for_input()
 
-    action = "Run tool"
+    action = permission_label(name)
     detail: object = ""
-    command: object | None = None
-    if name in ("run_bash", "bash_async", "powershell"):
+    if name in SHELL_TOOLS:
         action = "Run shell command"
-        command = args.get("command", "")
         if args.get("network"):
             # The sandbox denies network by default, so a call asking for it is
             # materially different from a normal command and must say so.
             action = "Run shell command WITH NETWORK ACCESS"
-    elif name == "write_file":
-        action = "Write file"
+    elif name in EDIT_TOOLS:
         detail = args.get("path", "")
-    elif name == "edit_file":
-        action = "Edit file"
-        detail = args.get("path", "")
-    elif name == "note_write":
-        action = "Save persistent note"
-        detail = args.get("name", "")
-    elif name == "reminder_add":
-        action = "Create reminder"
-        detail = str(args.get("text", ""))[:80]
     elif name == "mcp_call":
         action = "Call connected service"
-        detail = f"{args.get('server', '?')}/{args.get('tool', '?')}"
     elif name.startswith("browser_"):
         action = "Control browser"
-        detail = args.get("url") or args.get("selector") or name.removeprefix("browser_")
     elif name.startswith("gh_") or name == "github_api":
         action = "Change GitHub data"
-        detail = args.get("repo") or args.get("repository") or name
+        detail = args.get("repo") or name
     elif name == "git_commit":
         action = "Commit to git"
-        detail = str(args.get("message", "")).splitlines()[0][:80]
     elif name == "exit_plan_mode":
         action = "Approve this plan and start making changes"
-        detail = ""
     elif name in FETCH_TOOLS:
         action = "Fetch a web address that isn't in this chat"
-        detail = args.get("url", "")
 
     print()
     ui.heading("Approval required")
     print()
     ui.list_item(action, detail=f"tool: {name}", marker="!")
-    if command is not None:
-        print()
-        ui.code_block(str(command))
     # Show the actual patch, not just "replace 1 occurrence(s)" — approving a
     # change you can't see was the biggest trust gap in the REPL.
     patch = describe_change(name, args, state)
     if patch:
         print()
         print(patch)
-    if name == "exit_plan_mode":
+    elif name == "exit_plan_mode":
         # The plan is the thing being approved, so it goes on screen the same
         # way a patch does — approving a plan you cannot see is the same trust
         # gap that put the diff here.
@@ -738,37 +1224,56 @@ def terminal_resolver(name: str, args: dict, state: AppState) -> str:
         if plan_text:
             print()
             print(ui.render_markdown(plan_text))
+    else:
+        request = describe_request(name, args)
+        if request:
+            print()
+            ui.code_block(request)
     if detail:
         ui.field("target", detail)
     ui.field("workspace", ui._short_path(str(state.workspace)))
+    every_time = asks_every_time(name, args, state)
     if name in FETCH_TOOLS:
         ui.meta(NOVEL_FETCH_NOTE)
+    elif every_time and name != "exit_plan_mode":
+        ui.meta(EVERY_TIME_NOTE)
     print()
-    ui.meta(f"Enter or n deny · y allow once · a always allow {name}")
-    rule = suggest_rule(name, args)
-    if rule:
-        # Offer the narrow standing approval before the blanket one — "always
-        # allow every shell command" is a much bigger grant than the user
-        # usually means when they approve `git status`.
-        ui.meta(f"rule: allow just {rule}")
-    ui.meta("advanced: never deny this tool going forward · yolo auto-approves all changes")
-    try:
-        prompt_hint = "y/N/a/rule" if rule else "y/N/a"
-        ans = ui.input_prompt("Decision", prompt_hint).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        ui.meta("approval cancelled · denied")
+    rule = "" if every_time else suggest_rule(name, args, state.workspace)
+    if every_time:
+        ui.meta("Enter or n deny · y allow")
+    else:
+        ui.meta(f"Enter or n deny · y allow once · a always allow {name}")
+        if rule:
+            # Offer the narrow standing approval before the blanket one — "always
+            # allow every shell command" is a much bigger grant than the user
+            # usually means when they approve `git status`.
+            ui.meta(f"rule: always allow {rule_title(rule)}")
+        ui.meta("advanced: never deny this tool going forward · yolo auto-approves all changes")
+    prompt_hint = "y/N" if every_time else "y/N/a/rule" if rule else "y/N/a"
+    choices = ("", "n", "no", "y", "yes", "a", "always", "r", "rule", "never", "yolo", "all")
+    ans = ""
+    for attempt in range(3):
+        try:
+            ans = ui.input_prompt("Decision", prompt_hint).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            ui.meta("approval cancelled · denied")
+            return "no"
+        if ans in choices:
+            break
+        # A slip of the finger used to count as "no", and the model was told that
+        # the user had refused.
+        if attempt < 2:
+            ui.warn(f"{ans!r} is not one of the choices")
+    else:
+        ui.warn(f"unknown approval choice {ans!r} · denied")
         return "no"
 
-    if ans == "rule" and rule:
-        rules = dict(getattr(state, "permission_rules", None) or {})
-        allow = list(rules.get("allow") or [])
-        if rule not in allow:
-            allow.append(rule)
-        rules["allow"] = allow
-        state.update(permission_rules=rules)
-        ui.info(f"rule added: {rule} · session only, persist it with /rules allow {rule}")
-        return "yes"
+    if ans in ("r", "rule") and rule:
+        ui.info(
+            f"always allowed until you quit: {rule_title(rule)} · keep it with /rules allow {rule}"
+        )
+        return "rule"
     if ans in ("yolo", "all"):
         state.update(yolo=True)
         ui.warn("yolo mode enabled for this session · disable with /yolo off")
@@ -779,6 +1284,4 @@ def terminal_resolver(name: str, args: dict, state: AppState) -> str:
         return "never"
     if ans in ("y", "yes"):
         return "yes"
-    if ans not in ("", "n", "no"):
-        ui.warn(f"unknown approval choice {ans!r} · denied")
     return "no"

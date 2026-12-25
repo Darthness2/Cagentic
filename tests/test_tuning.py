@@ -8,6 +8,7 @@ what it always did, and waiting longer to compact can't push the request past th
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
 from cagentic.providers import build_client
+from cagentic.services.compact import approx_tokens as estimate_tokens
 
 _ASSETS = Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets"
 _HTML = (_ASSETS / "index.html").read_text(encoding="utf-8")
@@ -104,6 +106,37 @@ def test_a_dial_goes_back_to_automatic(gw, sent) -> None:
     assert not {"num_gpu", "top_p"} & set(sent[-1]["options"])
 
 
+def test_an_empty_context_length_is_automatic(gw, sent) -> None:
+    # The page says "leave a box empty for automatic", and emptying this one brought 32768 back.
+    gw.update_settings({"tuning": {"num_ctx": 8192}})
+    result = gw.update_settings({"tuning": {"num_ctx": None}})
+    assert result["tuning"]["num_ctx"] is None
+    # Automatic is a number all the same: left out, Ollama takes 4,096 and the tools alone fill it.
+    gw.engine._chat_once(yield_deltas=False)
+    assert sent[-1]["options"]["num_ctx"] == tuning.AUTO_CONTEXT
+    assert command_utils.validate_config_value("ollama.num_ctx", None) is None
+
+
+def test_values_no_model_works_with_are_refused(gw) -> None:
+    # One thread more than the processor has, and a model never finished loading; a batch of 1
+    # crashed Ollama at every message; a context of 1 token was accepted.
+    cores = os.cpu_count() or 1
+    for dial, value in {"num_thread": cores + 1, "num_batch": 1, "num_ctx": 1}.items():
+        result = gw.update_settings({"tuning": {dial: value}})
+        assert result["error"], dial
+        assert result["tuning"][dial] is None
+    assert "error" not in gw.update_settings({"tuning": {"num_thread": cores}})
+    # How many another computer has, nobody here knows.
+    gw.config["host"] = "http://192.168.1.20:11434"
+    assert "error" not in gw.update_settings({"tuning": {"num_thread": cores + 1}})
+
+
+def test_too_many_threads_saved_earlier_are_not_sent(sent) -> None:
+    cfg = {"ollama": {"num_thread": (os.cpu_count() or 1) + 1, "num_gpu": 3}}
+    build_client(cfg, "ollama").chat("m", [])
+    assert "num_thread" not in sent[0]["options"] and sent[0]["options"]["num_gpu"] == 3
+
+
 def test_a_bad_value_is_refused_and_the_rest_saved(gw) -> None:
     result = gw.update_settings({"tuning": {"top_p": 3, "top_k": 10, "nonsense": 1}})
     assert "top_p" in result["error"] and "nonsense" in result["error"]
@@ -153,9 +186,15 @@ def test_compacting_later_still_leaves_room_for_the_tools(gw, monkeypatch) -> No
     gw.config["model"] = "test"
     gw.update_settings({"tuning": {"num_ctx": 32768, "compact_at": 95}})
     monkeypatch.setattr(gw.engine, "_tool_schema_tokens", lambda: 9000)
-    assert gw.engine.compact_threshold() == 32768 - 9000 - 2048
+    # The threshold counts everything the model reads, tools included, like the meter does.
+    assert gw.engine.compact_threshold() == 32768 - 2048
+    gw.update_settings({"tuning": {"compact_at": 60}})
+    assert gw.engine.compact_threshold() == int(32768 * 0.6)
+    # Lower than the instructions and tools alone would condense every message; the chat always
+    # keeps a fifth of the window.
     gw.update_settings({"tuning": {"compact_at": 30}})
-    assert gw.engine.compact_threshold() == int(32768 * 0.3)
+    fixed = estimate_tokens(gw.engine.messages[:1]) + 9000
+    assert gw.engine.compact_threshold() == int(fixed + 32768 * 0.2)
 
 
 def test_steps_per_message_is_a_limit(gw, sent, monkeypatch) -> None:

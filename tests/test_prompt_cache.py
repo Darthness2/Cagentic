@@ -175,3 +175,36 @@ class TestCacheUsageReporting(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_memory_saved_in_the_background_does_not_change_the_prompt_mid_chat(
+    tmp_path, monkeypatch
+):
+    """Every fourth message or so the learner saves something it read in this very chat. The
+    prompt changed with it, and a local model read thousands of tokens again before answering."""
+    from cagentic import memory
+    from cagentic.engine import QueryEngine
+    from cagentic.state import AppState
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    state = AppState(workspace=tmp_path, home=tmp_path, user_name="Sam")
+    first, _ = memory.remember("Sam has a cat called Miso.")
+    engine = QueryEngine(object(), state, "qwen3:8b", config={})
+    begun = engine.messages[0]["content"]
+    assert "Miso" in begun
+
+    memory.remember("Sam works as a nurse in Utrecht.")
+    engine.refresh_system_prompt()  # the app does this before every message
+    assert engine.messages[0]["content"] == begun
+
+    # Forgetting something is not put off: it must be gone from the next request.
+    memory.forget(first.id)
+    engine.refresh_system_prompt()
+    assert "Miso" not in engine.messages[0]["content"]
+    assert "Utrecht" in engine.messages[0]["content"]
+
+    # And a new chat knows everything.
+    memory.remember("Sam prefers short answers.")
+    assert "short answers" not in engine.messages[0]["content"]
+    engine.reset()
+    assert "short answers" in engine.messages[0]["content"]

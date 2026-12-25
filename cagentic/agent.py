@@ -7,7 +7,7 @@ just inlined here.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
@@ -15,7 +15,7 @@ from . import ui
 from .engine import Message, QueryEngine
 from .ollama_client import OllamaClient
 from .state import AppState
-from .tools import ToolContext
+from .tools import ToolContext, was_cut
 
 
 class Agent:
@@ -135,11 +135,12 @@ class Agent:
         self.pending_input = None
         self.pending_partial = ""
         active_ta = typeahead if (typeahead is not None and typeahead.can_run) else None
-        pre_ctx = sum(len(str(m.get("content") or "")) // 4 for m in self.engine.messages)
         # The echo row must live outside the scroll region, or streamed output
         # scrolls straight over what the user is typing.
         bar = ui.StatusBar(
-            ctx_tokens=pre_ctx,
+            # The engine's figure: a count of the message texts left out the tool definitions,
+            # so the bar said 9% while the model had read 18%.
+            ctx_tokens=self.engine.context_usage()["used"],
             extra_reserved_rows=1 if active_ta else 0,
             # Read per turn, not once: `/model` can move the window mid-session.
             ctx_limit=self.engine.context_window(),
@@ -151,15 +152,15 @@ class Agent:
         rs = _RenderState()
         gen = self.engine.submit_message(user_input)
         interrupt_check = active_ta.make_interrupt_check() if active_ta else None
+        # Asked between events below, and by the engine while the model is silent: Ctrl-C did
+        # nothing until the first word, minutes away for a large model that is still loading.
+        self.engine.stop_asked = interrupt_check
         try:
             for msg in gen:
-                if msg.kind == "delta":
+                if msg.kind == "delta" or msg.data.get("delta"):
                     bar.on_delta(msg.data.get("text", ""))
-                elif msg.kind == "done":
-                    post_ctx = sum(
-                        len(str(m.get("content") or "")) // 4 for m in self.engine.messages
-                    )
-                    bar.on_done(post_ctx)
+                elif msg.kind in ("context", "done"):
+                    bar.on_done(self.engine.context_usage()["used"])
                 render_event(msg, rs)
                 # POSIX Ctrl-C reaches the reader thread as \x03 rather than a
                 # signal (the reader disables ISIG), so the loop has to poll.
@@ -167,14 +168,16 @@ class Agent:
                     close = getattr(gen, "close", None)
                     if callable(close):
                         close()
-                    ui.stop_all_spinners()
-                    # Say so. The Windows path below prints this; here the turn
-                    # simply stopped, so an interrupt with an empty type-ahead
-                    # buffer looked exactly like the model going quiet.
-                    print()
-                    ui.warn("turn interrupted — back to prompt")
-                    rs.failed = True
                     break
+            # The engine hears it too, and ends by itself while the model is still silent.
+            if interrupt_check is not None and interrupt_check() and not rs.completed:
+                ui.stop_all_spinners()
+                # Say so. The Windows path below prints this; here the turn
+                # simply stopped, so an interrupt with an empty type-ahead
+                # buffer looked exactly like the model going quiet.
+                print()
+                ui.warn("turn interrupted — back to prompt")
+                rs.failed = True
         except KeyboardInterrupt:
             # Windows path: Ctrl-C arrives here as a signal instead. Keep
             # whatever was typed so it isn't lost with the interrupted turn.
@@ -188,6 +191,7 @@ class Agent:
             ui.warn("turn interrupted — back to prompt")
             rs.failed = True
         finally:
+            self.engine.stop_asked = None
             if active_ta:
                 active_ta.stop()
                 # Ctrl-C text wins over an Enter-queued message: it's the more
@@ -227,7 +231,8 @@ class _RenderState:
     streamed_any: bool = False
     streamed_visible: bool = False
     md: ui.StreamMarkdown | None = None
-    pending_tool_call: tuple[str, str, tuple[str, str]] | None = None
+    # By call id: reads that run side by side are all announced before the first result.
+    pending_tool_calls: dict[str, tuple[str, str, tuple[str, str]]] = field(default_factory=dict)
     run: _ToolRun | None = None
     failed: bool = False
     completed: bool = False
@@ -340,7 +345,9 @@ def _stream_emit(s: str) -> None:
 def render_event(event: Message, rs: _RenderState) -> None:
     k, d = event.kind, event.data
 
-    if k != "delta":
+    # Reasoning that arrives in pieces is part of the same running reply.
+    streams = k == "delta" or (k == "thinking" and bool(d.get("delta")))
+    if not streams:
         _end_stream_line(rs)
 
     # Any event that prints something else closes the in-place tool run —
@@ -348,13 +355,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
     if k not in ("tool_call", "tool_result"):
         rs.run = None
 
-    if k == "thinking":
-        ui.thinking(d["text"])
-    elif k == "plan":
-        ui.plan(d["steps"])
-    elif k == "narration":
-        ui.meta(d["text"])
-    elif k == "delta":
+    if streams:
         if not rs.streaming:
             rs.md = ui.StreamMarkdown(
                 emit=_stream_emit,
@@ -365,8 +366,19 @@ def render_event(event: Message, rs: _RenderState) -> None:
             )
             rs.streaming = True
         if rs.md is not None:
-            rs.md.feed(d["text"])
+            if d.get("reclaim"):
+                # Already printed as the answer, and a terminal can't take it back.
+                rs.md.end_reasoning()
+                ui.meta("↑ that was the model thinking; its answer starts here")
+            else:
+                rs.md.feed(d["text"], dim=k == "thinking")
         rs.streamed_any = True
+    elif k == "thinking":
+        ui.thinking(d["text"])
+    elif k == "plan":
+        ui.plan(d["steps"])
+    elif k == "narration":
+        ui.meta(d["text"])
     elif k == "assistant":
         rs.final_text = d["text"]
         if rs.streamed_any and rs.streamed_visible:
@@ -381,7 +393,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
         # The line isn't printed yet — defer until the result arrives so we
         # know if it should be suppressed (CACHED), collapsed into a run,
         # or painted red on failure.
-        rs.pending_tool_call = (
+        rs.pending_tool_calls[d.get("id", "")] = (
             d["name"],
             d["summary"],
             (d.get("label") or "", d.get("label_plural") or ""),
@@ -391,15 +403,14 @@ def render_event(event: Message, rs: _RenderState) -> None:
         result = d.get("result") or ""
         first_line = d.get("first_line") or ""
         ok = bool(d.get("ok", True))
+        pending = rs.pending_tool_calls.pop(d.get("id", ""), None)
         if first_line.startswith("[CACHED"):
-            rs.pending_tool_call = None
             return
 
         summary = ""
         labels = (d.get("label") or "", d.get("label_plural") or "")
-        if rs.pending_tool_call is not None:
-            _, summary, pending_labels = rs.pending_tool_call
-            rs.pending_tool_call = None
+        if pending is not None:
+            _, summary, pending_labels = pending
             # The result carries the labels too, but the call event is where
             # they were first seen; prefer it so both halves agree.
             labels = pending_labels or labels
@@ -427,6 +438,9 @@ def render_event(event: Message, rs: _RenderState) -> None:
                 return
 
         meta = _extract_meta(first_line, summary)
+        if was_cut(result):
+            # First, because the end of a line that is too long for the window is not shown.
+            meta = "Ctrl-O shows all of it" + (f" · {meta}" if meta else "")
         short_summary = _short_path(summary)
 
         if ok and rs.run is not None and rs.run.name == name and ui.supports_cursor_control():
@@ -451,12 +465,15 @@ def render_event(event: Message, rs: _RenderState) -> None:
         rs.failed = True
         ui.error(d["text"])
     elif k == "compact":
-        strategy = d.get("strategy", "compact")
-        ui.info(f"context {strategy}: {d['before']} → {d['after']} approx tokens")
+        # `turn` is None when a longer context length gave the model the older messages back.
+        if d.get("turn") is not None:
+            ui.info(
+                "this chat got long, so the model now works from a summary of the older messages"
+            )
     elif k == "tool_denied":
-        if rs.pending_tool_call is not None:
-            pname, psummary, plabels = rs.pending_tool_call
-            rs.pending_tool_call = None
+        pending = rs.pending_tool_calls.pop(d.get("id", ""), None)
+        if pending is not None:
+            pname, psummary, plabels = pending
             _print_tool_line(pname, _short_path(psummary), "", ok=False, count=1, labels=plabels)
         ui.warn(f"permission denied: {d['name']} ({d['reason']})")
         rs.run = None
@@ -469,3 +486,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
             from .fmt import fmt_usage_line
 
             ui.meta(fmt_usage_line(usage, d.get("cost")))
+        ending = d.get("ending")
+        if ending:
+            rs.failed = ending["how"] == "failed"
+            ui.warn(ending["text"])

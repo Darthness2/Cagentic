@@ -4,6 +4,139 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+### Using a model makes sense
+
+- **You can see what the model is doing.** A reply that waits for the model to be read from the
+  disk says "Loading Qwen4 35B A3B into memory" with how long that usually takes, then "Reading
+  your message", and "Thinking" only when it thinks.
+- **The dot beside the model is about the model:** green when it is in memory, hollow when it
+  isn't, red when it is gone or its engine is off. It used to be green in all three cases.
+- **One readable name everywhere.** "Qwen4 35B A3B", not "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-
+  Q4_K_M" on one screen and "Qwen4-35B-A3B" on another. The exact tag is in the tooltip.
+- **The speed under a reply is the model's.** It divided by loading and reading too, so a model
+  that writes 28 tokens a second showed 3. The line also names the model that wrote the reply, and
+  it is still there when a chat is opened again.
+- "Local gateway ready" is gone from the corner. It speaks up only when something is wrong.
+- **Choosing a model loads it.** One click selects it and puts it into memory, and choosing another
+  stops the first. It took Use and then Load before. A model also starts loading while you type
+  your first words, so less of the wait is left when you send.
+- **A clearer model menu:** the whole name on its own line, then the size and whether it runs well on
+  this computer, the model in use on top, and Load only where it means something. If Ollama is off
+  there is a button to start it, and a name you don't have leads to its download.
+- Ctrl+Shift+M (Cmd on a Mac), "Switch model" in the Ctrl+K window and `/model` open the menu.
+- **A reply that failed has buttons for what it advises:** start Ollama, try another model with the
+  same question, download the missing model, lower the context length, change the key, continue, or
+  try again. It ended with a sentence about where to go in Settings, and the message had to be sent
+  once more by hand.
+- Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
+
+### When a model uses tools
+
+- **A reply says what it did,** "Read 2 files, ran a command", and what it is doing, "Running a
+  command…". It said "Used 3 tools", and you had to open that to learn which.
+- **A step says what it was about and what came of it, once:** "Read file notes.md, 5 lines". A
+  long path shows its end, and a command that ended in an error no longer gets a tick.
+- **Approving a change shows the text that changes,** not a patch's technical lines, and "Always
+  allow" says what it covers: "Always allow writing any file".
+- The time under a reply leaves out the minutes it waited for your answer.
+
+### Without a model yet
+
+- **The first screen gets you a model.** It shows the one that suits this computer with a Download
+  button, a smaller one to start with if that is a big download, and how far it is. It used to lead
+  to a window with four tabs.
+- **Write your first message while the model downloads.** It waits and is sent when the model is
+  ready, and the model is chosen by itself.
+- The start screen offers what helps: getting Ollama when it isn't there, and trying again when it is
+  installed or on another computer but doesn't answer. It offered the download for all three.
+
+### Finding and downloading models
+
+- **The Models window is rebuilt around one question: what should I download?** An opened model
+  shows the size that suits this computer with one clear Download button. The other sizes are
+  folded under it, instead of 23 names like Q5_K_S with the worst one first.
+- **A download says how far it is, how fast, and how much longer it takes.** The sidebar and the
+  model menu show the percentage while the window is closed.
+- **When it is done, one button starts using it,** also from the message that says so. A download
+  you stop is gone from the list at once, and past one gigabyte Cancel asks first.
+- Installed is a plain list: name, size, and Use. Loading, deleting, the model's page and its
+  exact name are behind "⋮". It can be sorted by age, size or name.
+- Each tab comes back as you left it, with your search and the model you had open.
+- Installed no longer turns into a list of search results when a slow search is answered after you
+  have gone there.
+- Searching Hugging Face for "qwen3 8b" puts Qwen3 8B first, not whatever is trending.
+- A name that isn't in Ollama's list leads to Hugging Face, and an empty list to what runs well here.
+- On a small window an opened model takes the place of the list, and Esc goes back to it.
+
+### Writing messages
+
+- **Several messages can wait for a reply**, each with Edit and Don't send. The second used to
+  replace the first without a word. They can have files too.
+- **Send stays available while a reply is written:** it appears beside Stop as soon as you type.
+- Stop puts a waiting message back into the box, and leaving the chat keeps it as a draft.
+- The message box grows to two fifths of the window, and a long message you sent folds.
+- Opening a chat puts the cursor in the message box. Esc in the two "⋮" menus closes the menu
+  without also stopping the reply. Enter waits for a file that is still uploading.
+- The first screen suggests things anybody would ask.
+- "Older messages condensed" no longer appears in new chats where nothing was condensed.
+- The sidebar has one left edge, and the first line of code blocks is no longer indented.
+- The chat and the message box share their edges, with less empty space before a reply. The box
+  no longer moves up when the first reply ends.
+- The context meter is a small ring until half of the window is used. "Context 23%" after one short
+  question read like a warning.
+- A message that Cagentic refused, because it had been restarted, is still there after Reload.
+
+### Finding a chat
+
+- **One search instead of two.** "Search chats" in the sidebar and Ctrl+K open the same window. It
+  finds chats by name and by what was said in them, models and actions, and shows when each chat
+  was last used. The box in the sidebar and that window used to find different things.
+- What was found in messages is added at the end, so nothing moves under the pointer, and Enter
+  waits for it when nothing else matches.
+- Letters typed right after Ctrl+K all arrive. The first ones could get lost, and Enter then opened
+  something else. The same goes for the model menu.
+- **A chat found by what was said opens at that place**, lit up for a moment, instead of at its end.
+- **A row in the chat list opens wherever you click it.** Only the words reacted, with 11 pixels
+  above and below them that lit up and did nothing.
+- A project's chats are indented under it, with "New chat" one click away, and opening one from
+  the search opens its project in the list.
+- More chats fit in the list, above all in a small window, which had the tallest rows.
+- Renaming selects the old name, and a new project says what a project is for.
+- Weekdays and months are in English like the rest of the app, also on a German or Turkish computer.
+
+### Settings
+
+- **Every section is in reach in a small window.** The list became a row that was cut off after
+  "Tools", with nothing to show that there was more.
+- Connecting OpenAI or Anthropic links to the page where you get a key and says that it is paid by
+  use. A key that doesn't work says so under its field, and after a good one you choose a model.
+- Tuning has one "Reset this page" button at the top, and names the model as the rest of the app
+  does. A model that Magnitude runs is no longer called a cloud model there.
+- Models says when Ollama isn't running, with a button to start it. It said "No models found".
+
+### One place for all local models
+
+- **Models that run on Magnitude are no longer a separate section.** The Big models tab is gone.
+  They are found, downloaded, loaded, chosen and deleted in the same lists, with the same buttons
+  and the same download bar as every other local model, and share one group in the model menu.
+- **Cagentic picks the engine.** Models Ollama runs well stay on Ollama; large mixture-of-experts
+  models that don't fit the graphics card go to Magnitude. The first one asks before it installs
+  Magnitude, then does that and the download in one go.
+- For this PC suggests bigger models that should run on this computer, beside the usual ones.
+- If Magnitude can't run a model but Ollama can, the download moves to Ollama by itself.
+- A model that is in Ollama's folder is listed once, not once per engine.
+
+### Deleting models
+
+- **A model you aren't using can be deleted.** The selected model counted as "in use" even when
+  idle, and one is always selected, so a last or only model could never be deleted. Now only a
+  model that is writing a reply is protected. Deleting the selected one switches to another on
+  this computer, never to a cloud model, or to none if it was the last.
+- Deleting a model that is still in memory frees it first.
+- A chat whose model was deleted opens with the selected model instead of a missing one.
+
 ## 0.7.0 — 2026-12-24
 
 ### Models bigger than your graphics card

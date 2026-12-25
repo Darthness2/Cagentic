@@ -173,12 +173,53 @@ def set_dock_visible(visible: bool) -> None:
     on_main_thread(apply)
 
 
-def install_app_hooks(on_quit: Callable[[], None], on_reopen: Callable[[], None]) -> bool:
+def _session_ends() -> bool:
+    """Whether macOS wants the app to quit because the person logs out, restarts or shuts down.
+
+    Its request carries a reason then; an ordinary quit has none, or isn't an Apple event at all.
+    """
+    try:
+        from Foundation import NSAppleEventManager
+
+        event = NSAppleEventManager.sharedAppleEventManager().currentAppleEvent()
+        reason = int.from_bytes(b"why?", "big")  # kEventParamReason
+        return event is not None and event.attributeDescriptorForKeyword_(reason) is not None
+    except Exception:
+        _log.debug("could not tell why the app has to quit", exc_info=True)
+        return False
+
+
+def _terminate() -> int:
+    """What the app says when macOS asks whether it may end, and what it does about it."""
+    if _session_ends():
+        # Told "not now", macOS gives up the whole logout or restart: "Cagentic interrupted it".
+        try:
+            _hooks.get("session end", lambda: None)()
+        except Exception:
+            _log.warning("the clean-up before a logout failed", exc_info=True)
+        return 1  # NSTerminateNow
+    # Quit the way the menu bar's Quit does — close the window so pywebview's loop ends and the
+    # runtime shuts down in order — and cancel this terminate, which would otherwise exit()
+    # underneath it.
+    _call("quit")
+    return 0  # NSTerminateCancel
+
+
+def install_app_hooks(
+    on_quit: Callable[[], None],
+    on_reopen: Callable[[], None],
+    on_session_end: Callable[[], None] | None = None,
+) -> bool:
     """Give pywebview's app delegate a real Cmd+Q and Dock-click reopen. Main thread, before
-    webview.start(). False when pywebview's internals aren't what this expects."""
+    webview.start(). False when pywebview's internals aren't what this expects.
+
+    *on_session_end* has to be done when it returns: the process ends right after it.
+    """
     global _category
     _hooks["quit"] = on_quit
     _hooks["reopen"] = on_reopen
+    if on_session_end is not None:
+        _hooks["session end"] = on_session_end
     if _category is not None:
         return True
     try:
@@ -194,11 +235,7 @@ def install_app_hooks(on_quit: Callable[[], None], on_reopen: Callable[[], None]
         # replacement whose signature differs, even NSUInteger "Q" for its "I").
         @objc.typedSelector(b"I@:@")
         def applicationShouldTerminate_(self: Any, app: Any) -> int:
-            # Quit the way the menu bar's Quit does — close the window so pywebview's loop ends
-            # and the runtime shuts down in order — and cancel this terminate, which would
-            # otherwise exit() underneath it.
-            _call("quit")
-            return 0  # NSTerminateCancel
+            return _terminate()
 
         @objc.typedSelector(b"Z@:@Z")
         def applicationShouldHandleReopen_hasVisibleWindows_(

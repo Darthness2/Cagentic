@@ -194,3 +194,125 @@ def test_no_tool_here_can_reach_a_remote_or_rewrite_history():
     source = inspect.getsource(git_tools)
     for forbidden in ("push", "fetch", "rebase", "reset", "--force", "checkout"):
         assert f'"{forbidden}"' not in source, f"git {forbidden} must stay in run_bash"
+
+
+# -- the workspace boundary, and a workspace inside a bigger repository -------
+
+
+@pytest.fixture()
+def subfolder(repo: Path) -> ToolContext:
+    """The workspace is sub/ of the repository; both levels have an app.py."""
+    (repo / "sub").mkdir()
+    for name in ("app.py", "sub/app.py"):
+        (repo / name).write_text("v1\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "two of them")
+    (repo / "app.py").write_text("the outer change\n")
+    (repo / "sub" / "app.py").write_text("the inner change\n")
+    return ToolContext(root=repo / "sub", state=AppState(workspace=repo / "sub", home=repo))
+
+
+def test_diff_cannot_read_a_file_outside_the_workspace(ctx, repo, tmp_path_factory):
+    """Given a path outside the repository, `git diff` compares two plain files. git_diff never
+    asks, so that was a way to read any file on the computer without a question."""
+    secret = tmp_path_factory.mktemp("elsewhere") / "secret.txt"
+    secret.write_text("TOPSECRET\n")
+    for paths in (["/dev/null", str(secret)], ["tracked.txt", str(secret)], [str(secret)]):
+        out = t_git_diff({"paths": paths}, ctx)
+        assert out.startswith("ERROR:"), out
+        assert "TOPSECRET" not in out
+
+
+def test_paths_are_relative_to_the_workspace(subfolder):
+    out = t_git_diff({"paths": ["app.py"]}, subfolder)
+    assert "the inner change" in out
+    assert "the outer change" not in out
+
+
+def test_commit_takes_the_file_the_model_named(subfolder, repo):
+    """It ran at the top of the repository, so "app.py" committed the other app.py."""
+    out = t_git_commit({"message": "inner", "paths": ["app.py"]}, subfolder)
+    assert out.startswith("OK: committed"), out
+    assert "app.py" in out.splitlines()[0]
+    listing = subprocess.run(
+        ["git", "show", "--name-only", "--pretty=", "HEAD"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert listing == ["sub/app.py"]
+
+
+def test_status_shows_the_workspace_and_counts_the_rest(subfolder):
+    out = t_git_status({}, subfolder)
+    assert "M  app.py" in out
+    assert "sub/app.py" not in out
+    assert "1 more change is in this repository, outside the workspace" in out
+
+
+def test_commit_all_stays_inside_the_workspace(subfolder, repo):
+    t_git_commit({"message": "all", "all": True}, subfolder)
+    left = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True
+    ).stdout
+    assert left.strip() == "M app.py"
+
+
+# -- names, and states that used to be reported wrongly -----------------------
+
+
+def test_names_come_back_the_way_other_tools_need_them(ctx, repo):
+    """`"na\\303\\257ve f\\303\\257le.txt"`, quotes included, opens nothing."""
+    name = "na\u00efve f\u00efle.txt"
+    (repo / name).write_text("x\n", encoding="utf-8")
+    assert f"  {name}" in t_git_status({}, ctx).splitlines()
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "unusual name")
+    (repo / name).write_text("y\n", encoding="utf-8")
+    assert f"+++ b/{name}" in t_git_diff({}, ctx)
+
+
+def test_a_rename_is_one_change(ctx, repo):
+    git(repo, "mv", "tracked.txt", "new name.txt")
+    out = t_git_status({}, ctx)
+    assert "R  tracked.txt -> new name.txt" in out
+    assert "staged (1)" in out
+
+
+def test_diff_mentions_new_files_it_cannot_show(ctx, repo):
+    (repo / "brand_new.py").write_text("x = 1\n")
+    out = t_git_diff({}, ctx)
+    assert out.startswith("(no unstaged changes)")
+    assert "brand_new.py" in out
+
+
+def test_a_path_that_does_not_exist_is_not_reported_as_unchanged(ctx):
+    assert t_git_diff({"paths": ["nope.py"]}, ctx).startswith("ERROR:")
+    assert t_git_log({"paths": ["nope.py"]}, ctx) == "(no commits touch nope.py)"
+
+
+def test_a_missing_git_is_named(ctx, monkeypatch):
+    monkeypatch.setenv("PATH", "/nonexistent")
+    assert "git is not installed" in t_git_status({}, ctx)
+
+
+def test_a_commit_on_a_detached_head_says_it_is_on_no_branch(ctx, repo):
+    git(repo, "checkout", "-q", "--detach", "HEAD")
+    assert "detached" in t_git_status({}, ctx)
+    (repo / "tracked.txt").write_text("v2\n")
+    out = t_git_commit({"message": "lost?", "all": True}, ctx)
+    assert out.startswith("OK: committed")
+    assert "on no branch" in out
+
+
+def test_approval_shows_what_would_be_committed(ctx, repo):
+    from cagentic.git_tools import commit_preview
+
+    (repo / "tracked.txt").write_text("v2\n")
+    (repo / "new.txt").write_text("n\n")
+    assert commit_preview({"message": "m"}, repo) == ""
+    assert "M  tracked.txt" in commit_preview({"message": "m", "all": True}, repo)
+    preview = commit_preview({"message": "m", "paths": ["new.txt"]}, repo)
+    assert "1 file" in preview and "A  new.txt" in preview
+    # Looking must not stage anything.
+    assert "untracked (1)" in t_git_status({}, ctx)

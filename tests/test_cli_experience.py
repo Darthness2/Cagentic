@@ -46,8 +46,11 @@ class _CommandClient:
     def list_models(self) -> list[str]:
         return ["test-model"]
 
+    def list_models_detailed(self) -> list[dict]:
+        return [{"name": name} for name in self.list_models()]
 
-class _ModelClient:
+
+class _ModelClient(_CommandClient):
     def list_models(self) -> list[str]:
         return ["llama3.2:3b", "qwen3.8:8b", "qwen3.8:27b"]
 
@@ -164,7 +167,7 @@ def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, caps
     monkeypatch.setattr(cli, "_activate_model", activate)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
-    monkeypatch.setattr(cli.sessions, "save", lambda _session: None)
+    monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
     monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/model qwen 27b", "/quit"))
 
     assert cli.repl(agent, {}) == 0
@@ -725,7 +728,7 @@ def test_clear_persists_the_empty_conversation(tmp_path, monkeypatch):
         ]
     )
     saved: list[dict] = []
-    monkeypatch.setattr(cli.sessions, "save", lambda data: saved.append(dict(data)))
+    monkeypatch.setattr(cli.sessions, "save", lambda data, **_: saved.append(dict(data)))
     monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/clear", "/quit"))
 
     assert cli.repl(agent, {}) == 0
@@ -869,6 +872,7 @@ def test_agent_marks_error_only_turn_as_failed(capsys):
         # show pressure rather than a bare token count.
         context_window=lambda: 200_000,
         compact_threshold=lambda: 120_000,
+        context_usage=lambda: {"used": 0},
     )
     agent.on_turn_complete = None
     agent.last_turn_failed = False
@@ -883,7 +887,7 @@ def test_invalid_local_server_ports_return_clean_errors():
     gateway._server = None
     gateway.requested_port = 70000
     assert gateway.start() is False
-    assert gateway.error == "invalid gateway port 70000; expected 1-65535"
+    assert "70000" in gateway.error and "1 to 65535" in gateway.error
 
     browser = BrowserBridge(port=-1)
     assert browser.start() is False
@@ -922,7 +926,7 @@ def test_malformed_nested_config_does_not_break_command_surfaces(tmp_path, monke
     }
     client = build_client(cfg, "ollama")
     assert client.host == "http://localhost:11434"
-    assert client.num_ctx == 8192
+    assert client.num_ctx == 32768  # automatic, as in a new install
     gateway = _gateway(tmp_path, monkeypatch, client=_CommandClient(), cfg=cfg)
     assert gateway.handle_cmd("diag")["ok"] is True
     assert gateway.handle_cmd("mcp") == {"ok": True, "text": "no MCP servers configured"}
@@ -998,11 +1002,12 @@ def test_gateway_cli_tools_notes_clear_and_group_validation(tmp_path, monkeypatc
     assert "release-checklist" in notes_result["text"]
 
     gateway.engine.messages.append({"role": "user", "content": "temporary"})
+    gateway._save_current()
     saved: list[dict] = []
     monkeypatch.setattr(
         gateway_module.sessions,
         "save",
-        lambda data: saved.append({**data, "messages": list(data.get("messages", []))}),
+        lambda data, **_: saved.append({**data, "messages": list(data.get("messages", []))}),
     )
     clear_result = gateway.handle_cmd("clear")
     assert clear_result["ok"] is True
@@ -1028,6 +1033,22 @@ def test_gateway_host_uses_canonical_config_key(tmp_path, monkeypatch):
     assert result["ok"] is True
     assert cfg["host"] == "http://localhost:1234"
     assert "ollama" not in cfg
+
+
+def test_gateway_host_works_like_the_address_in_the_settings(tmp_path, monkeypatch):
+    # With a cloud model in use it refused ("switch to a local model first"), a typo was
+    # answered with Python's own "Port out of range 0-65535", and ".../api" was kept as typed.
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    cfg: dict = {}
+    gateway = _gateway(tmp_path, monkeypatch, cfg=cfg)
+
+    assert gateway.handle_cmd("host", "localhost:1234/api")["ok"] is True
+    assert cfg["host"] == "http://localhost:1234"
+    refused = gateway.handle_cmd("host", "localhost:99999")
+
+    assert refused["ok"] is False and "should look like" in refused["text"]
+    assert cfg["host"] == "http://localhost:1234"
+    assert "http://localhost:1234" in gateway.handle_cmd("host")["text"]
 
 
 def test_gateway_model_switch_restores_per_model_tool_capability(tmp_path, monkeypatch):
@@ -1182,7 +1203,7 @@ def test_new_title_belongs_only_to_the_new_session(tmp_path, monkeypatch):
         ]
     )
     saved: list[dict] = []
-    monkeypatch.setattr(cli.sessions, "save", lambda data: saved.append(copy.deepcopy(data)))
+    monkeypatch.setattr(cli.sessions, "save", lambda data, **_: saved.append(copy.deepcopy(data)))
     monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/new New Project", "/quit"))
 
     assert cli.repl(agent, {}) == 0
@@ -1209,7 +1230,7 @@ def test_resume_saves_current_session_before_switching_models(tmp_path, monkeypa
     saved: list[dict] = []
     monkeypatch.setattr(cli.sessions, "list_all", lambda: [target])
     monkeypatch.setattr(cli.sessions, "load", lambda _session_id: copy.deepcopy(loaded))
-    monkeypatch.setattr(cli.sessions, "save", lambda data: saved.append(copy.deepcopy(data)))
+    monkeypatch.setattr(cli.sessions, "save", lambda data, **_: saved.append(copy.deepcopy(data)))
 
     def activate(a, _cfg, model):
         assert saved and saved[-1]["model"] == "test-model"
@@ -1247,6 +1268,20 @@ def test_retry_restores_the_history_before_the_previous_turn(tmp_path, monkeypat
     assert [m["content"] for m in agent.messages if m.get("role") == "user"] == ["hello"]
 
 
+def test_rules_are_saved_and_removed_from_the_terminal(tmp_path, monkeypatch, capsys):
+    """/rules allow <rule> answered with its own usage line, whatever was typed."""
+    agent = _agent(tmp_path, monkeypatch)
+    cfg: dict = {}
+    saved: list = []
+    monkeypatch.setattr(cli.config, "save", lambda c: saved.append(c["permissions"]["allow"][:]))
+    rule = "run_bash(git status *)"
+    prompt = _ScriptedPrompt(f"/rules allow {rule}", f"/rules remove {rule}", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: prompt)
+    assert cli.repl(agent, cfg) == 0
+    assert saved == [[rule], []]
+    assert "usage:" not in capsys.readouterr().out
+
+
 def test_invalid_set_value_does_not_mutate_or_save_config(tmp_path, monkeypatch):
     agent = _agent(tmp_path, monkeypatch)
     cfg = {"temperature": 0.4}
@@ -1280,7 +1315,7 @@ def test_gateway_config_write_failure_is_a_command_error(tmp_path, monkeypatch):
     )
     result = gateway.handle_cmd("yolo", "on")
     assert result["ok"] is False
-    assert "could not save config" in result["text"]
+    assert result["text"].startswith("Not saved (disk full)")
 
 
 def test_session_write_failures_do_not_crash_command_surfaces(tmp_path, monkeypatch):
@@ -1288,16 +1323,19 @@ def test_session_write_failures_do_not_crash_command_surfaces(tmp_path, monkeypa
     monkeypatch.setattr(
         cli.sessions,
         "save",
-        lambda _session: (_ for _ in ()).throw(OSError("disk full")),
+        lambda _session, **_: (_ for _ in ()).throw(OSError("disk full")),
     )
     monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/save", "/quit"))
     assert cli.repl(agent, {}) == 0
 
+    monkeypatch.undo()
     gateway = _gateway(tmp_path, monkeypatch)
+    gateway.engine.messages.append({"role": "user", "content": "something to clear"})
+    gateway._save_current()
     monkeypatch.setattr(
         gateway_module.sessions,
         "save",
-        lambda _session: (_ for _ in ()).throw(OSError("disk full")),
+        lambda _session, **_: (_ for _ in ()).throw(OSError("disk full")),
     )
     result = gateway.handle_cmd("clear")
     assert result["ok"] is False
@@ -1364,7 +1402,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
 
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
-    monkeypatch.setattr(cli.sessions, "save", lambda _session: None)
+    monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
     monkeypatch.setattr(cli.sessions, "list_all", lambda: [])
     monkeypatch.setattr(cli.sessions, "search", lambda _query: [])
     monkeypatch.setattr(cli._notes, "list_all", lambda: [])
@@ -1414,7 +1452,7 @@ def test_gateway_catalog_help_and_handlers_stay_in_sync(tmp_path, monkeypatch):
     gateway = _gateway(tmp_path, monkeypatch, client=_CommandClient())
     gateway.agent.state.update(mcp=_MCPStub())
     monkeypatch.setattr(gateway_module._config, "save", lambda _cfg: None)
-    monkeypatch.setattr(gateway_module.sessions, "save", lambda _session: None)
+    monkeypatch.setattr(gateway_module.sessions, "save", lambda _session, **_: None)
     monkeypatch.setattr(gateway, "new_chat", lambda: {"id": "new-chat"})
     probes = {
         "help": (),

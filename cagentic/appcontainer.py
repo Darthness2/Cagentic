@@ -31,13 +31,16 @@ back to running unconfined.
 
 from __future__ import annotations
 
-import locale
 import logging
 import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
+from typing import Callable
+
+from . import processes
 
 _log = logging.getLogger(__name__)
 
@@ -347,10 +350,13 @@ if sys.platform == "win32":  # pragma: no cover - exercised on Windows CI
             _advapi32.FreeSid(app_sid)
 
     def _run_windows(
-        argv: list[str], cwd: str, timeout: float, network: bool, env: dict[str, str]
+        argv: "list[str] | str",
+        cwd: str,
+        timeout: float,
+        network: bool,
+        env: dict[str, str],
+        stop: "Callable[[], bool] | None" = None,
     ) -> subprocess.CompletedProcess:
-        encoding = locale.getpreferredencoding(False)
-
         out_r, out_w = os.pipe()
         err_r, err_w = os.pipe()
         null = os.open(os.devnull, os.O_RDONLY)
@@ -360,14 +366,15 @@ if sys.platform == "win32":  # pragma: no cover - exercised on Windows CI
             os.set_handle_inheritable(h, True)
         try:
             pi, job = _spawn(
-                subprocess.list2cmdline(argv), cwd, environment_block(env), network,
+                argv if isinstance(argv, str) else subprocess.list2cmdline(argv),
+                cwd, environment_block(env), network,
                 handles,  # type: ignore[arg-type]
             )  # fmt: skip
         finally:
             for fd in child_ends:
                 os.close(fd)
 
-        chunks: dict[int, list[bytes]] = {out_r: [], err_r: []}
+        chunks = {out_r: processes.Capture(), err_r: processes.Capture()}
 
         def drain(fd: int) -> None:
             try:
@@ -375,7 +382,7 @@ if sys.platform == "win32":  # pragma: no cover - exercised on Windows CI
                     block = os.read(fd, 65536)
                     if not block:
                         break
-                    chunks[fd].append(block)
+                    chunks[fd].add(block)
             except OSError:
                 pass
             finally:
@@ -385,12 +392,18 @@ if sys.platform == "win32":  # pragma: no cover - exercised on Windows CI
         for t in readers:
             t.start()
         try:
-            state = _kernel32.WaitForSingleObject(pi.hProcess, int(max(0, timeout) * 1000))
-            if state == _WAIT_TIMEOUT:
+            deadline = time.monotonic() + max(0.0, timeout)
+            while _kernel32.WaitForSingleObject(pi.hProcess, 100) == _WAIT_TIMEOUT:
+                stopped = stop is not None and stop()
+                if not stopped and time.monotonic() < deadline:
+                    continue
                 _kernel32.TerminateJobObject(job, 1)
                 for t in readers:
                     t.join(2)
-                raise subprocess.TimeoutExpired(argv, timeout)
+                out, err = chunks[out_r].text(), chunks[err_r].text()
+                if stopped:
+                    raise processes.Stopped(out, err)
+                raise subprocess.TimeoutExpired(argv, timeout, output=out, stderr=err)
             code = wintypes.DWORD()
             _kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
             # Same as subprocess.run with capture_output: wait for the streams to
@@ -406,10 +419,9 @@ if sys.platform == "win32":  # pragma: no cover - exercised on Windows CI
             _kernel32.CloseHandle(pi.hProcess)
             _kernel32.CloseHandle(job)
 
-        def text(fd: int) -> str:
-            return b"".join(chunks[fd]).decode(encoding, errors="replace").replace("\r\n", "\n")
-
-        return subprocess.CompletedProcess(argv, int(code.value), text(out_r), text(err_r))
+        return subprocess.CompletedProcess(
+            argv, int(code.value), chunks[out_r].text(), chunks[err_r].text()
+        )
 
 else:
 
@@ -417,7 +429,12 @@ else:
         raise OSError("AppContainer is Windows-only")
 
     def _run_windows(
-        argv: list[str], cwd: str, timeout: float, network: bool, env: dict[str, str]
+        argv: "list[str] | str",
+        cwd: str,
+        timeout: float,
+        network: bool,
+        env: dict[str, str],
+        stop: "Callable[[], bool] | None" = None,
     ) -> subprocess.CompletedProcess:
         raise OSError("AppContainer is Windows-only")
 
@@ -442,21 +459,22 @@ def grant(path: Path) -> None:
 
 
 def run(
-    argv: list[str],
+    argv: "list[str] | str",
     *,
     cwd: Path,
     timeout: float,
     network: bool,
+    stop: "Callable[[], bool] | None" = None,
 ) -> subprocess.CompletedProcess:
-    """subprocess.run(argv, capture_output=True, text=True) inside the container.
+    """processes.Command(argv).wait() inside the container.
 
-    Raises subprocess.TimeoutExpired like subprocess.run does, after killing
-    everything the command started.
+    Raises subprocess.TimeoutExpired, or processes.Stopped once `stop` says so,
+    after killing everything the command started.
     """
     if not available():  # pragma: no cover - callers check first
         raise OSError("AppContainer is Windows-only")
     scratch = scratch_dir()
     grant(Path(cwd))
     grant(scratch)
-    env = child_environment(dict(os.environ), scratch)
-    return _run_windows(argv, str(cwd), timeout, network, env)
+    env = child_environment(processes.child_environment(), scratch)
+    return _run_windows(argv, str(cwd), timeout, network, env, stop)

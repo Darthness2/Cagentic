@@ -5,12 +5,14 @@ error, twice over, with advice (update, or another download) that couldn't have 
 """
 
 import json
+import struct
 import time
 
 import pytest
 
 from cagentic import model_hub, ollama_support
 from cagentic.ollama_client import (
+    CANT_RUN,
     PROBE_MODEL,
     OllamaClient,
     _error_text,
@@ -133,6 +135,110 @@ def test_a_failed_load_check_is_remembered_for_that_ollama_only():
     assert ollama_support.installed_problem(ollama, "hf.co/a/b:Q4", "llama") == ""
 
 
+def test_a_failed_load_belongs_to_the_file_not_to_its_name():
+    from cagentic.ollama_client import CANT_RUN
+
+    ollama = _Ollama()
+    ollama.list_models_detailed = lambda: [
+        {"name": "hf.co/a/b:Q4", "digest": "old"},
+        {"name": "mine:latest", "digest": "old"},  # `ollama cp`
+        {"name": "hf.co/c/d:Q4", "digest": "other"},
+    ]
+
+    def problem(name, digest):
+        return ollama_support.installed_problem(ollama, name, "llama", digest)
+
+    ollama_support.remember_failure(ollama, "hf.co/a/b:Q4", f"{CANT_RUN}: it can't read this file.")
+    assert "can't read" in problem("hf.co/a/b:Q4", "old")
+    assert "can't read" in problem("mine:latest", "old")
+    assert problem("hf.co/c/d:Q4", "other") == ""
+    assert problem("hf.co/a/b:Q4", "new") == ""  # repaired and downloaded again
+    assert "can't read" in problem("hf.co/a/b:Q4", "")  # somebody who only knows the name
+    ollama_support.remember_failure(ollama, "hf.co/a/b:Q4", None)  # it loads after all
+    assert problem("hf.co/a/b:Q4", "old") == problem("mine:latest", "old") == ""
+
+
+class _Reader(_Ollama):
+    """An Ollama that is shown one tensor and says whether it can read numbers packed that way."""
+
+    def __init__(self, *formats, **kw):
+        super().__init__(**kw)
+        self.formats, self.shown = formats, []
+
+    def put_blob(self, _digest, data):
+        at = data.rindex(b"test") + 4
+        _dims, numbers, self.format, _offset = struct.unpack_from("<IQIQ", data, at)
+        assert len(data) < 5000 and numbers == 256
+        self.shown.append(self.format)
+
+    def create_stream(self, _name, _files):
+        yield {"status": "parsing GGUF"}
+        if self.format in self.formats:
+            yield {"status": "success"}
+        else:
+            yield {"error": 'unsupported tensor "test" size overflows'}
+
+
+@pytest.mark.parametrize(
+    "tag,number",
+    [
+        ("PTQ1_0", 143),
+        ("Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf", 142),  # its draft head is what has 8 bits
+        ("maple-preview-TQ2_0-head-Q4_K.gguf", 35),
+        ("phi-4-Q4_0_4_8", 32),
+        ("NemoChonk-Nano-95B-A7B-Q4_ROCMFP4_FAST-MXFP4", 101),
+        ("Muse-Glimmer-1.5-30B-NVFP4.gguf", 40),
+        ("Ternary-Bonsai-8B-Q2_0_g64.gguf", 42),
+        ("Qwen4-35B-A3B-FP8", 43),
+        # Made from a file in that format, and unsloth's name for a mixture of common ones.
+        ("Qwen3.8-27B-FP8-derived-BF16", None),
+        ("UD-TQ1_0", None),
+        ("Q4_K_M", None),
+        ("gemma-4-12B-it-qat-q4_0-Q4_K.gguf", None),
+    ],
+)
+def test_a_format_ollama_cannot_read_is_known_by_the_files_name(tag, number):
+    # AtomicChat's Bonsai (Dec 2026) had a green "Runs well" and was the recommended file. After
+    # the download: "unsupported tensor", and there was nothing anybody could have done.
+    ollama = _Reader()
+    why = ollama_support.unreadable(ollama, f"hf.co/a/NVFP4-GGUF:{tag}")
+    assert ollama.shown == ([number] if number else [])
+    if number:
+        assert why.startswith(CANT_RUN) and "Another file of the same model may work" in why
+        assert ollama_support.unreadable(_Reader(number), f"hf.co/a/b:{tag}") == why  # remembered
+        newer = _Reader(number, version=(0, 41, 0))
+        assert ollama_support.unreadable(newer, f"hf.co/a/b:{tag}") == ""
+    else:
+        assert why == ""
+
+
+def test_a_format_is_only_asked_about_for_hugging_face_files():
+    ollama = _Reader()
+    # On a Mac, "nvfp4" in Ollama's own library is a model for another engine of its own.
+    assert ollama_support.unreadable(ollama, "qwen3.5:35b-a3b-nvfp4") == ""
+    assert ollama_support.unreadable(ollama, "") == "" and ollama.shown == []
+
+
+def test_an_unclear_answer_about_a_format_never_blocks_a_file():
+    class Full(_Reader):
+        def create_stream(self, _name, _files):
+            yield {"error": "write /root/.ollama/blobs: no space left on device"}
+
+    class Off(_Reader):
+        def version(self):
+            raise OSError("down")
+
+    assert ollama_support.unreadable(Full(), "hf.co/a/b:PTQ1_0") == ""
+    assert ollama_support.unreadable(Off(), "hf.co/a/b:PTQ1_0") == ""
+
+
+def test_an_installed_file_in_a_format_ollama_cannot_read_says_so():
+    ollama = _Reader()
+    ollama.knows = ("qwen35",)
+    why = ollama_support.installed_problem(ollama, "hf.co/a/Bonsai-9B-gguf:PTQ1_0", "qwen35")
+    assert "PTQ1_0" in why
+
+
 def test_the_test_model_is_never_listed(monkeypatch):
     class Tags:
         status_code = 200
@@ -184,4 +290,38 @@ def test_the_architecture_comes_from_hugging_face(monkeypatch):
     assert model_hub.architecture("nvidia/Dory-GGUF") == "dory2"
     assert model_hub.architecture("qwen3:8b") == ""  # Ollama's own library
     assert asked == ["/models/nvidia/Dory-GGUF"]
+    model_hub.clear_cache()
+
+
+def _gguf_start(architecture):
+    def text(value):
+        return struct.pack("<Q", len(value)) + value.encode()
+
+    head = b"GGUF" + struct.pack("<IQQ", 3, 1, 1) + text("general.architecture")
+    return head + struct.pack("<I", 8) + text(architecture) + text("general.name")
+
+
+@pytest.mark.parametrize("reported", ["dflash", "clip", "controlvector", ""])
+def test_the_architecture_is_the_models_not_that_of_a_file_beside_it(monkeypatch, reported):
+    # Hugging Face looks at one file of a repository, often the first. For
+    # prism-ml/Ternary-Bonsai-2-9B-gguf (2.8 million downloads) that is a draft head, so all
+    # its models were blocked: "built in a new way ("dflash") that your Ollama doesn't know".
+    read = []
+
+    def get(path, params=None):
+        if path.endswith("/tree/main"):
+            files = {"Bonsai-9B-DFlash2-Q8_0.gguf": 1, "Bonsai-9B-Q2_0.gguf": 2, "a.gguf": 3}
+            return [{"type": "file", "path": p, "size": s} for p, s in files.items()]
+        return {"gguf": {"architecture": reported}}
+
+    def head(repo, path):
+        read.append((repo, path))
+        return _gguf_start("qwen35")
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+    monkeypatch.setattr(model_hub, "_file_head", head)
+    assert model_hub.architecture("prism/Bonsai-gguf") == "qwen35"
+    assert model_hub.architecture("hf.co/prism/Bonsai-gguf:Q2_0") == "qwen35"
+    assert len(read) == 1 and "DFlash" not in read[0][1]
     model_hub.clear_cache()

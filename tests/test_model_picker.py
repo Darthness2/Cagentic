@@ -9,14 +9,17 @@ error, and a Hugging Face tag is shown by its repository name with the owner bes
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from cagentic import gateway as gateway_module
+from cagentic import providers
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
-from cagentic.ollama_client import OllamaClient, OllamaError
+from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 _ROOT = Path(__file__).resolve().parents[1]
 _ASSETS = _ROOT / "cagentic" / "gateway_assets"
@@ -45,10 +48,12 @@ def _gateway(tmp_path, monkeypatch, *, model="qwen3:8b", cloud=None, local=_LOCA
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "root"))
     listed = {"ollama": [m["name"] for m in (local or [])], **(cloud or {})}
     monkeypatch.setattr(gateway_module, "_all_models", lambda cfg, **kwargs: listed)
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
     if local is None:
 
         def down(self):
-            raise OllamaError("Ollama isn't running")
+            raise OllamaUnreachableError("nothing is listening")
 
         monkeypatch.setattr(OllamaClient, "list_models_detailed", down)
     else:
@@ -111,7 +116,120 @@ def test_ollama_being_down_is_a_state_not_an_error(tmp_path, monkeypatch) -> Non
     # api() in the page treats an `error` key as a failed request, which would blank the menu.
     assert "error" not in catalog
     assert catalog["local_available"] is False
+    assert catalog["local_problem"] == "Ollama isn't running."
     assert [m["spec"] for m in _group(catalog, "openai")["models"]] == ["openai:gpt-4o"]
+
+
+def test_a_slow_ollama_does_not_hold_up_the_menu(tmp_path, monkeypatch) -> None:
+    # Dec 2026: with a disk or a computer out of breath the menu had nothing but names for as
+    # long as Ollama took, up to ten seconds, and then said that it wasn't running.
+    monkeypatch.setattr(providers, "PATIENCE", 0.05)
+    gw = _gateway(tmp_path, monkeypatch)
+    before = gw.model_catalog()
+    assert before["local_available"] and before["local_problem"] == ""
+    awake, asked = threading.Event(), []
+
+    def slow(_self):
+        asked.append(1)
+        awake.wait(5)
+        return [*_LOCAL, {"name": "new:1b"}]
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", slow)
+    began = time.monotonic()
+    looks = [gw.model_catalog() for _ in range(3)]
+    assert time.monotonic() - began < 2
+    assert len(asked) == 1, "a slow Ollama was asked again before it had answered"
+    for look in looks:
+        assert look["groups"] == before["groups"]
+        # It runs, so the page mustn't say otherwise; it can say that this list may be old.
+        assert look["local_available"] and "taking long" in look["local_problem"]
+    awake.set()
+    monkeypatch.setattr(providers, "PATIENCE", 5)  # a thread alone can take 50 ms to start
+    # Whoever needs to know waits for it, whatever has been asked before.
+    assert [m["name"] for m in gw.installed_models()["models"]][-1] == "new:1b"
+    assert gw.model_catalog()["local_problem"] == ""
+
+
+def test_an_ollama_that_went_away_stays_away_while_it_is_asked(tmp_path, monkeypatch) -> None:
+    # Windows takes seconds to say that nothing listens on a port.
+    monkeypatch.setattr(providers, "PATIENCE", 0.05)
+    gw = _gateway(tmp_path, monkeypatch, local=None)
+    assert gw.model_catalog()["local_problem"] == "Ollama isn't running."
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: time.sleep(1))
+    catalog = gw.model_catalog()
+    assert catalog["local_problem"] == "Ollama isn't running." and not catalog["local_available"]
+
+
+def test_what_is_wrong_with_the_local_models_is_said_in_plain_words(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch, local=None)
+    gw.config["host"] = "192.168.1.20"
+    problem = gw.model_catalog()["local_problem"]
+    assert problem == "Ollama can't be reached at http://192.168.1.20:11434."
+    assert gw.installed_models()["reason"] == problem
+
+    def other(_self):
+        raise OllamaError("Something answers at http://localhost:11434, but it isn't Ollama.")
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", other)
+    catalog = gw.model_catalog()
+    assert "it isn't Ollama" in catalog["local_problem"] and not catalog["local_available"]
+
+
+def test_a_chosen_model_that_is_gone_says_so(tmp_path, monkeypatch) -> None:
+    # Dec 2026: started with a model that wasn't installed, the menu listed it under "On this
+    # computer" like the others, and the first message was what found out.
+    rows = _group(_gateway(tmp_path, monkeypatch, model="smol:latest").model_catalog(), "local")
+    missing = {m["spec"]: m["missing"] for m in rows["models"]}
+    assert missing.pop("smol:latest") is True
+    assert missing and not any(missing.values())
+
+
+def test_a_chosen_model_is_not_called_gone_while_ollama_is_off(tmp_path, monkeypatch) -> None:
+    catalog = _gateway(tmp_path, monkeypatch, model="qwen3:8b", local=None).model_catalog()
+    assert [(m["spec"], m["missing"]) for m in _group(catalog, "local")["models"]] == [
+        ("qwen3:8b", False)
+    ]
+
+
+def test_a_cloud_model_nobody_lists_is_not_called_gone(tmp_path, monkeypatch) -> None:
+    # OpenAI's list falls back to a few built-in names, so it proves nothing about a model.
+    catalog = _gateway(tmp_path, monkeypatch, model="openai:gpt-4.1", local=[]).model_catalog()
+    assert _group(catalog, "openai")["models"][0]["missing"] is False
+
+
+# What can't hold a conversation, as Ollama 0.40 lists it and as older versions did.
+_CANNOT_CHAT = [
+    {"name": "nomic-embed-text:latest", "capabilities": ["embedding"]},
+    {"name": "x/z-image-turbo:latest", "capabilities": ["image"]},
+    {"name": "bge-m3:latest", "details": {"family": "bert"}},
+    {"name": "qwen3-embedding:0.6b", "details": {"family": "qwen3"}, "capabilities": []},
+]
+_CAN_CHAT = [
+    {"name": "qwen3:8b", "capabilities": ["completion", "tools"], "details": {"family": "qwen3"}},
+    {"name": "llama3.2:3b", "details": {"family": "llama"}},
+    # Owners are called all sorts of things, and a word in a name is not what a model is.
+    {"name": "hf.co/robertson/embedded-7b-GGUF:Q4_K_M", "details": {"family": "llama"}},
+    {"name": "my-embed-mix:7b", "capabilities": ["completion"], "details": {"family": "llama"}},
+]
+
+
+def test_only_models_that_can_chat_are_offered_for_a_chat(tmp_path, monkeypatch) -> None:
+    # Dec 2026: nomic-embed-text sat in the menu like any other, and answered with an error.
+    gw = _gateway(tmp_path, monkeypatch, local=_CANNOT_CHAT + _CAN_CHAT)
+    offered = [m["spec"] for m in _group(gw.model_catalog(), "local")["models"]]
+    assert offered == [m["name"] for m in _CAN_CHAT]
+    # The names every other list and `/models` go by, as the cloud clients give theirs.
+    assert OllamaClient().list_models() == offered
+    # They are on the disk all the same, so the list to delete them from has them, and says so.
+    rows = {m["name"]: m["can_chat"] for m in gw.installed_models()["models"]}
+    assert rows == {m["name"]: m in _CAN_CHAT for m in _CANNOT_CHAT + _CAN_CHAT}
+
+
+def test_the_model_in_use_keeps_its_row_whatever_it_is(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch, model="bge-m3:latest", local=_CANNOT_CHAT + _CAN_CHAT)
+    rows = {m["spec"]: m for m in _group(gw.model_catalog(), "local")["models"]}
+    assert rows["bge-m3:latest"]["missing"] is False
+    assert "nomic-embed-text:latest" not in rows
 
 
 def test_an_empty_provider_has_no_heading(tmp_path, monkeypatch) -> None:
@@ -123,6 +241,85 @@ def test_the_catalog_carries_the_effort_level(tmp_path, monkeypatch) -> None:
     gw = _gateway(tmp_path, monkeypatch)
     assert gw.set_effort("high").get("ok")
     assert gw.model_catalog()["effort"] == "high"
+
+
+# -- choosing -----------------------------------------------------------------------------------
+
+
+class _Client:
+    """Whoever answers says so: which client was asked, and for which model."""
+
+    def __init__(self, provider: str, asked: list, during=None) -> None:
+        self.provider, self.asked, self.during = provider, asked, during
+
+    def chat_stream_assembled(self, *, model, **_kw):
+        self.asked.append((self.provider, model))
+        if len(self.asked) == 1 and self.during:
+            self.during()
+            call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
+            yield "done", {"message": {"role": "assistant", "content": "", "tool_calls": [call]}}
+        else:
+            yield "done", {"message": {"role": "assistant", "content": "Here you are."}}
+
+
+def test_a_model_chosen_during_a_reply_answers_from_the_next_one(tmp_path, monkeypatch) -> None:
+    # Dec 2026: the reply went on with the new model after its next tool call, and what the first
+    # one couldn't do (tool calls, say) was noted down about the second.
+    gw = _gateway(tmp_path, monkeypatch, cloud={"openai": ["openai:gpt-4o"]})
+    asked: list = []
+    chosen = {}
+
+    def choose():
+        # It shows right away, but the reply keeps what it started with.
+        chosen.update(gw.set_model("openai:gpt-4o"), saved=gw.config["model"])
+        chosen["replying"] = gw.engine.state.active_model_spec
+
+    first = _Client("ollama", asked, during=choose)
+    gw.agent.client = gw.engine.client = first
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, p: _Client(p, asked))
+    gw.session["title"] = "Named already"
+    events: list = []
+    gw.run_turn("what is here?", lambda kind, data: events.append((kind, data)))
+
+    assert asked == [("ollama", "qwen3:8b")] * 2, events
+    assert chosen["model"] == chosen["saved"] == "openai:gpt-4o"
+    assert chosen["replying"] == "qwen3:8b" and chosen["after_reply"]
+    gw.run_turn("and now?", lambda *_: None)
+    assert asked[-1] == ("openai", "gpt-4o")
+    assert gw.engine.state.active_model_spec == "openai:gpt-4o"
+
+
+def test_two_windows_choosing_at_once_leave_one_whole_choice(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, p: _Client(p, []))
+    halfway, second_done = threading.Event(), threading.Event()
+
+    class Terminal:
+        """The other engine a choice goes to, here so that the first one is caught halfway."""
+
+        def __setattr__(self, name, value):
+            if name == "client" and value.provider == "openai":
+                halfway.set()
+                second_done.wait(0.3)
+            object.__setattr__(self, name, value)
+
+        def refresh_system_prompt(self):
+            pass
+
+    gw.agent.engine = Terminal()
+    first = threading.Thread(target=gw.set_model, args=("openai:gpt-4o",))
+    first.start()
+    assert halfway.wait(5)
+    gw.set_model("anthropic:claude-sonnet-4-5")
+    second_done.set()
+    first.join(5)
+    assert {
+        gw._model_spec,
+        gw.config["model"],
+        gw.engine.state.active_model_spec,
+        f"{gw.engine.client.provider}:{gw.engine.model}",
+        f"{gw.agent.client.provider}:{gw.agent.model}",
+    } == {"anthropic:claude-sonnet-4-5"}
 
 
 @pytest.mark.parametrize(
@@ -146,13 +343,14 @@ def test_display_names(spec: str, name: str, owner: str) -> None:
 def test_the_menu_can_be_searched() -> None:
     assert 'id="mmSearch"' in _HTML and 'id="mmList"' in _HTML
     assert "function modelMenuFilter(" in _JS
-    assert "No models match" in _JS
+    # A name that isn't here leads on to finding it, instead of ending at "No models match".
+    assert "Not on this computer" in _JS and "data-mm-find" in _JS
 
 
 def test_the_menu_reads_the_catalog_and_falls_back_to_plain_names() -> None:
     assert "/api/models/catalog" in _JS
     # Opening must not wait on the request: the last known list is drawn first.
-    opening = _JS[_JS.index("function toggleModelMenu()") : _JS.index("function closeModelMenu()")]
+    opening = _JS[_JS.index("function toggleModelMenu(") : _JS.index("function closeModelMenu()")]
     assert opening.index("renderModelMenu()") < opening.index("loadModelCatalog()")
     assert "function fallbackCatalog()" in _JS
 
@@ -166,9 +364,9 @@ def test_effort_sits_in_the_menu() -> None:
 
 def test_the_menu_leads_on_to_downloads_and_provider_setup() -> None:
     assert 'id="mmBrowse"' in _HTML and 'id="mmProviders"' in _HTML
-    assert "openSettings('models')" in _JS
+    assert "openSettings('models',{focus:'#stProviders'})" in _JS
 
 
 def test_the_menu_is_styled_from_tokens() -> None:
-    for rule in (".mm-search", ".mm-group", ".mm-meta", ".mm-foot", ".mm-effort"):
+    for rule in (".mm-search", ".mm-group", ".mm-facts", ".mm-foot", ".mm-effort"):
         assert rule in _CSS

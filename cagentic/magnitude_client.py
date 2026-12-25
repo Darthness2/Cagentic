@@ -5,8 +5,8 @@ experts there, the next ones in RAM and the rest on the SSD. It speaks the OpenA
 so this builds on `OpenAIClient`'s message rules and changes what differs for a local engine:
 
 - nothing leaves the computer, so there is no key, and proxy settings are ignored;
-- reasoning arrives in `reasoning_content` and is wrapped in <think> tags, the one shape every
-  front end already draws (`OllamaClient` does the same);
+- reasoning arrives in `reasoning_content` and is handed on apart from the answer, as
+  `OllamaClient` does;
 - the first message can spend minutes loading a 40 GB model, so the read timeout is long;
 - errors are the engine's own sentence, not "400 Client Error" and a URL;
 - when nothing answers, `ensure` gets one chance to start the engine before the chat fails.
@@ -26,14 +26,13 @@ from typing import Any
 import requests
 
 from .ollama_client import OllamaError, OllamaUnreachableError
-from .openai_client import OpenAIClient, OpenAIError, _make_call_id
+from .openai_client import OpenAIClient, OpenAIError, _make_call_id, read_usage
 
 PREFIX = "magnitude:"
 # Magnitude never serves a model with less than this, except when a person forces it.
 MIN_CONTEXT = 32768
 NOT_RUNNING = (
-    "Magnitude isn't running, so this model can't answer. Open Models > Big models to start it, "
-    "or pick another model."
+    "Magnitude, which runs this model, didn't start. Try again in a minute, or pick another model."
 )
 
 # What Magnitude said it serves each model with. `providers.context_window_for` has no client to
@@ -168,16 +167,30 @@ class MagnitudeClient(OpenAIClient):
                 raise OpenAIError(_reason(r))
         raise OllamaUnreachableError(NOT_RUNNING)
 
+    def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
+        """A few words for the app itself, such as a chat's name. Like `OllamaClient`'s."""
+        body = self._body(
+            model,
+            [{"role": "user", "content": prompt}],
+            None,
+            {"temperature": 0.2, "num_predict": limit},
+        )
+        body["enable_thinking"] = False  # or it reasons about a name first, limit and all
+        try:
+            message = self._post(body, stream=False).json()["choices"][0]["message"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            return ""
+        return str(message.get("content") or "")
+
     @staticmethod
     def _calls(raw: list[dict]) -> list[dict]:
         calls = []
         for tc in raw:
             fn = tc.get("function") or {}
             args = fn.get("arguments") or "{}"
-            try:
+            # What can't be read stays as it came: the engine answers such a call without running it.
+            with contextlib.suppress(json.JSONDecodeError):
                 args = json.loads(args) if isinstance(args, str) else args
-            except json.JSONDecodeError:
-                args = {}
             calls.append(
                 {
                     "id": tc.get("id") or _make_call_id(),
@@ -199,13 +212,11 @@ class MagnitudeClient(OpenAIClient):
             message = data["choices"][0]["message"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise OpenAIError("Magnitude sent an answer that couldn't be read.") from exc
-        content = message.get("content") or ""
-        if message.get("reasoning_content"):
-            content = f"<think>{message['reasoning_content']}</think>{content}"
-        usage = _usage(data.get("usage"))
+        usage = read_usage(data.get("usage"))
         return {
             "role": "assistant",
-            "content": content,
+            "content": message.get("content") or "",
+            "thinking": message.get("reasoning_content") or "",
             "tool_calls": self._calls(message.get("tool_calls") or []),
             "usage": {
                 "input": usage["prompt_eval_count"],
@@ -225,8 +236,8 @@ class MagnitudeClient(OpenAIClient):
         body["stream"] = True
         body["stream_options"] = {"include_usage": True}
         started = time.monotonic()
-        full = ""
-        thinking = finished = False
+        full = thinking = ""
+        finished = False
         calls: dict[int, dict] = {}
         usage: dict = {}
         with self._post(body, stream=True) as r:
@@ -249,16 +260,12 @@ class MagnitudeClient(OpenAIClient):
                     usage = chunk.get("usage") or usage
                     choice = (chunk.get("choices") or [{}])[0]
                     delta = choice.get("delta") or {}
-                    piece = ""
                     if delta.get("reasoning_content"):
-                        piece = ("" if thinking else "<think>") + delta["reasoning_content"]
-                        thinking = True
+                        thinking += delta["reasoning_content"]
+                        yield ("thinking", delta["reasoning_content"])
                     if delta.get("content"):
-                        piece += ("</think>" if thinking else "") + delta["content"]
-                        thinking = False
-                    if piece:
-                        full += piece
-                        yield ("delta", piece)
+                        full += delta["content"]
+                        yield ("delta", delta["content"])
                     for tc in delta.get("tool_calls") or []:
                         acc = calls.setdefault(
                             tc.get("index", 0),
@@ -271,33 +278,20 @@ class MagnitudeClient(OpenAIClient):
                     finished = finished or bool(choice.get("finish_reason"))
             except requests.RequestException as exc:
                 raise OpenAIError("Magnitude stopped in the middle of the reply.") from exc
-        if thinking:
-            full += "</think>"
-            yield ("delta", "</think>")
         yield (
             "done",
             {
                 "message": {
                     "role": "assistant",
                     "content": full,
+                    "thinking": thinking,
                     # Half a call from a cut stream must not run with arguments it guessed.
                     "tool_calls": self._calls([calls[i] for i in sorted(calls)])
                     if finished
                     else [],
                 },
-                **_usage(usage),
+                **read_usage(usage),
                 "total_duration_ns": int((time.monotonic() - started) * 1e9),
                 **({} if finished else {"truncated": True}),
             },
         )
-
-
-def _usage(raw: Any) -> dict[str, int]:
-    raw = raw if isinstance(raw, dict) else {}
-    cached = int((raw.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
-    return {
-        "eval_count": int(raw.get("completion_tokens") or 0),
-        # Cagentic counts the uncached rest as input; see providers.estimate_cost.
-        "prompt_eval_count": max(0, int(raw.get("prompt_tokens") or 0) - cached),
-        "cache_read_count": cached,
-    }

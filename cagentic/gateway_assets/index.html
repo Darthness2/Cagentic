@@ -77,13 +77,11 @@
     <span>New chat</span>
     <kbd id="newChatKbd">Ctrl &#8679; O</kbd>
   </button>
-  <div class="sessions-search">
-    <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
-    <label class="sr-only" for="chatSearch">Search chats</label>
-    <input id="chatSearch" type="search" placeholder="Search chats" autocomplete="off" spellcheck="false" />
-    <button id="sidebarPaletteBtn" class="search-kbd" type="button" title="Search everything and run commands" aria-label="Search everything and run commands" aria-haspopup="dialog"><kbd><span class="mod-key">Ctrl</span> K</kbd></button>
-    <button id="chatSearchClear" class="icon-btn sm hidden" type="button" title="Clear search" aria-label="Clear chat search"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
-  </div>
+  <button id="sidebarSearchBtn" class="sidebar-new-chat" type="button" aria-haspopup="dialog">
+    <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
+    <span>Search chats</span>
+    <kbd><span class="mod-key">Ctrl</span> K</kbd>
+  </button>
   <div id="sessionList" class="session-list"></div>
   <div class="sidebar-foot">
     <button id="sidebarModelsBtn" class="sidebar-utility" type="button">
@@ -118,16 +116,19 @@
       <span class="wordmark"><span class="brand-mark mini" aria-hidden="true"><svg class="ico"><use href="#i-mark"/></svg></span>Cagentic</span>
       <div class="model-control">
         <button class="model-switch" id="modelSwitch" type="button" title="Switch model" aria-haspopup="dialog" aria-controls="modelMenu" aria-expanded="false">
-          <span class="ms-dot" id="msDot" aria-hidden="true"></span>
+          <span class="ms-dot idle" id="msDot" aria-hidden="true"></span>
           <span class="ms-name" id="msName">&#8230;</span>
+          <span class="ms-state hidden" id="msState"></span>
           <svg class="ico ms-caret" aria-hidden="true"><use href="#i-chevron-down"/></svg>
         </button>
         <div class="model-menu hidden" id="modelMenu" role="dialog" aria-label="Choose a model">
           <label class="mm-search">
             <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
-            <input id="mmSearch" type="text" placeholder="Search models" aria-label="Search models" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="mmList" aria-autocomplete="list">
+            <input id="mmSearch" type="text" placeholder="Find a model" aria-label="Find a model" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="mmList" aria-autocomplete="list">
           </label>
+          <div class="mm-strip hidden" data-ollama-off role="status"><span>Ollama isn’t running, so the models on this computer can’t answer.</span><button type="button" class="mm-mem" data-ollama-start>Start Ollama</button></div>
           <div class="mm-list" id="mmList" role="listbox" aria-label="Models"></div>
+          <button type="button" class="mm-pulls hidden" id="mmPulls" title="Show downloads"></button>
           <div class="mm-memory mem-total hidden" data-mem-total><span></span><button type="button" class="mm-mem is-in" data-mem-all>Unload all</button></div>
           <div class="mm-effort">
             <span class="mm-effort-label" id="mmEffortLabel">Effort</span>
@@ -136,11 +137,12 @@
               <button type="button" role="radio" data-value="medium" data-effort="medium">Medium</button>
               <button type="button" role="radio" data-value="high" data-effort="high">High</button>
             </div>
+            <span class="mm-sub">How thoroughly it plans and checks its work. Higher is slower.</span>
           </div>
           <div class="mm-foot">
-            <button type="button" class="mm-link" id="mmBrowse"><svg class="ico sm" aria-hidden="true"><use href="#i-cube"/></svg>Get models</button>
-            <button type="button" class="mm-link" id="mmTuning"><svg class="ico sm" aria-hidden="true"><use href="#i-gauge"/></svg>Tune</button>
-            <button type="button" class="mm-link" id="mmProviders"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg>Add a provider</button>
+            <button type="button" class="mm-link" id="mmBrowse">Get models</button>
+            <button type="button" class="mm-link" id="mmTuning">Model settings</button>
+            <button type="button" class="mm-link" id="mmProviders">Use ChatGPT or Claude</button>
           </div>
         </div>
       </div>
@@ -202,6 +204,10 @@
   </main>
 
   <section class="cmd-area" aria-label="Message composer">
+    <div id="queueBox" class="queue hidden" role="group" aria-labelledby="queueHead">
+      <p id="queueHead" class="queue-head"></p>
+      <ul id="queueList" class="queue-list"></ul>
+    </div>
     <div id="attachBar" class="attach-bar hidden"></div>
     <div class="cmd-box" id="cmdBox">
       <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Commands"></div>
@@ -228,12 +234,6 @@
       <div id="starterPromptList" class="quick-cards"></div>
     </div>
     <div class="cmd-footer">
-      <span id="queuedNote" class="queued-note hidden">
-        <svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg>
-        <span class="queued-label">Sends next:</span>
-        <span id="queuedText" class="queued-text"></span>
-        <button id="queuedCancel" class="icon-btn sm" type="button" title="Don't send this; put it back in the message box" aria-label="Cancel the queued message"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
-      </span>
       <span id="hintText" class="keyboard-hint" aria-hidden="true"></span>
       <span id="busyLabel" class="busy-label sr-only" role="status" aria-live="polite"></span>
       <button id="tokenStats" class="token-stats hidden" type="button" title="Context: how much of this chat the model can hold" aria-haspopup="dialog" aria-expanded="false" aria-controls="ctxPanel">
@@ -257,7 +257,7 @@
     <div class="drop-card">
       <svg class="ico" style="width:32px;height:32px" aria-hidden="true"><use href="#i-arrow-down"/></svg>
       <div class="drop-title">Drop files to attach</div>
-      <div class="drop-sub">Images, PDFs, Word docs and source files</div>
+      <div class="drop-sub">Pictures, PDFs, Office files, text and code</div>
     </div>
   </div>
 </div>
@@ -344,7 +344,7 @@
           </div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><span>Workspace</span><small>The folder Cagentic reads and edits files in.</small></div>
+              <div class="st-label"><span>Workspace</span><small>The folder Cagentic reads and edits files in. To use another one, ask for it in a chat.</small></div>
               <span class="st-value-row"><code class="st-value" id="stWorkspace"></code>
                 <button id="stWorkspaceCopy" class="st-btn" type="button" hidden><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy path</span></button></span>
             </div>
@@ -391,7 +391,7 @@
               <label class="toggle"><input id="prefCodeWrap" type="checkbox" data-pref="codeWrap" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="prefStats">Show reply details</label><small>Tokens and time under each reply.</small></div>
+              <div class="st-label"><label for="prefStats">Show reply details</label><small>Model, speed and time under each reply.</small></div>
               <label class="toggle"><input id="prefStats" type="checkbox" data-pref="showStats" /><span></span></label>
             </div>
             <div class="st-row">
@@ -453,7 +453,7 @@
               <select id="setModel" class="st-select" data-setting="model"></select>
             </div>
             <div class="st-row">
-              <div class="st-label"><span id="lblEffort">Effort</span><small>How hard the model works before it answers. Higher is slower.</small></div>
+              <div class="st-label"><span id="lblEffort">Effort</span><small>How thoroughly it plans and checks its work. Higher is slower.</small></div>
               <div class="seg" role="radiogroup" aria-labelledby="lblEffort" data-setting="effort">
                 <button type="button" role="radio" data-value="low">Low</button>
                 <button type="button" role="radio" data-value="medium">Medium</button>
@@ -483,6 +483,7 @@
                   <input id="setOllamaHost" class="st-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="http://localhost:11434" />
                   <button class="st-btn" type="button" data-act="save-host">Save</button>
                 </div>
+                <div class="st-provider-note hidden" data-ollama-off><button class="st-btn" type="button" data-ollama-start>Start Ollama</button></div>
                 <small class="st-provider-note">Runs local models, including the ones you download from Hugging Face.</small>
               </div>
             </div>
@@ -499,12 +500,13 @@
                   <button class="st-btn" type="button" data-act="save-key">Save</button>
                   <button class="st-btn quiet" type="button" data-act="remove-key">Remove</button>
                 </div>
+                <small class="st-provider-note st-problem" role="status"></small>
                 <label class="st-mini-label" for="setOpenaiBase">API address</label>
                 <div class="st-inline">
                   <input id="setOpenaiBase" class="st-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.openai.com/v1" />
                   <button class="st-btn" type="button" data-act="save-base">Save</button>
                 </div>
-                <small class="st-provider-note">Point the address at any OpenAI-compatible service to use it here, such as Hugging Face's router (<code>https://router.huggingface.co/v1</code>) with a Hugging Face token as the key.</small>
+                <small class="st-provider-note"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">Get a key from OpenAI</a>. It is paid by use, apart from a ChatGPT subscription. Another service that speaks the same language works too, with its own address and key, such as Hugging Face's router (<code>https://router.huggingface.co/v1</code>).</small>
               </div>
             </div>
             <div class="st-provider" data-provider="anthropic">
@@ -520,6 +522,8 @@
                   <button class="st-btn" type="button" data-act="save-key">Save</button>
                   <button class="st-btn quiet" type="button" data-act="remove-key">Remove</button>
                 </div>
+                <small class="st-provider-note st-problem" role="status"></small>
+                <small class="st-provider-note"><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">Get a key from Anthropic</a>. It is paid by use, apart from a Claude subscription.</small>
               </div>
             </div>
           </div>
@@ -530,10 +534,12 @@
           <div class="st-group">
             <div class="st-row">
               <div class="st-label"><span id="tnModel">Local model</span><small id="tnLoaded" aria-live="polite">Checking how it is loaded&#8230;</small></div>
-              <button id="tnReset" class="st-btn" type="button">Reset all</button>
             </div>
           </div>
-          <p class="st-note">These apply to every model that runs through Ollama. Leave a box empty for automatic, which uses the model's own value.</p>
+          <div class="st-note-row">
+            <p class="st-note">These apply to every model that runs with Ollama. An empty box is automatic. A new context length, and anything under Memory and speed, loads the model again with your next message, so that reply starts later.</p>
+            <button id="tnReset" class="st-btn" type="button">Reset this page</button>
+          </div>
           <div class="st-section-head"><h4>Context</h4></div>
           <div class="st-group">
             <div class="st-row">
@@ -541,11 +547,11 @@
               <div class="st-range wide"><input id="tnCtxRange" type="range" min="0" max="12" step="1" aria-label="Context length" /><input id="tn-num_ctx" class="st-input narrow" type="number" inputmode="numeric" min="1024" max="10485760" step="1" autocomplete="off" aria-describedby="tnCtxHint" data-tune="num_ctx" /></div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before earlier messages are condensed. Also applies to cloud models.</small></div>
+              <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before the model gets a summary of the oldest messages. You still see all of them. Also applies to cloud models.</small></div>
               <div class="st-range"><input id="tn-compact_at" type="range" min="20" max="95" step="5" data-tune="compact_at" /><output id="tnCompactVal" for="tn-compact_at">60%</output></div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="tn-keep_recent">Recent messages kept whole</label><small>The newest messages are never condensed. Tool results count as messages.</small></div>
+              <div class="st-label"><label for="tn-keep_recent">Recent messages kept whole</label><small>At most this many of your newest messages, with their replies, reach the model word for word. Fewer when they don't fit.</small></div>
               <input id="tn-keep_recent" class="st-input narrow" type="number" inputmode="numeric" min="4" max="200" step="1" placeholder="Auto" autocomplete="off" data-tune="keep_recent" />
             </div>
             <div class="st-row">
@@ -560,7 +566,7 @@
               <div class="st-range"><input id="setTemp" type="range" min="0" max="2" step="0.05" data-setting="temperature" /><output id="tempVal" for="setTemp">0.40</output></div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="tn-think">Think before answering</label><small>Reasoning models work through the problem first. Off answers sooner. Models without reasoning ignore this.</small></div>
+              <div class="st-label"><label for="tn-think">Think before answering</label><small>For models that can reason: they think first, and you can read it above the reply. Off answers sooner.</small></div>
               <label class="toggle"><input id="tn-think" type="checkbox" data-tune="think" /><span></span></label>
             </div>
             <div class="st-row">
@@ -634,7 +640,6 @@
               <input id="tn-seed" class="st-input narrow" type="number" inputmode="numeric" min="0" max="2147483647" step="1" placeholder="Auto" autocomplete="off" data-tune="seed" />
             </div>
           </div>
-          <p class="st-note">Anything under Memory and speed, and the context length, reloads the model with your next message, so that reply starts slower.</p>
         </section>
 
         <section class="st-pane" id="stPane-tools" role="tabpanel" aria-labelledby="stTab-tools" data-pane="tools" hidden>
@@ -643,13 +648,10 @@
               <div class="st-label"><label for="setYolo">Auto-approve tool actions</label><small id="setYoloHint">Skips the confirmation before tools make changes. Leave this off unless you trust the active workspace and prompt.</small></div>
               <label class="toggle"><input id="setYolo" type="checkbox" aria-describedby="setYoloHint" data-setting="yolo" /><span></span></label>
             </div>
+            <div class="st-approvals" id="stApprovals" hidden></div>
             <div class="st-row" id="stWinSandboxRow" hidden>
               <div class="st-label"><label for="setWinSandbox">Confine commands</label><small id="setWinSandboxHint">Runs shell commands in a Windows AppContainer: they can only change files in the workspace and can't use the internet unless they ask. Tools installed just for you, like Python or Node in your user folder, can't run inside it.</small></div>
               <label class="toggle"><input id="setWinSandbox" type="checkbox" aria-describedby="setWinSandboxHint" data-setting="windows_sandbox" /><span></span></label>
-            </div>
-            <div class="st-row">
-              <div class="st-label"><label for="setPanels">Charts and tables in replies</label><small>Lets the model draw visual panels. Off also frees up context.</small></div>
-              <label class="toggle"><input id="setPanels" type="checkbox" data-setting="panels" /><span></span></label>
             </div>
           </div>
           <div class="st-section-head"><h4>What Cagentic can use</h4></div>
@@ -686,14 +688,15 @@
         <section class="st-pane" id="stPane-notifications" role="tabpanel" aria-labelledby="stTab-notifications" data-pane="notifications" hidden>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><label for="setProactive">Watch my schedule and deadlines</label><small>Cagentic checks reminders, deadlines and routines in the background.</small></div>
+              <div class="st-label"><label for="setProactive">Watch my schedule and deadlines</label><small>Cagentic checks reminders, deadlines and routines in the background. With this off, none of them go off on their own.</small></div>
               <label class="toggle"><input id="setProactive" type="checkbox" data-setting="proactive_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show a system notification when something needs you.</small></div>
+              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show a system notification when something needs you. With this off, reminders stay silent.</small></div>
               <label class="toggle"><input id="setDesktopNotifications" type="checkbox" data-setting="desktop_notifications" /><span></span></label>
             </div>
           </div>
+          <p class="st-note" id="stNotifyNote" hidden>Cagentic can't set reminders or deadlines for you while "Reminders" and "Goals and calendar" are off under Tools.</p>
         </section>
 
         <section class="st-pane" id="stPane-devices" role="tabpanel" aria-labelledby="stTab-devices" data-pane="devices" hidden>
@@ -727,7 +730,7 @@
           <div class="st-group st-mem" id="stDevices" aria-label="Paired devices" aria-live="polite"></div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><label for="setGwPort">Port</label><small>Applies the next time Cagentic starts.</small></div>
+              <div class="st-label"><label for="setGwPort">Port</label><small id="stPortHint">Applies the next time Cagentic starts.</small></div>
               <input id="setGwPort" class="st-input mono narrow" type="number" min="1" max="65535" placeholder="8700" data-setting="gateway_port" />
             </div>
           </div>
@@ -739,6 +742,11 @@
         </section>
 
         <section class="st-pane" id="stPane-data" role="tabpanel" aria-labelledby="stTab-data" data-pane="data" hidden>
+          <div class="st-group" id="stFileProblem" hidden>
+            <div class="st-row">
+              <div class="st-label"><span>Settings file</span><small class="pending" id="stFileProblemText"></small></div>
+            </div>
+          </div>
           <div class="st-group">
             <div class="st-row">
               <div class="st-label"><span>Export chats</span><small>Save every conversation as one JSON file.</small></div>
@@ -759,11 +767,11 @@
           </div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><span>Delete all chats</span><small>Removes every conversation from this computer. This can't be undone.</small></div>
+              <div class="st-label"><span>Delete all chats</span><small>Removes every conversation and its attachments. The daily backups keep a copy for up to 7 days. This can't be undone.</small></div>
               <button id="stDeleteAll" class="st-btn danger" type="button">Delete all</button>
             </div>
             <div class="st-row">
-              <div class="st-label"><span>Erase all data</span><small>Chats, memories, skills, notes, tasks, goals, calendar, inbox, paired devices and backups. Your settings and keys stay. This can't be undone.</small></div>
+              <div class="st-label"><span>Erase all data</span><small>Chats and their attachments, memories, skills, notes, tasks, goals, calendar, inbox, paired devices and backups. Your settings and keys stay. This can't be undone.</small></div>
               <button id="stEraseAll" class="st-btn danger" type="button">Erase all</button>
             </div>
           </div>
@@ -799,24 +807,20 @@
 <div id="modelsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modelsTitle">
   <div class="modal-card mb-card">
     <div class="mb-head">
-      <div class="mb-heading">
-        <span class="mb-kicker">Models</span>
-        <h2 id="modelsTitle">Discover and download</h2>
-      </div>
+      <h2 id="modelsTitle">Models</h2>
       <div class="mb-tabs" role="tablist" aria-label="Model sources">
         <button class="mb-tab" id="mbTabRec" type="button" role="tab" data-tab="recommended" aria-selected="true" aria-controls="mbPanel">For this PC</button>
-        <button class="mb-tab" id="mbTabBig" type="button" role="tab" data-tab="big" aria-selected="false" aria-controls="mbPanel">Big models</button>
         <button class="mb-tab" id="mbTabHf" type="button" role="tab" data-tab="hf" aria-selected="false" aria-controls="mbPanel">Hugging Face</button>
         <button class="mb-tab" id="mbTabLib" type="button" role="tab" data-tab="library" aria-selected="false" aria-controls="mbPanel">Ollama library</button>
         <button class="mb-tab" id="mbTabInstalled" type="button" role="tab" data-tab="installed" aria-selected="false" aria-controls="mbPanel">Installed <span id="mbInstalledCount" class="mb-count"></span></button>
       </div>
-      <button id="modelsClose" class="icon-btn" type="button" aria-label="Close model browser"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
+      <button id="modelsClose" class="icon-btn" type="button" aria-label="Close models"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <div class="mb-toolbar">
       <div class="mb-search">
         <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
         <label class="sr-only" for="mbSearch">Search models</label>
-        <input id="mbSearch" type="search" placeholder="Search Hugging Face for GGUF models" autocomplete="off" spellcheck="false" />
+        <input id="mbSearch" type="search" placeholder="Search Hugging Face, or paste a link" autocomplete="off" spellcheck="false" />
         <button id="mbSearchClear" class="icon-btn sm hidden" type="button" title="Clear search" aria-label="Clear model search"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
       <label class="sr-only" for="mbSort">Sort by</label>
@@ -826,10 +830,16 @@
         <option value="likes">Most liked</option>
         <option value="updated">Recently updated</option>
       </select>
+      <label class="sr-only" for="mbOrder">Sort your models by</label>
+      <select id="mbOrder" class="mb-sort" hidden>
+        <option value="new">Newest first</option>
+        <option value="size">Largest first</option>
+        <option value="name">By name</option>
+      </select>
     </div>
     <div id="mbPanel" class="mb-body" role="tabpanel" aria-labelledby="mbTabRec">
       <div id="mbList" class="mb-list" role="listbox" aria-label="Models"></div>
-      <div id="mbDetail" class="mb-detail" aria-live="polite"></div>
+      <div id="mbDetail" class="mb-detail"></div>
     </div>
     <div id="mbDownloads" class="mb-downloads hidden" role="region" aria-label="Downloads"></div>
   </div>
@@ -837,12 +847,12 @@
 
 <!-- Command palette (Ctrl/Cmd+K): find a chat, switch model, or run an action.
      Before the confirm so that still stacks above everything. -->
-<div id="paletteModal" class="modal pal-modal hidden" role="dialog" aria-modal="true" aria-label="Search and commands">
+<div id="paletteModal" class="modal pal-modal hidden" role="dialog" aria-modal="true" aria-label="Search">
   <div class="modal-card pal-card">
     <div class="pal-search">
       <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
-      <label class="sr-only" for="paletteInput">Search chats and commands</label>
-      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, or type a command" autocomplete="off" spellcheck="false" />
+      <label class="sr-only" for="paletteInput">Search chats, models and actions</label>
+      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, models and actions" autocomplete="off" spellcheck="false" />
       <kbd>Esc</kbd>
     </div>
     <div id="paletteList" class="pal-list" role="listbox" aria-label="Results"></div>
@@ -894,7 +904,8 @@
     </div>
     <div class="modal-body">
       <label class="sr-only" for="newProjectInput">Project name</label>
-      <input id="newProjectInput" type="text" placeholder="Project name" class="modal-input" autocomplete="off" />
+      <input id="newProjectInput" type="text" placeholder="Project name" class="modal-input" autocomplete="off" aria-describedby="newProjectWhat" />
+      <p id="newProjectWhat" class="field-hint">Keeps chats on one subject together. In its settings you can give all of them the same instructions and background.</p>
     </div>
     <div class="modal-foot">
       <button id="newProjectCancel" class="btn-ghost" type="button">Cancel</button>

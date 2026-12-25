@@ -113,8 +113,10 @@ front end is a renderer of that stream:
 - `desktop.py` — the desktop app: the gateway's UI in a native pywebview window
   (the optional `desktop` extra). It runs `_run_runtime` in `desktop` mode on a
   worker thread and is handed the gateway through `RuntimeOptions.on_gateway` /
-  `stop_event`; `desktop` mode is refused without that host. Its first screen and first-run setup
-  are `desktop_assets/splash.html`; the Windows build is `packaging/windows/`, the
+  `stop_event`; `desktop` mode is refused without that host. Its start screen is
+  `desktop_assets/splash.html` (starting, no Ollama, error, and nothing else): the app always
+  opens, also without a model, an Ollama, a key or a readable `config.json`, and a first model is
+  found on the page like any other. The Windows build is `packaging/windows/`, the
   Mac build `packaging/macos/` (an ad-hoc-signed `Cagentic.app` with
   `cagentic-cli` beside it in `Contents/MacOS`, in a `.dmg`; same `entry.py`).
   `desktop_background.py` keeps it resident: closing hides to a pystray tray
@@ -151,8 +153,12 @@ Mutate via `state.update(**changes)`, never by assigning fields — subscribers
 (autosave, tool-support detection) fire on update only. The REPL agent and the
 gateway share one `AppState`.
 
-Every tool call passes `permissions.can_use_tool()`: per-tool cache → plan mode →
-`READ_ONLY` → yolo → a `Resolver` callback. Resolvers are the UI seam —
+Every tool call passes `permissions.can_use_tool()`: deny rules and "never" → plan
+mode → what was allowed at a prompt → `READ_ONLY` → configured allow rules → yolo →
+a `Resolver` callback. A command rule covers that command only: anything chained,
+piped, substituted or redirected onto it asks again, and `asks_every_time()` names
+what no "always" may cover (permission files, `.git`, the config folder, a plan).
+Resolvers are the UI seam —
 `terminal_resolver` prompts on stdin, `Gateway._resolve` blocks on a condition
 variable until the browser answers, `auto_deny_resolver` is the headless default
 (and what sub-agents get). `READ_ONLY` doubles as `CONCURRENT_SAFE`: the executor
@@ -175,6 +181,11 @@ launches the command in an AppContainer through ctypes, so callers go through
 installed per-user can't run inside it. Where no backend exists it degrades
 to unconfined — and that degradation must stay **visible to the user**, because
 a sandbox that silently isn't there is worse than none.
+
+`processes.py` is the one place that starts a command and ends it: empty input,
+output kept up to 1 MB, and the whole process tree gone on a time-out, on Stop and
+when the app closes. Don't call `subprocess.run(..., timeout=)` on a command the
+model wrote; it leaves the children running and loses what was printed.
 
 `hooks.py` adds config-declared command handlers per lifecycle event
 (`config.json` → `"hooks"`). Exit code 2 on a gating event (`PreToolUse`,
@@ -319,14 +330,20 @@ has no search API, so it is data in that file), and downloads that are plain
 `ollama pull` calls — `hf.co/<user>/<repo>:<quant>` for Hub files. No new
 dependency and no second runtime: a downloaded model is an ordinary Ollama tag.
 Its first tab, "For this PC", is `hardware.py` (memory and graphics card read with the stdlib;
-unknown stays unknown, never guessed) feeding `model_hub.recommend()`, and the same
-`hardware.fit()` labels every download as runs well / runs slowly / too big. Hugging Face
-results pass through `group_repos()`, which folds re-uploads of one model (same
+unknown stays unknown, never guessed) feeding `model_hub.recommend()`. `hardware.verdict()` is the
+only rule for what fits, everywhere and for both engines: "Runs well" is a model that fits the
+graphics card, or a mixture of experts that fits card and memory together. `model_hub.identity()`
+compares models across names and engines. Hugging Face results pass through `group_repos()`, which folds re-uploads of one model (same
 `base_model:quantized:` tag, or names that differ only by packaging) into one row with the rest
 under `variants`.
 `PullManager` runs pulls on daemon threads and the page polls
 `/api/models/pulls`, so a download outlives the dialog; `Gateway.is_busy` reports
-a running pull so nothing restarts the app mid-download.
+a running pull so nothing restarts the app mid-download. There is one downloader for the app, the
+terminal and both engines: get it from `model_hub.ollama_downloads()`. What passes by waiting (no
+internet, a busy server, Ollama restarting) is waited out however long it takes, keeping what has
+arrived; a download that is *stopped* (cancelled, failed, or the app closed) leaves nothing on the
+disk, so quitting asks first (`Gateway.quit_warning`). `pull_progress.py` works out speed and time
+left, `pull_records.py` lets the next start say that a download was cut off.
 A model stored in several files (`…-00001-of-00003.gguf`) is the one download Cagentic does
 itself, in `split_models.py`: Hugging Face's Ollama endpoint refuses those, but Ollama's
 create call (0.35+) takes the parts. They wait in `cagentic-downloads` beside Ollama's
@@ -337,10 +354,31 @@ downloads a model must note its files there.
 `ollama_support.py` answers "can this Ollama run that architecture?" before a download by
 loading a header-only GGUF of a few dozen bytes (kept off the graphics card, hidden from model lists, deleted
 after) and caches the answer per Ollama version. Anything but a clear no must let the download go.
+`installed_problem()` there also remembers what loading a downloaded file came to.
 `model_memory.py` is the other half: loading a model into memory and freeing it
 (`/api/models/load`, `/unload`, `/loaded`). What is loaded is always Ollama's `/api/ps`
 answer; only the in-between states are kept there. A load must send the same `load`
 dials as a chat, or the next message reloads the model.
+
+A message brings its model into memory as a step of its own, before the first request of the turn
+(`Gateway._bring_in_model`, called by the engine through `get_ready`), so the page can say so and
+Stop can end it. `hang_up.py` is how another thread ends a request: `requests` can't be
+interrupted, and Ollama drops a load only when the connection goes. Whatever nobody is waiting for
+(the learning pass, routines, helpers) never pushes a model out and gives way to a message
+(`Gateway._errand`). Every request to this computer goes through `loopback.py`: no proxy, and no
+two seconds per request on Windows for `localhost`.
+
+### Two local engines, one list
+
+`local_models.py` makes Ollama and Magnitude one thing to the person: one list, one set of routes
+(`/api/models/pull`, `/pulls`, `/load`, `/unload`, `/delete`), one download bar, one menu group.
+A name starting with `magnitude:` is what tells them apart; there are no `/api/magnitude` routes and
+no tab of its own, and none should come back. `engine_for()` picks the engine when a download is
+offered: Magnitude only for mixture-of-experts models Ollama would run badly. `Downloads` and
+`Memory` give Magnitude the same surface as `PullManager` and `ModelMemory`. Magnitude is installed
+as the first step of the first download that needs it, after a yes (`needs_setup`). A model it
+refuses goes to Ollama if that can run it. It also lists the files in Ollama's folder; those copies
+are hidden while Ollama lists them (`installed()`), so read models from `Gateway.installed_models`.
 
 ### Magnitude, the second local engine
 
@@ -353,12 +391,12 @@ because the HTTP API has no public route for them. Rules that matter:
 - Nothing is installed without a click, and the version is pinned (`TESTED_VERSION`): it is 0.3.x
   with near-daily releases. Retest chat, a tool call and `simplify()` before raising it.
 - We stop only the `magnitude serve` this process started. Listing models never starts it;
-  picking one of its models, messaging one or opening the Big models tab does.
-- Switching between the two engines frees the model left behind (`Gateway._hand_over_memory`),
-  since each sizes itself against free memory.
+  picking, loading, messaging or deleting one of its models does, and so does a download.
+- A load frees the other engine first and waits until it has left the memory
+  (`Gateway._make_room`), since each sizes itself against free memory. Choosing alone frees nothing.
 - A stopped download is deleted, where Magnitude would keep it and resume. Ours are noted in
-  SQLite until they finish. `models rm`/`cancel` don't delete the files of a download that already
-  *failed* (0.3.51), hence the pull-then-cancel in `Engine._discard`.
+  SQLite until they finish. `models rm`/`cancel` leave most of a stopped or failed download behind
+  (0.3.51), so `magnitude_files.py` deletes it from Magnitude's folder, never when in doubt.
 - Its context window is what it reports per model, never `ollama.num_ctx`. A model left on its
   automatic size (the largest that fits anywhere, very slow) is limited to `MAX_CONTEXT` before its
   first use, in `Engine.limit_context`; a size chosen in Magnitude stays.

@@ -1,0 +1,747 @@
+"""Choosing, loading and talking to a model makes sense at every step.
+
+Mete, Dec 25 2026: "just make things MAKE SENSE … its like the app is unusable, not because of
+anything big, but because of the 20 bugs and annoyances you encounter when just trying to use a
+model". Walking the app turned up about 75 of them. This file holds the ones about using a model;
+the page's own functions run in Node, so what is tested is what the window shows.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from cagentic.engine import QueryEngine, normalize_messages_for_api
+from cagentic.gateway import Gateway
+from cagentic.ollama_client import OllamaClient
+from cagentic.state import AppState
+
+ASSETS = Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets"
+JS = (ASSETS / "app.js").read_text(encoding="utf-8")
+CSS = (ASSETS / "app.css").read_text(encoding="utf-8")
+HTML = (ASSETS / "index.html").read_text(encoding="utf-8")
+
+needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="needs node to run the page")
+
+# The page is one script, so a test takes the functions it needs out of it by name.
+_HARNESS = r"""
+const [src, names, before, expr] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const lines = src.split('\n');
+const even = text => (text.match(/[([{]/g) || []).length === (text.match(/[)\]}]/g) || []).length;
+const cut = name => {
+  const at = lines.findIndex(l => l.replace(/^async /, '').startsWith('function ' + name + '(') || l.startsWith('const ' + name + '='));
+  if (at < 0) throw new Error('not in app.js: ' + name);
+  let end = at;
+  if (/^(async )?function/.test(lines[at])) { if (!even(lines[at])) while (lines[++end] !== '}'); }
+  else while (!even(lines.slice(at, end + 1).join('\n'))) end++;
+  return lines.slice(at, end + 1).join('\n');
+};
+const run = new Function(before + '\n' + names.map(cut).join('\n') + '\nreturn (' + expr + ');');
+Promise.resolve(run()).then(v => process.stdout.write(JSON.stringify(v)));
+"""
+
+
+def page(expr: str, *names: str, before: str = ""):
+    """The value of *expr* with the named functions of app.js around it."""
+    before = "const mb={pulls:[]};" + before  # downloads: a name has to differ from theirs too
+    done = subprocess.run(
+        ["node", "-e", _HARNESS],
+        input=json.dumps([JS, list(names), before, expr]),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+_NAMING = (
+    "_MODEL_WORDS",
+    "_MODEL_SPACED",
+    "_MODEL_BUILD",
+    "_modelWord",
+    "_modelWords",
+    "_modelParts",
+    "modelParts",
+    "_knownModels",
+    "modelTitle",
+    "mbKey",
+)
+
+
+def titles(*specs: str, installed: tuple[str, ...] = ()) -> list[str]:
+    known = (
+        f"const state={{settings:{{models:{json.dumps(list(installed))}}}}}, mm={{catalog:null}};"
+    )
+    return page(f"{json.dumps(list(specs))}.map(modelTitle)", *_NAMING, before=known)
+
+
+@needs_node
+def test_a_model_has_one_readable_name() -> None:
+    """It went by "unsloth/Qwen4-35B-A3…", "Qwen4-35B-A3B", the whole path and "qwen4:35b-a3b",
+    depending on the screen."""
+    names = {
+        "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M": "Qwen4 35B A3B",
+        "qwen4:35b-a3b": "Qwen4 35B A3B",
+        "ollama:qwen4:35b-a3b": "Qwen4 35B A3B",
+        "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf": "Qwen4 35B A3B",
+        "hf.co/bartowski/Qwen_Qwen3-0.6B-GGUF:Q4_K_M": "Qwen3 0.6B",
+        "hf.co/bartowski/google_gemma-3-12b-it-GGUF:Q4_K_M": "Gemma 3 12B",
+        "gemma3:12b": "Gemma 3 12B",
+        "gemma3n:e4b": "Gemma 3n E4B",
+        "llama3.2:latest": "Llama 3.2",
+        "llama3.1:8b-instruct-q4_K_M": "Llama 3.1 8B Instruct",
+        "mistral-small3.2:24b": "Mistral Small 3.2 24B",
+        "mixtral:8x7b": "Mixtral 8x7B",
+        "gpt-oss:20b": "GPT-OSS 20B",
+        "deepseek-r1:8b": "DeepSeek R1 8B",
+        "qwen3-vl:8b": "Qwen3 VL 8B",
+        "magnitude:local:My model:ab12": "My model",
+        "anthropic:claude-haiku-4-5-20251001": "Claude Haiku 4.5",
+        "anthropic:claude-3-5-sonnet-latest": "Claude 3.5 Sonnet",
+        "anthropic:claude-opus-5-6": "Claude Opus 5.6",
+        "openai:gpt-4o-mini": "GPT-4o mini",
+        "openai:gpt-4.1-nano-2025-04-14": "GPT-4.1 nano",
+        "openai:o3": "o3",
+        "": "",
+    }
+    assert dict(zip(names, titles(*names))) == names
+
+
+@needs_node
+def test_two_builds_of_one_model_can_be_told_apart() -> None:
+    q4 = "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+    q6 = "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K"
+    other = "hf.co/bartowski/Qwen4-35B-A3B-GGUF:Q4_K_M"
+    assert titles(q4, installed=(q4, "gemma3:12b")) == ["Qwen4 35B A3B"]
+    assert titles(q4, q6, installed=(q4, q6)) == ["Qwen4 35B A3B (Q4_K_M)", "Qwen4 35B A3B (Q6_K)"]
+    assert titles(q4, other, installed=(q4, other)) == [
+        "Qwen4 35B A3B (Q4_K_M, unsloth)",
+        "Qwen4 35B A3B (Q4_K_M, bartowski)",
+    ]
+
+
+@needs_node
+def test_a_model_has_one_size() -> None:
+    """21.6 GB in the menu was 20.1 GB in the Models window: one divided by 1000s, one by 1024s."""
+    sizes = [0, 900, 484e6, 1.9e9, 21.6e9, 36e9, 226e9]
+    assert page(f"{json.dumps(sizes)}.map(fmtSize)", "fmtSize") == [
+        "",
+        "1 KB",
+        "484 MB",
+        "1.9 GB",
+        "21.6 GB",
+        "36 GB",
+        "226 GB",
+    ]
+    assert "function mbBytes" not in JS and "function mmSize" not in JS
+
+
+# ------------------------------------------------------------ how fast it was --
+
+
+class _Chunks(OllamaClient):
+    """An Ollama that needed 22 s to load, 3 s to read and 2.9 s to write 82 tokens."""
+
+    def chat_stream(self, *_args, **_kwargs):
+        yield {"message": {"role": "assistant", "content": "Hi "}}
+        yield {
+            "message": {"role": "assistant", "content": "there."},
+            "done": True,
+            "eval_count": 82,
+            "prompt_eval_count": 7300,
+            "total_duration": 27_900_000_000,
+            "load_duration": 22_000_000_000,
+            "eval_duration": 2_900_000_000,
+        }
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    return tmp_path
+
+
+def _answered(home) -> tuple[QueryEngine, dict]:
+    state = AppState(workspace=home, home=home)
+    state.update(active_model_spec="hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M")
+    engine = QueryEngine(client=_Chunks("http://unused"), model="qwen4", state=state)
+    done = [e for e in engine.submit_message("hello") if e.kind == "done"][0]
+    return engine, done.data["stats"]
+
+
+def test_the_speed_leaves_out_loading_and_reading(home) -> None:
+    """The first reply of a 28 tokens/s model said "3 tok/s": it divided by the whole wait."""
+    _engine, stats = _answered(home)
+    assert stats["output"] == 82
+    assert stats["write_ms"] == 2900 and stats["load_ms"] == 22_000
+    assert stats["model"] == "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+
+
+def test_the_line_under_a_reply_is_still_there_when_the_chat_is_opened_again(home) -> None:
+    engine, stats = _answered(home)
+    shown = Gateway.render_messages(object(), engine.messages)  # type: ignore[arg-type]
+    assert shown[-1]["stats"] == stats
+    # It is about the reply, not part of what the model reads next.
+    assert all("stats" not in m for m in normalize_messages_for_api(engine.messages))
+
+
+_STATS = r"""
+const UI_LANG='en';
+const document={createElement:()=>({})}, esc=x=>x, state={settings:{models:[]}}, mm={catalog:null};
+"""
+
+
+@needs_node
+def test_the_line_under_a_reply_says_who_wrote_it_and_how_fast() -> None:
+    def line(**stats) -> dict:
+        got = page(
+            f"statsRow({json.dumps(stats)})",
+            *_NAMING,
+            "fmtSeconds",
+            "fmtCost",
+            "statsRow",
+            before=_STATS,
+        )
+        return got and {
+            "text": got["innerHTML"].replace('<span class="ds-sep">·</span>', " · "),
+            "tip": got["title"],
+        }
+
+    local = line(
+        model="gemma3:12b",
+        input=7300,
+        output=82,
+        write_ms=2900,
+        load_ms=22_000,
+        seconds=5.8,
+        cost={"spent": None, "saved": 0},
+    )
+    assert local["text"] == "Gemma 3 12B · 28 tokens/s · 6s"
+    assert "Loading the model took 22s" in local["tip"] and "gemma3:12b" in local["tip"]
+    # A local model is not "$0.00", and a two-word answer has no speed worth showing.
+    assert "$" not in line(model="gemma3:12b", output=3, write_ms=100, cost={"spent": 0})["text"]
+    assert line(model="gemma3:12b", output=3, write_ms=100)["text"] == "Gemma 3 12B"
+    assert "$" in line(model="anthropic:claude-opus-5-6", cost={"spent": 0.02, "saved": 0})["text"]
+
+
+# ------------------------------------------------------- waiting for the model --
+
+_WAIT = r"""
+const state={settings:{models:[]}}, mm={catalog:null}, live={thinking:null};
+const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
+const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
+const getThread=()=>({querySelectorAll:()=>({length:1})});
+"""
+_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel", "waitHint")
+
+
+@needs_node
+def test_a_model_that_is_loading_is_not_called_thinking() -> None:
+    """ "Thinking 51s" was 48 s of reading a file from the disk."""
+
+    def at(phase: str, seconds: int, times: str = "{}", again: bool = False) -> list[str]:
+        setup = _WAIT.replace("SAVED", json.dumps(times))
+        return page(
+            f"(wait.phase={json.dumps(phase)}, wait.again={json.dumps(again)}, [waitLabel(), waitHint({seconds})])",
+            *_WAITING,
+            before=setup,
+        )
+
+    assert at("loading", 1) == ["Loading Gemma 3 12B into memory", ""]
+    assert at("loading", 5)[1] == "The next messages won’t wait for this."
+    assert at("loading", 70)[1] == "Large models can take a few minutes."
+    assert at("reading", 2) == ["Reading your message", ""]
+    assert at("reading", 2, again=True)[0] == "Reading the result"
+    assert at("thinking", 2)[0] == "Thinking"
+
+
+_STATE = r"""
+const state={settings:{model:'gemma3:12b',models:[]},connection:'online'};
+const mm={catalog:{groups:[{models:MODELS}]}}, wait={phase:'',spec:'',since:0};
+const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),since:new Map()};
+"""
+_STATES = (
+    *_NAMING,
+    "fmtSeconds",
+    "memRow",
+    "memSince",
+    "isBig",
+    "memCan",
+    "catalogRow",
+    "isCloudModel",
+    "modelState",
+    "PROVIDER_NAMES",
+    "loadWaits",
+    "describeModel",
+)
+
+
+@needs_node
+def test_the_dot_beside_the_model_is_about_the_model() -> None:
+    """It was green for a model that wasn't loaded, one that was deleted, and with Ollama stopped:
+    it only said that the page had reached Cagentic."""
+
+    def look(spec: str, rows=(), models=(), ollama: bool = True) -> tuple[str, str]:
+        setup = (
+            _STATE.replace("MODELS", json.dumps(list(models)))
+            .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
+            .replace("OLLAMA", json.dumps(ollama))
+        )
+        got = page(f"describeModel({json.dumps(spec)})", *_STATES, before=setup)
+        return got["dot"], got["text"]
+
+    gemma = "gemma3:12b"
+    assert look(gemma) == ("idle", "")
+    assert look(gemma, rows=[{"name": gemma, "state": "loaded"}]) == ("ready", "")
+    assert look(gemma, rows=[{"name": gemma, "state": "loading"}]) == ("busy", "Loading…")
+    assert look(gemma, ollama=False) == ("bad", "Ollama is off")
+    assert look(gemma, models=[{"spec": gemma, "missing": True}]) == ("bad", "Not installed")
+    assert look("anthropic:claude-opus-5-6") == ("", "Cloud")
+    assert look("") == ("", "")
+
+
+def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
+    states = JS[JS.index("function setConnectionState") : JS.index("function showBootState")]
+    assert "online:{label:'',title:''}" in states
+    assert ".gateway-status-dot.online { display: none; }" in CSS
+
+
+# ------------------------------------------------------------ choosing a model --
+
+_CHOOSE = r"""
+const asked=[], said=[], input={value:TYPED,focus(){}};
+const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
+const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
+const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map()};
+let _warmed='';
+const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
+const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
+const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{},
+  refreshContextMeter=()=>{}, setConnectionState=()=>{};
+"""
+
+
+def _choosing(expr: str, *, typed: str = "", busy: bool = False, rows=()) -> dict:
+    setup = (
+        _CHOOSE.replace("TYPED", json.dumps(typed))
+        .replace("BUSY", json.dumps(busy))
+        .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
+    )
+    wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
+    choosing = ("mbPull", "adoptModel", "chooseModel", "takeModel", "switchModel")
+    return page(wrapped, *_STATES, "loadModel", "warmModel", *choosing, before=setup)
+
+
+@needs_node
+def test_choosing_a_model_also_loads_it() -> None:
+    """It took "Use", then "Load", and nothing said what the difference was."""
+    chosen = _choosing("await switchModel('llama3.2:latest')")
+    assert chosen["asked"] == ["model llama3.2:latest", "load llama3.2:latest"]
+    # The header shows the name and "Loading"; a message on top of that says it twice.
+    assert chosen["said"] == []
+    # The one already chosen is only loaded, and one that is in memory is left alone.
+    assert _choosing("await switchModel('gemma3:12b')")["asked"] == ["load gemma3:12b"]
+    there = [{"name": "gemma3:12b", "state": "loaded"}]
+    assert _choosing("await switchModel('gemma3:12b')", rows=there)["asked"] == []
+    cloud = _choosing("await switchModel('anthropic:claude-opus-5-6')")
+    assert cloud["asked"] == ["model anthropic:claude-opus-5-6"]
+
+
+@needs_node
+def test_changing_your_mind_stops_the_first_load() -> None:
+    loading = [{"name": "gemma3:12b", "state": "loading"}]
+    assert _choosing("await switchModel('llama3.2:latest')", rows=loading)["asked"] == [
+        "model llama3.2:latest",
+        "unload gemma3:12b",
+        "load llama3.2:latest",
+    ]
+
+
+@needs_node
+def test_choosing_a_model_during_a_reply_waits_for_the_next_message() -> None:
+    chosen = _choosing("await switchModel('llama3.2:latest')", busy=True)
+    assert chosen["asked"] == ["model llama3.2:latest"]
+    assert chosen["said"] == ["Llama 3.2 will answer your next message"]
+
+
+@needs_node
+def test_the_model_loads_while_the_message_is_written() -> None:
+    assert _choosing("warmModel(); warmModel()", typed="What is")["asked"] == ["load gemma3:12b"]
+    assert _choosing("warmModel()", typed="/mod")["asked"] == []
+    assert _choosing("warmModel()", typed=" ")["asked"] == []
+    assert _choosing("warmModel()", typed="hi", busy=True)["asked"] == []
+    there = [{"name": "gemma3:12b", "state": "loaded"}]
+    assert _choosing("warmModel()", typed="hi", rows=there)["asked"] == []
+
+
+def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) -> None:
+    from cagentic import hardware, providers
+    from cagentic.agent import Agent
+    from cagentic.ollama_client import OllamaClient
+
+    GB = 1024**3
+    card = hardware.Hardware(32 * GB, "Card", 16 * GB, False)
+    monkeypatch.setattr(hardware, "detect", lambda *a, **k: card)
+    sizes = {"gemma3:12b": 8 * GB, "qwen4:35b": 21 * GB, "huge:200b": 120 * GB}
+    rows = [{"name": name, "size": size} for name, size in sizes.items()]
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(rows))
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    monkeypatch.setattr("cagentic.local_models.installed", lambda *_a, **_k: [])
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "gemma3:12b", home)
+    gateway = Gateway(agent, {"gateway": {"port": 19531}}, port=19531)
+    local = gateway.model_catalog()["groups"][0]["models"]
+    assert {m["spec"]: m["fit"] for m in local} == {
+        "gemma3:12b": "good",
+        "qwen4:35b": "slow",
+        "huge:200b": "no",
+    }
+
+
+# ---------------------------------------------- writing while a reply is written --
+
+_BOX = r"""
+let _queue=[], _queueAt=null, _attachments=[];
+const state={busy:true}, input={value:''};
+const $=id=>id==='#queueHead'?{textContent:''}:null, renderQueue=()=>{}, syncHint=()=>{}, saveDraft=()=>{}, autoGrow=()=>{};
+const syncComposerState=()=>{}, dropDictation=()=>{};
+const consumeAttachments=text=>({message:text,attachments:[]});
+const restoreComposerDraft=(text,p)=>{ input.value=p.displayText; };
+const type=text=>{ input.value=text; return queueMessage(); };
+const waiting=()=>_queue.map(q=>q.message);
+"""
+
+
+def _box(expr: str):
+    return page(
+        f"(()=>{{ {expr} }})()",
+        "fromComposer",
+        "queueMessage",
+        "enqueue",
+        "commandIn",
+        "unqueue",
+        before=_BOX,
+    )
+
+
+@needs_node
+def test_several_messages_can_wait_for_a_reply() -> None:
+    """The second message replaced the first without a word."""
+    assert _box("type('one'); type('two'); type('  '); return [waiting(), input.value]") == [
+        ["one", "two"],
+        "  ",
+    ]
+    # They go out in the order they were written, one per finished reply.
+    assert _box("type('one'); type('two'); return [unqueue(false).message, waiting()]") == [
+        "one",
+        ["two"],
+    ]
+    # A command acts on the chat as it is now, so it can't wait.
+    assert _box("return [type('/clear'), waiting(), input.value]") == [False, [], "/clear"]
+
+
+@needs_node
+def test_a_waiting_message_is_never_lost() -> None:
+    # After Stop the first one is back in the box, unless something is being written there.
+    assert _box("type('one'); type('two'); unqueue(true); return [input.value, waiting()]") == [
+        "one",
+        ["two"],
+    ]
+    assert _box(
+        "type('one'); input.value='half'; unqueue(true); return [input.value, waiting()]"
+    ) == [
+        "half",
+        ["one"],
+    ]
+
+
+def test_the_message_box_grows_and_long_messages_fold() -> None:
+    assert "window.innerHeight*.4" in JS and "max-height: max(130px, 40vh)" in CSS
+    assert "foldLong(r)" in JS and ".user-message-text.folded" in CSS
+
+
+def test_escape_in_a_menu_closes_the_menu_and_not_the_reply() -> None:
+    header = JS[JS.index("$('#headerMenu').addEventListener('keydown'") :]
+    escape = header[header.index("e.key==='Escape'") :][:120]
+    assert "e.stopPropagation()" in escape
+
+
+def test_the_first_screen_is_for_everybody_and_helps_without_a_model() -> None:
+    quick = JS[JS.index("const QUICK=[") : JS.index("function showEmpty()")]
+    assert "codebase" not in quick.split("const QUICK=[")[1]
+    # tests/e2e/test_models_dialog.py downloads the first model from here in a real browser.
+    assert "See other models" in quick and "Use ChatGPT or Claude" in quick
+    assert "Choose a model first" in JS and "Write your first message" in JS
+
+
+@needs_node
+def test_a_download_says_how_far_how_fast_and_how_long() -> None:
+    """It said "41%" and nothing else for half an hour."""
+
+    def says(**row) -> str:
+        so_far = {"status": "Downloading…", "completed": 7_800_000_000, "total": 22_800_000_000}
+        call = f"mbProgress({json.dumps({**so_far, **row})})"
+        return page(call, "fmtSize", "mbLeft", "mbProgress")
+
+    assert says() == "7.8 of 22.8 GB"
+    assert says(rate=90_000_000, eta=167) == "7.8 of 22.8 GB · 90 MB/s · about 3 min left"
+    assert says(rate=2_500_000, eta=6000) == "7.8 of 22.8 GB · 3 MB/s · about 1 h 40 min left"
+    assert says(rate=90_000_000, eta=12) == "7.8 of 22.8 GB · 90 MB/s · less than a minute left"
+    assert says(completed=560_000_000) == "560 MB of 22.8 GB"
+    # No connection for a while: a speed and a time from before would be guesses.
+    assert (
+        says(stalled=True, rate=90_000_000, eta=167)
+        == "7.8 of 22.8 GB · waiting for the connection"
+    )
+    assert says(status="Finishing up…") == "Finishing up…"
+
+
+def _ending(error: Exception | dict, *, model: str = "gemma3:12b", fixed: bool = False):
+    """What the page shows for a reply that ended like this: the sentence, then its buttons.
+
+    *fixed*: it has looked since, and what was missing is there."""
+    if isinstance(error, Exception):
+        error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
+    setup = (
+        f"const state={{settings:{{models:[],model:{json.dumps(model)}}}}}, mm={{catalog:null}},"
+        "mem={available:true}, _ctxUsage={adjustable:true}; function modelState(){ return {kind:'idle'}; }"
+        f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
+    )
+    return page(
+        f"(e=>{{ const ways=waysOut(e,note); return [endingText(e.text,ways),...ways.map(w=>w[0])]; }})({json.dumps(error)})",
+        *_NAMING,
+        "SAID_BY_BUTTON",
+        "endingText",
+        "waysOut",
+        before=setup,
+    )
+
+
+@needs_node
+def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
+    """Every failure ended in advice: start Ollama, open Settings, find Tuning, download it again,
+    send the message once more. All of it was somewhere else in the app. The sentences are the
+    server's own here, so one that is reworded has to keep its buttons."""
+    from cagentic import engine, openai_client
+    from cagentic import ollama_client as ollama
+
+    too_big = (
+        '{"error":"model requires more system memory (24.1 GiB) than is available (11.2 GiB)"}'
+    )
+    crash = '{"error":"CUDA error: an illegal memory access was encountered"}'
+    assert _ending(ollama._http_error(500, too_big)) == [
+        "This model ran out of memory: it needs 24.1 GB and 11.2 GB is free.",
+        "Try another model",
+        "Lower the context length",
+        "Try again",
+    ]
+    said, *ways = _ending(ollama._http_error(500, crash, 131072))
+    assert said.endswith("A large context size is the usual cause, and yours is 128K tokens.")
+    assert ways == ["Lower the context length", "Try another model", "Try again"]
+    said, *ways = _ending(ollama._http_error(500, crash, 8192))
+    assert said.endswith("Try a smaller model, or update Ollama if it keeps happening.")
+    assert ways == ["Try again", "Try another model"]
+
+    away = ollama._chat_connection_error(
+        "http://localhost:11434", ollama.requests.ConnectionError()
+    )
+    said, *ways = _ending(away)
+    assert said == "Ollama isn't running, so the model can't answer."
+    assert ways == ["Start Ollama", "Try another model"]
+    assert _ending(away, fixed=True)[1:] == ["Try again", "Try another model"]
+    remote = ollama._chat_connection_error(
+        "http://10.0.0.2:11434", ollama.requests.ConnectionError()
+    )
+    assert _ending(remote)[1:] == ["Try again", "Change the address"]
+
+    gone = ollama._http_error(404, '{"error":"model not found"}', model="qwen4:35b-a3b")
+    assert _ending(gone) == [
+        "Qwen4 35B A3B isn't installed.",
+        "Try another model",
+        "Download it",
+    ]
+    assert _ending(gone, fixed=True)[1:] == ["Try again", "Try another model"]
+
+    lost = ollama._chat_connection_error(
+        "http://localhost:11434", ollama.requests.ConnectionError(), began=True
+    )
+    assert _ending(lost)[1:] == ["Continue", "Try again"]
+    slow = ollama._chat_connection_error("http://localhost:11434", ollama.requests.ReadTimeout())
+    assert _ending(slow)[1:] == ["Try again", "Try another model", "Wait longer"]
+
+    key, _again = openai_client.explain_refusal("OpenAI", 401, "", "gpt-9")
+    assert _ending(RuntimeError(key), model="openai:gpt-9")[1:] == [
+        "Change the key",
+        "Try another model",
+    ]
+    name, _again = openai_client.explain_refusal("OpenAI", 404, "", "gpt-9")
+    assert _ending(RuntimeError(name)) == [
+        'OpenAI doesn\'t offer "gpt-9" to this key.',
+        "Try another model",
+    ]
+    assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]
+
+
+@needs_node
+def test_no_failure_sends_anybody_looking_for_a_setting() -> None:
+    """Whatever the server says about Settings has a button beside it that goes there."""
+    import ast
+
+    there = {"Change the key", "Change the address", "Lower the context length", "Wait longer"}
+    there |= {"Raise the limit", "Raise the context length", "Change it in Tuning"}
+    said = []
+    for file in ("ollama_client.py", "openai_client.py", "engine.py"):
+        nodes = [*ast.walk(ast.parse((ASSETS.parent / file).read_text(encoding="utf-8")))]
+        filled = [node.values for node in nodes if isinstance(node, ast.JoinedStr)]
+        parts = {id(part) for values in filled for part in values}
+        for values in filled + [[n] for n in nodes if id(n) not in parts]:
+            texts = [part.value if isinstance(part, ast.Constant) else "x" for part in values]
+            said.append("".join(text for text in texts if isinstance(text, str)))
+    said = [text for text in said if re.search(r"in Settings > (?:Tuning|Models)\.", text)]
+    said = [text for text in said if "Not enough free memory" not in text]  # said by the menu
+    assert len(said) >= 8, said
+    for text in said:
+        ways = _ending({"how": "failed", "text": text, "code": "other"})[1:]
+        assert there & set(ways), (text, ways)
+
+
+# -- what a reply did on the way ---------------------------------------------
+
+_ROW = """
+const row=(name,how,on='',said='')=>({_tool:TOOLS[name]&&{...TOOLS[name],summary:on},_asking:how==='asking',
+  classList:{contains:c=>c===(how==='asking'?'pending':how)||c==='bad'&&how==='unrun'},
+  querySelector:()=>({textContent:said})});
+"""
+
+
+def _activity(*rows: tuple[str, ...]) -> str:
+    """The one line over the steps of a reply, for steps of (tool, state, target, result)."""
+    from cagentic.tool_labels import activity_pair, permission_label, running_label
+
+    tools = {
+        name: {
+            "did": activity_pair(name),
+            "doing": running_label(name),
+            "ask": permission_label(name),
+        }
+        for name in {row[0] for row in rows}
+    }
+    before = f"const TOOLS={json.dumps(tools)};{_ROW}"
+    return page(
+        f"toolActivityText({json.dumps(rows)}.map(r=>row(...r)))",
+        "toolActivityText",
+        before=before,
+    )
+
+
+@needs_node
+def test_the_steps_of_a_reply_are_named_not_counted() -> None:
+    """ "Used 3 tools" had to be opened to learn anything; most replies with tools said only that."""
+    assert _activity(("web_search", "ok", "laptops")) == "Searched the web"
+    assert (
+        _activity(
+            ("read_file", "ok", "a.md"),
+            ("read_file", "ok", "b.md"),
+            ("read_file", "ok", "b.md"),  # the second half of the same file
+            ("run_bash", "ok", "git status"),
+        )
+        == "Read 2 files, ran a command"
+    )
+    assert _activity(("run_bash", "ok", "pytest"), ("run_bash", "ok", "pytest")) == "Ran 2 commands"
+    many = ("list_dir", "read_file", "grep", "run_bash", "run_bash", "web_fetch")
+    assert (
+        _activity(*[(name, "ok", str(i)) for i, name in enumerate(many)])
+        == "Looked in a folder, read a file, 4 more steps"
+    )
+
+
+@needs_node
+def test_the_line_says_what_is_going_on_and_who_it_waits_for() -> None:
+    done = ("read_file", "ok", "a.md")
+    assert _activity(done, ("run_bash", "pending", "pytest")) == "Running a command\u2026"
+    assert _activity(done, ("run_bash", "asking", "pytest")) == "Waiting for your answer"
+
+
+@needs_node
+def test_a_step_that_failed_or_never_ran_is_not_told_as_done() -> None:
+    assert (
+        _activity(("web_search", "bad", "laptops", "no network")) == "Couldn\u2019t search the web"
+    )
+    refused = ("run_bash", "unrun", "rm x", "You said no")
+    assert _activity(refused) == "Run a command: you said no"
+    planning = ("write_file", "unrun", "a.md", "Not run: plan mode is on")
+    assert _activity(planning) == "Write a file: plan mode is on"
+    read = ("read_file", "ok", "a.md")
+    assert _activity(read, ("read_file", "bad", "b.md")) == "Read a file, 1 failed"
+    assert _activity(read, refused) == "Read a file, 1 not run"
+    assert _activity(refused, refused) == "2 steps not run"
+
+
+@needs_node
+def test_a_steps_row_says_its_result_once() -> None:
+    """The tools answer the model, so a row read "notes.md  notes.md (5 lines)" and
+    "packing-list.md  OK: wrote packing-list.md +3 -0"."""
+    said = {
+        "notes.md  (5 lines)": "5 lines",
+        "C:\\My files\\a.pdf  (lines 1-40 of 90)  text taken out of the PDF": "lines 1-40 of 90, text taken out of the PDF",
+        ".  (12 items)": "12 items",
+        "OK: wrote packing-list.md +3 -0": "+3 \u22120",
+        "OK: edited my notes.md +1 -2 (2 places)": "+1 \u22122",
+        "ERROR: file not found: b.md": "file not found: b.md",
+        "notes.md:3: - Milk": "notes.md:3: - Milk",
+    }
+    assert page(f"{json.dumps(list(said))}.map(stepResult)", "stepResult") == list(said.values())
+
+
+@needs_node
+def test_a_long_path_keeps_its_end() -> None:
+    state = "const state={settings:{workspace:'C:\\\\Users\\\\Mete\\\\Documents'}};"
+    path = (
+        "C:\\Users\\Mete\\Documents\\Projects\\Website relaunch\\copy\\homepage headline ideas.md"
+    )
+    shown = page(f"[{json.dumps(path)},'notes.md','.'].map(pathEnd)", "pathEnd", before=state)
+    assert shown == [
+        "\u2026\\Website relaunch\\copy\\homepage headline ideas.md",
+        "notes.md",
+        "Documents",
+    ]
+
+
+@needs_node
+def test_a_change_to_approve_reads_as_text_not_as_a_patch() -> None:
+    """The card showed "--- a/packing-list.md", "@@ -0,0 +1,3 @@" and a "+" on every line."""
+    from cagentic import diff
+
+    fake = """
+    const document={createElement:tag=>({tag,className:'',textContent:'',kids:[],setAttribute(){},appendChild(k){this.kids.push(k);}})};
+    const shown=d=>{ const c=changeView(d); return [c.size,...c.view.kids.map(k=>[k.className,k.textContent.replace(/\\n$/,'')])]; };
+    """
+
+    def card(old: str, new: str) -> list:
+        adds, dels = diff.stats(old, new)
+        body = diff.render(old, new, "list.md", colorize=False, max_lines=8)
+        patch = f"  list.md  +{adds} -{dels}\n{body}"
+        return page(f"shown({json.dumps(patch)})", "changeView", before=fake)
+
+    assert card("", "# List\n\n- Milk\n") == [
+        "New, 3 lines",
+        ["", "# List"],
+        ["", ""],
+        ["", "- Milk"],
+    ]
+    assert card("a\n- Milk\n", "a\n- Oat milk\n") == [
+        "+1 \u22121",
+        ["", "  a"],
+        ["dd", "- - Milk"],
+        ["da", "+ - Oat milk"],
+    ]
+    far = card("\n".join("abcdefghij"), "\n".join("abcdefghiX"))
+    assert far[1] == ["dm", "Line 7"]
+    long = card("", "\n".join("abcdefghijkl"))
+    assert long[0] == "New, 12 lines" and long[-1] == ["dh", "\u2026 and 7 more lines"]

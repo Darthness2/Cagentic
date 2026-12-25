@@ -13,12 +13,15 @@ import json
 from pathlib import Path
 
 import pytest
+import requests
 
+from cagentic import config as _config
 from cagentic import gateway as gateway_module
 from cagentic import sessions
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
+from cagentic.providers import build_client
 
 _ROOT = Path(__file__).resolve().parents[1]
 _ASSETS = _ROOT / "cagentic" / "gateway_assets"
@@ -114,6 +117,45 @@ def test_one_field_can_change_without_touching_the_others(gw) -> None:
         assert after[key] == before[key]
 
 
+def test_the_model_in_the_settings_is_switched_like_in_the_menu(gw, monkeypatch) -> None:
+    # Settings had a way of its own, without what the menu's does: from Magnitude to Ollama the
+    # model left behind stayed in memory, and the next one was sized to what was over.
+    asked = []
+
+    def switch(model):
+        asked.append(model)
+        return {"error": "That model is gone.", "model": "test"} if model == "gone" else {}
+
+    monkeypatch.setattr(gw, "set_model", switch)
+
+    assert "error" not in gw.update_settings({"model": "other"})
+    refused = gw.update_settings({"model": "gone"})
+
+    assert asked == ["other", "gone"]
+    assert refused["error"] == "That model is gone." and refused["model"] == "test"
+
+
+def test_a_setting_that_could_not_be_saved_says_so(gw, monkeypatch) -> None:
+    # A full disk or a read-only folder was logged and answered with "Saved".
+    def full(_cfg):
+        raise OSError(28, "No space left on device", "/home/me/.config.x.tmp")
+
+    monkeypatch.setattr(gateway_module._config, "save", full)
+
+    result = gw.update_settings({"user_name": "Mete", "effort": "high"})
+
+    assert result["error"] == (
+        "Not saved (No space left on device). The change lasts until you close Cagentic."
+    )
+    assert result["user_name"] == "Mete", "it is still applied, so the page must show it"
+
+
+def test_a_port_that_cannot_work_is_refused_out_loud(gw) -> None:
+    for port in (0, 70000, "x", True, None):
+        assert "port" in gw.update_settings({"gateway_port": port})["error"]
+    assert gw.config["gateway"]["port"] == 19514
+
+
 def test_a_saved_key_is_never_sent_back(gw) -> None:
     secret = "sk-test-0123456789abcdefWXYZ"
 
@@ -148,11 +190,130 @@ def test_a_key_from_the_environment_is_reported_as_such(gw, monkeypatch) -> None
     assert provider["configured"] and provider["from_env"]
 
 
+@pytest.mark.parametrize(
+    "pasted",
+    [
+        "  sk-0123456789abcdef\n",
+        '"sk-0123456789abcdef"',
+        "\u201csk-0123456789abcdef\u201d",
+        "\u200bsk-0123456789abcdef",
+        "OPENAI_API_KEY=sk-0123456789abcdef",
+        "export OPENAI_API_KEY='sk-0123456789abcdef'",
+        '$env:OPENAI_API_KEY = "sk-0123456789abcdef"',
+        "Bearer sk-0123456789abcdef",
+    ],
+)
+def test_the_key_is_found_in_what_was_pasted(gw, pasted) -> None:
+    # Quotes and a whole line of a .env file were saved as part of the key, which the provider
+    # then refused.
+    assert "error" not in gw.update_settings({"openai_api_key": pasted})
+    assert gw.config["providers"]["openai"]["api_key"] == "sk-0123456789abcdef"
+
+
+def test_a_key_that_only_looks_wrapped_is_left_alone(gw) -> None:
+    for key in ("QUJDREVGR0hJSg==", "local_KEY-1=2"):
+        gw.update_settings({"openai_api_key": key})
+        assert gw.config["providers"]["openai"]["api_key"] == key
+
+
 def test_something_that_is_not_a_key_is_refused(gw) -> None:
     result = gw.update_settings({"openai_api_key": "two words"})
 
     assert "API key" in result["error"]
     assert result["providers"]["openai"]["configured"] is False
+
+
+def test_a_corrected_key_reaches_the_model_in_use(gw) -> None:
+    # Dec 2026: its client kept the mistyped key, so every message was still refused after the
+    # right one had been saved, until the app was restarted.
+    gw.update_settings({"openai_api_key": "sk-mistyped-0123456789"})
+    assert "error" not in gw.set_model("openai:gpt-4o")
+    gw.update_settings({"openai_api_key": "sk-right-0123456789"})
+    assert gw.engine.client.api_key == gw.agent.client.api_key == "sk-right-0123456789"
+    gw.update_settings({"openai_base_url": "http://localhost:1234/v1"})
+    assert gw.engine.client.base_url == "http://localhost:1234/v1"
+    assert gw._model_spec == gw.config["model"] == "openai:gpt-4o"
+
+
+def test_a_removed_key_is_not_used_again(gw, monkeypatch) -> None:
+    gw.update_settings({"anthropic_api_key": "sk-ant-0123456789abcdef"})
+    gw.update_settings({"openai_api_key": "sk-openai-0123456789"})
+    gw.set_model("openai:gpt-4o")
+    here = [{"name": "nomic-embed-text:latest"}, {"name": "qwen3:8b"}]
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: here)
+    # On to a model on this computer, and not to the other company's.
+    assert gw.update_settings({"openai_api_key": ""})["model"] == "qwen3:8b"
+    assert isinstance(gw.engine.client, OllamaClient) and gw.engine.model == "qwen3:8b"
+    assert gw.config["model"] == "qwen3:8b"
+
+    gw.set_model("anthropic:claude-sonnet-4-6")
+    here.clear()
+    assert gw.update_settings({"anthropic_api_key": ""})["model"] == ""
+    assert gw.engine.model == gw.config["model"] == ""
+
+
+def test_a_model_without_a_key_says_where_to_add_one(gw) -> None:
+    # It used to be told in commands for a terminal.
+    for spec, name in (("openai:gpt-4o", "OpenAI"), ("anthropic:claude-opus-4-8", "Anthropic")):
+        result = gw.set_model(spec)
+        assert result == {
+            "error": f"{name} needs an API key. Add it in Settings > Models.",
+            "model": "test",
+        }
+
+
+class _Answer:
+    def __init__(self, status: int, data: object) -> None:
+        self.status_code, self.data, self.ok = status, data, status < 400
+
+    def json(self):
+        return self.data
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_a_refused_key_has_no_models(provider, monkeypatch, tmp_path) -> None:
+    # Its models came from a list of well-known names, so a mistyped key said "Connected".
+    from cagentic import providers
+
+    answers = {
+        "bad": _Answer(401, {"error": {"message": "Incorrect API key provided"}}),
+        "good": _Answer(
+            200,
+            {
+                "data": [
+                    {"id": name}
+                    for name in ("next-big-one", "text-embedding-3-small", "whisper-1", "tts-1")
+                    + ("dall-e-3", "gpt-4o-realtime-preview", "omni-moderation-latest", "sora-2")
+                ]
+            },
+        ),
+        "no such page": _Answer(404, {}),
+    }
+
+    def get(session, url, **_kw):
+        assert "/v1/models" in url
+        headers = session.headers
+        key = headers.get("x-api-key") or headers["Authorization"].removeprefix("Bearer ")
+        if key not in answers:
+            raise requests.ConnectionError("offline")
+        return answers[key]
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: [])
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+
+    def models(key):
+        cfg = {"providers": {provider: {"api_key": key}}}
+        return providers.list_all_models(cfg, max_age=0)[provider]
+
+    assert models("bad") == []
+    # What it has now, and only what can hold a conversation.
+    assert models("good") == [f"{provider}:next-big-one"]
+    # Neither says anything about the key: a compatible service without a list, and no internet.
+    assert len(models("no such page")) > 2 and len(models("offline")) > 2
 
 
 def test_the_openai_address_can_point_at_a_compatible_service(gw) -> None:
@@ -169,6 +330,50 @@ def test_the_ollama_address_is_validated_and_applied_to_the_live_client(gw) -> N
     assert gw.agent.client.host == "http://localhost:11500"
     assert gw.config["host"] == "http://localhost:11500"
     assert "error" in gw.update_settings({"ollama_host": "ftp://nope"})
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["http://localhost:99999", "http://[::1", "http://", "my computer", "http://localhost:abc"],
+)
+def test_an_ollama_address_that_cant_be_used_is_never_kept(gw, address) -> None:
+    # It said "couldn't be used" and wrote it to config.json all the same. No client could be
+    # built from that file any more, so the app didn't start again, and Settings was out of reach.
+    gw.update_settings({"ollama_host": "http://localhost:11500"})
+
+    result = gw.update_settings({"ollama_host": address})
+
+    assert "http://localhost:11434" in result["error"]  # what one looks like
+    assert result["providers"]["ollama"]["host"] == "http://localhost:11500"
+    assert gw.agent.client.host == "http://localhost:11500"
+    saved = _config.load()
+    assert saved["host"] == "http://localhost:11500"
+    build_client(saved, "ollama")
+
+
+@pytest.mark.parametrize(
+    ("typed", "kept"),
+    [
+        (" http://localhost:11434/ ", "http://localhost:11434"),
+        ('"http://192.168.1.20:11434"', "http://192.168.1.20:11434"),
+        ("192.168.1.20", "http://192.168.1.20:11434"),
+        # Ollama's own pages, copied from its documentation or another program's settings.
+        ("http://localhost:11434/api", "http://localhost:11434"),
+        ("localhost:11434/api/tags", "http://localhost:11434"),
+        ("http://localhost:11434/v1", "http://localhost:11434"),
+        ("http://localhost:11434/v1/chat/completions?x=1#y", "http://localhost:11434"),
+        # A proxy may have a path of its own, and https means its usual port.
+        ("https://box.example/ollama/", "https://box.example/ollama"),
+        ("https://box.example/ollama/api/tags", "https://box.example/ollama"),
+        ("https://box.example", "https://box.example:443"),
+        ("", "http://localhost:11434"),
+    ],
+)
+def test_an_ollama_address_is_kept_as_the_server_it_names(gw, typed, kept) -> None:
+    result = gw.update_settings({"ollama_host": typed})
+
+    assert "error" not in result
+    assert (gw.config["host"], gw.agent.client.host) == (kept, kept)
 
 
 def test_the_environment_wins_over_a_saved_ollama_address(gw, monkeypatch) -> None:
@@ -191,6 +396,51 @@ def test_tool_groups_switch_on_and_off(gw) -> None:
     assert now["notes"] and not now["web"] and now["files"]
     assert "notes" in gw.agent.state.tool_groups and "web" not in gw.agent.state.tool_groups
     assert "notes" in gw.config["tool_groups"]
+
+
+def test_every_tool_off_means_none_not_the_defaults(gw) -> None:
+    # Six places read an empty set as "nothing chosen": the prompt went on describing files, web
+    # and memory, and the gate let those tools run if the model named one anyway.
+    from cagentic.permissions import can_use_tool
+
+    names = [group["name"] for group in gw.get_settings()["tool_groups"]]
+    result = gw.update_settings({"tool_groups": dict.fromkeys(names, False)})
+
+    assert not any(group["enabled"] for group in result["tool_groups"])
+    prompt = gw.engine.messages[0]["content"]
+    assert "**Files**" not in prompt and "WHAT YOU REMEMBER" not in prompt
+    assert "Tools you have" not in prompt and "Switched off right now: looking things up" in prompt
+    allowed, reason = can_use_tool("read_file", {"path": "a.txt"}, gw.agent.state)
+    assert not allowed and "not in an enabled tool group" in reason
+    assert not gw.engine._learning_allowed()
+
+    chat = _save_chat("own engine")
+    assert gw._session_actor(chat)["engine"].state.tool_groups == set()
+
+
+def test_charts_have_one_switch_and_it_does_both_halves(gw, monkeypatch) -> None:
+    # There were two, a setting and a tool group, on the same page. Group off: the model was
+    # still told to draw. Setting off: the group said "on" and its tool was held back.
+    monkeypatch.setattr(gw.engine, "context_window", lambda ask=True: 65536)  # room for them all
+    gw._refresh_shared_prompts()
+
+    def drawing() -> tuple[bool, bool, bool]:
+        row = next(g for g in gw.get_settings()["tool_groups"] if g["name"] == "widgets")
+        offered = {s["function"]["name"] for s in gw.engine._tool_schemas()}
+        told = "Visual workspace" in gw.engine.messages[0]["content"]
+        return row["enabled"], "show_widget" in offered, told
+
+    assert drawing() == (True, True, True)
+    gw.update_settings({"tool_groups": {"widgets": False}})
+    assert drawing() == (False, False, False)
+    gw.update_settings({"tool_groups": {"widgets": True}})
+    assert drawing() == (True, True, True)
+    # The older field, and what someone's config already says, end up in the same place.
+    gw.update_settings({"panels": False})
+    assert drawing() == (False, False, False)
+    assert gw.handle_cmd("groups", "enable", "widgets")["ok"]
+    assert drawing() == (True, True, True)
+    assert gw.config["gateway"]["panels"] is True and "widgets" in gw.config["tool_groups"]
 
 
 def test_an_unknown_tool_group_changes_nothing(gw) -> None:

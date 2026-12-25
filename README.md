@@ -10,7 +10,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
 - **Reminders that survive** — `reminder_add "call mom" when="tomorrow"` — persistent, separate from per-session todos.
 - **Web search & fetch** — DuckDuckGo search, full-page fetch with optional HTML-strip for readability.
 - **Files & shell** — read/edit/create files, run shell commands (each one asks for approval unless you `/yolo`).
-- **Reads PDFs & Word docs** — `read_file` extracts text from `.pdf` and `.docx` files, so you can ask Cagentic to summarize a contract, pull dates out of an invoice, or review a résumé without converting anything first.
+- **Reads PDFs & Office files** — `read_file` extracts the text of PDF, Word, Excel, PowerPoint and LibreOffice files, so you can ask Cagentic to summarize a contract, add up a spreadsheet, or review a résumé without converting anything first.
 - **MCP bridges** — point Cagentic at any MCP server (Notion, Google Drive, Slack,
   your own) and it can call their tools, read their resources and use their prompt
   templates. Two transports: `command` launches a local server over stdio, `url`
@@ -124,9 +124,10 @@ the Chrome extension's side panel, a browser tab at `http://localhost:8700`, and
   `pip install "cagentic[desktop]"` and then `cagentic-desktop`.
 
 On first launch it finds Ollama for you: it starts Ollama if it is installed but
-not running, links to the download if it isn't, and offers to fetch a starter
-model if you have none, with a progress bar. After that it opens straight into
-your chats. Launching it again brings the open window forward.
+not running, and links to the download if it isn't. The app also opens without
+Ollama and without a model. Get your first one from the models picked for your
+computer, or use your own OpenAI or Anthropic key. Launching it again brings the
+open window forward.
 
 Closing the window doesn't quit Cagentic: it keeps running in the system tray,
 so routines fire and the Chrome extension stays connected. Open it again from
@@ -342,18 +343,18 @@ compare @"release notes.md":10-30 with @src/changelog.md
 
 Type `@` to open workspace-aware file completion; it follows `/cd` changes and
 quotes paths containing spaces automatically. Supports `@path`, `@path:N`,
-`@path:N-M`, and quoted paths. Works for PDFs and Word docs too —
+`@path:N-M`, and quoted paths. Works for PDFs and Office files too —
 `@~/Documents/contract.pdf` inlines the extracted text. Cagentic prints an
 attachment count before the model starts so the context is never ambiguous.
 
-## Reading PDFs & Word documents
+## Reading PDFs & Office files
 
 `read_file` (and `@path` mentions) transparently extract text from:
 
-- **`.docx`** — Word documents. Handled with the Python standard library, no extra dependency.
+- **Word, Excel, PowerPoint** (`.docx`, `.xlsx`, `.pptx`) and **LibreOffice** (`.odt`, `.ods`, `.odp`). Handled with the Python standard library, no extra dependency. Spreadsheets keep their columns and dates, slides their order and notes.
 - **`.pdf`** — needs the `pypdf` package, which is installed automatically with Cagentic. Scanned/image-only PDFs have no text layer and would need OCR, which Cagentic doesn't do.
 
-Just point Cagentic at the file — *"summarize ~/Downloads/lease.pdf"* or *"what's the total on @invoice.pdf"*. The old binary `.doc` format isn't supported; re-save it as `.docx`.
+Just point Cagentic at the file — *"summarize ~/Downloads/lease.pdf"* or *"what's the total on @invoice.pdf"*. The old binary formats (`.doc`, `.xls`, `.ppt`) aren't supported; re-save them as `.docx`, `.xlsx` or `.pptx`.
 
 ## Controlling your browser
 
@@ -382,7 +383,8 @@ menu to have it there from login.
 It runs its own conversation (separate from the terminal session) but shares
 your notes, reminders, and connected services. The port is `gateway.port` in
 config (default `8700`), loopback only unless LAN mode is on. If that port is
-busy it tries the next 20; set `gateway.auto_port` to `false` to fail instead.
+busy it tries the next 20, then any free one; set `gateway.auto_port` to `false`
+to fail instead.
 
 Type `/help` in its composer for its focused command list. Chat saving is
 automatic, and the message **resend**, **edit**, and **delete** controls

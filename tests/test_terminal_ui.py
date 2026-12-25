@@ -9,7 +9,7 @@ import pytest
 from cagentic import sessions, ui
 from cagentic.agent import _RenderState, render_event
 from cagentic.cli import _print_sessions, print_help
-from cagentic.engine import Message
+from cagentic.engine import Message, StreamingToolExecutor
 from cagentic.permissions import terminal_resolver
 from cagentic.state import AppState
 
@@ -53,6 +53,7 @@ _MD_CORPUS = {
         "* **Star bullet** — the other marker\n"
     ),
     "headers": "# Big\n\n## Medium\n\n### Small\n\nbody text after\n",
+    "a long header": "## A heading longer than a streamed fragment\n\nbody text after\n",
     "inline code": "Run `pip install -e .` then `pytest -q` to check.\n",
     "links": "See [the docs](https://example.com/a) and [more](https://x.y/z).\n",
     "nested indent": "  - indented bullet **bold** here\n    - deeper one\n",
@@ -189,6 +190,17 @@ def test_unknown_permission_choice_is_visibly_denied(tmp_path, monkeypatch, caps
     assert "unknown approval choice 'maybe' · denied" in capsys.readouterr().out
 
 
+def test_a_mistyped_permission_choice_is_asked_again(tmp_path, monkeypatch, capsys):
+    """One wrong key was a "no", and the model was told that the user had refused."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    typed = iter(["t", "y"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(typed))
+    state = AppState(workspace=tmp_path, home=tmp_path)
+
+    assert terminal_resolver("write_file", {"path": "important.txt"}, state) == "yes"
+    assert "'t' is not one of the choices" in capsys.readouterr().out
+
+
 def test_help_reflows_and_advertises_only_quit(monkeypatch, capsys):
     monkeypatch.setenv("NO_COLOR", "1")
     _set_terminal(monkeypatch, 48)
@@ -284,6 +296,32 @@ def test_repeated_tool_calls_do_not_leak_cursor_escapes_to_logs(monkeypatch, cap
     output = capsys.readouterr().out
     assert output.count("read_file") == 2
     assert "\x1b" not in output
+
+
+def test_calls_that_run_side_by_side_each_keep_their_own_line(tmp_path, monkeypatch, capsys):
+    """Three slow page fetches showed nothing until the first was back, because each call was
+    announced together with its result. Now all are announced first, so a result has to find its
+    own call."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    (tmp_path / "one.txt").write_text("1")
+    (tmp_path / "two.txt").write_text("2")
+    executor = StreamingToolExecutor(
+        AppState(workspace=tmp_path, home=tmp_path), terminal_resolver, engine=None
+    )
+    calls = [
+        ("read_file", {"path": "one.txt"}, "tool"),
+        ("list_dir", {"path": "."}, "tool"),
+        ("read_file", {"path": "two.txt"}, "tool"),
+    ]
+    events = list(executor.execute(calls))
+    assert [e.kind for e in events] == ["tool_call"] * 3 + ["tool_result"] * 3
+    assert [e.data["id"] for e in events[:3]] == [e.data["id"] for e in events[3:]]
+
+    state = _RenderState()
+    for event in events:
+        render_event(event, state)
+    output = capsys.readouterr().out
+    assert "one.txt" in output and "two.txt" in output
 
 
 def test_untrusted_terminal_controls_are_removed(monkeypatch, capsys):

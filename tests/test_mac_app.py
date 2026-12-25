@@ -252,6 +252,18 @@ def test_ci_builds_and_self_tests_both_kinds_of_mac():
     assert "Contents/MacOS/Cagentic --self-test" in workflow
 
 
+def test_a_busy_disk_image_is_made_again(tmp_path, monkeypatch):
+    # "hdiutil: create failed - Resource busy" ended the Intel build and, with it, a release.
+    build = _load(ROOT / "packaging" / "macos" / "build.py", "cagentic_mac_build")
+    results, ran, slept = [1, 1, 0], [], []
+    monkeypatch.setattr(build.subprocess, "check_call", lambda cmd: ran.append(cmd[0]))
+    monkeypatch.setattr(build.subprocess, "call", lambda cmd: ran.append(cmd[0]) or results.pop(0))
+    monkeypatch.setattr(build.time, "sleep", slept.append)
+    monkeypatch.setattr(build.Path, "symlink_to", lambda *_a, **_k: None)  # Windows asks for more
+    build.make_dmg(tmp_path / "Cagentic.app", tmp_path / "Cagentic.dmg")
+    assert ran == ["ditto", "hdiutil", "hdiutil", "hdiutil"] and len(slept) == 2
+
+
 def test_the_menu_bar_glyph_ships():
     assert desktop._asset_path("menubar.png").is_file()
 
@@ -265,6 +277,54 @@ def test_nothing_outside_the_mac_module_imports_pyobjc():
             assert name not in text, f"{path.name} imports PyObjC; keep it in desktop_macos.py"
 
 
+def test_a_logout_is_not_held_up_and_cmd_q_still_quits_in_order(monkeypatch):
+    """Both arrive as the same question. The answer to Cmd+Q, "not now, I quit by myself", made
+    macOS give up the whole logout: "Cagentic interrupted restart"."""
+    import threading
+
+    done: list[str] = []
+    quit_ = threading.Event()
+    monkeypatch.setattr(
+        desktop_macos,
+        "_hooks",
+        {"quit": quit_.set, "session end": lambda: done.append("cleaned up")},
+    )
+
+    class Event:
+        def __init__(self, reason: str | None) -> None:
+            self.reason = reason
+
+        def attributeDescriptorForKeyword_(self, keyword: int) -> str | None:
+            assert keyword.to_bytes(4, "big") == b"why?"
+            return self.reason
+
+    class Manager:
+        current: Event | None = None
+
+        @classmethod
+        def sharedAppleEventManager(cls):
+            return cls
+
+        @classmethod
+        def currentAppleEvent(cls):
+            return cls.current
+
+    fake = type(sys)("Foundation")
+    fake.NSAppleEventManager = Manager
+    monkeypatch.setitem(sys.modules, "Foundation", fake)
+
+    for event in (None, Event(None)):  # Cmd+Q, and "Quit" in the Dock's menu
+        Manager.current = event
+        quit_.clear()
+        assert desktop_macos._terminate() == 0
+        assert quit_.wait(2) and not done
+    quit_.clear()
+    Manager.current = Event("rlgo")
+    assert desktop_macos._terminate() == 1
+    assert done == ["cleaned up"], "before it returns: the process ends right after"
+    assert not quit_.wait(0.1)
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa only on a Mac")
 def test_the_app_hooks_install_on_a_real_mac():
     pytest.importorskip("webview")
@@ -276,6 +336,8 @@ def test_the_app_hooks_install_on_a_real_mac():
 
 class _GatewayStub:
     port = 8700
+    model = "openai:gpt-5.2"
+    start_problem = ""
     desktop_shell_eval = False
 
 

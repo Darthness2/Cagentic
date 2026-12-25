@@ -9,6 +9,8 @@ supposed to.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import unittest
 
 from cagentic import ui
@@ -121,12 +123,31 @@ class TestExpandTruncatedOutput(unittest.TestCase):
         _truncate_ends(original, 200)
         self.assertEqual(last_truncated()["text"], original)
 
-    def test_the_marker_tells_the_user_the_key(self) -> None:
-        """An invisible feature is not a feature."""
+    def _tool_line(self, result: str) -> str:
+        from cagentic.agent import _RenderState, render_event
+        from cagentic.engine import Message
+
+        state, out = _RenderState(), io.StringIO()
+        shown = {"name": "run_bash", "summary": "npm run build"}
+        done = {**shown, "result": result, "first_line": result.splitlines()[0], "ok": True}
+        with contextlib.redirect_stdout(out):
+            render_event(Message("tool_call", shown), state)
+            render_event(Message("tool_result", done), state)
+        return ui._strip_ansi(out.getvalue())
+
+    def test_the_line_of_a_cut_result_tells_the_user_the_key(self) -> None:
+        """An invisible feature is not a feature.
+
+        The key used to stand in the result itself, which the terminal doesn't print: the model
+        was told to press Ctrl-O and the person never was.
+        """
         from cagentic.tools import _truncate, _truncate_ends
 
-        self.assertIn("Ctrl-O", _truncate("x" * 5000, 100))
-        self.assertIn("Ctrl-O", _truncate_ends("x" * 5000, 100))
+        output = "> build\n" + "x" * 5000
+        for cut in (_truncate(output, 100), _truncate_ends(output, 100)):
+            self.assertNotIn("Ctrl-O", cut)
+            self.assertIn("Ctrl-O", self._tool_line(cut))
+        self.assertNotIn("Ctrl-O", self._tool_line("> build\nok"))
 
     def test_only_the_most_recent_is_kept(self) -> None:
         """Holding every truncated result would grow without bound."""

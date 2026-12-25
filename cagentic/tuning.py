@@ -18,14 +18,15 @@ Three kinds, because they act at different moments:
 
 ``None`` means automatic: nothing is sent, and the model's own Modelfile (or
 Ollama) decides. That is the default for everything Cagentic didn't already
-set, so an untouched install sends exactly what it always has.
+set, so an untouched install sends exactly what it always has. The one
+exception is the context length, where Ollama's own choice doesn't work for
+Cagentic; see `AUTO_CONTEXT`.
 
 A leaf module: it imports nothing from the package but config's dotted lookups.
 """
 
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -48,11 +49,12 @@ class Dial:
 
 
 DIALS: tuple[Dial, ...] = (
-    Dial("ollama.num_ctx", "load", int, 32768, 1, 10_485_760),
+    # Anything shorter can't hold a question and its answer; 1 token was accepted until Dec 2026.
+    Dial("ollama.num_ctx", "load", int, None, 1024, 10_485_760),
     Dial("ollama.keep_alive", "load", object, "30m"),
     Dial("ollama.num_gpu", "load", int, None, 0, 999),
     Dial("ollama.num_thread", "load", int, None, 1, 512),
-    Dial("ollama.num_batch", "load", int, None, 1, 16384),
+    Dial("ollama.num_batch", "load", int, None, 2, 16384),  # with 1 Ollama crashes
     Dial("ollama.use_mmap", "load", bool),
     Dial("ollama.read_timeout", "load", float, 1800.0, 0.1, 86_400),
     Dial("ollama.think", "sample", bool),
@@ -73,9 +75,17 @@ DIALS: tuple[Dial, ...] = (
 BY_KEY = {dial.key: dial for dial in DIALS}
 BY_NAME = {dial.name: dial for dial in DIALS}
 
+# The context length when none is chosen. Ollama's own choice is 4,096 tokens on most computers,
+# and the tool schemas plus the system prompt are a fixed ~10k that every request carries and no
+# amount of compaction can shrink. 32k clears that with room to work and is well within what
+# current local models handle; a model made for less gets what it was made for.
+AUTO_CONTEXT = 32768
+
 # Passed straight through as Ollama `options`. The others have a client
 # attribute (or an engine setting) of their own.
 _LOAD_OPTIONS = ("num_gpu", "num_thread", "num_batch", "use_mmap")
+# What Ollama loads a model with. When one of these changes, the next request loads it again.
+MEMORY_OPTIONS = ("num_ctx", *_LOAD_OPTIONS)
 _SAMPLE_OPTIONS = (
     "seed",
     "top_k",
@@ -91,15 +101,25 @@ _SAMPLE_OPTIONS = (
 _DURATION = re.compile(r"-?(\d+(\.\d+)?(ms|s|m|h))+")
 
 
+def frees_at_once(keep_alive: Any) -> bool:
+    """Whether *keep_alive* is "unload right away", however it is written (0, "0m", "0.0s")."""
+    if isinstance(keep_alive, str):
+        text = keep_alive.strip()
+        return text == "0" or bool(_DURATION.fullmatch(text) and not re.search("[1-9]", text))
+    return not isinstance(keep_alive, bool) and keep_alive == 0
+
+
 def problem(dial: Dial, value: Any) -> str | None:
     """Why *value* can't be used for *dial*, or None when it can."""
     if value is None and dial.default is None:
         return None
     if dial.type is object:  # keep_alive: "30m", or a number of seconds (-1 = forever)
-        if value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)):
-            return None
         # Ollama refuses the whole request over a duration it can't read, so a typo here
-        # would fail every message.
+        # would fail every message. So would infinity, which JSON has no word for.
+        if value is None:
+            return None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= 1e9:
+            return None
         if isinstance(value, str) and _DURATION.fullmatch(value.strip()):
             return None
         return f"{dial.key} must be a duration like 30m or 1h, a number of seconds, or null"
@@ -111,7 +131,7 @@ def problem(dial: Dial, value: Any) -> str | None:
         message = f"{dial.key} must be {wanted}, {dial.low:g} or more"
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return message
-    if not math.isfinite(value) or not dial.low <= value <= dial.high:
+    if not dial.low <= value <= dial.high:
         return message
     if dial.type is int and int(value) != value:
         return message
@@ -135,6 +155,11 @@ def _present(cfg: dict | None, names: tuple[str, ...]) -> dict[str, Any]:
 
 def load_options(cfg: dict | None) -> dict[str, Any]:
     return _present(cfg, _LOAD_OPTIONS)
+
+
+def context_length(cfg: dict | None) -> int:
+    """What Ollama is asked for. It goes out with every request, chosen or automatic."""
+    return read(cfg, "num_ctx") or AUTO_CONTEXT
 
 
 def sample_options(cfg: dict | None) -> dict[str, Any]:

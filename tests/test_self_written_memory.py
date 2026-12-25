@@ -11,11 +11,12 @@ never learns from tool output.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
 
-from cagentic import learn, memory, skills
+from cagentic import hang_up, learn, memory, skills
 from cagentic.engine import QueryEngine, fetch_system_prompt_parts
 from cagentic.permissions import auto_deny_resolver, can_use_tool
 from cagentic.project_scope import describe_skills, find_skill
@@ -416,6 +417,49 @@ def test_learning_does_not_overwrite_a_skill_the_user_wrote(tmp_path) -> None:
     assert mine.read_text(encoding="utf-8") == "my review"
 
 
+def test_learning_never_loads_a_model(monkeypatch) -> None:
+    # New chat, or opening another one, is when the pass runs. A model that had left memory came
+    # back for it, seconds after Unload was pressed: minutes of disk and 36 GB for nothing asked.
+    from cagentic import magnitude, ollama_client
+    from cagentic.magnitude_client import MagnitudeClient
+    from cagentic.ollama_client import OllamaClient
+
+    asked: list[str] = []
+    monkeypatch.setattr(ollama_client, "_LAST_ASKED", {})
+    for kind in (OllamaClient, MagnitudeClient):
+        monkeypatch.setattr(
+            kind, "chat_stream_assembled", lambda self, model, **kw: asked.append(model) or iter(())
+        )
+    chat = [{"role": "user", "content": "I have a dog called Rex"}]
+
+    def learned_with(client, model: str) -> bool:
+        asked.clear()
+        learn.learn(client, model, chat, user_name="Mete", workspace=None)
+        return asked == [model]
+
+    inside: list[dict] = []
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda self, **kw: inside)
+    ollama = OllamaClient(num_ctx=4096)
+    later, past = "2100-01-01T00:00:00Z", "2020-01-01T00:00:00Z"
+    entry = {"name": "Qwen3:latest", "context_length": 4096, "expires_at": later}
+    assert not learned_with(ollama, "qwen3")
+    inside[:] = [entry]
+    assert learned_with(ollama, "qwen3")
+    assert not learned_with(ollama, "llama3")
+    inside[:] = [{**entry, "expires_at": past}]  # Unload was pressed: it is on its way out
+    assert not learned_with(ollama, "qwen3")
+    inside[:] = [{**entry, "context_length": 8192}]  # a dial was moved: it would load again
+    assert not learned_with(ollama, "qwen3")
+    assert learned_with(ollama, "gpt-oss:120b-cloud")  # never in this computer's memory
+
+    rows = [{"id": "big", "state": "installed"}]
+    monkeypatch.setattr(magnitude.engine, "rows", lambda: rows)
+    big = MagnitudeClient("http://127.0.0.1:1")
+    assert not learned_with(big, "big")
+    rows[0]["state"] = "loaded"
+    assert learned_with(big, "big")
+
+
 def test_prose_instead_of_json_learns_nothing_and_does_not_raise() -> None:
     assert (
         learn.learn(
@@ -478,3 +522,89 @@ def test_a_new_chat_learns_from_the_one_that_ended(tmp_path) -> None:
     assert "Pasha" in client.requests[-1][1]["content"]
     # The new chat starts with nothing unlearned.
     assert engine.learner.turns == 0 and engine.learner.mark == 1
+
+
+def test_what_an_ended_pass_was_reading_is_read_with_the_next_by_the_same_model() -> None:
+    class Client(_Client):
+        host = "http://localhost:11434"
+        gate = threading.Event()
+
+        def chat(self, model, messages, tools=None, options=None, **_kw):
+            super().chat(model, messages)
+            assert self.gate.wait(5)
+            if hang_up.stopped():
+                raise ConnectionError("hung up")
+            return {"content": "{}"}
+
+    client, learner = Client([]), learn.Learner()
+
+    def said(*texts: str) -> list[dict]:
+        return [{"role": "user", "content": text} for text in texts]
+
+    def read_by(model: str, *texts: str) -> str:
+        assert learner.run_async(client, model, said(*texts), user_name="", workspace=None)
+        learner.thread.join(5)
+        return client.requests[-1][1]["content"]
+
+    assert learner.run_async(client, "m", said("I have a cat"), user_name="", workspace=None)
+    learner.stop()
+    client.gate.set()
+    learner.thread.join(5)
+    assert not learner.busy() and learner.using is None
+    both = read_by("m", "and a dog")
+    assert "cat" in both and "dog" in both
+    assert "cat" not in read_by("m", "nothing new")
+
+    client.gate.clear()
+    learner.run_async(client, "m", said("a private matter"), user_name="", workspace=None)
+    learner.stop()
+    client.gate.set()
+    learner.thread.join(5)
+    assert "private" not in read_by("somebody-elses", "hello")
+    assert "private" not in read_by("m", "hello again")
+
+
+@pytest.mark.parametrize("cloud", ["openai:gpt-4o", "gpt-oss:120b-cloud"])
+@pytest.mark.parametrize("leave", ["new_chat", "reopen"])
+def test_a_chat_with_a_local_model_is_not_shown_to_a_cloud_model(
+    cloud, leave, tmp_path, monkeypatch
+) -> None:
+    # Dec 2026: a private chat with a model on this computer, then a cloud model for the next
+    # one. The pass that runs when a chat ends asked the model chosen by then, so the whole
+    # private chat went to OpenAI. (Ollama's "-cloud" models only pass messages on, too.)
+    from cagentic import gateway as gateway_module
+    from cagentic.agent import Agent
+
+    told: list[tuple[str, str]] = []
+
+    class Client:
+        def chat(self, model, messages, **_kw):
+            told.append((model, json.dumps(messages)))
+            return {"content": json.dumps({"memories": [], "forget": [], "skill": None})}
+
+        def chat_stream_assembled(self, *, model, messages, **_kw):
+            told.append((model, json.dumps(messages)))
+            yield "done", {"message": {"role": "assistant", "content": "I see."}}
+
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, _provider: Client())
+    monkeypatch.setattr(gateway_module, "_all_models", lambda _cfg, **_kw: {})
+    gw = gateway_module.Gateway(Agent(Client(), "qwen3:8b", tmp_path), {}, port=0)
+    gw.set_model(cloud)
+    gw.run_turn("what is the weather?", lambda *_: None)
+    other = gw.session["id"]
+    gw.new_chat()
+    gw.set_model("qwen3:8b")
+    for line in ("I have migraines", "what should I ask the doctor?"):
+        gw.run_turn(line, lambda *_: None)
+
+    if leave == "new_chat":
+        gw.set_model(cloud)
+        gw.new_chat()
+    else:
+        gw.load_chat(other)  # a chat of the cloud model brings that model back
+    assert gw.engine.learner.thread is not None
+    gw.engine.learner.thread.join(5)
+
+    assert {model for model, text in told if "migraines" in text} == {"qwen3:8b"}
+    # What is worth remembering is still looked for, by the model that was there.
+    assert told[-1][0] == "qwen3:8b" and "Conversation excerpt" in told[-1][1]

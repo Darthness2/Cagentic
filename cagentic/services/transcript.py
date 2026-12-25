@@ -43,3 +43,21 @@ def record(session_id: str, role: str, content: Any, **extra) -> None:
             f.write(json.dumps(line, ensure_ascii=False) + "\n")
     except OSError:
         logger.warning("transcript append failed for session %s", session_id, exc_info=True)
+
+
+def forget(session_id: str) -> None:
+    """Remove what was said in one chat, once that chat is deleted.
+
+    Nothing did, so every word of a deleted chat, and every file a tool had read in it, stayed
+    in this folder for good.
+    """
+    try:
+        transcript_path(session_id).unlink(missing_ok=True)
+    except OSError:
+        logger.warning("could not remove the transcript of %s", session_id, exc_info=True)
+
+
+def forget_all() -> None:
+    """Remove every transcript, also of chats that were deleted before `forget` existed."""
+    for path in transcripts_dir().glob("*.jsonl"):
+        forget(path.stem)

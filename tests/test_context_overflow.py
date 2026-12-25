@@ -96,7 +96,6 @@ def test_a_short_chat_with_many_tools_is_not_announced_as_compacting(tmp_path, m
     # The note added the tool definitions to the count, which compaction can't touch, while
     # compaction measured the messages alone. With a small window every turn said
     # "compacting context (~7,354 → ≤4,915 tokens)…" and nothing was compacted.
-    from cagentic import engine as engine_module
     from cagentic.engine import QueryEngine
     from cagentic.state import AppState
 
@@ -110,11 +109,9 @@ def test_a_short_chat_with_many_tools_is_not_announced_as_compacting(tmp_path, m
     engine = QueryEngine(Client(), state, "m", config={"ollama": {"num_ctx": 8192}})
     engine.learning = False
     monkeypatch.setattr(engine, "_tool_schema_tokens", lambda: 6000)
-    monkeypatch.setattr(engine_module, "COMPACT_MIN_TOKENS", 1000)
 
-    texts = [str((e.data or {}).get("text", "")) for e in engine.submit_message("hello")]
-
-    assert not any(t.startswith("compacting context") for t in texts)
+    for message in ("hello", "and again", "and once more"):
+        assert "compact" not in [e.kind for e in engine.submit_message(message)]
 
 
 # -- the meter --------------------------------------------------------------

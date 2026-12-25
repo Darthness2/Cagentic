@@ -298,6 +298,9 @@ _MD_BULLET_CONT_RX = re.compile(r"(?<=\n)(\s*)[-*]\s+")
 # header — the marker and the whitespace that confirms it may straddle two
 # streamed chunks. Nothing may be emitted while this matches.
 _MD_PENDING_MARKER_RX = re.compile(r"^[ \t]*(?:[-*]|#{1,6})?[ \t]*$")
+# A heading's style covers its whole line, so the line has to be whole first: the
+# first few characters used to come out bold and the rest of the heading plain.
+_MD_HEADING_LINE_RX = re.compile(r"^[ \t]*#{1,6}[ \t]")
 # The complete leading marker, once it has arrived. It is one indivisible
 # token: '-' emitted without its trailing space is just a dash, and the rest
 # of the line then arrives as a continuation where the bullet rule no longer
@@ -577,19 +580,17 @@ def _safe_split(s: str, cut: int, *, line_start: bool) -> int:
 class StreamMarkdown:
     """Render streamed tokens with markdown styling, line-by-line.
 
-    Two ways of handling tagged blocks:
-      • mode='elide' (e.g. <plan>): drop the contents — the engine
-        renders the block as a panel later, showing both would duplicate.
-      • mode='dim' (e.g. <think>): keep the contents but render dim
-        italic with a '◦' prefix so the model's internal reasoning is
-        visible LIVE, clearly distinguished from the final answer
-        (which uses '●'). Each thinking line gets its own visual line.
+    Two kinds of text are not the answer:
+      • a block in SUPPRESS_PAIRS (<plan>) is dropped — the engine
+        renders it as a panel later, showing both would duplicate.
+      • the model's reasoning, fed with dim=True, is kept but rendered dim
+        italic with a '·' prefix so it is visible LIVE, clearly distinguished
+        from the final answer (which uses '●'). Each line of it gets its own
+        visual line.
     """
 
     SUPPRESS_PAIRS = [
-        ("<plan>", "</plan>", "elide"),
-        ("<think>", "</think>", "dim"),
-        ("<thinking>", "</thinking>", "dim"),
+        ("<plan>", "</plan>"),
     ]
 
     def __init__(
@@ -608,14 +609,14 @@ class StreamMarkdown:
         self.buf = ""
         self.opened = False
         self.mid_line = False
-        self.in_dim = False  # currently inside a <think> block
+        self.in_dim = False  # currently drawing reasoning
         self.dim_opened = False  # have we emitted any dim line in current block?
         self.suppress_until: str | None = None  # close marker if currently eliding
-        self._max_open = max(len(o) for o, _, _ in self.SUPPRESS_PAIRS)
+        self._max_open = max(len(o) for o, _ in self.SUPPRESS_PAIRS)
         # True iff we've emitted at least one non-dim, non-empty line.
         # The renderer falls back to the static assistant panel when this
         # stays False — covers the case where the model wraps its entire
-        # response in <plan>/<think> tags and the stream looks empty.
+        # response in <plan> tags, or only thinks, and the stream looks empty.
         self.visible_emitted = False
 
     def _emit_line(self, line: str, terminator: str) -> None:
@@ -648,11 +649,27 @@ class StreamMarkdown:
             self.emit(prefix + render_markdown(line, line_start=not self.mid_line) + terminator)
         self.mid_line = terminator == ""
 
-    def feed(self, text: str) -> None:
+    def feed(self, text: str, *, dim: bool = False) -> None:
         if not text:
             return
+        if dim != self.in_dim:
+            self._switch(dim)
         self.buf += text
         self._drain(final=False)
+
+    def end_reasoning(self) -> None:
+        """Finish what is on the line, so something else can be printed below it."""
+        self._switch(False)
+        self.opened = False
+
+    def _switch(self, dim: bool) -> None:
+        """Reasoning and answer never share a line."""
+        self.flush()
+        if self.mid_line:
+            self.emit("\n")
+            self.mid_line = False
+        self.in_dim = dim
+        self.dim_opened = False
 
     def flush(self) -> None:
         self._drain(final=True)
@@ -663,7 +680,17 @@ class StreamMarkdown:
     def _drain(self, *, final: bool) -> None:
         # Loop until no more progress can be made on the buffer.
         while True:
-            if self.suppress_until and not self.in_dim:
+            if self.in_dim:
+                # Nothing to look for in reasoning: every line as it comes.
+                *lines, self.buf = self.buf.split("\n")
+                for line in lines:
+                    self._emit_line(line, "\n")
+                if self.buf:
+                    self._emit_line(self.buf, "")
+                    self.buf = ""
+                return
+
+            if self.suppress_until:
                 # ELIDE mode: drop everything up to and including the close.
                 close = self.suppress_until
                 idx = self.buf.find(close)
@@ -680,64 +707,16 @@ class StreamMarkdown:
                 self.suppress_until = None
                 continue
 
-            if self.in_dim:
-                # DIM mode: keep emitting lines as dim/italic until we hit
-                # the close marker. Treat the close marker as a line break.
-                close = self.suppress_until or ""
-                idx = self.buf.find(close) if close else -1
-                if idx < 0:
-                    # No close yet — emit completed lines, hold a small tail
-                    # so we don't split the close marker across emits.
-                    if "\n" in self.buf:
-                        last_nl = self.buf.rfind("\n")
-                        head = self.buf[: last_nl + 1]
-                        self.buf = self.buf[last_nl + 1 :]
-                        for line in head.split("\n")[:-1]:
-                            self._emit_line(line, "\n")
-                        continue
-                    if final:
-                        if self.buf:
-                            self._emit_line(self.buf, "")
-                            self.buf = ""
-                        return
-                    keep = len(close) - 1 if close else 0
-                    if len(self.buf) > keep:
-                        emit_now = self.buf[:-keep] if keep else self.buf
-                        self.buf = self.buf[-keep:] if keep else ""
-                        if emit_now:
-                            self._emit_line(emit_now, "")
-                    return
-                # Close marker found — emit any content before it (with a
-                # newline so the next normal line starts fresh), then exit
-                # dim mode.
-                before = self.buf[:idx]
-                self.buf = self.buf[idx + len(close) :]
-                if before:
-                    parts = before.split("\n")
-                    for line in parts[:-1]:
-                        self._emit_line(line, "\n")
-                    if parts[-1]:
-                        self._emit_line(parts[-1], "\n")  # force newline at end of dim block
-                elif self.mid_line:
-                    self.emit("\n")
-                    self.mid_line = False
-                self.in_dim = False
-                self.dim_opened = False
-                self.suppress_until = None
-                continue
-
             # Not suppressing — look for the earliest open marker in the buf.
             earliest = -1
             earliest_close: str | None = None
             earliest_open_len = 0
-            earliest_mode = "elide"
-            for o, c, mode in self.SUPPRESS_PAIRS:
+            for o, c in self.SUPPRESS_PAIRS:
                 i = self.buf.find(o)
                 if i >= 0 and (earliest < 0 or i < earliest):
                     earliest = i
                     earliest_close = c
                     earliest_open_len = len(o)
-                    earliest_mode = mode
 
             if earliest >= 0:
                 # Emit text before the marker as normal lines.
@@ -749,14 +728,7 @@ class StreamMarkdown:
                     for line in parts[:-1]:
                         self._emit_line(line, "\n")
                     if parts[-1]:
-                        # Force newline so dim content starts on its own line.
-                        self._emit_line(parts[-1], "\n" if earliest_mode == "dim" else "")
-                if earliest_mode == "dim":
-                    if self.mid_line:
-                        self.emit("\n")
-                        self.mid_line = False
-                    self.in_dim = True
-                    self.dim_opened = False
+                        self._emit_line(parts[-1], "")
                 continue
 
             # No open marker; emit completed lines but hold a small tail to
@@ -782,6 +754,8 @@ class StreamMarkdown:
                 # split it from the space that makes it a bullet, and the rest
                 # of the line arrives as a continuation where the rule no
                 # longer applies — the marker is lost and '-' is printed raw.
+                return
+            if not self.mid_line and _MD_HEADING_LINE_RX.match(self.buf):
                 return
             keep = self._max_open - 1
             if len(self.buf) > keep:
@@ -1248,7 +1222,10 @@ def input_prompt(label: str, default: str | None = None) -> str:
     clean_default = single_line(default) if default else ""
     suffix = f" [{clean_default}]" if clean_default else ""
     prompt = color("  › ", GLOW + BOLD) + color(f"{clean_label}{suffix}: ", SURFACE)
-    return input(prompt)
+    from .typeahead import keyboard_for_prompt  # it imports this module
+
+    with keyboard_for_prompt():
+        return input(prompt)
 
 
 def prompt_prefix() -> str:
@@ -1285,7 +1262,7 @@ def assistant(msg: str) -> None:
 
 
 def thinking(msg: str) -> None:
-    """Print <think>…</think> content as faint italic indented text — no box."""
+    """Print a model's reasoning as faint italic indented text — no box."""
     prefix = "  · "
     lines = _wrap_visible(sanitize(msg), max(1, width() - _vlen(prefix)))
     for i, line in enumerate(lines or [""]):

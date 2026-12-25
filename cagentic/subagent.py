@@ -21,10 +21,12 @@ Three things it deliberately does NOT do any more:
 
 from __future__ import annotations
 
+import copy
 import logging
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from .permissions import auto_deny_resolver
+from . import hang_up
+from .permissions import auto_deny_resolver, session_rules
 from .state import AppState
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -65,8 +67,8 @@ def subagent_is_read_only(tool_groups) -> bool:
     return set(tool_groups).issubset(parallel_safe_groups())
 
 
-def _client_for(parent: "QueryEngine", model_spec: str | None):
-    """The client this sub-agent should use — usually the parent's.
+def own_client(parent: "QueryEngine") -> Any:
+    """The parent's client, for something that is asked beside it.
 
     Its own only when sharing would actually hurt: the cloud clients keep a
     single `requests.Session`, which is not thread-safe, and sub-agents already
@@ -77,21 +79,69 @@ def _client_for(parent: "QueryEngine", model_spec: str | None):
     QueryEngine a particular client — a test, an embedder, a gateway actor —
     means it, and quietly substituting one built from config would ignore that.
     """
-    needs_own = getattr(parent.client, "_session", None) is not None
-    if not needs_own and not model_spec:
-        return parent.client
+    if getattr(parent.client, "_session", None) is None:
+        return _stoppable(parent.client)
 
     from .providers import build_client, parse_model
 
-    spec = model_spec or getattr(parent.state, "active_model_spec", None) or parent.model
+    spec = str(getattr(parent.state, "active_model_spec", None) or parent.model)
     try:
-        provider, _name = parse_model(str(spec))
-        return build_client(parent.config or {}, provider)
+        return _stoppable(build_client(parent.config or {}, parse_model(spec)[0]))
     except Exception:
         # A missing key or an unknown provider is not worth failing the call
         # over — the parent's client already works, shared session and all.
         logger.debug("sub-agent could not build its own client for %r", spec, exc_info=True)
         return parent.client
+
+
+def _stoppable(client: Any) -> Any:
+    """*client* with a `chat` that ends when the call it is on is hung up. Ollama's doesn't, so
+    there its streamed counterpart stands in."""
+    from .ollama_client import OllamaClient, OllamaError
+
+    def chat(model, messages, tools=None, options=None, think=None) -> dict:
+        for kind, data in stream(model, messages, tools, options, think):
+            if kind == "done" and not data.get("truncated"):
+                return data["message"]
+        raise OllamaError("Ollama closed the connection before it had answered.")
+
+    if getattr(client, "_session", None) is not None:
+        hang_up.listen(client._session)
+    elif isinstance(client, OllamaClient):
+        stream = client.chat_stream_assembled
+        client = copy.copy(client)
+        setattr(client, "chat", chat)
+    return client
+
+
+def _model_for(parent: "QueryEngine", wanted: str | None) -> tuple[Any, str, str, str]:
+    """A helper's client, its model's name and spec, and why that isn't the *wanted* one.
+
+    It is the model that asks for another, often one it has made up, and nobody is asked about
+    it. So it only gets one that makes no difference to the person: nobody reads the chat who
+    doesn't read it already, and nothing is loaded, which could push out the model in use.
+    """
+    from .local_models import in_memory
+    from .providers import build_client, parse_model, sent_to
+
+    own = str(getattr(parent.state, "active_model_spec", None) or parent.model)
+    provider, name = parse_model(str(wanted or "").strip())
+    if name == wanted:  # it says nothing about the provider, so this chat's is meant
+        provider = parse_model(own)[0]
+    if not name or (provider, name) == parse_model(own):
+        return own_client(parent), parent.model, own, ""
+    spec = f"{provider}:{name}"
+    if sent_to(spec) not in ("", sent_to(own)):
+        why = "this chat isn't sent to anybody else"
+    else:
+        try:
+            client = _stoppable(build_client(parent.config or {}, provider))
+            if in_memory(client, name):
+                return client, name, spec, ""
+            why = "it isn't in memory"
+        except Exception as exc:
+            why = str(exc).splitlines()[0]
+    return own_client(parent), parent.model, own, f"{wanted} wasn't used: {why}. This is {own}."
 
 
 def fork_subagent(
@@ -103,6 +153,7 @@ def fork_subagent(
     role: str | None = None,
     tool_groups: set[str] | None = None,
     on_event: "Callable[[str, dict], None] | None" = None,
+    stop_asked: "Callable[[], bool] | None" = None,
 ) -> str:
     """Run a sub-agent and return its final answer.
 
@@ -113,9 +164,13 @@ def fork_subagent(
     `tool_groups` narrows what the child is offered; None inherits the parent's.
     `on_event` is called with (kind, data) for each of the child's events, so a
     caller can render what it is doing instead of waiting on a silent string.
+    `stop_asked` says when the caller's own turn was stopped. Only for one that is waited for: a
+    child in the background is meant to outlive the turn that started it.
     """
     from .engine import QueryEngine  # local import — avoids circular at module load
+    from .providers import takes_tools
 
+    client, name, spec, instead = _model_for(parent, model)
     sub_state = AppState(
         workspace=parent.state.workspace,
         home=parent.state.home,
@@ -124,7 +179,14 @@ def fork_subagent(
         workspace_boundary=parent.state.workspace_boundary,
         yolo=parent.state.yolo,
         insecure_ssl=parent.state.insecure_ssl,
-        tools_enabled=parent.state.tools_enabled,
+        # Without its spec the child took every model for one of Ollama's, and shortened what it
+        # had read to fit a window that wasn't its own.
+        active_model_spec=spec,
+        tools_enabled=(
+            parent.state.tools_enabled
+            if name == parent.model
+            else takes_tools(spec, parent.config or {})
+        ),
         # Every restriction the parent is under has to come across too. This
         # used to copy `yolo` and nothing else, so the one permissive flag
         # propagated while `dry_run`, the deny rules, plan mode and the enabled
@@ -136,11 +198,20 @@ def fork_subagent(
         plan_mode=parent.state.plan_mode,
         approval_mode=parent.state.approval_mode,
         ask_all=parent.state.ask_all,
-        permission_rules=dict(parent.state.permission_rules),
+        permission_rules={
+            **parent.state.permission_rules,
+            # The narrow ones the person approved at a prompt ("git status …")
+            # hold for a helper too: it has nobody to ask, so without them it is
+            # refused what was already allowed.
+            "allow": [
+                *(parent.state.permission_rules.get("allow") or []),
+                *session_rules(parent.state),
+            ],
+        },
         tool_groups=(
             set(tool_groups)
             if tool_groups
-            else (set(parent.state.tool_groups) if parent.state.tool_groups else None)
+            else (None if parent.state.tool_groups is None else set(parent.state.tool_groups))
         ),
         tool_allowlist=parent.state.tool_allowlist,
         # Fresh permission cache — a black-box sub-agent must not inherit or
@@ -150,9 +221,9 @@ def fork_subagent(
         permissions={},
     )
     sub = QueryEngine(
-        client=_client_for(parent, model),
+        client=client,
         state=sub_state,
-        model=model or parent.model,
+        model=name,
         temperature=parent.temperature,
         config=parent.config,
         # Non-interactive: a sub-agent runs headless, so it must never block on
@@ -164,28 +235,39 @@ def fork_subagent(
     )
     # A helper's transcript is mostly what it read, not what the user said.
     sub.learning = False
+    sub.stop_asked = stop_asked
 
-    if role and sub.messages and sub.messages[0].get("role") == "system":
-        sub.messages[0]["content"] = sub.messages[0]["content"] + "\n\n=== ROLE ===\n" + role
+    if role:
+        # Not onto the message itself: the prompt is written again when the helper changes
+        # folder or its model turns out to have no tools, and the role was gone from then on.
+        sub.system_suffix = "=== ROLE ===\n" + role
+        sub.refresh_system_prompt()
 
+    # Several helpers at once run on threads of their own, where Stop didn't reach them: the turn
+    # went on until the last of them had finished everything it had to do.
+    call = hang_up.current() or hang_up.turns.get(parent)
+    if call is not None:
+        hang_up.turns[sub] = call
     final = ""
     try:
-        for ev in sub.submit_message(prompt):
-            if on_event is not None:
-                try:
-                    on_event(ev.kind, ev.data)
-                except Exception:
-                    # Reporting progress must never be what kills the child.
-                    logger.debug("sub-agent '%s' on_event raised", title, exc_info=True)
-            if ev.kind in ("assistant", "done"):
-                text = ev.data.get("text") or ""
-                if text:
-                    final = text
-            elif ev.kind == "error":
-                return f"sub-agent error: {ev.data.get('text', '')}"
+        with hang_up.on(call):
+            for ev in sub.submit_message(prompt):
+                if on_event is not None:
+                    try:
+                        on_event(ev.kind, ev.data)
+                    except Exception:
+                        # Reporting progress must never be what kills the child.
+                        logger.debug("sub-agent '%s' on_event raised", title, exc_info=True)
+                if ev.kind in ("assistant", "done"):
+                    text = ev.data.get("text") or ""
+                    if text:
+                        final = text
+                elif ev.kind == "error":
+                    return f"sub-agent error: {ev.data.get('text', '')}"
     except Exception as e:
         # A raised provider/engine exception must not crash the parent turn —
         # the caller only handles a returned string.
         logger.warning("sub-agent '%s' crashed", title, exc_info=True)
         return f"sub-agent error: {type(e).__name__}: {e}"
-    return final or "(sub-agent returned no answer)"
+    answer = final or "(sub-agent returned no answer)"
+    return f"({instead})\n\n{answer}" if instead else answer

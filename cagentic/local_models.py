@@ -1,0 +1,623 @@
+"""One set of models on this computer, whichever engine runs each of them.
+
+Cagentic has two local engines: Ollama, and Magnitude for models bigger than the graphics card.
+At first that was two of everything on the page: a tab, a list, a download bar, a set of buttons
+and a group in the model menu. Mete (Dec 2026) wanted it to be one thing, and which program does
+the arithmetic isn't something a person picking a model should have to know.
+
+So this file gives Magnitude the surface Ollama's side already has, and the gateway puts the two
+together behind one set of routes:
+
+  * `Downloads` is a `model_hub.PullManager`: one downloader, asking the other engine.
+  * `Memory` looks like `model_memory.ModelMemory`.
+  * `engine_for` and `big_picks` decide which model goes where.
+
+A model is told apart by its spec alone: `magnitude:<id>` is Magnitude's, anything else Ollama's.
+
+The trades made here:
+
+  * **Ollama is the default and Magnitude the exception.** It gets a model only when the model is a
+    mixture of experts that doesn't fit the graphics card. While Magnitude isn't installed it gets
+    only those Ollama can't run at all, so nobody is asked to install a second program for
+    something that already worked.
+  * **Installing it is part of the first download that needs it**, after a yes on the page
+    (`Gateway.start_pull`), rather than a screen of its own.
+  * **Its refusal isn't the end.** Whether a model fits is Magnitude's call and it only makes it
+    when asked to download. If it says no and Ollama could run the model slowly, Ollama gets it.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from collections.abc import Callable, Iterable
+from typing import Any
+
+from . import hardware, magnitude, model_hub, ollama_support, pull_progress, pull_records
+from .magnitude_client import PREFIX, MagnitudeClient
+from .model_memory import blank_row, seconds_left
+from .ollama_client import OllamaClient, model_key
+
+_log = logging.getLogger(__name__)
+
+_GB = hardware.GB
+ERROR_TTL = 60.0
+
+
+def is_big(spec: str) -> bool:
+    """Whether *spec* is one of Magnitude's models."""
+    return (spec or "").strip().startswith(PREFIX)
+
+
+def bare(spec: str) -> str:
+    return (spec or "").strip().removeprefix(PREFIX)
+
+
+def hub_parts(model: str) -> tuple[str, str]:
+    """`(owner/repo, path of the file)` of Magnitude's id for a Hugging Face model."""
+    match = re.fullmatch(r"hf:([^/]+/[^/]+)/(.+)", bare(model))
+    return (match[1], match[2]) if match else ("", "")
+
+
+# ------------------------------------------------------------- which engine ----
+
+
+def engine_for(
+    architecture: str, name: str, size: int, hw: hardware.Hardware, *, installed: bool, **about: Any
+) -> str:
+    """ "magnitude" or "ollama" for one Hugging Face file; *about* is for `hardware.verdict`."""
+    model = {"name": name, "architecture": architecture, **about}
+    if not magnitude.suits(architecture, name) or hardware.in_graphics_memory(hw, size, **model):
+        return "ollama"
+    fit = hardware.fit(hw, size, **model)
+    return "magnitude" if fit == "no" or installed and fit != "unknown" else "ollama"
+
+
+# Of the formats that some version of Ollama can't open, those that Magnitude can (0.3.51 names
+# them). The usual ones, which every engine reads, are "".
+_READS = frozenset({"", "TQ1_0", "TQ2_0", "NVFP4", "FP8"})
+
+
+def route_quants(
+    info: dict,
+    architecture: str,
+    hw: hardware.Hardware,
+    have: set[str],
+    refused: set[str],
+    **about: Any,
+) -> dict:
+    """`model_hub.hf_files` output where the files Magnitude should run carry its spec.
+
+    A file that is already here keeps the engine it is in (*have* holds the installed specs), and
+    one Magnitude has *refused* goes back to Ollama. Returns a copy, as the listing is cached.
+    """
+    installed = magnitude.executable() is not None
+    known = {name.lower() for name in have}
+    quants, swapped = [], {}
+    for q in info["quants"]:
+        spec = f"{PREFIX}hf:{info['repo']}/{sorted(q['files'])[0]}" if q.get("files") else ""
+        mine = q["model"].lower() in known
+        if spec and (
+            spec.lower() in known
+            or not mine
+            and spec not in refused
+            and q.get("downloadable", True)
+            # Magnitude looks for the other parts by the first one's name.
+            and not q.get("shared")
+            and ollama_support.format_of(q["model"]) in _READS
+            and engine_for(architecture, info["repo"], q["size"], hw, installed=installed, **about)
+            == "magnitude"
+        ):
+            swapped[q["model"]] = spec
+            q = {**q, "model": spec}
+        quants.append(q)
+    recommended = info.get("recommended") or ""
+    return {**info, "quants": quants, "recommended": swapped.get(recommended, recommended)}
+
+
+# Shown until Magnitude has measured this computer and has something of its own to suggest. Its own
+# catalog names all of them, and the sizes are Hugging Face's (Dec 2026). The most capable first.
+_BIG: tuple[dict[str, Any], ...] = (
+    {
+        "id": "hf:unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/"
+        "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+        "name": "Mistral 5 Nano 95B",
+        "size": 53_382_844_864,
+        "desc": "Mistral's 95B model. Only 7B of it works at a time.",
+    },
+    {
+        "id": "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/"
+        "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
+        "name": "Nemotron 3.5 Bolt 74B",
+        "size": 22_018_326_528,
+        "desc": "NVIDIA's 74B model, trained to be packed this small. Only 9B of it works at a time.",
+    },
+    {
+        "id": "hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        "name": "Qwen4 35B A3B",
+        "size": 35_184_587_040,
+        "desc": "Quick for its size, because only 3B of it works at a time.",
+    },
+)
+
+
+def big_picks(
+    hw: hardware.Hardware,
+    limit: int = 2,
+    context: int = hardware.DEFAULT_CONTEXT,
+    known: Iterable[str] = (),
+) -> list[dict]:
+    """Models larger than the graphics card that run well here all the same, beside Ollama's picks.
+
+    *known* are names of models that are here or suggested already.
+    """
+    seen = {model_hub.identity(name) for name in known}
+    picks: list[dict] = []
+    for rows in (magnitude.engine.picks(), _BIG):
+        for m in rows:
+            # Magnitude suggests nothing but mixtures of experts, whatever they are called.
+            model: dict[str, Any] = {"name": m["name"], "architecture": "moe", "context": context}
+            verdict = hardware.verdict(hw, m["size"], **model)
+            # What fits the card is left out, as Ollama's own picks cover that, and so is what only
+            # runs off the SSD: Magnitude's one idea for a 64 GB computer was a 240 GB download.
+            if verdict["fit"] != "good" or hardware.in_graphics_memory(hw, m["size"], **model):
+                continue
+            names = {model_hub.identity(m["name"]), model_hub.identity(PREFIX + m["id"])}
+            if names & seen:
+                continue
+            seen |= names
+            picks.append(
+                {
+                    "model": PREFIX + m["id"],
+                    "title": m["name"],
+                    "family": "",
+                    "role": "big",
+                    "why": hardware.patience(hw),
+                    "desc": m["desc"],
+                    "caps": ["tools"] if m.get("tools", True) else [],
+                    "size": m["size"],
+                    "speed": m.get("speed"),
+                    **verdict,
+                }
+            )
+        if picks:
+            break
+    return picks[:limit]
+
+
+# --------------------------------------------------------------- the list ----
+
+
+def _params(row: dict, repo: str) -> str:
+    if row["params"]:
+        return f"{row['params'] / 1e9:.3g}B"
+    # Magnitude only counts for the models in its own catalog. The rest say it in their name.
+    named = re.search(r"(?:^|[-_])(\d+(?:\.\d+)?B)(?=[-_]|$)", repo.rpartition("/")[2], re.I)
+    return named[1].upper() if named else ""
+
+
+def facts(row: dict) -> dict:
+    """What a list shows about one of Magnitude's models, in the shape of Ollama's rows."""
+    repo, path = hub_parts(row["id"])
+    quant = (model_hub.quant_of(path) if path else "") or row["quant"]
+    return {
+        "name": PREFIX + row["id"],
+        "title": f"{repo}:{quant}" if repo and quant else repo or row["name"],
+        "size": row["size"],
+        "params": _params(row, repo),
+        "quant": quant,
+        "remote": False,
+        "source": "huggingface" if repo else "found",
+        "found_in": row.get("found_in") or "",
+        "external": bool(row.get("external")),
+    }
+
+
+def installed(ollama_names: set[str]) -> list[dict]:
+    """Magnitude's models. Never starts it: what it had when it last ran stands in.
+
+    Magnitude also lists the models in Ollama's folder, which it can run in place. Those are
+    left out while Ollama lists them itself, or each would be there twice.
+    """
+    try:
+        rows = magnitude.engine.rows()
+    except magnitude.MagnitudeError:
+        rows = []
+    rows = [m for m in rows if m["state"] in magnitude.HAVE] or magnitude.engine.known_models()
+    return [
+        {
+            **facts(m),
+            "modified": "",
+            "family": "",
+            "format": "gguf",
+            "unsupported": _cannot_run(m),
+        }
+        for m in rows
+        if m.get("found_in") != "Ollama" or m["name"] not in ollama_names
+    ]
+
+
+def _cannot_run(row: dict) -> str:
+    """Why Magnitude can't run a model that is here; "" when it can, or may."""
+    if row.get("fit") == "no":
+        return "It needs more memory than this computer has."
+    if row.get("fit") == "unsupported":
+        return "Magnitude can't run this kind of model yet."
+    return ""
+
+
+# --------------------------------------------------------------- downloads ----
+
+
+class _Shelf:
+    """What `PullManager` asks about installed models, answered by Magnitude."""
+
+    @staticmethod
+    def list_models_detailed() -> list[dict]:
+        rows = [m for m in magnitude.engine.rows() if m["state"] in magnitude.HAVE]
+        return [{"name": PREFIX + m["id"]} for m in rows or magnitude.engine.known_models()]
+
+    @staticmethod
+    def delete_model(name: str) -> None:
+        magnitude.engine.delete(bare(name))
+
+
+class _Arriving:
+    """The files of one download, with the surface of `pull_cleanup.Unfinished`."""
+
+    def __init__(self, spec: str) -> None:
+        self._model = bare(spec)
+        self.seen: dict[str, int] = {}
+        self.touched = self.removed = False
+        magnitude.engine.note(self._model)
+
+    def saw(self, *files: str) -> None:
+        self.touched = True
+
+    def settle(self) -> None:
+        """Magnitude ends a download at once, so there is nothing to wait for."""
+
+    def room(self, _files: Any) -> None:
+        """Magnitude looks for itself whether the drive has room, before it begins."""
+
+    def remove(self, _used: Any) -> bool:
+        gone = magnitude.engine.discard(self._model)
+        self.removed = self.removed or (gone and self.touched)
+        return gone
+
+    def finished(self) -> None:
+        magnitude.engine.finished(self._model)
+
+
+class Downloads(model_hub.PullManager):
+    """Magnitude's downloads, by the same rules as Ollama's: the rows, their words, what is waited
+    out, what is tried again, and that a stopped one leaves nothing.
+
+    Its own until Dec 2026, this gave up after four short breaks of the line in a whole night, and
+    showed an error of Magnitude's as it came. Here is only what differs: Magnitude is asked how
+    far it is, and the first download may have to install it.
+
+    *fallback* gets `(model, label)` when Magnitude won't take a model, and answers whether Ollama
+    took it instead.
+    """
+
+    ENGINE = "Magnitude"
+    LOOK_EVERY = 30.0  # each look is a process, see `magnitude.Engine.look`
+    ASK_EVERY = 0.5  # seconds between two questions how far a download is
+    MISSING = 6.0  # seconds after which one that isn't listed is really gone
+    # Magnitude tries a new model out right after its download, and the computer itself before the
+    # first one: a minute to five. A message sent meanwhile waits for that without a word.
+    SETTLING = 900.0
+
+    def __init__(
+        self,
+        on_change: Callable[[], None] | None = None,
+        fallback: Callable[[str, str], bool] | None = None,
+        *,
+        on_ready: Callable[[str], None] | None = None,
+        closes: str = "",
+    ) -> None:
+        super().__init__(
+            _Shelf,
+            on_change,
+            on_ready=on_ready,
+            load_check=self._settles,
+            track=_Arriving,
+            records=pull_records.Records(closes, table="magnitude_downloads"),
+        )
+        self._fallback = fallback
+        self.refused: set[str] = set()
+
+    def _name(self, model: str) -> str:
+        name = bare(model)
+        if magnitude.valid_model(name):
+            return PREFIX + name
+        return PREFIX + _hub_file(name)
+
+    def _start(self, run: model_hub._Run, label: str) -> dict:
+        run.whole = True  # Magnitude adds up all the files before it begins
+        return super()._start(run, label or facts(_blank(bare(run.model)))["title"])
+
+    def _pull(self, run: model_hub._Run, client: Any, silence: threading.Timer) -> str:
+        """One request to Magnitude, followed to its end. It goes on where the last one stopped."""
+        engine, model = magnitude.engine, bare(run.model)
+        self._set_up(run)
+        if run.had is None:
+            run.had = self._was_installed(client, run.model)
+            if run.had:
+                return "here"
+        if run.cancel.is_set():
+            return "cancelled"
+        run.at, run.meter = model_hub.LOOKING, pull_progress.Meter(_as_of)
+        run.meter.count(0)
+        try:
+            engine.act("pull", model)
+        except magnitude.MagnitudeRefused:
+            self.refused.add(run.model)
+            raise
+        began = {model: run.here}  # what the first look finds beyond this has just come
+        seen = time.monotonic()
+        while not run.cancel.wait(self.ASK_EVERY):
+            try:
+                row, trouble = engine.follow(model), None
+            except magnitude.MagnitudeError as exc:
+                row, trouble = None, exc
+            if row is None or row["state"] == "available":
+                if not magnitude.alive(magnitude.base_url()):
+                    raise magnitude.MagnitudeError("Magnitude closed or restarted.")
+                # One slow answer isn't the end of a download, nor is a list that is behind.
+                if time.monotonic() - seen < self.MISSING:
+                    continue
+                if trouble is not None:
+                    raise trouble
+                raise magnitude.MagnitudeError(
+                    "The download was stopped in Magnitude.", model_hub.STAYS
+                )
+            seen = time.monotonic()
+            if row["state"] != "downloading":
+                if row["problem"] is not None:
+                    raise magnitude.MagnitudeError(*row["problem"])
+                self._update(run, **run.all_here())
+                return "done"
+            if row["stage"] in ("verifying", "publishing"):  # some of these come with "0 of 0"
+                self._update(run, **run.all_here())
+                self._busy(run, "Downloaded. Checking the files…")
+            elif row["stage"] == "downloading" and row["total"]:
+                tracked = self._tracked.get(run.key)
+                if tracked is not None:
+                    tracked.saw(model)
+                began[model] = min(began[model], row["completed"])  # a damaged file starts over
+                if run.count(model, row["completed"], row["total"], began) and run.problem:
+                    run.problem, run.failures = None, 0  # it goes on
+                    self._update(run, detail="")
+                self._moving(run)
+        return "cancelled"
+
+    def _set_up(self, run: model_hub._Run) -> None:
+        engine = magnitude.engine
+        if magnitude.executable() is None:
+            self._busy(run, "Setting up Magnitude, once. This takes a few minutes…")
+            engine.install()
+        elif not magnitude.alive(magnitude.base_url()):
+            self._busy(run, "Starting Magnitude…")
+            if not engine.ensure():
+                raise magnitude.MagnitudeError("Magnitude, which runs this model, didn't start.")
+
+    def _settles(self, spec: str, cancel: threading.Event) -> str | None:
+        """Wait until Magnitude is through with a new model; why it can't run, or None."""
+        end = time.monotonic() + self.SETTLING
+        while time.monotonic() < end and not cancel.wait(self.ASK_EVERY):
+            row = magnitude.engine.follow(bare(spec))
+            if row is None or not row["tuning"] and row["fit"] != "checking":
+                return _cannot_run(row or {}) or None
+        return None
+
+    def _end(
+        self, run: model_hub._Run, state: str, problem: model_hub.PullProblem | None, detail: str
+    ) -> None:
+        if state != "error" or not self._hand_to_ollama(run):
+            super()._end(run, state, problem, detail)
+
+    def recall(self) -> None:
+        super().recall()
+        noted = magnitude.engine.unfinished()
+        with self._lock:
+            for entry in self._pulls.values():
+                if entry["interrupted"] and bare(entry["model"]) in noted:
+                    entry["error"] += " What had arrived is being removed."
+
+    def clear_interrupted(self) -> int:
+        gone = magnitude.engine.clean_up()
+        for model in gone:
+            self._cleared(model_hub.pull_key(PREFIX + model), True)
+        return len(gone)
+
+    def _hand_to_ollama(self, run: model_hub._Run) -> bool:
+        label = self._look_up(run).get("label")
+        if run.model not in self.refused or run.cancel.is_set() or self._fallback is None:
+            return False
+        try:
+            if not label or not self._fallback(run.model, label):
+                return False
+        except Exception:
+            _log.warning("handing %s to Ollama failed", run.model, exc_info=True)
+            return False
+        with self._files:
+            if self._owns(run):
+                self._forget(run)
+                self._records.end(run.key)
+        with self._lock:
+            if self._runs.get(run.key) is run:
+                self._drop(run.key)
+        return True
+
+
+def _as_of() -> float:
+    """The time of the last look at Magnitude. Between two of them nothing is known, so a speed
+    must not sink until the next one. When none comes any more, time goes on."""
+    now, looked = time.monotonic(), magnitude.engine.looked
+    return looked if now - looked < 10 else now
+
+
+def _hub_file(name: str) -> str:
+    """Magnitude's id for `owner/repo:size`, as somebody typed it. ValueError says what is wrong.
+
+    Magnitude takes such a name too, but lists the model under the id: looked for under the typed
+    name, a download was "stopped" while it went on, and couldn't be cancelled (Dec 2026).
+    """
+    typed = re.fullmatch(
+        r"([\w.-]+/[\w.-]+?)(?::([\w.-]+))?",
+        model_hub.clean_model_name(name).removeprefix("hf.co/"),
+    )
+    if not typed:
+        raise ValueError(
+            "That isn't a model name. Paste the address of the model's page on huggingface.co."
+        )
+    try:
+        info = model_hub.hf_files(typed[1])
+    except model_hub.HubError as exc:
+        raise ValueError(str(exc)) from exc
+    size = (typed[2] or info.get("recommended", "").rpartition(":")[2]).lower()
+    for q in info["quants"]:
+        if size in (q["quant"].lower(), q["model"].rpartition(":")[2].lower()) and q["files"]:
+            return f"hf:{info['repo']}/{sorted(q['files'])[0]}"
+    raise ValueError("That size isn't in this repository. Pick one from the list.")
+
+
+def _blank(model: str) -> dict:
+    return {"id": model, "name": model, "quant": "", "size": 0, "params": 0}
+
+
+# ------------------------------------------------------------------ memory ----
+
+
+class Memory:
+    """Loading and freeing Magnitude's models, as `model_memory.ModelMemory` does Ollama's.
+
+    *make_room* runs before a load: each engine sizes a model against the memory that is free,
+    and neither can ask the other to move over.
+    """
+
+    # A list asked for just before the load began still says "installed", or why the last one failed.
+    SETTLE = 3.0
+
+    def __init__(self, make_room: Callable[[], None] | None = None) -> None:
+        self._make_room = make_room
+        self._lock = threading.Lock()
+        self._ops: dict[str, dict] = {}
+
+    def load(self, spec: str) -> None:
+        model = bare(spec)
+        with self._lock:
+            op = self._ops.get(model)
+            if op and op["state"] == "loading":
+                return
+            op = {"state": "loading", "error": "", "code": "", "since": time.monotonic()}
+            self._ops[model] = op
+        threading.Thread(
+            target=self._load, args=(model, op), name="cagentic-model-load", daemon=True
+        ).start()
+
+    def _load(self, model: str, op: dict) -> None:
+        error, code = "", "other"
+        try:
+            if self._make_room is not None:
+                self._make_room()
+            if not magnitude.engine.ensure():
+                error = "Magnitude, which runs this model, didn't start. Try again in a minute."
+            elif op["state"] == "loading":
+                magnitude.engine.act("load", model)
+        except magnitude.MagnitudeError as exc:
+            error, code = str(exc), exc.code
+        except Exception:
+            _log.exception("loading a model failed")
+            error = "The model could not be loaded."
+        with self._lock:
+            if self._ops.get(model) is not op:
+                return
+            if error:
+                op.update(state="error", error=error, code=code, since=time.monotonic())
+            else:
+                # From here Magnitude's own list says how far it is, and why if it fails.
+                op.update(state="watched", since=time.monotonic())
+
+    def unload(self, spec: str) -> None:
+        model = bare(spec)
+        with self._lock:
+            op = self._ops.pop(model, None)
+            if op:
+                op["state"] = "cancelled"  # seen by a load that is still starting the engine
+        if magnitude.alive(magnitude.base_url()):
+            magnitude.engine.act("stop", model)
+
+    def unload_all(self) -> None:
+        for row in self.rows():
+            if row["state"] in ("loaded", "loading"):
+                self.unload(row["name"])
+
+    def rows(self) -> list[dict]:
+        """Every model in memory or on its way in or out. Never raises."""
+        try:
+            listed = magnitude.engine.rows()
+        except magnitude.MagnitudeError:
+            listed = []
+        rows: dict[str, dict] = {}
+        now = time.monotonic()
+        with self._lock:
+            for m in listed:
+                op = self._ops.get(m["id"])
+                if m["state"] in ("loading", "loaded", "unloading"):
+                    held = m["gpu"] + m["ram"]
+                    size = (m["memory"] or held) if m["state"] == "loaded" else 0
+                    share = m["ram"] / held if held else 0
+                    rows[m["id"]] = {
+                        **_row(m["id"], m["state"]),
+                        "size": size,
+                        "vram": round(size * (1 - share)),
+                        "cpu_percent": round(share * 100),
+                        "context": m["context"],
+                    }
+                    if m["state"] == "loaded" and op and op["state"] == "watched":
+                        del self._ops[m["id"]]
+                elif op and op["state"] == "watched" and now - op["since"] > self.SETTLE:
+                    if m["error"]:
+                        op.update(state="error", error=m["error"], code="other", since=now)
+                    else:
+                        del self._ops[m["id"]]
+            for model, op in list(self._ops.items()):
+                if op["state"] == "error" and now - op["since"] > ERROR_TTL:
+                    del self._ops[model]
+                elif model not in rows:
+                    state = "error" if op["state"] == "error" else "loading"
+                    rows[model] = _row(model, state, op["error"], op["code"])
+        return list(rows.values())
+
+
+def in_memory(client: Any, model: str) -> bool:
+    """Can *model* answer now, without being loaded first? A cloud model always can."""
+    if isinstance(client, MagnitudeClient):
+        try:
+            rows = magnitude.engine.rows()
+        except magnitude.MagnitudeError:
+            return False
+        return any(m["id"] == model and m["state"] == "loaded" for m in rows)
+    if not isinstance(client, OllamaClient) or re.search(r"[:-]cloud$", model):
+        return True
+    for m in client.loaded_models():
+        if model_key(str(m.get("name") or "")) == model_key(model):
+            # One that is overdue is being freed; one with other options would load again.
+            staying = (seconds_left(m.get("expires_at")) or 0) > 1
+            return staying and not client.loads_again(m)
+    return False
+
+
+def for_one_request(client: Any) -> Any:
+    """*client* for a request that isn't part of a reply (a chat's name, a summary): with "Unload
+    right away" its model goes as soon as that is answered."""
+    return client.for_one_request() if isinstance(client, OllamaClient) else client
+
+
+def _row(model: str, state: str, error: str = "", code: str = "") -> dict:
+    return {**blank_row(PREFIX + model), "state": state, "error": error, "code": code}

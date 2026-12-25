@@ -72,15 +72,16 @@ def test_user_facing_messages_hide_internal_upload_paths() -> None:
     assert "user-attachment-name" in _JS
     assert "displayText" in _JS
     assert "r._attachments=parsed.attachments" in _JS
-    assert "newRaw=mentions?newText" in _JS
+    assert "newRaw=withMentions(newText," in _JS
 
 
 def test_streams_require_a_terminal_event_and_keep_handler_failures_visible() -> None:
     assert "if(!ended) throw new Error('Response stream ended before completion.')" in _JS
     assert "onEvent(event);" in _JS
     assert "try{onEvent" not in _JS
-    assert "settleLiveBody(true)" in _JS
-    assert "return {hadError,errorText}" in _JS
+    # Only a step that starts over drops what it had shown; other warnings leave the reply alone.
+    assert "if(d.restart){ live.retrying=true;" in _JS
+    assert "return {hadError,errorText,refused}" in _JS
 
 
 def test_boot_gates_conversation_actions_and_restores_unsent_drafts() -> None:
@@ -131,8 +132,9 @@ def test_composer_accepts_the_next_draft_while_a_response_streams() -> None:
     composer = _JS[_JS.index("function syncComposerState") : _JS.index("function setBusy")]
     assert "input.disabled=!state.bootReady" in composer
     assert "input.disabled=state.busy" not in composer
-    assert "sendBtn.disabled=state.busy" in composer
-    assert "$('#attachBtn').disabled=state.busy" in composer
+    # A next message can be sent too, with files: it waits above the box (test_using_a_model.py).
+    assert "sendBtn.disabled=state.busy" not in composer
+    assert "$('#attachBtn').disabled=!state.bootReady" in composer
     assert "$('#micBtn').disabled=state.busy" in composer
 
 
@@ -140,20 +142,20 @@ def test_tool_activity_is_nested_inside_the_assistant_response() -> None:
     assistant = _JS[_JS.index("function addAssistant") : _JS.index("function wireReplyActions")]
     assert 'class="assistant-content"' in assistant
     assert 'class="tool-activity hidden"' in assistant
-    assert "addToolRow(typeof t==='string'?{name:t}:t,true,r)" in assistant
+    assert "ensureLiveAssistant().querySelector('.tool-activity')" in _JS
     assert "function syncToolActivity" in _JS
-    assert "const row=ensureLiveAssistant()" in _JS
     sync = _JS[_JS.index("function syncToolActivity") : _JS.index("function addToolRow")]
     assert ".open=pending" not in sync
     assert ".tool-activity" in _CSS
     assert ".tool-list" in _CSS
 
 
-def test_assistant_actions_follow_the_per_turn_usage_line() -> None:
+def test_the_line_about_a_reply_sits_with_its_actions() -> None:
+    """One quiet row under an answer (copy, regenerate, which model, how fast), not two."""
     done = _JS[_JS.index("} else if(k==='done')") : _JS.index("// Clipboard helper")]
-    assert "const actions=live.row&&live.row.querySelector('.msg-actions.reply')" in done
-    assert "if(actions) actions.before(row)" in done
-    assert ".msg-row.assistant .done-stats { padding-left: 0; }" in _CSS
+    assert "placeStats(live.row,stats)" in done
+    place = _JS[_JS.index("function placeStats") : _JS.index("function handle(ev)")]
+    assert "querySelector('.msg-actions.reply')" in place and "actions.append(stats)" in place
 
 
 def test_context_usage_is_a_meter_rather_than_a_transcript_note() -> None:
@@ -181,10 +183,16 @@ def test_the_context_meter_only_colours_when_it_matters() -> None:
 
 
 def test_touch_layouts_keep_controls_at_least_44_pixels() -> None:
-    coarse = _CSS[_CSS.rindex("@media (pointer: coarse)") :]
+    coarse = "".join(
+        part.split("\n}\n", 1)[0] for part in _CSS.split("@media (pointer: coarse) {")[1:]
+    )
     assert ".icon-btn" in coarse
     assert ".hud-win-close" in coarse
     assert "min-width: 44px; min-height: 44px" in coarse
+    assert "--row-h: 44px" in coarse  # chats, projects and their headings
+    # A narrow window is not a finger: the smallest one showed the fewest, tallest rows.
+    narrow = _CSS.split("@media (max-width: 900px) {")[1:]
+    assert not any("44px" in part.split("\n}\n", 1)[0] for part in narrow)
 
 
 def test_explicit_themes_control_native_widgets_and_danger_contrast() -> None:

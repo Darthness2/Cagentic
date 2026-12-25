@@ -20,6 +20,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import pytest
+import requests
 
 
 class TestRequestErrorMessages(unittest.TestCase):
@@ -243,7 +247,10 @@ class TestOllamaLoadFailure(unittest.TestCase):
         js = (
             Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets" / "app.js"
         ).read_text(encoding="utf-8")
-        self.assertIn("withReason('The response could not be completed.',outcome.errorText)", js)
+        # Saved with the reply and drawn when the chat is, notes and ending both: a failed reply is
+        # no longer drawn again with the reason beside it.
+        self.assertIn("addEnding(m.ending);", js)
+        self.assertIn("(m.notes||[]).forEach(n=>addNote(n.text,{once:true}));", js)
 
 
 GLIMMER_BODY = (
@@ -410,7 +417,9 @@ class TestModelCrashMidReply(unittest.TestCase):
 
         err = _http_error(500, '{"error":"something odd"}')
         self.assertNotIsInstance(err, ModelCrashError)
-        self.assertEqual(str(err), "chat HTTP 500: something odd")
+        self.assertIn("(something odd)", str(err))
+        self.assertNotIn("{", str(err))
+        self.assertNotIn("HTTP", str(err))
 
     def test_boom_is_not_out_of_memory(self) -> None:
         from cagentic.ollama_client import _explain_http_error
@@ -521,4 +530,288 @@ class TestModelCrashMidReply(unittest.TestCase):
                 raise _http_error(500, CUDA_CRASH_BODY, 8192)
 
         errors = [t for k, t in self._run(Client()) if k == "error"]
-        self.assertTrue(errors[0].startswith("the retry failed too: the model crashed"))
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("The model crashed on your graphics card"))
+
+
+# What each of these means to somebody who types it, or sets it as OLLAMA_HOST for `ollama serve`.
+ADDRESSES = [
+    ("", "http://localhost:11434"),
+    ("localhost", "http://localhost:11434"),
+    (' "http://localhost:11434/" ', "http://localhost:11434"),
+    ("0.0.0.0:11434", "http://127.0.0.1:11434"),
+    ("http://0.0.0.0:8080", "http://127.0.0.1:8080"),
+    (":11434", "http://localhost:11434"),
+    ("http://:8000", "http://localhost:8000"),
+    ("::", "http://[::1]:11434"),
+    ("::1", "http://[::1]:11434"),
+    ("[::]:11434", "http://[::1]:11434"),
+    ("fe80::1", "http://[fe80::1]:11434"),
+    ("192.168.1.20", "http://192.168.1.20:11434"),
+    ("http://192.168.1.20:8080/", "http://192.168.1.20:8080"),
+    ("http:/localhost:11434", "http://localhost:11434"),
+    ("http://", "http://localhost:11434"),
+    # Ollama serves no https of its own, so what does is a proxy, on https's own port.
+    ("https://ollama.example.com", "https://ollama.example.com"),
+    ("https://ollama.example.com:8443", "https://ollama.example.com:8443"),
+    ("https://example.com/ollama", "https://example.com/ollama"),
+    # Copied from a page about its API, or from another program's settings.
+    ("http://localhost:11434/api/tags", "http://localhost:11434"),
+    ("http://localhost:11434/v1/", "http://localhost:11434"),
+    ("https://example.com/ollama/api/", "https://example.com/ollama"),
+    ("HTTP://LocalHost:11434", "http://localhost:11434"),
+    ("http://me:secret@192.168.1.20", "http://me:secret@192.168.1.20:11434"),
+]
+
+
+@pytest.mark.parametrize(("typed", "address"), ADDRESSES)
+def test_an_address_means_what_the_person_meant(typed, address):
+    from cagentic.ollama_client import OllamaClient
+
+    assert OllamaClient(typed).host == address
+
+
+@pytest.mark.parametrize(
+    "typed", ["localhost:99999", "localhost:abc", "my computer", "tcp://localhost", "C:\\Ollama"]
+)
+def test_an_address_nobody_can_use_does_not_keep_the_app_from_starting(typed, monkeypatch):
+    # Saved by a version that checked too late, or set by hand: every client was refused, the
+    # app ended before its window opened, and nothing in it could repair the setting.
+    from cagentic.providers import build_client
+
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    assert build_client({"host": typed}).host == "http://localhost:11434"
+    monkeypatch.setenv("OLLAMA_HOST", typed)
+    assert build_client({}).host == "http://localhost:11434"
+
+
+class _Answer:
+    def __init__(self, status: int, body: str) -> None:
+        self.status_code, self.text = status, body
+
+    def json(self):
+        import json as _json
+
+        return _json.loads(self.text)
+
+
+class _Reply:
+    """A response the way requests hands one over: lines as bytes, and no charset."""
+
+    encoding = None
+
+    def __init__(self, lines=(), status=200, body="", breaks=None):
+        self.lines, self.status_code, self.text, self.breaks = lines, status, body, breaks
+        self.ok = status < 400
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return None
+
+    def close(self):
+        return None
+
+    def iter_lines(self, **_kwargs):
+        yield from self.lines
+        if self.breaks:
+            raise self.breaks
+
+    def json(self):
+        return json.loads(self.text)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "says"),
+    [
+        (200, "<html>Sign in</html>", "isn't Ollama"),
+        (200, "[]", "isn't Ollama"),
+        (200, '"hello"', "isn't Ollama"),
+        (404, "404 page not found", "isn't Ollama"),
+        (401, "", "isn't Ollama"),
+        (500, '{"error":"open manifests: permission denied"}', "manifests: permission denied"),
+        (502, "<html><h1>502 Bad Gateway</h1></html>", "isn't Ollama"),
+    ],
+)
+def test_an_answer_that_is_not_a_list_of_models(status, body, says, monkeypatch):
+    # Another program on Ollama's port, or a proxy's sign-in page. A list or a word instead of
+    # an object ended in an AttributeError nobody expected.
+    from cagentic.ollama_client import OllamaClient, OllamaError
+
+    monkeypatch.setattr("requests.get", lambda *_a, **_k: _Answer(status, body))
+    for ask in (OllamaClient().list_models, OllamaClient().list_models_detailed):
+        with pytest.raises(OllamaError) as caught:
+            ask()
+        text = str(caught.value)
+        assert says in text and "http://localhost:11434" in text
+        assert not any(raw in text for raw in ("<h", "{", "HTTP", "Error", "for url"))
+
+
+def test_no_models_and_nameless_ones_are_not_an_error(monkeypatch):
+    from cagentic.ollama_client import OllamaClient
+
+    for body, names in (
+        ('{"models":null}', []),
+        ('{"models":[]}', []),
+        ('{"models":[{"size":1},{"name":"qwen3:8b"},null]}', ["qwen3:8b"]),
+    ):
+        monkeypatch.setattr("requests.get", lambda *_a, body=body, **_k: _Answer(200, body))
+        assert OllamaClient().list_models() == names
+
+
+def test_an_ollama_that_is_slow_is_not_called_off(monkeypatch):
+    from cagentic.ollama_client import OllamaClient, OllamaError
+
+    def slow(*_a, **_k):
+        raise requests.ReadTimeout("read timed out")
+
+    monkeypatch.setattr("requests.get", slow)
+    with pytest.raises(OllamaError, match="taking too long to answer"):
+        OllamaClient().list_models()
+
+
+def test_a_delete_that_fails_is_not_told_as_a_failed_chat(monkeypatch):
+    from cagentic.ollama_client import OllamaClient, OllamaError
+
+    jammed = (
+        "remove C:\\\\Users\\\\me\\\\.ollama\\\\models\\\\blobs\\\\sha256-ab: The process cannot access "
+        "the file because it is being used by another process."
+    )
+    monkeypatch.setattr(
+        "requests.delete", lambda *_a, **_k: _Answer(500, '{"error":"' + jammed + '"}')
+    )
+    with pytest.raises(OllamaError) as caught:
+        OllamaClient().delete_model("qwen3:8b")
+    text = str(caught.value)
+    assert "qwen3:8b" in text and "still in use" in text
+    assert "HTTP" not in text and "sha256" not in text
+
+
+class TestWhatAFailedChatSays(unittest.TestCase):
+    """Every failure is one or two sentences and names its kind, so a screen can offer the way
+    out (`code`). It used to be the library's own words, or "nothing is listening" for a
+    connection that broke halfway through a reply."""
+
+    def _ollama(self, reply) -> Exception:
+        import requests
+
+        from cagentic.ollama_client import OllamaClient, OllamaError
+
+        client = OllamaClient("http://127.0.0.1:11434")
+        side = {"side_effect": reply} if isinstance(reply, Exception) else {"return_value": reply}
+        with mock.patch.object(requests, "post", **side):
+            with self.assertRaises(OllamaError) as caught:
+                list(client.chat_stream_assembled("m", [{"role": "user", "content": "hi"}]))
+        return caught.exception
+
+    def _cloud(self, reply, base_url="https://api.openai.com/v1") -> Exception:
+        from cagentic.openai_client import OpenAIClient, OpenAIError
+
+        client = OpenAIClient("key", base_url=base_url)
+        side = {"side_effect": reply} if isinstance(reply, Exception) else {"return_value": reply}
+        with mock.patch.object(client._session, "post", **side):
+            with self.assertRaises(OpenAIError) as caught:
+                list(client.chat_stream_assembled("gpt-4o", [{"role": "user", "content": "hi"}]))
+        return caught.exception
+
+    def test_a_crash_in_the_middle_of_a_reply_is_read_from_the_stream(self) -> None:
+        # The line comes as bytes, and was searched as text: "TypeError: a bytes-like object
+        # is required, not 'str'" is what the chat showed.
+        err = self._ollama(
+            _Reply(
+                [
+                    b'{"message":{"content":"Half an"}}',
+                    b'{"error":"llama runner process has terminated: exit status 2"}',
+                ]
+            )
+        )
+        self.assertEqual(err.code, "crashed")
+        self.assertNotIn("bytes-like", str(err))
+
+    def test_a_connection_that_breaks_mid_reply_is_not_ollama_being_off(self) -> None:
+        import requests
+
+        broken = requests.exceptions.ChunkedEncodingError("Connection broken")
+        err = self._ollama(_Reply([b'{"message":{"content":"Half an"}}'], breaks=broken))
+        self.assertIn("lost in the middle of the reply", str(err))
+        self.assertEqual(err.code, "other")
+
+    def test_each_failure_has_its_own_code(self) -> None:
+        import requests
+
+        memory = (
+            '{"error":"model requires more system memory (21.3 GiB) than is available (14.2 GiB)"}'
+        )
+        cases = [
+            (requests.ConnectionError("refused"), "not_running", "Start Ollama"),
+            (_Reply(status=404, body='{"error":"model \'m\' not found"}'), "not_installed", '"m"'),
+            (_Reply(status=500, body=memory), "no_memory", "needs 21.3 GB and 14.2 GB is free"),
+            (
+                _Reply(status=500, body='{"error":"CUDA error: out of memory"}'),
+                "no_memory",
+                "memory",
+            ),
+            (_Reply(status=500, body="error loading model: bad magic"), "cant_run", "newer Ollama"),
+        ]
+        for reply, code, says in cases:
+            err = self._ollama(reply)
+            self.assertEqual((err.code, err.retry), (code, False), str(err))
+            self.assertIn(says, str(err))
+
+    def test_a_cloud_refusal_is_a_sentence_not_an_http_library_error(self) -> None:
+        import requests
+
+        cases = [
+            (_Reply(status=401, body='{"error":{"message":"bad key"}}'), "refused the API key"),
+            (_Reply(status=429, body='{"error":{"message":"slow down"}}'), "Wait a minute"),
+            (_Reply(status=429, body='{"error":{"code":"insufficient_quota"}}'), "no credit left"),
+            (_Reply(status=404, body="{}"), "Pick another model"),
+            (requests.ConnectionError("dns"), "Check your internet connection"),
+        ]
+        for reply, says in cases:
+            err = self._cloud(reply)
+            self.assertIn(says, str(err))
+            self.assertNotIn("http", str(err).lower())
+
+    def test_an_error_line_in_a_cloud_stream_is_not_skipped(self) -> None:
+        # The reply just stopped, as if the model had finished.
+        err = self._cloud(
+            _Reply(
+                [
+                    b'data: {"choices":[{"delta":{"content":"Half an"}}]}',
+                    b'data: {"error":{"message":"overloaded","code":503}}',
+                ]
+            )
+        )
+        self.assertIn("overloaded", str(err))
+
+    def test_a_cloud_reply_reports_its_tokens_and_why_it_ended(self) -> None:
+        from cagentic.openai_client import OpenAIClient
+
+        client = OpenAIClient("key")
+        lines = [
+            b'data: {"choices":[{"delta":{"content":"Half an"}}]}',
+            b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+            b'data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2}}',
+            b"data: [DONE]",
+        ]
+        with mock.patch.object(client._session, "post", return_value=_Reply(lines)):
+            _kind, done = list(client.chat_stream_assembled("m", []))[-1]
+        self.assertEqual((done["prompt_eval_count"], done["eval_count"]), (9, 2))
+        self.assertEqual(done["stop_reason"], "length")
+
+    def test_two_calls_that_share_an_index_stay_two_calls(self) -> None:
+        from cagentic.openai_client import OpenAIClient
+
+        def call(cid: str, path: str) -> bytes:
+            fn = {"name": "read_file", "arguments": json.dumps({"path": path})}
+            piece = {"tool_calls": [{"index": 0, "id": cid, "function": fn}]}
+            return b"data: " + json.dumps({"choices": [{"delta": piece}]}).encode()
+
+        client = OpenAIClient("key")
+        lines = [call("1", "a.txt"), call("2", "b.txt"), b"data: [DONE]"]
+        with mock.patch.object(client._session, "post", return_value=_Reply(lines)):
+            _kind, done = list(client.chat_stream_assembled("m", []))[-1]
+        paths = [c["function"]["arguments"]["path"] for c in done["message"]["tool_calls"]]
+        self.assertEqual(paths, ["a.txt", "b.txt"])

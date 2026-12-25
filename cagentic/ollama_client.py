@@ -2,16 +2,65 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import ipaddress
 import json
 import logging
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 import requests
 
+from . import hang_up, loopback
+from .hang_up import Call
+from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, problem
+
 _log = logging.getLogger(__name__)
+loopback.install()
+
+# The memory options each model was last asked for with, by server and name. /api/ps tells only
+# the context length, and any of them being different makes Ollama load the model again.
+_LAST_ASKED: dict[tuple[str, str], dict[str, Any]] = {}
+# The stay of a load that only finds out whether a model can be loaded; see `load_check`.
+_PASSING = "1s"
+# What each model can do and the longest context it was made for, by server and name; see `facts`.
+_FACTS: dict[tuple[str, str], dict[str, Any]] = {}
+# Under "Unload right away" a model stays this long after each request, and `reply_over` frees
+# it. Long enough for a slow tool or a question to the person between two of them.
+BRIEF_STAY = "5m"
+_BRIEFLY_USED: set[tuple[str, str]] = set()  # (server, model) still to be freed that way
+
+
+def model_key(name: str) -> str:
+    """One key per model: `/api/ps` says `qwen3:latest` where a person says `qwen3`."""
+    name = (name or "").strip().lower().removeprefix("https://")
+    name = name.removeprefix("registry.ollama.ai/").removeprefix("library/")
+    return name.removesuffix(":latest")
+
+
+def models_asked_for() -> list[tuple[str, str]]:
+    """(server, model) of every model this run had Ollama load and hasn't freed since.
+
+    Quitting frees these and no others: whatever else is in memory, another program put there.
+    """
+    return list(_LAST_ASKED)
+
+
+def used_briefly(host: str) -> list[str]:
+    """The models used under "Unload right away" since this was last asked."""
+    used = [(where, model) for where, model in list(_BRIEFLY_USED) if where == host]
+    _BRIEFLY_USED.difference_update(used)
+    return [model for _, model in used]
+
+
+def known_facts(host: str, model: str) -> dict[str, Any]:
+    """`OllamaClient.facts` as far as they are known already, for a caller that can't wait."""
+    return _FACTS.get((host, model_key(model))) or {"can": None, "context": 0}
 
 
 def _is_apple_silicon() -> bool:
@@ -24,62 +73,48 @@ def _is_apple_silicon() -> bool:
 
 
 def _normalize_host(host: str) -> str:
-    """Make `host` into a valid Ollama base URL the client can connect to.
+    """The base URL to reach Ollama at, from what somebody typed, pasted or set OLLAMA_HOST to.
 
-    Accepts bare values like '0.0.0.0', 'localhost', 'localhost:11434',
-    'http://example' and rewrites them to include a scheme and (if missing)
-    Ollama's default port 11434. URLs that already include both — or a
-    custom path — keep their port/path.
+    A bare name or address gets a scheme and Ollama's port. An https one keeps https's own:
+    Ollama serves none itself, so what answers there is a proxy. A path stays too, because a
+    proxy may serve Ollama under one, except Ollama's own ("/api/tags", "/v1"), which stand for
+    the server they are on.
 
-    `0.0.0.0` (and the IPv6 equivalent `::`) mean "listen on every
-    interface" — they're valid for `ollama serve` to BIND to, but they are
-    NOT a routable destination for a client to CONNECT to (the connection
-    fails outright on macOS and Windows). Setting `OLLAMA_HOST=0.0.0.0` is
-    the standard way to expose the Ollama server on a LAN, so when we see
-    one of these as a target we rewrite it to the matching loopback address
-    (`127.0.0.1` / `::1`) that actually accepts connections.
+    `0.0.0.0`, `::`, `0` and no host at all (`:11434`) mean "listen on every interface". They
+    are for `ollama serve` to BIND to and the usual way to share Ollama on a network, but no
+    client can CONNECT to them (it fails outright on macOS and Windows), so they become this
+    computer's own address.
+
+    Raises ValueError for what can't be an address, such as a port above 65535.
     """
-    from urllib.parse import urlparse, urlunparse
-
-    s = (host or "").strip().rstrip("/")
-    if not s:
-        return "http://localhost:11434"
-    if "://" not in s:
-        s = "http://" + s
-    p = urlparse(s)
-
-    hostname = p.hostname or ""
-    # "Any interface" bind addresses -> the loopback a client can reach.
-    _LOOPBACK = {
-        "0.0.0.0": "127.0.0.1",
-        "::": "::1",
-        "[::]": "::1",
-        "0": "127.0.0.1",  # `OLLAMA_HOST=0` is shorthand some tools accept
-    }
-    rewritten = _LOOPBACK.get(hostname)
-
-    # Add Ollama's default port only when no port AND no custom path is set
-    # (a path implies a reverse-proxy mount, which has its own routing).
-    needs_default_port = not p.port and not p.path
-
-    if rewritten is not None or needs_default_port:
-        new_host = rewritten if rewritten is not None else hostname
-        # Bracket IPv6 literals so the netloc parses back correctly.
-        if ":" in new_host and not new_host.startswith("["):
-            new_host = f"[{new_host}]"
-        port = p.port or (11434 if needs_default_port else None)
-        netloc = f"{new_host}:{port}" if port else new_host
-        if p.username:
-            cred = p.username + (f":{p.password}" if p.password else "")
-            netloc = f"{cred}@{netloc}"
-        s = urlunparse((p.scheme, netloc, p.path, p.params, p.query, p.fragment))
-    return s
+    text = (host or "").strip().strip("\"'").strip()
+    text = re.sub(r"^(https?):/*", r"\1://", text, flags=re.IGNORECASE)
+    scheme, _, rest = text.partition("://") if "://" in text else ("http", "", text)
+    address, slash, path = rest.partition("/")
+    try:
+        ipaddress.IPv6Address(address)
+        address = f"[{address}]"  # "::1" is how it is written everywhere but in a URL
+    except ValueError:
+        pass
+    p = urlparse(f"{scheme}://{address}{slash}{path}")
+    if p.scheme not in ("http", "https") or re.search(r"\s", address):
+        raise ValueError(f"{host!r} is not an http address")
+    any_interface = {"": "localhost", "0": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}
+    name = any_interface.get(p.hostname or "", p.hostname or "")
+    path = re.sub(r"/(?:api|v1)(?:/.*)?$", "", p.path.rstrip("/"))
+    port = p.port or (11434 if p.scheme == "http" and not path else None)
+    login = p.netloc.rpartition("@")[0]
+    netloc = (f"{login}@" if login else "") + (f"[{name}]" if ":" in name else name)
+    return f"{p.scheme}://{netloc}{f':{port}' if port else ''}{path}"
 
 
 # How every "this Ollama is too old for this model" message starts; `ollama_support` reads it.
 CANT_RUN = "Ollama can't run this model yet"
 # The throwaway model `ollama_support` tests an architecture with. Never listed.
 PROBE_MODEL = "cagentic-architecture-check"
+# Seconds the check after a download may take. A model that loads this slowly does load: it is
+# the disk that is slow, and nobody should wait for the answer.
+LOAD_CHECK_LIMIT = 60.0
 
 
 def _is_listed(entry: Any) -> bool:
@@ -88,6 +123,43 @@ def _is_listed(entry: Any) -> bool:
         and bool(entry.get("name"))
         and not str(entry["name"]).startswith(PROBE_MODEL)
     )
+
+
+def can_chat(entry: dict) -> bool:
+    """Whether a model of `/api/tags` can hold a conversation.
+
+    An embedding model turns text into numbers for a search, and Ollama refuses a chat with it.
+    Newer versions say what each model can do. For an older one the family tells ("bert",
+    "nomic-bert"), and the name where such a model was built on a chat model ("qwen3-embedding").
+    """
+    told = entry.get("capabilities")
+    if isinstance(told, list) and told:
+        return "completion" in told
+    details = entry.get("details")
+    family = str(details.get("family") or "") if isinstance(details, dict) else ""
+    return not (
+        re.search(r"bert|t5", family, re.IGNORECASE)
+        or re.search(r"embed(?!ded)|rerank", str(entry.get("name")), re.IGNORECASE)
+    )
+
+
+def _limit(shown: dict, name: str) -> int:
+    """One of a model's own limits, from `/api/show`; 0 when it isn't there."""
+    info = shown.get("model_info")
+    if not isinstance(info, dict):
+        return 0
+    # Keys are prefixed by architecture ("qwen3.context_length"). Vision parts have
+    # their own ("qwen3.vision.block_count"), so only the exact name counts.
+    value = info.get(f"{info.get('general.architecture')}.{name}")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _facts_of(can: Any, context: Any) -> dict[str, Any]:
+    whole = isinstance(context, int) and not isinstance(context, bool) and context > 0
+    return {
+        "can": [str(c) for c in can] if isinstance(can, list) and can else None,
+        "context": context if whole else 0,
+    }
 
 
 def _is_load_failure(body: str) -> bool:
@@ -100,6 +172,19 @@ def _is_load_failure(body: str) -> bool:
         or "unknown projector type" in b
         or "llama-server process has terminated" in b
         or "llama runner process has terminated" in b
+    )
+
+
+def _is_out_of_memory(body: str) -> bool:
+    """The model didn't fit, which says something about this moment and nothing about its file."""
+    # A whole word: a bare "oom" also matched "boom" and "room".
+    return bool(
+        re.search(
+            r"out of memory|\boom\b|(?:unable|failed) to allocate|signal: killed|"
+            r"requires more system memory|model is too large",
+            body,
+            re.IGNORECASE,
+        )
     )
 
 
@@ -152,17 +237,67 @@ def _explain_crash(body: str, num_ctx: int | None = None) -> str:
     return text + " Then send your message again."
 
 
-def _http_error(status: int, body: str, num_ctx: int | None = None) -> OllamaError:
-    """The exception for a failed chat request: a load failure and a crash are their own types."""
-    if status == 500 and _is_load_failure(body):
-        return ModelLoadError(_explain_http_error(status, body))
-    if status >= 500 and _is_runtime_crash(body):
+def _http_error(
+    status: int,
+    body: str,
+    num_ctx: int | None = None,
+    model: str = "",
+    answering: bool = False,
+) -> OllamaError:
+    """The exception for a failed chat request, typed by what the person can do about it.
+
+    `answering`: the reply had begun, so the model did load, and a runner that "has terminated"
+    crashed. It read as a file Ollama can't open.
+    """
+    text = _explain_http_error(status, body)
+    if status >= 500 and text.startswith(CANT_RUN):
+        return ModelLoadError(text)
+    # Before the crash and the load failure: a full graphics card announces itself as a
+    # "CUDA error", and a runner killed for memory as one that "has terminated".
+    if status >= 500 and _is_out_of_memory(body):
+        return ModelMemoryError(_explain_no_memory(body))
+    if status == 500 and _is_load_failure(body) and not answering:
+        return ModelLoadError(text)
+    if status >= 500 and (_is_runtime_crash(body) or _is_load_failure(body)):
         return ModelCrashError(_explain_crash(body, num_ctx))
-    return OllamaError(_explain_http_error(status, body))
+    if status == 404 and "model" in body.lower():
+        return ModelMissingError(_explain_missing(model))
+    # Refused as it stands (4xx): the same request again is refused again.
+    return OllamaError(text, retry=status >= 500)
+
+
+def _explain_no_memory(body: str) -> str:
+    need = re.search(r"\(([\d.]+) GiB\).*?\(([\d.]+) GiB\)", body)
+    amounts = f": it needs {need[1]} GB and {need[2]} GB is free" if need else ""
+    return (
+        f"This model ran out of memory{amounts}. Unload other models, lower the context length in "
+        "Settings > Tuning, or use a smaller model."
+    )
+
+
+def _explain_missing(model: str = "") -> str:
+    name = f'"{model}"' if model else "That model"
+    return (
+        f"{name} isn't installed. Download it under Models, or in a terminal with: "
+        f"ollama pull {model or '<model>'}"
+    )
 
 
 def _explain_http_error(status: int, body: str) -> str:
-    """Translate raw Ollama HTTP errors into something actionable.
+    """What to tell the person about a request that Ollama answered with an error."""
+    known = _explain_known_error(status, body)
+    if known:
+        return known
+    if status < 500:
+        return f"Ollama refused the request: {_reason(body)}. Try again, or pick another model."
+    return (
+        f"Ollama ran into a problem ({_reason(body)}). Send your message again; if it keeps "
+        "happening, restart Ollama or pick another model."
+    )
+
+
+def _explain_known_error(status: int, body: str) -> str:
+    """Translate raw Ollama HTTP errors into something actionable; "" for one we don't know.
 
     Some Ollama-internal failures (Go XML parser, template render errors)
     bubble up as ugly 500s. Recognize the common ones and give the user a
@@ -193,16 +328,10 @@ def _explain_http_error(status: int, body: str) -> str:
     if status == 500 and architecture:
         return explain_unknown_architecture(architecture.group(1))
     # Before the other load failures: a runner killed for memory also "has terminated", and
-    # was blamed on the file. Whole word: a bare "oom" also matched "boom" and "room", and
-    # "metal" alone is no sign of it, since every load log on a Mac mentions Metal.
-    no_memory = "out of memory" in b or re.search(
-        r"\boom\b|(?:unable|failed) to allocate|signal: killed|requires more system memory", b
-    )
-    if status == 500 and (no_memory or ("metal" in b and not _is_load_failure(b))):
-        return (
-            "This model ran out of memory. Unload other models, lower the context length in "
-            "Settings > Tuning, or use a smaller model."
-        )
+    # was blamed on the file. "metal" alone is no sign of it, since every load log on a Mac
+    # mentions Metal.
+    if status == 500 and (_is_out_of_memory(body) or ("metal" in b and not _is_load_failure(b))):
+        return _explain_no_memory(body)
     # A GGUF that Ollama's bundled llama.cpp can't read, such as extra tensors (multi-token
     # prediction heads) it doesn't expect. Seen on a Mac in Dec 2026 with a qwen35 Hugging
     # Face upload: "error loading model: done_getting_tensors: wrong number of tensors".
@@ -212,17 +341,18 @@ def _explain_http_error(status: int, body: str) -> str:
             "newer Ollama. Update Ollama, or try another download of this model."
         )
     if status == 404 and "model" in b:
-        return (
-            "That model isn't installed. Download it under Models, or in a terminal with: "
-            "ollama pull <model>"
-        )
+        return _explain_missing()
     if status == 400 and "max_tokens" in b and ("positive" in b or "-1" in b):
         return (
             "This cloud model needs a limit on how long a reply can be. Set one, for example "
             "with  /set ollama.num_predict 4096"
         )
-    # Ollama wraps its message in {"error": "…"}; the braces and escapes helped nobody.
-    return f"chat HTTP {status}: {_error_text(body)}"
+    if status == 401:
+        return (
+            f"Ollama refused the request ({reason}). A model that runs in Ollama's cloud needs you "
+            'to sign in first: run "ollama signin" in a terminal, then send your message again.'
+        )
+    return ""
 
 
 def explain_unknown_architecture(architecture: str) -> str:
@@ -260,6 +390,48 @@ def _explain_connection_error(host: str, exc: Exception) -> str:
     return f"could not reach Ollama at {host}: {exc}"
 
 
+def _chat_connection_error(host: str, exc: Exception, began: bool = False) -> OllamaError:
+    """A chat request that got no answer, or lost the connection while it was coming in.
+
+    `_explain_connection_error` said "nothing is listening" for every one of these, so a reply
+    cut off halfway through read as Ollama not running at all.
+    """
+    if isinstance(exc, requests.exceptions.SSLError):
+        return OllamaError(
+            f"The secure connection to Ollama at {host} failed. Check the address in "
+            "Settings > Models.",
+            retry=False,
+        )
+    if isinstance(exc, requests.ReadTimeout) or "Read timed out" in str(exc):
+        # Not tried again by itself: that is the same long wait once more.
+        return OllamaError(
+            "The model gave no sign of life for so long that Cagentic stopped waiting. Try again, "
+            'use a smaller model, or raise "Give up after" in Settings > Tuning.',
+            retry=False,
+        )
+    if began:
+        return OllamaError(
+            "The connection to Ollama was lost in the middle of the reply. Say "
+            '"continue" to go on, or send your message again.'
+        )
+    if isinstance(exc, requests.ConnectionError):
+        from urllib.parse import urlparse
+
+        if urlparse(host).hostname in ("localhost", "127.0.0.1", "::1"):
+            return OllamaUnreachableError(
+                "Ollama isn't running, so the model can't answer. Start Ollama, then send your "
+                "message again."
+            )
+        return OllamaUnreachableError(
+            f"Nothing answers at {host}. Check that Ollama is running there, or change the "
+            "address in Settings > Models."
+        )
+    return OllamaError(
+        f"Ollama can't be reached at {host}. Check the address in Settings > Models.",
+        retry=False,
+    )
+
+
 def _error_text(body: str) -> str:
     """The message inside an Ollama error body, or the body itself. Never raw JSON.
 
@@ -281,6 +453,10 @@ def _error_text(body: str) -> str:
         if not inner:
             break
         text = (inner if isinstance(inner, str) else json.dumps(inner)).strip()
+    if text.startswith("<"):
+        # A proxy or a web server answered instead, with a page: its title is the message.
+        title = re.search(r"<title>\s*(.*?)\s*</title>", text, re.IGNORECASE | re.DOTALL)
+        text = title[1] if title else re.sub(r"<[^>]*>", " ", text).strip()
     return text[:500]
 
 
@@ -295,6 +471,12 @@ def _reason(body: str) -> str:
         r"^.*(?:exit status \d+|error loading model|error):\s*", "", lines[-1] if lines else ""
     ).rstrip(".")
     return (line[:117].rstrip() + "…" if len(line) > 118 else line) or "no reason given"
+
+
+# Left to itself, Ollama cuts a request that is too long down to half of the window and answers
+# what is left (12,026 tokens in, 4,098 read, on 0.40). Refused, it says how much too long it was,
+# and the engine sends a shorter one. Versions that don't know the field ignore it.
+_REFUSE_TOO_LONG = {"truncate": False}
 
 
 def _name_tool_results(messages: list[dict]) -> list[dict]:
@@ -339,8 +521,23 @@ def _looks_like_tools_error(body: str) -> bool:
     )
 
 
+# What went wrong, for the button a screen can put under the sentence. Every `error` event of a
+# chat carries one of these and nothing else; the exception that knows the cause names it.
+ERROR_CODES = ("no_memory", "not_running", "not_installed", "cant_run", "crashed", "other")
+
+
 class OllamaError(RuntimeError):
-    pass
+    """A model could not answer. The text is shown to the person as it is."""
+
+    code = "other"
+    # Whether the same request could go better a moment later. The engine asks once more by
+    # itself only then.
+    retry = True
+
+    def __init__(self, *args: object, retry: bool | None = None) -> None:
+        super().__init__(*args)
+        if retry is not None:
+            self.retry = retry
 
 
 class OllamaUnreachableError(OllamaError):
@@ -349,6 +546,27 @@ class OllamaUnreachableError(OllamaError):
     Its own type because a download can do something about it (start Ollama and
     try again), where a refused model name or a full disk can't be retried away.
     """
+
+    code = "not_running"
+    retry = False
+
+
+class ModelMissingError(OllamaError):
+    """Ollama doesn't have the model: it was removed, or never downloaded."""
+
+    code = "not_installed"
+    retry = False
+
+
+class ModelMemoryError(OllamaError):
+    """The model didn't fit, when it was loaded or while it answered.
+
+    Trying again by itself loaded a model that doesn't fit a second time, minutes for a
+    large one, to say the same thing.
+    """
+
+    code = "no_memory"
+    retry = False
 
 
 class ModelLoadError(OllamaError):
@@ -359,6 +577,9 @@ class ModelLoadError(OllamaError):
     "streaming connection broke … retrying without streaming" for it).
     """
 
+    code = "cant_run"
+    retry = False
+
 
 class ModelCrashError(OllamaError):
     """The model loaded, then its runner crashed mid-reply (a CUDA fault, say).
@@ -368,6 +589,9 @@ class ModelCrashError(OllamaError):
     the same way, after another minute of "Thinking", and then said only
     "non-streaming retry also failed".
     """
+
+    code = "crashed"
+    retry = False
 
 
 class ToolsUnsupportedError(OllamaError):
@@ -427,6 +651,7 @@ class OllamaClient:
         self.num_predict = num_predict
         self.load_options = dict(load_options or {})
         self.think = think
+        self._alone = False  # see for_one_request
         # Models that answered a `think` request with a 400. Asking again every turn would be a
         # wasted round trip, so a refusal is remembered for the life of the client.
         self._no_thinking: set[str] = set()
@@ -443,8 +668,11 @@ class OllamaClient:
         self._host = _normalize_host(value)
 
     def _apply_keep_alive(self, payload: dict) -> None:
+        """Everything a request needs beside its words. Every one of them comes through here."""
+        if "messages" in payload:
+            self._fit_to_model(payload)
         if self.keep_alive is not None and "keep_alive" not in payload:
-            payload["keep_alive"] = self.keep_alive
+            payload["keep_alive"] = self._stay(str(payload.get("model")))
         opts = (
             payload.setdefault("options", {})
             if (self.num_ctx or self.num_predict is not None or self.load_options)
@@ -466,33 +694,150 @@ class OllamaClient:
         # reasonable cap on cloud providers.
         if isinstance(self.num_predict, int) and self.num_predict > 0 and opts is not None:
             opts.setdefault("num_predict", self.num_predict)
+        if payload.get("keep_alive") == _PASSING:
+            return
+        asked = payload.get("options") or {}
+        _LAST_ASKED[self.host, model_key(str(payload.get("model")))] = {
+            name: asked[name] for name in MEMORY_OPTIONS if name in asked
+        }
+
+    def _fit_to_model(self, payload: dict) -> None:
+        """Leave out what the model can't take: Ollama refuses the whole message over it."""
+        facts = known_facts(self.host, str(payload.get("model")))
+        if min(self.num_ctx or 4096, facts["context"] or 4096) >= 4096:
+            # A chat longer than the context is refused as well now, and the engine shortens it.
+            # Ollama's own way is to cut the start off, instructions first, and to say nothing.
+            # That is left to it where the instructions alone hardly fit.
+            payload.setdefault("truncate", False)
+        if facts["can"] is not None and "thinking" not in facts["can"]:
+            payload.pop("think", None)
+
+    def _stay(self, model: str) -> Any:
+        """How long Ollama is told to keep *model* after this request."""
+        dial = BY_KEY["ollama.keep_alive"]
+        if self.keep_alive != "0" and problem(dial, self.keep_alive):
+            return dial.default  # Ollama refuses the whole request over one it can't read
+        if not frees_at_once(self.keep_alive):
+            return self.keep_alive
+        if self._alone:
+            return 0
+        # Freed after each request, the model would be loaded again for the next one, and one
+        # reply is several: the chat's name, every step with a tool.
+        self.use_briefly(model)
+        return BRIEF_STAY
+
+    def use_briefly(self, model: str) -> None:
+        """A reply uses *model*, or has had it loaded: with "Unload right away" it goes after."""
+        if frees_at_once(self.keep_alive):
+            _BRIEFLY_USED.add((self.host, model))
+
+    def for_one_request(self) -> OllamaClient:
+        """This client for a request that isn't part of a reply, such as a chat's name later on:
+        nothing follows it, so "Unload right away" can be left to Ollama."""
+        client = copy.copy(self)
+        client._alone = True
+        return client
+
+    def reply_over(self) -> None:
+        """Call this after every reply: with "Unload right away", now is when that is."""
+        for model in used_briefly(self.host):
+            self.unload(model)
+
+    def loads_again(self, m: dict) -> bool:
+        """Whether our next message makes Ollama load a model again that is in memory (*m*, from
+        `loaded_models`), because it has other memory options. False when that can't be told."""
+        name = str(m.get("name") or "")
+        wanted: dict[str, Any] = {"num_ctx": self.num_ctx} if self.num_ctx else {}
+        wanted.update(self.load_options)
+        if _LAST_ASKED.get((self.host, model_key(name)), wanted) != wanted:
+            return True
+        loaded = int(m.get("context_length") or 0)
+        if not loaded or not self.num_ctx or loaded == self.num_ctx:
+            return False
+        if loaded > self.num_ctx:
+            return True
+        # Ollama doesn't go beyond what the model was made for, so a shorter one can be right.
+        facts = self.facts(name)
+        if not facts["context"] and (self.host, model_key(name)) in _LAST_ASKED:
+            facts["context"] = loaded  # we asked for more, and this is what there was to have
+        longest = facts["context"]
+        return bool(longest) and loaded != min(self.num_ctx, longest)
+
+    def facts(self, model: str) -> dict[str, Any]:
+        """What *model* can do ("tools", "thinking", "vision", …; None when Ollama doesn't say)
+        and the longest context it was made for (0 when that isn't known): `{can, context}`.
+
+        Ollama refuses a whole message over a request the model can't take, and cuts the start of
+        a chat that is longer than the model's context, so both have to be known before. Its list
+        of models has them; an older one is asked about the model itself, once.
+        """
+        key = (self.host, model_key(model))
+        known = _FACTS.get(key)
+        if known is None or not known["asked"] and (known["can"] is None or not known["context"]):
+            shown = self._show(model)
+            told = _facts_of(shown.get("capabilities"), _limit(shown, "context_length"))
+            if known is not None:
+                told = {**told, **{k: v for k, v in known.items() if v}}
+            known = {**told, "asked": bool(shown)}
+            if shown:
+                _FACTS[key] = known
+        return known
 
     def list_models(self) -> list[str]:
-        try:
-            r = requests.get(f"{self.host}/api/tags", timeout=10)
-            r.raise_for_status()
-        except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
-        models = r.json().get("models", [])
-        # Guard against malformed entries (some proxies/custom builds omit
-        # "name"); skip any entry we can't identify rather than crashing the
-        # whole listing.
-        return [m["name"] for m in models if _is_listed(m)]
+        """The names of the models that can chat, as the other clients list theirs."""
+        return [m["name"] for m in self.list_models_detailed() if can_chat(m)]
 
     def list_models_detailed(self) -> list[dict]:
         """`/api/tags` as Ollama returns it: name, size, modified_at and `details`.
 
-        The model browser needs sizes and quantization, which `list_models()`
-        throws away. Raises OllamaError when the server can't be reached, so the
-        caller can tell "nothing installed" from "Ollama isn't running".
+        Every one of them, embedding models too. The model browser needs sizes and
+        quantization, which `list_models()` throws away. Raises OllamaError when the
+        server can't be reached, so the caller can tell "nothing installed" from
+        "Ollama isn't running".
         """
         try:
             r = requests.get(f"{self.host}/api/tags", timeout=10)
-            r.raise_for_status()
-            models = r.json().get("models", [])
-        except (requests.RequestException, ValueError) as e:
+        except requests.ReadTimeout as e:
+            raise OllamaError(f"Ollama at {self.host} is taking too long to answer.") from e
+        except requests.ConnectionError as e:
+            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
+        except requests.RequestException as e:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
-        return [m for m in models if _is_listed(m)]
+        said = self._said(r)
+        if r.status_code != 200 and said.get("error"):
+            raise OllamaError(f"Ollama at {self.host} couldn't list its models: {_reason(r.text)}")
+        models = said.get("models", "")
+        if r.status_code != 200 or not isinstance(models, (list, type(None))):
+            raise self._not_ollama()
+        # Some proxies and custom builds omit "name"; an entry that can't be identified
+        # is skipped rather than crashing the whole listing.
+        rows = [m for m in models or [] if _is_listed(m)]
+        for m in rows:
+            key, details = (self.host, model_key(str(m["name"]))), m.get("details")
+            told = _facts_of(
+                m.get("capabilities"),
+                details.get("context_length") if isinstance(details, dict) else 0,
+            )
+            # The same name can stand for another file since the last look.
+            if key not in _FACTS or told["can"] is not None or told["context"]:
+                _FACTS[key] = {**told, "asked": False}
+        return rows
+
+    def _said(self, r: requests.Response) -> dict:
+        """The JSON object in an answer; whatever answers with anything else isn't Ollama."""
+        try:
+            said = r.json()
+        except ValueError:
+            said = None
+        if not isinstance(said, dict):
+            raise self._not_ollama()
+        return said
+
+    def _not_ollama(self) -> OllamaError:
+        return OllamaError(
+            f"Something answers at {self.host}, but it isn't Ollama. Another program may be using "
+            "its port."
+        )
 
     def pull_stream(self, model: str) -> Iterator[dict]:
         """Stream `/api/pull` progress events for *model*.
@@ -504,7 +849,7 @@ class OllamaClient:
         The read timeout is a gap between lines, not a cap on the download.
         """
         try:
-            r = requests.post(
+            r = hang_up.post(
                 f"{self.host}/api/pull",
                 json={"model": model, "stream": True},
                 stream=True,
@@ -543,14 +888,22 @@ class OllamaClient:
 
     def has_blob(self, digest: str) -> bool:
         """Whether Ollama already has this file (`sha256:…`) in its store."""
-        r = requests.head(f"{self.host}/api/blobs/{digest}", timeout=30)
-        return r.status_code == 200
+        return self._blob("HEAD", digest, timeout=30).status_code == 200
 
     def put_blob(self, digest: str, data: bytes) -> None:
         """Add one file to Ollama's store; Ollama checks it against *digest*."""
-        r = requests.post(f"{self.host}/api/blobs/{digest}", data=data, timeout=60)
+        r = self._blob("POST", digest, data=data, timeout=60)
         if r.status_code not in (200, 201):
             raise OllamaError(f"HTTP {r.status_code}: {_error_text(r.text)}")
+
+    def _blob(self, method: str, digest: str, **kwargs: Any) -> requests.Response:
+        # Raised as they come, requests' own errors read like the internet's.
+        try:
+            return requests.request(method, f"{self.host}/api/blobs/{digest}", **kwargs)
+        except requests.ConnectionError as e:
+            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
+        except requests.RequestException as e:
+            raise OllamaError(_explain_connection_error(self.host, e)) from e
 
     def put_blob_file(self, digest: str, path: Path, cancel: threading.Event) -> None:
         """Add one large file to Ollama's store, read from disk as it is sent.
@@ -567,7 +920,7 @@ class OllamaClient:
                     yield chunk
 
         try:
-            r = requests.post(
+            r = hang_up.post(
                 f"{self.host}/api/blobs/{digest}",
                 data=chunks(),
                 timeout=(self.connect_timeout, 600.0),
@@ -590,22 +943,47 @@ class OllamaClient:
         return tuple(int(n or 0) for n in match.groups()) if match else (0,)
 
     def models_folder(self) -> Path | None:
-        """The folder this Ollama keeps its models in, read off an installed one."""
+        """The folder this Ollama keeps its models in, read off an installed one.
+
+        With none installed yet, off a test model of some fifty bytes: on Windows it is often a
+        folder chosen in Ollama's own settings, and no variable tells which.
+        """
         try:
-            for name in self.list_models()[:5]:
-                r = requests.post(f"{self.host}/api/show", json={"model": name}, timeout=30)
-                text = str(r.json().get("modelfile") or "")
-                match = re.search(r"^FROM (.+)[\\/]blobs[\\/]sha256-", text, re.MULTILINE)
-                if match:
-                    return Path(match[1].strip('"'))
+            here = [m["name"] for m in self.list_models_detailed() if not m.get("remote_host")]
+            for name in here[:5]:
+                if folder := self._folder_of(name):
+                    return folder
+            return self._folder_of_a_test_model()
         except (OllamaError, requests.RequestException, ValueError, AttributeError):
-            pass
-        return None
+            return None
+
+    def _folder_of(self, model: str) -> Path | None:
+        r = requests.post(f"{self.host}/api/show", json={"model": model}, timeout=30)
+        text = str(r.json().get("modelfile") or "")
+        match = re.search(r"^FROM (.+)[\\/]blobs[\\/]sha256-", text, re.MULTILINE)
+        return Path(match[1].strip('"')) if match else None
+
+    def _folder_of_a_test_model(self) -> Path | None:
+        from . import ollama_support  # imports this module, and has such a model already
+
+        data = ollama_support._header("llama")
+        digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
+        with ollama_support._lock:  # both use the one name that is never listed
+            self.put_blob(digest, data)
+            try:
+                for _event in self.create_stream(PROBE_MODEL, {"model.gguf": digest}):
+                    pass
+                return self._folder_of(PROBE_MODEL)
+            finally:
+                try:
+                    self.delete_model(PROBE_MODEL)
+                except OllamaError:
+                    _log.debug("the test model could not be deleted", exc_info=True)
 
     def create_stream(self, model: str, files: dict[str, str]) -> Iterator[dict]:
         """Register files already in Ollama's store (name -> digest) as *model*."""
         try:
-            with requests.post(
+            with hang_up.post(
                 f"{self.host}/api/create",
                 json={"model": model, "files": files, "stream": True},
                 stream=True,
@@ -620,42 +998,75 @@ class OllamaClient:
         except (requests.RequestException, ValueError) as e:
             raise OllamaError(f"Ollama closed the download before it finished ({e})") from e
 
-    def load_check(self, model: str) -> str | None:
-        """Load *model* once and unload it: None if Ollama can run it, else why not.
+    def architecture(self, model: str) -> str:
+        """The kind of model an installed one is ("llama"), as its file says; "" if unknown."""
+        info = self._show(model, timeout=30).get("model_info")
+        return str(info.get("general.architecture") or "") if isinstance(info, dict) else ""
+
+    def load_check(self, model: str, cancel: threading.Event | None = None) -> str | None:
+        """Load *model* once and unload it: why Ollama can't run it, "" if it can.
 
         A download can succeed for a model Ollama can't start (a vision part or
-        architecture newer than its llama.cpp), and the person used to find out
-        only when their first message failed. Only a load failure counts; anything
-        else (Ollama busy, a timeout) is not this model's fault and returns None.
+        architecture newer than its llama.cpp, a file kind it can't read), and the person
+        used to find out only when their first message failed. None means that it can't be told:
+        whatever went wrong isn't the file's fault (Ollama busy, too little memory, no answer in
+        time), or *cancel* was set.
 
         An empty prompt with `keep_alive: 0` is Ollama's "unload this", answered at once
         without loading anything, so for a while this check passed every model. One
-        second is the shortest stay that is still a load. It carries the options a chat
-        does: without them Ollama used its own context length (262,144 on Mete-PC against
-        the app's 32,768), and a large model could fail here that chats run fine.
+        second is the shortest stay that is still a load. It stays off the graphics card
+        and asks for next to no context: the question is whether the file can be read, and
+        a chat's own options cost ten times the memory and pushed other models out. A
+        refusal is asked again with those options, so only what a chat would meet counts.
         """
-        payload: dict[str, Any] = {
-            "model": model,
-            "prompt": "",
-            "keep_alive": "1s",
-            "stream": False,
-        }
-        self._apply_keep_alive(payload)
+        light = {"num_gpu": 0, "num_ctx": 2048, "use_mmap": True}
+        body = ""
+        for options in (light, {}):
+            payload: dict[str, Any] = {
+                "model": model,
+                "prompt": "",
+                "keep_alive": "1s",
+                "stream": False,
+                "options": dict(options),
+            }
+            self._apply_keep_alive(payload)
+            r = self._post_until(f"{self.host}/api/generate", payload, cancel, LOAD_CHECK_LIMIT)
+            body = r.text[:800] if r is not None else ""
+            if r is not None and r.status_code == 200:
+                return ""
+            if r is None or r.status_code != 500 or _is_out_of_memory(body):
+                return None
+        _log.warning("%s was downloaded but doesn't load: %s", model, body)
+        if known := _explain_known_error(500, body):
+            return known
+        # Ollama's words name the file by its path before they say what is wrong with it.
+        reason = re.sub(r'^.*"[^"]*sha256-[^"]*":\s*', "", " ".join(_error_text(body).split()))
+        return (
+            f"{CANT_RUN}: it can't read this file ({reason[:160] or 'no reason given'}). "
+            "Another file of the same model may work."
+        )
+
+    def _post_until(
+        self, url: str, payload: dict, cancel: threading.Event | None, limit: float
+    ) -> requests.Response | None:
+        """POST, but give up after *limit* seconds or once *cancel* is set; None then, or when
+        nothing answers. Hanging up is what makes Ollama stop what it was asked to do."""
+        call, over = Call(), threading.Event()
+
+        def watch() -> None:
+            end = time.monotonic() + limit
+            while not over.wait(0.1):
+                if time.monotonic() > end or cancel is not None and cancel.is_set():
+                    call.hang_up()
+                    return
+
+        threading.Thread(target=watch, name="cagentic-give-up", daemon=True).start()
         try:
-            r = requests.post(
-                f"{self.host}/api/generate",
-                json=payload,
-                timeout=(self.connect_timeout, 600.0),
-            )
+            return call.post(url, json=payload, timeout=(self.connect_timeout, limit + 5))
         except requests.RequestException:
             return None
-        if r.status_code == 200:
-            return None
-        body = r.text[:800]
-        if r.status_code == 500 and _is_load_failure(body):
-            _log.warning("%s was downloaded but doesn't load: %s", model, body)
-            return _explain_http_error(500, body)
-        return None
+        finally:
+            over.set()
 
     def load_error(self, model: str, options: dict) -> str:
         """What Ollama says when asked to load *model*; "" when it loads."""
@@ -676,38 +1087,51 @@ class OllamaClient:
         return "" if r.status_code == 200 else _error_text(r.text)
 
     def delete_model(self, model: str) -> None:
-        """Remove *model* from Ollama's store. Raises OllamaError on failure."""
+        """Remove *model* from Ollama's store. Raises OllamaError when it couldn't.
+
+        One that isn't there any more is no failure: gone is what was asked for.
+        """
         try:
             r = requests.delete(f"{self.host}/api/delete", json={"model": model}, timeout=30)
         except requests.RequestException as e:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
+        if r.status_code == 200:
+            return
+        said = self._said(r)
         if r.status_code == 404:
-            raise OllamaError(f"'{model}' is not installed.")
-        if r.status_code != 200:
-            raise OllamaError(_explain_http_error(r.status_code, r.text[:500]))
+            return
+        # "remove C:\\…\\sha256-ab…: Access is denied." The path in front helps nobody.
+        why = str(said.get("error") or "no reason given").rsplit(": ", 1)[-1].rstrip(".")
+        if "used by another process" in why or "user-mapped section" in why:
+            why = "its file is still in use"
+        raise OllamaError(f"Ollama couldn't delete {model}: {why}.")
 
-    def load(self, model: str) -> None:
+    def load(self, model: str, call: Call | None = None) -> None:
         """Load *model* into memory and leave it there. Returns once it is ready.
 
         A request with no prompt is how Ollama is asked to load without replying.
         It carries the same options a chat does, because Ollama reloads a model
         whose options differ from the last request, which would undo the point.
+        Hanging up *call* is how a load is cancelled; Ollama has no other way.
         Raises OllamaError with a plain reason when the model can't be loaded.
         """
         payload: dict[str, Any] = {"model": model, "stream": False}
         # "Unload right away" is about after a reply; loading on purpose has to stick.
-        if str(self.keep_alive).strip() in ("0", "0.0", "0s", "0m", "0h"):
+        if self.keep_alive is not None and frees_at_once(self.keep_alive):
             payload["keep_alive"] = "30m"
         self._apply_keep_alive(payload)
+        call = call or Call()
         try:
-            r = requests.post(
+            r = call.post(
                 f"{self.host}/api/generate",
                 json=payload,
                 timeout=(self.connect_timeout, self.nonstream_read_timeout),
             )
-        except requests.ConnectionError as e:
-            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
         except requests.RequestException as e:
+            if call.ended:
+                raise OllamaError("Loading was cancelled.") from e
+            if isinstance(e, requests.ConnectionError):
+                raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
             raise OllamaError(_explain_connection_error(self.host, e)) from e
         if r.status_code == 200:
             return
@@ -728,48 +1152,52 @@ class OllamaClient:
             raise ModelLoadError(_explain_http_error(500, body))
         raise OllamaError(f"Ollama couldn't load this model ({_reason(body)}).")
 
-    def loaded_models(self, strict: bool = False) -> list[dict]:
+    def loaded_models(self, strict: bool = False, timeout: float = 5) -> list[dict]:
         """List currently-resident models (calls Ollama's /api/ps).
 
         Each entry has at least: name, size (total bytes), size_vram (bytes
         actually in GPU memory). When size_vram < size, the difference is
         being held in CPU/system RAM and the model is partially offloaded.
         Best-effort: returns [] if the endpoint is unreachable, unless *strict*,
-        for a caller that has to tell "nothing loaded" from "Ollama isn't running".
+        for a caller that has to tell "nothing loaded" from "Ollama isn't running"
+        (OllamaUnreachableError) and from "it is there but doesn't answer".
         """
         try:
-            r = requests.get(f"{self.host}/api/ps", timeout=5)
+            r = requests.get(f"{self.host}/api/ps", timeout=timeout)
             r.raise_for_status()
             return r.json().get("models", []) or []
-        except (requests.RequestException, ValueError) as e:
-            if strict:
-                raise OllamaError(_explain_connection_error(self.host, e)) from e
-            return []
+        except (requests.RequestException, ValueError, AttributeError) as e:
+            if not strict:
+                return []
+            gone = isinstance(e, requests.ConnectionError) and not isinstance(e, requests.Timeout)
+            error = OllamaUnreachableError if gone else OllamaError
+            raise error(_explain_connection_error(self.host, e)) from e
+
+    def _show(self, model: str, timeout: float = 5) -> dict:
+        """What `/api/show` says about one model; {} when it says nothing."""
+        try:
+            r = hang_up.post(f"{self.host}/api/show", json={"model": model}, timeout=timeout)
+            data = r.json() if r.status_code == 200 else {}
+        except (requests.RequestException, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     def model_limits(self, model: str) -> dict:
         """What the model itself allows: `{context, layers, parameters}` from /api/show.
 
         `context` is the longest window it was trained for, `layers` how many can
         go on the graphics card, `parameters` the defaults its Modelfile sets.
+        `vision` says whether it can look at a picture, and is absent when Ollama doesn't say.
         Best-effort: anything that can't be read is 0 or empty, never guessed.
         """
-        out: dict[str, Any] = {"context": 0, "layers": 0, "parameters": {}}
-        try:
-            r = requests.post(f"{self.host}/api/show", json={"model": model}, timeout=5)
-            data = r.json() if r.status_code == 200 else {}
-        except (requests.RequestException, ValueError):
-            return out
-        if not isinstance(data, dict):
-            return out
-        info = data.get("model_info")
-        if isinstance(info, dict):
-            # Keys are prefixed by architecture ("qwen3.context_length"). Vision parts have
-            # their own ("qwen3.vision.block_count"), so only the exact name counts.
-            arch = info.get("general.architecture")
-            for field, key in (("context", "context_length"), ("layers", "block_count")):
-                value = info.get(f"{arch}.{key}")
-                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                    out[field] = value
+        data = self._show(model)
+        out: dict[str, Any] = {
+            "context": _limit(data, "context_length"),
+            "layers": _limit(data, "block_count"),
+            "parameters": {},
+        }
+        if isinstance(data.get("capabilities"), list):
+            out["vision"] = "vision" in data["capabilities"]
         for line in str(data.get("parameters") or "").splitlines():
             name, _, raw = line.strip().partition(" ")
             if name and name != "stop":
@@ -799,23 +1227,26 @@ class OllamaClient:
                 }
         return None
 
-    def unload(self, model: str) -> bool:
+    def unload(self, model: str, timeout: float = 5) -> bool:
         """Tell Ollama to evict `model` from VRAM immediately.
 
         Ollama unloads a model when a request specifies keep_alive=0. We POST
         a no-op generate request with that flag. Best-effort: returns True on
         success, False otherwise. Used on shutdown so closing the
-        window doesn't leave a 14B model resident in your GPU.
+        window doesn't leave a 14B model resident in your GPU, hence the short
+        *timeout*.
         """
         try:
             r = requests.post(
                 f"{self.host}/api/generate",
                 json={"model": model, "keep_alive": 0},
-                timeout=5,
+                timeout=timeout,
             )
-            return r.status_code == 200
         except requests.RequestException:
             return False
+        if r.status_code == 200:
+            _LAST_ASKED.pop((self.host, model_key(model)), None)
+        return r.status_code == 200
 
     def chat(
         self,
@@ -833,6 +1264,7 @@ class OllamaClient:
             "model": model,
             "messages": _name_tool_results(messages),
             "stream": False,
+            **_REFUSE_TOO_LONG,
         }
         if tools:
             payload["tools"] = tools
@@ -853,7 +1285,7 @@ class OllamaClient:
                 timeout=(self.connect_timeout, self.nonstream_read_timeout),
             )
         except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
+            raise _chat_connection_error(self.host, e) from e
         if r.status_code != 200:
             body = r.text[:500]
             if r.status_code == 400 and tools and _looks_like_tools_error(body):
@@ -863,14 +1295,51 @@ class OllamaClient:
                 # Remembered, or a saved "thinking off" would be added right back.
                 self._no_thinking.add(model)
                 return self.chat(model, messages, tools, options)
-            raise _http_error(r.status_code, body, self.num_ctx)
+            raise _http_error(r.status_code, body, self.num_ctx, model)
         try:
             data = r.json()
-        except json.JSONDecodeError as e:
-            raise OllamaError(f"invalid JSON from Ollama: {e}") from e
-        if "message" not in data:
-            raise OllamaError(f"unexpected response: {data}")
-        return data["message"]
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
+            raise OllamaError(
+                f"What answered at {self.host} doesn't seem to be Ollama. Check the address in "
+                "Settings > Models."
+            )
+        message = data["message"]
+        message["usage"] = {
+            "input": int(data.get("prompt_eval_count") or 0),
+            "output": int(data.get("eval_count") or 0),
+            "ms": int(data.get("total_duration") or 0) // 1_000_000,
+        }
+        if data.get("done_reason") == "length":
+            message["stop_reason"] = "length"
+        return message
+
+    def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
+        """A few words for the app itself, such as a chat's name; "" when there are none to have.
+
+        With the options of a chat, because Ollama loads the model again for any others, and
+        without reasoning, which would come first. Unlike `chat` it can be hung up on.
+        """
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "options": {"temperature": 0.2, "num_predict": limit},
+        }
+        self._apply_keep_alive(payload)
+        # A model with no reasoning switch can refuse the field itself.
+        for attempt in ({**payload, "think": False}, payload):
+            r = hang_up.post(
+                f"{self.host}/api/chat",
+                json=attempt,
+                timeout=(self.connect_timeout, self.nonstream_read_timeout),
+            )
+            if r.status_code != 400 or not _looks_like_think_error(r.text):
+                break
+        if r.status_code != 200:
+            raise _http_error(r.status_code, r.text[:500], self.num_ctx)
+        return str((r.json().get("message") or {}).get("content") or "")
 
     def chat_stream(
         self,
@@ -885,6 +1354,7 @@ class OllamaClient:
             "model": model,
             "messages": _name_tool_results(messages),
             "stream": True,
+            **_REFUSE_TOO_LONG,
         }
         if tools:
             payload["tools"] = tools
@@ -902,8 +1372,9 @@ class OllamaClient:
         if wants_thinking:
             payload["think"] = self.think is not False
         self._apply_keep_alive(payload)
+        began = answering = False
         try:
-            with requests.post(
+            with hang_up.post(
                 f"{self.host}/api/chat",
                 json=payload,
                 # (connect, read): the read timeout is the max gap BETWEEN
@@ -920,22 +1391,33 @@ class OllamaClient:
                         # Remember, then let the caller retry without it.
                         self._no_thinking.add(model)
                         raise _ThinkingUnsupported(body)
-                    raise _http_error(r.status_code, body, self.num_ctx)
-                for line in r.iter_lines(decode_unicode=True):
+                    raise _http_error(r.status_code, body, self.num_ctx, model)
+                began = True
+                for raw in r.iter_lines():
+                    # Ollama's stream names no charset, so requests hands over bytes whatever it
+                    # is asked. The error below was cut out of the line as text: a model that
+                    # crashed in the middle of a reply was reported as "TypeError: a bytes-like
+                    # object is required, not 'str'".
+                    line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
                     if not line:
                         continue
                     try:
                         chunk = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(chunk, dict):
+                        continue
                     # A runner that dies after the reply started can't change the status
                     # code any more, so Ollama sends the error as a line of the stream. It
                     # used to be skipped, and the reply ended as if it had merely been cut.
-                    if isinstance(chunk, dict) and chunk.get("error") and not chunk.get("message"):
-                        raise _http_error(500, line[:500], self.num_ctx)
+                    if chunk.get("error") and not chunk.get("message"):
+                        raise _http_error(500, line[:500], self.num_ctx, model, answering)
+                    answering = True
                     yield chunk
         except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
+            if hang_up.stopped():
+                return  # Stop: nothing broke, the reply just ends here
+            raise _chat_connection_error(self.host, e, began) from e
 
     def chat_stream_assembled(
         self,
@@ -946,27 +1428,29 @@ class OllamaClient:
         think: bool | None = None,
     ) -> Iterator[tuple[str, Any]]:
         """Higher-level streaming: yields ('delta', text) events as content
-        arrives, then a single ('done', payload) with the fully assembled
-        message and usage counters.
+        arrives and ('thinking', text) events as reasoning does, then a single
+        ('done', payload) with the fully assembled message and usage counters.
 
             payload = {
-                'message': {'role','content','tool_calls'},
+                'message': {'role','content','thinking','tool_calls'},
                 'eval_count': int,
                 'prompt_eval_count': int,
                 'total_duration_ns': int,
+                'load_duration_ns': int,   # putting the model into memory first
+                'eval_duration_ns': int,   # writing, which is what "tokens per second" is about
+                'stop_reason': 'length' when the reply was cut at a limit,
+                'truncated': True when the connection closed before the reply was finished,
             }
         """
-        full = ""
+        full = thinking = ""
         # Tool calls can arrive in ANY chunk — not necessarily the final
         # `done` one. Accumulate them across the whole stream; reading only
         # the done chunk silently drops calls and the turn renders nothing.
         tool_calls: list[dict] = []
         role = "assistant"
-        # Ollama returns reasoning in its own `thinking` field rather than inline. Wrapping it in
-        # <think> tags puts it on the path every consumer already has: the engine extracts it, the
-        # terminal renders it, and the web page and phone both split it out of the answer. Without
-        # this the field was simply dropped, which is why reasoning was invisible on the gateway.
-        thinking_open = False
+        # Ollama returns reasoning in its own `thinking` field, and it stays apart from the answer.
+        # It used to be wrapped in <think> tags inside the answer, which broke as soon as a model
+        # mentioned those tags while thinking (see `reasoning`).
         try:
             stream = self.chat_stream(model, messages, tools, options, think=think)
             first = next(stream, None)
@@ -978,39 +1462,34 @@ class OllamaClient:
             msg = chunk.get("message") or {}
             if msg.get("role"):
                 role = msg["role"]
-            reasoning = msg.get("thinking") or ""
-            if reasoning:
-                piece = ("<think>" if not thinking_open else "") + reasoning
-                thinking_open = True
-                full += piece
-                yield ("delta", piece)
+            thought = msg.get("thinking") or ""
+            if thought:
+                thinking += thought
+                yield ("thinking", thought)
             delta = msg.get("content") or ""
             if delta:
-                if thinking_open:
-                    delta = "</think>" + delta
-                    thinking_open = False
                 full += delta
                 yield ("delta", delta)
             tc = msg.get("tool_calls")
             if tc:
                 tool_calls.extend(tc)
             if chunk.get("done"):
-                # A model that reasoned but then said nothing would leave the tag open.
-                if thinking_open:
-                    full += "</think>"
-                    yield ("delta", "</think>")
-                    thinking_open = False
                 yield (
                     "done",
                     {
                         "message": {
                             "role": role,
                             "content": full,
+                            "thinking": thinking,
                             "tool_calls": tool_calls,
                         },
                         "eval_count": int(chunk.get("eval_count") or 0),
                         "prompt_eval_count": int(chunk.get("prompt_eval_count") or 0),
                         "total_duration_ns": int(chunk.get("total_duration") or 0),
+                        "load_duration_ns": int(chunk.get("load_duration") or 0),
+                        "eval_duration_ns": int(chunk.get("eval_duration") or 0),
+                        # "stop", or "length" when the reply ran into a limit
+                        "stop_reason": chunk.get("done_reason"),
                     },
                 )
                 return
@@ -1026,6 +1505,7 @@ class OllamaClient:
                 "message": {
                     "role": role,
                     "content": full,
+                    "thinking": thinking,
                     "tool_calls": tool_calls,
                 },
                 "eval_count": 0,

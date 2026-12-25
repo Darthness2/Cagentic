@@ -1,0 +1,819 @@
+"""Models of both local engines are one list with one set of buttons (Mete, Dec 2026).
+
+Magnitude had its own tab, list, download bar and menu group beside Ollama's. These hold the two
+together: one route per action, one row per model, and the engine picked for the person.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from cagentic import gateway as gateway_module
+from cagentic import (
+    hardware,
+    local_models,
+    magnitude,
+    model_hub,
+    ollama_support,
+    providers,
+    pull_progress,
+    pull_records,
+)
+from cagentic.agent import Agent
+from cagentic.gateway import Gateway
+from cagentic.ollama_client import OllamaClient
+
+GB = 1024**3
+REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+BIG_ID = f"hf:{REPO}/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+BIG = f"magnitude:{BIG_ID}"
+CARD = hardware.Hardware(ram=32 * GB, gpu="Card", vram=16 * GB)
+
+
+def row(model=BIG_ID, state="installed", **over):
+    return {
+        **magnitude.simplify({"modelId": model}),
+        **{"name": "Qwen4 35B A3B", "quant": "UD-Q4_K_M", "size": 35 * GB, "params": 35 * 10**9},
+        **{"state": state, "fit": "yes", "gpu": 12 * GB, "ram": 4 * GB},
+        **over,
+    }
+
+
+class Engine:
+    """Magnitude as this app sees it, without the program."""
+
+    def __init__(self):
+        self.asked: list[tuple[str, str]] = []
+        self.shown: list[dict] = []
+        self.suggested: list[dict] = []
+        self.refuse: Exception | None = None
+        self.alive = True
+        self.installed = self.started = 0
+        self.noted: set[str] = set()
+        self.thrown_away: list[str] = []
+
+    @property
+    def looked(self):
+        return time.monotonic()
+
+    def rows(self):
+        return [dict(m) for m in self.shown]
+
+    def known_models(self):
+        return []
+
+    def picks(self):
+        return self.suggested
+
+    def ensure(self):
+        self.started += not self.alive
+        self.alive = True
+        return True
+
+    def install(self):
+        self.installed += 1
+
+    def follow(self, model):
+        return next((m for m in self.rows() if m["id"] == model), None)
+
+    def note(self, model):
+        self.noted.add(model)
+
+    def unfinished(self):
+        return {model: 0.0 for model in self.noted}
+
+    def clean_up(self):
+        self.thrown_away += self.noted
+        return list(self.noted)
+
+    def finished(self, model):
+        self.noted.discard(model)
+
+    def discard(self, model):
+        self.finished(model)
+        self.thrown_away.append(model)
+        return True
+
+    def act(self, action, model):
+        self.asked.append((action, model))
+        if action == "pull" and self.refuse:
+            raise self.refuse
+
+    def delete(self, model):
+        self.asked.append(("rm", model))
+        self.shown = [m for m in self.shown if m["id"] != model]
+
+    def limit_context(self, _model):
+        pass
+
+    def stop(self):
+        pass
+
+
+@pytest.fixture()
+def engine(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    fake = Engine()
+    monkeypatch.setattr(magnitude, "engine", fake)
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+    monkeypatch.setattr(magnitude, "alive", lambda _url: fake.alive)
+    monkeypatch.setattr(local_models.Downloads, "ASK_EVERY", 0.01)
+    monkeypatch.setattr(local_models.Downloads, "MISSING", 0.05)
+    monkeypatch.setattr(local_models.Downloads, "RETRY_DELAYS", (0.01, 0.01))
+    return fake
+
+
+def failing(tag, **facts):
+    problem = magnitude._failure({"_tag": tag, **facts})
+    return row(state="failed", error=problem.text, problem=problem)
+
+
+def coming(done, total=9, **over):
+    return row(state="downloading", stage="downloading", completed=done, total=total, **over)
+
+
+@pytest.fixture()
+def gateway(engine, monkeypatch, tmp_path):
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(hardware, "detect", lambda refresh=False: CARD)
+    monkeypatch.setattr(OllamaClient, "list_models", lambda _self: ["qwen3:8b"])
+    monkeypatch.setattr(
+        OllamaClient, "list_models_detailed", lambda _self: [{"name": "qwen3:8b", "size": 5 * GB}]
+    )
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_k: [])
+    agent = Agent(OllamaClient(), "qwen3:8b", tmp_path, stream=True)
+    served = Gateway(agent, {}, port=0)
+    yield served
+    for pulls in (served.pulls, served.big_pulls):  # one clearing up would do so in the next test
+        pulls.stop(5)
+
+
+def until(check, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        found = check()
+        if found:
+            return found
+        time.sleep(0.01)
+    raise AssertionError("it never happened")
+
+
+def pull(gateway, state, spec=BIG):
+    return until(
+        lambda: next(
+            (p for p in gateway.list_pulls() if p["model"] == spec and p["state"] == state), None
+        )
+    )
+
+
+# -- which engine ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("architecture", "size", "installed", "expected"),
+    [
+        ("qwen4exp", 5, True, "ollama"),  # fits: Ollama is the default
+        ("qwen4exp", 24, False, "ollama"),  # slow there, but not worth a second program
+        ("qwen4exp", 24, True, "magnitude"),
+        ("qwen4exp", 60, False, "magnitude"),  # Ollama can't run it at all
+        ("llama", 60, True, "ollama"),  # not a kind Magnitude is any better at
+        ("gemma4", 60, True, "ollama"),
+    ],
+)
+def test_magnitude_only_gets_what_ollama_does_badly(architecture, size, installed, expected):
+    got = local_models.engine_for(architecture, "x/Model", size * GB, CARD, installed=installed)
+    assert got == expected
+
+
+def test_a_family_with_both_kinds_is_told_apart_by_its_name():
+    assert magnitude.suits("gemma4", "unsloth/gemma-4-26B-A4B-it-GGUF")
+    assert not magnitude.suits("gemma4", "unsloth/gemma-4-12B-it-GGUF")
+
+
+def files(monkeypatch):
+    def quant(label, size):
+        name = f"UD-{label}/Qwen4-35B-A3B-UD-{label}"
+        return {
+            **{"quant": f"UD-{label}", "label": f"UD-{label}", "size": size * GB, "split": True},
+            "files": [f"{name}-0000{n}-of-00002.gguf" for n in (2, 1)],
+            **{"downloadable": True, "model": f"hf.co/{REPO}:UD-{label}"},
+        }
+
+    info = {"repo": REPO, "quants": [quant("Q2_K", 10), quant("Q4_K_M", 30), quant("Q8_0", 60)]}
+    info |= {"recommended": f"hf.co/{REPO}:UD-Q4_K_M", "vision": False}
+    monkeypatch.setattr(model_hub, "hf_files", lambda _repo: info)
+    monkeypatch.setattr(model_hub, "architecture", lambda _repo: "qwen4exp")
+    monkeypatch.setattr(model_hub, "_described", lambda _repo: {})
+
+
+def test_one_file_list_sends_each_size_where_it_runs(gateway, monkeypatch):
+    files(monkeypatch)
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    small, middle, large = gateway.hub_files(REPO)["quants"]
+    # One rule for both engines: these used to be "Runs well", "Should run" and "Might run", and
+    # the last was for 60 GB on a computer with 48.
+    assert (small["model"], small["fit"]) == (f"hf.co/{REPO}:UD-Q2_K", "good")
+    assert small["fit_note"] == "Fits your graphics card"
+    assert (middle["model"], middle["fit"]) == (BIG, "good")
+    assert "a small part of it works at a time" in middle["fit_note"]
+    assert large["model"].startswith("magnitude:") and large["fit"] == "no"
+    assert "32 GB of memory and 16 GB on the graphics card" in large["fit_note"]
+    # One that is already in Ollama stays there, and so does one Magnitude said no to.
+    monkeypatch.setattr(
+        OllamaClient,
+        "list_models_detailed",
+        lambda _self: [{"name": f"hf.co/{REPO}:UD-Q4_K_M", "size": 1, "details": {}}],
+    )
+    gateway.big_pulls.refused.add(large["model"])
+    assert not any(local_models.is_big(q["model"]) for q in gateway.hub_files(REPO)["quants"])
+
+
+def test_a_model_completed_with_a_shared_part_stays_with_ollama(gateway, monkeypatch):
+    # Magnitude finds the parts of a model by the first one's name, and the last one has another
+    # (see `model_hub._add_shared_part`).
+    files(monkeypatch)
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    info = model_hub.hf_files(REPO)
+    for quant in info["quants"]:
+        quant.update({"shared": True, "files": [quant["files"][1], "ngram/Qwen4-ngram-Q8_0.gguf"]})
+    quants = gateway.hub_files(REPO)["quants"]
+    assert [q["model"] for q in quants] == [q["model"] for q in info["quants"]]
+
+
+def on_the_hub(monkeypatch, about, *files):
+    """One repository on Hugging Face: what it says about it, and its files."""
+
+    def get(path, params=None):
+        if path.endswith("/tree/main"):
+            return [{"type": "file", "path": p, "size": int(s * GB)} for p, s in files]
+        return {**about, "siblings": [{"rfilename": p} for p, _ in files]}
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+
+
+def test_a_repository_that_cannot_chat_says_so_when_it_is_opened(gateway, monkeypatch):
+    # Found by its full name. Its files used to have a green "Runs well" and a "Recommended".
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    about = {"pipeline_tag": "text-to-speech", "gguf": {"architecture": "llama"}}
+    on_the_hub(monkeypatch, about, ("orpheus-3b-Q4_K_M.gguf", 2), ("orpheus-3b-Q8_0.gguf", 4))
+    info = gateway.hub_files("canopylabs/orpheus-3b-GGUF")
+    assert "for speech or sound" in info["cannot_chat"]
+    assert info["unsupported"] == info["cannot_chat"]  # a warning, and "Download anyway"
+    assert info["recommended"] == "" and len(info["quants"]) == 2
+
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "llama"}}
+    on_the_hub(monkeypatch, about, ("Llama-3b-Q4_K_M.gguf", 2), ("Llama-3b-Q8_0.gguf", 4))
+    info = gateway.hub_files("canopylabs/orpheus-3b-GGUF")
+    assert (info["cannot_chat"], info["unsupported"]) == ("", "")
+    assert info["recommended"] == "hf.co/canopylabs/orpheus-3b-GGUF:Q4_K_M"
+    model_hub.clear_cache()
+
+
+def test_the_files_are_shown_when_nothing_else_is_known(gateway, monkeypatch):
+    def get(path, params=None):
+        if path.endswith("/tree/main"):
+            return [{"type": "file", "path": "Llama-3b-Q4_K_M.gguf", "size": GB}]
+        raise model_hub.HubError("Hugging Face returned an error (500).")
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+    info = gateway.hub_files("a/Llama-3b-GGUF")
+    assert [q["label"] for q in info["quants"]] == ["Q4_K_M"]
+    assert "error" not in info and not info["cannot_chat"]
+    model_hub.clear_cache()
+
+
+def test_no_longer_a_conversation_is_counted_than_the_model_can_take(gateway, monkeypatch):
+    # Phi 4 takes 16K at most, and Ollama gives it no more. With 32K counted, a file of 10 GB said
+    # "it needs about 16 GB, more than your graphics card has room for".
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "phi3"}}
+    fits = {}
+    for longest in (16384, 131072):
+        about["gguf"]["context_length"] = longest
+        on_the_hub(monkeypatch, about, ("phi-4-Q5_K.gguf", 9.9))
+        fits[longest] = gateway.hub_files("microsoft/phi-4-gguf")["quants"][0]["fit"]
+    assert fits == {16384: "good", 131072: "slow"}
+    model_hub.clear_cache()
+
+
+def unreadable(monkeypatch, *formats):
+    """An Ollama that can't open files in these formats."""
+    why = "Ollama can't run this model yet: this file is in a format that your Ollama can't open."
+    monkeypatch.setattr(
+        ollama_support,
+        "unreadable",
+        lambda _client, model: why if ollama_support.format_of(model) in formats else "",
+    )
+    return why
+
+
+def test_a_file_ollama_cannot_open_is_marked_and_never_suggested(gateway, monkeypatch):
+    # prism-ml/Ternary-Bonsai-2-9B-gguf, one of the most used repositories of Dec 2026. The first
+    # two said "Runs well", and the second had the "Recommended" on it.
+    why = unreadable(monkeypatch, "PTQ1_0", "PQ2_0")
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    name = "Ternary-Bonsai-2-9B"
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "qwen35"}}
+    files = [
+        (f"{name}-PTQ1_0.gguf", 1.95),
+        (f"{name}-PQ2_0-MTP-Q8_0.gguf", 2.6),
+        (f"{name}-Q2_0.gguf", 2.5),
+    ]
+    on_the_hub(monkeypatch, about, *files)
+    info = gateway.hub_files("prism-ml/Ternary-Bonsai-2-9B-gguf")
+    rows = {q["label"]: q for q in info["quants"]}
+    for label in ("PTQ1_0", "PQ2_0-MTP-Q8_0"):
+        assert rows[label]["unsupported"] == rows[label]["fit_note"] == why
+        assert rows[label]["fit"] == "unknown"
+    assert rows["Q2_0"]["fit"] == "good" and "unsupported" not in rows["Q2_0"]
+    assert info["recommended"] == rows["Q2_0"]["model"] and info["unsupported"] == ""
+
+    # Nothing else is there: the page warns, and offers to download it all the same.
+    on_the_hub(monkeypatch, about, *files[:2])
+    info = gateway.hub_files("prism-ml/Ternary-Bonsai-2-9B-gguf")
+    assert info["unsupported"] == why and info["recommended"] == ""
+    model_hub.clear_cache()
+
+
+@pytest.fixture()
+def roomy(monkeypatch):
+    """The owner's computer: a mixture of experts of 50 GB runs well, and fits no card."""
+    owner = hardware.Hardware(ram=63 * GB, gpu="Card", vram=16 * GB)
+    monkeypatch.setattr(hardware, "detect", lambda refresh=False: owner)
+
+
+def test_magnitude_gets_no_file_in_a_format_it_has_never_heard_of(gateway, roomy, monkeypatch):
+    # Ternary Bonsai 3.2 95B in PTQ1_0: 20 GB, a mixture of experts, larger than the card. The
+    # click would have started Magnitude, been refused by it, and then failed in Ollama.
+    unreadable(monkeypatch, "PTQ1_0", "NVFP4")
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "nemochonk"}}
+    name = "Ternary-Bonsai-3.2-95B-A7B"
+    on_the_hub(monkeypatch, about, (f"{name}-PTQ1_0.gguf", 19), (f"{name}-NVFP4.gguf", 50))
+    info = gateway.hub_files("a/Ternary-Bonsai-3.2-95B-A7B-GGUF")
+    first, second = info["quants"]
+    assert not local_models.is_big(first["model"]) and first["fit"] == "unknown"
+    # This one it reads, though an older Ollama doesn't.
+    assert local_models.is_big(second["model"]) and second["fit"] == "good"
+    assert "unsupported" not in second and info["recommended"] == second["model"]
+    model_hub.clear_cache()
+
+
+def test_bigger_models_are_suggested_beside_the_rest(gateway, engine, roomy):
+    picks = gateway.model_recommendations()["picks"]
+    assert picks[0]["role"] == "best"
+    big = [p for p in picks if p["role"] == "big"]
+    assert big and all(p["model"].startswith("magnitude:hf:") for p in big)
+    assert all(p["fit"] == "good" and p["fit_note"] and p["why"] for p in picks)
+    # What the person gets and waits for.
+    assert all("Larger than your graphics card" in p["why"] for p in big)
+    # Its own suggestions win once it has some, without the ones that fit the card anyway.
+    engine.suggested = [
+        {"id": "hf:a/b/small.gguf", "name": "Small", "size": 2 * GB, "desc": "", "speed": 90.0},
+        {"id": "hf:a/b/large.gguf", "name": "Large", "size": 36 * GB, "desc": "", "speed": 12.0},
+        {"id": "hf:a/b/slow.gguf", "name": "Slow", "size": 60 * GB, "desc": "", "speed": 4.0},
+        {"id": "hf:a/b/huge.gguf", "name": "Huge", "size": 240 * GB, "desc": "", "speed": 2.0},
+    ]
+    big = [p for p in gateway.model_recommendations()["picks"] if p["role"] == "big"]
+    assert [(p["title"], p["speed"]) for p in big] == [("Large", 12.0)]
+
+
+def test_no_model_is_suggested_twice_or_when_it_is_here(gateway, engine, roomy):
+    # Qwen 4 led the list for Ollama, stood in it once more for Magnitude, and was installed.
+    def suggested():
+        answer = gateway.model_recommendations()
+        names = [model_hub.identity(p.get("title") or p["model"]) for p in answer["picks"]]
+        assert len(set(names)) == len(names)
+        assert len([p for p in answer["picks"] if p["role"] == "big"]) <= 2
+        return names, answer["best_installed"]
+
+    names, best = suggested()
+    assert ("qwen4", "35b") in names and best == ""
+    engine.shown = [row()]
+    names, best = suggested()
+    assert names and ("qwen4", "35b") not in names and best == BIG
+    engine.shown = [row("hf:a/Mistral-5-Nano-95B-A7B-GGUF/x-Q4_K_M.gguf")]
+    names, _ = suggested()
+    assert ("qwen4", "35b") in names and ("mistral5nano", "95b") not in names
+
+
+def test_a_slow_ollama_does_not_hold_up_the_suggestions(gateway, engine, monkeypatch):
+    asked = threading.Event()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: asked.wait(20) and [])
+    try:
+        started = time.monotonic()
+        assert gateway.model_recommendations()["picks"]
+        assert time.monotonic() - started < 5
+    finally:
+        asked.set()
+
+
+def test_a_small_computer_is_not_offered_what_it_cannot_run(engine):
+    assert local_models.big_picks(hardware.Hardware(ram=8 * GB)) == []
+
+
+# -- one list ----------------------------------------------------------------
+
+
+def test_both_engines_share_the_installed_list_and_the_menu(gateway, engine):
+    engine.shown = [
+        row(),
+        # Magnitude also finds the files in Ollama's folder.
+        row("local:qwen3-8b:ab12", name="qwen3:8b", external=True, found_in="Ollama"),
+        row("local:mine:cd34", name="mine", external=True, found_in="LMStudio"),
+        row("hf:a/b/half.gguf", "downloading"),
+    ]
+    rows = {m["name"]: m for m in gateway.installed_models()["models"]}
+    assert list(rows) == [BIG, "magnitude:local:mine:cd34", "qwen3:8b"]
+    assert rows[BIG]["title"] == f"{REPO}:UD-Q4_K_M" and rows[BIG]["params"] == "35B"
+    assert rows["magnitude:local:mine:cd34"]["external"]
+    (group,) = gateway.model_catalog()["groups"]
+    assert group["id"] == "local" and [m["spec"] for m in group["models"]] == list(rows)
+    named = group["models"][0]
+    # The same words a Hugging Face model in Ollama gets.
+    assert (named["name"], named["owner"], named["source"]) == (
+        "Qwen4-35B-A3B",
+        "unsloth",
+        "huggingface",
+    )
+
+
+def test_a_chosen_big_model_is_called_gone_only_on_an_answer(gateway, engine, monkeypatch):
+    def missing():
+        return [
+            m["missing"]
+            for g in gateway.model_catalog()["groups"]
+            for m in g["models"]
+            if m["spec"] == BIG
+        ]
+
+    gateway._model_spec = BIG
+    engine.shown = [row()]
+    assert missing() == [False]
+    engine.shown = []  # it answers, and no longer has it
+    assert missing() == [True]
+    # Just started, it lists only part of its models; what it had before stands in.
+    monkeypatch.setattr(engine, "known_models", lambda: [row()])
+    assert missing() == [False]
+    monkeypatch.setattr(engine, "known_models", lambda: [])
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    assert missing() == [False]
+    monkeypatch.setattr(magnitude, "executable", lambda: None)  # uninstalled, models and all
+    assert missing() == [True]
+
+
+def test_the_size_of_a_model_comes_from_its_name_when_magnitude_does_not_say(engine):
+    engine.shown = [row("hf:LiquidAI/LFM2.5-8B-A1B-GGUF/x-Q4_0.gguf", params=0)]
+    assert local_models.installed(set())[0]["params"] == "8B"
+
+
+def test_ollama_being_down_does_not_hide_the_other_models(gateway, engine, monkeypatch):
+    def down(_self):
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", down)
+    engine.shown = [row()]
+    result = gateway.installed_models()
+    assert not result["available"] and [m["name"] for m in result["models"]] == [BIG]
+
+
+# -- one set of actions ------------------------------------------------------
+
+
+def test_a_download_moves_to_ready_in_the_shared_bar(gateway, engine):
+    engine.shown = [coming(3)]
+    entry, status = gateway.start_pull(BIG, "Qwen4")
+    assert status == 200 and entry["pull"]["label"] == "Qwen4"
+    until(lambda: pull(gateway, "running")["completed"] == 3)
+    assert gateway.is_busy()  # a restart would cut it off
+    # Once every byte is here it says "0 of 0", and the bar used to follow it back to nothing.
+    engine.shown = [row(state="downloading", stage="publishing", completed=0, total=0)]
+    until(lambda: pull(gateway, "running")["status"] == "Downloaded. Checking the files…")
+    assert pull(gateway, "running")["completed"] == 9
+    engine.shown = [row(tuning=True)]
+    until(lambda: pull(gateway, "running")["status"] == "Downloaded. Making sure it runs…")
+    engine.shown = [row()]
+    done = pull(gateway, "done")
+    assert (done["status"], done["completed"], done["total"]) == ("Ready to use", 9, 9)
+    assert not gateway.is_busy() and engine.asked == [("pull", BIG_ID)] and not engine.noted
+    assert gateway.dismiss_pull(BIG) == {"pulls": []}
+
+
+def test_the_first_model_is_chosen_whichever_engine_it_is_for(gateway, engine):
+    gateway._model_spec = ""
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"])
+    engine.shown = [row()]
+    pull(gateway, "done")
+    assert gateway._model_spec == BIG
+
+
+def test_a_download_too_big_after_all_says_so(gateway, engine):
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"])
+    engine.shown = [row(fit="no")]
+    done = pull(gateway, "done")
+    assert done["status"] == "Downloaded, but Magnitude can't run it"
+    assert done["warning"] == "It needs more memory than this computer has."
+
+
+def test_a_model_that_is_here_is_not_downloaded_again(gateway, engine):
+    engine.shown = [row()]
+    gateway.start_pull(BIG)
+    assert pull(gateway, "done")["status"] == "Already on this computer"
+    assert engine.asked == []
+
+
+def test_nothing_is_installed_before_a_yes(gateway, engine, monkeypatch):
+    monkeypatch.setattr(magnitude, "executable", lambda: None)
+    result, status = gateway.start_pull(BIG)
+    assert status == 200 and result["needs_setup"] and result["pulls"] == []
+    assert engine.installed == 0 and engine.asked == []
+    engine.shown = [row()]
+    gateway.start_pull(BIG, setup=True)
+    pull(gateway, "done")
+    assert engine.installed == 1
+
+
+def test_a_cancelled_download_is_thrown_away_in_magnitude_too(gateway, engine):
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: engine.asked)
+    assert gateway.cancel_pull(BIG)["pulls"][0]["state"] == "cancelled"
+    until(lambda: engine.thrown_away == [BIG_ID])
+
+
+def test_a_cancel_during_the_setup_downloads_nothing(gateway, engine, monkeypatch):
+    held, inside = threading.Event(), threading.Event()
+    monkeypatch.setattr(magnitude, "executable", lambda: None)
+    monkeypatch.setattr(engine, "install", lambda: (inside.set(), held.wait(5)))
+    gateway.start_pull(BIG, setup=True)
+    assert inside.wait(5)
+    gateway.cancel_pull(BIG)
+    held.set()
+    until(lambda: not [t for t in threading.enumerate() if t.name == "cagentic-pull"])
+    assert engine.asked == []
+
+
+def test_a_download_waits_out_a_night_without_internet(gateway, engine):
+    # Magnitude gives up after half a minute without a line, and Cagentic did after the fourth
+    # time: four short breaks in a night deleted 30 GB.
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"] == 3)
+    engine.shown = [failing("NetworkUnavailable")]
+    until(lambda: engine.asked.count(("pull", BIG_ID)) > 8)
+    waiting = pull(gateway, "running")
+    assert waiting["waiting"] and waiting["completed"] == 3  # what is here stays on the bar
+    assert waiting["status"].startswith("Hugging Face can't be reached.")
+    assert "goes on as soon as it can" in waiting["status"]
+    engine.shown = [coming(3)]  # it is asked again, and says what is here: nothing new yet
+    until(lambda: engine.asked[-1] == ("pull", BIG_ID))
+    engine.shown = [coming(5)]
+    until(lambda: not pull(gateway, "running")["waiting"])
+    engine.shown = [row()]
+    assert pull(gateway, "done")["status"] == "Ready to use"
+    assert engine.thrown_away == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "says", "can_retry"),
+    [
+        (failing("SourceUnavailable"), "Hugging Face doesn't have this file any more.", False),
+        (
+            failing("InsufficientDiskSpace", requiredBytes=36e9, availableBytes=12e9),
+            "This download needs 36.0 GB of disk space, and the drive Magnitude saves models on "
+            "has 12.0 GB free.",
+            True,
+        ),
+        (failing("HuggingFaceAccessRequired"), "Hugging Face won't hand over this model", True),
+        (failing("CorruptDownload"), "A downloaded piece was damaged.", True),
+    ],
+)
+def test_what_waiting_cannot_mend_ends_the_download_with_the_reason(
+    gateway, engine, failure, says, can_retry
+):
+    engine.shown = [failure]
+    gateway.start_pull(BIG)
+    failed = pull(gateway, "error")
+    assert failed["error"].startswith(says) and failed["can_retry"] is can_retry
+    until(lambda: engine.thrown_away == [BIG_ID])
+
+
+def test_a_download_goes_on_when_magnitude_was_gone_in_the_middle(gateway, engine):
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"] == 3)
+    answer = engine.rows
+    engine.rows = lambda: answer() if engine.alive else []
+    engine.alive = False
+    until(lambda: engine.started)  # and is asked again
+    until(lambda: engine.asked == [("pull", BIG_ID)] * 2)
+    engine.shown = [row()]
+    pull(gateway, "done")
+    assert engine.thrown_away == []
+
+
+def test_the_speed_is_shown_however_seldom_magnitude_is_asked(engine, monkeypatch):
+    # Each look at Magnitude is a process, which takes a slow computer more than a second. The
+    # speed came and went between two of them, or never came.
+    now = [1000.0]
+    monkeypatch.setattr(local_models.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(Engine, "looked", property(lambda _self: now[0] // 4 * 4))
+    meter = pull_progress.Meter(local_models._as_of)
+    meter.count(0)
+    seen = []
+    for _ in range(40):
+        now[0] += 1
+        meter.count(int(engine.looked - 1000) * 10**6)  # a megabyte a second
+        seen.append(meter.figures(int(engine.looked - 1000) * 10**6, 10**9))
+    assert all(f["rate"] == 10**6 and f["stalled"] == 0 for f in seen[8:])
+
+
+def test_a_download_somebody_stopped_in_magnitude_is_not_started_again(gateway, engine):
+    engine.shown = [coming(3)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"] == 3)
+    engine.shown = []
+    assert pull(gateway, "error")["error"].startswith("The download was stopped in Magnitude.")
+    assert engine.asked == [("pull", BIG_ID)]
+
+
+def test_a_name_somebody_typed_is_the_model_in_the_list(gateway, engine, monkeypatch):
+    # Magnitude takes "owner/repo:size" too, but lists the model under its id. The download was
+    # looked for under the typed name, "stopped", and went on behind the page's back.
+    files(monkeypatch)
+    engine.shown = [coming(3)]
+    started, status = gateway.start_pull(f"magnitude:{REPO}:ud-q4_k_m")
+    assert status == 200 and started["pull"]["model"] == BIG
+    until(lambda: engine.asked == [("pull", BIG_ID)])
+    assert gateway.start_pull(f"magnitude:https://huggingface.co/{REPO}")[0]["pull"]["model"] == BIG
+    said, status = gateway.start_pull(f"magnitude:{REPO}:Q3_K")
+    assert status == 400 and said["error"].startswith("That size isn't in this repository.")
+    assert gateway.start_pull("magnitude:--force")[1] == 400
+    gateway.cancel_pull(BIG)
+
+
+def test_quitting_ends_a_big_download_and_the_next_start_says_so(gateway, engine, monkeypatch):
+    engine.shown = [coming(3 * GB, 9 * GB)]
+    gateway.start_pull(BIG, "Qwen4")
+    until(lambda: pull(gateway, "running")["completed"])
+    assert gateway.quit_warning().startswith("Qwen4 is still downloading: 33%")
+    gateway.big_pulls.stop()
+    assert engine.thrown_away == [BIG_ID]
+    for sign in pull_records._signs.values():  # the process ends
+        sign.close()
+    monkeypatch.setattr(pull_records, "_signs", {})
+    later = local_models.Downloads(closes="Cagentic")
+    later.recall()
+    (left,) = later.list()
+    assert (left["model"], left["label"], left["state"]) == (BIG, "Qwen4", "error")
+    assert left["interrupted"] and left["error"] == (
+        "This download didn't finish, because Cagentic was closed. What had arrived was removed, "
+        "so a retry starts over."
+    )
+
+
+def test_after_a_crash_the_row_says_when_the_half_model_is_gone(engine):
+    records = pull_records.Records("Cagentic", table="magnitude_downloads")
+    records.begin(model_hub.pull_key(BIG), BIG, "Qwen4")
+    engine.note(BIG_ID)
+    for sign in pull_records._signs.values():
+        sign.close()
+    pull_records._signs.clear()
+    later = local_models.Downloads(closes="Cagentic")
+    later.recall()
+    assert later.list()[0]["error"].endswith("What had arrived is being removed.")
+    later.clear_interrupted()
+    assert later.list()[0]["error"].endswith(
+        "What had arrived was removed, so a retry starts over."
+    )
+
+
+def test_a_model_magnitude_refuses_goes_to_ollama_if_it_can_run_there(gateway, engine, monkeypatch):
+    files(monkeypatch)
+    started = []
+    monkeypatch.setattr(gateway.pulls, "start", lambda model, label: started.append((model, label)))
+    engine.refuse = magnitude.MagnitudeRefused("It needs 9 GB more memory.")
+    gateway.start_pull(BIG, "Qwen4")  # 30 GB is slow in Ollama here, but it runs
+    until(lambda: started)
+    until(lambda: not gateway.list_pulls())
+    assert started == [(f"hf.co/{REPO}:UD-Q4_K_M", "Qwen4")]
+    large = BIG.replace("Q4_K_M", "Q8_0")
+    gateway.start_pull(large)
+    assert pull(gateway, "error", large)["error"] == "It needs 9 GB more memory."
+    assert len(started) == 1
+
+
+def test_load_and_unload_are_the_same_buttons(gateway, engine, monkeypatch):
+    engine.shown = [row()]
+    status, code = gateway.load_model(BIG)
+    assert code == 200 and status["big"]
+    assert [(m["name"], m["state"]) for m in status["models"]] == [(BIG, "loading")]
+    until(lambda: ("load", BIG_ID) in engine.asked)
+    engine.shown = [row(state="loaded", memory=20 * GB)]
+    (loaded,) = gateway.memory_status()["models"]
+    assert (loaded["size"], loaded["cpu_percent"]) == (20 * GB, 25)
+    assert gateway.unload_model("", everything=True)[1] == 200
+    assert engine.asked[-1] == ("stop", BIG_ID)
+
+
+def test_a_load_that_fails_says_why_on_its_row(gateway, engine, monkeypatch):
+    monkeypatch.setattr(local_models.Memory, "SETTLE", 0.0)
+    engine.shown = [row(error="Not enough memory.")]
+    gateway.load_model(BIG)
+    failed = until(
+        lambda: next((m for m in gateway.memory_status()["models"] if m["state"] == "error"), None)
+    )
+    assert failed["error"] == "Not enough memory."
+
+
+@pytest.fixture()
+def ollamas(monkeypatch):
+    """What Ollama has in memory, and gives up when it is asked to."""
+    inside = {"qwen3:8b": 6 * GB, "gemma4:4b": 3 * GB}
+    monkeypatch.setattr(
+        OllamaClient,
+        "loaded_models",
+        lambda _self, **_k: [{"name": n, "size": size} for n, size in inside.items()],
+    )
+    monkeypatch.setattr(
+        OllamaClient, "unload", lambda _self, name, **_k: inside.pop(name, 0) or True
+    )
+    return inside
+
+
+def test_a_load_waits_until_the_other_engine_has_left_the_memory(
+    gateway, engine, ollamas, monkeypatch
+):
+    # The load began the moment Ollama had been told, and Magnitude fitted a 35 GB model into
+    # what was free at that moment: next to nothing of the graphics card.
+    agreed = []
+    monkeypatch.setattr(
+        OllamaClient, "unload", lambda _self, name, **_k: bool(agreed.append(name) or True)
+    )
+    gateway.load_model(BIG)
+    until(lambda: sorted(agreed) == ["gemma4:4b", "qwen3:8b"])
+    time.sleep(0.3)
+    assert engine.asked == []
+    ollamas.clear()
+    until(lambda: engine.asked == [("load", BIG_ID)])
+
+
+def test_a_model_that_is_answering_keeps_its_memory_until_it_is_done(gateway, engine, ollamas):
+    # "Load" on a model of the other engine during a reply loaded it into what the first one left
+    # over, where it stayed slow. The other models go at once.
+    gateway._begin_reply(lambda *a: None)
+    gateway.load_model(BIG)
+    until(lambda: list(ollamas) == ["qwen3:8b"])
+    time.sleep(0.3)
+    assert engine.asked == [] and list(ollamas) == ["qwen3:8b"]
+    gateway._end_reply()
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    assert not ollamas
+
+
+def test_a_load_says_that_it_waits_for_a_reply_and_can_be_cancelled(gateway, engine, monkeypatch):
+    assert "error" not in gateway.set_model(BIG)
+    engine.shown = [row(state="loaded")]
+    gateway._begin_reply(lambda *a: None)
+    gateway.load_model("qwen3:8b")
+    until(lambda: [m["waits_for"] for m in gateway.model_memory.rows()] == ["reply"])
+    gateway.unload_model("qwen3:8b")
+    gateway._end_reply()
+    time.sleep(0.3)
+    assert gateway.model_memory.rows() == []
+    assert engine.asked == []  # and nobody freed the other one for it
+
+
+def test_delete_is_the_same_button_too(gateway, engine):
+    engine.shown = [row()]
+    result, status = gateway.delete_local_model(BIG)
+    assert status == 200 and [m["name"] for m in result["models"]] == ["qwen3:8b"]
+    assert engine.asked == [("rm", BIG_ID)]
+    assert gateway.delete_local_model("magnitude:--force")[1] == 400
+
+
+def test_after_a_delete_the_next_model_is_one_the_list_shows(gateway, engine):
+    copy = row("local:qwen3-8b:5fcea1302ac6", name="qwen3:8b", found_in="Ollama", external=True)
+    engine.shown = [row(), copy]
+    assert "error" not in gateway.set_model(BIG)
+    result, status = gateway.delete_local_model(BIG)
+    assert status == 200 and result["model"] == "qwen3:8b"
+
+
+def test_magnitudes_refusals_do_not_quote_its_command_line():
+    told = "Q4 needs 184.4 GB more memory than this computer can provide. Download it anyway with: "
+    error = magnitude._error(told + "magnitude models pull x --force")
+    assert isinstance(error, magnitude.MagnitudeRefused)
+    assert str(error) == (
+        "This model needs 184.4 GB more memory than this computer has. Try a smaller one."
+    )

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import collections
 import json
+import sys
 import threading
+import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -259,7 +263,7 @@ def test_missing_folder_project_load_does_not_switch_session(tmp_path, monkeypat
     current_id = gw.new_chat()["id"]
     folder.rmdir()
     result = gw.load_chat(folder_id)
-    assert "cannot load chat project" in result["error"]
+    assert "folder" in result["error"] and str(folder) in result["error"]
     assert gw.session["id"] == current_id
 
 
@@ -293,44 +297,42 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
     order = []
     title_requests = []
 
-    def fake_title(model, messages, **_kwargs):
-        title_requests.append(messages)
+    def fake_title(model, prompt):
+        title_requests.append(prompt)
         order.append("title-call")
-        return {"content": "**Gateway Reliability Fixes**"}
+        return "**Gateway Reliability Fixes**"
 
     def fake_turn(message, **_kwargs):
+        gw.engine.messages.append({"role": "user", "content": message, "_id": message})
+        yield Message("user", {"text": message, "id": message})
+        gw.engine.get_ready()
         order.append("reply")
-        gw.engine.messages.extend(
-            [
-                {"role": "user", "content": message},
-                {"role": "assistant", "content": "Done."},
-            ]
-        )
+        gw.engine.messages.append({"role": "assistant", "content": "Done."})
         yield Message("assistant", {"text": "Done."})
         yield Message("done", {})
 
-    monkeypatch.setattr(gw.engine.client, "chat", fake_title)
+    monkeypatch.setattr(gw.engine.client, "short_answer", fake_title)
     monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
 
-    events = []
+    titled = []
 
     def emit(kind, data):
-        events.append((kind, data))
         if kind == "chat_titled":
             order.append("titled")
+            titled.append(data["title"])
+            assert data["id"] == gw.session["id"]
             # The chat is listed, under its title, while the reply is still to come.
             listed = {c["id"]: c["title"] for c in sessions.list_all()}
-            assert listed.get(gw.session["id"]) == "Gateway Reliability Fixes"
+            assert listed.get(gw.session["id"]) == data["title"]
 
     gw.run_turn("Please improve gateway reliability", emit)
-    assert order == ["title-call", "titled", "reply"]
-    assert events[0] == (
-        "chat_titled",
-        {"id": gw.session["id"], "title": "Gateway Reliability Fixes"},
-    )
+    # Listed the moment it is sent, under its first words, and named before the reply.
+    assert order == ["titled", "title-call", "titled", "reply"]
+    assert titled == ["Please improve gateway reliability", "Gateway Reliability Fixes"]
     # Asked from the user's words alone: there is no reply yet.
-    assert "Please improve gateway reliability" in title_requests[0][0]["content"]
-    assert "assistant:" not in title_requests[0][0]["content"]
+    assert "Please improve gateway reliability" in title_requests[0]
+    assert "assistant:" not in title_requests[0]
     assert gw.session["title"] == "Gateway Reliability Fixes"
     assert sessions.load(gw.session["id"])["title"] == "Gateway Reliability Fixes"
     assert sessions.load(gw.session["id"])["messages"][-1]["content"] == "Done."
@@ -339,27 +341,40 @@ def test_a_new_chat_is_titled_before_its_first_reply(tmp_path, monkeypatch):
     assert len(title_requests) == 1
 
 
+def _watch(thread, done, seconds):
+    """Wait for *done*, and say what *thread* was doing all that time, for the failure message."""
+    seen = collections.Counter()
+    until = time.monotonic() + seconds
+    while not done.wait(0.02) and time.monotonic() < until:
+        frame = sys._current_frames().get(thread.ident)
+        own = [f for f in traceback.extract_stack(frame) if "cagentic" in f.filename.lower()]
+        seen[" > ".join(f"{f.name}:{f.lineno}" for f in own[-4:])] += 1
+    return seen.most_common(8)
+
+
 def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch, 19011)
     title_started = threading.Event()
     release_title = threading.Event()
     replies = []
 
-    def slow_title(_model, _messages, **_kwargs):
+    def slow_title(_model, _prompt):
         title_started.set()
         release_title.wait(5)
-        return {"content": "Original Chat Title"}
+        return "Original Chat Title"
 
-    def fake_turn(message, **_kwargs):
-        replies.append(message)
-        yield Message("done", {})
+    def reply(messages=(), **_kwargs):
+        replies.append(messages[-1]["content"])
+        yield ("done", {"message": {"role": "assistant", "content": "Done."}})
 
     old_id = gw.session["id"]
-    monkeypatch.setattr(gw.engine.client, "chat", slow_title)
-    monkeypatch.setattr(gw.engine, "submit_message", fake_turn)
+    monkeypatch.setattr(gw.engine.client, "short_answer", slow_title)
+    monkeypatch.setattr(gw.engine.client, "chat_stream_assembled", reply)
+    monkeypatch.setattr(gw, "_bring_in_model", lambda *_a: 0)  # there is no Ollama here
     turn = threading.Thread(target=gw.run_turn, args=("First message", lambda *_args: None))
     turn.start()
-    assert title_started.wait(1)
+    busy_with = _watch(turn, title_started, 1)
+    assert title_started.is_set(), busy_with
 
     # New chat stops the waiting turn rather than queueing behind the model call.
     current = gw.new_chat()
@@ -368,8 +383,11 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     turn.join(2)
     assert not turn.is_alive()
     assert replies == []
-    # A turn stopped before its reply leaves no empty chat behind.
-    assert sessions.load(old_id) is None
+    # What was typed is still there, in a chat named after it.
+    kept = sessions.load(old_id)
+    said = kept["messages"]
+    assert (said[0]["content"], said[-1]["ending"]["how"]) == ("First message", "stopped")
+    assert kept["title"] == "First message"
     release_title.set()
 
     # And the stop does not carry over into the next turn.
@@ -435,9 +453,10 @@ def test_context_compact_is_hidden_persistent_and_idempotent(tmp_path, monkeypat
     assert result["after"] < result["before"]
     assert result["usage"]["input"] == result["after"]
     assert all(SUMMARY_MARKER not in m.get("content", "") for m in result["messages"])
-    assert [m["content"] for m in result["messages"] if m["role"] == "user"] == [
-        m["content"] for m in original if m["role"] == "user"
-    ][-6:]
+    # The person keeps the whole chat; a line shows where the model's own view begins.
+    users = [m for m in result["messages"] if m["role"] == "user"]
+    assert [m["content"] for m in users] == [m["content"] for m in original if m["role"] == "user"]
+    assert sum(1 for m in users if m.get("summary_above")) == 1
     stored = sessions.load(session_id)
     summaries = [
         m
