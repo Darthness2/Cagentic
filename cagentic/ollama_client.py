@@ -1044,6 +1044,7 @@ class OllamaClient:
 
         `context` is the longest window it was trained for, `layers` how many can
         go on the graphics card, `parameters` the defaults its Modelfile sets.
+        `vision` says whether it can look at a picture, and is absent when Ollama doesn't say.
         Best-effort: anything that can't be read is 0 or empty, never guessed.
         """
         out: dict[str, Any] = {"context": 0, "layers": 0, "parameters": {}}
@@ -1054,6 +1055,8 @@ class OllamaClient:
             return out
         if not isinstance(data, dict):
             return out
+        if isinstance(data.get("capabilities"), list):
+            out["vision"] = "vision" in data["capabilities"]
         info = data.get("model_info")
         if isinstance(info, dict):
             # Keys are prefixed by architecture ("qwen3.context_length"). Vision parts have

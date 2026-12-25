@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import logging
 import math
@@ -31,6 +32,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,6 +41,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import (
     command_utils,
+    documents,
     hang_up,
     hardware,
     inbox,
@@ -116,6 +119,12 @@ LAN_PAUSED = (
 STILL_WORKING = "Cagentic is still working on the previous message."
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
+
+# What Edit and Regenerate get for a message the page still shows and the chat no longer has.
+NOT_IN_CHAT = (
+    "This message is no longer in the saved chat, so it can't be sent again. "
+    "Write a new message instead."
+)
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
@@ -280,6 +289,31 @@ def _visible_user_indices(messages: list[dict]) -> list[int]:
     return [index for index, message in enumerate(messages) if is_turn_start(message)]
 
 
+def _name_user_messages(messages: list[dict]) -> None:
+    """Give the user's messages ids in a chat saved before the engine did.
+
+    Worked out from the message, so a page that is still open after the app restarted
+    asks for the same ones.
+    """
+    for n, index in enumerate(_visible_user_indices(messages)):
+        message = messages[index]
+        if not message.get("_id"):
+            seed = f"{n}\n{message.get('content')}".encode("utf-8", "replace")
+            message["_id"] = hashlib.sha256(seed).hexdigest()[:32]
+
+
+def _find_user_message(messages: list[dict], index: int, message_id: str = "") -> int | None:
+    """Where the message a client means sits, or None when the chat no longer has it.
+
+    By id, which names one message whatever the page shows. Only a client that has no
+    ids is answered by position among the visible user messages.
+    """
+    if message_id:
+        return next((i for i, m in enumerate(messages) if m.get("_id") == message_id), None)
+    visible = _visible_user_indices(messages)
+    return visible[index] if 0 <= index < len(visible) else None
+
+
 class _GatewayHTTPServer(ThreadingHTTPServer):
     # Makes a quick stop/start reliable when the old listener is in TIME_WAIT.
     allow_reuse_address = True
@@ -290,6 +324,7 @@ class _ClientGone(Exception):
 
 
 from .engine import (
+    _MAX_IMAGE_BYTES,
     SENT_IN_PART,
     SMALL_WINDOW,
     _calls_of,
@@ -307,8 +342,19 @@ UPLOAD_DIR = ".cagentic/uploads"
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 # One page of browser context; a whole article would swamp the turn.
 MAX_PAGE_CONTEXT = 8000
-_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
-_UNSAFE_NAME_RX = re.compile(r"[^A-Za-z0-9._-]+")
+_PICTURE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+_IMAGE_SUFFIXES = set(_PICTURE_TYPES)
+# Letters of every alphabet stay: "ödev şeması.xlsx" came back from a reload as "_dev_emas_.xlsx".
+_UNSAFE_NAME_RX = re.compile(r"[^\w .()&,+-]+")
+# Names that Windows keeps for devices, with any extension.
+_DEVICE_NAME_RX = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\.|$)", re.I)
 # An @path in a message, quoted when it holds spaces: the pattern the page writes and reads.
 _MENTION_RX = re.compile(r'(?<!\S)@(?:"([^"]+)"|(\S+))')
 
@@ -317,15 +363,17 @@ def _safe_upload_name(name: str) -> str:
     """Reduce a browser-supplied filename to something safe to join onto a path.
 
     Deliberately strict rather than clever: strip every directory component,
-    collapse anything outside [A-Za-z0-9._-], and refuse names that are only
-    dots. `_resolve_contained` is still the real boundary — this just means a
-    hostile name never gets that far.
+    collapse anything but letters, digits and a few harmless marks, and refuse
+    names that are only dots. `_resolve_contained` is still the real boundary —
+    this just means a hostile name never gets that far.
     """
     base = str(name or "").replace("\\", "/").split("/")[-1].strip()
-    base = _UNSAFE_NAME_RX.sub("_", base).strip("._")
-    if not base:
-        return ""
-    return base[:120]
+    # A Mac spells "ö" as "o" and two dots, which are not a letter.
+    base = _UNSAFE_NAME_RX.sub("_", unicodedata.normalize("NFC", base)).strip("._ ")
+    if _DEVICE_NAME_RX.match(base):
+        base = "_" + base
+    # Cut from the middle: the end says what kind of file it is.
+    return base if len(base) <= 120 else base[:100].rstrip() + base[-20:]
 
 
 def _search_snippet(messages: list, needle: str, width: int = 90) -> str:
@@ -347,7 +395,7 @@ def _upload_kind(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in _IMAGE_SUFFIXES:
         return "image"
-    if suffix in {".pdf", ".docx"}:
+    if documents.is_document(path):
         return "document"
     return "text"
 
@@ -401,8 +449,8 @@ class _ReplyRecord:
     def note(self, kind: str, data: dict) -> None:
         """Take one event of the turn, before the page gets it."""
         if kind in ("info", "warn"):
-            if data["text"] == SENT_IN_PART:
-                return  # render_messages says it, for as long as it is so
+            if data["text"] == SENT_IN_PART or data.get("topic"):
+                return  # the message itself shows it: read in part, or the files it came with
             if self._arriving and not data.get("restart"):
                 self._held.append({"text": data["text"]})  # it belongs below what is arriving
             else:
@@ -1402,6 +1450,15 @@ class Gateway:
         finally:
             self._calls.pop(id(engine), None)
 
+    def _claim_turn(self, timeout: float = 20.0) -> bool:
+        """Take the turn lock for a new message, or say that a reply is running.
+
+        A reply that was stopped is waited for: a model still reading the prompt only notices
+        at its first word, and the message sent right after Stop was refused until then."""
+        if self._turn_lock.acquire(blocking=False):
+            return True
+        return self.engine._abort_turn and self._turn_lock.acquire(timeout=timeout)
+
     def is_busy(self) -> bool:
         """Is a turn in flight, on the main engine or any saved-session actor?
 
@@ -1467,8 +1524,12 @@ class Gateway:
             if role == "user":
                 if i in visible_users:
                     text = _display_user_content(m)
-                    shown: dict = {"role": "user", "content": text}
+                    shown: dict[str, Any] = {"role": "user", "content": text}
                     attachments = _attachments(text, uploads)
+                    if m.get("_id"):
+                        shown["id"] = m["_id"]
+                    if m.get("_replaced"):
+                        shown["replaced"] = True
                     if attachments:
                         shown["attachments"] = attachments
                     if summarised is not None and visible_users.index(i) == summarised:
@@ -1589,16 +1650,17 @@ class Gateway:
 
         safe = _safe_upload_name(name)
         if not safe:
-            return {"error": "invalid file name"}, 400
+            return {"error": "This file's name can't be used. Rename it and add it again."}, 400
         try:
             raw = base64.b64decode(data_b64 or "", validate=True)
         except (ValueError, TypeError):
             return {"error": "attachment was not valid base64"}, 400
         if not raw:
-            return {"error": "attachment was empty"}, 400
-        if len(raw) > MAX_UPLOAD_BYTES:
-            limit = MAX_UPLOAD_BYTES // (1024 * 1024)
-            return {"error": f"attachment is larger than {limit}MB"}, 413
+            return {"error": "This file is empty."}, 400
+        picture = Path(safe).suffix.lower() in _IMAGE_SUFFIXES
+        most = _MAX_IMAGE_BYTES if picture else MAX_UPLOAD_BYTES
+        if len(raw) > most:
+            return {"error": f"This file is larger than {most // (1024 * 1024)} MB."}, 413
 
         chat_id = str(self.session.get("id") or "chat")
         rel = f"{UPLOAD_DIR}/{_safe_upload_name(chat_id) or 'chat'}/{safe}"
@@ -1620,7 +1682,12 @@ class Gateway:
             target.write_bytes(raw)
         except OSError as exc:
             _log.warning("upload failed", exc_info=True)
-            return {"error": f"could not save attachment: {exc}"}, 500
+            return {"error": f"The file could not be saved: {exc.strerror or exc}."}, 500
+        problem, chars = ("", 0) if picture else documents.check(target)
+        if problem:
+            with contextlib.suppress(OSError):
+                target.unlink()
+            return {"error": problem}, 415
 
         try:
             # Compare against the RESOLVED workspace: _resolve_contained hands
@@ -1643,13 +1710,33 @@ class Gateway:
             "path": mention,
             "size": len(raw),
             "kind": kind,
+            "chars": chars,
+            # Said while there is still time to pick another model.
+            "unseen": picture and self.engine.sees_pictures(self.agent.model) is False,
         }, 200
+
+    def read_picture(self, path: str) -> tuple[bytes, str] | None:
+        """A picture someone sent, for the page to show in their message. Only what save_upload
+        wrote, and only pictures: this is not a way to read the workspace."""
+        from .tools import PathEscapeError, _resolve_contained
+
+        workspace = self.agent.state.workspace
+        kind = _PICTURE_TYPES.get(Path(path).suffix.lower())
+        try:
+            target = _resolve_contained(path, workspace)
+            uploads = _resolve_contained(UPLOAD_DIR, workspace)
+            if kind and target.is_relative_to(uploads):
+                return target.read_bytes(), kind
+        except (PathEscapeError, OSError, ValueError):
+            pass
+        return None
 
     def context_status(self) -> dict:
         """The context meter for the open chat, whether or not a reply is running."""
         return {"id": self.session["id"], **self.engine.context_usage()}
 
     def current_chat(self) -> dict:
+        _name_user_messages(self.engine.messages)
         current = {
             "id": self.session["id"],
             "title": self.session.get("title") or "New chat",
@@ -3881,36 +3968,83 @@ class Gateway:
 
     # -- a chat turn --------------------------------------------------------
 
-    def edit_and_resend(self, index: int, message: str, emit) -> None:
-        """Truncate history after the *index*-th user message, replace its text
-        with *message*, and re-run the turn from that point."""
+    def edit_and_resend(
+        self, index: int, message: str, emit, message_id: str = "", prelocked: bool = False
+    ) -> None:
+        """Truncate history after the user message named by *message_id* (or, for a client
+        without ids, the *index*-th one), replace its text with *message*, and re-run the turn
+        from that point."""
         # Like delete_message and the other history-mutators, interrupt any
         # in-flight turn first so it can't keep appending into the history we
         # are about to rewrite.
-        if not self._interrupt_turn():
+        if not prelocked and not self._interrupt_turn():
             emit("error", {"text": STILL_WORKING, "refused": True})
             return
-        # Find user messages in the engine's message list
-        user_indices = _visible_user_indices(self.engine.messages)
-        if index < 0 or index >= len(user_indices):
+        target = _find_user_message(self.engine.messages, index, message_id)
+        if target is None:
             self._turn_lock.release()
-            emit("error", {"text": f"invalid message index {index}", "refused": True})
+            emit("error", {"text": NOT_IN_CHAT, "refused": True})
             return
-        target = user_indices[index]
+        # The web page it was sent with belongs to the question, not to one answer.
+        page = str(self.engine.messages[target].get("_page_context") or "")
         # Truncate to before the target user message so submit_message adds it fresh
-        self.engine.messages = self.engine.messages[:target]
-        self._run_on_main(message, message, emit)
+        before = self.engine.messages
+        self.engine.messages = before[:target]
+        self._run_on_main(message, emit, page=page, replaces=(before, target))
 
-    def delete_message(self, index: int) -> dict:
-        """Delete the *index*-th user message and everything after it."""
+    def _settle_edit(self, before: list[dict], target: int) -> None:
+        """What becomes of the messages that an edit or a regenerate took out of the chat.
+
+        With a new answer there, they stay with the message that took their place, one click away
+        (swap_version) until the next message is sent. Stopped or failed before a word was
+        written, the edit is undone: a good reply was gone, with nothing in its place.
+        """
+        messages, removed = self.engine.messages, before[target:]
+        known = {m.get("_id") for m in before}
+        at = next(
+            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
+        )
+        answer = messages[at + 1 :] if at is not None else []
+        if at is not None and any(
+            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
+        ):
+            messages[at]["_replaced"] = [
+                {k: v for k, v in m.items() if k != "_replaced"} for m in removed
+            ]
+        else:
+            self.engine.messages = messages[:at] + removed
+
+    def swap_version(self, message_id: str) -> dict:
+        """Show what the last Edit or Regenerate replaced, and keep what replaced it instead."""
+        if not self._interrupt_turn():
+            return {"error": STILL_WORKING}
+        try:
+            messages = self.engine.messages
+            target = _find_user_message(messages, -1, message_id) if message_id else None
+            other = messages[target].get("_replaced") if target is not None else None
+            if target is None or not other:
+                return {"error": "The other version is no longer in the saved chat."}
+            shown = [dict(m) for m in messages[target:]]
+            shown[0].pop("_replaced", None)
+            self.engine.messages = [
+                *messages[:target],
+                {**other[0], "_replaced": shown},
+                *other[1:],
+            ]
+            self._save_current()
+            return self.current_chat()
+        finally:
+            self._turn_lock.release()
+
+    def delete_message(self, index: int, message_id: str = "") -> dict:
+        """Delete a user message (see _find_user_message) and everything after it."""
         locked = self._interrupt_turn()
         if not locked:
             return {"error": STILL_WORKING}
         try:
-            user_indices = _visible_user_indices(self.engine.messages)
-            if index < 0 or index >= len(user_indices):
-                return {"error": f"invalid message index {index}"}
-            target = user_indices[index]
+            target = _find_user_message(self.engine.messages, index, message_id)
+            if target is None:
+                return {"error": "This message is no longer in the saved chat."}
             # Truncate everything from this user message onward
             self.engine.messages = chat_before(self.engine.messages, target)
             self._save_current()
@@ -3924,16 +4058,29 @@ class Gateway:
         if not prelocked and not self._turn_lock.acquire(blocking=False):
             emit("error", {"text": STILL_WORKING, "refused": True})
             return
-        self._run_on_main(self._consume_pending_context(message), message, emit, panels)
+        page = self._consume_pending_context(message).removesuffix(message).strip()
+        self._run_on_main(message, emit, panels, page)
 
-    def _run_on_main(self, message: str, shown: str, emit, panels: bool | None = None) -> None:
+    def _run_on_main(
+        self,
+        message: str,
+        emit,
+        panels: bool | None = None,
+        page: str = "",
+        replaces: tuple[list[dict], int] | None = None,
+    ) -> None:
         """A turn of the chat that is open, for a caller that holds the turn lock; it is released
-        here."""
+        here.
+
+        *replaces* is the chat before an edit, and where in it the edited message was.
+        """
         self._begin_reply(emit)
         try:
-            self._answer(self.engine, self.session, message, shown, emit, panels)
+            self._answer(self.engine, self.session, message, emit, panels, page)
         finally:
             wrote_it = self._end_reply()
+            if replaces:
+                self._settle_edit(*replaces)
             try:
                 self._save_current()
             except Exception:
@@ -3943,13 +4090,22 @@ class Gateway:
                 self._hand_over_memory(wrote_it)
 
     def _answer(
-        self, engine, session: dict, message: str, shown: str, emit, panels: bool | None = None
+        self,
+        engine,
+        session: dict,
+        message: str,
+        emit,
+        panels: bool | None = None,
+        page: str = "",
     ) -> None:
         """One message and its reply, the same whichever way it was sent.
 
-        *shown* is what the person typed; *message* can carry more, for the model. However this
-        ends, the engine leaves the message and what was written of the reply in the chat.
+        *page* is the text of the web pages added to the message. However this ends, the engine
+        leaves the message and what was written of the reply in the chat.
         """
+        # Going on from this version is the choice between the two (see _settle_edit).
+        for earlier in engine.messages:
+            earlier.pop("_replaced", None)
         record = _ReplyRecord(engine)
         with self._stoppable(engine) as call:
             try:
@@ -3961,11 +4117,13 @@ class Gateway:
                 # turn and are put back before anything else uses the shared engine.
                 with self._chat_settings_applied(session, engine, engine.state, panels=panels):
                     if nameless and not self._title_before_reply(
-                        engine, session, shown, emit, call
+                        engine, session, message, emit, call
                     ):
-                        engine.stopped_unanswered(message, shown)
+                        engine.stopped_unanswered(message, page_context=page)
                         return
-                    for ev in engine.submit_message(message, display_prompt=shown):
+                    for ev in engine.submit_message(
+                        message, display_prompt=message, page_context=page
+                    ):
                         record.note(ev.kind, ev.data)
                         emit(ev.kind, ev.data)
             except _ClientGone:
@@ -4077,7 +4235,7 @@ class Gateway:
         try:
             # A saved-session actor has its own engine and state, so its chat's profile and mode
             # apply here without touching the primary engine at all.
-            self._answer(engine, data, message, message, emit, panels)
+            self._answer(engine, data, message, emit, panels)
         finally:
             self._thread_context.emit = None
             self._thread_context.engine = None
@@ -4486,13 +4644,17 @@ class Gateway:
             user_indices = _visible_user_indices(self.engine.messages)
             if not user_indices:
                 return {"ok": False, "text": "nothing to retry yet"}
-            visible_index = len(user_indices) - 1
-            content = str(self.engine.messages[user_indices[-1]].get("content") or "").strip()
-            return {
-                "ok": True,
-                "text": "retrying the most recent message",
-                "action": {"type": "retry", "index": visible_index, "message": content},
+            last = self.engine.messages[user_indices[-1]]
+            # What the user wrote, not what the model was sent: re-sending the text of an
+            # attached file as the message put the whole file in the bubble, and in the chat twice.
+            again: dict[str, Any] = {
+                "type": "retry",
+                "index": len(user_indices) - 1,
+                "message": _display_user_content(last),
             }
+            if last.get("_id"):
+                again["id"] = last["_id"]
+            return {"ok": True, "text": "retrying the most recent message", "action": again}
 
         return {
             "ok": False,
@@ -4707,6 +4869,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return
         if path == "/api/bootstrap":
             self._json(self._gw().bootstrap())
+        elif path == "/api/upload":
+            asked = parse_qs(urlparse(self.path).query).get("path") or [""]
+            found = self._gw().read_picture(asked[0])
+            if found:
+                self._send(*found)
+            else:
+                self._json({"error": "not found"}, status=404)
         elif path == "/api/settings":
             self._json(self._gw().get_settings())
         elif path == "/api/tuning":
@@ -4850,7 +5019,7 @@ class _Handler(BaseHTTPRequestHandler):
             elif not gw._model_spec:
                 self._json({"error": NO_MODEL}, status=409)
                 return
-            elif not gw._turn_lock.acquire(blocking=False):
+            elif not gw._claim_turn():
                 # Reject before beginning an SSE response. The browser can
                 # then roll back its optimistic user bubble and restore the
                 # draft instead of displaying a rejected message as sent.
@@ -4873,11 +5042,26 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chat/edit":
             b = self._body()
-            self._stream_chat_edit(int(b.get("index", 0)), str(b.get("message", "")).strip())
+            message_id = str(b.get("id") or "")
+            # The turn first: an edit that was stopped puts the old message back as it ends.
+            if not gw._interrupt_turn():
+                self._json({"error": STILL_WORKING}, status=409)
+                return
+            if message_id and _find_user_message(gw.engine.messages, -1, message_id) is None:
+                # Answered before the stream begins, so the page can leave the chat as it is.
+                gw._turn_lock.release()
+                self._json({"error": NOT_IN_CHAT}, status=409)
+                return
+            self._stream_chat_edit(
+                int(b.get("index") or 0), str(b.get("message", "")).strip(), message_id
+            )
+            return
+        if path == "/api/chat/swap":
+            self._json(gw.swap_version(str(self._body().get("id") or "")))
             return
         if path == "/api/chat/delete-msg":
             b = self._body()
-            self._json(self._gw().delete_message(int(b.get("index", 0))))
+            self._json(gw.delete_message(int(b.get("index") or 0), str(b.get("id") or "")))
             return
         if path == "/api/answer":
             b = self._body()
@@ -5162,7 +5346,14 @@ class _Handler(BaseHTTPRequestHandler):
         session_id: str | None = None,
         panels: bool | None = None,
     ) -> None:
-        emit = self._begin_sse()
+        try:
+            emit = self._begin_sse()
+        except OSError:
+            # Gone while it waited for its turn. Without this the turn was never given back, and
+            # every later message was refused until the app restarted.
+            if prelocked:
+                self._gw()._turn_lock.release()
+            return
         if not message:
             try:
                 emit("error", {"text": "empty message", "refused": True})
@@ -5180,22 +5371,25 @@ class _Handler(BaseHTTPRequestHandler):
         except _ClientGone:
             return
 
-    def _stream_chat_edit(self, index: int, message: str) -> None:
-        emit = self._begin_sse()
-        if not message:
-            try:
-                emit("error", {"text": "empty message", "refused": True})
-            except _ClientGone:
-                pass
-            return
+    def _stream_chat_edit(self, index: int, message: str, message_id: str = "") -> None:
+        """Run an edit whose turn is already claimed; the turn is given back in every case."""
+        gw, held = self._gw(), True
         try:
-            if not self._gw()._model_spec:
+            emit = self._begin_sse()
+            if not message:
+                emit("error", {"text": "empty message", "refused": True})
+                return
+            if not gw._model_spec:
                 emit("error", {"text": NO_MODEL, "refused": True})
-            else:
-                self._gw().edit_and_resend(index, message, emit)
+                return
+            held = False  # edit_and_resend gives it back
+            gw.edit_and_resend(index, message, emit, message_id, prelocked=True)
             emit("end", {})
-        except _ClientGone:
+        except (_ClientGone, OSError):
             return
+        finally:
+            if held:
+                gw._turn_lock.release()
 
 
 # ---------------------------------------------------------------- the page --

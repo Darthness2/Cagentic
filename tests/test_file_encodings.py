@@ -182,7 +182,7 @@ def test_an_attached_file_is_read_in_its_own_encoding_too(ctx):
     (ctx.root / "d.dat").write_bytes(b"\x00\x01")
     message = process_user_input("compare @a.txt @b.txt @c.txt @d.dat", ctx.root, ctx.root)
     assert message["content"].count("    1  Grüße") == 3
-    assert "d.dat is not a text file" in message["content"]
+    assert "There is no text in this file" in message["content"]
 
 
 def _pdf(pages: int) -> bytes:
