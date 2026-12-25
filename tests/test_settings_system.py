@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 import pytest
+import requests
 
 from cagentic import gateway as gateway_module
 from cagentic import sessions
@@ -192,6 +193,60 @@ def test_a_model_without_a_key_says_where_to_add_one(gw) -> None:
             "error": f"{name} needs an API key. Add it in Settings > Models.",
             "model": "test",
         }
+
+
+class _Answer:
+    def __init__(self, status: int, data: object) -> None:
+        self.status_code, self.data, self.ok = status, data, status < 400
+
+    def json(self):
+        return self.data
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_a_refused_key_has_no_models(provider, monkeypatch, tmp_path) -> None:
+    # Its models came from a list of well-known names, so a mistyped key said "Connected".
+    from cagentic import providers
+
+    answers = {
+        "bad": _Answer(401, {"error": {"message": "Incorrect API key provided"}}),
+        "good": _Answer(
+            200,
+            {
+                "data": [
+                    {"id": name}
+                    for name in ("next-big-one", "text-embedding-3-small", "whisper-1", "tts-1")
+                    + ("dall-e-3", "gpt-4o-realtime-preview", "omni-moderation-latest", "sora-2")
+                ]
+            },
+        ),
+        "no such page": _Answer(404, {}),
+    }
+
+    def get(session, url, **_kw):
+        assert "/v1/models" in url
+        headers = session.headers
+        key = headers.get("x-api-key") or headers["Authorization"].removeprefix("Bearer ")
+        if key not in answers:
+            raise requests.ConnectionError("offline")
+        return answers[key]
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: [])
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+
+    def models(key):
+        cfg = {"providers": {provider: {"api_key": key}}}
+        return providers.list_all_models(cfg, max_age=0)[provider]
+
+    assert models("bad") == []
+    # What it has now, and only what can hold a conversation.
+    assert models("good") == [f"{provider}:next-big-one"]
+    # Neither says anything about the key: a compatible service without a list, and no internet.
+    assert len(models("no such page")) > 2 and len(models("offline")) > 2
 
 
 def test_the_openai_address_can_point_at_a_compatible_service(gw) -> None:

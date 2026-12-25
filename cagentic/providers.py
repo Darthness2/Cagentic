@@ -9,9 +9,12 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import threading
 import time
 from typing import Any
+
+import requests
 
 from . import config as _config
 
@@ -402,6 +405,41 @@ def on_this_computer(cfg: dict) -> tuple[list[dict], list[dict], str]:
     return list(rows), big, problem
 
 
+# What OpenAI lists beside its chat models: search, speech, pictures, and the old completions.
+_NOT_FOR_CHAT = re.compile(
+    r"embed|rerank|whisper|\btts\b|transcribe|realtime|gpt-(?:[\w.]+-)?(?:audio|image)|dall-e|^sora"
+    r"|moderation|^(?:babbage|davinci)-|^gpt-3\.5-turbo-instruct",
+    re.IGNORECASE,
+)
+
+
+def _cloud_models(cfg: dict, provider: str) -> list[str]:
+    """The models this key can chat with at OpenAI or Anthropic; none when the key is refused.
+
+    Asked here because the clients answer with a few names they know when they can't get a list,
+    so a mistyped key looked connected, and every message was what found out (Dec 2026).
+    """
+    client = build_client(cfg, provider)
+    openai = provider == "openai"
+    url = (
+        f"{client.base_url}/models" if openai else "https://api.anthropic.com/v1/models?limit=1000"
+    )
+    names: list[str] = []
+    try:
+        r = client._session.get(url, timeout=10.0)
+        if r.status_code in (401, 403):
+            return []
+        listed = r.json().get("data") if r.ok else None
+        names = [m["id"] for m in listed or [] if isinstance(m, dict) and m.get("id")]
+    except (requests.RequestException, ValueError, AttributeError):
+        _log.debug("%s did not list its models", provider, exc_info=True)
+    if openai:
+        names.sort()  # in no order of its own, where Anthropic's has the newest first
+    # Offline, or a compatible service without such a list: neither says the key is wrong.
+    names = names or [parse_model(spec)[1] for spec in client.list_models()]
+    return [f"{provider}:{name}" for name in names if not _NOT_FOR_CHAT.search(name)]
+
+
 def list_all_models(
     cfg: dict, *, cached_only: bool = False, max_age: float = 60.0
 ) -> dict[str, list[str]]:
@@ -421,21 +459,12 @@ def list_all_models(
     on_this_computer(cfg)
     result: dict[str, list[str]] = {}
 
-    # OpenAI
-    if os.environ.get("OPENAI_API_KEY") or _config.get_value(cfg, "providers.openai.api_key"):
-        try:
-            client = build_client(cfg, "openai")
-            result["openai"] = client.list_models()
-        except Exception:
-            result["openai"] = []
-
-    # Anthropic
-    if os.environ.get("ANTHROPIC_API_KEY") or _config.get_value(cfg, "providers.anthropic.api_key"):
-        try:
-            client = build_client(cfg, "anthropic")
-            result["anthropic"] = client.list_models()
-        except Exception:
-            result["anthropic"] = []
+    for provider, key in (("openai", "OPENAI_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY")):
+        if os.environ.get(key) or _config.get_value(cfg, f"providers.{provider}.api_key"):
+            try:
+                result[provider] = _cloud_models(cfg, provider)
+            except Exception:
+                result[provider] = []
 
     with _MODEL_CACHE_LOCK:
         local = {key: _MODEL_CACHE[key] for key in ("ollama", "magnitude")}
