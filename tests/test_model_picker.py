@@ -235,6 +235,23 @@ def test_the_model_in_use_keeps_its_row_whatever_it_is(tmp_path, monkeypatch) ->
     assert "nomic-embed-text:latest" not in rows
 
 
+def test_a_model_has_one_row_however_its_name_is_written(tmp_path, monkeypatch) -> None:
+    # "smollm2" in the settings file or in an old chat is "smollm2:latest" in Ollama's list. The
+    # menu had both, with the tick on the one that isn't in the list.
+    local = [{"name": "smollm2:latest", "size": 105_456_113}, *_LOCAL]
+    gw = _gateway(tmp_path, monkeypatch, model="smollm2", local=local)
+    catalog = gw.model_catalog()
+    rows = [m["spec"] for m in _group(catalog, "local")["models"]]
+    assert rows == [m["name"] for m in local]
+    assert catalog["active"] == gw.installed_models()["active"] == "smollm2:latest"
+    settings = gw.get_settings()
+    assert settings["model"] == settings["default_model"] == "smollm2:latest"
+    assert settings["models"] == rows
+    # And from the first moment, once the list is known.
+    assert gw.set_model("ollama:SmolLM2")["model"] == "smollm2:latest"
+    assert gw.new_chat()["model"] == _config.load()["model"] == "smollm2:latest"
+
+
 def test_an_empty_provider_has_no_heading(tmp_path, monkeypatch) -> None:
     catalog = _gateway(tmp_path, monkeypatch).model_catalog()
     assert [g["id"] for g in catalog["groups"]] == ["local"]

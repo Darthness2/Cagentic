@@ -2644,7 +2644,7 @@ class Gateway:
         for _provider, mlist in all_provider_models.items():
             models.extend(mlist)
         # Current model shown with provider prefix if cloud.
-        current, default = self._model_spec, self.default_model
+        current, default = map(self._as_listed, (self._model_spec, self.default_model))
         models = list(dict.fromkeys(models))
         models = [m for m in dict.fromkeys((current, default)) if m and m not in models] + models
         raw_gw_cfg = self.config.get("gateway")
@@ -2822,7 +2822,7 @@ class Gateway:
                 "available": False,
                 "reason": found.problem,
                 "models": big,
-                "active": self._model_spec,
+                "active": self._as_listed(self._model_spec),
             }
         client = _build_client(self.config, "ollama")
         models = []
@@ -2860,7 +2860,7 @@ class Gateway:
             "available": True,
             "reason": found.problem,
             "models": big + models,
-            "active": self._model_spec,
+            "active": self._as_listed(self._model_spec),
         }
 
     def model_catalog(self) -> dict:
@@ -2889,7 +2889,7 @@ class Gateway:
             "openai": list(listed.get("openai") or []),
             "anthropic": list(listed.get("anthropic") or []),
         }
-        current = self._model_spec
+        current = self._as_listed(self._model_spec)
         if current and not any(current in group for group in specs.values()):
             # The model in use always has a row, or the menu would show nothing ticked.
             prefix = current.split(":", 1)[0]
@@ -3252,6 +3252,15 @@ class Gateway:
         if status != 200:
             return changed, status
         return {**self.installed_models(), "settings": self.get_settings(), **changed}, 200
+
+    def _as_listed(self, spec: str) -> str:
+        """*spec* as the lists have that model: "qwen3", from a settings file written by hand or an
+        old chat, is "qwen3:latest" there. The page compares the names letter by letter."""
+        names = _all_models(self.config, cached_only=True).get("ollama") or []
+        if spec in names or _parse_model(spec)[0] != "ollama":
+            return spec
+        key = self._model_id(spec)
+        return next((name for name in names if self._model_id(name) == key), spec)
 
     @staticmethod
     def _model_id(spec: str) -> str:
@@ -4215,7 +4224,7 @@ class Gateway:
 
     def _activate_model(self, model_spec: str) -> str | None:
         """Have the open chat answered by this model, from the next message on."""
-        model_spec = str(model_spec or "").strip()
+        model_spec = self._as_listed(str(model_spec or "").strip())
         provider, model_name = _parse_model(model_spec)
         if not model_name:
             return "model name is required"
