@@ -175,6 +175,10 @@ def _cant_run(client: Any, model: dict) -> str:
 # ------------------------------------------------------------------------------ ollama ------
 
 
+# Seconds between two looks for an Ollama that wasn't there.
+OLLAMA_POLL = 3.0
+
+
 def _is_local_host(host: str) -> bool:
     from urllib.parse import urlparse
 
@@ -690,6 +694,9 @@ class DesktopApp:
         self.gateway: Any = None
         self._stop = threading.Event()
         self._retry = threading.Event()
+        # Between a watcher finding Ollama and a new try that ends that watcher.
+        self._try_lock = threading.Lock()
+        self._watch_over = threading.Event()
         self._loaded = threading.Event()
         self._pull_cancel = threading.Event()
         self._pulling = False
@@ -895,6 +902,7 @@ class DesktopApp:
             self.tray.stop()
         self._pull_cancel.set()
         self._stop.set()
+        self._watch_over.set()
         self._retry.set()
 
     def bring_forward(self) -> None:
@@ -947,6 +955,9 @@ class DesktopApp:
         from .ollama_client import OllamaClient, OllamaError
         from .providers import parse_model
 
+        with self._try_lock:
+            self._watch_over.set()
+            self._retry.clear()
         cfg = config.load()
         configured = os.environ.get("CAGENTIC_MODEL") or cfg.get("model")
         configured = configured.strip() if isinstance(configured, str) else ""
@@ -1010,19 +1021,25 @@ class DesktopApp:
             self.splash("ollama")
 
     def _watch_for_ollama(self, client: Any) -> None:
-        """Poll while the setup screen is up, so installing Ollama is all it takes to move on."""
+        """Poll while the setup screen is up, so installing Ollama is all it takes to move on.
+
+        Each watcher belongs to one screen and ends with it (`_prepare`). They used to run on: after
+        three presses of "Try again" four of them found Ollama, each moved the start on, and the
+        last ones did it over the list of models or a running download.
+        """
+        from .ollama_client import OllamaError
+
+        over = self._watch_over = threading.Event()
 
         def watch() -> None:
-            from .ollama_client import OllamaError
-
-            while not self._stop.is_set() and not self._retry.is_set():
-                time.sleep(3.0)
+            while not over.wait(OLLAMA_POLL):
                 try:
-                    client.list_models()
+                    client.list_models_detailed()
                 except OllamaError:
                     continue
-                self.status("Found Ollama")
-                self._retry.set()
+                with self._try_lock:
+                    if not over.is_set():
+                        self._retry.set()
                 return
 
         threading.Thread(target=watch, name="cagentic-ollama-watch", daemon=True).start()

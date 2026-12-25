@@ -186,6 +186,37 @@ def test_an_installed_but_idle_ollama_is_started(tmp_path, monkeypatch):
     assert calls["started"] == ["ollama", "serve"]
 
 
+def test_trying_again_leaves_one_watcher_and_the_old_ones_keep_quiet(tmp_path, monkeypatch):
+    """Each press left one more thread watching for Ollama. When it appeared they all moved the
+    screen on, one after the other, throwing away a chosen model and covering a running download."""
+    from cagentic.ollama_client import OllamaError
+
+    up = threading.Event()
+
+    def ask(self):
+        if not up.is_set():
+            raise OllamaError("connection refused")
+        return []
+
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", ask)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    monkeypatch.setattr(desktop, "OLLAMA_POLL", 0.01)
+    app, window = make_app(tmp_path)
+    for _ in range(4):
+        assert app._prepare() is None
+    assert window.splash_views()[-1] == "ollama"
+
+    up.set()
+    assert app._retry.wait(5), "Ollama is there now, so the start goes on by itself"
+    app._retry.clear()
+    assert app._prepare() is None
+    assert window.splash_views()[-1] == "models"
+    before = len(window.scripts)
+    assert not app._retry.wait(0.3), "a watcher from an earlier try moved the start on again"
+    assert len(window.scripts) == before, "and drew over the screen"
+    assert not [t for t in threading.enumerate() if t.name == "cagentic-ollama-watch"]
+
+
 # ---------------------------------------------------------------- the handoff --------------
 
 
