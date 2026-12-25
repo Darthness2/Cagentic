@@ -149,11 +149,12 @@ def test_tool_activity_is_nested_inside_the_assistant_response() -> None:
     assert ".tool-list" in _CSS
 
 
-def test_assistant_actions_follow_the_per_turn_usage_line() -> None:
+def test_the_line_about_a_reply_sits_with_its_actions() -> None:
+    """One quiet row under an answer (copy, regenerate, which model, how fast), not two."""
     done = _JS[_JS.index("} else if(k==='done')") : _JS.index("// Clipboard helper")]
-    assert "const actions=live.row&&live.row.querySelector('.msg-actions.reply')" in done
-    assert "if(actions) actions.before(row)" in done
-    assert ".msg-row.assistant .done-stats { padding-left: 0; }" in _CSS
+    assert "placeStats(live.row,stats)" in done
+    place = _JS[_JS.index("function placeStats") : _JS.index("function handle(ev)")]
+    assert "querySelector('.msg-actions.reply')" in place and "actions.append(stats)" in place
 
 
 def test_context_usage_is_a_meter_rather_than_a_transcript_note() -> None:

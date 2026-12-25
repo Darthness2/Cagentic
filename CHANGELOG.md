@@ -6,6 +6,20 @@ publishes a release.
 
 ## Unreleased
 
+### Using a model makes sense
+
+- **You can see what the model is doing.** A reply that waits for the model to be read from the
+  disk says "Loading Qwen4 35B A3B into memory" with how long that usually takes, then "Reading
+  your message", and "Thinking" only when it thinks.
+- **The dot beside the model is about the model:** green when it is in memory, hollow when it
+  isn't, red when it is gone or its engine is off. It used to be green in all three cases.
+- **One readable name everywhere.** "Qwen4 35B A3B", not "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-
+  Q4_K_M" on one screen and "Qwen4-35B-A3B" on another. The exact tag is in the tooltip.
+- **The speed under a reply is the model's.** It divided by loading and reading too, so a model
+  that writes 28 tokens a second showed 3. The line also names the model that wrote the reply, and
+  it is still there when a chat is opened again.
+- "Local gateway ready" is gone from the corner. It speaks up only when something is wrong.
+
 ### One place for all local models
 
 - **Models that run on Magnitude are no longer a separate section.** The Big models tab is gone.
