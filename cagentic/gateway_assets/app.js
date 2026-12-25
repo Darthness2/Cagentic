@@ -2418,7 +2418,8 @@ function toast(text,isErr,action){
   }
   // Restart the timer bar when one toast replaces another.
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
+  clearTimeout(t._h); t.classList.toggle('stays',!!(action&&action.stays));
+  if(!(action&&action.stays)) t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
 }
 // Where the model's own view of a long chat begins, above *row*. It said "Older messages condensed,
 // 35 tokens freed" over reply after reply, which told nobody what had happened to their chat.
@@ -3965,7 +3966,7 @@ async function boot(){
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true);
     setCurrent(b.current); renderSessions(); setConnectionState('online');
-    stNoteFileProblem(b.settings.file_problem);
+    stNoteFileProblem([b.settings.data_problem,b.settings.file_problem].filter(Boolean).join(' '));
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.
     memPoll(); loadModelCatalog();
@@ -5249,15 +5250,16 @@ function stFieldError(field,message){
   }
   note.textContent=message; field.setAttribute('aria-invalid','true'); field.setAttribute('aria-describedby',note.id);
 }
-// config.json could not be read (a hand edit, a power cut), so what is on screen may not be
-// what the person set. Said once per window; Settings > Data keeps the whole text.
+// config.json or the database could not be read (a hand edit, a power cut), so what is on screen
+// may not be what the person had. Said once per window, until it is clicked: the app may have
+// started with the computer, long before anyone looks. Settings > Data keeps the whole text.
 function stNoteFileProblem(text){
   if(!text) return;
   try{
     if(sessionStorage.getItem('cagentic_file_problem')===text) return;
     sessionStorage.setItem('cagentic_file_problem',text);
   }catch(e){}
-  toast(text.replace(/^(.+?\.) .*$/s,'$1'),true,{label:'Details',run:()=>openSettings('data')});
+  toast(text.replace(/^(.+?\.) .*$/s,'$1'),true,{label:'Details',run:()=>openSettings('data'),stays:true});
 }
 // One request per change. On failure the control goes back to what the gateway
 // last confirmed, so the page never shows a value that was not saved.
@@ -5352,6 +5354,7 @@ function stFill(){
   $('#stWorkspaceCopy').hidden=!s.workspace;
   $('#stVersion').textContent=s.version||'--';
   $('#stFileProblem').hidden=!s.file_problem; $('#stFileProblemText').textContent=s.file_problem||'';
+  $('#stDataProblem').hidden=!s.data_problem; $('#stDataProblemText').textContent=s.data_problem||'';
   // Network access is read once, when the app starts listening. The app no
   // longer offers to turn it on (it isn't encrypted), so the group shows only
   // while it is on or still listening, which is someone's hand-set config.

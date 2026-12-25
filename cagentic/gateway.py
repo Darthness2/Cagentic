@@ -2461,6 +2461,7 @@ class Gateway:
             "workspace": str(self.agent.state.workspace),
             "version": __import__("cagentic").__version__,
             "file_problem": _config.file_problem(),
+            "data_problem": storage.problem(),
         }
 
     # The settings page shows the tool groups by what they let the assistant do,
@@ -3799,14 +3800,14 @@ class Gateway:
                     shutil.rmtree(target, ignore_errors=True)
                     if target.exists():
                         failed.append(name)
-            for name in self._ERASE_FILES:
-                target = root / name
+            # With what was put aside of a damaged database: it holds the same things.
+            for target in (*(root / n for n in self._ERASE_FILES), *root.glob("state.damaged-*")):
                 try:
                     target.unlink()
                 except FileNotFoundError:
                     pass
                 except OSError:
-                    failed.append(name)
+                    failed.append(target.name)
             # The log is held open by its handler (and Windows won't unlink an
             # open file), so empty it in place instead.
             for log in (root / "logs").glob("*.log*") if (root / "logs").is_dir() else ():

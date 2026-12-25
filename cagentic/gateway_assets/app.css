@@ -2955,6 +2955,7 @@ body {
    clicks only then, and its timer bar runs for the longer wait. */
 .mb-toast.app-toast.has-action { display: flex; align-items: center; gap: var(--s-3); pointer-events: auto; text-align: left; }
 .mb-toast.app-toast.has-action.show::after { animation-duration: 6.4s; }
+.mb-toast.app-toast.stays::after { display: none; }
 .toast-act {
   flex-shrink: 0; padding: 2px var(--s-2); background: none; border: 1px solid var(--border-h);
   border-radius: var(--r-control); color: var(--text); font: 600 var(--fs-xs) var(--ui); cursor: pointer;
