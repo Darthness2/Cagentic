@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from cagentic import cli, config, local_models, magnitude, model_choice, ollama_support
+from cagentic import cli, config, local_models, magnitude, model_choice, ollama_support, ui
 from cagentic.agent import Agent
 from cagentic.ollama_client import OllamaClient, OllamaError
 
@@ -232,6 +232,37 @@ def test_a_current_model_that_is_gone_is_pointed_out(chat, ollama) -> None:
     ollama.models = [tag("qwen3:8b")]
     said, _ = chat("/models", model="llama3.2:3b")
     assert "llama3.2:3b, the current model, isn't installed" in said
+
+
+# -- the first question ------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def answers(monkeypatch):
+    """Types these lines at the questions outside a chat. Answers what was asked, with the value
+    Enter would have taken."""
+
+    def give(*lines: str) -> list[tuple[str, str]]:
+        asked: list[tuple[str, str]] = []
+        typed = iter(lines)
+
+        def ask(label: str, default: str = "") -> str:
+            asked.append((label, default))
+            return next(typed)
+
+        monkeypatch.setattr(ui, "input_prompt", ask)
+        return asked
+
+    return give
+
+
+def test_a_first_start_with_several_models_suggests_the_best_one(ollama, answers) -> None:
+    """It listed the models and ended with "unexpected AttributeError: 'str' object has no
+    attribute 'get'", so nobody with two models could start the terminal for the first time."""
+    ollama.models = [tag("smollm2:135m", 0.1), tag("qwen3:8b"), tag("llama3.2:3b", 2.0)]
+    asked = answers("")
+    assert model_choice.prepare({}, ask=True) == ("qwen3:8b", True)
+    assert asked == [("Number or name", "2")]
 
 
 # -- models that can't chat --------------------------------------------------------------------

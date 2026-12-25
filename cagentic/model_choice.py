@@ -35,7 +35,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +58,7 @@ class Model:
     facts: str = ""  # "unsloth · 0.6B · Q4_K_M · 397 MB"
     group: str = LOCAL
     cant: str = ""  # why it can't be talked to, "" when it can
+    row: dict = field(default_factory=dict, compare=False)  # what Ollama's own list says of it
 
 
 class Unusable(Exception):
@@ -108,13 +109,20 @@ def same(spec: str, other: str) -> bool:
 
 
 def _model(
-    spec: str, params: str, quant: str, size: int, *, where: str = "", cant: str = ""
+    spec: str,
+    params: str,
+    quant: str,
+    size: int,
+    *,
+    where: str = "",
+    cant: str = "",
+    row: dict | None = None,
 ) -> Model:
     from .gateway import model_display_name
 
     name, owner = model_display_name(spec)
     facts = [owner, params, quant, size_text(size), where]
-    return Model(spec, name, " · ".join(fact for fact in facts if fact), cant=cant)
+    return Model(spec, name, " · ".join(fact for fact in facts if fact), cant=cant, row=row or {})
 
 
 def _magnitudes(ollama_names: set[str]) -> list[Model]:
@@ -162,6 +170,7 @@ def _listed(client: Any, rows: list[dict]) -> list[Model]:
                 int(row.get("size") or 0),
                 where="runs on Ollama's servers" if row.get("remote_host") else "",
                 cant=cant,
+                row=row,
             )
         )
     return models
@@ -656,9 +665,8 @@ def choose(
     print()
     default = ""
     if usable:
-        here = [m.spec for m in usable if m.group == LOCAL]
         start = next((s for s in shown if current and same(s, current)), "")
-        start = start or desktop.pick_installed_model(here) or shown[0]
+        start = start or desktop.pick_installed_model([m.row for m in usable if m.row]) or shown[0]
         default = str(shown.index(start) + 1)
         ui.meta("or type another model's name, like qwen3:8b, to download it")
     else:
