@@ -20,7 +20,7 @@ from cagentic.agent import Agent
 from cagentic.engine import _context_overflow
 from cagentic.gateway import Gateway, model_display_name
 from cagentic.magnitude_client import MagnitudeClient
-from cagentic.ollama_client import OllamaError, OllamaUnreachableError
+from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 MODEL = "hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf"
 
@@ -206,7 +206,7 @@ def test_a_message_starts_the_engine_once_and_says_so_when_it_cannot():
         return False
 
     client = MagnitudeClient("http://127.0.0.1:9", ensure=ensure)
-    with pytest.raises(OllamaUnreachableError, match="Magnitude isn't running"):
+    with pytest.raises(OllamaUnreachableError, match="Magnitude, which runs this model"):
         client.chat(MODEL, ASK)
     assert starts == [1]
 
@@ -306,7 +306,7 @@ def test_its_own_error_sentence_is_what_the_person_reads(cli):
 
 def test_downloaded_models_are_remembered_for_when_it_is_not_running(cli, monkeypatch):
     cli.models = [record(INSTALLED)]
-    assert magnitude.engine.status()["running"]
+    assert magnitude.engine.rows()
     monkeypatch.setattr(magnitude, "alive", lambda _url: False)
     later = magnitude.Engine()
     assert [m["id"] for m in later.known_models()] == [MODEL]
@@ -314,9 +314,13 @@ def test_downloaded_models_are_remembered_for_when_it_is_not_running(cli, monkey
     assert later.known_models() == []
 
 
-def test_a_downloaded_model_is_not_also_recommended(cli):
-    cli.models, cli.picks = [record(INSTALLED)], [record(None), record(None, modelId="hf:a/b/c")]
-    assert [p["id"] for p in magnitude.engine.status()["picks"]] == ["hf:a/b/c"]
+def test_its_suggestions_are_remembered_for_when_it_is_not_running(cli, monkeypatch):
+    cli.picks = [record(None, modelId="hf:a/b/c")]
+    assert [p["id"] for p in magnitude.engine.picks()] == ["hf:a/b/c"]
+    cli.picks = []  # it says nothing while it is still measuring the computer
+    assert magnitude.engine.picks()
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    assert [p["id"] for p in magnitude.Engine().picks()] == ["hf:a/b/c"]
 
 
 @pytest.mark.parametrize(
@@ -326,7 +330,7 @@ def test_a_downloaded_model_is_not_also_recommended(cli):
 def test_no_graphics_card_is_claimed_where_there_is_none(cli, memory, gpu, ram):
     # Seen for real on a machine with no card: "9.8 GB on the graphics card".
     cli.memory, cli.models = memory, [record(INSTALLED)]
-    row = magnitude.engine.status()["models"][0]
+    row = magnitude.engine.rows()[0]
     assert (row["gpu"], row["ram"], row["disk"]) == (gpu, ram, 11)
 
 
@@ -373,20 +377,15 @@ def _actions(cli):
     return [c[1] for c in cli.calls if c[0] == "models" and c[1] not in ("list", "recommend")]
 
 
-def test_a_failed_download_is_deleted_and_still_says_why(cli):
+def test_giving_up_on_a_failed_download_deletes_its_files(cli):
     magnitude.engine.act("pull", MODEL)
     cli.models = [record(OFFLINE)]
-    magnitude.engine.status()
+    row = magnitude.engine.follow(MODEL)
+    assert row["state"] == "failed" and row["passing"] and "No connection" in row["error"]
+    magnitude.engine.give_up(MODEL)
     # "rm" and "cancel" alone leave the files of a download that has ended (seen in 0.3.51).
     assert _actions(cli) == ["pull", "pull", "cancel"]
-    cli.models = [record({"_tag": "NotInstalled"})]
-    row = magnitude.engine.status()["models"][0]
-    assert row["state"] == "failed" and "No connection" in row["error"]
-    cli.models = []
-    assert magnitude.engine.status()["models"][0]["error"] == row["error"]
-    magnitude.engine.act("rm", MODEL)
-    assert magnitude.engine.status()["models"] == []
-    assert _actions(cli) == ["pull", "pull", "cancel"]
+    assert magnitude.engine._unfinished() == []
 
 
 def test_quitting_deletes_a_running_download_of_ours(cli, monkeypatch):
@@ -419,15 +418,14 @@ def test_a_download_cut_off_by_a_power_loss_is_deleted_at_the_next_start(
 def test_a_finished_download_and_other_peoples_are_left_alone(cli):
     magnitude.engine.act("pull", MODEL)
     cli.models = [record(INSTALLED), record(OFFLINE, modelId="hf:a/b/theirs.gguf")]
-    magnitude.engine.status()
+    assert magnitude.engine.follow(MODEL)["state"] == "installed"
     assert _actions(cli) == ["pull"] and magnitude.engine._unfinished() == []
 
 
 def test_a_clean_up_that_fails_is_tried_again_at_the_next_start(cli):
     magnitude.engine.act("pull", MODEL)
     cli.models, cli.refuse = [record(OFFLINE)], "cancel"
-    magnitude.engine.status()
-    magnitude.engine.status()
+    magnitude.engine.give_up(MODEL)
     assert _actions(cli) == ["pull", "pull", "cancel"]
     assert magnitude.engine._unfinished() == [MODEL]
 
@@ -498,9 +496,9 @@ def test_a_failed_install_can_be_tried_again(monkeypatch):
 
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(magnitude.requests, "get", refuse)
-    magnitude.engine._install_now(None)
-    install = magnitude.engine.status()["install"]
-    assert install["state"] == "failed" and "couldn't be reached" in install["error"]
+    for _ in range(2):
+        with pytest.raises(magnitude.MagnitudeError, match="couldn't be reached"):
+            magnitude.engine.install()
 
 
 def test_the_port_follows_magnitudes_own_settings(monkeypatch, tmp_path):
@@ -531,21 +529,11 @@ def gateway(monkeypatch, tmp_path):
 def test_a_spec_is_split_and_named():
     spec = f"magnitude:{MODEL}"
     assert providers.parse_model(spec) == ("magnitude", MODEL)
-    assert model_display_name(spec) == ("Qwen4-35B-A3B-Q4_K_M", "unsloth")
+    assert model_display_name(spec) == ("Qwen4-35B-A3B", "unsloth")
     assert model_display_name("magnitude:local:My model:ab12") == ("My model", "")
     cfg: dict = {}
     config.set_model_capability(cfg, spec, "context_window", 5000)
     assert providers.context_window_for(spec, cfg) == 5000
-
-
-def test_the_model_menu_lists_it_in_its_own_group(gateway, cli):
-    cli.models = [record(INSTALLED)]
-    gateway.magnitude_status()
-    groups = {g["id"]: g for g in gateway.model_catalog()["groups"]}
-    row = groups["magnitude"]["models"][0]
-    assert (row["spec"], row["name"]) == (f"magnitude:{MODEL}", "Qwen4 35B A3B")
-    assert row["params"] == "35B" and not row["remote"]
-    assert all(m["source"] == "ollama" for m in groups["local"]["models"])
 
 
 def test_switching_engines_frees_the_model_left_behind(gateway, cli, monkeypatch):
@@ -567,13 +555,13 @@ def test_switching_engines_frees_the_model_left_behind(gateway, cli, monkeypatch
 
 
 def test_only_a_reply_in_progress_stops_a_model_from_being_deleted(gateway, cli, monkeypatch):
-    monkeypatch.setattr(gateway, "installed_models", lambda: {"models": []})
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: [])
     loaded = {"_tag": "Installed", "residencyState": {"_tag": "Ready"}}
     cli.models = [record(loaded)]
     assert magnitude.simplify(cli.models[0])["state"] == "loaded"
     gateway._activate_model(f"magnitude:{MODEL}")
     with gateway._turn_lock:
-        result, status = gateway.magnitude_action("rm", MODEL)
+        result, status = gateway.delete_local_model(f"magnitude:{MODEL}")
     assert status == 409 and "writing a reply" in result["error"]
     assert not any(call[1] == "rm" for call in cli.calls)
 
@@ -587,18 +575,7 @@ def test_only_a_reply_in_progress_stops_a_model_from_being_deleted(gateway, cli,
         return real(command, **kw)
 
     monkeypatch.setattr(magnitude.subprocess, "run", run)
-    result, status = gateway.magnitude_action("rm", MODEL)
-    assert status == 200 and result["switched"] and result["model"] == result["active"] == ""
+    result, status = gateway.delete_local_model(f"magnitude:{MODEL}")
+    assert status == 200 and result["switched"] and result["model"] == ""
     acted = [call[1] for call in cli.calls if call[1] in ("stop", "rm")]
     assert acted == ["stop", "rm"]
-    assert gateway.magnitude_action("nonsense")[1] == 404
-
-
-def test_a_download_holds_off_a_restart_until_it_ends(gateway, cli):
-    cli.models = [record({"_tag": "Installing", "progress": {}})]
-    assert gateway.magnitude_action("pull", MODEL)[1] == 200
-    assert gateway.is_busy()
-    # Nobody has the page open when it ends, so asking has to notice.
-    cli.models = [record(INSTALLED)]
-    magnitude.engine._looked -= 60
-    assert not gateway.is_busy()

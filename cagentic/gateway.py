@@ -42,6 +42,7 @@ from . import (
     command_utils,
     hardware,
     inbox,
+    local_models,
     magnitude,
     model_hub,
     model_memory,
@@ -175,7 +176,6 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
 # "default" adds nothing, so an untouched install sends the prompt it always did.
 _MODEL_GROUP_LABELS = (
     ("local", "On this computer"),
-    ("magnitude", "On this computer, with Magnitude"),
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic"),
 )
@@ -192,12 +192,12 @@ def model_display_name(spec: str) -> tuple[str, str]:
     """
     name = re.sub(r"^(anthropic|openai|ollama):", "", spec or "")
     if name.startswith("magnitude:"):
-        # `hf:<owner>/<repo>/<file>.gguf` or `local:<label>:<hash>`.
-        kind, _, rest = name.removeprefix("magnitude:").partition(":")
-        if kind == "local":
-            return rest.rsplit(":", 1)[0], ""
-        owner, _, path = rest.partition("/")
-        return re.sub(r"\.gguf$", "", path.rsplit("/", 1)[-1], flags=re.IGNORECASE), owner
+        # `hf:<owner>/<repo>/<file>.gguf` or `local:<label>:<hash>`. The first is named like the
+        # same repository in Ollama, below.
+        repo = local_models.hub_parts(name)[0]
+        if not repo:
+            return name.split(":", 2)[-1].rsplit(":", 1)[0], ""
+        name = f"hf.co/{repo}"
     for prefix in _HF_PREFIXES:
         if name.startswith(prefix):
             parts = name[len(prefix) :].split("/")
@@ -587,7 +587,14 @@ class Gateway:
                 _build_client(self.config, "ollama"), name, cancel
             ),
         )
-        self.model_memory = model_memory.ModelMemory(self._ollama_client)
+        self.model_memory = model_memory.ModelMemory(
+            self._ollama_client, make_room=lambda: self._make_room("ollama")
+        )
+        # The same two for the models Magnitude runs. The page sees one of each: see local_models.
+        self.big_pulls = local_models.Downloads(
+            on_change=self._refresh_model_list, fallback=self._pull_with_ollama
+        )
+        self.big_memory = local_models.Memory(make_room=lambda: self._make_room("magnitude"))
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
         # must echo that id back when answering, so a stale/duplicate answer
@@ -1179,11 +1186,12 @@ class Gateway:
         first. Non-blocking and best-effort: a false negative costs at most one
         dropped reply.
         """
-        if self._turn_lock.locked() or self._routine_lock.locked():
-            return True
         # A restart would kill a model download mid-stream. Ollama keeps the
         # layers, but the user would see their progress bar silently vanish.
-        if self.pulls.active() or magnitude.engine.downloading():
+        return self._answering() or self.pulls.active() or self.big_pulls.active()
+
+    def _answering(self) -> bool:
+        if self._turn_lock.locked() or self._routine_lock.locked():
             return True
         with self._actors_lock:
             actors = list(self._actors.values())
@@ -1970,7 +1978,10 @@ class Gateway:
         _all_models(self.config, max_age=0)
 
     def installed_models(self) -> dict:
-        """Ollama's installed models with size and quantization, for the browser."""
+        """The models on this computer with size and quantization, for the browser.
+
+        `available` and `reason` are about Ollama; Magnitude's models are listed either way.
+        """
         from .ollama_client import OllamaError
 
         try:
@@ -1980,7 +1991,7 @@ class Gateway:
             return {
                 "available": False,
                 "reason": str(exc),
-                "models": [],
+                "models": local_models.installed(set()),
                 "active": self._model_spec,
             }
         models = []
@@ -2011,6 +2022,8 @@ class Gateway:
                 }
             )
         models.sort(key=lambda x: x["modified"], reverse=True)
+        # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
+        models = local_models.installed({str(m["name"]) for m in models}) + models
         return {"available": True, "models": models, "active": self._model_spec}
 
     def model_catalog(self) -> dict:
@@ -2039,23 +2052,13 @@ class Gateway:
             local_available = False
         ollama_names = list(facts)
 
-        for m in magnitude.engine.known_models():
-            facts[f"magnitude:{m['id']}"] = {
-                "size": m["size"],
-                "params": f"{m['params'] / 1e9:.3g}B" if m["params"] else "",
-                "quant": m["quant"],
-                "remote": False,
-                "name": m["name"],
-            }
+        big = local_models.installed(set(ollama_names))
+        facts.update({m["name"]: m for m in big})
 
         specs: dict[str, list[str]] = {
-            "local": list(dict.fromkeys([*(listed.get("ollama") or []), *ollama_names])),
-            "magnitude": list(
+            "local": list(
                 dict.fromkeys(
-                    [
-                        *(listed.get("magnitude") or []),
-                        *(f"magnitude:{m['id']}" for m in magnitude.engine.known_models()),
-                    ]
+                    [m["name"] for m in big] + (listed.get("ollama") or []) + ollama_names
                 )
             ),
             "openai": list(listed.get("openai") or []),
@@ -2073,25 +2076,23 @@ class Gateway:
             for spec in specs[group_id]:
                 name, owner = model_display_name(spec)
                 bare = re.sub(r"^ollama:", "", spec)
+                known = facts.get(bare) or {}
                 rows.append(
                     {
                         "spec": spec,
                         "name": name,
                         "owner": owner,
                         "source": "huggingface"
-                        if bare.startswith(_HF_PREFIXES)
+                        if bare.startswith((*_HF_PREFIXES, "magnitude:hf:"))
                         else group_id
                         if group_id != "local"
+                        else "found"
+                        if local_models.is_big(bare)
                         else "ollama",
-                        **facts.get(
-                            bare,
-                            {
-                                "size": 0,
-                                "params": "",
-                                "quant": "",
-                                "remote": group_id in ("openai", "anthropic"),
-                            },
-                        ),
+                        "size": known.get("size", 0),
+                        "params": known.get("params", ""),
+                        "quant": known.get("quant", ""),
+                        "remote": known.get("remote", group_id in ("openai", "anthropic")),
                     }
                 )
             if rows:
@@ -2106,7 +2107,8 @@ class Gateway:
     def model_recommendations(self) -> dict:
         """This machine and the library models picked for it, for the browser's first tab."""
         hw = hardware.detect()
-        return {"hardware": hardware.describe(hw), "picks": model_hub.recommend(hw)}
+        picks = [*model_hub.recommend(hw), *local_models.big_picks(hw)]
+        return {"hardware": hardware.describe(hw), "picks": picks}
 
     def hub_search(self, query: str, sort: str) -> dict:
         try:
@@ -2119,8 +2121,18 @@ class Gateway:
 
     def hub_files(self, repo: str) -> dict:
         try:
-            info = model_hub.fit_quants(model_hub.hf_files(repo), hardware.detect())
-            return {**info, "unsupported": self._unsupported(model_hub.architecture(repo))}
+            hw = hardware.detect()
+            architecture = model_hub.architecture(repo)
+            info = local_models.route_quants(
+                model_hub.fit_quants(model_hub.hf_files(repo), hw),
+                architecture,
+                hw,
+                {m["name"] for m in self.installed_models()["models"]},
+                self.big_pulls.refused,
+            )
+            # What Ollama can't run says nothing about the files Magnitude would.
+            ours = [q for q in info["quants"] if not local_models.is_big(q["model"])]
+            return {**info, "unsupported": self._unsupported(architecture) if ours else ""}
         except model_hub.HubError as exc:
             return {"error": str(exc), "quants": []}
 
@@ -2144,12 +2156,47 @@ class Gateway:
         ollama_support.remember_failure(client, model, problem)
         return problem
 
-    def start_pull(self, model: str, label: str = "", anyway: bool = False) -> tuple[dict, int]:
+    def start_pull(
+        self, model: str, label: str = "", anyway: bool = False, setup: bool = False
+    ) -> tuple[dict, int]:
+        """Download a model with the engine its name belongs to.
+
+        `needs_setup` in the answer means nothing was started: this model needs Magnitude, which
+        isn't here yet, and a second program is only installed after somebody said yes (`setup`).
+        """
         try:
-            entry = self.pulls.start(model, label, anyway)
+            if not local_models.is_big(model):
+                entry = self.pulls.start(model, label, anyway)
+            elif magnitude.executable() is None and not setup:
+                return {"needs_setup": True, "pulls": self.list_pulls()}, 200
+            else:
+                entry = self.big_pulls.start(model, label)
         except ValueError as exc:
             return {"error": str(exc)}, 400
-        return {"pull": entry, "pulls": self.pulls.list()}, 200
+        return {"pull": entry, "pulls": self.list_pulls()}, 200
+
+    def list_pulls(self) -> list[dict]:
+        return sorted([*self.pulls.list(), *self.big_pulls.list()], key=lambda p: p["started"])
+
+    def cancel_pull(self, model: str) -> dict:
+        (self.big_pulls if local_models.is_big(model) else self.pulls).cancel(model)
+        return {"pulls": self.list_pulls()}
+
+    def dismiss_pull(self, model: str) -> dict:
+        (self.big_pulls if local_models.is_big(model) else self.pulls).dismiss(model)
+        return {"pulls": self.list_pulls()}
+
+    def _pull_with_ollama(self, spec: str, label: str) -> bool:
+        """Magnitude won't take this model. Let Ollama have it, if it could run it at all."""
+        repo, path = local_models.hub_parts(spec)
+        if not repo:
+            return False
+        info = model_hub.fit_quants(model_hub.hf_files(repo), hardware.detect())
+        for q in info["quants"]:
+            if path in q["files"] and q["downloadable"] and q["fit"] != "no":
+                self.pulls.start(q["model"], label)
+                return True
+        return False
 
     def _ollama_client(self) -> Any:
         """The chat's own client when it is on Ollama, so a load uses the exact options the next
@@ -2163,60 +2210,53 @@ class Gateway:
         """Start putting a local model in memory; the page follows it in `model_memory.status`."""
         provider, name = _parse_model((model or "").strip())
         if provider == "magnitude":
-            return {"error": "Load this model under Models > Big models."}, 400
+            if not magnitude.valid_model(name):
+                return {"error": "That isn't a valid model name."}, 400
+            self.big_memory.load(name)
+            return self.memory_status(), 200
         if provider != "ollama" or re.search(r"[:-]cloud$", name):
             return {"error": "That model runs in the cloud, so there is nothing to load."}, 400
         if not model_hub.valid_model_name(name):
             return {"error": "That isn't a valid model name."}, 400
         self.model_memory.load(name)
-        return self.model_memory.status(), 200
+        return self.memory_status(), 200
+
+    def memory_status(self) -> dict:
+        """What is in memory, whichever engine put it there. `available` is about Ollama."""
+        status = self.model_memory.status()
+        if magnitude.executable() is None:
+            return {**status, "big": False}
+        rows = [*status["models"], *self.big_memory.rows()]
+        return {**status, "big": True, "models": rows, "total": sum(r["size"] for r in rows)}
 
     def unload_model(self, model: str, everything: bool = False) -> tuple[dict, int]:
         from .ollama_client import OllamaError
 
         provider, name = _parse_model((model or "").strip())
-        if not everything and (provider != "ollama" or not model_hub.valid_model_name(name)):
+        big = provider == "magnitude" and magnitude.valid_model(name)
+        if not (everything or big) and (
+            provider != "ollama" or not model_hub.valid_model_name(name)
+        ):
             return {"error": "That isn't a model on this computer."}, 400
         try:
             if everything:
+                self.big_memory.unload_all()
                 self.model_memory.unload_all()
             else:
-                self.model_memory.unload(name)
+                (self.big_memory if big else self.model_memory).unload(name)
         except (OllamaError, RuntimeError) as exc:
             return {"error": str(exc)}, 502
-        return self.model_memory.status(), 200
+        return self.memory_status(), 200
 
-    # -- Magnitude, for models bigger than the graphics card -----------------------------------
-
-    def magnitude_status(self) -> dict:
-        return {**magnitude.engine.status(), "active": self._model_spec}
-
-    def magnitude_action(self, action: str, model: str = "") -> tuple[dict, int]:
-        """One button of the Big models tab. Answers with the state the tab redraws from."""
-        engine = magnitude.engine
-        if action == "install":
-            engine.install(on_done=self._refresh_model_list)
-        elif action == "start":
-            if magnitude.executable() is None:
-                return {"error": "Magnitude isn't installed."}, 409
-            threading.Thread(target=engine.ensure, name="cagentic-magnitude", daemon=True).start()
-        elif action in ("pull", "cancel", "load", "stop", "rm"):
-            model = model.removeprefix("magnitude:")
-            if action == "rm":
-                try:
-                    changed, status = self._delete_model(
-                        f"magnitude:{model}", lambda: engine.delete(model)
-                    )
-                except magnitude.MagnitudeError as exc:
-                    return {"error": str(exc)}, 502
-                return ({**self.magnitude_status(), **changed}, status)
-            try:
-                engine.act(action, model)
-            except magnitude.MagnitudeError as exc:
-                return {"error": str(exc)}, 502
-        else:
-            return {"error": "Unknown action."}, 404
-        return self.magnitude_status(), 200
+    def _make_room(self, engine: str) -> None:
+        """Before a load by *engine*: free what the other one holds, as Ollama does among its own
+        models. Never while something is being answered, by whichever model."""
+        if self._answering():
+            return
+        try:
+            (self.model_memory if engine == "magnitude" else self.big_memory).unload_all()
+        except Exception:
+            _log.debug("could not make room for a model", exc_info=True)
 
     def _hand_over_memory(self, before: str) -> None:
         """Free the model just switched away from when the new one runs on the other engine.
@@ -2227,7 +2267,7 @@ class Gateway:
         """
         old, name = _parse_model(before or "")
         new = _parse_model(self._model_spec)[0]
-        if {old, new} != {"ollama", "magnitude"} or self.is_busy():
+        if {old, new} != {"ollama", "magnitude"} or self._answering():
             return
 
         def free() -> None:
@@ -2248,10 +2288,21 @@ class Gateway:
         from .ollama_client import OllamaError
 
         model = (model or "").strip()
-        if not model_hub.valid_model_name(model):
+        big = local_models.is_big(model)
+        if not (
+            magnitude.valid_model(local_models.bare(model))
+            if big
+            else model_hub.valid_model_name(model)
+        ):
             return {"error": "That isn't a valid model name."}, 400
 
         def remove() -> None:
+            if big:
+                # Only it knows which files are the model's, so it has to be running.
+                if not magnitude.engine.ensure():
+                    raise OllamaError("Magnitude, which runs this model, didn't start. Try again.")
+                magnitude.engine.delete(local_models.bare(model))
+                return
             client = _build_client(self.config, "ollama")
             # Ollama deletes the files without freeing the model first, and Windows won't
             # remove a file a running model still has open.
@@ -2317,14 +2368,16 @@ class Gateway:
         Never a cloud one: that would send the next message off this computer, and maybe bill
         for it, because of a delete.
         """
-        local = [
+        # From the list people see: Magnitude also knows the files in Ollama's folder, and
+        # picking its copy would select a model that no list shows.
+        models = [
             m["name"]
             for m in self.installed_models()["models"]
-            if not m["remote"] and not m["unsupported"] and "embed" not in m["name"].lower()
+            if not (m.get("remote") or m["unsupported"]) and "embed" not in m["name"].lower()
         ]
-        big = [f"magnitude:{m['id']}" for m in magnitude.engine.known_models()]
-        ordered = big + local if deleted.startswith("magnitude:") else local + big
-        return next((m for m in ordered if self._model_id(m) != deleted), "")
+        # The engine that ran the deleted one first: it is already going.
+        models.sort(key=lambda m: local_models.is_big(m) != local_models.is_big(deleted))
+        return next((m for m in models if self._model_id(m) != deleted), "")
 
     def _select_no_model(self) -> None:
         """The last model is gone. An empty choice also lets the app's first-run screen offer
@@ -4350,14 +4403,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().model_catalog())
         elif path == "/api/models/recommended":
             self._json(self._gw().model_recommendations())
-        elif path == "/api/magnitude":
-            self._json(self._gw().magnitude_status())
         elif path == "/api/models/installed":
             self._json(self._gw().installed_models())
         elif path == "/api/models/loaded":
-            self._json(self._gw().model_memory.status())
+            self._json(self._gw().memory_status())
         elif path == "/api/models/pulls":
-            self._json({"pulls": self._gw().pulls.list()})
+            self._json({"pulls": self._gw().list_pulls()})
         elif path == "/api/models/library":
             qs = parse_qs(urlparse(self.path).query)
             self._json(self._gw().library_search((qs.get("q") or [""])[0]))
@@ -4646,24 +4697,15 @@ class _Handler(BaseHTTPRequestHandler):
                 str(data.get("model") or ""),
                 str(data.get("label") or ""),
                 data.get("anyway") is True,
+                data.get("setup") is True,
             )
             self._json(result, status=status)
             return
         if path == "/api/models/pull/cancel":
-            data = self._body()
-            self._gw().pulls.cancel(str(data.get("model") or ""))
-            self._json({"pulls": self._gw().pulls.list()})
+            self._json(self._gw().cancel_pull(str(self._body().get("model") or "")))
             return
         if path == "/api/models/pull/dismiss":
-            data = self._body()
-            self._gw().pulls.dismiss(str(data.get("model") or ""))
-            self._json({"pulls": self._gw().pulls.list()})
-            return
-        if path.startswith("/api/magnitude/"):
-            result, status = gw.magnitude_action(
-                path.rsplit("/", 1)[-1], str(self._body().get("model") or "")
-            )
-            self._json(result, status=status)
+            self._json(self._gw().dismiss_pull(str(self._body().get("model") or "")))
             return
         if path == "/api/models/load":
             result, status = gw.load_model(str(self._body().get("model") or ""))

@@ -55,10 +55,12 @@ def _expires_in(raw: Any) -> int | None:
 
 class ModelMemory:
     """Loads, unloads and reports on Ollama's models. *client* is asked for on every
-    use, so a changed address or context length applies to the next load."""
+    use, so a changed address or context length applies to the next load. *make_room* runs
+    before each load, to free what the other local engine holds."""
 
-    def __init__(self, client: Callable[[], Any]):
+    def __init__(self, client: Callable[[], Any], make_room: Callable[[], None] | None = None):
         self._client = client
+        self._make_room = make_room
         self._lock = threading.Lock()
         self._ops: dict[str, dict] = {}
 
@@ -79,6 +81,8 @@ class ModelMemory:
     def _load(self, key: str, op: dict) -> None:
         error = ""
         try:
+            if self._make_room is not None:
+                self._make_room()
             self._client().load(op["model"])
         except OllamaUnreachableError:
             error = "Ollama isn't running. Start it, then try again."

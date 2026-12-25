@@ -32,8 +32,7 @@ PREFIX = "magnitude:"
 # Magnitude never serves a model with less than this, except when a person forces it.
 MIN_CONTEXT = 32768
 NOT_RUNNING = (
-    "Magnitude isn't running, so this model can't answer. Open Models > Big models to start it, "
-    "or pick another model."
+    "Magnitude, which runs this model, didn't start. Try again in a minute, or pick another model."
 )
 
 # What Magnitude said it serves each model with. `providers.context_window_for` has no client to

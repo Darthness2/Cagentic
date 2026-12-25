@@ -6,6 +6,20 @@ publishes a release.
 
 ## Unreleased
 
+### One place for all local models
+
+- **Models that run on Magnitude are no longer a separate section.** The Big models tab is gone.
+  They are found, downloaded, loaded, chosen and deleted in the same lists, with the same buttons
+  and the same download bar as every other local model, and share one group in the model menu.
+- **Cagentic picks the engine.** Models Ollama runs well stay on Ollama; large mixture-of-experts
+  models that don't fit the graphics card go to Magnitude. The first one asks before it installs
+  Magnitude, then does that and the download in one go.
+- For this PC suggests bigger models that should run on this computer, beside the usual ones.
+- If Magnitude can't run a model but Ollama can, the download moves to Ollama by itself.
+- A model that is in Ollama's folder is listed once, not once per engine.
+
+### Deleting models
+
 - **A model you aren't using can be deleted.** The selected model counted as "in use" even when
   idle, and one is always selected, so a last or only model could never be deleted. Now only a
   model that is writing a reply is protected. Deleting the selected one switches to another on

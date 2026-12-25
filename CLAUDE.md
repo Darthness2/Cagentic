@@ -342,6 +342,18 @@ after) and caches the answer per Ollama version. Anything but a clear no must le
 answer; only the in-between states are kept there. A load must send the same `load`
 dials as a chat, or the next message reloads the model.
 
+### Two local engines, one list
+
+`local_models.py` makes Ollama and Magnitude one thing to the person: one list, one set of routes
+(`/api/models/pull`, `/pulls`, `/load`, `/unload`, `/delete`), one download bar, one menu group.
+A name starting with `magnitude:` is what tells them apart; there are no `/api/magnitude` routes and
+no tab of its own, and none should come back. `engine_for()` picks the engine when a download is
+offered: Magnitude only for mixture-of-experts models Ollama would run badly. `Downloads` and
+`Memory` give Magnitude the same surface as `PullManager` and `ModelMemory`. Magnitude is installed
+as the first step of the first download that needs it, after a yes (`needs_setup`). A model it
+refuses goes to Ollama if that can run it. It also lists the files in Ollama's folder; those copies
+are hidden while Ollama lists them (`installed()`), so read models from `Gateway.installed_models`.
+
 ### Magnitude, the second local engine
 
 `magnitude.py` installs, starts and manages Magnitude (Apache 2.0), which runs mixture-of-experts
@@ -353,7 +365,7 @@ because the HTTP API has no public route for them. Rules that matter:
 - Nothing is installed without a click, and the version is pinned (`TESTED_VERSION`): it is 0.3.x
   with near-daily releases. Retest chat, a tool call and `simplify()` before raising it.
 - We stop only the `magnitude serve` this process started. Listing models never starts it;
-  picking one of its models, messaging one or opening the Big models tab does.
+  picking, loading, messaging or deleting one of its models does, and so does a download.
 - Switching between the two engines frees the model left behind (`Gateway._hand_over_memory`),
   since each sizes itself against free memory.
 - A stopped download is deleted, where Magnitude would keep it and resume. Ours are noted in

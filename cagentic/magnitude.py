@@ -1,6 +1,7 @@
 """Magnitude, the engine for models bigger than the graphics card: install, start, manage.
 
-Ollama stays the engine for everything that fits. Magnitude (https://magnitude.dev, Apache 2.0) is
+Ollama stays the engine for everything that fits, and `local_models` decides which one a model
+gets, so that a person only ever sees models. Magnitude (https://magnitude.dev, Apache 2.0) is
 offered beside it because it does one thing Ollama can't: it reads a mixture-of-experts model's
 idle parts from the SSD as they are needed, so a 44 GB model answers on a 16 GB card. Writing that
 engine ourselves would mean GPU code for every vendor and every new model family, forever.
@@ -15,8 +16,8 @@ The trades made here:
   * **A pinned version.** Magnitude is 0.3.x and releases almost daily. Cagentic installs the one
     it was tested with, by Magnitude's own installer, which checks the publisher's signature, and
     pinning also stops it from replacing itself. A copy the person installed is used as it is.
-  * **Only installed when asked.** Nothing is downloaded or started until the person presses
-    Install, or picks a Magnitude model.
+  * **Only installed when asked.** Nothing is installed or started until the person agrees to it
+    with the first download that needs it, or picks a model it runs.
   * **We stop what we started.** `magnitude serve` holds tens of gigabytes, so the copy this
     process launched ends with it. One that was already running is never touched.
   * **No half a model stays behind.** Left alone, Magnitude keeps a stopped download's files and
@@ -40,7 +41,6 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +60,17 @@ WEBSITE = "https://magnitude.dev"
 # reported on Windows for 0.3.19 and 0.3.20 (one core at 100%, no port), which never ends.
 START_TIMEOUT = 90.0
 INSTALL_TIMEOUT = 1800.0
+# The kinds of model (GGUF architectures) the tested version runs whose parts are used a few at a
+# time, which is what lets one bigger than the graphics card stay quick. From `models families`.
+MIXTURES = frozenset(
+    {
+        *("qwen35moe", "qwen4exp", "lfm2moe", "nemotron_h_moe"),
+        *("inkling2", "inkling2_loop", "deepseek41", "glm5-next"),
+    }
+)
+# Families that come both ways; the name says which ("26B-A4B": 26 billion, 4 active).
+_SOMETIMES = frozenset({"gemma4", "lfm3", "mistral5", "nemochonk", "ergo"})
+_ACTIVE = re.compile(r"\d+(?:\.\d+)?B-A\d+(?:\.\d+)?B", re.IGNORECASE)
 # Left alone, Magnitude serves a model with the largest context that fits anywhere, SSD included:
 # 768K tokens for Qwen4 35B A3B on a 16 GB card, whose room pushes the model itself off the card.
 # Measured there with a 6,000-token prompt: 15 s to the first word and 31 tokens/s, against 1.3 s
@@ -67,7 +78,7 @@ INSTALL_TIMEOUT = 1800.0
 MAX_CONTEXT = 131072
 _NAMESPACE = "magnitude"
 _RESIDENT = ("loading", "loaded", "unloading")
-_HAVE = ("installed", *_RESIDENT)
+HAVE = ("installed", *_RESIDENT)
 _GB = 1024**3  # as the Models dialog counts
 
 _MODEL_ID = re.compile(r"(hf|local):[^\s\x00-\x1f]{3,400}")
@@ -78,9 +89,18 @@ class MagnitudeError(OllamaError):
     """A failure in words the page can show."""
 
 
+class MagnitudeRefused(MagnitudeError):
+    """It can't run this model on this computer, so asking again won't help."""
+
+
 def valid_model(model: str) -> bool:
     """An id as Magnitude spells them, or `owner/repo[:QUANT]`. Never an option (`--force`)."""
     return bool(_MODEL_ID.fullmatch(model) or _REFERENCE.fullmatch(model))
+
+
+def suits(architecture: str, name: str) -> bool:
+    """Whether this is a kind of model Magnitude is worth using for when it doesn't fit."""
+    return architecture in MIXTURES or (architecture in _SOMETIMES and bool(_ACTIVE.search(name)))
 
 
 def _home() -> Path:
@@ -186,6 +206,18 @@ def _speed(performance: Any) -> float | None:
     return round(float(speed), 1) if isinstance(speed, (int, float)) else None
 
 
+def _error(message: str) -> MagnitudeError:
+    """Its command line's errors, for somebody who never sees that command line."""
+    short = re.search(r"needs ([\d.]+ [KMGT]B) more memory than this computer", message)
+    if short:
+        return MagnitudeRefused(
+            f"This model needs {short[1]} more memory than this computer has. Try a smaller one."
+        )
+    if "No kernels for" in message:
+        return MagnitudeRefused("Magnitude can't run this kind of model yet.")
+    return MagnitudeError(message)
+
+
 def _failure(raw: Any) -> str:
     """Why a download or load failed. Downloads only carry a tag, so those are worded here."""
     raw = raw if isinstance(raw, dict) else {}
@@ -208,6 +240,10 @@ def _failure(raw: Any) -> str:
     }.get(str(tag), "Something went wrong in Magnitude. Try again.")
 
 
+# Failures that waiting can fix. Asking again carries on where the download stopped.
+_PASSING = ("Interrupted", "NetworkUnavailable", "CorruptDownload")
+
+
 def simplify(model: dict) -> dict:
     """One row for the page out of Magnitude's nested model record.
 
@@ -227,6 +263,9 @@ def simplify(model: dict) -> dict:
     tag = held.get("_tag") or "NotInstalled"
     memory = held.get("residencyState") or {}
     loaded = memory.get("_tag") or ""
+    held_in = (memory.get("allocation") or {}).get("memoryDomains") or []
+
+    source = (model.get("origin") or {}).get("source") or {}
 
     state, error = "available", ""
     if tag in ("Installing", "Updating"):
@@ -265,16 +304,23 @@ def simplify(model: dict) -> dict:
         "state": state,
         "tuning": tag == "Optimizing",
         "error": error,
+        "passing": tag == "InstallFailed" and (held.get("failure") or {}).get("_tag") in _PASSING,
         "completed": int(progress.get("completedBytes") or 0),
         "total": int(progress.get("totalBytes") or 0),
         "fraction": float(memory.get("fraction") or 0),
         # A model found in another program's folder is run in place and never deleted by us.
         "external": tag == "External",
+        # Whose folder that is ("Ollama", "LMStudio"…); there `name` is that program's name for it.
+        "found_in": str(source.get("_tag") or "") if tag == "External" else "",
         "fit": fit,
         "speed": _speed(residency.get("performance")),
         "streamed": residency.get("_tag") == "Streamed",
         "gpu": int(placement.get("deviceBytes") or 0),
         "ram": int(placement.get("hostBytes") or 0),
+        # What a loaded model really takes, where the three around this are the plan for it.
+        "memory": sum(
+            v for d in held_in for k, v in d.items() if k.endswith("Bytes") and isinstance(v, int)
+        ),
         "disk": disk,
     }
 
@@ -293,15 +339,11 @@ class Engine:
         self._start_lock = threading.Lock()
         self._lock = threading.Lock()
         self._process: subprocess.Popen | None = None
-        self._install: dict = {"state": "idle", "error": ""}
-        self._busy = False
-        self._looked = 0.0
+        self._install_lock = threading.Lock()
         self._own_memory: bool | None = None
         self._known: list[dict] | None = None
         self._uses = 0
         self._sized: set[str] = set()
-        # Downloads whose files are gone but whose reason the person hasn't seen dismissed yet.
-        self._failed: dict[str, dict] = {}
 
     # -- running it -----------------------------------------------------------
 
@@ -392,28 +434,23 @@ class Engine:
             message = error.get("message") if isinstance(error, dict) else ""
             if not message:
                 _log.warning("magnitude %s failed: %s", args[:2], text[-500:])
-            raise MagnitudeError(str(message or "Magnitude couldn't do that. Try again."))
+            raise _error(str(message or "Magnitude couldn't do that. Try again."))
         return data if isinstance(data, dict) else {}
 
     def act(self, action: str, model: str) -> None:
-        """One of the page's buttons: pull, cancel, load, stop or rm, on one model."""
+        """Pull, cancel, load, stop or rm, on one model."""
         if action not in ("pull", "cancel", "load", "stop", "rm"):
             raise ValueError(action)
         if not valid_model(model):
             raise MagnitudeError("That isn't a model Magnitude can use.")
         # A pull answers once it is queued, but looks the files up on Hugging Face first.
-        if action == "rm" and model in self._failed:
-            del self._failed[model]
-            return  # its files went when it failed; this only puts the message away
         if action == "pull":
-            self._failed.pop(model, None)
             self._note(model, unfinished=True)
             try:
                 self._run("models", action, model, timeout=180.0)
             except MagnitudeError:
                 self._discard(model)
                 raise
-            self._busy, self._looked = True, time.monotonic()
             return
         if action == "load":
             self.limit_context(model)
@@ -423,7 +460,7 @@ class Engine:
 
     def delete(self, model: str) -> None:
         """Remove a model, freeing its memory first: Windows keeps a file that is still open."""
-        if valid_model(model) and model not in self._failed and self._in_memory(model):
+        if valid_model(model) and self._in_memory(model):
             with contextlib.suppress(MagnitudeError):
                 self._run("models", "stop", model)
             deadline = time.monotonic() + 20
@@ -504,7 +541,7 @@ class Engine:
             return
         states = {m["id"]: m["state"] for m in map(simplify, listed.get("models") or [])}
         for model in waiting:
-            if states.get(model) in _HAVE:
+            if states.get(model) in HAVE:
                 self._note(model, unfinished=False)
             else:
                 self._discard(model, ended=True)
@@ -517,11 +554,16 @@ class Engine:
         if self._uses == 1:
             self.stop()  # started only for this, and nobody has used it since
 
-    def downloading(self) -> bool:
-        """Whether the last look at the list saw a download, for what would restart the app."""
-        if self._busy and time.monotonic() - self._looked > 30:
-            self.status()  # nobody has the page open, so nothing else would notice it end
-        return self._busy
+    def follow(self, model: str) -> dict | None:
+        """One look at a download of ours; None once Magnitude no longer lists it.
+
+        A failed one is the caller's: it is asked for again, or given up with `give_up`.
+        """
+        return next((m for m in self.rows() if m["id"] == model), None)
+
+    def give_up(self, model: str) -> None:
+        """Delete what a failed download left."""
+        self._discard(model, ended=True)
 
     # -- what the page shows --------------------------------------------------
 
@@ -545,91 +587,66 @@ class Engine:
 
     def _remember(self, rows: list[dict]) -> None:
         known = [
-            {key: m[key] for key in ("id", "name", "quant", "size", "params")}
+            {
+                key: m[key]
+                for key in ("id", "name", "quant", "size", "params", "external", "found_in")
+            }
             for m in rows
-            if m["state"] in _HAVE
+            if m["state"] in HAVE
         ]
         if known != self.known_models():
             self._known = known
             storage.put(_NAMESPACE, "models", known)
 
-    def status(self) -> dict:
-        """Everything the Big models tab draws. Never starts Magnitude and never raises."""
-        with self._lock:
-            install = dict(self._install)
-        self._looked = time.monotonic()
-        installed = executable() is not None
-        running = alive(base_url())
-        result: dict[str, Any] = {
-            "installed": installed,
-            "running": running,
-            "starting": self._start_lock.locked(),
-            "install": install,
-            "version": TESTED_VERSION,
-            "models": [],
-            "picks": [],
-            "measuring": False,
-            "error": "",
-        }
-        if not (installed and running):
-            self._busy = False
-            return result
-        try:
-            listed = self._run("models", "list")
-            picks = self._run("models", "recommend", "--limit", "6")
-        except MagnitudeError as exc:
-            result["error"] = str(exc)
-            return result
+    def rows(self) -> list[dict]:
+        """Every model Magnitude knows of here, as `simplify` has them.
+
+        Empty when it isn't running: this never starts it. Raises MagnitudeError."""
+        if executable() is None or not alive(base_url()):
+            return []
+        listed = self._run("models", "list")
         own_memory = self._card_has_memory()
-        result["models"] = [_place(simplify(m), own_memory) for m in listed.get("models") or []]
+        rows = [_place(simplify(m), own_memory) for m in listed.get("models") or []]
         # A list read before its folders were looked through is short, not empty.
         if listed.get("initializing") is not True:
-            self._remember(result["models"])
-        self._settle(result["models"])
-        here = {m["id"] for m in result["models"]}
-        for pick in picks.get("models") or []:
-            row = _place(simplify(pick.get("model") or {}), own_memory)
-            if row["id"] and row["id"] not in here:
-                result["picks"].append(row)
-        preparation = listed.get("preparation") or {}
-        measured = (preparation.get("measurement") or {}).get("_tag") in ("Measured", "Failed")
-        assessed = (preparation.get("assessment") or {}).get("complete") is True
-        result["measuring"] = not (measured and assessed)
-        self._busy = any(m["state"] == "downloading" for m in result["models"])
-        return result
+            self._remember(rows)
+        # A finished download is no longer one to clean up, whoever was watching it.
+        for model in {m["id"] for m in rows if m["state"] in HAVE}.intersection(self._unfinished()):
+            self._note(model, unfinished=False)
+        return rows
 
-    def _settle(self, rows: list[dict]) -> None:
-        """Follow our downloads to their end: finished ones are forgotten, failed ones deleted."""
-        by_id = {m["id"]: m for m in rows}
-        for model in self._unfinished():
-            row = by_id.get(model)
-            if row is None or row["state"] == "downloading" or model in self._failed:
-                continue
-            if row["state"] == "failed":
-                self._failed[model] = row
-                self._discard(model, ended=True)
-            elif row["state"] in _HAVE:
-                self._note(model, unfinished=False)
-        for model, row in self._failed.items():
-            if model not in by_id:
-                rows.append(row)
-            elif by_id[model]["state"] == "available":
-                by_id[model].update(state="failed", error=row["error"])
+    def picks(self) -> list[dict]:
+        """What Magnitude suggests for this computer, as last heard when it isn't running."""
+        if executable() is None:
+            return []
+        saved = [m for m in storage.get(_NAMESPACE, "picks") or [] if isinstance(m, dict)]
+        if not alive(base_url()):
+            return saved
+        try:
+            told = self._run("models", "recommend", "--limit", "10")
+        except MagnitudeError:
+            return saved
+        rows = [simplify(pick.get("model") or {}) for pick in told.get("models") or []]
+        keep = ("id", "name", "quant", "size", "desc", "speed", "tools")
+        picks = [{key: m[key] for key in keep} for m in rows if m["id"]]
+        # Empty while it is still measuring the computer, which is no reason to forget.
+        if not picks:
+            return saved
+        if picks != saved:
+            storage.put(_NAMESPACE, "picks", picks)
+        return picks
 
     # -- installing -----------------------------------------------------------
 
-    def install(self, on_done: Callable[[], None] | None = None) -> None:
-        """Run Magnitude's installer in the background, then start it."""
-        with self._lock:
-            if self._install["state"] == "running":
-                return
-            self._install = {"state": "running", "error": ""}
-        threading.Thread(
-            target=self._install_now, args=(on_done,), name="cagentic-magnitude", daemon=True
-        ).start()
+    def install(self) -> None:
+        """Run Magnitude's installer and start it. Takes minutes; raises MagnitudeError."""
+        with self._install_lock:
+            if executable() is None:
+                self._install()
+        if not self.ensure():
+            raise MagnitudeError("Magnitude is installed but didn't start. Try again in a minute.")
 
-    def _install_now(self, on_done: Callable[[], None] | None) -> None:
-        error = ""
+    def _install(self) -> None:
         try:
             with tempfile.TemporaryDirectory(prefix="cagentic-magnitude-") as scratch:
                 script = Path(scratch) / "install.sh"
@@ -646,23 +663,21 @@ class Engine:
                     env=_install_env(),
                     **_quiet(),
                 )
-            if done.returncode != 0 or executable() is None:
-                tail = done.stderr.decode("utf-8", "replace").strip()[-800:]
-                _log.warning("Magnitude's installer failed (%s): %s", done.returncode, tail)
-                error = "Magnitude's installer didn't finish. The reason is in Cagentic's log."
-            elif not self.ensure():
-                error = "Magnitude is installed but didn't start. Try Start again in a minute."
-        except requests.RequestException:
-            error = "magnitude.dev couldn't be reached. Check your internet, then try again."
-        except subprocess.TimeoutExpired:
-            error = "The installer took too long and was stopped. Try again."
-        except OSError:
+        except requests.RequestException as exc:
+            raise MagnitudeError(
+                "magnitude.dev couldn't be reached. Check your internet, then try again."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise MagnitudeError("The installer took too long and was stopped. Try again.") from exc
+        except OSError as exc:
             _log.warning("Magnitude could not be installed", exc_info=True)
-            error = "Magnitude couldn't be installed on this computer."
-        with self._lock:
-            self._install = {"state": "failed" if error else "idle", "error": error}
-        if on_done is not None and not error:
-            on_done()
+            raise MagnitudeError("Magnitude couldn't be installed on this computer.") from exc
+        if done.returncode != 0 or executable() is None:
+            tail = done.stderr.decode("utf-8", "replace").strip()[-800:]
+            _log.warning("Magnitude's installer failed (%s): %s", done.returncode, tail)
+            raise MagnitudeError(
+                "Magnitude's installer didn't finish. The reason is in Cagentic's log."
+            )
 
 
 # One per process, like the engine itself: the chat client, the page and exit must agree on

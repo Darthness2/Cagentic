@@ -344,37 +344,67 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
     assert not inside and not errors
 
 
-def test_big_models_offers_magnitude_and_then_its_models(app, page, monkeypatch):
-    from cagentic import magnitude
+def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatch):
+    # Mete, Dec 2026: Magnitude's models had their own tab, list, buttons and menu group.
+    from cagentic import hardware, local_models, magnitude
 
-    row = {
-        **magnitude.simplify({"modelId": "hf:a/b/Big-Q4.gguf"}),
-        **{"name": "Big <b>model</b>", "size": 44 * 1024**3, "speed": 12.3},
-        **{"gpu": 13 * 1024**3, "ram": 20 * 1024**3, "disk": 11 * 1024**3},
-    }
-    shown = {**magnitude.Engine().status(), "installed": False, "running": False}
-    monkeypatch.setattr(magnitude.engine, "status", lambda: dict(shown))
-    monkeypatch.setattr(
-        magnitude.engine,
-        "install",
-        lambda on_done=None: shown.update(installed=True, running=True, picks=[row]),
-    )
-    asked = []
-    monkeypatch.setattr(
-        magnitude.engine, "act", lambda action, model: asked.append((action, model))
-    )
+    gw, _ = app
     pg, errors = page
+    big = "hf:unsloth/Big-<b>70B-A3B-GGUF/Big-Q4_K_M.gguf"
+    shown: list[dict] = []
+    here = {"program": False}
+
+    def row(state, **over):
+        base = {**magnitude.simplify({"modelId": big}), "name": "Big", "size": 30 * 1024**3}
+        return {**base, "state": state, "fit": "yes", "gpu": 9, "ram": 1, **over}
+
+    def act(action, _model):
+        if action == "pull":
+            shown[:] = [row("downloading", completed=1, total=2)]
+        elif action in ("load", "stop"):
+            shown[:] = [row("loaded" if action == "load" else "installed", memory=6 * 10**9)]
+
+    engine = magnitude.engine
+    monkeypatch.setattr(local_models.Downloads, "LOOK_EVERY", 0.1)
+    monkeypatch.setattr(magnitude, "executable", lambda: "x" if here["program"] else None)
+    monkeypatch.setattr(magnitude, "alive", lambda _url: here["program"])
+    monkeypatch.setattr(
+        hardware, "detect", lambda refresh=False: hardware.Hardware(32 * 1024**3, "Card", 8 << 30)
+    )
+    monkeypatch.setattr(engine, "install", lambda: here.update(program=True))
+    monkeypatch.setattr(engine, "ensure", lambda: True)
+    monkeypatch.setattr(engine, "rows", lambda: list(shown))
+    monkeypatch.setattr(engine, "follow", lambda _model: shown[0])
+    monkeypatch.setattr(engine, "act", act)
+    monkeypatch.setattr(engine, "delete", lambda _model: shown.clear())
+    pick = {"id": big, "name": "Big <b>model</b>", "size": 30 * 1024**3, "desc": "", "speed": 12.3}
+    monkeypatch.setattr(engine, "picks", lambda: [pick])
+
     pg.click("#sidebarModelsBtn")
-    pg.click('.mb-tab[data-tab="big"]')
-    pg.click('[data-big="install"]')
-    pg.wait_for_selector('[data-big="pull"]')
-    card = pg.inner_text(".mb-pick")
-    assert "Big <b>model</b>" in card and "up to 12.3 tokens/s (estimate)" in card
-    assert "13.0 GB on the graphics card · 20.0 GB in memory · 11.0 GB on the SSD" in card
-    pg.click('[data-big="pull"]')
-    pg.wait_for_timeout(200)
-    assert asked == [("pull", "hf:a/b/Big-Q4.gguf")]
-    assert errors == []
+    card = pg.locator(".mb-pick", has_text="Big <b>model</b>")
+    sync_api.expect(card).to_contain_text("Up to 12.3 tokens a second")
+    assert pg.locator(".mb-tab").count() == 4
+    # The first one brings the program that runs it, and says so before installing anything.
+    card.get_by_role("button", name="Download").click()
+    sync_api.expect(pg.locator("#confirmMsg")).to_contain_text("Magnitude")
+    assert not here["program"]
+    pg.click("#confirmOk")
+    sync_api.expect(card.locator(".mb-inline-progress")).to_have_text("50%")
+    sync_api.expect(pg.locator("#mbDownloads")).to_contain_text("Downloading")
+    shown[:] = [row("installed")]
+    sync_api.expect(card.locator("[data-use]")).to_be_visible()
+
+    pg.click("#mbTabInstalled")
+    listed = pg.locator(".mb-installed", has_text="unsloth/Big-<b>70B-A3B-GGUF:Q4_K_M")
+    listed.locator("[data-mem]").click()
+    sync_api.expect(listed.locator("[data-mem]")).to_have_text("Unload")
+    sync_api.expect(listed).to_contain_text("In memory · 6.0 GB")
+    listed.locator("[data-mem]").click()
+    sync_api.expect(listed.locator("[data-mem]")).to_have_text("Load")
+    listed.locator("[data-delete]").click()
+    pg.click("#confirmOk")
+    sync_api.expect(listed).to_have_count(0)
+    assert errors == [] and gw.is_busy() is False
 
 
 def test_a_model_ollama_cannot_run_says_so_before_and_after_the_download(app, page, monkeypatch):
