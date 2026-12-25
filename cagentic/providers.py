@@ -436,7 +436,7 @@ _OLLAMA_LIST: tuple[str, Latest | None] = ("", None)
 
 
 class OnThisComputer(NamedTuple):
-    ollama: list[dict]  # as `/api/tags` has them
+    ollama: list[dict]  # as `/api/tags` has them, and `unsupported`: why one can't be run, or ""
     magnitude: list[dict]
     problem: str  # why `ollama` is only what it said earlier, if anything; "" when it said so now
     running: bool  # whether Ollama is there, however slow
@@ -460,7 +460,7 @@ def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
     with _MODEL_CACHE_LOCK:
         host, asked = _OLLAMA_LIST
         if asked is None or host != client.host:
-            asked = Latest(lambda: client.list_models_detailed())
+            asked = Latest(lambda: _listed(client))
             _OLLAMA_LIST = (client.host, asked)
     if hurry and asked.last().number:
         answer = asked.look(PATIENCE)
@@ -481,6 +481,14 @@ def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
         problem=_list_problem(client.host, answer.error, answer.late),
         running=slow and answer.value is not None,
     )
+
+
+def _listed(client: Any) -> list[dict]:
+    from . import ollama_support
+
+    models = client.list_models_detailed()
+    problems = ollama_support.known_problems(client, models)
+    return [{**m, "unsupported": why} for m, why in zip(models, problems)]
 
 
 def _list_problem(host: str, error: Exception | None, late: bool) -> str:

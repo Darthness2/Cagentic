@@ -108,6 +108,7 @@ from .workspaces import WorkspaceError, WorkspacePolicy
 
 if TYPE_CHECKING:
     from .discovery import ServiceAdvertiser
+    from .providers import OnThisComputer
 
 _log = logging.getLogger(__name__)
 
@@ -910,6 +911,7 @@ class Gateway:
         self.big_memory = local_models.Memory(
             make_room=lambda *hold: self._make_room("magnitude", *hold)
         )
+        self._what_runs = model_memory.Latest(self._ask_what_runs)
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
         # must echo that id back when answering, so a stale/duplicate answer
@@ -2816,52 +2818,73 @@ class Gateway:
         Ollama that is only slow is available, with the models it had and `reason` to say so.
         """
         found = _on_this_computer(self.config)
-        big = [{**m, "can_chat": can_chat(m)} for m in found.magnitude]
-        if not found.running:
-            return {
-                "available": False,
-                "reason": found.problem,
-                "models": big,
-                "active": self._as_listed(self._model_spec),
-            }
+        if found.running:
+            self._what_runs.look(self.ASK_WHAT_RUNS)
+            found = _on_this_computer(self.config, hurry=True)
+        else:
+            found = found._replace(ollama=[])
+        # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
+        models = self._listed_models(found)
+        models.sort(key=lambda m: (local_models.is_big(m["name"]), m["modified"]), reverse=True)
+        return {
+            "available": found.running,
+            "reason": found.problem,
+            "models": models,
+            "active": self._as_listed(self._model_spec),
+        }
+
+    # How long the Installed tab waits for `_ask_what_runs`. Ollama answers that after whatever it
+    # is loading, so minutes later for a big model; the next look at the tab has it then.
+    ASK_WHAT_RUNS = 2.0
+
+    def _ask_what_runs(self) -> None:
+        """Ask Ollama whether it can run what is here, as far as nobody has asked it before. From
+        then on `on_this_computer` knows, and with it every list."""
         client = _build_client(self.config, "ollama")
-        models = []
+        for m in _on_this_computer(self.config, hurry=True).ollama:
+            ollama_support.listed_problem(client, m)
+
+    def _listed_models(self, found: OnThisComputer) -> list[dict]:
+        """The models of both engines, each with what any list says about it."""
+        hw, context = self._computer()
+
+        def fits(size: int, name: str, architecture: str = "", longest: int = 0) -> dict[str, str]:
+            return hardware.verdict(
+                hw, size, name=name, architecture=architecture, context=context, longest=longest
+            )
+
+        models = [
+            {**m, "can_chat": can_chat(m), **fits(m["size"], m["title"])} for m in found.magnitude
+        ]
         for m in found.ollama:
             raw_details = m.get("details")
             details: dict = raw_details if isinstance(raw_details, dict) else {}
-            name = str(m.get("name"))
+            name, size = str(m["name"]), int(m.get("size") or 0)
+            family = str(details.get("family") or "")
+            # Listed by Ollama but run on its servers, so never in this PC's memory.
+            remote = bool(m.get("remote_host"))
             models.append(
                 {
                     "name": name,
-                    "size": int(m.get("size") or 0),
+                    "size": size,
                     "modified": m.get("modified_at") or "",
-                    "family": details.get("family") or "",
+                    "family": family,
                     "params": details.get("parameter_size") or "",
                     "quant": details.get("quantization_level") or "",
                     "format": details.get("format") or "",
-                    # Listed by Ollama but run on its servers, so never in this PC's memory.
-                    "remote": bool(m.get("remote_host")),
+                    "remote": remote,
                     # An embedding model takes up room like any other, but is no use in a chat.
                     "can_chat": can_chat(m),
-                    "source": "huggingface"
-                    if name.startswith(("hf.co/", "huggingface.co/"))
-                    else "ollama",
-                    # Ollama's own library only offers what Ollama runs, so it isn't asked.
-                    "unsupported": ollama_support.installed_problem(
-                        client, name, str(details.get("family") or "")
-                    )
-                    if name.startswith(("hf.co/", "huggingface.co/"))
-                    else "",
+                    "source": "huggingface" if name.startswith(_HF_PREFIXES) else "ollama",
+                    "unsupported": m.get("unsupported") or "",
+                    **(
+                        {"fit": "", "fit_note": ""}
+                        if remote
+                        else fits(size, name, family, int(details.get("context_length") or 0))
+                    ),
                 }
             )
-        models.sort(key=lambda x: x["modified"], reverse=True)
-        # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
-        return {
-            "available": True,
-            "reason": found.problem,
-            "models": big + models,
-            "active": self._as_listed(self._model_spec),
-        }
+        return models
 
     def model_catalog(self) -> dict:
         """Every model that can be chatted with, grouped by where it runs, for the picker.
@@ -2873,19 +2896,9 @@ class Gateway:
         """
         listed = _all_models(self.config, cached_only=True)
         found = _on_this_computer(self.config, hurry=True)
-        facts: dict[str, dict] = {m["name"]: m for m in found.magnitude}
-        for m in found.ollama:
-            raw_details = m.get("details")
-            details: dict = raw_details if isinstance(raw_details, dict) else {}
-            facts[str(m.get("name"))] = {
-                "size": int(m.get("size") or 0),
-                "params": details.get("parameter_size") or "",
-                "quant": details.get("quantization_level") or "",
-                "remote": bool(m.get("remote_host")),
-            }
-
+        facts = {m["name"]: m for m in self._listed_models(found)}
         specs: dict[str, list[str]] = {
-            "local": [str(m["name"]) for m in [*found.magnitude, *found.ollama] if can_chat(m)],
+            "local": [name for name, m in facts.items() if m["can_chat"]],
             "openai": list(listed.get("openai") or []),
             "anthropic": list(listed.get("anthropic") or []),
         }
@@ -2895,7 +2908,6 @@ class Gateway:
             prefix = current.split(":", 1)[0]
             specs[prefix if prefix in specs else "local"].insert(0, current)
 
-        machine = hardware.detect()
         groups = []
         for group_id, label in _MODEL_GROUP_LABELS:
             rows = []
@@ -2919,10 +2931,9 @@ class Gateway:
                         "params": known.get("params", ""),
                         "quant": known.get("quant", ""),
                         "remote": known.get("remote", group_id in ("openai", "anthropic")),
-                        # Magnitude sizes its own models; the usual rule would call them too big.
-                        "fit": ""
-                        if group_id != "local" or known.get("remote") or local_models.is_big(bare)
-                        else hardware.fit(machine, known.get("size", 0)),
+                        "fit": known.get("fit", ""),
+                        "fit_note": known.get("fit_note", ""),
+                        "unsupported": known.get("unsupported", ""),
                         "missing": spec == current
                         and self._is_gone(spec, set(facts), ollama_answered=not found.problem),
                     }
@@ -3016,7 +3027,7 @@ class Gateway:
                 model_hub.fit_quants(info, hw, architecture=architecture, **about),
                 architecture,
                 hw,
-                {m["name"] for m in self.installed_models()["models"]},
+                {str(m["name"]) for m in self._models_here()},
                 self.big_pulls.refused,
                 **about,
             )

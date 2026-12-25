@@ -6,6 +6,7 @@ error, twice over, with advice (update, or another download) that couldn't have 
 
 import json
 import struct
+import threading
 import time
 
 import pytest
@@ -325,3 +326,90 @@ def test_the_architecture_is_the_models_not_that_of_a_file_beside_it(monkeypatch
     assert model_hub.architecture("hf.co/prism/Bonsai-gguf:Q2_0") == "qwen35"
     assert len(read) == 1 and "DFlash" not in read[0][1]
     model_hub.clear_cache()
+
+
+# -- in every list -----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def lists(monkeypatch, tmp_path):
+    """The menu, the Installed tab and the settings of an app beside an Ollama with four models."""
+    from cagentic import gateway as gateway_module
+    from cagentic import providers
+    from cagentic.agent import Agent
+    from cagentic.gateway import Gateway
+
+    def row(name, digest, family="llama"):
+        return {"name": name, "size": 10**9, "digest": digest, "details": {"family": family}}
+
+    class Lists:
+        rows = [
+            row("qwen3:8b", "sha256:a", "qwen3"),
+            row("dory9:7b", "sha256:b"),
+            row("copy-of-it:latest", "sha256:b"),
+            row("hf.co/a/new-GGUF:Q4_K_M", "sha256:c", "dory2"),
+        ]
+        version = (0, 40, 25)
+        asked: list[str] = []
+
+        def menu(self) -> dict[str, str]:
+            groups = self.gateway.model_catalog()["groups"]
+            return {m["spec"]: m["unsupported"] for g in groups for m in g["models"]}
+
+        def tab(self) -> dict[str, str]:
+            return {m["name"]: m["unsupported"] for m in self.gateway.installed_models()["models"]}
+
+    lists = Lists()
+    lists.asked = []
+
+    def probe(_client, architecture):
+        lists.asked.append(architecture)
+        return architecture != "dory2"
+
+    monkeypatch.setattr(ollama_support, "_probe", probe)
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(lists.rows))
+    monkeypatch.setattr(OllamaClient, "version", lambda _self: lists.version)
+    monkeypatch.setattr("cagentic.local_models.installed", lambda *_a, **_k: [])
+    lists.client = OllamaClient()
+    agent = Agent(lists.client, "qwen3:8b", tmp_path)
+    lists.gateway = Gateway(agent, {"gateway": {"port": 19571}}, port=19571)
+    return lists
+
+
+def test_every_list_says_what_ollama_cannot_run(lists):
+    # The check after the download had found out, and one line further up, in the menu and on the
+    # Installed tab, the same model was offered with "Use". After a restart nothing said it.
+    why = f"{CANT_RUN}: it is built in a new way."
+    ollama_support.remember_failure(lists.client, "dory9:7b", why)
+    known = {"qwen3:8b": "", "dory9:7b": why, "copy-of-it:latest": why}
+    hub = "hf.co/a/new-GGUF:Q4_K_M"
+    # The menu asks Ollama nothing that could take time; the tab does, and then both know.
+    assert lists.menu() == {**known, hub: ""}
+    assert lists.asked == []
+    assert lists.tab() == {**known, hub: explain_unknown_architecture("dory2")}
+    assert lists.menu() == lists.tab()
+    assert lists.asked == ["dory2"]
+    # A repaired file under the same name doesn't pay for the old one.
+    lists.rows[1] = {**lists.rows[1], "digest": "sha256:new"}
+    assert lists.menu()["dory9:7b"] == "" and lists.menu()["copy-of-it:latest"] == why
+    # An update of Ollama may bring what was missing.
+    lists.version = (0, 41, 0)
+    assert set(lists.menu().values()) == {""}
+
+
+def test_a_busy_ollama_does_not_hold_up_the_lists(lists, monkeypatch):
+    # Asked what it can run, Ollama answers after the model it is loading: minutes for a big one.
+    # The Installed tab waited for that, and everything else that wanted to know after it.
+    release = threading.Event()
+    monkeypatch.setattr(ollama_support, "_probe", lambda *_a: release.wait(10))
+    lists.gateway.ASK_WHAT_RUNS = 0.2
+    try:
+        began = time.monotonic()
+        assert set(lists.tab().values()) == {""}
+        assert set(lists.menu().values()) == {""}
+        assert time.monotonic() - began < 2
+    finally:
+        release.set()

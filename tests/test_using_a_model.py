@@ -381,27 +381,53 @@ def test_the_model_loads_while_the_message_is_written() -> None:
 
 
 def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) -> None:
-    from cagentic import hardware, providers
+    from cagentic import hardware, local_models, providers
     from cagentic.agent import Agent
-    from cagentic.ollama_client import OllamaClient
 
     GB = 1024**3
-    card = hardware.Hardware(32 * GB, "Card", 16 * GB, False)
+    card = hardware.Hardware(64 * GB, "Card", 16 * GB, False)
     monkeypatch.setattr(hardware, "detect", lambda *a, **k: card)
-    sizes = {"gemma3:12b": 8 * GB, "qwen4:35b": 21 * GB, "huge:200b": 120 * GB}
-    rows = [{"name": name, "size": size} for name, size in sizes.items()]
+    # 36 GB of which a small part is at work, by its name, by its family: "Runs slowly" in the
+    # menu and "Runs well" everywhere else (Dec 2026).
+    kinds = {
+        "gemma3:12b": (8, "gemma3"),
+        "qwen4:35b-a3b": (36, "qwen4moe"),
+        "big:latest": (36, "gptoss"),
+        "plain:70b": (36, "llama"),
+        "huge:200b": (120, "llama"),
+    }
+    rows = [
+        {"name": name, "size": size * GB, "details": {"family": family}}
+        for name, (size, family) in kinds.items()
+    ] + [{"name": "gpt-oss:120b-cloud", "size": 400, "remote_host": "https://ollama.com:443"}]
     monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(rows))
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
     monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
-    monkeypatch.setattr("cagentic.local_models.installed", lambda *_a, **_k: [])
+    row = {"id": "hf:qwen/Qwen4-35B-A3B-GGUF/m.gguf", "name": "m", "quant": "Q8_0", "params": ""}
+    big = local_models.facts({**row, "size": 36 * GB})
+    listed = {**big, "modified": "", "unsupported": ""}
+    monkeypatch.setattr(local_models, "installed", lambda *_a, **_k: [dict(listed)])
     agent = Agent(OllamaClient("http://127.0.0.1:1"), "gemma3:12b", home)
     gateway = Gateway(agent, {"gateway": {"port": 19531}}, port=19531)
-    local = gateway.model_catalog()["groups"][0]["models"]
-    assert {m["spec"]: m["fit"] for m in local} == {
+    menu = {m["spec"]: m for m in gateway.model_catalog()["groups"][0]["models"]}
+    assert {spec: m["fit"] for spec, m in menu.items()} == {
+        big["name"]: "good",
         "gemma3:12b": "good",
-        "qwen4:35b": "slow",
+        "qwen4:35b-a3b": "good",
+        "big:latest": "good",
+        "plain:70b": "slow",
         "huge:200b": "no",
+        "gpt-oss:120b-cloud": "",  # it runs on Ollama's servers
     }
+    assert "only a small part of it works at a time" in menu["qwen4:35b-a3b"]["fit_note"]
+    tab = {m["name"]: m for m in gateway.installed_models()["models"]}
+    for spec, m in menu.items():
+        same = ("fit", "fit_note", "size", "params", "quant", "source", "unsupported")
+        assert {key: tab[spec][key] for key in same} == {key: m[key] for key in same}
+    # Ollama on another computer: the memory of this one says nothing about it.
+    gateway.config["host"] = "http://192.168.1.20:11434"
+    elsewhere = gateway.model_catalog()["groups"][0]["models"]
+    assert {m["fit"] for m in elsewhere if m["spec"] in kinds} == {"unknown"}
 
 
 # ---------------------------------------------- writing while a reply is written --
