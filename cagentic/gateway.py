@@ -78,7 +78,7 @@ from .providers import (
 )
 from .services.compact import SUMMARY_MARKER, auto_compact
 from .token_count import count_messages
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups
 from .workspaces import WorkspaceError, WorkspacePolicy
 
 if TYPE_CHECKING:
@@ -1008,10 +1008,17 @@ class Gateway:
         Off means the instructions never reach the prompt, so the model stops
         producing them at all rather than producing them for nobody: only the web
         page renders panels, and the phone strips them out of the reply.
+
+        One answer for the setting and the "Charts and tables" tool group. They were two
+        switches: with the group off the model was still told to draw, and with the setting
+        off the group went on saying "on" while its tool was held back.
         """
         raw_gw = self.config.get("gateway") if isinstance(self.config, dict) else None
         gw_cfg = raw_gw if isinstance(raw_gw, dict) else {}
-        return command_utils.boolean_value(gw_cfg.get("panels", True), True)
+        groups = self.agent.state.tool_groups
+        return command_utils.boolean_value(
+            gw_cfg.get("panels", True), True
+        ) and "widgets" in active_groups(groups)
 
     def _composed_suffix(
         self, *, system_prompt: str | None = None, panels: bool | None = None
@@ -1195,7 +1202,7 @@ class Gateway:
 
     def _refresh_shared_prompts(self) -> None:
         """Refresh both engines after changing their shared AppState."""
-        self.engine.refresh_system_prompt()
+        self._rebuild_suffix()  # turning charts off takes their instructions out as well
         if self.agent.engine is not self.engine:
             self.agent.engine.refresh_system_prompt()
 
@@ -2022,7 +2029,7 @@ class Gateway:
                     "label": label,
                     "hint": hint,
                     "tools": len(names),
-                    "enabled": name in active,
+                    "enabled": self.panels_enabled if name == "widgets" else name in active,
                 }
             )
         return groups
@@ -2782,10 +2789,9 @@ class Gateway:
         if "panels" in data:
             enabled = incoming_bool("panels")
             if enabled is not None:
-                _config.set_value(cfg, "gateway.panels", enabled)
-                # The instructions live in the system prompt, so the change only takes
-                # effect once that prompt is rebuilt.
-                self._rebuild_suffix()
+                error = self._update_tool_groups({"widgets": enabled})
+                if error:
+                    errors.append(error)
         if "proactive_enabled" in data:
             enabled = incoming_bool("proactive_enabled")
             if enabled is not None:
@@ -3040,6 +3046,8 @@ class Gateway:
                 groups.discard(name)
         state.update(tool_groups=groups)
         _config.set_value(self.config, "tool_groups", sorted(groups))
+        if "widgets" in changes:
+            _config.set_value(self.config, "gateway.panels", changes["widgets"])
         self._refresh_shared_prompts()
         return None
 
@@ -4076,41 +4084,19 @@ class Gateway:
             if not arg1:
                 lines = ["tool groups (✓ = sent to the model):"]
                 for g, names in sorted(TOOL_GROUPS.items()):
-                    mark = "✓" if g in active else "✗"
-                    lines.append(f"  {mark} {g} ({len(names)} tools)")
+                    on = self.panels_enabled if g == "widgets" else g in active
+                    lines.append(f"  {'✓' if on else '✗'} {g} ({len(names)} tools)")
                 return {"ok": True, "text": "\n".join(lines)}
             action = arg1.lower()
             group = arg2.lower()
-            if action == "enable" and group:
-                if group not in TOOL_GROUPS:
+            if action in ("enable", "disable") and group:
+                if self._update_tool_groups({group: action == "enable"}):
                     return {"ok": False, "text": f"unknown tool group '{arg2}'"}
-                groups = set(active)
-                groups.add(group)
-                agent.state.update(tool_groups=groups)
-                _cfg.set_value(cfg, "tool_groups", sorted(groups))
                 save_error = self._persist_command_config()
                 if save_error:
                     return {"ok": False, "text": save_error}
-                self._refresh_shared_prompts()
-                return {
-                    "ok": True,
-                    "text": f"enabled '{group}' — {len(groups)} group(s) active",
-                }
-            if action == "disable" and group:
-                if group not in TOOL_GROUPS:
-                    return {"ok": False, "text": f"unknown tool group '{arg2}'"}
-                groups = set(active)
-                groups.discard(group)
-                agent.state.update(tool_groups=groups)
-                _cfg.set_value(cfg, "tool_groups", sorted(groups))
-                save_error = self._persist_command_config()
-                if save_error:
-                    return {"ok": False, "text": save_error}
-                self._refresh_shared_prompts()
-                return {
-                    "ok": True,
-                    "text": f"disabled '{group}' — {len(groups)} group(s) active",
-                }
+                count = len(agent.state.tool_groups or ())
+                return {"ok": True, "text": f"{action}d '{group}' — {count} group(s) active"}
             return {
                 "ok": False,
                 "text": "usage: /groups  |  /groups enable <name>  |  /groups disable <name>",

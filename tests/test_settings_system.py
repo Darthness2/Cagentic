@@ -234,6 +234,28 @@ def test_every_tool_off_means_none_not_the_defaults(gw) -> None:
     assert gw._session_actor(chat)["engine"].state.tool_groups == set()
 
 
+def test_charts_have_one_switch_and_it_does_both_halves(gw) -> None:
+    # There were two, a setting and a tool group, on the same page. Group off: the model was
+    # still told to draw. Setting off: the group said "on" and its tool was held back.
+    def drawing() -> tuple[bool, bool, bool]:
+        row = next(g for g in gw.get_settings()["tool_groups"] if g["name"] == "widgets")
+        offered = {s["function"]["name"] for s in gw.engine._tool_schemas()}
+        told = "Visual workspace" in gw.engine.messages[0]["content"]
+        return row["enabled"], "show_widget" in offered, told
+
+    assert drawing() == (True, True, True)
+    gw.update_settings({"tool_groups": {"widgets": False}})
+    assert drawing() == (False, False, False)
+    gw.update_settings({"tool_groups": {"widgets": True}})
+    assert drawing() == (True, True, True)
+    # The older field, and what someone's config already says, end up in the same place.
+    gw.update_settings({"panels": False})
+    assert drawing() == (False, False, False)
+    assert gw.handle_cmd("groups", "enable", "widgets")["ok"]
+    assert drawing() == (True, True, True)
+    assert gw.config["gateway"]["panels"] is True and "widgets" in gw.config["tool_groups"]
+
+
 def test_an_unknown_tool_group_changes_nothing(gw) -> None:
     before = set(gw.get_settings()["tool_groups"][0])
 

@@ -4426,7 +4426,6 @@ function stFill(){
   }
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
   check('setStream',s.stream); check('setYolo',s.yolo);
-  check('setPanels',s.panels!==false);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
