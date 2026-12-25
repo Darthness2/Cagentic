@@ -17,7 +17,10 @@ import pytest
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
+from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic.agent import Agent  # noqa: E402
 from cagentic.browser import BrowserBridge, extension_folder  # noqa: E402
+from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.state import AppState  # noqa: E402
 from cagentic.tools import ToolContext, dispatch  # noqa: E402
 
@@ -292,6 +295,56 @@ def test_a_site_blocked_in_the_popup_stays_closed(use, chrome, popup):
         assert "blocked" in use("browser_open", url="/")
     finally:
         chrome.bridge.set_site_rules({})
+
+
+class _Client:
+    def __init__(self) -> None:
+        self.asked = ""
+
+    def list_models(self) -> list[dict]:
+        return [{"name": "test-model"}]
+
+    def chat(self, model=None, messages=(), **_) -> dict:
+        return {"message": {"role": "assistant", "content": "Lindau"}, "content": "Lindau"}
+
+    def chat_stream_assembled(self, model=None, messages=(), **_):
+        self.asked = str(messages[-1].get("content"))
+        yield "delta", "It is about a lion."
+        yield "done", {"message": {"role": "assistant", "content": "It is about a lion."}}
+
+
+def test_the_side_panel_shows_the_chat_and_adds_the_page(chrome, tmp_path, monkeypatch):
+    """The panel stayed empty, because the page of the app let nobody show it, and "Add page" was
+    refused. It also took port 8700 for granted."""
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+    client, port = _Client(), _free_port()
+    app = Gateway(Agent(client, "test-model", tmp_path, stream=True), {}, port=port)
+    assert app.start()
+    chrome.bridge.page_is_at(app.port)
+    panel = chrome.new_page()
+    # The panel belongs to the window with the page. As a tab it would be the page in front itself.
+    panel.add_init_script(
+        "const all = chrome.tabs && chrome.tabs.query;"
+        "if (all) chrome.tabs.query = async () => (await all({})).filter((t) => t.title === 'Story')"
+    )
+    try:
+        story = chrome.new_page()
+        story.goto(chrome.site + "/story")
+        panel.goto(chrome.service_workers[0].url.replace("background.js", "sidepanel.html"))
+        chat = panel.frame_locator("#frame")
+        chat.locator("#input").fill("What is this about?")
+        panel.click("#ctxBtn")
+        sync_api.expect(chat.locator(".attach-chip .ac-name")).to_have_text("Story.md")
+        sync_api.expect(chat.locator(".attach-chip")).not_to_contain_text("adding")
+        chat.locator("#input").press("Enter")
+        sync_api.expect(chat.locator("#log")).to_contain_text("It is about a lion.")
+        assert "its lion looks out over the lake" in client.asked
+        assert "Hidden menu" not in client.asked
+    finally:
+        panel.close()
+        app.stop()
 
 
 def test_a_terminal_borrows_the_browser_from_the_app(use, chrome):

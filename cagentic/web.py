@@ -471,7 +471,26 @@ def fetch(
 
 def in_the_browser(page: dict, *, view: str, part: int, room: int) -> str:
     """The same for a page that is open in the person's browser, as extension/page.js took it."""
-    everything = view == "everything"
+    return _shown(_open_there(page, view == "everything"), part, room)
+
+
+def as_file(page: dict) -> tuple[str, str]:
+    """That page as a file to go with a message: its name, and what is in it. When something is
+    selected on the page, that is what is meant."""
+    selected = str(page.get("selection") or "").strip()
+    title, url = _one_line(str(page.get("title") or ""), 80), str(page.get("url") or "")
+    if selected:
+        text = (
+            f"{title or _host(url)}\n{url}\n\n[The part of the page that is selected]\n{selected}"
+        )
+    else:
+        read = _open_there(page, everything=False)
+        text = f"{read.head}\n\n{read.text}"
+    # What stands before a slash would be taken for a folder: "AC/DC" came as "DC".
+    return re.sub(r"[\\/]+", "-", title or _host(url) or "Page") + ".md", text + "\n"
+
+
+def _open_there(page: dict, everything: bool) -> _Read:
     url = str(page.get("url") or "")
     read = web_text.read(str(page.get("html") or ""), url, everything=everything)
     text = read.text
@@ -485,8 +504,7 @@ def in_the_browser(page: dict, *, view: str, part: int, room: int) -> str:
     head = f"{_one_line(read.title) or _host(url)}\n{url}"
     if read.published:
         head += f"\nPublished {read.published}"
-    notes = () if read.whole else (_LEFT_OUT,)
-    return _shown(_Read(head, text, notes, time.monotonic()), part, room)
+    return _Read(head, text, () if read.whole else (_LEFT_OUT,), time.monotonic())
 
 
 def _open(url: str, view: str, verify: bool, browser: bool, plain: bool) -> _Read:

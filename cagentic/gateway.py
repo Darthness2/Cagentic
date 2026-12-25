@@ -21,6 +21,7 @@ switched on, and every /api/* request needs the secret token either way.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
 import hashlib
@@ -65,10 +66,12 @@ from . import (
     sessions,
     storage,
     tuning,
+    web,
     when,
 )
 from . import config as _config
 from . import learn as _learn
+from .browser import extension_origin
 from .fmt import fmt_bytes
 from .ollama_client import OllamaError, can_chat
 from .project_scope import command_summaries
@@ -2072,6 +2075,19 @@ class Gateway:
                 out[-1].setdefault("notes", []).extend(m["_notes"])
         return out
 
+    def add_page(self, page: dict) -> tuple[dict, int]:
+        """Keep the page beside the extension's side panel as a file for the next message.
+
+        One like any other that is added: it stands above the message box, and can be taken out
+        again. "Add page" used to be refused every time. Had it worked, the page would have waited
+        out of sight for the next message, in whichever chat that was.
+        """
+        try:
+            name, text = web.as_file(page)
+        except web.WebError as exc:
+            return {"error": f"{str(exc)[0].upper()}{str(exc)[1:]}"}, 400
+        return self.save_upload(name, base64.b64encode(text.encode("utf-8")).decode("ascii"))
+
     def add_page_context(self, text: str) -> dict:
         """Queue browser page context to ride along with the next message.
 
@@ -2137,8 +2153,6 @@ class Gateway:
         models. Routing uploads through it means one attachment code path
         serves the terminal and the browser instead of two that drift.
         """
-        import base64
-
         from .tools import PathEscapeError, _resolve_contained
 
         safe = _safe_upload_name(name)
@@ -5771,7 +5785,8 @@ class _Handler(BaseHTTPRequestHandler):
         # These two don't fall back to default-src.
         "base-uri 'none'; "
         "form-action 'none'; "
-        "frame-ancestors 'none'"
+        # Nobody but our own extension, whose side panel shows this page beside a web page.
+        "frame-ancestors " + (extension_origin() or "'none'")
     )
 
     def _gw(self) -> Gateway:
@@ -6480,8 +6495,8 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/context/page":
-            b = self._body()
-            self._json(gw.add_page_context(str(b.get("text") or "")))
+            payload, status = gw.add_page(self._body(self._MAX_UPLOAD_BODY))
+            self._json(payload, status=status)
             return
         if path == "/api/chats/search":
             b = self._body()

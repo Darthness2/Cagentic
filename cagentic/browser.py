@@ -44,7 +44,9 @@ prompt before it's queued.
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import hmac
 import http.client
 import json
@@ -118,12 +120,26 @@ def extension_folder() -> Path:
     return config_dir() / "extension"
 
 
-def _shipped_version() -> str:
-    """The version of the extension that belongs to this Cagentic, or "" when it came without."""
+def _manifest() -> dict:
+    """What the extension that belongs to this Cagentic says of itself, or {} when it came without."""
     try:
-        return str(json.loads((_SHIPPED / "manifest.json").read_text("utf-8"))["version"])
-    except (OSError, ValueError, KeyError):
+        return json.loads((_SHIPPED / "manifest.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _shipped_version() -> str:
+    return str(_manifest().get("version") or "")
+
+
+def extension_origin() -> str:
+    """Who the extension is to a web page, or "" when Cagentic came without. Chrome makes its id
+    from the key in the manifest: 16 bytes of a hash, in the letters a to p."""
+    key = _manifest().get("key")
+    if not key:
         return ""
+    name = hashlib.sha256(base64.b64decode(key)).hexdigest()[:32]
+    return "chrome-extension://" + "".join(chr(ord("a") + int(digit, 16)) for digit in name)
 
 
 def _write_private(path: str | Path, text: str) -> None:

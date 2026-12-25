@@ -5055,20 +5055,30 @@ async function addFiles(files){
   });
   _attachments.push(...added); renderAttachments();
   for(const entry of added){
-    if(entry.error||entry.removed) continue;
-    try{
-      const data=await _readAsBase64(entry.file);
-      const r=await api('/api/upload',{name:entry.name,data});
-      Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
-      if(_draftKey!==home){ if(!entry.removed) addToDraft(home,entry); continue; }
-      if(r.unseen&&_attachments.includes(entry)) toast('This model can\u2019t see pictures. Choose one with vision before you send it.',true);
-    }catch(e){
-      // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
-      entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'This file could not be added. Try again.';
-    }
-    renderAttachments();
+    if(!entry.error&&!entry.removed) await _added(entry,home,async()=>api('/api/upload',{name:entry.name,data:await _readAsBase64(entry.file)}));
   }
 }
+async function _added(entry,home,send){
+  try{
+    const r=await send();
+    Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
+    if(_draftKey!==home){ if(!entry.removed) addToDraft(home,entry); return; }
+    if(r.unseen&&_attachments.includes(entry)) toast('This model can\u2019t see pictures. Choose one with vision before you send it.',true);
+  }catch(e){
+    // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
+    entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'This file could not be added. Try again.';
+  }
+  renderAttachments();
+}
+// "Add page" in the Chrome extension's side panel, which shows this page in a frame: the web page
+// beside it goes with the next message, like a file.
+window.addEventListener('message',e=>{
+  if(window.parent===window||e.source!==window.parent||!e.origin.startsWith('chrome-extension://')) return;
+  const page=e.data&&e.data.addPage; if(!page) return;
+  const entry={name:page.title||page.url,size:0,kind:'document',pending:!page.problem,error:page.problem||null,path:null,thumb:null};
+  _attachments.push(entry); renderAttachments(); input.focus({preventScroll:true});
+  if(entry.pending) _added(entry,_draftKey,()=>api('/api/context/page',page));
+});
 // Turn ready attachments into @path mentions appended to the outgoing message.
 function consumeAttachments(text){
   const ready=_attachments.filter(a=>a.path&&!a.error);

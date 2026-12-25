@@ -16,8 +16,8 @@ async function connection() {
   }
   try {
     const file = await fetch(chrome.runtime.getURL("connection.json"), { cache: "no-store" });
-    const { port, usual, token } = await file.json();
-    if (token) return { port, usual, token, browser, byFile: true };
+    const told = await file.json(); // port, usual, token, and page: where the app's page is
+    if (told.token) return { ...told, browser, byFile: true };
   } catch (e) { /* no such file */ }
   return { port: saved.port || DEFAULT_PORT, token: saved.token || "", browser, byFile: false };
 }
