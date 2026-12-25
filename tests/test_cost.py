@@ -276,8 +276,9 @@ class TestSurfacesAreWired(unittest.TestCase):
         js = (
             Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets" / "app.js"
         ).read_text(encoding="utf-8")
-        self.assertIn("d.turn_usage||d.usage", js)
-        self.assertIn("d.cost.spent!=null", js)
+        # The line under a reply is drawn from that reply's own numbers.
+        self.assertIn("statsRow(d.stats||{...(d.turn_usage||{}),cost:d.cost})", js)
+        self.assertNotIn("d.usage", js)
 
     def test_cost_is_registered_in_the_command_catalog(self) -> None:
         from cagentic.prompt import COMMAND_GROUPS

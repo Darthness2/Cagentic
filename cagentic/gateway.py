@@ -1349,6 +1349,8 @@ class Gateway:
                             msg["thinking_ms"] = m["thinking_ms"]
                     if plan:
                         msg["plan"] = plan
+                    if m.get("stats"):
+                        msg["stats"] = m["stats"]
                     if tool_calls:
                         # Rich per-call info (args summary + outcome) so
                         # clients can re-render tool chips after a reload.

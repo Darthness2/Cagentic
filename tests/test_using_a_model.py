@@ -1,0 +1,307 @@
+"""Choosing, loading and talking to a model makes sense at every step.
+
+Mete, Dec 25 2026: "just make things MAKE SENSE … its like the app is unusable, not because of
+anything big, but because of the 20 bugs and annoyances you encounter when just trying to use a
+model". Walking the app turned up about 75 of them. This file holds the ones about using a model;
+the page's own functions run in Node, so what is tested is what the window shows.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from cagentic.engine import QueryEngine, normalize_messages_for_api
+from cagentic.gateway import Gateway
+from cagentic.ollama_client import OllamaClient
+from cagentic.state import AppState
+
+ASSETS = Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets"
+JS = (ASSETS / "app.js").read_text(encoding="utf-8")
+CSS = (ASSETS / "app.css").read_text(encoding="utf-8")
+HTML = (ASSETS / "index.html").read_text(encoding="utf-8")
+
+needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="needs node to run the page")
+
+# The page is one script, so a test takes the functions it needs out of it by name.
+_HARNESS = r"""
+const [src, names, before, expr] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const lines = src.split('\n');
+const even = text => (text.match(/[([{]/g) || []).length === (text.match(/[)\]}]/g) || []).length;
+const cut = name => {
+  const at = lines.findIndex(l => l.startsWith('function ' + name + '(') || l.startsWith('const ' + name + '='));
+  if (at < 0) throw new Error('not in app.js: ' + name);
+  let end = at;
+  if (lines[at].startsWith('function')) { if (!even(lines[at])) while (lines[++end] !== '}'); }
+  else while (!even(lines.slice(at, end + 1).join('\n'))) end++;
+  return lines.slice(at, end + 1).join('\n');
+};
+const run = new Function(before + '\n' + names.map(cut).join('\n') + '\nreturn (' + expr + ');');
+process.stdout.write(JSON.stringify(run()));
+"""
+
+
+def page(expr: str, *names: str, before: str = ""):
+    """The value of *expr* with the named functions of app.js around it."""
+    done = subprocess.run(
+        ["node", "-e", _HARNESS],
+        input=json.dumps([JS, list(names), before, expr]),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+_NAMING = (
+    "_MODEL_WORDS",
+    "_MODEL_SPACED",
+    "_MODEL_BUILD",
+    "_modelWord",
+    "_modelWords",
+    "_modelParts",
+    "modelParts",
+    "_knownModels",
+    "modelTitle",
+    "mbKey",
+)
+
+
+def titles(*specs: str, installed: tuple[str, ...] = ()) -> list[str]:
+    known = (
+        f"const state={{settings:{{models:{json.dumps(list(installed))}}}}}, mm={{catalog:null}};"
+    )
+    return page(f"{json.dumps(list(specs))}.map(modelTitle)", *_NAMING, before=known)
+
+
+@needs_node
+def test_a_model_has_one_readable_name() -> None:
+    """It went by "unsloth/Qwen4-35B-A3…", "Qwen4-35B-A3B", the whole path and "qwen4:35b-a3b",
+    depending on the screen."""
+    names = {
+        "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M": "Qwen4 35B A3B",
+        "qwen4:35b-a3b": "Qwen4 35B A3B",
+        "ollama:qwen4:35b-a3b": "Qwen4 35B A3B",
+        "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf": "Qwen4 35B A3B",
+        "hf.co/bartowski/Qwen_Qwen3-0.6B-GGUF:Q4_K_M": "Qwen3 0.6B",
+        "hf.co/bartowski/google_gemma-3-12b-it-GGUF:Q4_K_M": "Gemma 3 12B",
+        "gemma3:12b": "Gemma 3 12B",
+        "gemma3n:e4b": "Gemma 3n E4B",
+        "llama3.2:latest": "Llama 3.2",
+        "llama3.1:8b-instruct-q4_K_M": "Llama 3.1 8B Instruct",
+        "mistral-small3.2:24b": "Mistral Small 3.2 24B",
+        "mixtral:8x7b": "Mixtral 8x7B",
+        "gpt-oss:20b": "GPT-OSS 20B",
+        "deepseek-r1:8b": "DeepSeek R1 8B",
+        "qwen3-vl:8b": "Qwen3 VL 8B",
+        "magnitude:local:My model:ab12": "My model",
+        "anthropic:claude-haiku-4-5-20251001": "Claude Haiku 4.5",
+        "anthropic:claude-3-5-sonnet-latest": "Claude 3.5 Sonnet",
+        "anthropic:claude-opus-5-6": "Claude Opus 5.6",
+        "openai:gpt-4o-mini": "GPT-4o mini",
+        "openai:gpt-4.1-nano-2025-04-14": "GPT-4.1 nano",
+        "openai:o3": "o3",
+        "": "",
+    }
+    assert dict(zip(names, titles(*names))) == names
+
+
+@needs_node
+def test_two_builds_of_one_model_can_be_told_apart() -> None:
+    q4 = "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+    q6 = "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K"
+    other = "hf.co/bartowski/Qwen4-35B-A3B-GGUF:Q4_K_M"
+    assert titles(q4, installed=(q4, "gemma3:12b")) == ["Qwen4 35B A3B"]
+    assert titles(q4, q6, installed=(q4, q6)) == ["Qwen4 35B A3B (Q4_K_M)", "Qwen4 35B A3B (Q6_K)"]
+    assert titles(q4, other, installed=(q4, other)) == [
+        "Qwen4 35B A3B (Q4_K_M, unsloth)",
+        "Qwen4 35B A3B (Q4_K_M, bartowski)",
+    ]
+
+
+@needs_node
+def test_a_model_has_one_size() -> None:
+    """21.6 GB in the menu was 20.1 GB in the Models window: one divided by 1000s, one by 1024s."""
+    sizes = [0, 900, 484e6, 1.9e9, 21.6e9, 226e9]
+    assert page(f"{json.dumps(sizes)}.map(fmtSize)", "fmtSize") == [
+        "",
+        "1 KB",
+        "484 MB",
+        "1.9 GB",
+        "21.6 GB",
+        "226 GB",
+    ]
+    assert "function mbBytes" not in JS and "function mmSize" not in JS
+
+
+# ------------------------------------------------------------ how fast it was --
+
+
+class _Chunks(OllamaClient):
+    """An Ollama that needed 22 s to load, 3 s to read and 2.9 s to write 82 tokens."""
+
+    def chat_stream(self, *_args, **_kwargs):
+        yield {"message": {"role": "assistant", "content": "Hi "}}
+        yield {
+            "message": {"role": "assistant", "content": "there."},
+            "done": True,
+            "eval_count": 82,
+            "prompt_eval_count": 7300,
+            "total_duration": 27_900_000_000,
+            "load_duration": 22_000_000_000,
+            "eval_duration": 2_900_000_000,
+        }
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    return tmp_path
+
+
+def _answered(home) -> tuple[QueryEngine, dict]:
+    state = AppState(workspace=home, home=home)
+    state.update(active_model_spec="hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M")
+    engine = QueryEngine(client=_Chunks("http://unused"), model="qwen4", state=state)
+    done = [e for e in engine.submit_message("hello") if e.kind == "done"][0]
+    return engine, done.data["stats"]
+
+
+def test_the_speed_leaves_out_loading_and_reading(home) -> None:
+    """The first reply of a 28 tokens/s model said "3 tok/s": it divided by the whole wait."""
+    _engine, stats = _answered(home)
+    assert stats["output"] == 82
+    assert stats["write_ms"] == 2900 and stats["load_ms"] == 22_000
+    assert stats["model"] == "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+
+
+def test_the_line_under_a_reply_is_still_there_when_the_chat_is_opened_again(home) -> None:
+    engine, stats = _answered(home)
+    shown = Gateway.render_messages(object(), engine.messages)  # type: ignore[arg-type]
+    assert shown[-1]["stats"] == stats
+    # It is about the reply, not part of what the model reads next.
+    assert all("stats" not in m for m in normalize_messages_for_api(engine.messages))
+
+
+_STATS = r"""
+const document={createElement:()=>({})}, esc=x=>x, state={settings:{models:[]}}, mm={catalog:null};
+"""
+
+
+@needs_node
+def test_the_line_under_a_reply_says_who_wrote_it_and_how_fast() -> None:
+    def line(**stats) -> dict:
+        got = page(
+            f"statsRow({json.dumps(stats)})",
+            *_NAMING,
+            "fmtSeconds",
+            "fmtCost",
+            "statsRow",
+            before=_STATS,
+        )
+        return got and {
+            "text": got["innerHTML"].replace('<span class="ds-sep">·</span>', " · "),
+            "tip": got["title"],
+        }
+
+    local = line(
+        model="gemma3:12b",
+        input=7300,
+        output=82,
+        write_ms=2900,
+        load_ms=22_000,
+        seconds=5.8,
+        cost={"spent": None, "saved": 0},
+    )
+    assert local["text"] == "Gemma 3 12B · 28 tokens/s · 6s"
+    assert "Loading the model took 22s" in local["tip"] and "gemma3:12b" in local["tip"]
+    # A local model is not "$0.00", and a two-word answer has no speed worth showing.
+    assert "$" not in line(model="gemma3:12b", output=3, write_ms=100, cost={"spent": 0})["text"]
+    assert line(model="gemma3:12b", output=3, write_ms=100)["text"] == "Gemma 3 12B"
+    assert "$" in line(model="anthropic:claude-opus-5-6", cost={"spent": 0.02, "saved": 0})["text"]
+
+
+# ------------------------------------------------------- waiting for the model --
+
+_WAIT = r"""
+const state={settings:{models:[]}}, mm={catalog:null}, live={thinking:null};
+const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
+const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
+const getThread=()=>({querySelectorAll:()=>({length:1})});
+"""
+_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "waitLabel", "waitHint")
+
+
+@needs_node
+def test_a_model_that_is_loading_is_not_called_thinking() -> None:
+    """ "Thinking 51s" was 48 s of reading a file from the disk."""
+
+    def at(phase: str, seconds: int, times: str = "{}", again: bool = False) -> list[str]:
+        setup = _WAIT.replace("SAVED", json.dumps(times))
+        return page(
+            f"(wait.phase={json.dumps(phase)}, wait.again={json.dumps(again)}, [waitLabel(), waitHint({seconds})])",
+            *_WAITING,
+            before=setup,
+        )
+
+    assert at("loading", 1) == ["Loading Gemma 3 12B into memory", ""]
+    assert at("loading", 5)[1] == "The next messages won’t wait for this."
+    assert at("loading", 70)[1] == "Large models can take a few minutes."
+    assert at("reading", 2) == ["Reading your message", ""]
+    assert at("reading", 2, again=True)[0] == "Reading the result"
+    assert at("thinking", 2)[0] == "Thinking"
+
+
+_STATE = r"""
+const state={settings:{model:'gemma3:12b',models:[]},connection:'online'};
+const mm={catalog:{groups:[{models:MODELS}]}}, wait={phase:'',spec:'',since:0};
+const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),since:new Map()};
+"""
+_STATES = (
+    *_NAMING,
+    "fmtSeconds",
+    "memRow",
+    "memSince",
+    "isBig",
+    "memCan",
+    "catalogRow",
+    "isCloudModel",
+    "modelState",
+    "PROVIDER_NAMES",
+    "describeModel",
+)
+
+
+@needs_node
+def test_the_dot_beside_the_model_is_about_the_model() -> None:
+    """It was green for a model that wasn't loaded, one that was deleted, and with Ollama stopped:
+    it only said that the page had reached Cagentic."""
+
+    def look(spec: str, rows=(), models=(), ollama: bool = True) -> tuple[str, str]:
+        setup = (
+            _STATE.replace("MODELS", json.dumps(list(models)))
+            .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
+            .replace("OLLAMA", json.dumps(ollama))
+        )
+        got = page(f"describeModel({json.dumps(spec)})", *_STATES, before=setup)
+        return got["dot"], got["text"]
+
+    gemma = "gemma3:12b"
+    assert look(gemma) == ("idle", "")
+    assert look(gemma, rows=[{"name": gemma, "state": "loaded"}]) == ("ready", "")
+    assert look(gemma, rows=[{"name": gemma, "state": "loading"}]) == ("busy", "Loading…")
+    assert look(gemma, ollama=False) == ("bad", "Ollama is off")
+    assert look(gemma, models=[{"spec": gemma, "missing": True}]) == ("bad", "Not installed")
+    assert look("anthropic:claude-opus-5-6") == ("", "Cloud")
+    assert look("") == ("", "")
+
+
+def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
+    states = JS[JS.index("function setConnectionState") : JS.index("function showBootState")]
+    assert "online:{label:'',title:''}" in states
+    assert ".gateway-status-dot.online { display: none; }" in CSS
