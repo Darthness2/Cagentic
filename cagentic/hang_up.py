@@ -4,9 +4,11 @@
 Ollama that is minutes, because it answers a load only once the model is in memory. So until Dec
 2026 a Cancel pressed meanwhile was only noted, and a 36 GB model went on loading for nobody.
 
-Shutting the socket down ends the read at once, and Ollama watches its connections: it drops a
-load within milliseconds. The socket is picked up from urllib3 as soon as it is connected, so
-everything `requests` does for an ordinary call (proxies, https, a password in the address) stays.
+Shutting the socket down tells the server, and Ollama watches its connections: it drops a load
+within milliseconds. On Linux and macOS it also ends the read. Windows leaves the thread that is
+reading where it is until the server closes its side, so the read itself looks up every moment
+(`_watched`). The socket is picked up from urllib3 as soon as it is connected, so everything
+`requests` does for an ordinary call (proxies, https, a password in the address) stays.
 
 A chat's Stop needs the same, but its requests are made far below the code that knows about Stop:
 by the agent loop, through any of the providers' clients. So a turn puts its thread `on()` a call,
@@ -18,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import socket
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -97,6 +100,38 @@ def listen(session: requests.Session) -> None:
         session.mount("https://", switch)
 
 
+# The longest a hang-up goes unnoticed where shutting the socket down doesn't end the read.
+_GLANCE = 0.1
+
+
+def _watched(kind: type, call: Call) -> type:
+    """The socket class *kind*, waiting for data in short turns between which it sees a hang-up."""
+
+    class Watched(kind):
+        __slots__ = ()  # an open socket is turned into one, which takes the same layout
+
+        def recv_into(self, *args: Any, **kwargs: Any) -> int:
+            limit = self.gettimeout()
+            if limit == 0:
+                return super().recv_into(*args, **kwargs)
+            until = None if limit is None else time.monotonic() + limit
+            try:
+                while not call.ended:
+                    left = _GLANCE if until is None else until - time.monotonic()
+                    self.settimeout(min(_GLANCE, max(left, 0.001)))
+                    try:
+                        return super().recv_into(*args, **kwargs)
+                    except TimeoutError:
+                        if until is not None and time.monotonic() >= until:
+                            raise
+                raise ConnectionAbortedError("hung up")
+            finally:
+                with contextlib.suppress(OSError):  # closed meanwhile
+                    self.settimeout(limit)
+
+    return Watched
+
+
 def _shut(sock: socket.socket | None) -> None:
     if sock is not None:
         with contextlib.suppress(OSError):  # it has ended by itself
@@ -136,15 +171,19 @@ class _Switch(HTTPAdapter):
 def _pools_for(call: Call) -> dict[str, type[HTTPConnectionPool]]:
     """urllib3's own pools, except that their connections report their socket to *call*."""
 
+    def watch(sock: Any) -> None:
+        sock.__class__ = _watched(type(sock), call)
+        call.connected(sock)
+
     class Plain(HTTPConnection):
         def connect(self) -> None:
             super().connect()
-            call.connected(self.sock)
+            watch(self.sock)
 
     class Secure(HTTPSConnection):
         def connect(self) -> None:
             super().connect()
-            call.connected(self.sock)
+            watch(self.sock)
 
     class PlainPool(HTTPConnectionPool):
         ConnectionCls = Plain

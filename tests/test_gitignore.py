@@ -165,7 +165,7 @@ class TestSearchPathsAgree(_Tree):
             out = t_grep({"pattern": "NEEDLE", "path": "."}, ToolContext(root=link))
         finally:
             shutil.which = original
-        self.assertEqual(out.split(":")[0], str(Path("src") / "app.py"))
+        self.assertEqual(out.split(":")[0], "src/app.py")
 
 
 class TestGlobRespectsIgnores(_Tree):

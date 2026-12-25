@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from .ollama_client import OllamaError, _reason
+from .ollama_client import OllamaError, _reason, direct
 
 
 class OpenAIError(OllamaError):
@@ -166,7 +166,10 @@ class OpenAIClient:
         """Post a chat request; the response is a good one, or an OpenAIError says why not."""
         try:
             r = self._session.post(
-                f"{self.base_url}/chat/completions", json=body, stream=stream, timeout=self.timeout
+                f"{direct(self.base_url)}/chat/completions",
+                json=body,
+                stream=stream,
+                timeout=self.timeout,
             )
             if r.ok:
                 return r
@@ -189,7 +192,7 @@ class OpenAIClient:
         """Return available models, prefixed with 'openai:' for disambiguation."""
         try:
             r = self._session.get(
-                f"{self.base_url}/models",
+                f"{direct(self.base_url)}/models",
                 timeout=10.0,
             )
             if r.ok:
