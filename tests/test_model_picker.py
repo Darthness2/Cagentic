@@ -9,6 +9,7 @@ error, and a Hugging Face tag is shown by its repository name with the owner bes
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
@@ -183,6 +184,85 @@ def test_the_catalog_carries_the_effort_level(tmp_path, monkeypatch) -> None:
     gw = _gateway(tmp_path, monkeypatch)
     assert gw.set_effort("high").get("ok")
     assert gw.model_catalog()["effort"] == "high"
+
+
+# -- choosing -----------------------------------------------------------------------------------
+
+
+class _Client:
+    """Whoever answers says so: which client was asked, and for which model."""
+
+    def __init__(self, provider: str, asked: list, during=None) -> None:
+        self.provider, self.asked, self.during = provider, asked, during
+
+    def chat_stream_assembled(self, *, model, **_kw):
+        self.asked.append((self.provider, model))
+        if len(self.asked) == 1 and self.during:
+            self.during()
+            call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
+            yield "done", {"message": {"role": "assistant", "content": "", "tool_calls": [call]}}
+        else:
+            yield "done", {"message": {"role": "assistant", "content": "Here you are."}}
+
+
+def test_a_model_chosen_during_a_reply_answers_from_the_next_one(tmp_path, monkeypatch) -> None:
+    # Dec 2026: the reply went on with the new model after its next tool call, and what the first
+    # one couldn't do (tool calls, say) was noted down about the second.
+    gw = _gateway(tmp_path, monkeypatch, cloud={"openai": ["openai:gpt-4o"]})
+    asked: list = []
+    chosen = {}
+
+    def choose():
+        # It shows right away, but the reply keeps what it started with.
+        chosen.update(gw.set_model("openai:gpt-4o"), saved=gw.config["model"])
+        chosen["replying"] = gw.engine.state.active_model_spec
+
+    first = _Client("ollama", asked, during=choose)
+    gw.agent.client = gw.engine.client = first
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, p: _Client(p, asked))
+    gw.session["title"] = "Named already"
+    events: list = []
+    gw.run_turn("what is here?", lambda kind, data: events.append((kind, data)))
+
+    assert asked == [("ollama", "qwen3:8b")] * 2, events
+    assert chosen["model"] == chosen["saved"] == "openai:gpt-4o"
+    assert chosen["replying"] == "qwen3:8b" and chosen["after_reply"]
+    gw.run_turn("and now?", lambda *_: None)
+    assert asked[-1] == ("openai", "gpt-4o")
+    assert gw.engine.state.active_model_spec == "openai:gpt-4o"
+
+
+def test_two_windows_choosing_at_once_leave_one_whole_choice(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, p: _Client(p, []))
+    halfway, second_done = threading.Event(), threading.Event()
+
+    class Terminal:
+        """The other engine a choice goes to, here so that the first one is caught halfway."""
+
+        def __setattr__(self, name, value):
+            if name == "client" and value.provider == "openai":
+                halfway.set()
+                second_done.wait(0.3)
+            object.__setattr__(self, name, value)
+
+        def refresh_system_prompt(self):
+            pass
+
+    gw.agent.engine = Terminal()
+    first = threading.Thread(target=gw.set_model, args=("openai:gpt-4o",))
+    first.start()
+    assert halfway.wait(5)
+    gw.set_model("anthropic:claude-sonnet-4-5")
+    second_done.set()
+    first.join(5)
+    assert {
+        gw._model_spec,
+        gw.config["model"],
+        gw.engine.state.active_model_spec,
+        f"{gw.engine.client.provider}:{gw.engine.model}",
+        f"{gw.agent.client.provider}:{gw.agent.model}",
+    } == {"anthropic:claude-sonnet-4-5"}
 
 
 @pytest.mark.parametrize(
