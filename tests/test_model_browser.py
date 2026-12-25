@@ -462,6 +462,29 @@ def test_a_model_that_loads_is_ready_with_no_warning():
     assert entry["warning"] == "" and entry["status"] == "Ready to use"
 
 
+def test_cancel_during_the_check_skips_the_check_because_the_model_is_there():
+    # It used to say "Cancelled" about a model that was installed and stayed.
+    checking, go_on, refreshed = threading.Event(), threading.Event(), threading.Event()
+
+    def load_check(_name):
+        checking.set()
+        go_on.wait(5)
+        return "Ollama can't run this model yet."
+
+    manager = model_hub.PullManager(
+        lambda: _FakeClient([{"status": "success"}]),
+        load_check=load_check,
+        on_change=refreshed.set,
+    )
+    manager.start("phi4")
+    assert checking.wait(5)
+    assert refreshed.is_set()  # installed is installed: the model list doesn't wait for the check
+    assert manager.cancel("phi4")
+    entry = manager.list()[0]
+    assert (entry["state"], entry["status"]) == ("done", "Ready to use")
+    go_on.set()
+
+
 def test_load_check_really_loads_the_model(monkeypatch):
     # An empty prompt with keep_alive 0 tells Ollama to unload: 200 in 29 ms, nothing checked.
     sent = {}

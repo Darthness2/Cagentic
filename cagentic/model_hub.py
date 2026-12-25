@@ -861,6 +861,7 @@ class _Run:
         self.had: bool | None = None
         # Every byte is here. From now on Ollama sees it through, whoever hangs up.
         self.finishing = False
+        self.installed = False  # and now it has: only our own check is left
         self.over = False
 
 
@@ -981,11 +982,10 @@ class PullManager:
             if not run or not entry or entry["state"] != "running":
                 return False
             run.cancel.set()
-            entry.update(
-                state="cancelled",
-                status="Cancelled",
-                finished=time.time(),
-            )
+            if run.installed:  # it is all here and stays: only the check afterwards is skipped
+                entry.update(state="done", status="Ready to use", finished=time.time())
+            else:
+                entry.update(state="cancelled", status="Cancelled", finished=time.time())
         return True
 
     def dismiss(self, model: str) -> None:
@@ -1099,14 +1099,18 @@ class PullManager:
 
     def _end(self, run: _Run, state: str, error: str, detail: str) -> None:
         """What is left to do once Ollama is done, or was stopped, and what the row says then."""
-        model, cancel = run.model, run.cancel
-        if state == "done" and cancel.is_set():
-            self._cancelled_too_late(run)
-            return
-        if state == "done" and self._owns(run):
-            tracked = self._tracked.pop(model, None)
-            if tracked is not None:
-                tracked.finished()
+        model = run.model
+        if state == "done":
+            with self._lock:
+                run.installed = not run.cancel.is_set()
+            if not run.installed:
+                self._cancelled_too_late(run)
+                return
+            if self._owns(run):
+                tracked = self._tracked.pop(model, None)
+                if tracked is not None:
+                    tracked.finished()
+            self._changed()
         warning = ""
         if state == "done" and self._load_check is not None:
             # Mete, Dec 2026: a Hugging Face model downloaded fine, then every chat
@@ -1149,8 +1153,6 @@ class PullManager:
             self._say(run, "Cancelled. Nothing was kept." if gone else "Cancelled")
         if left:
             self._keep_discarding(run, state)
-        if state == "done":
-            self._changed()
 
     def _changed(self) -> None:
         if self._on_change is not None:
