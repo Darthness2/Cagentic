@@ -449,6 +449,40 @@ def test_a_model_ollama_cannot_run_says_so_before_and_after_the_download(app, pa
     assert errors == []
 
 
+def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
+    from cagentic import providers
+    from cagentic.ollama_client import OllamaClient
+
+    pg, errors = page
+    names = ["test-model", "qwen3:8b"]
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(
+        OllamaClient, "list_models_detailed", lambda _s: [{"name": n, "size": 5} for n in names]
+    )
+    monkeypatch.setattr(OllamaClient, "list_models", lambda _s: list(names))
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _s, **_k: [])
+    monkeypatch.setattr(OllamaClient, "delete_model", lambda _s, n: names.remove(n))
+
+    pg.click("#sidebarModelsBtn")
+    pg.click('.mb-tab[data-tab="installed"]')
+    for gone, badge in (("test-model", "qwen3:8b"), ("qwen3:8b", "Choose a model")):
+        pg.wait_for_selector(".mb-installed.active:has-text('Selected')")
+        pg.click(f'[data-delete="{gone}"]')
+        pg.wait_for_selector("#confirmModal:not(.hidden) >> text=the selected model")
+        _shot(pg, f"delete-{len(names)}")
+        pg.click("#confirmOk")
+        pg.wait_for_selector(f"#msName:has-text('{badge}')")
+        pg.wait_for_selector(f"#mbToast:has-text('Deleted {gone}.')")
+        _shot(pg, f"deleted-{len(names)}")
+    pg.click("#modelsModal [id$=Close]")
+    pg.fill("#input", "hello")
+    pg.keyboard.press("Enter")
+    pg.wait_for_selector("text=No model is selected.")
+    assert pg.input_value("#input") == "hello"
+    _shot(pg, "no-model")
+    assert errors == []
+
+
 def _shot(pg, name):
     if os.environ.get("CAGENTIC_E2E_SHOTS"):
         pg.screenshot(path=f"{os.environ['CAGENTIC_E2E_SHOTS']}/{name}.png")

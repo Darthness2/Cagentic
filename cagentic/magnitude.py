@@ -66,7 +66,8 @@ INSTALL_TIMEOUT = 1800.0
 # and 58 with this. Changing it later costs a two-minute reload, so it is set before the first use.
 MAX_CONTEXT = 131072
 _NAMESPACE = "magnitude"
-_HAVE = ("installed", "loading", "loaded", "unloading")
+_RESIDENT = ("loading", "loaded", "unloading")
+_HAVE = ("installed", *_RESIDENT)
 _GB = 1024**3  # as the Models dialog counts
 
 _MODEL_ID = re.compile(r"(hf|local):[^\s\x00-\x1f]{3,400}")
@@ -419,6 +420,23 @@ class Engine:
         self._run("models", action, model)
         if action in ("cancel", "rm"):
             self._note(model, unfinished=False)
+
+    def delete(self, model: str) -> None:
+        """Remove a model, freeing its memory first: Windows keeps a file that is still open."""
+        if valid_model(model) and model not in self._failed and self._in_memory(model):
+            with contextlib.suppress(MagnitudeError):
+                self._run("models", "stop", model)
+            deadline = time.monotonic() + 20
+            while self._in_memory(model) and time.monotonic() < deadline:
+                time.sleep(0.5)
+        self.act("rm", model)
+
+    def _in_memory(self, model: str) -> bool:
+        try:
+            rows = [simplify(m) for m in self._run("models", "list").get("models") or []]
+        except MagnitudeError:
+            return False
+        return any(m["id"] == model and m["state"] in _RESIDENT for m in rows)
 
     def limit_context(self, model: str) -> None:
         """Before a model's first use here, keep its context to MAX_CONTEXT if that was left open.

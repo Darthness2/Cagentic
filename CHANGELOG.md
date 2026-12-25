@@ -4,6 +4,15 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **A model you aren't using can be deleted.** The selected model counted as "in use" even when
+  idle, and one is always selected, so a last or only model could never be deleted. Now only a
+  model that is writing a reply is protected. Deleting the selected one switches to another on
+  this computer, never to a cloud model, or to none if it was the last.
+- Deleting a model that is still in memory frees it first.
+- A chat whose model was deleted opens with the selected model instead of a missing one.
+
 ## 0.7.0 — 2026-12-24
 
 ### Models bigger than your graphics card

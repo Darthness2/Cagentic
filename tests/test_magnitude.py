@@ -566,12 +566,32 @@ def test_switching_engines_frees_the_model_left_behind(gateway, cli, monkeypatch
     assert stopped.wait(5)
 
 
-def test_the_model_in_use_is_not_deleted(gateway, cli):
+def test_only_a_reply_in_progress_stops_a_model_from_being_deleted(gateway, cli, monkeypatch):
+    monkeypatch.setattr(gateway, "installed_models", lambda: {"models": []})
+    loaded = {"_tag": "Installed", "residencyState": {"_tag": "Ready"}}
+    cli.models = [record(loaded)]
+    assert magnitude.simplify(cli.models[0])["state"] == "loaded"
     gateway._activate_model(f"magnitude:{MODEL}")
-    result, status = gateway.magnitude_action("rm", MODEL)
-    assert status == 409 and "in use" in result["error"]
-    assert gateway.magnitude_action("nonsense")[1] == 404
+    with gateway._turn_lock:
+        result, status = gateway.magnitude_action("rm", MODEL)
+    assert status == 409 and "writing a reply" in result["error"]
     assert not any(call[1] == "rm" for call in cli.calls)
+
+    real = magnitude.subprocess.run
+
+    def run(command, **kw):
+        if command[1:3] == ["models", "stop"]:
+            cli.models = [record(INSTALLED)]
+        if command[1:3] == ["models", "rm"]:
+            cli.models = []
+        return real(command, **kw)
+
+    monkeypatch.setattr(magnitude.subprocess, "run", run)
+    result, status = gateway.magnitude_action("rm", MODEL)
+    assert status == 200 and result["switched"] and result["model"] == result["active"] == ""
+    acted = [call[1] for call in cli.calls if call[1] in ("stop", "rm")]
+    assert acted == ["stop", "rm"]
+    assert gateway.magnitude_action("nonsense")[1] == 404
 
 
 def test_a_download_holds_off_a_restart_until_it_ends(gateway, cli):

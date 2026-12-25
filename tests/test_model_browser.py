@@ -869,9 +869,96 @@ def test_installed_models_are_labelled_by_source(gateway, monkeypatch):
     assert sources == {"hf.co/a/b:Q4_K_M": "huggingface", "llama3.2:3b": "ollama"}
 
 
-def test_deleting_the_active_model_is_refused(gateway):
-    result, status = gateway.delete_local_model(gateway._model_spec)
-    assert status == 409 and "in use" in result["error"]
+@pytest.fixture()
+def installed(monkeypatch):
+    """An Ollama that holds these models, some of them in memory, and lets them be deleted."""
+    from cagentic import providers
+
+    class Store:
+        names = ["llama3.2:3b", "qwen3:8b"]
+        loaded: list[str] = []
+        order: list[tuple[str, str]] = []
+
+    store = Store()
+    store.names, store.loaded, store.order = list(Store.names), [], []
+
+    def delete(_self, name):
+        assert name not in store.loaded, "Windows keeps a file a running model has open"
+        store.order.append(("delete", name))
+        store.names.remove(name)
+
+    def unload(_self, name):
+        store.order.append(("unload", name))
+        store.loaded.remove(name)
+        return True
+
+    def detailed(_self):
+        return [
+            {"name": n, "size": 1, "remote_host": "x" * n.endswith("cloud")} for n in store.names
+        ]
+
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", detailed)
+    monkeypatch.setattr(OllamaClient, "list_models", lambda _self: list(store.names))
+    monkeypatch.setattr(
+        OllamaClient, "loaded_models", lambda _self, **_k: [{"name": n} for n in store.loaded]
+    )
+    monkeypatch.setattr(OllamaClient, "unload", unload)
+    monkeypatch.setattr(OllamaClient, "delete_model", delete)
+    return store
+
+
+def test_an_idle_selected_model_can_be_deleted(gateway, installed):
+    installed.loaded = ["llama3.2:3b"]  # still in memory from the last reply
+    result, status = gateway.delete_local_model("llama3.2:3b")
+    assert status == 200, result
+    assert installed.order == [("unload", "llama3.2:3b"), ("delete", "llama3.2:3b")]
+    assert result["switched"] and result["model"] == gateway._model_spec == "qwen3:8b"
+    assert gateway.engine.model == gateway.agent.model == gateway.config["model"] == "qwen3:8b"
+    assert not gateway._turn_lock.locked()
+
+
+def test_a_model_writing_a_reply_is_not_deleted(gateway, installed):
+    with gateway._turn_lock:
+        result, status = gateway.delete_local_model("ollama:llama3.2:3b")
+        assert status == 409 and "writing a reply" in result["error"]
+        # Another model has nothing to do with that reply.
+        result, status = gateway.delete_local_model("qwen3:8b")
+    assert status == 200 and "switched" not in result
+    assert installed.names == ["llama3.2:3b"] and gateway._model_spec == "llama3.2:3b"
+
+
+def test_a_failed_delete_changes_nothing(gateway, installed, monkeypatch):
+    def refuse(_self, _name):
+        raise OllamaError("no")
+
+    monkeypatch.setattr(OllamaClient, "delete_model", refuse)
+    assert gateway.delete_local_model("llama3.2:3b") == ({"error": "no"}, 502)
+    assert gateway._model_spec == "llama3.2:3b" and not gateway._turn_lock.locked()
+
+
+def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, installed):
+    installed.names = ["llama3.2:3b", "glm-5:cloud", "nomic-embed-text:latest"]
+    result, status = gateway.delete_local_model("llama3.2:3b")
+    assert status == 200 and result["switched"] and result["model"] == ""
+    assert gateway._model_spec == gateway.config["model"] == ""
+    # The app has to keep working around the gap.
+    assert gateway.bootstrap()["settings"]["model"] == ""
+    assert gateway.model_catalog()["active"] == ""
+    assert gateway.tuning_status()["local"] is False
+    assert "error" not in gateway.new_chat()
+    assert "error" not in gateway.set_model("qwen3:8b")
+
+
+def test_a_chat_whose_model_was_deleted_opens_with_the_selected_one(gateway, installed):
+    from cagentic import sessions
+
+    for name in ("gone:1b", "qwen3:8b"):
+        chat = sessions.make(name)
+        chat["messages"] = [{"role": "user", "content": "hi"}]
+        sessions.save(chat)
+        opened = gateway.load_chat(chat["id"])
+        assert opened["model"] == ("llama3.2:3b" if name == "gone:1b" else name)
 
 
 def test_a_running_download_holds_off_the_auto_reloader(gateway):

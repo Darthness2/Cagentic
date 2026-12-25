@@ -120,6 +120,23 @@ class ModelMemory:
                 "since": time.monotonic(),
             }
 
+    def free(self, model: str, timeout: float = UNLOAD_GRACE) -> None:
+        """Get *model* out of memory and wait until it is, before its files are deleted.
+        Best-effort: whatever is still in the way, the delete itself reports."""
+        key = model_key(model)
+        deadline = time.monotonic() + timeout
+        asked = False
+        while any(model_key(row["name"]) == key for row in self.status()["models"]):
+            if time.monotonic() >= deadline:
+                return
+            if not asked:
+                try:
+                    self.unload(model)
+                except (OllamaError, RuntimeError, OSError):
+                    return
+                asked = True
+            time.sleep(0.25)
+
     def unload_all(self) -> None:
         failed: OllamaError | None = None
         for row in self.status()["models"]:

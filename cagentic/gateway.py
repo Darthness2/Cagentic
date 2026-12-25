@@ -32,6 +32,7 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -101,6 +102,9 @@ LAN_PAUSED = (
     "Pairing over Wi-Fi is paused: those connections aren't encrypted yet, so anyone on "
     "the same network could read the key. It comes back, encrypted, with the phone app."
 )
+
+# What a message gets after the last model on this computer was deleted.
+NO_MODEL = "No model is selected. Choose or download one first."
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
@@ -1484,7 +1488,8 @@ class Gateway:
                 data["project"] = self.validate_project(data["project"])
             except WorkspaceError as exc:
                 return {"error": f"cannot load chat project: {exc}"}
-        model_error = self._activate_model(data.get("model") or self._model_spec)
+        chat_model = self._model_for_chat(data.get("model") or "")
+        model_error = self._activate_model(chat_model) if chat_model else None
         if model_error:
             return {"error": f"cannot load chat model: {model_error}"}
         self.session = data
@@ -1762,7 +1767,7 @@ class Gateway:
         routine that can call tools takes long enough that the user's next
         message would have bounced off "still working" for the whole run.
         """
-        if self._turn_lock.locked():
+        if self._turn_lock.locked() or not self._model_spec:
             return None
         if not self._routine_lock.acquire(blocking=False):
             return None
@@ -2197,14 +2202,18 @@ class Gateway:
             threading.Thread(target=engine.ensure, name="cagentic-magnitude", daemon=True).start()
         elif action in ("pull", "cancel", "load", "stop", "rm"):
             model = model.removeprefix("magnitude:")
-            if action == "rm" and f"magnitude:{model}" == self._model_spec:
-                return {"error": "That model is in use. Switch to another model first."}, 409
+            if action == "rm":
+                try:
+                    changed, status = self._delete_model(
+                        f"magnitude:{model}", lambda: engine.delete(model)
+                    )
+                except magnitude.MagnitudeError as exc:
+                    return {"error": str(exc)}, 502
+                return ({**self.magnitude_status(), **changed}, status)
             try:
                 engine.act(action, model)
             except magnitude.MagnitudeError as exc:
                 return {"error": str(exc)}, 502
-            if action == "rm":
-                self._refresh_model_list()
         else:
             return {"error": "Unknown action."}, 404
         return self.magnitude_status(), 200
@@ -2241,14 +2250,110 @@ class Gateway:
         model = (model or "").strip()
         if not model_hub.valid_model_name(model):
             return {"error": "That isn't a valid model name."}, 400
-        if model == self._model_spec:
-            return {"error": "That model is in use. Switch to another model first."}, 409
+
+        def remove() -> None:
+            client = _build_client(self.config, "ollama")
+            # Ollama deletes the files without freeing the model first, and Windows won't
+            # remove a file a running model still has open.
+            self.model_memory.free(model)
+            client.delete_model(model)
+
         try:
-            _build_client(self.config, "ollama").delete_model(model)
+            changed, status = self._delete_model(model, remove)
         except (OllamaError, RuntimeError) as exc:
             return {"error": str(exc)}, 502
-        self._refresh_model_list()
-        return {**self.installed_models(), "settings": self.get_settings()}, 200
+        if status != 200:
+            return changed, status
+        return {**self.installed_models(), "settings": self.get_settings(), **changed}, 200
+
+    @staticmethod
+    def _model_id(spec: str) -> str:
+        """One key per model: "qwen3", "ollama:qwen3" and "qwen3:latest" are the same one."""
+        provider, name = _parse_model((spec or "").strip())
+        return model_memory.model_key(name) if provider == "ollama" else f"{provider}:{name}"
+
+    def _delete_model(self, spec: str, remove: Callable[[], None]) -> tuple[dict, int]:
+        """Delete a local model with *remove*, switching to another if it is the selected one.
+
+        Only a reply being written counts as "in use". Until Dec 2026 being the selected model
+        did, and one always is, so somebody with a single model could never delete it. The turn
+        lock is held throughout, so no message can start on a model that is going away.
+        """
+        key = self._model_id(spec)
+        busy = {"error": "This model is writing a reply. Stop it or let it finish, then delete."}
+        selected = key == self._model_id(self._model_spec)
+        if selected and not self._turn_lock.acquire(blocking=False):
+            return busy, 409
+        try:
+            if selected and self._routine_lock.locked():
+                return {"error": "A routine is using this model. Try again when it is done."}, 409
+            with self._actors_lock:
+                mine = {
+                    k: a for k, a in self._actors.items() if self._model_id(a["model_spec"]) == key
+                }
+                if any(a["lock"].locked() for a in mine.values()):
+                    return busy, 409
+                for chat_id in mine:
+                    del self._actors[chat_id]
+            remove()
+            if not selected:
+                return {}, 200
+            following = self._model_after(key)
+            if following:
+                error = self.set_model(following).get("error")
+                if error:
+                    _log.warning("switching to %s after a delete: %s", following, error)
+            else:
+                self._select_no_model()
+            return {"switched": True, "model": self._model_spec}, 200
+        finally:
+            if selected:
+                self._turn_lock.release()
+            self._refresh_model_list()
+
+    def _model_after(self, deleted: str) -> str:
+        """The model to select once *deleted* is gone, or "" when no other is on this computer.
+
+        Never a cloud one: that would send the next message off this computer, and maybe bill
+        for it, because of a delete.
+        """
+        local = [
+            m["name"]
+            for m in self.installed_models()["models"]
+            if not m["remote"] and not m["unsupported"] and "embed" not in m["name"].lower()
+        ]
+        big = [f"magnitude:{m['id']}" for m in magnitude.engine.known_models()]
+        ordered = big + local if deleted.startswith("magnitude:") else local + big
+        return next((m for m in ordered if self._model_id(m) != deleted), "")
+
+    def _select_no_model(self) -> None:
+        """The last model is gone. An empty choice also lets the app's first-run screen offer
+        a model at the next start, where the deleted one's name would only fail."""
+        self._model_spec = self.agent.model = self.engine.model = ""
+        self.agent.state.update(active_model_spec="")
+        self.config["model"] = ""
+        self._persist_command_config()
+
+    def _model_for_chat(self, spec: str) -> str:
+        """A saved chat's own model, or the selected one if its model has been deleted."""
+        spec = str(spec or "").strip()
+        if not spec or self._model_id(spec) == self._model_id(self._model_spec):
+            return self._model_spec
+        provider, name = _parse_model(spec)
+        if provider == "magnitude":
+            known = [m["id"] for m in magnitude.engine.known_models()]
+            return spec if name in known else self._model_spec
+        if provider != "ollama":
+            return spec
+        key = self._model_id(spec)
+        cached = _all_models(self.config, cached_only=True).get("ollama") or []
+        if any(self._model_id(m) == key for m in cached):
+            return spec
+        try:
+            names = _build_client(self.config, "ollama").list_models()
+        except Exception:
+            return spec  # Ollama is down: that says nothing about the model
+        return spec if any(self._model_id(m) == key for m in names) else self._model_spec
 
     # -- pairing ------------------------------------------------------------
 
@@ -2637,7 +2742,7 @@ class Gateway:
         whether it currently fits on the graphics card.
         """
         provider, name = _parse_model(self._model_spec)
-        if provider != "ollama":
+        if provider != "ollama" or not name:
             return {"local": False, "model": name}
         from .ollama_client import _is_apple_silicon
 
@@ -3485,7 +3590,9 @@ class Gateway:
             from .engine import QueryEngine
             from .state import AppState
 
-            model_spec = str(data.get("model") or self._model_spec)
+            model_spec = self._model_for_chat(data.get("model") or "")
+            if not model_spec:
+                return None
             provider, model_name = _parse_model(model_spec)
             try:
                 client = _build_client(self.config, provider)
@@ -4356,6 +4463,9 @@ class _Handler(BaseHTTPRequestHandler):
                 # on that path releases it, so every later message on this computer was
                 # refused with "still working" until the app restarted.
                 pass
+            elif not gw._model_spec:
+                self._json({"error": NO_MODEL}, status=409)
+                return
             elif not gw._turn_lock.acquire(blocking=False):
                 # Reject before beginning an SSE response. The browser can
                 # then roll back its optimistic user bubble and restore the
@@ -4687,6 +4797,9 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
             return
         try:
+            if not self._gw()._model_spec:
+                emit("error", {"text": NO_MODEL})
+                return
             self._gw().edit_and_resend(index, message, emit)
             emit("end", {})
         except _ClientGone:

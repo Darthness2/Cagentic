@@ -3191,7 +3191,7 @@ function setBootReady(ready){
   syncComposerState();
 }
 function modelLabel(m){ const big=/^magnitude:(?:hf:(?:[^/]+\/)*([^/]+?)(?:\.gguf)?|local:(.+?):[^:]*)$/i.exec(m||''); if(big) return big[1]||big[2]; return (m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
-function setModelBadge(m){ const n=$('#msName'); if(!n) return; n.textContent=modelShortName(m); const sw=$('#modelSwitch'); if(sw) sw.title=m?'Model: '+m:'Switch model'; }
+function setModelBadge(m){ const n=$('#msName'); if(!n) return; n.textContent=m?modelShortName(m):'Choose a model'; const sw=$('#modelSwitch'); if(sw) sw.title=m?'Model: '+m:'Switch model'; }
 async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
@@ -5089,7 +5089,7 @@ async function bigPoll(){
 }
 async function bigAct(action,id){
   clearTimeout(big.timer); ++big.seq; big.busy=true; bigRender();
-  try{ const r=await api('/api/magnitude/'+action,{model:id||''}); big.busy=false; bigApply(r); }
+  try{ const r=await api('/api/magnitude/'+action,{model:id||''}); big.busy=false; bigApply(r); if(r.switched) mbSwitched('Deleted.',r.model); }
   catch(e){ big.busy=false; mbToast(e.message||'That didn’t work. Try again.',true); bigRender(); }
   clearTimeout(big.timer); big.timer=setTimeout(bigPoll,800);
 }
@@ -5119,8 +5119,8 @@ function bigRow(m){
   else if(m.state==='failed') actions=bigButton('pull','Try again',m)+bigButton('rm','Remove',m);
   else if(m.state==='broken') actions=bigButton('rm','Remove',m);
   else if(have) actions=(m.state==='loading'?bigButton('stop','Cancel',m):m.state==='loaded'?bigButton('stop','Unload',m):m.state==='installed'&&m.fit!=='no'&&m.fit!=='unsupported'?bigButton('load','Load',m):'')+
-    (active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':bigButton('use','Use',m))+
-    (m.external?'':'<button class="icon-btn mb-del" type="button" data-big="rm" data-id="'+esc(m.id)+'" aria-label="Delete '+esc(m.name)+'" title="Delete"'+(active?' disabled':'')+'><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button>');
+    (active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>':bigButton('use','Use',m))+
+    (m.external?'':'<button class="icon-btn mb-del" type="button" data-big="rm" data-id="'+esc(m.id)+'" aria-label="Delete '+esc(m.name)+'" title="Delete"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button>');
   const note=m.error?m.error:m.state==='downloading'&&m.total?mbBytes(m.completed)+' of '+mbBytes(m.total)
     :m.state==='loading'?'Loading. The first time can take a few minutes.':m.state==='loaded'?'In memory':m.state==='unloading'?'Freeing its memory…'
     :m.tuning?'Adjusting to this computer. You can use it already.':m.fit==='no'?'Too big for this computer':m.external?'Found in another app’s folder':'';
@@ -5169,7 +5169,7 @@ $('#mbDetail').addEventListener('click',e=>{
   const b=e.target.closest('[data-big]'); if(!b||b.getAttribute('aria-disabled')==='true') return;
   const {big:action,id}=b.dataset, m=big.data&&[...big.data.models,...big.data.picks].find(x=>x.id===id);
   if(action==='use'){ mbUse('magnitude:'+id); return; }
-  if(action==='rm'&&m){ showConfirm('It will be removed from '+BIG_NAME+' and free its disk space. You can download it again later.',()=>bigAct('rm',id),{title:'Delete '+m.name+'?',ok:'Delete model'}); return; }
+  if(action==='rm'&&m){ showConfirm('It will be removed from '+BIG_NAME+' and free its disk space. You can download it again later.'+mbDeleteNote('magnitude:'+id),()=>bigAct('rm',id),{title:'Delete '+m.name+'?',ok:'Delete model'}); return; }
   bigAct(action,id);
 });
 
@@ -5279,7 +5279,7 @@ function mbActionButton(model,label,opts={}){
     const broken=mb.installed.find(m=>mbKey(m.name)===mbKey(model)&&m.unsupported);
     if(broken&&mbKey(state.settings.model)!==mbKey(model)) return mbCantRun(broken.unsupported);
     const active=mbKey(state.settings.model)===mbKey(model);
-    return active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>'
+    return active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>'
       :'<button class="mb-btn" type="button" data-use="'+esc(model)+'">Use</button>';
   }
   return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+'><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
@@ -5419,8 +5419,8 @@ function mbRenderInstalled(){
       '<span class="mb-row-main"><span class="mb-row-title">'+esc(label)+'</span><span class="mb-row-sub">'+esc(meta)+'</span>'+
       (m.unsupported?'<span class="mb-row-why">'+esc(m.unsupported)+'</span>':m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
       '<span class="mb-caps"><span class="mb-cap">'+(m.source==='huggingface'?'Hugging Face':'Ollama')+'</span>'+(m.family?'<span class="mb-cap">'+esc(m.family)+'</span>':'')+'</span></span>'+
-      '<span class="mb-row-actions">'+(m.remote||m.unsupported?'':'<button class="mb-btn hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+(m.unsupported&&!active?mbCantRun(m.unsupported):active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':'<button class="mb-btn" type="button" data-use="'+esc(m.name)+'">Use</button>')+
-      '<button class="icon-btn mb-del" type="button" data-delete="'+esc(m.name)+'" aria-label="Delete '+esc(label)+'" title="Delete"'+(active?' disabled':'')+'><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button></span></div>';
+      '<span class="mb-row-actions">'+(m.remote||m.unsupported?'':'<button class="mb-btn hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+(m.unsupported&&!active?mbCantRun(m.unsupported):active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>':'<button class="mb-btn" type="button" data-use="'+esc(m.name)+'">Use</button>')+
+      '<button class="icon-btn mb-del" type="button" data-delete="'+esc(m.name)+'" aria-label="Delete '+esc(label)+'" title="Delete"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button></span></div>';
   }).join('');
   mbBindActions(list); memPaint();
 }
@@ -5450,15 +5450,24 @@ async function mbUse(model){
     mbRerender(); mbRenderDownloads();
   }catch(e){ mbToast(e.message||'The model could not be switched.',true); }
 }
+// Deleting the selected model is allowed: the gateway moves to another one on this computer, and
+// says which, or selects none when that was the last.
+function mbDeleteNote(spec){ return mbKey(state.settings.model)===mbKey(spec)?' It’s the selected model, so Cagentic will switch to another one on this computer, if there is one.':''; }
+async function mbSwitched(done,model){
+  state.settings.model=model; setModelBadge(model); refreshContextMeter();
+  await Promise.all([mbRefreshSettings(),loadModelCatalog()]);
+  mbRerender(); mbRenderDownloads();
+  mbToast(done+(model?' Now using '+modelShortName(model):' Choose another model to keep chatting.'));
+}
 function mbDelete(model){
   const label=model.replace(/^(hf\.co|huggingface\.co)\//,'');
   $('#confirmOk').textContent='Delete';
-  showConfirm('It will be removed from Ollama and free its disk space. You can download it again later.',async()=>{
+  showConfirm('It will be removed from Ollama and free its disk space. You can download it again later.'+mbDeleteNote(model),async()=>{
     try{
       const r=await api('/api/models/delete',{model});
       mb.installed=r.models||[]; if(r.settings){ state.settings=r.settings; renderModelMenu(); }
       $('#mbInstalledCount').textContent=mb.installed.length?String(mb.installed.length):'';
-      mbRerender(); mbToast('Deleted '+label);
+      mbRerender(); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label);
     }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
   },{title:'Delete '+label+'?',ok:'Delete model'});
 }
@@ -5537,7 +5546,7 @@ function mbRenderDownloads(){
     // and offer Delete, rather than a "Use now" whose first reply would fail.
     else if(p.state==='done'&&p.warning) action='<button class="mb-btn" type="button" data-delete="'+esc(p.model)+'">Delete</button>'+
       '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    else if(p.state==='done') action=(mbKey(state.settings.model)===mbKey(p.model)?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>In use</span>':'<button class="mb-btn primary" type="button" data-use="'+esc(p.model)+'">Use now</button>')+
+    else if(p.state==='done') action=(mbKey(state.settings.model)===mbKey(p.model)?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>':'<button class="mb-btn primary" type="button" data-use="'+esc(p.model)+'">Use now</button>')+
       '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
     else action=(p.state==='error'||p.state==='cancelled'?'<button class="mb-btn" type="button" data-pull="'+esc(p.model)+'" data-label="'+esc(p.label||'')+'"'+(p.blocked?' data-blocked':'')+'>'+(p.blocked?'Download anyway':p.state==='error'?'Retry':'Download')+'</button>':'')+
       '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
