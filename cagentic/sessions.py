@@ -69,7 +69,8 @@ def derive_title(messages: list[dict]) -> str:
         if m.get("role") == "user":
             # Content may be a list (tool/assistant payloads), not a str —
             # coerce so re.sub / slicing don't blow up.
-            raw = m.get("content")
+            # What was typed, not the page or file text that went with it.
+            raw = m.get("_display_content") or m.get("content")
             text = ("" if raw is None else str(raw)).strip()
             text = re.sub(r"\s+", " ", text)
             return text[:60] if text else "untitled"

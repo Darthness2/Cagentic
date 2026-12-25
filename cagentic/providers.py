@@ -9,11 +9,15 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
+
+import requests
 
 from . import config as _config
+from .model_memory import Latest
 
 _log = logging.getLogger(__name__)
 
@@ -275,6 +279,10 @@ def cost_without_cache(usage: dict, model_spec: str, cfg: dict) -> float | None:
     return (uncached * inp + int(usage.get("output", 0) or 0) * out) / 1_000_000.0
 
 
+class MissingKeyError(RuntimeError):
+    """No API key for this provider. The message is for a terminal; the app words its own."""
+
+
 def build_client(cfg: dict, provider: str = "ollama") -> Any:
     """Return an instantiated client for *provider*.
 
@@ -288,7 +296,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             cfg, "providers.openai.api_key"
         )
         if not isinstance(api_key, str) or not api_key.strip():
-            raise RuntimeError(
+            raise MissingKeyError(
                 "OpenAI API key not set.\n"
                 "  Option 1: export OPENAI_API_KEY=sk-...\n"
                 "  Option 2: run cagentic --login openai"
@@ -306,7 +314,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             cfg, "providers.anthropic.api_key"
         )
         if not isinstance(api_key, str) or not api_key.strip():
-            raise RuntimeError(
+            raise MissingKeyError(
                 "Anthropic API key not set.\n"
                 "  Option 1: export ANTHROPIC_API_KEY=sk-ant-...\n"
                 "  Option 2: run cagentic --login anthropic"
@@ -316,12 +324,18 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
 
     if provider == "ollama":
         from . import tuning
-        from .ollama_client import OllamaClient
+        from .ollama_client import OllamaClient, _normalize_host
 
         raw_host = os.environ.get("OLLAMA_HOST") or cfg.get("host", "http://localhost:11434")
-        if not isinstance(raw_host, str):
-            _log.warning("ignoring invalid host=%r; using localhost", raw_host)
-            raw_host = "http://localhost:11434"
+        try:
+            if not isinstance(raw_host, str):
+                raise ValueError("not text")
+            host = _normalize_host(raw_host)
+        except ValueError as exc:
+            # One wrong digit in a saved port and the app didn't start any more, so nothing in it
+            # could put the setting right. Ollama itself falls back on its own port, too.
+            _log.warning("ignoring invalid host=%r (%s); using localhost", raw_host, exc)
+            host = "http://localhost:11434"
         keep_alive = _config.get_value(cfg, "ollama.keep_alive", "30m")
         if isinstance(keep_alive, bool) or not isinstance(
             keep_alive, (str, int, float, type(None))
@@ -329,7 +343,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             _log.warning("ignoring invalid ollama.keep_alive=%r; using 30m", keep_alive)
             keep_alive = "30m"
         return OllamaClient(
-            host=raw_host,
+            host=host,
             connect_timeout=_positive_float(cfg, "ollama.connect_timeout", 15.0),
             read_timeout=_positive_float(cfg, "ollama.read_timeout", 1800.0),
             nonstream_read_timeout=_positive_float(cfg, "ollama.nonstream_read_timeout", 1800.0),
@@ -359,9 +373,128 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
 
 
 _MODEL_CACHE: dict[str, list[str]] = {}
-_MODEL_CACHE_AT = 0.0
+_MODEL_CACHE_AT = -math.inf
 _MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_WARMING = False
+# How long a list on the screen waits for an Ollama that is slow to answer.
+PATIENCE = 1.0
+# The Ollama whose models are asked for, by its address: what it said says nothing of another.
+_OLLAMA_LIST: tuple[str, Latest | None] = ("", None)
+
+
+class OnThisComputer(NamedTuple):
+    ollama: list[dict]  # as `/api/tags` has them
+    magnitude: list[dict]
+    problem: str  # why `ollama` is only what it said earlier, if anything; "" when it said so now
+    running: bool  # whether Ollama is there, however slow
+
+
+def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
+    """The models here, as the two engines list them.
+
+    Without an answer, what this Ollama last said stands in: its models are still on the disk.
+    In a *hurry* that happens after a second, and a question that is still open is not asked
+    twice; otherwise the answer is to a question put just now, so it knows of a delete before it.
+
+    Each call also renews the names `list_all_models` keeps. Those were asked for at start and
+    after a download only, so a model deleted in a terminal stayed on offer until a restart.
+    """
+    global _MODEL_CACHE, _OLLAMA_LIST
+    from . import local_models
+    from .ollama_client import can_chat
+
+    client = build_client(cfg, "ollama")
+    with _MODEL_CACHE_LOCK:
+        host, asked = _OLLAMA_LIST
+        if asked is None or host != client.host:
+            asked = Latest(lambda: client.list_models_detailed())
+            _OLLAMA_LIST = (client.host, asked)
+    if hurry and asked.last().number:
+        answer = asked.look(PATIENCE)
+    else:
+        answer = asked.look(12.0, after=asked.mark())
+    rows: list[dict] = list(answer.value or [])
+    slow = answer.error is None or isinstance(answer.error.__cause__, requests.ReadTimeout)
+    big = local_models.installed({str(m["name"]) for m in rows})
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE = {
+            **_MODEL_CACHE,
+            "ollama": [str(m["name"]) for m in rows if can_chat(m)],
+            "magnitude": [m["name"] for m in big],
+        }
+    return OnThisComputer(
+        ollama=rows,
+        magnitude=big,
+        problem=_list_problem(client.host, answer.error, answer.late),
+        running=slow and answer.value is not None,
+    )
+
+
+def _list_problem(host: str, error: Exception | None, late: bool) -> str:
+    from .desktop import _is_local_host
+    from .ollama_client import OllamaError, OllamaUnreachableError
+
+    if error is None:
+        return "Ollama is taking long to answer." if late else ""
+    if isinstance(error, OllamaUnreachableError):
+        return (
+            "Ollama isn't running."
+            if _is_local_host(host)
+            else f"Ollama can't be reached at {host}."
+        )
+    return str(error) if isinstance(error, OllamaError) else "Ollama didn't answer."
+
+
+def sent_to(model_spec: str) -> str:
+    """The provider that reads what this model is told; "" when it stays on this computer.
+
+    A cloud model in Ollama's list ("gpt-oss:120b-cloud") counts: Ollama only passes it on.
+    """
+    provider, name = parse_model(model_spec)
+    if provider == "magnitude":
+        return ""
+    if provider == "ollama":
+        asked = _OLLAMA_LIST[1]
+        rows = asked.last().value if asked else None
+        listed = next((m for m in rows or [] if m["name"] == name), None)
+        away = listed.get("remote_host") if listed else name.lower().endswith("cloud")
+        return provider if away else ""
+    return provider
+
+
+# What OpenAI lists beside its chat models: search, speech, pictures, and the old completions.
+_NOT_FOR_CHAT = re.compile(
+    r"embed|rerank|whisper|\btts\b|transcribe|realtime|gpt-(?:[\w.]+-)?(?:audio|image)|dall-e|^sora"
+    r"|moderation|^(?:babbage|davinci)-|^gpt-3\.5-turbo-instruct",
+    re.IGNORECASE,
+)
+
+
+def _cloud_models(cfg: dict, provider: str) -> list[str]:
+    """The models this key can chat with at OpenAI or Anthropic; none when the key is refused.
+
+    Asked here because the clients answer with a few names they know when they can't get a list,
+    so a mistyped key looked connected, and every message was what found out (Dec 2026).
+    """
+    client = build_client(cfg, provider)
+    openai = provider == "openai"
+    url = (
+        f"{client.base_url}/models" if openai else "https://api.anthropic.com/v1/models?limit=1000"
+    )
+    names: list[str] = []
+    try:
+        r = client._session.get(url, timeout=10.0)
+        if r.status_code in (401, 403):
+            return []
+        listed = r.json().get("data") if r.ok else None
+        names = [m["id"] for m in listed or [] if isinstance(m, dict) and m.get("id")]
+    except (requests.RequestException, ValueError, AttributeError):
+        _log.debug("%s did not list its models", provider, exc_info=True)
+    if openai:
+        names.sort()  # in no order of its own, where Anthropic's has the newest first
+    # Offline, or a compatible service without such a list: neither says the key is wrong.
+    names = names or [parse_model(spec)[1] for spec in client.list_models()]
+    return [f"{provider}:{name}" for name in names if not _NOT_FOR_CHAT.search(name)]
 
 
 def list_all_models(
@@ -378,45 +511,23 @@ def list_all_models(
             return {key: list(value) for key, value in _MODEL_CACHE.items()}
     if cached_only:
         return {"ollama": []}
+    # What is on this computer goes into the cache by itself, as it may be renewed again while
+    # the providers below, on the internet, are still being asked.
+    on_this_computer(cfg)
     result: dict[str, list[str]] = {}
 
-    # Ollama
-    try:
-        client = build_client(cfg, "ollama")
-        result["ollama"] = client.list_models()
-    except Exception:
-        result["ollama"] = []
-
-    # Magnitude: listed when it is running, never started for a listing. What it had when it
-    # last ran stands in otherwise, because choosing one of those is what starts it.
-    from . import magnitude
-
-    if magnitude.executable() is not None:
-        try:
-            result["magnitude"] = build_client(cfg, "magnitude").list_models()
-        except Exception:
-            result["magnitude"] = [f"magnitude:{m['id']}" for m in magnitude.engine.known_models()]
-
-    # OpenAI
-    if os.environ.get("OPENAI_API_KEY") or _config.get_value(cfg, "providers.openai.api_key"):
-        try:
-            client = build_client(cfg, "openai")
-            result["openai"] = client.list_models()
-        except Exception:
-            result["openai"] = []
-
-    # Anthropic
-    if os.environ.get("ANTHROPIC_API_KEY") or _config.get_value(cfg, "providers.anthropic.api_key"):
-        try:
-            client = build_client(cfg, "anthropic")
-            result["anthropic"] = client.list_models()
-        except Exception:
-            result["anthropic"] = []
+    for provider, key in (("openai", "OPENAI_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY")):
+        if os.environ.get(key) or _config.get_value(cfg, f"providers.{provider}.api_key"):
+            try:
+                result[provider] = _cloud_models(cfg, provider)
+            except Exception:
+                result[provider] = []
 
     with _MODEL_CACHE_LOCK:
-        _MODEL_CACHE = {key: list(value) for key, value in result.items()}
+        local = {key: _MODEL_CACHE[key] for key in ("ollama", "magnitude")}
+        _MODEL_CACHE = {**local, **result}
         _MODEL_CACHE_AT = time.monotonic()
-    return result
+        return {key: list(value) for key, value in _MODEL_CACHE.items()}
 
 
 def warm_model_cache(cfg: dict) -> threading.Thread:

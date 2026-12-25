@@ -478,3 +478,49 @@ def test_a_new_chat_learns_from_the_one_that_ended(tmp_path) -> None:
     assert "Pasha" in client.requests[-1][1]["content"]
     # The new chat starts with nothing unlearned.
     assert engine.learner.turns == 0 and engine.learner.mark == 1
+
+
+@pytest.mark.parametrize("cloud", ["openai:gpt-4o", "gpt-oss:120b-cloud"])
+@pytest.mark.parametrize("leave", ["new_chat", "reopen"])
+def test_a_chat_with_a_local_model_is_not_shown_to_a_cloud_model(
+    cloud, leave, tmp_path, monkeypatch
+) -> None:
+    # Dec 2026: a private chat with a model on this computer, then a cloud model for the next
+    # one. The pass that runs when a chat ends asked the model chosen by then, so the whole
+    # private chat went to OpenAI. (Ollama's "-cloud" models only pass messages on, too.)
+    from cagentic import gateway as gateway_module
+    from cagentic.agent import Agent
+
+    told: list[tuple[str, str]] = []
+
+    class Client:
+        def chat(self, model, messages, **_kw):
+            told.append((model, json.dumps(messages)))
+            return {"content": json.dumps({"memories": [], "forget": [], "skill": None})}
+
+        def chat_stream_assembled(self, *, model, messages, **_kw):
+            told.append((model, json.dumps(messages)))
+            yield "done", {"message": {"role": "assistant", "content": "I see."}}
+
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, _provider: Client())
+    monkeypatch.setattr(gateway_module, "_all_models", lambda _cfg, **_kw: {})
+    gw = gateway_module.Gateway(Agent(Client(), "qwen3:8b", tmp_path), {}, port=0)
+    gw.set_model(cloud)
+    gw.run_turn("what is the weather?", lambda *_: None)
+    other = gw.session["id"]
+    gw.new_chat()
+    gw.set_model("qwen3:8b")
+    for line in ("I have migraines", "what should I ask the doctor?"):
+        gw.run_turn(line, lambda *_: None)
+
+    if leave == "new_chat":
+        gw.set_model(cloud)
+        gw.new_chat()
+    else:
+        gw.load_chat(other)  # a chat of the cloud model brings that model back
+    assert gw.engine.learner.thread is not None
+    gw.engine.learner.thread.join(5)
+
+    assert {model for model, text in told if "migraines" in text} == {"qwen3:8b"}
+    # What is worth remembering is still looked for, by the model that was there.
+    assert told[-1][0] == "qwen3:8b" and "Conversation excerpt" in told[-1][1]
