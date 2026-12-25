@@ -494,8 +494,8 @@ def test_a_cloud_model_can_be_taken_while_ollama_is_silent(ollama, answers, caps
     ("host", "hint"),
     [
         ("http://localhost:11434", "https://ollama.com/download"),
-        ("http://192.168.1.20:11434", "Is that address right"),
-        ("http://localhost:9999/ollama", "Is that address right"),
+        ("http://192.168.1.20:11434", "Is http://192.168.1.20:11434 the right address?"),
+        ("http://localhost:9999/ollama", "Is http://localhost:9999/ollama the right address?"),
     ],
 )
 def test_a_start_without_ollama_says_what_to_do(ollama, monkeypatch, capsys, host, hint) -> None:
@@ -1279,3 +1279,26 @@ def test_the_doctor_looks_at_the_chosen_model(ollama, model, ok, says) -> None:
     report = diagnostics.run(config.load() | {"model": model})
     check = next(c for c in report["checks"] if c["name"] == "provider")
     assert check["ok"] is ok and says in check["detail"], check
+
+
+def test_enter_takes_the_model_that_was_meant(ollama, answers) -> None:
+    """After "Did you mean Qwen3-0.6B?" Enter still took the one that is suggested first."""
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b")]
+    asked = answers("llama32-3b", "")
+    assert model_choice.choose({}, current="qwen3:8b").spec == "llama3.2:3b"
+    assert [default for _, default in asked] == ["1", "2"]
+
+
+@pytest.mark.parametrize(
+    ("address", "step"),
+    [
+        ("http://localhost:11434", "Get it at https://ollama.com/download, then try again"),
+        ("http://127.0.0.1:1", "Is http://127.0.0.1:1 the right address? /host changes it"),
+    ],
+)
+def test_a_message_without_an_ollama_says_what_to_do(ollama, monkeypatch, address, step) -> None:
+    """ "Ollama isn't installed on this computer.", after `/host` with a typo in it."""
+    monkeypatch.setattr(desktop, "_is_a_service", lambda _host: False)
+    ollama.down = OllamaUnreachableError("connection refused")
+    said = terminal_models.Engines({"host": address})._wake_ollama()
+    assert said.startswith("Ollama isn't") and said.endswith(step)

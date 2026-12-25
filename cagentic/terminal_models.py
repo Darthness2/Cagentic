@@ -292,9 +292,12 @@ class Engines:
         return build_client(self.cfg, "ollama")
 
     def _wake_ollama(self) -> str:
-        from .desktop import wake_ollama
+        from .desktop import ollama_state, wake_ollama
+        from .model_choice import what_to_do
 
-        return wake_ollama(self._ollama())
+        client = self._ollama()
+        problem = wake_ollama(client)
+        return problem and what_to_do(client.host, problem, ollama_state(client) == "stopped")
 
     def in_memory(self) -> dict[str, str]:
         """What is in memory, or on its way in or out, by the model's key: "loaded", "loading"…

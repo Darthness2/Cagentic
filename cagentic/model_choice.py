@@ -76,7 +76,8 @@ class Unusable(Exception):
     `choices` holds the models it could have meant, and `missing` the name of one that isn't here
     but may be downloadable. `in_chat` and `outside` say what to do next, because a slash command
     can't be typed at the shell's prompt, nor an option in the chat. `asked` is for what an engine
-    that was asked just now had to say: asking it again would only take as long again.
+    that was asked just now had to say: asking it again would only take as long again. `near` is
+    the model that a slip of the finger most likely meant.
     """
 
     def __init__(
@@ -88,6 +89,7 @@ class Unusable(Exception):
         in_chat: str = "",
         outside: str = "",
         asked: bool = False,
+        near: str = "",
     ) -> None:
         super().__init__(message)
         self.choices = choices or []
@@ -95,6 +97,7 @@ class Unusable(Exception):
         self.in_chat = in_chat
         self.outside = outside or in_chat
         self.asked = asked
+        self.near = near
 
 
 def same(spec: str, other: str) -> bool:
@@ -196,8 +199,9 @@ def _trouble(host: str, problem: str, stopped: bool) -> Unusable:
     """Why Ollama's list didn't come, with what to do about it in a terminal."""
     from . import desktop
 
-    here = desktop._is_local_host(host)
-    if stopped and here and not (desktop.ollama_launch_command() or desktop._is_a_service(host)):
+    # Anywhere but at the usual address, a wrong address is likelier than no Ollama.
+    usual = desktop._is_local_host(host) and urlparse(host).port == 11434
+    if stopped and usual and not (desktop.ollama_launch_command() or desktop._is_a_service(host)):
         page = desktop.OLLAMA_DOWNLOAD_URL
         return Unusable(
             problem,
@@ -210,14 +214,20 @@ def _trouble(host: str, problem: str, stopped: bool) -> Unusable:
         return Unusable(
             problem, in_chat="it may be busy; try again in a minute, or restart it", asked=True
         )
-    if here and urlparse(host).port == 11434:
+    if usual:
         return Unusable(problem, asked=True)  # it says what to do
     return Unusable(
         problem,
-        in_chat="is that address right? /host changes it",
-        outside="is that address right? It comes from --host, OLLAMA_HOST or your settings",
+        in_chat=f"is {host} the right address? /host changes it",
+        outside=f"is {host} the right address? It comes from --host, OLLAMA_HOST or your settings",
         asked=True,
     )
+
+
+def what_to_do(host: str, problem: str, stopped: bool) -> str:
+    """*problem* with the next step behind it, for a place that has one line for both."""
+    step = _trouble(host, problem, stopped).in_chat if problem else ""
+    return f"{problem} {step[:1].upper()}{step[1:]}".strip()
 
 
 def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
@@ -452,8 +462,9 @@ def _not_installed(typed: str, models: list[Model]) -> Unusable:
     # Wide enough for a slip of the finger, and too narrow to offer 8b for 14b.
     names = {m.name.casefold(): m.name for m in models if not m.cant}
     near = difflib.get_close_matches(name.casefold(), names, n=1, cutoff=0.85)
-    if near:
-        message += f" Did you mean {names[near[0]]}?"
+    meant = next((m for m in models if near and m.name == names[near[0]]), None)
+    if meant:
+        message += f" Did you mean {meant.name}?"
     # A single word is somebody looking for an installed model, unless it names one of Ollama's.
     known = any(name.casefold() == entry["name"] for entry in model_hub.OLLAMA_LIBRARY)
     full = known or ":" in name or "/" in name
@@ -461,6 +472,7 @@ def _not_installed(typed: str, models: list[Model]) -> Unusable:
     return Unusable(
         message,
         missing=missing,
+        near=meant.spec if meant else "",
         in_chat=_LIST,
         outside=f"download it with: ollama pull {missing}"
         if missing
@@ -670,6 +682,8 @@ def choose(
             if exc.choices:
                 shown, default = show(exc.choices, current), ""
                 print()
+            elif exc.near in shown:
+                default = str(shown.index(exc.near) + 1)  # Enter is a yes to "Did you mean"
             elif not missing and exc.outside:
                 ui.meta(exc.outside)
         # Asked for a download, a name is an answer. Asked for a model, it may be a slip.
