@@ -279,7 +279,7 @@ def test_a_request_that_failed_says_so_and_offers_to_ask_again(dialog: Dialog) -
     for tab, path in paths.items():
         dialog.page.click(f"#mbTab{tab}")
         empty.wait_for()
-        assert "Cagentic didn’t answer" in empty.inner_text()
+        assert "Cagentic isn’t answering" in empty.inner_text()
         dialog.says[path] = usual[path]
         empty.get_by_role("button", name="Try again").click()
         empty.wait_for(state="hidden")
@@ -482,7 +482,7 @@ def test_a_repositorys_files_can_be_asked_for_again(dialog: Dialog) -> None:
     dialog.page.click("#mbList .mb-row >> nth=0")
     failed = dialog.page.locator("#mbQuants .mb-empty")
     failed.wait_for()
-    assert "Cagentic didn’t answer" in failed.inner_text()
+    assert "Cagentic isn’t answering" in failed.inner_text()
     dialog.says[FILES] = usual
     failed.get_by_role("button", name="Try again").click()
     dialog.page.wait_for_selector("#mbQuants [data-pull]")

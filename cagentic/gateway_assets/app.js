@@ -5101,10 +5101,7 @@ function mbEmpty(icon,title,body,action){
   return '<div class="mb-empty"><span class="mb-empty-icon" aria-hidden="true"><svg class="ico"><use href="#'+icon+'"/></svg></span>'+
     '<strong>'+esc(title)+'</strong><p>'+body+'</p>'+(action||'')+'</div>';
 }
-// The browser's own words for a lost connection ("Failed to fetch") tell nobody anything.
-function mbWhy(e,otherwise){
-  return e&&e.isNetworkError?'Cagentic didn’t answer. Check that it’s still running, then try again.':(e&&e.message)||otherwise||'Try again in a moment.';
-}
+function mbWhy(e){ return (e&&e.message)||'Try again in a moment.'; }
 // A request that failed is not an empty answer: say so, with the way to ask again under it.
 function mbFail(box,title,why,again){
   box.innerHTML=mbEmpty('i-warning',title,esc(why),'<button class="btn-ghost mb-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>');
