@@ -134,6 +134,29 @@ def test_a_failed_load_check_is_remembered_for_that_ollama_only():
     assert ollama_support.installed_problem(ollama, "hf.co/a/b:Q4", "llama") == ""
 
 
+def test_a_failed_load_belongs_to_the_file_not_to_its_name():
+    from cagentic.ollama_client import CANT_RUN
+
+    ollama = _Ollama()
+    ollama.list_models_detailed = lambda: [
+        {"name": "hf.co/a/b:Q4", "digest": "old"},
+        {"name": "mine:latest", "digest": "old"},  # `ollama cp`
+        {"name": "hf.co/c/d:Q4", "digest": "other"},
+    ]
+
+    def problem(name, digest):
+        return ollama_support.installed_problem(ollama, name, "llama", digest)
+
+    ollama_support.remember_failure(ollama, "hf.co/a/b:Q4", f"{CANT_RUN}: it can't read this file.")
+    assert "can't read" in problem("hf.co/a/b:Q4", "old")
+    assert "can't read" in problem("mine:latest", "old")
+    assert problem("hf.co/c/d:Q4", "other") == ""
+    assert problem("hf.co/a/b:Q4", "new") == ""  # repaired and downloaded again
+    assert "can't read" in problem("hf.co/a/b:Q4", "")  # somebody who only knows the name
+    ollama_support.remember_failure(ollama, "hf.co/a/b:Q4", None)  # it loads after all
+    assert problem("hf.co/a/b:Q4", "old") == problem("mine:latest", "old") == ""
+
+
 def test_the_test_model_is_never_listed(monkeypatch):
     class Tags:
         status_code = 200

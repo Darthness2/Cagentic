@@ -1554,7 +1554,12 @@ class PullManager:
         except Exception:
             _log.warning("checking %s before its download failed", run.model, exc_info=True)
             return False
-        if reason:
+        if not reason:
+            return False
+        if self._was_installed(self._client_factory(), run.model):
+            here = {"state": "done", "status": "Already on this computer", "warning": reason}
+            self._update(run, **here, finished=time.time())
+        else:
             self._update(
                 run,
                 state="error",
@@ -1563,7 +1568,7 @@ class PullManager:
                 blocked=True,
                 finished=time.time(),
             )
-        return bool(reason)
+        return True
 
     def _work(self, run: _Run) -> None:
         try:
@@ -2122,13 +2127,30 @@ class PullManager:
         self._update(run, **so_far)
 
 
+class _UntilNeeded:
+    """The cancel of a check that also ends it when somebody needs the memory it takes."""
+
+    LOOK_EVERY = 0.5
+
+    def __init__(self, cancel: threading.Event, unused: Callable[[], bool]) -> None:
+        self._cancel, self._unused, self._looked = cancel, unused, time.monotonic()
+
+    def is_set(self) -> bool:
+        if self._cancel.is_set():
+            return True
+        if time.monotonic() - self._looked < self.LOOK_EVERY:
+            return False
+        self._looked = time.monotonic()
+        return not self._unused()
+
+
 def ollama_downloads(
     client: Callable[[], Any],
     *,
     on_change: Callable[[], None] | None = None,
     on_ready: Callable[[str], None] | None = None,
     ensure_ollama: Callable[[], bool] | None = None,
-    may_load: Callable[[Any, str], bool] | None = None,
+    unused: Callable[[str], bool] | None = None,
     closes: str = "its terminal",
 ) -> PullManager:
     """The downloads of the Ollama that *client* returns, with all the help they get.
@@ -2136,8 +2158,8 @@ def ollama_downloads(
     In one place, because the app, its first-run screen and the terminal each put this
     together for themselves, and each lacked something the others had learned.
 
-    `may_load(client, model)` says whether a model may be loaded for a moment to see that it
-    runs. Without it, only while nothing else is in memory.
+    `unused(model)` says whether nothing but *model* is in memory, and nobody waits for one. A
+    model is only loaded to see that it runs while that holds.
     *closes* is what somebody closed when a download didn't finish because of that.
     """
     from . import ollama_support, split_models  # both import this module
@@ -2152,16 +2174,24 @@ def ollama_downloads(
         ollama = client()
         return pull_repair.clear_damaged_leftovers(ollama.host, folder=ollama.models_folder())
 
+    def nothing_else_loaded(name: str) -> bool:
+        return all(pull_key(str(m.get("name"))) == pull_key(name) for m in client().loaded_models())
+
     def runs(name: str, cancel: threading.Event) -> str | None:
         """Why Ollama can't run what it has just downloaded; None when it can, or may."""
-        ollama = client()
-        problem = ollama_support.why_not(ollama, ollama.architecture(name)) or None
-        # Ollama's own library holds what Ollama runs. A file from Hugging Face can hold anything.
-        if problem is None and name.lower().startswith(("hf.co/", "huggingface.co/")):
-            if may_load(ollama, name) if may_load else not ollama.loaded_models():
-                problem = ollama.load_check(name, cancel)
-        ollama_support.remember_failure(ollama, name, problem)
-        return problem
+        ollama, free = client(), unused or nothing_else_loaded
+        problem: str | None = ollama_support.why_not(ollama, ollama.architecture(name))
+        # Ollama's own library holds what Ollama runs. A file from Hugging Face can hold anything,
+        # and only loading it shows that. But Ollama makes room by unloading, so a download in the
+        # background cost people the model they were chatting with. When something is in memory the
+        # question stays open: whoever chooses the model has it loaded, and is told then.
+        if not problem and pull_key(name).startswith("hf.co/") and free(""):
+            problem = ollama.load_check(name, _UntilNeeded(cancel, lambda: free(name)))
+            if problem == "":
+                ollama_support.remember_failure(ollama, name, None)
+        if problem:
+            ollama_support.remember_failure(ollama, name, problem)
+        return problem or None
 
     return PullManager(
         client,
@@ -2169,7 +2199,8 @@ def ollama_downloads(
         on_ready=on_ready,
         ensure_ollama=ensure_ollama,
         load_check=runs,
-        check=lambda name: ollama_support.why_not(client(), architecture(name)),
+        # Also what an earlier download of it came to. Nobody should wait for that one twice.
+        check=lambda name: ollama_support.installed_problem(client(), name, architecture(name)),
         plan=plan,
         prepare=lambda name, cancel: pull_repair.hand_over_small_files(
             client(), name, cancel, plans.get(name)
@@ -2424,6 +2455,12 @@ def pull_problem(message: str, model: str = "") -> PullProblem:
         return said("This model isn't available where you are.", IN_THE_WAY, can_retry=False)
     if _has(m, "invalid model name", "invalid reference", "invalid model path", "unqualified"):
         return said("Ollama doesn't accept that model name.", can_retry=False)
+    if m.strip() == "file does not exist":  # an unknown model is "pull model manifest: file …"
+        return said(
+            "The download server lists this model, but one of its files is missing there. Pick "
+            "another size, or the same model from someone else.",
+            can_retry=False,
+        )
     if _has(m, "file does not exist", "manifest unknown", "not found", "no such model") or _code(
         m, 404
     ):

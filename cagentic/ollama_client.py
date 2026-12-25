@@ -733,12 +733,13 @@ class OllamaClient:
             return ""
 
     def load_check(self, model: str, cancel: threading.Event | None = None) -> str | None:
-        """Load *model* once and unload it: None if Ollama can run it, else why not.
+        """Load *model* once and unload it: why Ollama can't run it, "" if it can.
 
         A download can succeed for a model Ollama can't start (a vision part or
         architecture newer than its llama.cpp, a file kind it can't read), and the person
-        used to find out only when their first message failed. Anything that isn't the
-        file's fault (Ollama busy, too little memory, no answer in time) returns None.
+        used to find out only when their first message failed. None means that it can't be told:
+        whatever went wrong isn't the file's fault (Ollama busy, too little memory, no answer in
+        time), or *cancel* was set.
 
         An empty prompt with `keep_alive: 0` is Ollama's "unload this", answered at once
         without loading anything, so for a while this check passed every model. One
@@ -760,6 +761,8 @@ class OllamaClient:
             self._apply_keep_alive(payload)
             r = self._post_until(f"{self.host}/api/generate", payload, cancel, LOAD_CHECK_LIMIT)
             body = r.text[:800] if r is not None else ""
+            if r is not None and r.status_code == 200:
+                return ""
             if r is None or r.status_code != 500 or _is_out_of_memory(body):
                 return None
         _log.warning("%s was downloaded but doesn't load: %s", model, body)
