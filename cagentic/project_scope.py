@@ -269,19 +269,18 @@ def apply_project_settings(state, cfg: dict | None = None) -> list[str]:
     * `tool_groups` and `model` come from either file. Neither can run
       anything: the tool groups only decide which schemas the model is offered,
       and every one of those tools still passes the permission gate.
-    * `mcp.servers` is honoured **only** from `settings.local.json`. An MCP
-      server is a command line Cagentic spawns, so accepting one from a
-      committed file would mean `git clone` could execute arbitrary code the
-      first time you opened the directory. That is not a trade worth making for
-      the convenience, so the shared file cannot do it and says so in the log.
+    * `mcp.servers` is honoured **only** from a `settings.local.json` that git
+      doesn't track. An MCP server is a command line Cagentic spawns, so
+      accepting one from a committed file would mean `git clone` could execute
+      arbitrary code the first time you opened the directory. That is not a
+      trade worth making for the convenience, so a committed file cannot do it
+      and says so in the log.
     """
-    from .permissions import project_settings
+    from .permissions import is_own_settings, project_settings
 
     applied: list[str] = []
     workspace = getattr(state, "workspace", None)
     for filename, data in project_settings(workspace):
-        local = filename.endswith(".local.json")
-
         groups = data.get("tool_groups")
         if isinstance(groups, list):
             from .tools import TOOL_GROUPS, resolve_groups
@@ -301,10 +300,10 @@ def apply_project_settings(state, cfg: dict | None = None) -> list[str]:
             (data.get("mcp") or {}).get("servers") if isinstance(data.get("mcp"), dict) else None
         )
         if isinstance(servers, dict) and servers:
-            if not local:
+            if not is_own_settings(filename, workspace):
                 _log.warning(
                     "ignoring mcp.servers in %s: an MCP server is a command this would "
-                    "spawn, so it is only honoured from settings.local.json",
+                    "spawn, so it is only honoured from a settings.local.json git ignores",
                     filename,
                 )
                 applied.append(f"ignored mcp.servers in {filename} (committed file)")

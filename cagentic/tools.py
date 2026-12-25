@@ -5225,6 +5225,13 @@ TOOL_ALIASES: dict[str, str] = {
 }
 
 
+def canonical_name(name: str) -> str:
+    """The tool a call by this name runs, found the way dispatch() finds it."""
+    if name in _all_tools():
+        return name
+    return TOOL_ALIASES.get(str(name).lower(), name)
+
+
 def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
     all_tools = _all_tools()
     fn = all_tools.get(name)
