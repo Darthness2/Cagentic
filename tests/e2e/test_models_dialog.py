@@ -660,6 +660,27 @@ def test_the_library_search_finds_the_family_of_a_name_with_a_size(dialog: Dialo
     assert "above" not in empty.inner_text()
 
 
+def test_the_installed_filter_takes_words_in_any_order_and_links(dialog: Dialog) -> None:
+    """ "gemma 4b" found nothing with gemma3:4b in the list, though the model menu finds it."""
+    here = [model("gemma3:4b", params="4.3B"), model("hf.co/acme/Tiny-GGUF:Q8_0", quant="Q8_0")]
+    dialog.says[INSTALLED] = {"available": True, "models": here}
+    dialog.open("Installed")
+    dialog.until(lambda: len(dialog.rows()) == 2, "the installed models")
+    for text, left in (
+        ("4b gemma", ["gemma3:4b"]),
+        ("q8_0", ["acme/Tiny-GGUF:Q8_0"]),
+        ("hugging face", ["acme/Tiny-GGUF:Q8_0"]),
+        ("gemma q8_0", []),
+    ):
+        dialog.page.fill("#mbSearch", text)
+        assert dialog.rows() == left, text
+    dialog.paste("https://huggingface.co/acme/Tiny-GGUF")
+    assert dialog.rows() == ["acme/Tiny-GGUF:Q8_0"]
+    # A link to one that isn't here can only mean "get me this".
+    dialog.paste("https://huggingface.co/other/Big-GGUF")
+    dialog.page.wait_for_selector("#mbDetail h3:has-text('Big-GGUF')")
+
+
 # -- one model, written two ways ----------------------------------------------------
 
 

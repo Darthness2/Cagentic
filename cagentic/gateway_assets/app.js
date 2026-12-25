@@ -5410,6 +5410,11 @@ function mbLookAgain(){
 }
 // Back from the terminal, or from starting Ollama.
 window.addEventListener('focus',()=>{ if(mbIsOpen()) mbRefreshInstalled(); });
+// Every word of the filter has to be somewhere in the row, in any order, like in the model menu.
+function mbMatches(m,text){
+  const at=mbRead(text), row=[m.name,mbTitle(m),m.family,m.params,m.quant,m.source==='huggingface'?'hugging face':''].join(' ').toLowerCase();
+  return (at.hub||at.name||at.words).toLowerCase().split(/\s+/).every(w=>row.includes(w));
+}
 function mbShowInstalled(){
   if(mb.known){ mbRenderInstalled(); return; }
   $('#mbDetail').innerHTML='';
@@ -5430,7 +5435,7 @@ function mbRenderInstalled(){
     list.innerHTML=mbEmpty('i-warning','Ollama isn’t running','Local models are run by Ollama. Start it (or <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer">install it</a>), then try again.',down);
     list.querySelector('.mb-retry').onclick=mbRefreshInstalled; return;
   }
-  const rows=mb.installed.filter(m=>!q||(m.name+' '+mbTitle(m)).toLowerCase().includes(q));
+  const rows=mb.installed.filter(m=>mbMatches(m,q));
   if(!rows.length){
     list.innerHTML=q?mbEmpty('i-search','No installed model matches','Clear the filter to see everything you have.')
       :mbEmpty('i-cube','No local models yet','Download one from Hugging Face or the Ollama library to chat offline.','<button class="btn-primary mb-go-hf" type="button">Browse Hugging Face</button>');
@@ -5630,19 +5635,18 @@ $('.mb-tabs').addEventListener('keydown',e=>{
 });
 function mbSearchNow(go){ clearTimeout(mb.searchTimer); mb.goTo=go||''; return mb.tab==='hf'?mbSearchHf():mbSearchLibrary(); }
 $('#mbSearch').addEventListener('input',e=>{
-  const v=e.target.value;
-  if(mb.tab==='installed'){ mbShowInstalled(); return; }
+  const v=e.target.value, pasted=/^insertFrom(?:Paste|Drop)$/.test(e.inputType||'');
   // A pasted link or command names one model in one place, so it goes there and opens it. The box it
-  // was pasted into keeps what it had.
-  if(/^insertFrom(?:Paste|Drop)$/.test(e.inputType||'')){
+  // was pasted into keeps what it had. Of an installed model it is a filter like any other.
+  if(pasted&&!(mb.tab==='installed'&&mb.installed.some(m=>mbMatches(m,v)))){
     const at=mbRead(v), home=at.hub?'hf':at.name&&/\bollama\b/i.test(v)?'library':mb.tab;
     if(home!==mb.tab){ mb.query[home]=v; mbSelectTab(home,{go:'paste'}); return; }
-    mb.query[mb.tab]=v; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
-    mbSearchNow('paste'); return;
   }
+  if(mb.tab==='installed'){ mbShowInstalled(); return; }
   mb.query[mb.tab]=v; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   clearTimeout(mb.searchTimer); mb.goTo='';
-  mb.searchTimer=setTimeout(mbSearchNow, mb.tab==='hf'?350:80);
+  if(pasted) mbSearchNow('paste');
+  else mb.searchTimer=setTimeout(mbSearchNow, mb.tab==='hf'?350:80);
 });
 $('#mbSearch').addEventListener('keydown',e=>{
   if(e.key==='Enter'&&!e.isComposing&&(mb.tab==='hf'||mb.tab==='library')){ e.preventDefault(); mbSearchNow('enter'); return; }
