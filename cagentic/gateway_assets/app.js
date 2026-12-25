@@ -1920,7 +1920,7 @@ function drawCards(cards){
   list.querySelectorAll('.qcard').forEach((c,i)=>{ c.onclick=()=>cards[i].run(); });
 }
 function waysToAModel(){
-  const have=(state.settings.models||[]).length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
+  const have=mmModels().filter(m=>!m.unsupported&&!m.missing).length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
   // The best one for a strong computer is a download of an hour on a slow line.
   const pull=firstPull(), quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||pull.state==='error'&&mbKey(pull.model)!==mbKey(small.model));
   return [
@@ -1942,10 +1942,10 @@ function drawFirstModel(){
   drawCards(waysToAModel());
   if(pull){ mbDraw(box,mbDownloadRow(pull)); mbBindDownloads(box); return; }
   // Models to choose from make a download the second-best idea; the list below leads with them.
-  if((state.settings.models||[]).some(m=>!isCloudModel(m))){ box.innerHTML=''; return; }
+  if(mmModels().some(m=>!isCloudModel(m.spec)&&!m.missing)){ box.innerHTML=''; return; }
   if(ollamaOff()){
-    box.innerHTML='<div class="first-card"><div class="first-text"><strong>Ollama isn’t running</strong><span class="mb-line">It downloads and runs the models on this computer.</span></div>'+
-      '<button class="mb-btn primary" type="button" data-ollama-start>Start Ollama</button></div>';
+    const away=ollamaAway();
+    mbDraw(box,'<div class="first-card" data-row="ollama"><div class="first-text"><strong>'+away.title+'</strong><span class="mb-line">'+esc(away.text)+'</span></div>'+away.button('mb-btn primary')+'</div>');
     return;
   }
   const pick=mb.rec&&(mb.rec.picks||[])[0];
@@ -2602,7 +2602,8 @@ function waysOut({how,code,text},note){
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
-    :note.looked&&mem.problem?[['Try again',()=>regenerate(note)],other] // not installed, or a service: nothing to start from here
+    :/isn.t installed/.test(text)?[['Get Ollama',getOllama],again,other]
+    :note.looked&&mem.problem?[again,other] // a service, say: nothing to start from here
     :[['Start Ollama',async()=>{ if(await startOllama()){ note.busy=false; regenerate(note); } },'Starting…'],other];
   if(code==='not_installed') return note.looked&&modelState(spec).kind!=='missing'?[again,other]:[other,['Download it',()=>findModel(spec,true)]];
   if(code==='cant_run'&&/download it again/.test(text)&&!isBig(spec)) return [['Download it again',()=>fetchAgain(spec.replace(/^ollama:/,''))],other];
@@ -4192,7 +4193,7 @@ async function loadModelCatalog(){
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
     c.groups=cloudApart(c.groups); mm.catalog=c;
     state.settings.effort=c.effort||state.settings.effort;
-    adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels();
+    adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels(); drawFirstModel();
   }catch(e){}
 }
 // -- what is in memory --
@@ -4270,7 +4271,7 @@ function memApply(r){
   const said=r.models.find(m=>mbKey(m.name)===heard.key);
   mem.stale=Date.now()-heard.at<2000&&!(said&&/^(?:loaded|unloading)$/.test(said.state));
   if(mem.stale) return;
-  const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available;
+  const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available, was=mem.ollama+mem.problem;
   mem.ollama=r.ollama||(r.available?'running':'stopped'); mem.problem=r.problem||''; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
   mem.known=mem.available||mem.ollama!=='slow';  // slow to say anything at all isn't off
   mem.slowSince=mem.ollama==='slow'?mem.slowSince||Date.now():0;
@@ -4293,6 +4294,7 @@ function memApply(r){
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
   }
   memPaint(); syncWait(); paintModelState();
+  if(mem.ollama+mem.problem!==was) drawFirstModel();
   if(turned) loadModelCatalog();  // Ollama went or came back, and its models with it
 }
 function memDetail(row){
@@ -4326,6 +4328,7 @@ function memTip(row){
 // file that can’t be read, and the way out was a sentence about another window.
 function loadFix(row){
   const name=row.name, big=isBig(name), again=()=>memAct('/api/models/load',{model:name});
+  if(/^Ollama isn.t installed/.test(row.error)) return ['Get Ollama',getOllama];
   if(row.code==='not_running'&&!big) return mem.problem?null:['Start Ollama',again]; // a load starts it by itself
   if(row.code==='not_installed') return ['Download it',()=>{ closeModelMenu(); findModel(name,true); }];
   if(row.code==='no_memory'&&memOthers(name).length) return ['Unload the others',()=>memAlone(name).then(again)];
@@ -4384,6 +4387,15 @@ function memPaint(){
 // "Some models may be missing" said nothing about why or what to do. One line, one button, and it
 // goes away by itself when Ollama is back.
 function ollamaOff(){ return mem.ollama==='stopped'; }
+// What to say while it isn't there, and the one button that helps. "Start Ollama" stood on every
+// screen, also on a computer without Ollama, where all it could answer was that it isn't installed.
+function ollamaAway(){
+  const p=mem.problem, does='It downloads and runs the models on this computer', button=(at,text)=>cls=>'<button class="'+cls+'" type="button" '+at+'>'+text+'</button>';
+  if(/isn.t installed/.test(p)) return {title:'Ollama isn’t installed yet',text:does+', and it is free. Once it is installed, this goes on by itself.',button:button('data-ollama-get','Get Ollama')};
+  if(/^Ollama can.t be reached/.test(p)) return {title:'Ollama can’t be reached',text:p.replace(/^Ollama can.t be reached at (\S+)\. /,(all,at)=>at+' doesn’t answer. '),button:button('data-ollama-address','Change the address')};
+  if(p) return {title:'Ollama isn’t running',text:p.replace(/^Ollama isn.t running\. /,''),button:()=>''};
+  return {title:'Ollama isn’t running',text:does+'.',button:button('data-ollama-start','Start Ollama')};
+}
 function paintOllamaStrip(){
   const starting=mem.ollama==='starting', off=ollamaOff()||starting;
   document.querySelectorAll('[data-ollama-off]').forEach(el=>{
@@ -4391,7 +4403,9 @@ function paintOllamaStrip(){
     const words=el.querySelector('span'), text=starting?'Ollama is starting…':mem.problem||'Ollama isn’t running, so the models on this computer can’t answer.';
     if(off&&words&&words.textContent!==text) words.textContent=text;
     // Not where it can't help: Ollama isn't installed, or runs on another computer.
-    el.querySelector('[data-ollama-start]').classList.toggle('hidden',starting||!!mem.problem);
+    const start=el.querySelector('[data-ollama-start]'), way=off&&mem.problem?ollamaAway().button(start.className.replace(' hidden','')):'';
+    start.classList.toggle('hidden',starting||!!mem.problem);
+    if((el._way||'')!==way){ el._way=way; el.querySelectorAll('[data-ollama-get],[data-ollama-address]').forEach(b=>b.remove()); start.insertAdjacentHTML('afterend',way); }
     if(el.classList.contains('hidden')===!off) return;
     el.classList.toggle('hidden',!off);
     if(!off){ loadModelCatalog(); if(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed') mbRefreshInstalled(); }
@@ -4409,7 +4423,13 @@ async function startOllama(){
   await memPoll();
   return mem.available;
 }
-document.addEventListener('click',e=>{ if(e.target.closest&&e.target.closest('[data-ollama-start]')) startOllama(); },true);
+document.addEventListener('click',e=>{
+  const at=what=>e.target.closest&&e.target.closest('[data-ollama-'+what+']');
+  if(at('start')) startOllama(); else if(at('get')) getOllama();
+  else if(at('address')){ closeModelMenu(); closeModels(); openSettings('models',{focus:'#setOllamaHost'}); }
+},true);
+// A click on a link, which the desktop window opens in the browser.
+function getOllama(){ Object.assign(document.createElement('a'),{href:'https://ollama.com/download',target:'_blank',rel:'noopener noreferrer'}).click(); }
 async function memPoll(){
   clearTimeout(mem.timer); const seq=++mem.seq;
   try{ const r=await api('/api/models/loaded',undefined,mem.patience); if(seq===mem.seq){ memFound(); memApply(r); } }
@@ -6939,7 +6959,8 @@ function mbRenderInstalled(){
   $('#modelsModal .mb-card').classList.toggle('mb-none',none);
   if(none&&typing) requestAnimationFrame(()=>{ const next=list.querySelector('.btn-primary'); if(next) next.focus(); });
   if(!mb.ollamaUp&&none){
-    list.innerHTML=mbEmpty('Ollama isn’t running','It runs the models on this computer, so they are listed again as soon as it does.','<button class="btn-primary" type="button" data-ollama-start>Start Ollama</button>'); return;
+    const away=ollamaAway();
+    list.innerHTML=mbEmpty(away.title,mem.problem?away.text:'It runs the models on this computer, so they are listed again as soon as it does.',away.button('btn-primary')); return;
   }
   const rows=mb.installed.filter(m=>mbMatches(m,q));
   if(!rows.length){
@@ -6954,7 +6975,7 @@ function mbRenderInstalled(){
   const here=mb.installed.filter(m=>!m.remote), total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
   mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer</span>'+
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
-    (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>Ollama isn’t running, so the models it runs aren’t listed.</span><button class="mb-btn" type="button" data-ollama-start>Start Ollama</button></div>')+
+    (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+ollamaAway().title.replace(' yet','')+', so the models it runs aren’t listed.</span>'+ollamaAway().button('mb-btn')+'</div>')+
     rows.map(m=>{
       const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner, going=mb.deleting.has(mbKey(m.name));
       return '<div class="mb-row mb-installed'+(active?' active':'')+'" data-row="'+esc(m.name)+'">'+

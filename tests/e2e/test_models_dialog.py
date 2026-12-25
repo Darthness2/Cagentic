@@ -1335,7 +1335,7 @@ def test_the_sizes_that_do_not_suit_this_computer_are_folded_away(dialog: Dialog
 # -- before there is a model ------------------------------------------------------------
 
 
-def _without_a_model(dialog: Dialog) -> None:
+def _without_a_model(dialog: Dialog, shows: str = "#firstModel [data-pull]") -> None:
     """The first screen of somebody who has no model yet."""
 
     def bootstrap(route: Any) -> None:
@@ -1357,7 +1357,7 @@ def _without_a_model(dialog: Dialog) -> None:
         {"model": "qwen3:4b", "role": "fast", "caps": [], "fit": "good", "size": 3 * GB},
     ]
     dialog.page.reload()
-    dialog.page.wait_for_selector("#firstModel [data-pull]")
+    dialog.page.wait_for_selector(shows)
 
 
 def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
@@ -1414,3 +1414,69 @@ def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Di
     dialog.says["/api/models/pull/dismiss"] = dialog.says[PULLS] = {"pulls": []}
     page.click("#firstModel [data-dismiss]")
     page.wait_for_selector("#firstModel .first-card [data-pull]")
+
+
+AWAY = {"available": False, "ollama": "stopped", "big": False, "models": []}
+
+
+def test_the_first_screen_goes_on_when_ollama_is_there(dialog: Dialog) -> None:
+    """ "Ollama isn't running" with its button stayed after the button had started it."""
+    running = dialog.says[LOADED]
+    dialog.says[LOADED] = {**AWAY, "problem": ""}
+    _without_a_model(dialog, "#firstModel [data-ollama-start]")
+    page = dialog.page
+    assert "Ollama isn’t running" in page.inner_text("#firstModel")
+
+    dialog.says[LOADED] = running
+    page.route("**/api/ollama/start", lambda route: route.fulfill(json={"ok": True}))
+    page.click("#firstModel [data-ollama-start]")
+
+    page.wait_for_selector("#firstModel [data-pull]")
+    assert "Qwen3 30B" in page.inner_text("#firstModel")
+
+
+@pytest.mark.parametrize(
+    ("problem", "title", "button"),
+    [
+        ("Ollama isn't installed on this computer.", "Ollama isn’t installed yet", "Get Ollama"),
+        (
+            "Ollama can't be reached at http://nas:11434. Check that it is running there, then try again.",
+            "Ollama can’t be reached",
+            "Change the address",
+        ),
+        (
+            "Ollama isn't running. Start its service with: sudo systemctl start ollama",
+            "Ollama isn’t running",
+            "",
+        ),
+    ],
+)
+def test_start_ollama_is_offered_only_where_it_can_be_started(
+    dialog: Dialog, problem: str, title: str, button: str
+) -> None:
+    """Without Ollama on the computer the first screen had one button, "Start Ollama", and it
+    answered that Ollama isn't installed."""
+    dialog.says[LOADED] = {**AWAY, "problem": problem}
+    _without_a_model(dialog, "#firstModel .first-card strong")
+    page = dialog.page
+    dialog.until(lambda: title in page.inner_text("#firstModel"), title)
+    assert page.locator("#firstModel button").all_inner_texts() == ([button] if button else [])
+    assert problem.split(" ")[-1] in page.inner_text("#firstModel") or "installed" in problem
+
+    dialog.says[INSTALLED] = {"available": False, "reason": "", "models": []}
+    dialog.open("Installed")
+    page.wait_for_selector(f"#mbList .mb-empty:has-text('{title}')")
+    assert page.locator("#mbList button").all_inner_texts() == ([button] if button else [])
+    page.keyboard.press("Escape")
+
+    page.click("#modelSwitch")
+    strip = page.locator("#modelMenu [data-ollama-off]")
+    dialog.until(lambda: strip.locator("button:visible").count() == bool(button), "its button")
+    if button == "Change the address":
+        strip.locator("button:visible").click()
+        page.wait_for_selector("#setOllamaHost:focus")
+    elif button:
+        with page.expect_popup() as opened:
+            page.route("https://ollama.com/**", lambda route: route.abort())
+            strip.locator("button:visible").click()
+        assert opened.value is not None
