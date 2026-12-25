@@ -6523,8 +6523,13 @@ function mbDraw(box,html){
   box.innerHTML=html;
   if(!row) return;
   const again=[...box.querySelectorAll('[data-row]')].find(r=>r.dataset.row===row.dataset.row);
-  const buttons=again?[...again.querySelectorAll('button')]:[];
-  (buttons[at]||buttons[0]||(box.id==='mbList'?$('#mbSearch'):null))?.focus({preventScroll:true});
+  // A memory button is hidden until memPaint has given it its word, and what is hidden takes no focus.
+  if(had.dataset.mem!==undefined) memPaint();
+  const buttons=again?[...again.querySelectorAll('button')]:[], next=[buttons[at],...buttons].find(b=>b&&!b.classList.contains('hidden'));
+  // A bar takes the place of the Download that was pressed. The row keeps the focus then, and Tab
+  // goes on from there; without the row it is the search box, or the message box on the first screen.
+  if(!next&&again&&again.tabIndex<0) again.tabIndex=-1; // a row that is a button can have it already
+  (next||again||$(box.id==='firstModel'?'#input':mb.tab==='recommended'?'#mbTabRec':'#mbSearch')).focus({preventScroll:true});
 }
 function mbEmpty(title,body,action){
   return '<div class="mb-empty"><strong>'+esc(title)+'</strong><p>'+esc(body)+'</p>'+(action||'')+'</div>';

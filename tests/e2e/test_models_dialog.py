@@ -1316,6 +1316,40 @@ def test_the_keyboard_stays_where_it_was_when_a_list_is_drawn_again(dialog: Dial
     assert dialog.page.is_visible("#mbPanel")
 
 
+def test_the_keyboard_is_never_on_nothing_after_a_button_that_goes_away(dialog: Dialog) -> None:
+    """A bar took the place of the Download that was pressed, and the memory buttons were hidden for
+    a moment whenever the list was drawn again. The next Tab began at the top of the page."""
+    page = dialog.page
+    size = "hf.co/acme/Tiny-GGUF:Q4_K_M"
+    at = "(document.activeElement.closest('[data-row]')||document.activeElement).dataset.row"
+    dialog.open("Hf")
+    page.click("#mbList .mb-row:has-text('Tiny')")
+    page.focus("#mbQuants [data-pull]")
+    dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [pull(size, total=GB, completed=GB // 2)]}
+    page.keyboard.press("Enter")
+    sync_api.expect(page.locator("#mbQuants [role=progressbar]")).to_be_visible()
+    assert page.evaluate(at) == size
+    dialog.says[INSTALLED] = {"available": True, "models": [model(size)]}
+    dialog.says[PULLS] = {"pulls": [pull(size, "done")]}
+    sync_api.expect(page.locator("#mbQuants [data-use]")).to_be_focused(timeout=8000)
+
+    # A row that is a button itself keeps the focus too, and its place in the order of Tab.
+    page.focus("#mbList .mb-row:has-text('Tiny')")
+    page.evaluate("mbRenderHfList()")
+    sync_api.expect(page.locator("#mbList .mb-row:has-text('Tiny')")).to_be_focused()
+    assert page.evaluate("document.activeElement.tabIndex") == 0
+
+    row = {"name": "llama3.2:3b", "state": "loaded", "size": 2 * GB, "error": ""}
+    dialog.says[LOADED] = {"available": True, "ollama": "running", "big": False, "models": [row]}
+    dialog.says[INSTALLED] = {"available": True, "models": [model("llama3.2:3b")]}
+    page.evaluate("mbSelectTab('installed'); mbRefreshInstalled(); memPoll()")
+    unload = page.locator('#mbList [data-mem="llama3.2:3b"]')
+    sync_api.expect(unload).to_have_text("Unload")
+    unload.focus()
+    page.evaluate("mbRenderInstalled()")
+    sync_api.expect(unload).to_be_focused()
+
+
 def test_the_sizes_that_do_not_suit_this_computer_are_folded_away(dialog: Dialog) -> None:
     """A repository opened on two dozen names like Q5_K_S, the worst of them on top."""
     labels = ["Q2_K", "Q3_K_M", "Q4_K_S", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
