@@ -115,9 +115,15 @@ class Lines:
 def chat(ollama, monkeypatch, tmp_path, capsys):
     """Runs lines through the REPL. Answers what was on the screen, and the agent as it was left."""
 
-    def run(*lines: str, cfg: dict | None = None, model: str = "qwen3:8b", client=None):
+    def run(
+        *lines: str,
+        cfg: dict | None = None,
+        model: str = "qwen3:8b",
+        client=None,
+        tools: bool = True,
+    ):
         monkeypatch.setattr(cli, "Prompt", lambda: Lines(*lines, "/quit"))
-        agent = Agent(client or OllamaClient(), model, tmp_path, stream=True)
+        agent = Agent(client or OllamaClient(), model, tmp_path, tools_enabled=tools, stream=True)
         agent.state.update(active_model_spec=model)
         capsys.readouterr()
         assert cli.repl(agent, cfg if cfg is not None else {"model": model}) == 0
@@ -354,6 +360,14 @@ def test_a_start_does_not_ask_for_the_models_twice(ollama, monkeypatch, capsys, 
     options = cli.RuntimeOptions(mode="chat", cwd=tmp_path)
     assert cli._run_terminal(options) == 0
     assert capsys.readouterr().out.split() == ["gpt-6-preview"]
+
+
+def test_tools_that_are_described_in_words_are_not_off(chat, ollama) -> None:
+    """A model that can't use tools by itself gets them in words, and does use them. The first
+    line and the bar below the prompt said "tools off", and the start "running tool-less"."""
+    said, _ = chat("/tools", tools=False)
+    assert "tools on" in said and "tools off" not in said
+    assert "described in words" in said
 
 
 # -- where Ollama is -------------------------------------------------------------------------

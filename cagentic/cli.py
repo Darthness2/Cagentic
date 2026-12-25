@@ -374,9 +374,9 @@ def print_tools(agent: Agent) -> None:
         for line in textwrap.wrap(body, max(1, ui.width() - 6)):
             print("      " + ui.color(line, ui.MUTED if on else ui.SOFT))
     print()
-    mode = "native" if agent.tools_enabled else "text-protocol fallback"
+    how = "" if agent.tools_enabled else ", described in words because it can't use them by itself"
     sent = len({n for g in active for n in TOOL_GROUPS.get(g, ()) if n in known})
-    ui.info(f"{sent} of {len(known)} tools sent to the model · mode: {mode}")
+    ui.info(f"{sent} of {len(known)} tools sent to the model{how}")
 
 
 def _reminder_miss(rid: str) -> str:
@@ -826,6 +826,12 @@ def repl(
     def _active_name() -> str:
         return terminal_models.display_name(_active_spec())
 
+    def _has_tools() -> bool:
+        """Not `agent.tools_enabled`: without that the model has them too, described in words."""
+        from .tools import active_groups
+
+        return bool(active_groups(agent.state.tool_groups))
+
     def _pick_model(typed: str) -> model_choice.Model | None:
         """The model `/model` asks for, its engine running. None after saying why there is none."""
         nonlocal shown_models
@@ -895,7 +901,7 @@ def repl(
     ui.banner(
         _active_name(),
         str(agent.state.workspace),
-        tools_enabled=agent.tools_enabled,
+        tools_enabled=_has_tools(),
         user_name=agent.state.user_name,
         version=__version__,
         plan_mode=agent.state.plan_mode,
@@ -937,7 +943,7 @@ def repl(
                     if agent.state.approval_mode == "accept_edits"
                     else "ask changes"
                 ),
-                "tools": "tools on" if agent.tools_enabled else "tools off",
+                "tools": "tools on" if _has_tools() else "tools off",
                 # Cached for a few seconds inside branch_label — the toolbar
                 # repaints per keystroke and must not shell out to git that often.
                 "branch": _branch_label(agent.state.workspace),
@@ -1707,7 +1713,7 @@ def repl(
                 _row("name", agent.state.user_name or "(not set — /name <your name>)")
                 _row("workspace", str(agent.state.workspace))
                 _row("home", str(Path.home()))
-                _row("tools", "native" if agent.tools_enabled else "text-protocol fallback")
+                _row("tools", "on" if agent.tools_enabled else "described to the model in words")
                 _row("groups", ", ".join(sorted(groups)))
                 _row("stream", "on" if agent.engine.stream else "off")
                 if isinstance(agent.client, OllamaClient):
@@ -2782,7 +2788,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     tools_supported = _tools_supported(cfg, active_model_spec)
     if tools_supported is False:
         name = terminal_models.display_name(active_model_spec)
-        ui.warn(f"{name} can't use tools, so it only talks.")
+        ui.meta(f"{name} can't use tools by itself, so Cagentic describes them to it in words")
 
     def _remember_no_tools(_a):
         # Persist under the agent's CURRENT model, not the startup `model` this
