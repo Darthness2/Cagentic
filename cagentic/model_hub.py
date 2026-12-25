@@ -22,6 +22,7 @@ it must find the progress where it was.
 
 from __future__ import annotations
 
+import difflib
 import logging
 import os
 import re
@@ -1211,7 +1212,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "gemma4",
-        "desc": "Google's family for reasoning, coding and multimodal work, from laptops up.",
+        "desc": "Google's open family beside Gemini: reasoning, coding and images, from laptops up.",
         "sizes": {"e2b": 7.2, "e4b": 9.6, "12b": 7.7, "26b": 18, "31b": 20},
         "caps": ["vision", "tools", "thinking"],
         "arch": "gemma4",
@@ -1227,7 +1228,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "gpt-oss",
-        "desc": "OpenAI's open-weight models for reasoning and agentic tasks.",
+        "desc": "Open models for reasoning and agents from OpenAI, the makers of ChatGPT.",
         "sizes": {"20b": 14, "120b": 65},
         "caps": ["tools", "thinking"],
         "arch": "gptoss",
@@ -1516,13 +1517,8 @@ _ASIDE = frozenset(
 _ASIDE_RX = re.compile(r"a\d+(?:\.\d+)?b|\d{4}|\d+gb")
 
 
-def identity(name: str) -> tuple[str, str]:
-    """A model's family and size, whoever packed it and whichever engine has it.
-
-    ("qwen4", "35b") is Ollama's "qwen4:35b-a3b", "hf.co/unsloth/Qwen4-35B-A3B-GGUF:Q8_0" and
-    Magnitude's "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/….gguf". The size is "" where the name
-    doesn't tell it. A changed model ("…-abliterated") is a family of its own.
-    """
+def _name_parts(name: str) -> tuple[list[str], str]:
+    """The words of a model's name that say which it is, and its size."""
     name = name.lower().removeprefix("magnitude:")
     from_hub = re.match(r"(?:hf:|hf\.co/|huggingface\.co/)[^/]+/([^/:]+)", name)
     if from_hub:
@@ -1531,15 +1527,26 @@ def identity(name: str) -> tuple[str, str]:
         name = name.split(":")[1]
     else:
         name = name.rsplit("/", 1)[-1]
-    family = size = ""
+    words, size = [], ""
     for word in re.split(r"[-:\s]+", name):
         if not size and re.fullmatch(r"e?\d+(?:\.\d+)?[bm]", word):
             size = word
         elif (
             word not in _ASIDE and not _ASIDE_RX.fullmatch(word) and not _QUANT_TOKEN_RX.match(word)
         ):
-            family += re.sub(r"[^a-z0-9]", "", word)
-    return family, size
+            words.append(re.sub(r"[^a-z0-9]", "", word))
+    return [word for word in words if word], size
+
+
+def identity(name: str) -> tuple[str, str]:
+    """A model's family and size, whoever packed it and whichever engine has it.
+
+    ("qwen4", "35b") is Ollama's "qwen4:35b-a3b", "hf.co/unsloth/Qwen4-35B-A3B-GGUF:Q8_0" and
+    Magnitude's "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/….gguf". The size is "" where the name
+    doesn't tell it. A changed model ("…-abliterated") is a family of its own.
+    """
+    words, size = _name_parts(name)
+    return "".join(words), size
 
 
 def _installed(entry: dict, size: str, have: Iterable[dict]) -> str:
@@ -1664,23 +1671,77 @@ def recommend(
     return picks
 
 
+# Endings that make no difference in a search: "code", "coder" and "coding" are one word.
+_ENDING_RX = re.compile(r"(?<=\w{3})(?:ings?|ers?|es?|s)$")
+
+
+def _stems(text: str) -> list[str]:
+    return [_ENDING_RX.sub("", word) for word in _words(text)]
+
+
+def _library_matches(query: str) -> list[dict]:
+    """The library families that somebody can mean by *query*, the likeliest first.
+
+    People remember "gpt oss", "Deep Seek R1" or "llama 3.1 8b" and paste commands and addresses,
+    and each of those found nothing while the text had to stand in a name as it was typed.
+    """
+    at = read_pasted(query)
+    text = f"hf.co/{at['hub']}" if "hub" in at else at.get("name") or at["words"]
+    words, size = _name_parts(text)
+    if not words and not size:  # words like "chat" and "google" say nothing about which it is
+        words = _words(text)
+        if text and not words:  # in letters that no model's name has
+            return []
+    typed = "".join(words)
+
+    def rank(entry: dict) -> int | None:
+        """How well *entry* fits, 0 for the very name; None when it doesn't."""
+        parts = re.findall(r"[a-z]+|\d+", entry["name"])
+        # "llama31", "31", "1": how the name goes on from the beginning of each word.
+        rest = ["".join(parts[i:]) for i in range(len(parts))]
+        own, about = _stems(entry["name"]), _stems(" ".join([entry["desc"], *entry["caps"]]))
+
+        def begins(word: str, among: list[str]) -> bool:
+            stem = _ENDING_RX.sub("", word)
+            return any(other.startswith(stem) for other in among)
+
+        def named(word: str) -> bool:
+            inside = len(word) > 2 and any(word in part for part in parts)
+            return inside or any(r.startswith(word) for r in rest) or begins(word, own)
+
+        if words and all(map(named, words)):
+            return 0 if rest[0] == typed else 1 if rest[0].startswith(typed) else 2
+        return 3 if all(named(word) or begins(word, about) for word in words) else None
+
+    def other_size(entry: dict) -> bool:
+        sizes = [identity(_library_name(entry, s))[1] for s in entry["sizes"]]
+        return bool(size) and size not in sizes
+
+    ranks = [(rank(entry), other_size(entry), entry) for entry in OLLAMA_LIBRARY]
+    fitting = [r for r in ranks if r[0] is not None and (words or not r[1])]
+    found = [entry for _, _, entry in sorted(fitting, key=lambda r: r[:2])]
+    if not found and words:  # a version that there isn't: "llama 4"
+        family = re.match(r"[a-z]{3,}", words[0])
+        found = [e for e in OLLAMA_LIBRARY if family and e["name"].startswith(family[0])]
+    if not found:  # a slip of the finger: "qwem3"
+        names = {re.sub(r"[^a-z0-9]", "", e["name"]): e for e in OLLAMA_LIBRARY}
+        found = [names[n] for n in difflib.get_close_matches(typed, names, n=3, cutoff=0.75)]
+    # Nobody can chat with an embedding model: they are for who asks for nothing else.
+    return [entry for entry in found if "embedding" not in entry["caps"]] or found
+
+
 def search_library(
     query: str = "",
     hw: hardware.Hardware | None = None,
     context: int = hardware.DEFAULT_CONTEXT,
 ) -> list[dict]:
-    """Library families whose name or description mention *query*, judged for *hw*.
+    """The library families that fit *query* by name, then by description, judged for *hw*.
 
     `about` (bytes), `fits` and `fit_notes` have an answer for every size, under "" for a family
     without named ones, and `best` is the largest model that runs well.
     """
-    q = (query or "").strip().lower()
     out = []
-    for entry in OLLAMA_LIBRARY:
-        if q not in entry["name"].lower() and q not in entry["desc"].lower():
-            continue
-        if not q and "embedding" in entry["caps"]:
-            continue
+    for entry in _library_matches(query):
         verdicts = {
             s: library_verdict(entry, s, hw or hardware.Hardware(), context) for s in entry["sizes"]
         }

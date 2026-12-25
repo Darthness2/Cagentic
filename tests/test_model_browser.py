@@ -895,6 +895,69 @@ def test_library_search_matches_name_and_description():
     )
 
 
+@pytest.mark.parametrize(
+    "typed, first",
+    [
+        # As people remember a name. Each of these found nothing, or only a description.
+        ("gpt oss", "gpt-oss"),
+        ("GPT-OSS 20B", "gpt-oss"),
+        ("deepseek r1", "deepseek-r1"),
+        ("Deep Seek R1", "deepseek-r1"),
+        ("r1", "deepseek-r1"),
+        ("mistral nemo", "mistral-nemo"),
+        ("phi 4", "phi4"),
+        ("phi-4", "phi4"),
+        ("llama 3.1", "llama3.1"),
+        ("llama 3.1 8b", "llama3.1"),
+        ("Llama-3.1-8B-Instruct", "llama3.1"),
+        ("qwen 2.5 coder", "qwen2.5-coder"),
+        ("glm 4.7", "glm-4.7-flash"),
+        ("qwen 3 vl 8b", "qwen3-vl"),
+        ("chat gpt", "gpt-oss"),
+        # The name that was typed, before longer ones that begin with it.
+        ("qwen 3", "qwen3"),
+        ("qwen3", "qwen3"),
+        ("qwen 4", "qwen4"),
+        ("Gemma 4", "gemma4"),
+        ("mistral", "mistral"),
+        # With a size, first the families that come in it.
+        ("llama 3b", "llama3.2"),
+        ("qwen 9b", "qwen3.5"),
+        ("671b", "deepseek-r1"),
+        # What people paste.
+        ("ollama run qwen3:8b", "qwen3"),
+        ("https://ollama.com/library/qwen3", "qwen3"),
+        ("https://ollama.com/library/llama3.1:8b-instruct-q4_K_M", "llama3.1"),
+        ("https://ollama.com/search?q=gpt%20oss", "gpt-oss"),
+        ("https://huggingface.co/unsloth/gemma-4-12B-it-GGUF", "gemma4"),
+        # A slip of the finger, or a version that isn't there.
+        ("lama 3.2", "llama3.2"),
+        ("deepsek r1", "deepseek-r1"),
+        ("qwem3", "qwen3"),
+        ("gemma 2", "gemma4"),
+    ],
+)
+def test_the_library_is_searched_the_way_people_remember_a_name(typed, first):
+    assert [m["name"] for m in model_hub.search_library(typed)][:1] == [first]
+
+
+def test_a_library_search_puts_names_before_descriptions():
+    def names(typed):
+        return [m["name"] for m in model_hub.search_library(typed)]
+
+    # "Mistral" is in the description of four more, and the first three were not called that.
+    found = names("mistral")
+    assert found[:3] == ["mistral", "mistral-5-nano", "mistral-nemo"]
+    assert {"ministral-3", "devstral-small-2"} <= set(found[3:])
+    assert names("google")[0] == "gemma4"
+    assert "llama3.2" in names("meta")
+    # One word, however it ends.
+    assert set(names("code")) == set(names("coding")) == set(names("coder"))
+    assert names("coder")[:2] == ["qwen3-coder", "qwen2.5-coder"]
+    assert "qwen3-vl" in names("qwen vision")
+    assert names("a model nobody ever made") == names("пример") == []
+
+
 def test_the_library_says_how_big_every_download_is():
     # Nobody could tell what "qwen3:32b · Download" would cost them: the size was nowhere.
     families = {m["name"]: m for m in model_hub.search_library("")}
