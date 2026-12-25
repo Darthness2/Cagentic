@@ -1287,6 +1287,8 @@ def test_enter_takes_the_model_that_was_meant(ollama, answers) -> None:
     asked = answers("llama32-3b", "")
     assert model_choice.choose({}, current="qwen3:8b").spec == "llama3.2:3b"
     assert [default for _, default in asked] == ["1", "2"]
+    asked = answers("")  # the same after `cagentic -m`
+    assert model_choice.prepare({}, named="llama32-3b", ask=True)[0] == "llama3.2:3b"
 
 
 @pytest.mark.parametrize(

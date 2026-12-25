@@ -624,11 +624,13 @@ def choose(
     among: list[Model] | None = None,
     trouble: Unusable | None = None,
     first: bool = False,
+    near: str = "",
 ) -> Model:
     """Ask which model to use until the answer is one that can be talked to.
 
-    *current* is the one marked in the list and taken on Enter, *among* the few to list when the
-    name already given fits those, and *trouble* why Ollama has none to add. On a *first* start
+    *current* is the one marked in the list and taken on Enter, *near* the one that a slip most
+    likely meant, which Enter takes first. *among* are the few to list when the name already given
+    fits those, and *trouble* is why Ollama has none to add. On a *first* start
     with just one model there is nothing to ask. Raises `Unusable` when there is nothing to choose
     from; Ctrl+C and Ctrl+D go through to the caller.
     """
@@ -662,7 +664,8 @@ def choose(
     print()
     default = ""
     if usable:
-        start = next((s for s in shown if current and same(s, current)), "")
+        start = near if near in shown else ""
+        start = start or next((s for s in shown if current and same(s, current)), "")
         start = start or desktop.pick_installed_model([m.row for m in usable if m.row]) or shown[0]
         default = str(shown.index(start) + 1)
         ui.meta("or type another model's name, like qwen3:8b, to download it")
@@ -737,7 +740,7 @@ def prepare(
         except Unusable as exc:
             if ask or not saved:
                 ui.warn(f"This project is set to {project}. {exc}")
-    among, trouble = None, None
+    among, trouble, near = None, None, ""
     if named or saved:
         try:
             return resolve(named or saved, cfg, exact=not named).spec, False
@@ -750,11 +753,11 @@ def prepare(
                 trouble = exc  # said beside what there is to choose from without that engine
             else:
                 ui.warn(str(exc))
-            among = exc.choices
+            among, near = exc.choices, exc.near
     elif not ask:
         raise Unusable(
             "No model is chosen yet.",
             outside="choose one with: cagentic --setup, or name one with -m",
         )
     first = not (named or saved)
-    return choose(cfg, among=among, trouble=trouble, first=first).spec, not named
+    return choose(cfg, among=among, trouble=trouble, first=first, near=near).spec, not named
