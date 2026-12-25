@@ -935,7 +935,7 @@ function buildPanelInner(p){
       inner='<div class="vp-map"><div class="mgrid"></div><div class="crosshair"></div>'+
         '<div class="mlabel">'+esc(p.label||((p.lat??'?')+', '+(p.lon??'?')))+'</div></div>';
       break;
-    case 'bar':{ const vals=(p.values||[]).map(asNumber); const labs=p.labels||vals.map((_,i)=>String(i+1));
+    case 'bar':{ const vals=(p.values||[]).map(v=>asNumber(v)); const labs=p.labels||vals.map((_,i)=>String(i+1));
       const maxV=Math.max(...vals,1); const col=safeColor(p.color,'var(--accent)');
       const W2=320,H2=160,padL=36,padR=10,padT=14,padB=22;
       const plotW=W2-padL-padR, plotH=H2-padT-padB;
@@ -961,7 +961,7 @@ function buildPanelInner(p){
       });
       inner=`<svg viewBox="0 0 ${W2} ${H2}" style="width:100%;height:auto">${bars}</svg>`; break; }
     case 'line':{ const ds=(p.datasets||[{values:p.values||[],label:'',color:'var(--accent)'}]);
-      const labs=p.labels||[];  const maxAll=Math.max(...ds.flatMap(d=>d.values||[]).map(asNumber),1);
+      const labs=p.labels||[];  const maxAll=Math.max(...ds.flatMap(d=>d.values||[]).map(v=>asNumber(v)),1);
       const W2=320,H2=160,padL=36,padR=10,padT=14,padB=22;
       const plotW=W2-padL-padR, plotH=H2-padT-padB;
       let lines=''; const colors=['var(--accent)','var(--ok)','var(--warn)','#86b6de','var(--hot)'];
@@ -971,7 +971,7 @@ function buildPanelInner(p){
         lines+=`<line x1="${padL}" y1="${gy}" x2="${W2-padR}" y2="${gy}" stroke="var(--border)" stroke-width="1"/>`;
         lines+=`<text x="${padL-4}" y="${gy+3}" text-anchor="end" font-size="8" fill="var(--text-dim)">${gv%1===0?gv:gv.toFixed(1)}</text>`;
       }
-      ds.forEach((d,di)=>{ const vals=(d.values||[]).map(asNumber); const col=safeColor(d.color,colors[di%colors.length]);
+      ds.forEach((d,di)=>{ const vals=(d.values||[]).map(v=>asNumber(v)); const col=safeColor(d.color,colors[di%colors.length]);
         if(!vals.length) return;
         const pts=vals.map((v,i)=>{const x=padL+i*plotW/Math.max(vals.length-1,1); const y=padT+plotH*(1-v/maxAll); return `${x},${y}`;});
         // area fill
@@ -988,7 +988,7 @@ function buildPanelInner(p){
       labs.forEach((l,i)=>{ const x=padL+i*plotW/Math.max(labs.length-1,1);
         lines+=`<text x="${x}" y="${H2-4}" text-anchor="middle" font-size="9" fill="var(--text-2)">${esc(l)}</text>`; });
       inner=`<svg viewBox="0 0 ${W2} ${H2}" style="width:100%;height:auto">${lines}</svg>`; break; }
-    case 'pie':{ const vals=(p.values||[]).map(asNumber); const labs=p.labels||vals.map((_,i)=>String(i+1));
+    case 'pie':{ const vals=(p.values||[]).map(v=>asNumber(v)); const labs=p.labels||vals.map((_,i)=>String(i+1));
       const total=vals.reduce((a,b)=>a+b,0)||1;
       const colors=['var(--accent)','var(--ok)','var(--warn)','#86b6de','var(--hot)','var(--text-2)','#7fa5d8','#bc8cab'];
       const cx=100,cy=80,r=62,ri=32; let angle=-Math.PI/2; let slices=''; let legend='';

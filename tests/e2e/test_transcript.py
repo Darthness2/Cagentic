@@ -394,6 +394,20 @@ def test_a_panel_shows_what_the_model_put_in_it(page) -> None:
         reloaded(page)
 
 
+def test_a_chart_never_makes_up_a_number(page) -> None:
+    # "n/a" in the second place was drawn as 1, its place in the list.
+    values = [5, "n/a", 7]
+    for panel in (
+        {"panel": "bar", "values": values},
+        {"panel": "pie", "values": values},
+        {"panel": "line", "datasets": [{"values": values}]},
+    ):
+        page.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", panel)
+    assert page.locator(".hud-window").count() == 0
+    written = page.eval_on_selector_all(".j-thread pre", "all => all.map(e => e.innerText)")
+    assert len(written) == 3 and all('"n/a"' in text for text in written)
+
+
 HOSTILE = [
     {
         "panel": "stats",
