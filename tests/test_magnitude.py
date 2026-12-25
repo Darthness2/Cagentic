@@ -509,6 +509,10 @@ def test_a_drafter_from_another_repository_goes_too(cli):
     os.utime(old, (1, 1))
     magnitude.engine.note(MODEL)
     new = _blob("bb.incomplete", model=elsewhere)
+    # The disk's clock lags behind Python's: on Windows this file could look 15 ms older than the
+    # download that brought it, and was kept.
+    noted = magnitude.engine.unfinished()[MODEL]
+    os.utime(new, (noted - 0.015, noted - 0.015))
     cli.models = [record(OFFLINE)]
     assert magnitude.engine.discard(MODEL)
     assert old.exists() and not new.exists()
