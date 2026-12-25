@@ -4258,11 +4258,11 @@ class Gateway:
             return ""
         name, key = model_display_name(spec)[0], self._model_id(spec)
         found = _on_this_computer(self.config, patience=self.GLANCE)
-        listed = {self._model_id(m["name"]): m for m in self._listed_models(found)}
+        listed = {self._model_id(m["name"]): m for m in (*found.ollama, *found.magnitude)}
         if key in listed:
-            if not listed[key]["can_chat"]:
+            if not can_chat(listed[key]):
                 return f"{name} is made for searching texts, so it can't chat."
-            return re.sub(r"^It\b", name, listed[key]["unsupported"])
+            return re.sub(r"^It\b", name, str(listed[key].get("unsupported") or ""))
         if not self._is_gone(spec, set(), ollama_answered=not found.problem):
             return ""
         arriving = [row["model"] for row in self.list_pulls() if row["state"] == "running"]
