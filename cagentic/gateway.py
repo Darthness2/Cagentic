@@ -778,11 +778,15 @@ class Gateway:
         self.error: str | None = None
         configured_model = str(config.get("model") or "").strip()
         _, configured_name = _parse_model(configured_model)
+        # The model that answers next in the open chat. What new chats begin with is another
+        # thing: the person's own last choice, which is `default_model`.
         self._model_spec = (
             agent.state.active_model_spec
             or (configured_model if configured_name and configured_name == agent.model else None)
             or agent.model
         )
+        if self._model_spec and not configured_model:
+            _config.set_for_this_run(config, "model", self._model_spec)
         _warm_model_cache(config)
 
         # Per-process secret required on every /api/* request. Bound to
@@ -1583,8 +1587,9 @@ class Gateway:
     def _chat_mark(self) -> tuple[list[str], str]:
         """What was said in the open chat, and everything else that is stored with it."""
         messages = self._stored_messages(self.engine)
-        setup = [self.session.get(k) for k in ("title", "project_id", "project", "chat_config")]
-        rest = json.dumps([self._model_spec, *setup, messages], default=str)
+        stored = ("model", "title", "project_id", "project", "chat_config")
+        setup = [self.session.get(k) for k in stored]
+        rest = json.dumps([*setup, messages], default=str)
         return sessions.said(messages), rest
 
     def _save_current(self, *, allow_empty: bool = False) -> None:
@@ -1604,7 +1609,6 @@ class Gateway:
             mark = self._chat_mark()
             if mark == self._saved_mark or (self._in_turn and sessions.newer(self.session)):
                 return
-            self.session["model"] = self._model_spec
             self.session["messages"] = messages
             sessions.save(self.session, touch=mark[0] != self._saved_mark[0])
             if self.session["messages"] is not messages:
@@ -2164,14 +2168,17 @@ class Gateway:
         self._save_current()
         if project is not None:
             project = self.validate_project(project)
+        model = self._model_for_chat(self.default_model)
         with self._chat_lock:
-            self.session = sessions.make(self._model_spec, project=project)
+            self.session = sessions.make(model, project=project)
             self.engine.project_system_prompt = ""
             self.engine.project_context = ""
             self.engine.reset()
             self.engine.session_id = self.session["id"]
             self._activate_session_project()
             self._saved_mark = self._chat_mark()
+        if model != self._model_spec:
+            self._activate_model(model)
         if project is not None:
             sessions.save(self.session)
         return self.current_chat()
@@ -2627,10 +2634,9 @@ class Gateway:
         for _provider, mlist in all_provider_models.items():
             models.extend(mlist)
         # Current model shown with provider prefix if cloud.
-        current = self._model_spec
+        current, default = self._model_spec, self.default_model
         models = list(dict.fromkeys(models))
-        if current and current not in models:
-            models.insert(0, current)
+        models = [m for m in dict.fromkeys((current, default)) if m and m not in models] + models
         raw_gw_cfg = self.config.get("gateway")
         gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}
         raw_proactive_cfg = self.config.get("proactive")
@@ -2643,7 +2649,8 @@ class Gateway:
         if not 1 <= gateway_port <= 65535:
             gateway_port = 8700
         return {
-            "model": current,
+            "model": current,  # answers in the open chat
+            "default_model": default,  # what new chats begin with
             "models": models,
             "temperature": self.engine.temperature,
             "tuning": tuning.values(self.config),
@@ -3309,8 +3316,17 @@ class Gateway:
 
     @property
     def model(self) -> str:
-        """The chosen model's spec, "" while there is none."""
+        """The model that answers next in the open chat, "" while there is none."""
         return self._model_spec
+
+    @property
+    def default_model(self) -> str:
+        """The model a new chat begins with: the one the person last chose for themselves.
+
+        An opened chat brings its own model along. Until Dec 2026 that one was then used for
+        every new chat as well.
+        """
+        return str(self.config.get("model") or "").strip()
 
     def choose_first_model(self, spec: str) -> bool:
         """Choose *spec* if there is no model yet. Whoever asked for one meanwhile was first."""
@@ -3564,6 +3580,10 @@ class Gateway:
             switched = self.set_model(str(data["model"]))
             if switched.get("error"):
                 return {**self.get_settings(), "error": switched["error"]}
+        if data.get("default_model"):
+            refused = self._set_default_model(str(data["default_model"]))
+            if refused:
+                return {**self.get_settings(), "error": refused}
         if "temperature" in data:
             try:
                 raw_temperature = data["temperature"]
@@ -4138,7 +4158,7 @@ class Gateway:
             self._turn_lock.release()
 
     def set_model(self, model: str) -> dict:
-        """Switch the active model instantly (used by the header dropdown).
+        """Choose the model of the open chat, and with it of the new chats from now on.
 
         Accepts plain model names (Ollama) or 'provider:model' strings
         (e.g. 'openai:gpt-4o', 'anthropic:claude-opus-4-8').
@@ -4146,10 +4166,11 @@ class Gateway:
         model = (model or "").strip()
         if not model:
             return {"model": self._model_spec}
-        error = self._activate_model(model)
-        if error:
-            return {"error": error, "model": self._model_spec}
-        self.config["model"] = self._model_spec
+        with self._model_lock:  # so that chat, default and client are of one choice
+            error = self._activate_model(model)
+            if error:
+                return {"error": error, "model": self._model_spec}
+            self.session["model"] = self.config["model"] = self._model_spec
         save_error = self._persist_command_config()
         if save_error:
             return {"error": save_error, "model": self._model_spec}
@@ -4158,8 +4179,17 @@ class Gateway:
             return {"model": self._model_spec, "after_reply": True}
         return {"model": self._model_spec}
 
+    def _set_default_model(self, model: str) -> str | None:
+        """Choose the model of new chats alone (Settings). The open chat keeps the one it has,
+        unless nothing was said in it yet: then it is a new one. Returns what is wrong, if anything.
+        """
+        if not self._stored_messages(self.engine):
+            return self.set_model(model).get("error")
+        self.config["model"] = model.strip()
+        return None
+
     def _activate_model(self, model_spec: str) -> str | None:
-        """Choose a model, which answers from the next message on."""
+        """Have the open chat answered by this model, from the next message on."""
         model_spec = str(model_spec or "").strip()
         provider, model_name = _parse_model(model_spec)
         if not model_name:
@@ -4241,6 +4271,8 @@ class Gateway:
             self._active_emit = emit
             self._in_turn = True
             self._use_chosen_model()
+            if self._model_spec:
+                self.session["model"] = self._model_spec  # the chat goes on with this one
         self._thread_context.emit = emit
 
     def _end_reply(self) -> None:

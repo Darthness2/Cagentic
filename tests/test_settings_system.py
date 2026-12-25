@@ -44,6 +44,9 @@ PANES = (
 )
 
 
+_MODELS = [{"name": "first:1b", "size": 1}, {"name": "second:1b", "size": 1}]
+
+
 @pytest.fixture
 def gw(tmp_path, monkeypatch) -> Gateway:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -133,6 +136,29 @@ def test_the_model_in_the_settings_is_switched_like_in_the_menu(gw, monkeypatch)
 
     assert asked == ["other", "gone"]
     assert refused["error"] == "That model is gone." and refused["model"] == "test"
+
+
+def test_the_default_model_is_for_new_chats_only(gw, monkeypatch) -> None:
+    # Dec 2026: "Default model: used for new chats" showed the model of the open chat, and
+    # changing it there switched that chat in the middle.
+    _config.save(gw.config)
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: _MODELS)
+    gw.set_model("first:1b")
+    chat = sessions.make("first:1b")
+    chat["messages"] = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+    sessions.save(chat)
+    gw.load_chat(chat["id"])
+
+    after = gw.update_settings({"default_model": "second:1b"})
+
+    assert "error" not in after
+    assert (after["model"], after["default_model"]) == ("first:1b", "second:1b")
+    assert _config.load()["model"] == "second:1b"
+    assert gw.engine.model == "first:1b"
+    # A chat nothing was said in yet is a new one.
+    assert gw.new_chat()["model"] == "second:1b"
+    after = gw.update_settings({"default_model": "first:1b"})
+    assert (after["model"], after["default_model"]) == ("first:1b", "first:1b")
 
 
 def test_a_setting_that_could_not_be_saved_says_so(gw, monkeypatch) -> None:

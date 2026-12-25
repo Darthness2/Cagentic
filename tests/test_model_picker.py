@@ -15,8 +15,9 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import config as _config
 from cagentic import gateway as gateway_module
-from cagentic import providers
+from cagentic import providers, sessions
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
@@ -320,6 +321,61 @@ def test_two_windows_choosing_at_once_leave_one_whole_choice(tmp_path, monkeypat
         f"{gw.engine.client.provider}:{gw.engine.model}",
         f"{gw.agent.client.provider}:{gw.agent.model}",
     } == {"anthropic:claude-sonnet-4-5"}
+
+
+# -- the model of new chats, and the model of the open one ------------------------------------
+
+_HUB = "hf.co/bartowski/Qwen2.5-7B-Instruct-GGUF:Q5_K_M"
+
+
+def _saved_chat(model: str, said: str = "hi") -> str:
+    chat = sessions.make(model)
+    chat["messages"] = [
+        {"role": "user", "content": said},
+        {"role": "assistant", "content": "Hello."},
+    ]
+    sessions.save(chat)
+    return str(chat["id"])
+
+
+def test_a_new_chat_has_the_model_the_person_chose_last(tmp_path, monkeypatch) -> None:
+    # Dec 2026: opening an old chat of another model gave every new chat that model, and the
+    # settings called it the default.
+    gw = _gateway(tmp_path, monkeypatch)
+    gw.set_model("qwen3:8b")
+    old = _saved_chat(_HUB)
+
+    assert gw.load_chat(old)["model"] == _HUB  # an opened chat goes on with its own
+    settings = gw.get_settings()
+    assert (settings["model"], settings["default_model"]) == (_HUB, "qwen3:8b")
+    assert gw.new_chat()["model"] == "qwen3:8b"
+    assert gw.engine.model == gw.engine.state.active_model_spec == "qwen3:8b"
+
+    # Choosing one in an open chat is a choice like any other.
+    gw.load_chat(old)
+    gw.set_model("qwen3:8b")
+    gw.set_model(_HUB)
+    assert gw.new_chat()["model"] == gw.get_settings()["default_model"] == _HUB
+    assert _config.load()["model"] == _HUB  # and after a restart
+
+
+def test_looking_at_an_old_chat_leaves_its_model_alone(tmp_path, monkeypatch) -> None:
+    # The chat's model was written with whatever was selected when the chat was stored.
+    gw = _gateway(tmp_path, monkeypatch)
+    first, second = _saved_chat(_HUB), _saved_chat("qwen3:8b")
+    gw.load_chat(first)
+    gw.list_chats()
+    gw.load_chat(second)
+    gw.new_chat()
+    assert sessions.load(first)["model"] == _HUB
+    assert sessions.load(second)["model"] == "qwen3:8b"
+    # A choice made in it is kept, without a message and without a new date.
+    before = sessions.load(first)["updated_at"]
+    gw.load_chat(first)
+    gw.set_model("qwen3:8b")
+    gw.new_chat()
+    assert sessions.load(first)["model"] == "qwen3:8b"
+    assert sessions.load(first)["updated_at"] == before
 
 
 @pytest.mark.parametrize(
