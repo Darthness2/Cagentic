@@ -32,3 +32,5 @@ def _no_real_engine(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket.socket, "connect", refused)
     # Asking first who listens is for Windows, and would go past a test's own `requests.post`.
     monkeypatch.setattr("cagentic.ollama_client._REFUSES_SLOWLY", False)
+    # A learning pass begins minutes after a reply, which would be in the middle of another test.
+    monkeypatch.setattr("cagentic.learn.QUIET_SECONDS", 3600.0)

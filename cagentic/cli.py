@@ -1270,6 +1270,8 @@ def repl(
                         ui.info(f"learning from chats is {state_word}  (/memory learn on|off)")
                         continue
                     config.set_value(cfg, "memory.learn", mem_rest.lower() == "on")
+                    if not _learn.enabled(cfg):
+                        _learn.passes.drop()
                     if not _persist_config("memory.learn"):
                         continue
                     ui.info(f"learning from chats {mem_rest.lower()}")

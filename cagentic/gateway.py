@@ -1569,16 +1569,8 @@ class Gateway:
         `_save_current` skips a chat with no messages, so emptying the engine is what makes
         those flushes no-ops.
         """
-        self.engine.learner.drop(self.engine.messages)  # nor remember what it said
         self.engine.reset()
         self.session["messages"] = []
-
-    def _drop_learning(self) -> None:
-        """What was just deleted must not come back as something Cagentic "noticed"."""
-        engines = [self.engine, self.agent.engine]
-        engines += [actor["engine"] for actor in self._actors.values()]
-        for engine in engines:
-            engine.learner.drop(engine.messages)
 
     def _interrupt_turn(self, timeout: float = 15.0) -> bool:
         """Abort any in-flight turn and wait for it to finish saving into the
@@ -3363,6 +3355,8 @@ class Gateway:
             enabled = incoming_bool("memory_learn")
             if enabled is not None:
                 _config.set_value(cfg, "memory.learn", enabled)
+                if not enabled:
+                    _learn.passes.drop()  # nor from what was said until now, once it is on again
         if "tool_groups" in data:
             error = self._update_tool_groups(data["tool_groups"])
             if error:
@@ -3506,9 +3500,6 @@ class Gateway:
         from . import memory as _memory
 
         if data.get("all") is True:
-            # First, or a pass that is waiting for the model writes some of them back.
-            with self._actors_lock:
-                self._drop_learning()
             count = _memory.forget_all()
             self._refresh_shared_prompts()
             return {"ok": True, "forgotten": count, **self.memory_overview()}
@@ -3578,6 +3569,8 @@ class Gateway:
                 groups.discard(name)
         state.update(tool_groups=groups)
         _config.set_value(self.config, "tool_groups", sorted(groups))
+        if changes.get("memory") is False:
+            _learn.passes.drop()
         if "widgets" in changes:
             _config.set_value(self.config, "gateway.panels", changes["widgets"])
         self._refresh_shared_prompts()
@@ -3610,8 +3603,8 @@ class Gateway:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": "a chat is busy in another request"}
-                self._drop_learning()
                 self._actors.clear()
+            _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
             # Detach the chat on screen first, or the save that precedes opening a
             # new one would write it straight back (the same trap delete_chat avoids).
             self._detach_current_session()
@@ -3782,8 +3775,8 @@ class Gateway:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": "a chat is busy in another request"}
-                self._drop_learning()
                 self._actors.clear()
+            _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
             self._detach_current_session()
             with self._context_lock:
                 self._pending_context.clear()

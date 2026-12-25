@@ -186,13 +186,14 @@ def words(text: str) -> list[str]:
     return out
 
 
-def _words(text: str) -> set[str]:
+def content_words(text: str) -> set[str]:
+    """The words that say what a sentence is about."""
     return {w for w in words(text) if w not in _STOPWORDS}
 
 
 def similarity(a: str, b: str) -> float:
     """Jaccard overlap of the meaningful words in two sentences, 0..1."""
-    wa, wb = _words(a), _words(b)
+    wa, wb = content_words(a), content_words(b)
     if not wa or not wb:
         return 0.0
     return len(wa & wb) / len(wa | wb)
@@ -203,8 +204,8 @@ def covers(a: str, b: str) -> bool:
 
     Only about the same one: "Mete's colleague likes tea" has every word of "Mete likes tea".
     """
-    wb = _words(b)
-    return bool(wb) and wb <= _words(a) and _subject(a) == _subject(b)
+    wb = content_words(b)
+    return bool(wb) and wb <= content_words(a) and _subject(a) == _subject(b)
 
 
 def _subject(text: str) -> str:
@@ -316,7 +317,7 @@ def remember(
         if existing.text.casefold() == cleaned.casefold():
             return existing, "unchanged"
         said_all = covers(existing.text, cleaned)
-        if said_all and not (_words(existing.text) - _words(cleaned)) & _NEGATIONS:
+        if said_all and not (content_words(existing.text) - content_words(cleaned)) & _NEGATIONS:
             # Saying it again with less in it must not take away the rest: "uses Windows" came
             # after "uses Windows 11 at home" and replaced it. ("Eats meat" after "no longer
             # eats meat" says the opposite, not less.)
@@ -365,16 +366,26 @@ def update(
     return m
 
 
+def unlearn() -> None:
+    """Learn nothing more from what was said until now. The words a forgotten memory came from
+    may still be waiting to be read, and would bring it back a few minutes later."""
+    from . import learn
+
+    learn.passes.drop()
+
+
 def forget(memory_id: str) -> Memory | None:
     """Delete one memory. Returns what was deleted, or None."""
     m = get(memory_id)
     if m is None:
         return None
+    unlearn()
     storage.delete(NAMESPACE, m.id)
     return m
 
 
 def forget_all() -> int:
+    unlearn()
     count = 0
     for m in _all():
         if storage.delete(NAMESPACE, m.id):
@@ -384,12 +395,12 @@ def forget_all() -> int:
 
 def search(query: str, workspace: object | None = None, *, limit: int = 20) -> list[Memory]:
     """Memories mentioning any of the query's words, best match first."""
-    words = _words(query)
+    words = content_words(query)
     if not words:
         return []
     scored = []
     for m in list_memories(workspace):
-        hits = len(words & _words(m.text))
+        hits = len(words & content_words(m.text))
         if hits or (query or "").casefold() in m.text.casefold():
             scored.append((hits, m.updated_at, m))
     scored.sort(key=lambda t: (t[0], t[1]), reverse=True)

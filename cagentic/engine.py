@@ -20,11 +20,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, Literal
 
-from . import hang_up, hooks, permissions, reasoning, text_files, tuning, ui
+from . import hang_up, hooks, learn, permissions, reasoning, text_files, tuning, ui
 from .background import BackgroundExecutor
 from .config import set_model_capability
-from .learn import Learner
-from .learn import enabled as learn_enabled
 from .ollama_client import (
     OllamaClient,
     OllamaError,
@@ -1660,7 +1658,7 @@ class QueryEngine:
         # Background learning (learn.py). Sub-agents and routines switch it off:
         # what a helper read on the user's behalf is not something the user said.
         self.learning: bool = True
-        self.learner = Learner()
+        self.learner = learn.Learner()
         # What each model taught us about its window; see `context_window` and `_learn_size`.
         # Before the first prompt, which is written for the window.
         self._own_window: dict[str, tuple[int, float]] = {}
@@ -1921,7 +1919,6 @@ class QueryEngine:
         start of the request without a word: the instructions, and the question itself.
         """
         before = summarised_turn(self.messages)
-        learned = self.messages[self.learner.mark - 1 : self.learner.mark]
         budget, limit = self._chat_budget()
         if new_turn:
             self._said_in_part = False
@@ -1935,12 +1932,6 @@ class QueryEngine:
                 self._summarize_with_model if tuning.read(self.config, "llm_summarize") else None
             ),
         )
-        # The learner remembers how far it got by position, and a summary may have come or gone
-        # in front of that.
-        for i, message in enumerate(self.messages):
-            if learned and message is learned[0]:
-                self.learner.mark = i + 1
-                break
         after = summarised_turn(self.messages)
         if report.summary_added:
             # Nearly everything is read anew now anyway, and a memory saved from what was just
@@ -2048,41 +2039,46 @@ class QueryEngine:
             prompt += "\n\n" + self.system_suffix
         return prompt
 
-    def _learning_allowed(self) -> bool:
+    def learning_allowed(self) -> bool:
         state = self.state
         if not self.learning or state.dry_run or getattr(state, "tool_allowlist", None) is not None:
             return False
-        return "memory" in active_groups(state.tool_groups) and learn_enabled(self.config)
+        return "memory" in active_groups(state.tool_groups) and learn.enabled(self.config)
 
-    def maybe_learn(self, *, ending: bool = False) -> bool:
-        """Start a background learning pass if one is due. Returns whether it started.
+    def maybe_learn(self, *, ending: bool = False) -> None:
+        """Have the chats with something new in them learned from, once nobody needs the model.
 
-        `ending` is the conversation closing (new chat, another chat loaded),
-        which is worth a pass after fewer turns: there will be no later one.
+        `ending` is the conversation closing for this model (another one was chosen): what comes
+        next is learned from by itself, by the model it was said to.
         """
+        if ending:
+            self.learner.restart()
         try:
-            if not self._learning_allowed():
-                return False
-            if self.learner.busy() or not self.learner.due(ending=ending):
-                return False
-            chunk = self.learner.take(self.messages)
-            return self.learner.run_async(
-                self.client,
-                self.model,
-                chunk,
-                user_name=self.state.user_name or "the user",
-                workspace=self.state.workspace,
-            )
+            if self.learning_allowed():
+                learn.passes.soon(self, self._spec)
         except Exception:
-            _log.debug("could not start a learning pass", exc_info=True)
-            return False
+            _log.debug("could not ask for a learning pass", exc_info=True)
+
+    def _note_for_learning(self, turn: list[dict]) -> None:
+        """Put what was said in this turn on the list of what is still to be learned from."""
+        if any(c["function"]["name"] == "memory" for m in turn for c in _calls_of(m)):
+            # The model has seen to it already. "Forget that I live in Berlin" says where they
+            # live, and would be learned from a few minutes later.
+            return
+        said = next((m["_id"] for m in turn if m.get("_id")), "")
+        tool_calls = sum(1 for m in turn if m.get("role") == "tool")
+        try:
+            # Without a saved chat (a one-shot `-p`) there is nothing to read later.
+            if said and self.session_id and self.learning_allowed():
+                self.learner.note_turn(self.session_id, said, self._spec, tool_calls)
+        except Exception:
+            _log.debug("could not note a turn for learning", exc_info=True)
 
     def reset(self) -> None:
-        self.maybe_learn(ending=True)
         self._sections.clear()
         self.messages = [{"role": "system", "content": self._system_content()}]
         self._warned_window = 0
-        self.learner.restart(self.messages)
+        self.learner.restart()
         self._usage = dict(_NO_USAGE)
 
     def _record_transcript(self, role: str, content: Any, **extra: Any) -> None:
@@ -2099,12 +2095,9 @@ class QueryEngine:
             or BOUNDARY_MARKER in first_content
         ):
             messages = [{"role": "system", "content": self._system_content()}] + list(messages)
-        self.maybe_learn(ending=True)
         self.messages = [_tidy_calls(_separate_reasoning(m)) for m in messages]
         self._warned_window = 0
-        # What was already said in a loaded chat was learned from (or not) when
-        # it happened; only what comes next is new.
-        self.learner.restart(self.messages)
+        self.learner.restart()
 
     def refresh_system_prompt(self) -> None:
         prompt = self._system_content()
@@ -2142,6 +2135,7 @@ class QueryEngine:
         )
         ending: dict | None = STOPPED
         self._turn_open = False
+        learn.passes.reply_begins()
         try:
             for event in turn:
                 if event.kind == "done":
@@ -2164,8 +2158,8 @@ class QueryEngine:
                 self._settle(ending)
             _poke_browser(self.state, activity="idle")
             hooks.emit("Stop", self._hook_payload(event="Stop"), self.config)
-            tool_calls = sum(1 for m in self.messages[start:] if m.get("role") == "tool")
-            self.learner.note_turn(tool_calls)
+            learn.passes.reply_ended()
+            self._note_for_learning(self.messages[start:])
             self.maybe_learn()
 
     def _settle(self, ending: dict) -> None:

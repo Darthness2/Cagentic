@@ -3754,6 +3754,7 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
             )
             return f"OK: updated memory [{m.id}]: {m.text}"
         if op == "forget":
+            _mem.unlearn()  # even if it isn't saved yet
             target = str(args.get("id") or "").strip()
             if not target and args.get("text"):
                 # "forget that I live in Berlin" → the closest memory, if it is close.
