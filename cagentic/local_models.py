@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import hardware, magnitude, model_hub, ollama_support, pull_progress, pull_records
-from .magnitude_client import NOT_RUNNING, PREFIX, MagnitudeClient
+from .magnitude_client import PREFIX, MagnitudeClient
 from .model_memory import ERROR_TTL, blank_row, seconds_left
 from .ollama_client import OllamaClient, OllamaError, OllamaUnreachableError, model_key
 
@@ -400,7 +400,7 @@ class Downloads(model_hub.PullManager):
         elif not magnitude.alive(magnitude.base_url()):
             self._busy(run, "Starting Magnitude…")
             if not engine.ensure():
-                raise magnitude.MagnitudeError("Magnitude, which runs this model, didn't start.")
+                raise magnitude.MagnitudeError(engine.trouble)
 
     def _settles(self, spec: str, cancel: threading.Event) -> str | None:
         """Wait until Magnitude is through with a new model; why it can't run, or None."""
@@ -549,17 +549,19 @@ class Memory:
 
     def _load(self, model: str, op: dict) -> None:
         engine, error, code = magnitude.engine, "", "other"
+        running = magnitude.alive(magnitude.base_url())
 
         def hold(reason: str) -> bool:
-            op["waits_for"] = reason
+            op["waits_for"] = reason or ("" if running else "engine")
             return op["state"] == "loading"
 
         try:
-            if self._make_room is not None:
+            if hold("") and self._make_room is not None:
                 self._make_room(hold)
-            if hold("" if magnitude.alive(magnitude.base_url()) else "engine"):
-                if not engine.ensure():
-                    raise OllamaUnreachableError(NOT_RUNNING)
+            if hold(""):
+                running = engine.ensure()
+                if not running:
+                    raise OllamaUnreachableError(engine.trouble)
                 if hold(""):
                     op["asked"] = True
                     engine.act("load", model)

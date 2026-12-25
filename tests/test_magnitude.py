@@ -805,6 +805,54 @@ def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):
     magnitude.engine.stop()
 
 
+def test_an_engine_that_comes_back_by_itself_is_waited_for(monkeypatch):
+    # Its service starts the engine again when that has crashed, within seconds. Cagentic ended the
+    # service at that moment, and everything began all over.
+    process, looks = _Process(), iter([False, False, False, True])
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+    monkeypatch.setattr(magnitude, "alive", lambda _url: next(looks))
+    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: pytest.fail("started"))
+    magnitude.engine._process = process
+    assert magnitude.engine.ensure() and not process.ended
+
+
+def test_a_message_waits_for_an_engine_that_is_coming_back(server):
+    answers = iter(
+        [_refusal("gateway_unavailable", "unavailable", 502), _stream(_delta("stop", content="Hi"))]
+    )
+    server.reply = lambda _body: next(answers)
+    waited = []
+    client = _client(server, ensure=lambda: not waited.append(1))
+    assert list(client.chat_stream_assembled(MODEL, ASK))[0] == ("delta", "Hi") and waited == [1]
+
+
+def test_another_program_at_its_port_is_not_magnitude(server, monkeypatch):
+    # Any program that answers "/health" counted as Magnitude, and nothing worked. Where one is in
+    # the way, trying again in a minute doesn't help either.
+    port = server.server_port
+    monkeypatch.setenv("MAGNITUDE_PORT", str(port))
+    assert not magnitude.alive(magnitude.base_url())
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: _Process(code=1))
+    client = _client(server, ensure=magnitude.engine.ensure)
+    client.base_url = "http://127.0.0.1:9"
+    with pytest.raises(OllamaUnreachableError, match=f"Another program is using .*{port}"):
+        client.chat(MODEL, ASK)
+
+
+def test_after_a_crash_the_models_are_looked_at_again(server, cli, monkeypatch):
+    # For a moment the list still said "loaded", so the next message waited without a word for a
+    # model that was being loaded.
+    monkeypatch.setattr(magnitude.Engine, "FRESH", 60.0)
+    cli.models = [record({"_tag": "Installed", "residencyState": {"_tag": "Ready"}})]
+    assert magnitude.engine.rows()[0]["state"] == "loaded"
+    cli.models = [record(INSTALLED)]
+    server.reply = _stream(json.loads(_refusal("worker_exited", "worker lost")[1]))
+    with pytest.raises(OllamaError):
+        list(_client(server).chat_stream_assembled(MODEL, ASK))
+    assert magnitude.engine.rows()[0]["state"] == "installed"
+
+
 def test_the_installer_is_pinned_and_never_asks_to_skip_the_script_policy(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     command = magnitude.install_command()

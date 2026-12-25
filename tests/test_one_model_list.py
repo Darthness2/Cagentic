@@ -52,6 +52,7 @@ class Engine:
         self.suggested: list[dict] = []
         self.refuse: Exception | None = None
         self.alive = True
+        self.trouble = "Magnitude, which runs this model, didn't start."
         self.installed = self.started = 0
         self.noted: set[str] = set()
         self.thrown_away: list[str] = []

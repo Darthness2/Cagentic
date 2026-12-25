@@ -69,7 +69,10 @@ _OPTIONS = {
 # What went wrong: the code that tells the page what to offer (`ollama_client.ERROR_CODES`), the
 # codes Magnitude puts in its errors for it, and what to say. Its own words are for programs
 # ("worker lost: the worker ended", with a page of its log behind it) or about its own app.
-_PASSES = "overloaded prices_pending model_busy model_not_ready memory_observation_unavailable"
+_PASSES = (
+    "overloaded prices_pending model_busy model_not_ready memory_observation_unavailable "
+    "gateway_unavailable"
+)
 _TROUBLE = (
     (
         "no_memory",
@@ -163,16 +166,30 @@ def note_model(model: str, context: Any, always_thinks: bool = False) -> None:
         _always_think.add(model)
 
 
+def _why_not() -> str:
+    from . import magnitude  # not at the top, because it imports this file
+
+    return magnitude.engine.trouble
+
+
+def _lost(text: str) -> OpenAIError:
+    """The exception for a request that broke off. Until the models are looked at again they are
+    said to be as they were, and a message then waited for a crashed one without a word."""
+    from . import magnitude  # not at the top, because it imports this file
+
+    magnitude.engine.changed()
+    # Asked again by itself, a model that crashed or was unloaded would be loaded once more, for
+    # minutes and without a word.
+    return OpenAIError(text, retry=False)
+
+
 def _failed(error: Any, model: str = "", status: int = 0) -> OpenAIError:
     """The exception for the `error` object that a request to *model* was answered with."""
     text, code = explain(error, model)
     _log.warning("Magnitude answered %s to a request for %s: %s", status, model, str(error)[:1000])
-    failure = OpenAIError(text or _refused(error, model) or _NO_WORDS.format(status or "?"))
+    failure = _lost(text or _refused(error, model) or _NO_WORDS.format(status or "?"))
     failure.code = code
-    # Asked again by itself, a model that crashed or was unloaded would be loaded once more, for
-    # minutes and without a word; and what is refused as it stands (4xx) is refused again.
-    passes = isinstance(error, dict) and error.get("code") in _PASSES.split()
-    failure.retry = passes or not (text or 400 <= status < 500)
+    failure.retry = isinstance(error, dict) and error.get("code") in _PASSES.split()
     return failure
 
 
@@ -276,7 +293,7 @@ class MagnitudeClient(OpenAIClient):
                 # A refused connection means nothing was generated, so sending it again is safe.
                 if attempt == 1 and self._ensure is not None and self._ensure():
                     continue
-                raise OllamaUnreachableError(NOT_RUNNING) from exc
+                raise OllamaUnreachableError(_why_not()) from exc
             except requests.RequestException as exc:
                 raise OpenAIError(f"Magnitude didn't answer: {exc}") from exc
             if r.ok:
@@ -284,6 +301,10 @@ class MagnitudeClient(OpenAIClient):
                 return r
             with r:
                 why = _reason(r, body["model"])
+            # Its engine has crashed and is being started again.
+            if attempt == 1 and r.status_code in (502, 503) and self._ensure is not None:
+                if self._ensure():
+                    continue
             if body.get("enable_thinking") is False and _CANT_STOP_THINKING.search(str(why)):
                 _always_think.add(body["model"])
                 body = {k: v for k, v in body.items() if k != "enable_thinking"}
@@ -405,7 +426,7 @@ class MagnitudeClient(OpenAIClient):
                         acc["function"]["arguments"] += fn.get("arguments") or ""
                     finished = finished or bool(choice.get("finish_reason"))
             except requests.RequestException as exc:
-                raise OpenAIError("Magnitude stopped in the middle of the reply.") from exc
+                raise _lost("Magnitude stopped in the middle of the reply. Try again.") from exc
         yield (
             "done",
             {

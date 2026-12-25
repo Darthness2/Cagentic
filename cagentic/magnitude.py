@@ -50,7 +50,7 @@ import requests
 
 from . import magnitude_files, storage
 from .fmt import fmt_bytes
-from .magnitude_client import explain, note_model
+from .magnitude_client import NOT_RUNNING, explain, note_model
 from .model_hub import DAMAGED, IN_THE_WAY, PERHAPS, STAYS, WAIT, PullProblem
 from .model_memory import Answer, Latest
 from .ollama_client import OllamaError
@@ -179,13 +179,19 @@ def _unheard() -> dict[str, Any]:
 
 
 def alive(url: str) -> bool:
+    """Whether Magnitude answers at *url*, and not some other program."""
+    health = _health(url)
+    return health is not None and health.ok and b"magnitude" in health.content.lower()
+
+
+def _health(url: str) -> requests.Response | None:
     session = requests.Session()
     session.trust_env = False
     try:
         with session, session.get(f"{url}/health", timeout=2.0) as r:
-            return r.status_code == 200
+            return r if len(r.content) < 100_000 else None
     except requests.RequestException:
-        return False
+        return None
 
 
 def install_command(script: str = "") -> list[str]:
@@ -443,6 +449,8 @@ class Engine:
     # each second while something loads, and a download more often than that. So one look answers
     # everybody for this long, and for longer where looks are slow.
     FRESH = 1.5
+    # Its service starts its engine again when that has crashed. That took 3 to 5 seconds.
+    COMES_BACK = 20.0
 
     def __init__(self) -> None:
         self._models = Latest(self._look)
@@ -452,18 +460,18 @@ class Engine:
         self._start_lock = threading.Lock()
         self._lock = threading.Lock()
         self._process: subprocess.Popen | None = None
+        self.trouble = NOT_RUNNING  # why it didn't start the last time that was tried
         self._install_lock = threading.Lock()
         self._live: set[str] = set()  # what this process is downloading right now
         self._own_memory: bool | None = None
         self._known: list[dict] | None = None
-        self._uses = 0
         self._sized: set[str] = set()
 
     # -- running it -----------------------------------------------------------
 
     def ensure(self) -> bool:
-        """Make sure Magnitude answers, starting it if it is installed. Can take a minute."""
-        self._uses += 1
+        """Make sure Magnitude answers, starting it if it is installed. Can take a minute. When it
+        doesn't, `trouble` says why."""
         url = base_url()
         if alive(url):
             return True
@@ -471,7 +479,7 @@ class Engine:
         if not command:
             return False
         with self._start_lock:
-            if alive(url):
+            if alive(url) or self._answers(url, self.COMES_BACK):
                 return True
             self._end_process()
             _log.info("starting Magnitude")
@@ -483,15 +491,28 @@ class Engine:
                 _log.warning("could not start Magnitude", exc_info=True)
                 return False
             self._process = process
-            deadline = time.monotonic() + START_TIMEOUT
-            while time.monotonic() < deadline and process.poll() is None:
-                if alive(url):
-                    self._discard_cut_off()
-                    return True
-                time.sleep(0.5)
+            if self._answers(url, START_TIMEOUT):
+                self._discard_cut_off()
+                return True
             _log.warning("Magnitude did not start (exit code %s)", process.poll())
             self._end_process()
+            self.trouble = NOT_RUNNING
+            if _health(url) is not None and not alive(url):
+                self.trouble = (
+                    f"Another program is using the port of Magnitude, which runs this model "
+                    f"({url.rpartition(':')[2]}). Close that program, or pick another model."
+                )
             return False
+
+    def _answers(self, url: str, within: float) -> bool:
+        """Wait for the copy this process started, while it runs."""
+        process = self._process
+        deadline = time.monotonic() + within
+        while process is not None and process.poll() is None and time.monotonic() < deadline:
+            if alive(url):
+                return True
+            time.sleep(0.25)
+        return False
 
     def stop(self) -> None:
         """The app quits: end its downloads, and the copy of Magnitude it started.
@@ -600,7 +621,7 @@ class Engine:
             # A pull answers once it is queued, but looks the files up on Hugging Face first.
             self._run("models", action, model, timeout=180.0 if action == "pull" else 60.0)
         finally:
-            self._outdated = self._models.mark()
+            self.changed()
 
     def delete(self, model: str) -> None:
         """Remove a model, freeing its memory first: Windows keeps a file that is still open."""
@@ -631,7 +652,7 @@ class Engine:
             chosen = (sizes.get("current") or {}).get("_tag")
             if chosen == "Auto" and int(sizes.get("autoRung") or 0) > MAX_CONTEXT:
                 self._run("models", "context", model, str(MAX_CONTEXT))
-                self._outdated = self._models.mark()
+                self.changed()
                 note_model(model, MAX_CONTEXT)
         except (MagnitudeError, TypeError, ValueError):
             _log.warning("could not limit the context of %s", model, exc_info=True)
@@ -783,6 +804,10 @@ class Engine:
         if known != self.known_models():
             self._known = known
             storage.put(_NAMESPACE, "models", known)
+
+    def changed(self) -> None:
+        """Something happened that the last look can't know of, such as a crash."""
+        self._outdated = self._models.mark()
 
     def look(self, patience: float) -> Answer:
         """Every model Magnitude knows of here (`simplify`), without waiting long for it.
