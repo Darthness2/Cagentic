@@ -169,7 +169,7 @@ def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
             finally:
                 closed.append(True)
 
-    gw.engine.client = StreamingClient()
+    gw.agent.client = gw.engine.client = StreamingClient()
     gw.engine.stream = True
     gw.engine.learning = False
     seen: list[str] = []
@@ -197,10 +197,10 @@ def test_a_stop_between_a_tool_call_and_its_result_is_left_alone(gw) -> None:
         ]
     )
     before = list(gw.engine.messages)
-    gw._keep_stopped_reply("partial text")
+    gw._keep_stopped_reply(gw.engine, "partial text")
     assert gw.engine.messages == before
     gw.engine.messages[:] = [{"role": "user", "content": "hi"}]
-    gw._keep_stopped_reply("   ")
+    gw._keep_stopped_reply(gw.engine, "   ")
     assert len(gw.engine.messages) == 1
 
 

@@ -11,6 +11,7 @@ from typing import Any, Iterator
 
 import requests
 
+from . import hang_up
 from .hang_up import Call
 
 _log = logging.getLogger(__name__)
@@ -891,6 +892,36 @@ class OllamaClient:
             raise OllamaError(f"unexpected response: {data}")
         return data["message"]
 
+    def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
+        """A few words for the app itself, such as a chat's name; "" when there are none to have.
+
+        With the options of a chat, because Ollama loads the model again for any others, and
+        without reasoning, which would come first. Unlike `chat` it can be hung up on.
+        """
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "options": {"temperature": 0.2, "num_predict": limit},
+        }
+        if str(self.keep_alive).strip() in ("0", "0.0", "0s", "0m", "0h"):
+            # "Unload right away" is about after the reply, and this comes before it: the reply
+            # then waited for the model to be loaded a second time.
+            payload["keep_alive"] = "30m"
+        self._apply_keep_alive(payload)
+        # A model with no reasoning switch can refuse the field itself.
+        for attempt in ({**payload, "think": False}, payload):
+            r = hang_up.post(
+                f"{self.host}/api/chat",
+                json=attempt,
+                timeout=(self.connect_timeout, self.nonstream_read_timeout),
+            )
+            if r.status_code != 400 or not _looks_like_think_error(r.text):
+                break
+        if r.status_code != 200:
+            raise _http_error(r.status_code, r.text[:500], self.num_ctx)
+        return str((r.json().get("message") or {}).get("content") or "")
+
     def chat_stream(
         self,
         model: str,
@@ -922,7 +953,7 @@ class OllamaClient:
             payload["think"] = self.think is not False
         self._apply_keep_alive(payload)
         try:
-            with requests.post(
+            with hang_up.post(
                 f"{self.host}/api/chat",
                 json=payload,
                 # (connect, read): the read timeout is the max gap BETWEEN
@@ -954,6 +985,8 @@ class OllamaClient:
                         raise _http_error(500, line[:500], self.num_ctx)
                     yield chunk
         except requests.RequestException as e:
+            if hang_up.stopped():
+                return  # Stop: nothing broke, the reply just ends here
             raise OllamaError(_explain_connection_error(self.host, e)) from e
 
     def chat_stream_assembled(
