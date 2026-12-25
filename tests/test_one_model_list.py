@@ -225,6 +225,30 @@ def test_both_engines_share_the_installed_list_and_the_menu(gateway, engine):
     )
 
 
+def test_a_chosen_big_model_is_called_gone_only_on_an_answer(gateway, engine, monkeypatch):
+    def missing():
+        return [
+            m["missing"]
+            for g in gateway.model_catalog()["groups"]
+            for m in g["models"]
+            if m["spec"] == BIG
+        ]
+
+    gateway._model_spec = BIG
+    engine.shown = [row()]
+    assert missing() == [False]
+    engine.shown = []  # it answers, and no longer has it
+    assert missing() == [True]
+    # Just started, it lists only part of its models; what it had before stands in.
+    monkeypatch.setattr(engine, "known_models", lambda: [row()])
+    assert missing() == [False]
+    monkeypatch.setattr(engine, "known_models", lambda: [])
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    assert missing() == [False]
+    monkeypatch.setattr(magnitude, "executable", lambda: None)  # uninstalled, models and all
+    assert missing() == [True]
+
+
 def test_the_size_of_a_model_comes_from_its_name_when_magnitude_does_not_say(engine):
     engine.shown = [row("hf:LiquidAI/LFM2.5-8B-A1B-GGUF/x-Q4_0.gguf", params=0)]
     assert local_models.installed(set())[0]["params"] == "8B"

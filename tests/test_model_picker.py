@@ -9,11 +9,13 @@ error, and a Hugging Face tag is shown by its repository name with the owner bes
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
 
 from cagentic import gateway as gateway_module
+from cagentic import providers
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient, OllamaError
@@ -45,6 +47,8 @@ def _gateway(tmp_path, monkeypatch, *, model="qwen3:8b", cloud=None, local=_LOCA
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "root"))
     listed = {"ollama": [m["name"] for m in (local or [])], **(cloud or {})}
     monkeypatch.setattr(gateway_module, "_all_models", lambda cfg, **kwargs: listed)
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_SAID", ("", []))
     if local is None:
 
         def down(self):
@@ -114,6 +118,63 @@ def test_ollama_being_down_is_a_state_not_an_error(tmp_path, monkeypatch) -> Non
     assert [m["spec"] for m in _group(catalog, "openai")["models"]] == ["openai:gpt-4o"]
 
 
+def test_a_chosen_model_that_is_gone_says_so(tmp_path, monkeypatch) -> None:
+    # Dec 2026: started with a model that wasn't installed, the menu listed it under "On this
+    # computer" like the others, and the first message was what found out.
+    rows = _group(_gateway(tmp_path, monkeypatch, model="smol:latest").model_catalog(), "local")
+    missing = {m["spec"]: m["missing"] for m in rows["models"]}
+    assert missing.pop("smol:latest") is True
+    assert missing and not any(missing.values())
+
+
+def test_a_chosen_model_is_not_called_gone_while_ollama_is_off(tmp_path, monkeypatch) -> None:
+    catalog = _gateway(tmp_path, monkeypatch, model="qwen3:8b", local=None).model_catalog()
+    assert [(m["spec"], m["missing"]) for m in _group(catalog, "local")["models"]] == [
+        ("qwen3:8b", False)
+    ]
+
+
+def test_a_cloud_model_nobody_lists_is_not_called_gone(tmp_path, monkeypatch) -> None:
+    # OpenAI's list falls back to a few built-in names, so it proves nothing about a model.
+    catalog = _gateway(tmp_path, monkeypatch, model="openai:gpt-4.1", local=[]).model_catalog()
+    assert _group(catalog, "openai")["models"][0]["missing"] is False
+
+
+# What can't hold a conversation, as Ollama 0.40 lists it and as older versions did.
+_CANNOT_CHAT = [
+    {"name": "nomic-embed-text:latest", "capabilities": ["embedding"]},
+    {"name": "x/z-image-turbo:latest", "capabilities": ["image"]},
+    {"name": "bge-m3:latest", "details": {"family": "bert"}},
+    {"name": "qwen3-embedding:0.6b", "details": {"family": "qwen3"}, "capabilities": []},
+]
+_CAN_CHAT = [
+    {"name": "qwen3:8b", "capabilities": ["completion", "tools"], "details": {"family": "qwen3"}},
+    {"name": "llama3.2:3b", "details": {"family": "llama"}},
+    # Owners are called all sorts of things, and a word in a name is not what a model is.
+    {"name": "hf.co/robertson/embedded-7b-GGUF:Q4_K_M", "details": {"family": "llama"}},
+    {"name": "my-embed-mix:7b", "capabilities": ["completion"], "details": {"family": "llama"}},
+]
+
+
+def test_only_models_that_can_chat_are_offered_for_a_chat(tmp_path, monkeypatch) -> None:
+    # Dec 2026: nomic-embed-text sat in the menu like any other, and answered with an error.
+    gw = _gateway(tmp_path, monkeypatch, local=_CANNOT_CHAT + _CAN_CHAT)
+    offered = [m["spec"] for m in _group(gw.model_catalog(), "local")["models"]]
+    assert offered == [m["name"] for m in _CAN_CHAT]
+    # The names every other list and `/models` go by, as the cloud clients give theirs.
+    assert OllamaClient().list_models() == offered
+    # They are on the disk all the same, so the list to delete them from has them, and says so.
+    rows = {m["name"]: m["can_chat"] for m in gw.installed_models()["models"]}
+    assert rows == {m["name"]: m in _CAN_CHAT for m in _CANNOT_CHAT + _CAN_CHAT}
+
+
+def test_the_model_in_use_keeps_its_row_whatever_it_is(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch, model="bge-m3:latest", local=_CANNOT_CHAT + _CAN_CHAT)
+    rows = {m["spec"]: m for m in _group(gw.model_catalog(), "local")["models"]}
+    assert rows["bge-m3:latest"]["missing"] is False
+    assert "nomic-embed-text:latest" not in rows
+
+
 def test_an_empty_provider_has_no_heading(tmp_path, monkeypatch) -> None:
     catalog = _gateway(tmp_path, monkeypatch).model_catalog()
     assert [g["id"] for g in catalog["groups"]] == ["local"]
@@ -123,6 +184,85 @@ def test_the_catalog_carries_the_effort_level(tmp_path, monkeypatch) -> None:
     gw = _gateway(tmp_path, monkeypatch)
     assert gw.set_effort("high").get("ok")
     assert gw.model_catalog()["effort"] == "high"
+
+
+# -- choosing -----------------------------------------------------------------------------------
+
+
+class _Client:
+    """Whoever answers says so: which client was asked, and for which model."""
+
+    def __init__(self, provider: str, asked: list, during=None) -> None:
+        self.provider, self.asked, self.during = provider, asked, during
+
+    def chat_stream_assembled(self, *, model, **_kw):
+        self.asked.append((self.provider, model))
+        if len(self.asked) == 1 and self.during:
+            self.during()
+            call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
+            yield "done", {"message": {"role": "assistant", "content": "", "tool_calls": [call]}}
+        else:
+            yield "done", {"message": {"role": "assistant", "content": "Here you are."}}
+
+
+def test_a_model_chosen_during_a_reply_answers_from_the_next_one(tmp_path, monkeypatch) -> None:
+    # Dec 2026: the reply went on with the new model after its next tool call, and what the first
+    # one couldn't do (tool calls, say) was noted down about the second.
+    gw = _gateway(tmp_path, monkeypatch, cloud={"openai": ["openai:gpt-4o"]})
+    asked: list = []
+    chosen = {}
+
+    def choose():
+        # It shows right away, but the reply keeps what it started with.
+        chosen.update(gw.set_model("openai:gpt-4o"), saved=gw.config["model"])
+        chosen["replying"] = gw.engine.state.active_model_spec
+
+    first = _Client("ollama", asked, during=choose)
+    gw.agent.client = gw.engine.client = first
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, p: _Client(p, asked))
+    gw.session["title"] = "Named already"
+    events: list = []
+    gw.run_turn("what is here?", lambda kind, data: events.append((kind, data)))
+
+    assert asked == [("ollama", "qwen3:8b")] * 2, events
+    assert chosen["model"] == chosen["saved"] == "openai:gpt-4o"
+    assert chosen["replying"] == "qwen3:8b" and chosen["after_reply"]
+    gw.run_turn("and now?", lambda *_: None)
+    assert asked[-1] == ("openai", "gpt-4o")
+    assert gw.engine.state.active_model_spec == "openai:gpt-4o"
+
+
+def test_two_windows_choosing_at_once_leave_one_whole_choice(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, p: _Client(p, []))
+    halfway, second_done = threading.Event(), threading.Event()
+
+    class Terminal:
+        """The other engine a choice goes to, here so that the first one is caught halfway."""
+
+        def __setattr__(self, name, value):
+            if name == "client" and value.provider == "openai":
+                halfway.set()
+                second_done.wait(0.3)
+            object.__setattr__(self, name, value)
+
+        def refresh_system_prompt(self):
+            pass
+
+    gw.agent.engine = Terminal()
+    first = threading.Thread(target=gw.set_model, args=("openai:gpt-4o",))
+    first.start()
+    assert halfway.wait(5)
+    gw.set_model("anthropic:claude-sonnet-4-5")
+    second_done.set()
+    first.join(5)
+    assert {
+        gw._model_spec,
+        gw.config["model"],
+        gw.engine.state.active_model_spec,
+        f"{gw.engine.client.provider}:{gw.engine.model}",
+        f"{gw.agent.client.provider}:{gw.agent.model}",
+    } == {"anthropic:claude-sonnet-4-5"}
 
 
 @pytest.mark.parametrize(

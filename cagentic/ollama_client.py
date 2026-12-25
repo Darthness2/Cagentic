@@ -92,6 +92,24 @@ def _is_listed(entry: Any) -> bool:
     )
 
 
+def can_chat(entry: dict) -> bool:
+    """Whether a model of `/api/tags` can hold a conversation.
+
+    An embedding model turns text into numbers for a search, and Ollama refuses a chat with it.
+    Newer versions say what each model can do. For an older one the family tells ("bert",
+    "nomic-bert"), and the name where such a model was built on a chat model ("qwen3-embedding").
+    """
+    told = entry.get("capabilities")
+    if isinstance(told, list) and told:
+        return "completion" in told
+    details = entry.get("details")
+    family = str(details.get("family") or "") if isinstance(details, dict) else ""
+    return not (
+        re.search(r"bert|t5", family, re.IGNORECASE)
+        or re.search(r"embed(?!ded)|rerank", str(entry.get("name")), re.IGNORECASE)
+    )
+
+
 def _is_load_failure(body: str) -> bool:
     """Ollama couldn't start the model at all (as opposed to failing mid-reply)."""
     b = body.lower()
@@ -470,23 +488,16 @@ class OllamaClient:
             opts.setdefault("num_predict", self.num_predict)
 
     def list_models(self) -> list[str]:
-        try:
-            r = requests.get(f"{self.host}/api/tags", timeout=10)
-            r.raise_for_status()
-        except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
-        models = r.json().get("models", [])
-        # Guard against malformed entries (some proxies/custom builds omit
-        # "name"); skip any entry we can't identify rather than crashing the
-        # whole listing.
-        return [m["name"] for m in models if _is_listed(m)]
+        """The names of the models that can chat, as the other clients list theirs."""
+        return [m["name"] for m in self.list_models_detailed() if can_chat(m)]
 
     def list_models_detailed(self) -> list[dict]:
         """`/api/tags` as Ollama returns it: name, size, modified_at and `details`.
 
-        The model browser needs sizes and quantization, which `list_models()`
-        throws away. Raises OllamaError when the server can't be reached, so the
-        caller can tell "nothing installed" from "Ollama isn't running".
+        Every one of them, embedding models too. The model browser needs sizes and
+        quantization, which `list_models()` throws away. Raises OllamaError when the
+        server can't be reached, so the caller can tell "nothing installed" from
+        "Ollama isn't running".
         """
         try:
             r = requests.get(f"{self.host}/api/tags", timeout=10)
@@ -494,6 +505,8 @@ class OllamaClient:
             models = r.json().get("models", [])
         except (requests.RequestException, ValueError) as e:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
+        # Some proxies and custom builds omit "name"; an entry that can't be identified
+        # is skipped rather than crashing the whole listing.
         return [m for m in models if _is_listed(m)]
 
     def pull_stream(self, model: str) -> Iterator[dict]:
@@ -594,8 +607,8 @@ class OllamaClient:
     def models_folder(self) -> Path | None:
         """The folder this Ollama keeps its models in, read off an installed one."""
         try:
-            for name in self.list_models()[:5]:
-                r = requests.post(f"{self.host}/api/show", json={"model": name}, timeout=30)
+            for m in self.list_models_detailed()[:5]:
+                r = requests.post(f"{self.host}/api/show", json={"model": m["name"]}, timeout=30)
                 text = str(r.json().get("modelfile") or "")
                 match = re.search(r"^FROM (.+)[\\/]blobs[\\/]sha256-", text, re.MULTILINE)
                 if match:

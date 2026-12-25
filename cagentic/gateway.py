@@ -61,11 +61,18 @@ from . import (
 )
 from . import config as _config
 from . import learn as _learn
+from .ollama_client import can_chat
+from .providers import (
+    MissingKeyError,
+)
 from .providers import (
     build_client as _build_client,
 )
 from .providers import (
     list_all_models as _all_models,
+)
+from .providers import (
+    on_this_computer as _on_this_computer,
 )
 from .providers import (
     parse_model as _parse_model,
@@ -179,6 +186,7 @@ _MODEL_GROUP_LABELS = (
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic"),
 )
+_PROVIDER_NAMES = dict(_MODEL_GROUP_LABELS[1:])  # the ones that need a key
 _HF_PREFIXES = ("hf.co/", "huggingface.co/")
 
 
@@ -561,6 +569,8 @@ class Gateway:
         self._actors: dict[str, dict] = {}
         self._thread_context = threading.local()
         self._active_emit = None
+        # Holds a chosen model together with its client, and with the start and end of a reply.
+        self._model_lock = threading.RLock()
         self._default_workspace = agent.state.workspace.resolve()
         self.workspace_policy = WorkspacePolicy.from_config(config, self._default_workspace)
         self.proactive_monitor = proactive.ProactiveMonitor(
@@ -1782,16 +1792,20 @@ class Gateway:
         try:
             from . import routine_agent, subagent
 
-            run = routine_agent.run_routine(
-                routines.build_prompt(routine),
+            with self._model_lock:  # one model, whatever is being chosen at this moment
                 # Its own client where the shared one is not thread-safe (the
                 # cloud clients' requests.Session) — a chat may start mid-run.
-                client=subagent._client_for(self.engine, None),
-                model=self.engine.model,
+                client = subagent._client_for(self.engine, None)
+                model = self.engine.model
+                tools_enabled = self.engine.state.tools_enabled
+            run = routine_agent.run_routine(
+                routines.build_prompt(routine),
+                client=client,
+                model=model,
                 config=self.config,
                 workspace=self._default_workspace,
                 home=self.engine.state.home,
-                tools_enabled=self.engine.state.tools_enabled,
+                tools_enabled=tools_enabled,
                 permission_rules=self.engine.state.permission_rules,
             )
             run.text = _clean(run.text)
@@ -1982,18 +1996,16 @@ class Gateway:
 
         `available` and `reason` are about Ollama; Magnitude's models are listed either way.
         """
-        from .ollama_client import OllamaError
-
-        try:
-            client = _build_client(self.config, "ollama")
-            raw = client.list_models_detailed()
-        except (OllamaError, RuntimeError) as exc:
+        raw, big, problem = _on_this_computer(self.config)
+        big = [{**m, "can_chat": can_chat(m)} for m in big]
+        if problem:
             return {
                 "available": False,
-                "reason": str(exc),
-                "models": local_models.installed(set()),
+                "reason": problem,
+                "models": big,
                 "active": self._model_spec,
             }
+        client = _build_client(self.config, "ollama")
         models = []
         for m in raw:
             raw_details = m.get("details")
@@ -2010,6 +2022,8 @@ class Gateway:
                     "format": details.get("format") or "",
                     # Listed by Ollama but run on its servers, so never in this PC's memory.
                     "remote": bool(m.get("remote_host")),
+                    # An embedding model takes up room like any other, but is no use in a chat.
+                    "can_chat": can_chat(m),
                     "source": "huggingface"
                     if name.startswith(("hf.co/", "huggingface.co/"))
                     else "ollama",
@@ -2023,44 +2037,30 @@ class Gateway:
             )
         models.sort(key=lambda x: x["modified"], reverse=True)
         # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
-        models = local_models.installed({str(m["name"]) for m in models}) + models
-        return {"available": True, "models": models, "active": self._model_spec}
+        return {"available": True, "models": big + models, "active": self._model_spec}
 
     def model_catalog(self) -> dict:
-        """Every model that can be switched to, grouped by where it runs, for the picker.
+        """Every model that can be chatted with, grouped by where it runs, for the picker.
 
         Unlike `installed_models` this never fails as a whole: Ollama being down only empties
         the facts about local models (and says so in `local_available`), because the cloud
         models and the one in use still have to be choosable.
         """
-        from .ollama_client import OllamaError
-
         listed = _all_models(self.config, cached_only=True)
-        facts: dict[str, dict] = {}
-        local_available = True
-        try:
-            for m in _build_client(self.config, "ollama").list_models_detailed():
-                raw_details = m.get("details")
-                details: dict = raw_details if isinstance(raw_details, dict) else {}
-                facts[str(m.get("name"))] = {
-                    "size": int(m.get("size") or 0),
-                    "params": details.get("parameter_size") or "",
-                    "quant": details.get("quantization_level") or "",
-                    "remote": bool(m.get("remote_host")),
-                }
-        except (OllamaError, RuntimeError, OSError):
-            local_available = False
-        ollama_names = list(facts)
-
-        big = local_models.installed(set(ollama_names))
-        facts.update({m["name"]: m for m in big})
+        rows, big, problem = _on_this_computer(self.config)
+        facts: dict[str, dict] = {m["name"]: m for m in big}
+        for m in rows:
+            raw_details = m.get("details")
+            details: dict = raw_details if isinstance(raw_details, dict) else {}
+            facts[str(m.get("name"))] = {
+                "size": int(m.get("size") or 0),
+                "params": details.get("parameter_size") or "",
+                "quant": details.get("quantization_level") or "",
+                "remote": bool(m.get("remote_host")),
+            }
 
         specs: dict[str, list[str]] = {
-            "local": list(
-                dict.fromkeys(
-                    [m["name"] for m in big] + (listed.get("ollama") or []) + ollama_names
-                )
-            ),
+            "local": [str(m["name"]) for m in [*big, *rows] if can_chat(m)],
             "openai": list(listed.get("openai") or []),
             "anthropic": list(listed.get("anthropic") or []),
         }
@@ -2093,6 +2093,8 @@ class Gateway:
                         "params": known.get("params", ""),
                         "quant": known.get("quant", ""),
                         "remote": known.get("remote", group_id in ("openai", "anthropic")),
+                        "missing": spec == current
+                        and self._is_gone(spec, set(facts), ollama_answered=not problem),
                     }
                 )
             if rows:
@@ -2100,9 +2102,25 @@ class Gateway:
         return {
             "active": current,
             "effort": self.agent.state.effort or "",
-            "local_available": local_available,
+            "local_available": not problem,
             "groups": groups,
         }
+
+    def _is_gone(self, spec: str, installed: set[str], *, ollama_answered: bool) -> bool:
+        """Whether the engine that would run *spec* says that it doesn't have it.
+
+        Only an answer counts: while an engine is off its models are still on the disk. A cloud
+        provider's list isn't complete, so it never proves anything.
+        """
+        provider, name = _parse_model(spec)
+        if self._model_id(spec) in map(self._model_id, installed):
+            return False
+        if provider == "magnitude":
+            # It lists only part of its models in the first seconds; what it had stands in.
+            if name in [m["id"] for m in magnitude.engine.known_models()]:
+                return False
+            return magnitude.executable() is None or magnitude.alive(magnitude.base_url())
+        return provider == "ollama" and ollama_answered
 
     def model_recommendations(self) -> dict:
         """This machine and the library models picked for it, for the browser's first tab."""
@@ -2373,7 +2391,7 @@ class Gateway:
         models = [
             m["name"]
             for m in self.installed_models()["models"]
-            if not (m.get("remote") or m["unsupported"]) and "embed" not in m["name"].lower()
+            if m["can_chat"] and not (m.get("remote") or m["unsupported"])
         ]
         # The engine that ran the deleted one first: it is already going.
         models.sort(key=lambda m: local_models.is_big(m) != local_models.is_big(deleted))
@@ -2382,8 +2400,10 @@ class Gateway:
     def _select_no_model(self) -> None:
         """The last model is gone. An empty choice also lets the app's first-run screen offer
         a model at the next start, where the deleted one's name would only fail."""
-        self._model_spec = self.agent.model = self.engine.model = ""
-        self.agent.state.update(active_model_spec="")
+        with self._model_lock:
+            self._model_spec = self.agent.model = ""
+            if self._active_emit is None:
+                self._use_chosen_model()
         self.config["model"] = ""
         self._persist_command_config()
 
@@ -2760,6 +2780,7 @@ class Gateway:
             # Ask every provider again, so a new key's models are in the picker by
             # the time this request returns rather than a minute later.
             self._refresh_model_list()
+            self._use_new_key()
         try:
             _config.save(cfg)
         except Exception:
@@ -3140,24 +3161,61 @@ class Gateway:
         save_error = self._persist_command_config()
         if save_error:
             return {"error": save_error, "model": self._model_spec}
+        if self._active_emit is not None:
+            # The reply on screen is still the other model's, so the page can say from when on.
+            return {"model": self._model_spec, "after_reply": True}
         return {"model": self._model_spec}
 
     def _activate_model(self, model_spec: str) -> str | None:
-        """Switch model and provider clients as one atomic logical operation."""
+        """Choose a model, which answers from the next message on."""
         model_spec = str(model_spec or "").strip()
         provider, model_name = _parse_model(model_spec)
         if not model_name:
             return "model name is required"
         try:
             new_client = _build_client(self.config, provider)
+        except MissingKeyError:
+            return f"{_PROVIDER_NAMES[provider]} needs an API key. Add it in Settings > Models."
         except RuntimeError as exc:
             return str(exc)
-        self.agent.client = new_client
-        self.agent.engine.client = new_client
-        self.engine.client = new_client
-        self.agent.model = model_name
-        self.engine.model = model_name
-        self._model_spec = model_spec if provider != "ollama" else model_name
+        with self._model_lock:
+            self.agent.client = self.agent.engine.client = new_client
+            self.agent.model = model_name
+            self._model_spec = model_spec if provider != "ollama" else model_name
+            if self._active_emit is None:
+                self._use_chosen_model()
+        return None
+
+    def _use_new_key(self) -> None:
+        """Give the chosen cloud model the key and address that were just saved.
+
+        Its client kept the ones it was made with until the app was restarted: a corrected key
+        went on being refused, and a removed one went on being used (Dec 2026).
+        """
+        with self._actors_lock:  # these hold a client of their own
+            self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
+        if _parse_model(self._model_spec)[0] not in _PROVIDER_NAMES:
+            return
+        if self._activate_model(self._model_spec) is None:
+            return
+        # Without a key none of its models can answer, as if this one had been deleted.
+        following = self._model_after(self._model_spec)
+        if not following or self.set_model(following).get("error"):
+            self._select_no_model()
+
+    def _use_chosen_model(self) -> str:
+        """Give the chat's engine the chosen model. Returns the one it had, or "" if that is it.
+
+        Only between replies (`_begin_reply`, `_end_reply`). A choice used to go through at once:
+        a reply that was using tools carried on with the new model after its next one, and what
+        the first model couldn't do was saved as the second one's shortcoming (Dec 2026).
+        """
+        before = str(self.agent.state.active_model_spec or "")
+        if self.engine.client is self.agent.client and before == self._model_spec:
+            self.engine.model = self.agent.model
+            return ""
+        self.engine.client = self.agent.client
+        self.engine.model = self.agent.model
         tools_supported = bool(
             _config.get_model_capability(self.config, self._model_spec, "tools_supported", True)
         )
@@ -3167,7 +3225,20 @@ class Gateway:
         )
         self.agent.engine.refresh_system_prompt()
         self.engine.refresh_system_prompt()
-        return None
+        return before if before != self._model_spec else ""
+
+    def _begin_reply(self, emit: Any) -> None:
+        with self._model_lock:
+            self._active_emit = emit
+            self._use_chosen_model()
+        self._thread_context.emit = emit
+
+    def _end_reply(self) -> str:
+        """Returns the model that wrote it if another one has been chosen meanwhile."""
+        with self._model_lock:
+            self._active_emit = None
+            self._thread_context.emit = None
+            return self._use_chosen_model()
 
     def presence(self) -> dict:
         """The one answer an allowed website may read: that Cagentic is here.
@@ -3513,9 +3584,7 @@ class Gateway:
         target = user_indices[index]
         # Truncate to before the target user message so submit_message adds it fresh
         self.engine.messages = self.engine.messages[:target]
-        self._active_emit = emit
-        self._thread_context.emit = emit
-        self.engine.model = self.agent.model
+        self._begin_reply(emit)
         try:
             self._rebuild_suffix()
             # A re-run is still a turn in this chat, so it runs under the chat's own profile and
@@ -3529,13 +3598,14 @@ class Gateway:
             _log.warning("gateway edit_and_resend turn failed", exc_info=True)
             emit("error", {"text": f"{type(e).__name__}: {e}"})
         finally:
-            self._active_emit = None
-            self._thread_context.emit = None
+            wrote_it = self._end_reply()
             try:
                 self._save_current()
             except Exception:
                 _log.warning("failed to save chat after edit_and_resend", exc_info=True)
             self._turn_lock.release()
+            if wrote_it:
+                self._hand_over_memory(wrote_it)
 
     def delete_message(self, index: int) -> dict:
         """Delete the *index*-th user message and everything after it."""
@@ -3560,9 +3630,7 @@ class Gateway:
         if not prelocked and not self._turn_lock.acquire(blocking=False):
             emit("error", {"text": "Cagentic is still working on the previous message."})
             return
-        self._active_emit = emit
-        self._thread_context.emit = emit
-        self.engine.model = self.agent.model
+        self._begin_reply(emit)
         # The engine clears this when a reply starts, but the title now runs before
         # that: a Stop left over from the last turn would end this one unseen.
         self.engine._abort_turn = False
@@ -3605,8 +3673,7 @@ class Gateway:
             _log.warning("gateway turn failed", exc_info=True)
             emit("error", {"text": f"{type(e).__name__}: {e}"})
         finally:
-            self._active_emit = None
-            self._thread_context.emit = None
+            wrote_it = self._end_reply()
             if not completed:
                 self._keep_stopped_reply("".join(partial))
             try:
@@ -3614,6 +3681,8 @@ class Gateway:
             except Exception:
                 _log.warning("failed to save chat after turn", exc_info=True)
             self._turn_lock.release()
+            if wrote_it:
+                self._hand_over_memory(wrote_it)
 
     def _keep_stopped_reply(self, text: str) -> None:
         """Record what the model had written when the user pressed Stop.
