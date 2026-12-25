@@ -1282,6 +1282,22 @@ class Gateway:
             self.engine._abort_turn = False
         return got
 
+    def end_replies(self, timeout: float = 3.0) -> None:
+        """Quitting: stop every reply, and wait until what there is of it is in its chat.
+
+        A process that just ended took along a message whose model was still loading. The locks
+        are kept, because nothing may begin any more: a reply's next step would have the model
+        loaded again for nobody.
+        """
+        deadline = time.monotonic() + timeout
+        with self._actors_lock:
+            actors = list(self._actors.values())
+        for actor in actors:
+            self._stop(actor["engine"])
+        self._interrupt_turn(timeout)
+        for actor in actors:
+            actor["lock"].acquire(timeout=max(0.0, deadline - time.monotonic()))
+
     def _stop(self, engine) -> None:
         """End *engine*'s turn now, also while the model hasn't said anything yet.
 

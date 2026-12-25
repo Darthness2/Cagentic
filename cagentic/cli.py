@@ -11,8 +11,11 @@ import os
 import secrets
 import sys
 import textwrap
+import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, cast
 
@@ -2599,8 +2602,68 @@ def _settings_put_right(cfg: dict, *, damaged: bool) -> list[str]:
     return said
 
 
+# How long the end of a run may take, all of it together. Every part has a shorter limit of its own;
+# this is for one that hangs all the same, like an MCP server that doesn't listen. With what comes
+# after it, it has to stay below the 15 s an update's installer waits for the app to be gone.
+SHUTDOWN_PATIENCE = 9.0
+
+
+def _side_by_side(steps: Mapping[str, Callable[[], Any]], patience: float) -> None:
+    """Do all of *steps* at the same time, and wait for them no longer than *patience*.
+
+    One after the other, a frozen Ollama kept the clean-up of a download waiting, and the window's
+    process lived on for as long as its slowest part. What isn't done by then ends with it.
+    """
+
+    def run(name: str, step: Callable[[], Any]) -> None:
+        try:
+            step()
+        except Exception:
+            logger.warning("shutdown: %s failed", name, exc_info=True)
+
+    end = time.monotonic() + patience
+    threads = {
+        name: threading.Thread(target=run, args=(name, step), name=f"end-{name}", daemon=True)
+        for name, step in steps.items()
+    }
+    for thread in threads.values():
+        thread.start()
+    with contextlib.suppress(KeyboardInterrupt):  # a second Ctrl-C: they don't want to wait
+        for thread in threads.values():
+            thread.join(max(0.0, end - time.monotonic()))
+    if late := [name for name, thread in threads.items() if thread.is_alive()]:
+        logger.warning("shutdown: not waiting any longer for: %s", ", ".join(late))
+
+
+def _free_used_models(patience: float = 4.0) -> None:
+    """Free the memory of every model this run had Ollama load, and of no other one.
+
+    It used to be the chosen model, asked of the client the run had begun with. The one used before
+    a switch stayed in memory for half an hour then, and a model this run had only chosen was taken
+    from under another program that was working with it.
+    """
+    from .ollama_client import models_asked_for
+
+    # Half of it for the connection, half for the answer.
+    free = {
+        f"{name} on {host}": partial(OllamaClient(host).unload, name, patience / 2)
+        for host, name in models_asked_for()
+    }
+    _side_by_side(free, patience)
+
+
 def _run_runtime(args: RuntimeOptions) -> int:
     """Run chat, one-shot, or the desktop app's backend after Click has validated syntax."""
+    clean_up: list[Callable[[], None]] = []
+    try:
+        return _run_until_over(args, clean_up)
+    finally:
+        # Not through `atexit`: no thread can be started any more by then (Python 3.12 and later).
+        for step in clean_up:
+            step()
+
+
+def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) -> int:
     # "desktop" is reached only from desktop.py, never from the command line:
     # the gateway lives in the desktop app (window or tray), not as its own mode.
     desktop_mode = args.mode == "desktop"
@@ -2791,8 +2854,6 @@ def _run_runtime(args: RuntimeOptions) -> int:
     _apply_automation_options(agent, args)
     resumed_session = _resume_session(agent, args)
 
-    import threading
-
     from . import hooks as _hooks
 
     started = {
@@ -2859,42 +2920,31 @@ def _run_runtime(args: RuntimeOptions) -> int:
     # The gateway, when this run is the desktop app (it is the gateway).
     gateway_holder: dict = {"server": None}
 
-    # Shutdown handlers: unload model + shut down MCP / browser / gateway.
-    import atexit
     import signal
 
     _shutdown_done = {"flag": False}
 
     def _shutdown(*_):
+        """Free the used models, let the replies be saved, stop the servers this run started."""
         if _shutdown_done["flag"]:
             return
         _shutdown_done["flag"] = True
-        if not args.dry_run:
-            try:
-                client.unload(agent.model)
-            except Exception:
-                logger.warning("shutdown: client.unload failed", exc_info=True)
-        try:
-            if agent.state.mcp is not None:
-                shutdown_mcp = getattr(agent.state.mcp, "shutdown", None)
-                if callable(shutdown_mcp):
-                    shutdown_mcp()
-        except Exception:
-            logger.warning("shutdown: MCP shutdown failed", exc_info=True)
-        try:
-            if agent.state.browser is not None:
-                stop_browser = getattr(agent.state.browser, "stop", None)
-                if callable(stop_browser):
-                    stop_browser()
-        except Exception:
-            logger.warning("shutdown: browser stop failed", exc_info=True)
-        try:
-            if gateway_holder["server"] is not None:
-                gateway_holder["server"].stop()
-        except Exception:
-            logger.warning("shutdown: gateway stop failed", exc_info=True)
+        from . import magnitude
 
-    atexit.register(_shutdown)
+        gateway = gateway_holder["server"]
+        steps: dict[str, Callable[[], Any] | None] = {
+            "models": None if args.dry_run else _free_used_models,
+            "replies": getattr(gateway, "end_replies", None),
+            "gateway": getattr(gateway, "stop", None),  # it ends our Magnitude, too
+            "Magnitude": None if gateway else magnitude.engine.stop,
+            "MCP servers": getattr(agent.state.mcp, "shutdown", None),
+            "browser bridge": getattr(agent.state.browser, "stop", None),
+        }
+        _side_by_side({k: v for k, v in steps.items() if callable(v)}, SHUTDOWN_PATIENCE)
+        if not args.dry_run:
+            _free_used_models(2.0)  # what a reply or a chat's title asked for on its way out
+
+    clean_up.append(_shutdown)
 
     # signal.signal() only works on the main thread. The desktop app runs this
     # whole function on a worker so its GUI can own the main thread, and every
@@ -2933,7 +2983,6 @@ def _run_runtime(args: RuntimeOptions) -> int:
                 pass
         except KeyboardInterrupt:
             pass
-        _shutdown()
         return 0
 
     if args.prompt is not None and args.stream_json:

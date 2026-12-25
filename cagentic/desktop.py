@@ -388,8 +388,9 @@ def apply_windows_chrome(hwnd: int, dark: bool) -> None:
 
 
 RUNNING_MUTEX = "CagenticDesktopRunning"
-# Seconds a quit waits for the runtime's clean-up before the process ends regardless.
-SHUTDOWN_GRACE = 60.0
+# Seconds a quit waits for the runtime's clean-up before the process ends regardless. The clean-up
+# has a limit of its own (`cli.SHUTDOWN_PATIENCE`), so this is for one that never came to it.
+SHUTDOWN_GRACE = 12.0
 _running_mutex: object = None
 
 
@@ -1226,8 +1227,7 @@ def _leave(app: DesktopApp) -> None:
     mutex an update waits for.
     """
     if app._runtime is not None and app._runtime is not threading.current_thread():
-        # Unloading the model, stopping Magnitude, MCP servers and the browser bridge. Each has
-        # a time limit of its own.
+        # Freeing the used models, saving the replies, stopping downloads, Magnitude and MCP servers.
         app._runtime.join(SHUTDOWN_GRACE)
     others = [t for t in threading.enumerate() if not t.daemon and t is not threading.main_thread()]
     deadline = time.monotonic() + 2
