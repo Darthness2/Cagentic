@@ -134,6 +134,13 @@ class Unfinished:
         if self.ours:
             storage.delete(_NAMESPACE, self.model)
 
+    def whole(self) -> bool:
+        """Whether every file of it has arrived. Then only Ollama's own check of them was left."""
+        return bool(self.ours) and all(
+            any((folder / f"sha256-{digest}").exists() for folder in self.folders)
+            for digest in self.ours
+        )
+
     def settle(self) -> None:
         """Wait until nobody writes to the half files any more, or for ten seconds."""
         stamps: dict[Path, int] = {}
@@ -250,15 +257,20 @@ def _is_used(folder: Path, digest: str) -> bool:
     return False
 
 
-def clear_interrupted(busy: Callable[[str], bool] = lambda model: False) -> int:
-    """Clear downloads that ended without a chance to: the app quit, or the power went."""
+def noted() -> list[str]:
+    """The models that have something on the disk, or may have, from a download not seen through."""
     from . import split_models
 
     models = {
         str(r.get("model") or "") for r in storage.list_values(_NAMESPACE) if isinstance(r, dict)
     }
-    cleared = 0
-    for model in sorted((models | split_models.unfinished()) - {""}):
-        if not busy(model) and Unfinished(None, model).discard():
-            cleared += 1
-    return cleared
+    return sorted((models | split_models.unfinished()) - {""})
+
+
+def is_noted(model: str) -> bool:
+    return model in noted()
+
+
+def clear_interrupted(busy: Callable[[str], bool] = lambda model: False) -> int:
+    """Clear downloads that ended without a chance to: the app quit, or the power went."""
+    return sum(Unfinished(None, model).discard() for model in noted() if not busy(model))

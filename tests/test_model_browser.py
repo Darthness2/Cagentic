@@ -799,10 +799,11 @@ def test_running_downloads_come_first_then_failed_then_ready_newest_on_top():
 
 
 def test_a_download_of_an_installed_model_is_answered_at_once():
-    # Both files are here, so there is nothing to fetch. It used to ask Ollama to go through the
-    # whole list again, and offline it waited for an internet it didn't need.
+    # Nothing to fetch, but it was loaded once more to see that it runs, and offline it waited for
+    # an internet it didn't need.
     files = {"sha256:" + c * 64: 50 for c in "ab"}
     here = set(files)
+    checked = []
 
     class _Client(_FakeClient):
         def list_models_detailed(self):
@@ -811,19 +812,25 @@ def test_a_download_of_an_installed_model_is_answered_at_once():
         def has_blob(self, digest):
             return digest in here
 
-    def run(plan):
-        client = _Client([_some(100), {"status": "success"}])
-        manager = model_hub.PullManager(lambda: client, plan=lambda _name: plan, load_check=None)
+    def run(plan, *events):
+        client = _Client(list(events))
+        manager = model_hub.PullManager(
+            lambda: client,
+            plan=lambda _name: plan,
+            load_check=lambda name, _stop: checked.append(name),
+        )
         manager.start("phi4")
-        return _wait(manager, "phi4", "done"), client
+        return _wait(manager, "phi4", "done")["status"], client.closed
 
-    row, client = run(pull_repair.Plan("https://registry/v2/a", files))
-    assert row["status"] == "Already on this computer" and not client.closed
-    row, client = run(None)  # no internet
-    assert row["status"] == "Already on this computer" and not client.closed
+    plan = pull_repair.Plan("https://registry/v2/a", files)
+    # Ollama is asked all the same, for the name may stand for something newer that is here too.
+    assert run(plan, _some(100), {"status": "success"}) == ("Already on this computer", True)
+    assert run(plan, {"error": "dial tcp: no such host"}) == ("Already on this computer", True)
+    assert run(None) == ("Already on this computer", False)  # no internet
+    assert not checked
     here.pop()
-    row, client = run(pull_repair.Plan("https://registry/v2/a", files))
-    assert row["status"] == "Ready to use" and client.closed  # there is a newer one: an update
+    assert run(plan, _some(100), {"status": "success"}) == ("Ready to use", True)  # an update
+    assert checked == ["phi4"]
 
 
 def test_ready_to_use_goes_when_the_model_is_deleted_elsewhere(monkeypatch):
@@ -1087,7 +1094,7 @@ def test_cancel_ends_a_wait_at_once():
     manager = model_hub.PullManager(script, retry_delays=(600.0,))
     manager.start("phi4")
     _until(lambda: manager.list()[0]["waiting"])
-    worker = next(t for t in threading.enumerate() if t.name == "cagentic-pull")
+    worker = manager._runs["phi4"].thread
     manager.cancel("phi4")
     worker.join(5)
     assert not worker.is_alive() and manager.list()[0]["state"] == "cancelled"
@@ -1902,6 +1909,31 @@ def pulls(gateway, installed, monkeypatch):
 
     monkeypatch.setattr(gateway.pulls, "_update", update)
     return pulls
+
+
+def test_the_question_before_quitting_names_what_would_be_lost(gateway, monkeypatch):
+    def warning(*running, big=()):
+        rows = [
+            {"label": label, "state": "running", "completed": done * MB, "total": total * MB}
+            for label, done, total in (*running, *big)
+        ]
+        monkeypatch.setattr(gateway.pulls, "unfinished", lambda: rows[: len(running)])
+        monkeypatch.setattr(gateway.big_pulls, "list", lambda: rows[len(running) :])
+        return gateway.quit_warning()
+
+    assert warning() == ""
+    deleted = "If you quit now, what has arrived is deleted."
+    assert warning(("Qwen3 8B", 15500, 36000)) == (
+        f"Qwen3 8B is still downloading: 43%, 15.5 GB of 36.0 GB. {deleted}"
+    )
+    again = "If you quit now, it has to be started again."
+    assert warning(("Qwen3 8B", 0, 0)) == f"Qwen3 8B is still downloading. {again}"
+    assert warning(("A", 1, 2), ("B", 0, 0), big=[("C", 999, 1000), ("D", 5, 5)]) == (
+        f"3 models are still downloading: A (50%), B (0%) and C (99%). {deleted}"
+    )
+    assert warning(*[(name, 1, 4) for name in "ABCDE"]) == (
+        f"5 models are still downloading: A (25%), B (25%), C (25%) and 2 more. {deleted}"
+    )
 
 
 def test_the_first_model_is_chosen_when_its_download_is_ready(gateway, pulls):

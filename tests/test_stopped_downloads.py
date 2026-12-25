@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from cagentic import model_hub, pull_cleanup, pull_repair, storage
+from cagentic import model_hub, pull_cleanup, pull_records, pull_repair, storage
 from cagentic.ollama_client import OllamaClient
 
 NEW, OLD, OTHER = "a" * 64, "b" * 64, "c" * 64
@@ -28,7 +28,9 @@ def blobs(monkeypatch, tmp_path):
     folder.mkdir(parents=True)
     (folder.parent / "manifests").mkdir()
     (folder / f"sha256-{OLD}").write_bytes(b"installed long ago")
-    return folder
+    yield folder
+    while _managers:  # a worker left running would write into the next test
+        _managers.pop().stop(2)
 
 
 class _Ollama:
@@ -112,6 +114,9 @@ def _names(blobs):
     return sorted(p.name.replace("sha256-", "")[:1] + p.name[71:] for p in blobs.iterdir())
 
 
+_managers = []
+
+
 def _manager(ollama, **kw):
     manager = model_hub.PullManager(
         lambda: ollama,
@@ -120,6 +125,7 @@ def _manager(ollama, **kw):
         **kw,
     )
     manager.CLEANUP_DELAYS = (0.05, 0.05, 0.05)
+    _managers.append(manager)
     return manager
 
 
@@ -166,7 +172,7 @@ def test_cancel_works_while_the_registry_says_nothing(blobs, monkeypatch, who):
     monkeypatch.delenv("http_proxy", raising=False)
     manager.start(MODEL)
     conn = mute.asked()
-    worker = next(t for t in threading.enumerate() if t.name == "cagentic-pull")
+    worker = manager._runs[model_hub.pull_key(MODEL)].thread
     manager.cancel(MODEL)
     assert manager.list()[0]["state"] == "cancelled"
     worker.join(3)
@@ -223,6 +229,27 @@ def test_cancelling_while_ollama_checks_the_files_removes_the_model_it_goes_on_t
     assert storage.list_values("unfinished_downloads") == []
 
 
+def test_cancel_stops_a_file_that_is_fetched_again_because_it_was_damaged(blobs):
+    # Ollama had been checking it, and from then on every Cancel waited for the whole download.
+    class _Damaged(_Ollama):
+        tries = 0
+
+        def pull_stream(self, model):
+            self.tries += 1
+            if self.tries == 1:
+                yield {"status": "verifying sha256 digest"}
+                yield {"error": "digest mismatch, file must be downloaded again"}
+            yield from super().pull_stream(model)
+
+    ollama = _Damaged(blobs)
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    assert ollama.started.wait(5)
+    manager.cancel(MODEL)
+    _until(lambda: _names(blobs) == ["b"])
+    _until(lambda: manager.list()[0]["status"] == "Cancelled. Nothing was kept.")
+
+
 def test_cancelling_an_update_too_late_keeps_the_model_and_says_it_is_there(blobs):
     ollama = _Finishing(blobs, installed=["xbig:latest"])
     manager = _manager(ollama)
@@ -262,6 +289,60 @@ def test_a_model_that_cannot_fit_is_refused_before_it_fills_the_disk(blobs, monk
     assert not ollama.started.is_set() and _names(blobs) == ["b"]
 
 
+@pytest.mark.parametrize("sparse", [True, False])
+def test_what_is_free_for_a_download_is_what_the_running_ones_leave(blobs, monkeypatch, sparse):
+    # Two that fit alone filled the disk together, hours later. The room is taken as the bytes
+    # come, except on a drive without sparse files (exFAT), where it is gone from the first on.
+    disk = type("Usage", (), {"free": 50_000_000_000})
+    monkeypatch.setattr(pull_cleanup.shutil, "disk_usage", lambda _path: disk)
+    monkeypatch.setattr(
+        pull_cleanup,
+        "_on_disk",
+        lambda path: 36_000_000_000 if path.exists() and not sparse else 0,
+    )
+    ollama = _Silent(blobs)
+    plans = {
+        MODEL: pull_repair.Plan("", {f"sha256:{NEW}": 36_000_000_000}),
+        "qwen3:8b": pull_repair.Plan("", {f"sha256:{'d' * 64}": 20_000_000_000}),
+    }
+    manager = _manager(ollama, plan=plans.get)
+    manager.start(MODEL)
+    assert ollama.started.wait(5)
+    ollama.started.clear()
+    manager.start("qwen3:8b")
+    if sparse:
+        _until(lambda: manager._pulls["qwen3:8b"]["state"] == "error")
+        assert manager._pulls["qwen3:8b"]["error"] == (
+            "This download needs 20.0 GB of disk space, and the drive Ollama saves models on has "
+            "50.0 GB free, but 36.0 GB of that is for downloads already running. Free some space "
+            "or delete a model you no longer use, then try again."
+        )
+    else:
+        assert ollama.started.wait(5)
+    assert manager._pulls[model_hub.pull_key(MODEL)]["state"] == "running"
+
+
+def test_a_disk_that_something_else_filled_names_what_is_missing(blobs, monkeypatch):
+    disk = type("Usage", (), {"free": 50_000_000_000})
+    monkeypatch.setattr(pull_cleanup.shutil, "disk_usage", lambda _path: disk)
+    ollama = _Silent(blobs)
+
+    def pull(_model):
+        yield {"status": "pulling", "digest": f"sha256:{NEW}", "total": 9, "completed": 5}
+        _half(blobs, NEW)
+        disk.free = 21_000_000_000
+        yield {"error": "write /models/blobs/sha256-1-partial: no space left on device"}
+
+    ollama.pull_stream = pull
+    plan = pull_repair.Plan("", {f"sha256:{NEW}": 36_000_000_000})
+    manager = _manager(ollama, plan=lambda _name: plan)
+    manager.start(MODEL)
+    _until(lambda: "a retry starts over" in manager.list()[0]["error"])
+    row = manager.list()[0]
+    assert "needs 36.0 GB" in row["error"] and "has 21.0 GB free." in row["error"]
+    assert row["completed"] == 0 and _names(blobs) == ["b"]
+
+
 def test_a_download_that_fails_for_good_is_removed(blobs):
     manager = _manager(_Ollama(blobs, end={"error": "no space left on device"}))
     manager.start(MODEL)
@@ -288,6 +369,163 @@ def test_a_download_cut_off_by_a_quit_is_removed_at_the_next_start(blobs):
     manager = _manager(stream)  # the app again
     assert manager.clear_interrupted() == 1
     assert _names(blobs) == ["b", "c-partial", "c-partial-0"]
+
+
+# Quitting in the middle of a night's download deleted it at the next start, and nothing said
+# that it had ever been asked for: no row, no sentence, no model (Dec 2026).
+
+
+def _app(ollama, closes="Cagentic", **kw):
+    manager = _manager(ollama, records=pull_records.Records(closes), **kw)
+    manager.recall()
+    return manager
+
+
+@pytest.fixture
+def process():
+    """Ends the process that has downloaded so far: the system lets go of its lock, no more."""
+    held = []
+
+    def another():
+        """Go on as a second process, while the first one lives. Returns what ends that one."""
+        signs, pull_records._signs = pull_records._signs, {}
+        held.extend(signs.values())
+        return lambda: [file.close() for file in signs.values()]
+
+    yield another
+    for file in [*held, *pull_records._signs.values()]:
+        file.close()
+    pull_records._signs.clear()
+
+
+def test_quitting_removes_the_half_model_and_the_next_start_says_it_did_not_finish(blobs, process):
+    ollama = _Ollama(blobs)
+    app = _app(ollama)
+    app.start(MODEL, "A B (Q4)")
+    assert ollama.started.wait(5)
+    assert [row["label"] for row in app.unfinished()] == ["A B (Q4)"]
+    app.stop()
+    assert _names(blobs) == ["b"] and not app.unfinished()
+    process()()
+    for _start in range(2):  # until somebody has read it
+        (row,) = _app(ollama).list()
+        assert (row["model"], row["label"], row["state"]) == (MODEL, "A B (Q4)", "error")
+        assert row["interrupted"] and row["can_retry"]
+        assert row["error"] == (
+            "This download didn't finish, because Cagentic was closed. "
+            "What had arrived was removed, so a retry starts over."
+        )
+        process()()
+    app = _app(ollama)
+    app.dismiss(MODEL)
+    process()()
+    assert _app(ollama).list() == []
+
+
+def test_a_crash_is_cleared_up_at_the_next_start_and_told(blobs, process):
+    ollama = _Ollama(blobs)
+    crashed = _app(ollama)
+    crashed.start(MODEL)
+    assert ollama.started.wait(5)
+    process()()
+    app = _app(ollama)
+    assert app.list()[0]["error"].endswith("was closed. What had arrived is being removed.")
+    assert app.clear_interrupted() == 1 and _names(blobs) == ["b"]
+    (row,) = app.list()
+    assert row["error"].endswith(
+        "was closed. What had arrived was removed, so a retry starts over."
+    )
+    ollama.end = {"status": "success"}  # "Try again"
+    app.start(MODEL)
+    _until(lambda: app.list()[0]["state"] == "done")
+    process()()
+    assert _app(ollama).list() == []
+
+
+def test_a_download_a_terminal_is_still_at_is_neither_cleared_nor_called_unfinished(blobs, process):
+    # Waiting for the internet, it looks just like one that was cut off: nothing moves.
+    ollama = _Ollama(blobs)
+    terminal = _app(ollama, "its terminal")
+    terminal.start(MODEL)
+    assert ollama.started.wait(5)
+    close = process()
+    app = _app(ollama)
+    assert app.list() == [] and app.clear_interrupted() == 0 and len(_names(blobs)) == 3
+    close()
+    app = _app(ollama)
+    assert app.list()[0]["error"].startswith(
+        "This download didn't finish, because its terminal was closed."
+    )
+    assert app.clear_interrupted() == 1 and _names(blobs) == ["b"]
+
+
+@pytest.mark.parametrize("how", ["cancelled", "ready", "failed", "failed and dismissed"])
+def test_what_has_an_end_is_not_brought_up_at_the_next_start(blobs, process, how):
+    ollama = _Ollama(blobs)
+    app = _app(ollama)
+    app.start(MODEL)
+    assert ollama.started.wait(5)
+    if how == "cancelled":
+        app.cancel(MODEL)
+        _until(lambda: _names(blobs) == ["b"])
+    else:
+        ollama.end = {"status": "success"} if how == "ready" else {"error": "file does not exist"}
+        if "dismissed" in how:  # after hours, when a failure is kept until it has been read
+            app._pulls[model_hub.pull_key(MODEL)]["started"] -= 3600
+        _until(lambda: not app.active())
+        app.stop()
+        if "dismissed" in how:
+            app.dismiss(MODEL)
+    process()()
+    assert _app(ollama).list() == []
+
+
+def test_why_a_download_failed_overnight_is_still_there_after_a_restart(
+    blobs, process, monkeypatch
+):
+    ollama = _Ollama(blobs, end={"error": "write /models/x: no space left on device"})
+    app = _app(ollama)
+    app.start(MODEL)
+    app._pulls[model_hub.pull_key(MODEL)]["started"] -= 3600
+    _until(lambda: "a retry starts over" in app.list()[0]["error"])
+    row = app.list()[0]
+    app.stop()
+    process()()
+    assert _app(ollama).list() == [row]
+
+
+def test_closed_while_ollama_checks_the_files_the_model_is_not_lost(blobs, process):
+    # Every byte is here and Ollama installs the model by itself, but until it has, the next start
+    # took the file for the rest of a stopped download, and deleted it under its hands.
+    ollama = _Finishing(blobs)
+    app = _app(ollama)
+    app.start(MODEL)
+    assert ollama.started.wait(5)
+    assert not app.unfinished()  # nothing to warn of
+    app.stop()
+    process()()
+    app = _app(ollama)
+    app.clear_interrupted()
+    ollama.go_on.set()
+    _until(lambda: app.list()[0]["state"] == "done")
+    assert app.list()[0]["status"] == "Ready to use" and _names(blobs) == ["a", "b"]
+    process()()
+    assert _app(ollama).list() == []
+
+
+def test_an_update_that_was_cut_off_is_called_one(blobs, process):
+    ollama = _Finishing(blobs, installed=[MODEL])
+    ollama.pull_stream = lambda _model: _Ollama.pull_stream(ollama, _model)
+    app = _app(ollama)
+    app.start(MODEL)
+    assert ollama.started.wait(5)
+    app.stop()
+    process()()
+    app = _app(ollama)
+    app.LOOK_EVERY = 0.0
+    for _look in range(3):  # the one that was there before doesn't make it "Ready to use"
+        assert app.list()[0]["error"].startswith("This update didn't finish, because Cagentic was")
+        time.sleep(0.02)
 
 
 def test_a_complete_file_goes_too_unless_an_installed_model_uses_it(blobs):

@@ -138,9 +138,12 @@ def hand_over_small_files(
     return given
 
 
-def no_room(needed: int, free: int, folder: Path) -> str:
-    """The error for a download that can't fit; `model_hub.explain_pull_error` words it."""
-    return f"not enough space: {needed} bytes needed in {folder}, {free} bytes free"
+def no_room(needed: int, free: int, folder: Path, taken: int = 0) -> str:
+    """The error for a download that can't fit; `model_hub.pull_problem` words it.
+
+    *taken* is how much of what is free the downloads that are running will still fill."""
+    said = f"not enough space: {needed} bytes needed in {folder}, {free} bytes free"
+    return f"{said}, {taken} bytes taken" if taken else said
 
 
 def is_damaged_leftover(message: str) -> bool:

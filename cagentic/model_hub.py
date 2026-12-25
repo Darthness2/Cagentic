@@ -32,12 +32,12 @@ from bisect import bisect_left
 from collections import Counter
 from functools import cache
 from itertools import islice
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, Sequence
 from urllib.parse import quote
 
 import requests
 
-from . import hang_up, hardware, pull_cleanup, pull_progress, pull_repair
+from . import hang_up, hardware, pull_cleanup, pull_progress, pull_records, pull_repair
 from .fmt import fmt_bytes
 from .ollama_client import model_key
 
@@ -1224,7 +1224,18 @@ class _Run:
         self.finishing = False
         self.installed = False  # and now it has: only our own check is left
         self.removed = False  # something of it had arrived, and was deleted again
+        self.cut_off = False  # nobody stopped it: Cagentic is closing
+        self.resumed = False  # and this one sees it through after the next start
+        self.up_to_date = False  # it is installed, and nothing has to be fetched
         self.over = False
+        self.thread: threading.Thread | None = None
+
+    def stop(self) -> None:
+        """End it at once, whatever it is waiting for."""
+        self.cancel.set()
+        self.nudge.set()
+        if not self.finishing:  # then Ollama goes on by itself, and is followed to the end
+            self.call.hang_up()
 
     def progress(self) -> dict[str, int]:
         done, sizes = zip(*self.layers.values()) if self.layers else ((), ())
@@ -1271,9 +1282,11 @@ class PullManager:
     finding out; `start(anyway=True)` skips it.
     `track` returns the `pull_cleanup.Unfinished` that notes a download's files.
     `on_ready` is told the name of a model that can be used now, just before its row says so.
+    `records` writes down what runs, so that the next start can say what this one's end cut off.
     `ollama_downloads` puts all of these together for a real Ollama.
     """
 
+    ENGINE = "Ollama"  # `local_models.Downloads` is the same for Magnitude
     # Seconds a row stays once it is over. A failed one stays until it is dismissed or retried:
     # a download left running used to fail and be gone, reason and all, by the time anyone
     # looked. "Ready to use" went after five minutes, so nobody who had left the computer with
@@ -1305,6 +1318,7 @@ class PullManager:
         check: Callable[[str], str] | None = None,
         track: Callable[[str], Any] | None = None,
         on_ready: Callable[[str], None] | None = None,
+        records: pull_records.Records | None = None,
     ) -> None:
         self._client_factory = client_factory
         self._on_change = on_change
@@ -1328,37 +1342,28 @@ class PullManager:
         self._pulls: dict[str, dict] = {}
         self._runs: dict[str, _Run] = {}
         self._looked = 0.0
+        self._records = records or pull_records.Records()
 
-    def start(self, model: str, label: str = "", anyway: bool = False) -> dict:
-        model = _own_name(clean_model_name(model))
-        if not valid_model_name(model):
+    def _name(self, model: str) -> str:
+        """What to download *model* by, however it was typed. ValueError says it is no model."""
+        name = _own_name(clean_model_name(model))
+        if not valid_model_name(name):
             raise ValueError(
                 "That isn't a model name. Use one like qwen3:8b, or paste the address of "
                 "the model's page on ollama.com or huggingface.co."
             )
-        run = _Run(model, anyway)
+        return name
+
+    def start(self, model: str, label: str = "", anyway: bool = False) -> dict:
+        return self._start(_Run(self._name(model), anyway), label)
+
+    def _start(self, run: _Run, label: str) -> dict:
         with self._lock:
             current = self._pulls.get(run.key)
             if current and current["state"] == "running":
                 self._runs[run.key].nudge.set()  # it may be waiting for its next try: now, then
                 return self._row(run.key)
-            entry = {
-                "model": model,
-                "label": (label or model)[:200],
-                "state": "running",
-                "status": "Starting download…",
-                "completed": 0,
-                "total": 0,
-                "error": "",
-                "detail": "",
-                "warning": "",
-                "blocked": False,  # refused by `check`: can still be downloaded on purpose
-                "can_retry": False,  # whether starting it again could end better
-                "attempt": 1,
-                "started": time.time(),
-                "finished": 0.0,
-            }
-            self._pulls[run.key] = entry
+            self._pulls[run.key] = self._entry(run.model, label)
             earlier = self._runs.get(run.key)
             if earlier is not None and not earlier.over:
                 # Cancelled a moment ago and still winding down. If Ollama has installed the
@@ -1366,8 +1371,31 @@ class PullManager:
                 run.had = earlier.had
             self._runs[run.key] = run
             row = self._row(run.key)
-        threading.Thread(target=self._work, args=(run,), name="cagentic-pull", daemon=True).start()
+        run.thread = threading.Thread(
+            target=self._work, args=(run,), name="cagentic-pull", daemon=True
+        )
+        run.thread.start()
         return row
+
+    @staticmethod
+    def _entry(model: str, label: str) -> dict:
+        return {
+            "model": model,
+            "label": (label or model)[:200],
+            "state": "running",
+            "status": "Starting download…",
+            "completed": 0,
+            "total": 0,
+            "error": "",
+            "detail": "",
+            "warning": "",
+            "blocked": False,  # refused by `check`: can still be downloaded on purpose
+            "can_retry": False,  # whether starting it again could end better
+            "interrupted": False,  # it failed because Cagentic was closed
+            "attempt": 1,
+            "started": time.time(),
+            "finished": 0.0,
+        }
 
     def cancel(self, model: str) -> bool:
         # The entry lands in "cancelled" now rather than when the worker next hears from
@@ -1380,26 +1408,24 @@ class PullManager:
             entry = self._pulls.get(key)
             if not run or not entry or entry["state"] != "running":
                 return False
-            run.cancel.set()
-            run.nudge.set()
+            run.stop()
             if run.installed:  # it is all here and stays: only the check afterwards is skipped
                 entry.update(state="done", status="Ready to use", finished=time.time())
             else:
                 entry.update(
                     state="cancelled", status="Cancelled", can_retry=True, finished=time.time()
                 )
-            # With every byte here Ollama goes on by itself, and is followed to the end.
-            call = None if run.finishing else run.call
-        if call is not None:
-            call.hang_up()
+        self._records.end(key)
         return True
 
     def dismiss(self, model: str) -> None:
         key = pull_key(clean_model_name(model))
         with self._lock:
             entry = self._pulls.get(key)
-            if entry and entry["state"] != "running":
-                self._drop(key)
+            if not entry or entry["state"] == "running":
+                return
+            self._drop(key)
+        self._records.end(key)
 
     def _drop(self, key: str) -> None:
         self._pulls.pop(key, None)
@@ -1412,30 +1438,47 @@ class PullManager:
                 if now - entry["finished"] > self.KEEP.get(entry["state"], math.inf):
                     self._drop(key)
             rows = [self._row(key) for key in self._pulls]
-            settled = [
-                r for r in rows if r["state"] == "done" and now - r["finished"] >= self.LOOK_EVERY
-            ]
-            look = bool(settled) and now - self._looked >= self.LOOK_EVERY
+            open_ends = any(
+                r["state"] == "done" and now - r["finished"] >= self.LOOK_EVERY or r["interrupted"]
+                for r in rows
+            )
+            look = open_ends and now - self._looked >= self.LOOK_EVERY
             if look:
                 self._looked = now
         if look:
             # On its own thread: an Ollama that is slow to answer must not hold up the page.
-            threading.Thread(
-                target=self._drop_deleted, name="cagentic-pull-look", daemon=True
-            ).start()
+            threading.Thread(target=self._compare, name="cagentic-pull-look", daemon=True).start()
         return in_order(rows)
 
-    def _drop_deleted(self) -> None:
-        """A model can be deleted after its download, here or in a terminal: not "ready" then."""
+    def _compare(self) -> None:
+        """Hold the rows against what is installed.
+
+        A model can be deleted after its download, here or in a terminal: not "ready" then. And
+        one that Cagentic was closed on may have had every byte, so that Ollama installed it.
+        """
         asked = time.time()
         try:
             here = {pull_key(str(m["name"])) for m in self._client_factory().list_models_detailed()}
         except Exception:
             return  # nobody to ask, so nothing is known
+        came = []
         with self._lock:
             for key, entry in list(self._pulls.items()):
-                if entry["state"] == "done" and entry["finished"] < asked and key not in here:
+                if entry["finished"] >= asked:
+                    continue
+                if entry["state"] == "done" and key not in here:
                     self._drop(key)
+                elif entry["interrupted"] and key in here and not self._runs[key].had:
+                    came.append(key)
+                    entry.update(
+                        state="done",
+                        status="Ready to use",
+                        error="",
+                        can_retry=False,
+                        interrupted=False,
+                    )
+        for key in came:
+            self._records.end(key)
 
     def _row(self, key: str) -> dict:
         """The row as it is now: how fast, how long still, and what it is waiting for.
@@ -1482,6 +1525,16 @@ class PullManager:
         with self._lock:
             return any(e["state"] == "running" for e in self._pulls.values())
 
+    def unfinished(self) -> Sequence[dict]:
+        """Rows of the downloads that closing Cagentic now would end (see `stop`)."""
+        with self._lock:
+            keys = [key for key, run in self._runs.items() if self._half_done(run)]
+            return in_order([self._row(key) for key in keys])
+
+    def _half_done(self, run: _Run) -> bool:
+        running = self._pulls[run.key]["state"] == "running" and not run.over
+        return running and not run.finishing and not run.installed
+
     def _update(self, run: _Run, **changes: Any) -> None:
         with self._lock:
             entry = self._pulls.get(run.key)
@@ -1514,10 +1567,19 @@ class PullManager:
 
     def _work(self, run: _Run) -> None:
         try:
-            if run.anyway or not self._blocked(run):
-                self._end(run, *self._download(run))
+            if not run.anyway and self._blocked(run):
+                return
+            self._records.begin(run.key, run.model, self._look_up(run).get("label") or run.model)
+            if run.cancel.is_set() and not run.cut_off:
+                self._records.end(run.key)
+            self._end(run, *self._download(run))
         finally:
             run.over = True
+
+    def _look_up(self, run: _Run) -> dict:
+        """The row of a run as it stands; nothing if a newer one has taken its place."""
+        with self._lock:
+            return dict(self._pulls.get(run.key) or {}) if self._runs.get(run.key) is run else {}
 
     def _download(self, run: _Run) -> tuple[str, PullProblem | None, str]:
         """Every connection it takes: (state, what went wrong, Ollama's own words for it)."""
@@ -1531,9 +1593,12 @@ class PullManager:
             except Exception as exc:  # the worker must always land in a final state
                 if run.cancel.is_set():
                     return "cancelled", None, ""
+                if run.up_to_date:
+                    return "here", None, ""
                 raw = str(exc) or exc.__class__.__name__
                 away = exc.__class__.__name__ == "OllamaUnreachableError"
-            problem = pull_problem(raw, run.model)
+                # Magnitude's failures come with their meaning (`local_models.Downloads`).
+                problem = getattr(exc, "problem", None) or pull_problem(raw, run.model)
             run.failures += 1
             run.damaged += problem.passes == DAMAGED
             if run.failures <= len(self._delays) or not run.failures % 100:  # it may be days
@@ -1597,8 +1662,13 @@ class PullManager:
             with self._files:
                 if self._owns(run):
                     self._forget(run)
+                    self._records.end(run.key)
             self._changed()  # whoever asked for it didn't know
-            self._update(run, state="done", status="Already on this computer", finished=time.time())
+            said = "Ready to use" if run.resumed else "Already on this computer"
+            self._update(run, state="done", status=said, detail="", finished=time.time())
+            return
+        if run.cut_off:
+            self._leave(run)
             return
         if state == "done":
             with self._lock:
@@ -1618,12 +1688,27 @@ class PullManager:
             can_retry=problem is None or problem.can_retry,
             finished=time.time(),
         )
+        self._keep_failure(run)
         self._clear(run, problem)
+        self._keep_failure(run)
+
+    def _keep_failure(self, run: _Run) -> None:
+        """A reason that nobody may have read yet is still there after a restart.
+
+        One that came within a minute of the click has been read.
+        """
+        row = self._look_up(run)
+        if row.get("state") == "error":
+            if row["finished"] - row["started"] > 60:
+                self._records.failed(run.key, row)
+            else:
+                self._records.end(run.key)
 
     def _ready(self, run: _Run) -> None:
         with self._files:
             if self._owns(run):
                 self._forget(run)
+                self._records.end(run.key)
         self._changed()
         warning = ""
         if self._load_check is not None:
@@ -1643,7 +1728,7 @@ class PullManager:
         self._update(
             run,
             state="done",
-            status="Downloaded, but Ollama can't run it" if warning else "Ready to use",
+            status=f"Downloaded, but {self.ENGINE} can't run it" if warning else "Ready to use",
             warning=warning,
             detail="",  # of a wait it got over
             finished=time.time(),
@@ -1661,6 +1746,7 @@ class PullManager:
     def _clear(self, run: _Run, problem: PullProblem | None) -> None:
         """Delete what a stopped download brought in, however long Ollama holds on to it."""
         error, cancelled = problem.text if problem else "", problem is None
+        tracked = self._tracked.get(run.key)
         if cancelled and run.here:
             self._say(run, "Cancelled. Removing what had arrived…")
         for delay in (*self.CLEANUP_DELAYS, None):
@@ -1681,7 +1767,12 @@ class PullManager:
                     run, "Cancelled. Some files are still in use, so Cagentic removes them later."
                 )
             return
+        self._say(run, completed=0)
         if problem:
+            if problem is DISK_FULL and tracked is not None and run.plan is not None:
+                room = tracked.room(run.plan.files)
+                if room is not None and room[0] > room[1]:  # then say how much is missing
+                    error = pull_problem(pull_repair.no_room(*room)).text
             if run.removed:
                 again = ", so a retry starts over" if problem.can_retry else ""
                 error = f"{error} What had arrived was removed{again}."
@@ -1769,10 +1860,111 @@ class PullManager:
                 self._tracked.pop(run.key, None)
             return gone if tracked.touched or not gone else None
 
+    # -- closing, and the next start --
+
+    def stop(self, seconds: float = 8.0) -> None:
+        """Cagentic is closing: end what runs, and delete what has arrived, as after a Cancel.
+
+        Nobody pressed Cancel, though, so the next start says what didn't finish (`recall`). What
+        can't be deleted within *seconds* is deleted then. A model whose every byte is here is
+        left to Ollama, which installs it without us.
+        """
+        with self._lock:
+            runs = [run for run in self._runs.values() if not run.over]
+            for run in runs:
+                if self._half_done(run):
+                    run.cut_off = True
+                    run.stop()
+        end = time.monotonic() + seconds
+        for run in runs:
+            if run.thread is not None and not run.finishing:
+                run.thread.join(max(0.0, end - time.monotonic()))
+
+    def _leave(self, run: _Run) -> None:
+        for delay in (0.5, 1.0, 2.0, 4.0, None):
+            gone = self._discard(run)
+            if gone is not False:
+                self._records.add(run.key, removed=run.removed)
+                return
+            if delay is not None:
+                time.sleep(delay)
+
+    def recall(self) -> None:
+        """Rows for what an earlier run of Cagentic left: cut off by its end, or failed in it."""
+        for record in self._records.left():
+            model = str(record["model"])
+            run = _Run(model, anyway=False)
+            run.over, run.had = True, bool(record.get("had"))
+            entry = self._entry(model, str(record.get("label") or ""))
+            if record.get("row"):
+                entry.update({k: v for k, v in record["row"].items() if k in entry})
+            else:
+                what = "This update" if run.had else "This download"
+                entry.update(
+                    state="error",
+                    status="Didn't finish",
+                    error=f"{what} didn't finish, because {record.get('closes')} was closed.",
+                    can_retry=True,
+                    interrupted=True,
+                    started=float(record.get("started") or time.time()),
+                    finished=time.time(),
+                )
+                if record.get("removed"):
+                    entry["error"] += " What had arrived was removed, so a retry starts over."
+                elif pull_cleanup.is_noted(model):
+                    entry["error"] += " What had arrived is being removed."
+            with self._lock:
+                if run.key in self._pulls:
+                    continue  # started again already
+                self._pulls[run.key], self._runs[run.key] = entry, run
+            self._records.failed(run.key, entry)
+
     def clear_interrupted(self) -> int:
         """Clear what downloads cut off by a quit or a power cut left on the disk."""
-        with self._files:
-            return pull_cleanup.clear_interrupted(lambda model: pull_key(model) in self._tracked)
+        cleared = 0
+        for model in pull_cleanup.noted():
+            key = pull_key(model)
+            if key in self._tracked or self._records.elsewhere(key):
+                continue
+            left = pull_cleanup.Unfinished(None, model)
+            if left.whole() and self._see_through(key):
+                continue
+            left.settle()  # takes seconds, so a new download of it isn't made to wait for that
+            with self._files:
+                if key in self._tracked:
+                    continue
+                others = list(self._tracked.values())
+                gone = left.remove(lambda digest: any(digest in t.seen for t in others))
+            cleared += gone
+            self._cleared(key, gone)
+        return cleared
+
+    def _see_through(self, key: str) -> bool:
+        """Finish a download that Cagentic was closed on with every byte here.
+
+        Ollama was checking the files, and may be at it still. Deleted under its hands, the model
+        would be lost for a restart that took two seconds.
+        """
+        with self._lock:
+            entry = self._pulls.get(key)
+            if not entry or not entry["interrupted"]:
+                return False  # one that was cancelled, and couldn't be cleared then
+        run = _Run(entry["model"], anyway=True)
+        run.resumed = True
+        self._start(run, entry["label"])
+        return True
+
+    def _cleared(self, key: str, gone: bool) -> None:
+        with self._lock:
+            entry = self._pulls.get(key)
+            if not gone or not entry or not entry["interrupted"] or entry["state"] != "error":
+                return
+            entry["error"] = entry["error"].replace(
+                "What had arrived is being removed.",
+                "What had arrived was removed, so a retry starts over.",
+            )
+            row = dict(entry)
+        self._records.failed(key, row)
 
     def _look_ahead(self, run: _Run, client: Any) -> None:
         """Learn every file of the download before it begins; raises when they can't fit."""
@@ -1798,24 +1990,26 @@ class PullManager:
         self._update(run, **run.progress())
         if room is not None:
             needed, free, folder = room
-            free = max(0, free - self._promised(run))
-            if needed > free:
-                raise RuntimeError(pull_repair.no_room(needed, free, folder))
-
-    def _nothing_to_fetch(self, run: _Run) -> bool:
-        """Whether an installed model is up to date, as far as its registry says anything."""
-        if self._plan is None:
-            return False
-        return run.plan is None or run.before >= set(run.plan.files)
+            taken = min(free, self._promised(run))
+            if needed > free - taken:
+                raise RuntimeError(pull_repair.no_room(needed, free, folder, taken))
 
     def _promised(self, run: _Run) -> int:
         """Bytes the other running downloads are still going to write."""
         with self._lock:
-            return sum(
-                max(0, e["total"] - e["completed"])
-                for key, e in self._pulls.items()
-                if e["state"] == "running" and key != run.key
-            )
+            others = [
+                (self._runs[key], entry["total"] - entry["completed"])
+                for key, entry in self._pulls.items()
+                if entry["state"] == "running" and key != run.key
+            ]
+        promised = 0
+        for other, left in others:
+            tracked, plan = self._tracked.get(other.key), other.plan
+            # On a drive without sparse files (exFAT) all of a download's room is taken from its
+            # first byte on, and what is still to come has gone from the free space already.
+            room = tracked.room(plan.files) if tracked is not None and plan is not None else None
+            promised += max(0, left) if room is None else room[0]
+        return promised
 
     def _was_installed(self, client: Any, model: str) -> bool | None:
         try:
@@ -1831,6 +2025,7 @@ class PullManager:
             if run.cancel.is_set():
                 return "cancelled"
             run.call = call = hang_up.Call()
+            run.finishing = False  # it was, and one of the files turned out to be damaged
         run.meter.fresh()
         run.at = LOOKING
         # Nobody but the registry ends this wait, and it may be waiting on a dead line itself.
@@ -1850,11 +2045,15 @@ class PullManager:
         model, cancel = run.model, run.cancel
         if run.had is None:
             run.had = self._was_installed(client, model)
+            if run.had:
+                self._records.add(run.key, had=True)
         stream = self._split(model, cancel) if self._split is not None else None
         if stream is None:
             self._look_ahead(run, client)
-            if run.had and not run.failures and self._nothing_to_fetch(run):
-                return "here"
+            if run.had and not run.failures and self._plan is not None:
+                run.up_to_date = run.plan is None or run.before >= set(run.plan.files)
+                if run.plan is None:  # its registry says nothing, so neither would Ollama
+                    return "here"
             if self._prepare is not None and not cancel.is_set():
                 try:
                     self._prepare(model, cancel)
@@ -1885,7 +2084,9 @@ class PullManager:
                     tracked.saw(str(digest or event.get("stored") or ""))
                 if status == "success":
                     self._update(run, **run.all_here())
-                    return "done"
+                    # Asked for all the same: its name may stand for something newer now, made of
+                    # files that are here under another name.
+                    return "here" if run.up_to_date else "done"
                 if digest and event.get("total"):
                     silence.cancel()
                     done, size = int(event.get("completed") or 0), int(event["total"])
@@ -1928,6 +2129,7 @@ def ollama_downloads(
     on_ready: Callable[[str], None] | None = None,
     ensure_ollama: Callable[[], bool] | None = None,
     may_load: Callable[[Any, str], bool] | None = None,
+    closes: str = "its terminal",
 ) -> PullManager:
     """The downloads of the Ollama that *client* returns, with all the help they get.
 
@@ -1936,6 +2138,7 @@ def ollama_downloads(
 
     `may_load(client, model)` says whether a model may be loaded for a moment to see that it
     runs. Without it, only while nothing else is in memory.
+    *closes* is what somebody closed when a download didn't finish because of that.
     """
     from . import ollama_support, split_models  # both import this module
 
@@ -1974,6 +2177,7 @@ def ollama_downloads(
         repair=repair,
         track=lambda name: pull_cleanup.Unfinished(client(), name),
         split=lambda name, cancel: split_models.pull(client(), name, cancel),
+        records=pull_records.Records(closes),
     )
 
 
@@ -2025,6 +2229,12 @@ class PullProblem(NamedTuple):
     can_retry: bool = True  # False: trying again can't help, whatever the person does first
 
 
+DISK_FULL = PullProblem(
+    "There isn't enough disk space for this model. Free some space or delete a model you no "
+    "longer use, then try again."
+)
+
+
 def pull_problem(message: str, model: str = "") -> PullProblem:
     """What a pull error means for the person, and for the download.
 
@@ -2043,21 +2253,21 @@ def pull_problem(message: str, model: str = "") -> PullProblem:
     hub = _has(f"{model} {message}".lower(), "hf.co", "huggingface")
     # -- this computer --
     room = re.search(
-        r"not enough space: (\d+) bytes needed in (.*), (\d+) bytes free", message or ""
+        r"not enough space: (\d+) bytes needed in (.*), (\d+) bytes free(?:, (\d+) bytes taken)?",
+        message or "",
     )
     if room:
         drive = re.match(r"([A-Za-z]:)", room[2])
         where = f"drive {drive[1].upper()}" if drive else "the drive Ollama saves models on"
+        free = f"{fmt_bytes(int(room[3]))} free"
+        if room[4]:
+            free += f", but {fmt_bytes(int(room[4]))} of that is for downloads already running"
         return said(
             f"This download needs {fmt_bytes(int(room[1]))} of disk space, and {where} has "
-            f"{fmt_bytes(int(room[3]))} free. Free some space or delete a model you no longer "
-            "use, then try again.",
+            f"{free}. Free some space or delete a model you no longer use, then try again.",
         )
     if _has(m, "no space left", "not enough space", "disk full", "disk quota", "insufficient"):
-        return said(
-            "There isn't enough disk space for this model. Free some space or delete "
-            "a model you no longer use, then try again.",
-        )
+        return DISK_FULL
     if _has(m, "file too large", "file size exceeds", "file size limit"):
         return said(
             "The drive Ollama saves models on can't hold a file this big. That is usual for "

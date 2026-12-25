@@ -60,6 +60,7 @@ from . import (
 from . import config as _config
 from . import learn as _learn
 from .engine import process_user_input
+from .fmt import fmt_bytes
 from .ollama_client import can_chat
 from .providers import (
     MissingKeyError,
@@ -345,6 +346,15 @@ def _search_snippet(messages: list, needle: str, width: int = 90) -> str:
         text = " ".join(content[lo : lo + width].split())
         return ("…" if lo else "") + text + ("…" if lo + width < len(content) else "")
     return ""
+
+
+def _percent(row: dict) -> int:
+    """How much of a download is here; 100 only when it is ready."""
+    return min(99, 100 * int(row["completed"]) // int(row["total"])) if row["total"] else 0
+
+
+def _half_here(row: dict) -> bool:
+    return row["state"] == "running" and not (row["total"] and row["completed"] >= row["total"])
 
 
 def _upload_kind(path: Path) -> str:
@@ -676,7 +686,9 @@ class Gateway:
             on_ready=self._choose_if_first,
             ensure_ollama=self._ensure_ollama_running,
             may_load=self._can_load_beside,
+            closes="Cagentic",
         )
+        self.pulls.recall()
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
             make_room=lambda: self._make_room("ollama"),
@@ -834,6 +846,7 @@ class Gateway:
         backup_stop = getattr(self, "_backup_stop", None)
         if backup_stop is not None:
             backup_stop.set()
+        self.pulls.stop(0)
         if self.advertiser is not None:
             try:
                 self.advertiser.stop()
@@ -847,6 +860,7 @@ class Gateway:
             except Exception:
                 _log.warning("error shutting down gateway server", exc_info=True)
             self._server = None
+        self.pulls.stop()
         # Only the copy this process started: it is holding a model's worth of memory.
         magnitude.engine.stop()
 
@@ -2351,6 +2365,31 @@ class Gateway:
 
     def list_pulls(self) -> list[dict]:
         return model_hub.in_order([*self.pulls.list(), *self.big_pulls.list()])
+
+    def quit_warning(self) -> str:
+        """What quitting now would throw away, for the question before it; "" when nothing.
+
+        A download that ends with the app is a stopped one, and leaves nothing on the disk. A
+        night's work used to go that way without a word.
+        """
+        rows = [*self.pulls.unfinished(), *(p for p in self.big_pulls.list() if _half_here(p))]
+        if not rows:
+            return ""
+        if not any(p["completed"] for p in rows):
+            lost = "If you quit now, it has to be started again."
+        else:
+            lost = "If you quit now, what has arrived is deleted."
+        if len(rows) > 1:
+            names = [f"{p['label']} ({_percent(p)}%)" for p in rows[:3]]
+            if len(rows) > 3:
+                names.append(f"{len(rows) - 3} more")
+            listed = f"{', '.join(names[:-1])} and {names[-1]}"
+            return f"{len(rows)} models are still downloading: {listed}. {lost}"
+        row = rows[0]
+        if not row["completed"]:
+            return f"{row['label']} is still downloading. {lost}"
+        so_far = f"{fmt_bytes(row['completed'])} of {fmt_bytes(row['total'])}"
+        return f"{row['label']} is still downloading: {_percent(row)}%, {so_far}. {lost}"
 
     def cancel_pull(self, model: str) -> dict:
         (self.big_pulls if local_models.is_big(model) else self.pulls).cancel(model)
