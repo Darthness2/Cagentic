@@ -318,7 +318,7 @@ def delete(session_id: str) -> bool:
     existed = p.exists()
     p.unlink(missing_ok=True)
     # The engine's own log of the chat holds every word of it.
-    transcript.transcript_path(session_id).unlink(missing_ok=True)
+    transcript.forget(session_id)
     return storage.delete("sessions", session_id) or existed
 
 

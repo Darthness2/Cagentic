@@ -2901,7 +2901,7 @@ body {
 .st-label { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .st-label > label, .st-label > span { color: var(--text); font-size: var(--fs-sm); font-weight: 500; }
 .st-label > small { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; max-width: 46ch; text-wrap: pretty; }
-.st-label > small.pending { color: var(--warn); }
+.st-label > small.pending { color: var(--warn); overflow-wrap: anywhere; }
 .st-tag { margin-left: var(--s-2); color: var(--text-dim); font: 400 var(--fs-xs) var(--code); }
 .st-row.st-risk .st-label > small { color: var(--warn); }
 .st-value { font: var(--fs-xs) var(--code); color: var(--text-2); max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2923,6 +2923,7 @@ body {
 .st-mem-empty { padding: var(--s-4); color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; }
 .st-mem-row.leaving { opacity: 0; transform: translateX(6px); transition: opacity var(--t-slow) var(--ease), transform var(--t-slow) var(--ease); }
 .st-mem-filter { position: relative; display: flex; align-items: center; }
+.st-mem-filter[hidden] { display: none; }
 .st-mem-filter > .ico { position: absolute; left: var(--s-3); color: var(--text-dim); pointer-events: none; }
 .st-mem-filter > input { width: 100%; padding-left: calc(var(--s-3) + 22px); }
 .st-mem-filter > input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
@@ -3141,7 +3142,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 :root[data-density="compact"] .msg-body p { margin-bottom: var(--s-2); }
 :root[data-codewrap="on"] .codeblock pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 :root[data-stats="off"] .done-stats { display: none; }
-:root[data-starters="off"] .starter-prompts { display: none !important; }
+:root[data-starters="off"] .starter-prompts, :root[data-starters="off"] .j-empty-or { display: none !important; }
 :root[data-motion="reduce"] *, :root[data-motion="reduce"] *::before, :root[data-motion="reduce"] *::after {
   animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important;
 }

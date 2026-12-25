@@ -30,6 +30,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 import unicodedata
@@ -58,6 +59,7 @@ from . import (
     reasoning,
     routines,
     sessions,
+    storage,
     tuning,
 )
 from . import config as _config
@@ -85,6 +87,7 @@ from .providers import (
 from .providers import (
     warm_model_cache as _warm_model_cache,
 )
+from .services import transcript as _transcript
 from .services.compact import (
     SUMMARY_MARKER,
     chat_before,
@@ -94,7 +97,7 @@ from .services.compact import (
     summarised_turn,
 )
 from .token_count import count_messages
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups
 from .workspaces import WorkspaceError, WorkspacePolicy
 
 if TYPE_CHECKING:
@@ -645,6 +648,21 @@ Rules:
 _SKILL_STEPS_CHARS = 6000
 
 
+_KEY_WRAPPER = re.compile(
+    r"^(?:export\s+|set\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)\s*=\s*(?=[^=\s])|^Bearer\s+"
+)
+
+
+def _pasted_key(text: str) -> str:
+    """The key itself, out of what people paste.
+
+    A line of a .env file, quotes from a chat or an invisible character from a web page were
+    stored along with the key, and all the person got was a provider that refused it.
+    """
+    seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
+    return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
+
+
 def _skill_steps(path: object) -> str:
     """The instructions of a skill file, without its front matter."""
     from . import skills as _skills
@@ -744,6 +762,8 @@ class Gateway:
         self._routine_model = ""  # the one it runs on
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
+        # The app-wide approval switches, kept here while a chat with its own mode runs.
+        self._lent_flags: dict[str, bool] | None = None
         self._thread_context = threading.local()
         self._active_emit = None
         # Holds a chosen model together with its client, and with the start and end of a reply.
@@ -861,7 +881,12 @@ class Gateway:
         ports = [self.requested_port]
         if auto_port:
             ports.extend(range(self.requested_port + 1, min(65535, self.requested_port + 20) + 1))
+            # Then the usual ones, then whatever is free. The port is a setting inside the app, so
+            # one that can't be used must never be what keeps the app from opening.
+            ports.extend(port for port in range(8700, 8721) if port not in ports)
+            ports.append(0)
         server = None
+        refused = False
         last_error: OSError | None = None
         for candidate in ports:
             try:
@@ -870,7 +895,11 @@ class Gateway:
                 break
             except OSError as e:
                 last_error = e
-                if e.errno not in (errno.EADDRINUSE, 48, 98, 10048):
+                # Windows sets whole ranges aside for Hyper-V and WSL, other ones after a restart,
+                # and a low port can need an administrator. Both say "access denied", not "in use".
+                denied = e.errno in (errno.EACCES, 10013)
+                refused = refused or (denied and candidate == self.requested_port)
+                if not denied and e.errno not in (errno.EADDRINUSE, 48, 98, 10048):
                     break
         if server is None:
             detail = last_error or "no available port"
@@ -879,9 +908,8 @@ class Gateway:
         self.error = None
         self.port_fallback = self.port != self.requested_port
         if self.port_fallback:
-            self.start_notice = (
-                f"port {self.requested_port} was already in use; started on {self.port} instead"
-            )
+            why = "can't be used on this computer" if refused else "was already in use"
+            self.start_notice = f"port {self.requested_port} {why}; started on {self.port} instead"
         else:
             self.start_notice = None
         server.gateway = self  # type: ignore[attr-defined]
@@ -1172,10 +1200,17 @@ class Gateway:
         Off means the instructions never reach the prompt, so the model stops
         producing them at all rather than producing them for nobody: only the web
         page renders panels, and the phone strips them out of the reply.
+
+        One answer for the setting and the "Charts and tables" tool group. They were two
+        switches: with the group off the model was still told to draw, and with the setting
+        off the group went on saying "on" while its tool was held back.
         """
         raw_gw = self.config.get("gateway") if isinstance(self.config, dict) else None
         gw_cfg = raw_gw if isinstance(raw_gw, dict) else {}
-        return command_utils.boolean_value(gw_cfg.get("panels", True), True)
+        groups = self.agent.state.tool_groups
+        return command_utils.boolean_value(
+            gw_cfg.get("panels", True), True
+        ) and "widgets" in active_groups(groups)
 
     def _composed_suffix(
         self,
@@ -1208,11 +1243,36 @@ class Gateway:
         return "\n\n".join(part for part in parts if part)
 
     @staticmethod
-    def chat_config(session: dict | None) -> dict:
+    def _own_mode(session: dict | None) -> str | None:
+        """The approval mode this chat was given, or None when it has none of its own."""
+        raw = (session or {}).get("chat_config")
+        mode = raw.get("mode") if isinstance(raw, dict) else None
+        return permissions.normalize_mode(mode) if mode else None
+
+    def _approval_flags(self) -> dict[str, bool]:
+        """The app-wide approval switches, also while a chat with its own mode has them on loan."""
+        state = self.agent.state
+        return dict(
+            self._lent_flags
+            or {
+                field: getattr(state, field, False)
+                for field in permissions.CHAT_MODES["restricted"]
+            }
+        )
+
+    def _shared_mode(self) -> str:
+        flags = self._approval_flags()
+        return next(
+            (name for name, stands_for in permissions.CHAT_MODES.items() if stands_for == flags),
+            permissions.DEFAULT_CHAT_MODE,
+        )
+
+    def chat_config(self, session: dict | None) -> dict:
         """A chat's own profile and approval mode, normalised.
 
         Stored on the session so it travels with the chat: reopening it on the phone, the web page
-        or the terminal all find the same setting, and it survives a restart.
+        or the terminal all find the same setting, and it survives a restart. A chat nobody gave a
+        mode follows the app-wide switch, and reports that.
         """
         data = session if isinstance(session, dict) else {}
         raw = data.get("chat_config")
@@ -1230,7 +1290,7 @@ class Gateway:
         from .engine import EFFORT_LEVELS
 
         return {
-            "mode": permissions.normalize_mode(raw.get("mode")),
+            "mode": self._own_mode(data) or self._shared_mode(),
             "profile": {
                 "name": str(profile.get("name") or "").strip(),
                 "system_prompt": str(profile.get("system_prompt") or "").strip(),
@@ -1253,9 +1313,8 @@ class Gateway:
         previous_panels = getattr(state, "panels_enabled", True)
         previous_temperature = getattr(engine, "temperature", None)
         previous_effort = getattr(state, "effort", None)
-        previous_flags = {
-            field: getattr(state, field, False) for field in permissions.CHAT_MODES["restricted"]
-        }
+        shared = state is self.agent.state
+        lends_flags = shared and self._own_mode(session) is not None
 
         # Panels are a property of the *client*, not the chat: only the web page draws them, and
         # the phone strips them out of the reply. A client that says it cannot render them gets a
@@ -1275,17 +1334,27 @@ class Gateway:
             engine.temperature = profile["temperature"]
         if profile["effort"]:
             state.update(effort=profile["effort"])
-        state.update(**permissions.mode_flags(config["mode"]))
+        if lends_flags:
+            self._lent_flags = self._approval_flags()
+        # A chat without a mode of its own runs under the app-wide switches, which the shared
+        # state already holds. It used to be put in "restricted" here, so Auto-approve was on in
+        # Settings and every tool still asked.
+        if lends_flags or not shared:
+            state.update(**permissions.mode_flags(config["mode"]))
         # After the state changes, so the effort dial reaches the prompt it is injected into.
         engine.refresh_system_prompt()
         try:
             yield config
         finally:
-            if previous_temperature is not None:
+            # Only what this turn set goes back. Putting everything back undid a setting the
+            # person changed while the reply was running, though Settings had said "Saved".
+            if profile["temperature"] is not None and engine.temperature == profile["temperature"]:
                 engine.temperature = previous_temperature
-            if previous_effort is not None and profile["effort"]:
+            if profile["effort"] and state.effort == profile["effort"]:
                 state.update(effort=previous_effort)
-            state.update(**previous_flags)
+            if lends_flags:
+                flags, self._lent_flags = self._approval_flags(), None
+                state.update(**flags)
             if panels is not None:
                 state.update(panels_enabled=previous_panels)
 
@@ -1297,13 +1366,15 @@ class Gateway:
             return {"error": f"chat {chat_id} not found"}
 
         existing = self.chat_config(data)
-        merged = {
-            "mode": permissions.normalize_mode(existing["mode"] if mode is None else mode),
+        # None while the chat has no mode of its own: giving it a profile must not also pin it to
+        # whatever the app-wide switch says today.
+        own_mode = self._own_mode(data) if mode is None else permissions.normalize_mode(mode)
+        data["chat_config"] = {
+            "mode": own_mode,
             "profile": existing["profile"] if profile is None else profile,
         }
-        data["chat_config"] = merged
         normalised = self.chat_config(data)
-        data["chat_config"] = normalised
+        data["chat_config"] = {**normalised, "mode": own_mode}
         if target is None:
             sessions.save(data, touch=False)
         else:
@@ -1335,12 +1406,17 @@ class Gateway:
 
     def _refresh_shared_prompts(self) -> None:
         """Refresh both engines after changing their shared AppState."""
-        self.engine.refresh_system_prompt()
+        self._rebuild_suffix()  # turning charts off takes their instructions out as well
         if self.agent.engine is not self.engine:
             self.agent.engine.refresh_system_prompt()
 
     def _apply_shared_runtime_setting(self, key: str, value) -> bool:
         """Apply one global setting to the web and terminal engines."""
+        if key == "yolo" and self._lent_flags is not None:
+            # A chat with a mode of its own is running. It keeps that mode, and this is what
+            # goes back when it is done.
+            self._lent_flags["yolo"] = value
+            return True
         applied = command_utils.apply_runtime_setting(self.agent.state, self.engine, key, value)
         if self.agent.engine is not self.engine:
             applied = (
@@ -1363,13 +1439,14 @@ class Gateway:
         return applied
 
     def _persist_command_config(self) -> str | None:
+        """Save the settings. Returns what to tell the person when that fails."""
         try:
             _config.save(self.config)
             return None
         except (OSError, TypeError, ValueError) as exc:
-            _log.warning("gateway command could not save config", exc_info=True)
-            reason = getattr(exc, "strerror", None) or exc
-            return f"This works now, but it couldn't be saved ({reason}), so it is gone once Cagentic is closed."
+            _log.warning("could not save the settings", exc_info=True)
+            reason = getattr(exc, "strerror", None) or str(exc)
+            return f"Not saved ({reason}). The change lasts until you close Cagentic."
 
     # -- chats --------------------------------------------------------------
 
@@ -1492,8 +1569,16 @@ class Gateway:
         `_save_current` skips a chat with no messages, so emptying the engine is what makes
         those flushes no-ops.
         """
+        self.engine.learner.drop(self.engine.messages)  # nor remember what it said
         self.engine.reset()
         self.session["messages"] = []
+
+    def _drop_learning(self) -> None:
+        """What was just deleted must not come back as something Cagentic "noticed"."""
+        engines = [self.engine, self.agent.engine]
+        engines += [actor["engine"] for actor in self._actors.values()]
+        for engine in engines:
+            engine.learner.drop(engine.messages)
 
     def _interrupt_turn(self, timeout: float = 15.0) -> bool:
         """Abort any in-flight turn and wait for it to finish saving into the
@@ -2020,6 +2105,9 @@ class Gateway:
                 if actor is not None and actor["lock"].locked():
                     return {"error": _CHAT_BUSY}
                 self._actors.pop(chat_id, None)
+            # Asked while the chat is still there to say where it kept them.
+            folder = _safe_upload_name(chat_id)
+            attachments = [kept / folder for kept in self._upload_folders()] if folder else []
             try:
                 sessions.delete(chat_id)
             except OSError:
@@ -2029,6 +2117,8 @@ class Gateway:
                     "error": "The chat could not be deleted: another program is using its file. "
                     "Try again in a moment."
                 }
+            for copies in attachments:
+                shutil.rmtree(copies, ignore_errors=True)
             # Remove from any project
             for proj in projects.list_all():
                 if chat_id in proj.get("chats", []):
@@ -2336,9 +2426,11 @@ class Gateway:
             "tuning_defaults": tuning.defaults(),
             "user_name": self.agent.state.user_name or "",
             "stream": self.engine.stream,
-            "yolo": self.agent.state.yolo,
+            "yolo": self._approval_flags()["yolo"],
             "approvals": permissions.standing_answers(self.engine.state),
             "gateway_port": gateway_port,
+            # Where it listens now: another one after a change, or when that port was taken.
+            "gateway_port_active": self.port,
             "gateway_auto_start": command_utils.boolean_value(gw_cfg.get("auto_start", True), True),
             "panels": self.panels_enabled,
             # The Windows AppContainer is opt-in (appcontainer.py says why); the
@@ -2368,6 +2460,7 @@ class Gateway:
             "lan_url": self.lan_url() if self.lan else "",
             "workspace": str(self.agent.state.workspace),
             "version": __import__("cagentic").__version__,
+            "file_problem": _config.file_problem(),
         }
 
     # The settings page shows the tool groups by what they let the assistant do,
@@ -2411,7 +2504,7 @@ class Gateway:
                     "label": label,
                     "hint": hint,
                     "tools": len(names),
-                    "enabled": name in active,
+                    "enabled": self.panels_enabled if name == "widgets" else name in active,
                 }
             )
         return groups
@@ -3198,7 +3291,7 @@ class Gateway:
         if "yolo" in data:
             enabled = incoming_bool("yolo")
             if enabled is not None:
-                self.agent.state.update(yolo=enabled)
+                self._apply_shared_runtime_setting("yolo", enabled)
                 cfg["yolo"] = enabled
         if "gateway_port" in data:
             try:
@@ -3206,10 +3299,11 @@ class Gateway:
                 if isinstance(raw_port, bool):
                     raise ValueError
                 port = int(raw_port)
-                if 1 <= port <= 65535:
-                    _config.set_value(cfg, "gateway.port", port)
+                if not 1 <= port <= 65535:
+                    raise ValueError
+                _config.set_value(cfg, "gateway.port", port)
             except (TypeError, ValueError):
-                _log.warning("ignoring invalid gateway_port %r", data.get("gateway_port"))
+                errors.append("The port must be a number from 1 to 65535.")
         if "gateway_auto_start" in data:
             enabled = incoming_bool("gateway_auto_start")
             if enabled is not None:
@@ -3224,10 +3318,9 @@ class Gateway:
         if "panels" in data:
             enabled = incoming_bool("panels")
             if enabled is not None:
-                _config.set_value(cfg, "gateway.panels", enabled)
-                # The instructions live in the system prompt, so the change only takes
-                # effect once that prompt is rebuilt.
-                self._rebuild_suffix()
+                error = self._update_tool_groups({"widgets": enabled})
+                if error:
+                    errors.append(error)
         if "proactive_enabled" in data:
             enabled = incoming_bool("proactive_enabled")
             if enabled is not None:
@@ -3301,9 +3394,11 @@ class Gateway:
                 errors.append(f"{field} must be text")
                 continue
             # Empty removes the saved key. The key is stored and never sent back.
-            key = (raw_key or "").strip() or None
-            if key and (len(key) > 512 or any(ch.isspace() for ch in key)):
-                errors.append("That doesn't look like an API key.")
+            key = _pasted_key(raw_key or "") or None
+            if key and (len(key) > 512 or not key.isascii() or any(ch.isspace() for ch in key)):
+                errors.append(
+                    "That doesn't look like an API key. Copy it again and paste only the key."
+                )
                 continue
             _config.set_value(cfg, f"providers.{provider}.api_key", key)
             providers_changed = True
@@ -3321,11 +3416,14 @@ class Gateway:
             # the time this request returns rather than a minute later.
             self._refresh_model_list()
             self._use_new_key()
-        save_error = self._persist_command_config()
-        if save_error:
-            errors.append(save_error)
+        # Said out loud: this used to go to the log only, so Settings answered "Saved" on a full
+        # disk or a read-only folder and the change was gone after a restart.
+        not_saved = self._persist_command_config()
+        if not_saved:
+            errors.append(not_saved)
         result = self.get_settings()
         if errors:
+            # Once each: the effort dial saves on its own as well.
             result["error"] = "; ".join(dict.fromkeys(errors))
         return result
 
@@ -3382,7 +3480,7 @@ class Gateway:
                     "id": m.id,
                     "text": m.text,
                     "kind": m.kind,
-                    "kind_label": _memory.KINDS.get(m.kind, m.kind),
+                    "kind_label": _memory.KIND_LABELS.get(m.kind, m.kind),
                     "folder": m.scope,
                     "source": m.source,
                     "updated_at": m.updated_at,
@@ -3408,6 +3506,9 @@ class Gateway:
         from . import memory as _memory
 
         if data.get("all") is True:
+            # First, or a pass that is waiting for the model writes some of them back.
+            with self._actors_lock:
+                self._drop_learning()
             count = _memory.forget_all()
             self._refresh_shared_prompts()
             return {"ok": True, "forgotten": count, **self.memory_overview()}
@@ -3477,6 +3578,8 @@ class Gateway:
                 groups.discard(name)
         state.update(tool_groups=groups)
         _config.set_value(self.config, "tool_groups", sorted(groups))
+        if "widgets" in changes:
+            _config.set_value(self.config, "gateway.panels", changes["widgets"])
         self._refresh_shared_prompts()
         return None
 
@@ -3507,10 +3610,12 @@ class Gateway:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": "a chat is busy in another request"}
+                self._drop_learning()
                 self._actors.clear()
             # Detach the chat on screen first, or the save that precedes opening a
             # new one would write it straight back (the same trap delete_chat avoids).
             self._detach_current_session()
+            self._remove_attachments()
             removed = 0
             for entry in sessions.list_all():
                 chat_id = entry["id"]
@@ -3523,6 +3628,8 @@ class Gateway:
                 for proj in projects.list_all():
                     if chat_id in proj.get("chats", []):
                         projects.remove_chat(proj["id"], chat_id)
+            _transcript.forget_all()
+            storage.compact()
             self._new_chat_unlocked()
             return {
                 "removed": removed,
@@ -3576,21 +3683,34 @@ class Gateway:
 
         "Export chats" covered conversations only; memories, goals, calendar,
         inbox, tasks and notes had no way out but copying the database (audit
-        gap 7). Every secret-named field is dropped, so the file carries no
-        passwords or keys, and settings come with their secrets masked.
+        gap 7). Every secret-named field is dropped, in the settings too, so the
+        file carries no passwords or keys.
         """
+        from . import integrations as _integrations
         from . import notes as _notes
         from . import storage as _storage
 
         self._flush()
 
-        def scrub(value):
+        def scrub(value, key=""):
             if isinstance(value, dict):
-                return {k: scrub(v) for k, v in value.items() if not _config.is_secret_key(str(k))}
+                if key in ("env", "headers"):
+                    # An MCP server's keys go by any name here, so none of the values go along.
+                    return dict.fromkeys(value, "(left out)")
+                return {
+                    k: scrub(v, str(k))
+                    for k, v in value.items()
+                    if not _config.is_secret_key(str(k))
+                }
             if isinstance(value, list):
                 return [scrub(v) for v in value]
             return value
 
+        store = scrub(_storage.export_all(exclude=self._EXPORT_SKIP))
+        for calendar in store.get(_integrations._NS, []):
+            # A calendar's private address is its password: whoever has it can read everything.
+            if isinstance(calendar, dict) and calendar.get("url"):
+                calendar["url"] = urlparse(str(calendar["url"])).hostname or ""
         notes_out: dict[str, str] = {}
         try:
             for path in sorted(_notes.notes_dir(create=False).glob("*.md")):
@@ -3605,10 +3725,31 @@ class Gateway:
             "kind": "everything",
             "version": __import__("cagentic").__version__,
             "exported_at": int(time.time()),
-            "store": scrub(_storage.export_all(exclude=self._EXPORT_SKIP)),
+            "store": store,
             "notes": notes_out,
-            "settings": _config.redact_secrets(self.config),
+            "settings": scrub(self.config),
         }
+
+    def _upload_folders(self) -> list[Path]:
+        """Where chats kept their attachments: in the workspace and in each project's folder."""
+        folders = {self._default_workspace, self.agent.state.workspace}
+        for entry in sessions.list_all():
+            project = entry.get("project") or {}
+            if project.get("kind") == "gatewayFolder":
+                with contextlib.suppress(WorkspaceError):
+                    folders.add(self.workspace_policy.validate(project.get("value")))
+        return [folder / UPLOAD_DIR for folder in sorted(folders)]
+
+    def _remove_attachments(self) -> bool:
+        """Delete the files attached to every chat, while the chats still say where they are.
+
+        They are copies kept beside the workspace's own files, so without this "Delete all
+        chats" left each one behind where nobody would think to look. False if some stayed.
+        """
+        folders = self._upload_folders()
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
+        return not any(folder.exists() for folder in folders)
 
     # Folders and files under the config folder that hold the person's data.
     # Settings (config.json), the browser bridge key and the desktop app's own
@@ -3626,14 +3767,12 @@ class Gateway:
     _ERASE_FILES = ("reminders.json", "history")
 
     def erase_all_data(self) -> dict:
-        """Delete every chat, memory, note, skill, task, goal, event, inbox item,
-        routine, paired device and backup on this computer (audit gap 8).
+        """Delete every chat with its attachments, memory, note, skill, task, goal, event,
+        inbox item, routine, paired device and backup on this computer (audit gap 8).
 
         "Delete all chats" removed chats only, and the uninstaller leaves the
         folder behind, so there was no one place to start over from.
         """
-        import shutil
-
         from . import storage as _storage
 
         locked = self._interrupt_turn()
@@ -3643,10 +3782,15 @@ class Gateway:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": "a chat is busy in another request"}
+                self._drop_learning()
                 self._actors.clear()
             self._detach_current_session()
+            with self._context_lock:
+                self._pending_context.clear()
             root = _config.config_dir()
             failed: list[str] = []
+            if not self._remove_attachments():
+                failed.append("attachments")
             # Files first: the JSON mirrors would otherwise be migrated straight
             # back into the database the next time something lists them.
             for name in self._ERASE_DIRS:
@@ -3830,7 +3974,7 @@ class Gateway:
             # Collama-compat keys, kept for existing API clients.
             "workspace": str(self.agent.state.workspace),
             "effort": getattr(self.agent.state, "effort", "medium"),
-            "yolo": self.agent.state.yolo,
+            "yolo": settings["yolo"],
             "models": settings.get("models") or [],
         }
 
@@ -4320,7 +4464,6 @@ class Gateway:
             except RuntimeError:
                 return None
             shared = self.agent.state
-            shared_groups = set(shared.tool_groups) if shared.tool_groups else set()
             state = AppState(
                 workspace=self._default_workspace,
                 home=shared.home,
@@ -4330,7 +4473,7 @@ class Gateway:
                 insecure_ssl=shared.insecure_ssl,
                 tools_enabled=shared.tools_enabled,
                 effort=shared.effort,
-                tool_groups=shared_groups or None,
+                tool_groups=None if shared.tool_groups is None else set(shared.tool_groups),
                 mcp=shared.mcp,
                 browser=shared.browser,
                 active_model_spec=model_spec,
@@ -4610,58 +4753,36 @@ class Gateway:
             if not arg1:
                 lines = ["tool groups (✓ = sent to the model):"]
                 for g, names in sorted(TOOL_GROUPS.items()):
-                    mark = "✓" if g in active else "✗"
-                    lines.append(f"  {mark} {g} ({len(names)} tools)")
+                    on = self.panels_enabled if g == "widgets" else g in active
+                    lines.append(f"  {'✓' if on else '✗'} {g} ({len(names)} tools)")
                 return {"ok": True, "text": "\n".join(lines)}
             action = arg1.lower()
             group = arg2.lower()
-            if action == "enable" and group:
-                if group not in TOOL_GROUPS:
+            if action in ("enable", "disable") and group:
+                if self._update_tool_groups({group: action == "enable"}):
                     return {"ok": False, "text": f"unknown tool group '{arg2}'"}
-                groups = set(active)
-                groups.add(group)
-                agent.state.update(tool_groups=groups)
-                _cfg.set_value(cfg, "tool_groups", sorted(groups))
                 save_error = self._persist_command_config()
                 if save_error:
                     return {"ok": False, "text": save_error}
-                self._refresh_shared_prompts()
-                return {
-                    "ok": True,
-                    "text": f"enabled '{group}' — {len(groups)} group(s) active",
-                }
-            if action == "disable" and group:
-                if group not in TOOL_GROUPS:
-                    return {"ok": False, "text": f"unknown tool group '{arg2}'"}
-                groups = set(active)
-                groups.discard(group)
-                agent.state.update(tool_groups=groups)
-                _cfg.set_value(cfg, "tool_groups", sorted(groups))
-                save_error = self._persist_command_config()
-                if save_error:
-                    return {"ok": False, "text": save_error}
-                self._refresh_shared_prompts()
-                return {
-                    "ok": True,
-                    "text": f"disabled '{group}' — {len(groups)} group(s) active",
-                }
+                count = len(agent.state.tool_groups or ())
+                return {"ok": True, "text": f"{action}d '{group}' — {count} group(s) active"}
             return {
                 "ok": False,
                 "text": "usage: /groups  |  /groups enable <name>  |  /groups disable <name>",
             }
 
         if cmd == "yolo":
-            enabled = command_utils.switch_value(arg1, agent.state.yolo)
+            enabled = command_utils.switch_value(arg1, self._approval_flags()["yolo"])
             if enabled is None:
                 return {"ok": False, "text": "usage: /yolo [on|off]"}
-            agent.state.update(yolo=enabled)
-            cfg["yolo"] = agent.state.yolo
+            self._apply_shared_runtime_setting("yolo", enabled)
+            cfg["yolo"] = enabled
             save_error = self._persist_command_config()
             if save_error:
                 return {"ok": False, "text": save_error}
             return {
                 "ok": True,
-                "text": f"yolo mode: {'ON (auto-approve)' if agent.state.yolo else 'OFF (ask every time)'}",
+                "text": f"yolo mode: {'ON (auto-approve)' if enabled else 'OFF (ask every time)'}",
             }
 
         if cmd == "effort":

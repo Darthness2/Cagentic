@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -242,7 +243,13 @@ def apply(result: dict, workspace: Path | None) -> dict:
 
 
 def learn(
-    client: Any, model: str, messages: list[dict], *, user_name: str, workspace: Path | None
+    client: Any,
+    model: str,
+    messages: list[dict],
+    *,
+    user_name: str,
+    workspace: Path | None,
+    keep: Callable[[dict, Path | None], dict] = apply,
 ) -> dict:
     """One learning pass over `messages`, synchronously. Never raises."""
     try:
@@ -259,7 +266,7 @@ def learn(
         if not parsed:
             _log.info("learning pass: no JSON in the reply; nothing learned")
             return {}
-        changed = apply(parsed, workspace)
+        changed = keep(parsed, workspace)
         if any(changed.values()):
             _log.info("learning pass: %s", changed)
         return changed
@@ -278,6 +285,8 @@ class Learner:
         self.mark = 1
         self._lock = threading.Lock()
         self.thread: threading.Thread | None = None
+        self._drops = 0
+        self._writing = threading.Lock()
 
     def note_turn(self, tool_calls: int) -> None:
         self.turns += 1
@@ -308,15 +317,31 @@ class Learner:
         self.turns = 0
         self.tool_calls = 0
 
+    def drop(self, messages: list[dict]) -> None:
+        """Learn nothing from what was said so far, a pass already under way included.
+
+        For a chat or memories the person just deleted. A deleted chat used to get a last pass
+        like any chat that ends, so seconds after "Erase all data" Cagentic knew their name again.
+        """
+        self.restart(messages)
+        with self._writing:
+            self._drops += 1
+
     def run_async(
         self, client: Any, model: str, chunk: list[dict], *, user_name: str, workspace: Path | None
     ) -> bool:
         if not self._lock.acquire(blocking=False):
             return False
 
+        drops = self._drops
+
+        def _keep(result: dict, folder: Path | None) -> dict:
+            with self._writing:
+                return apply(result, folder) if drops == self._drops else {}
+
         def _run() -> None:
             try:
-                learn(client, model, chunk, user_name=user_name, workspace=workspace)
+                learn(client, model, chunk, user_name=user_name, workspace=workspace, keep=_keep)
             finally:
                 self._lock.release()
 

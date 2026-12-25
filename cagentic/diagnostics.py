@@ -31,6 +31,8 @@ def run(cfg: dict) -> dict:
         add("config", True, str(cfg_dir))
     except OSError as exc:
         add("config", False, str(exc))
+    if config.file_problem():
+        add("settings file", False, config.file_problem())
 
     model_spec = str(cfg.get("model") or "")
     if model_spec:
@@ -52,10 +54,10 @@ def run(cfg: dict) -> dict:
     # should be a line in `--doctor` rather than a mystery.
     if model_spec:
         try:
-            from .engine import chosen_groups, fetch_system_prompt_parts, groups_for_window
+            from .engine import fetch_system_prompt_parts, groups_for_window
             from .services.compact import approx_schema_tokens, approx_tokens
             from .state import AppState
-            from .tools import all_tool_schemas
+            from .tools import active_groups, all_tool_schemas
 
             groups_raw = cfg.get("tool_groups")
             probe_state = AppState(
@@ -65,7 +67,7 @@ def run(cfg: dict) -> dict:
             )
             window = context_window_for(model_spec, cfg)
             # What this model is really given: a small window gets fewer of the chosen tools.
-            chosen = chosen_groups(probe_state)
+            chosen = active_groups(probe_state.tool_groups)
             groups = groups_for_window(chosen, window)
             schemas = all_tool_schemas(groups) if groups else []
             prompt = fetch_system_prompt_parts(probe_state, groups=groups, window=window)

@@ -580,8 +580,10 @@ const _dialogReturnFocus=new WeakMap();
 // The last open dialog is the top one: the confirm can stack over the model browser.
 function _visibleDialog(){ const open=document.querySelectorAll('.modal:not(.hidden)'); return open[open.length-1]||null; }
 function _focusableIn(el){
-  return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-    .filter(node=>!node.hidden&&node.getClientRects().length);
+  // tabIndex: the tabs and radio buttons that are not chosen are reached with the arrow keys.
+  // Counting them as "first" and "last" let Shift+Tab walk out of the dialog.
+  return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]')]
+    .filter(node=>node.tabIndex>=0&&!node.hidden&&node.getClientRects().length);
 }
 function openDialog(target, initialSelector, returnFocus){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
@@ -596,25 +598,20 @@ function openDialog(target, initialSelector, returnFocus){
     (initial||_focusableIn(modal)[0]||modal).focus();
   });
 }
-// Letting go of the mouse outside a dialog, at the end of selecting text in it, arrives as a click
-// on the dark area around it. That closed the dialog and took what had been typed along.
-let _pressedOn=null;
-document.addEventListener('mousedown',e=>{ _pressedOn=e.target; },true);
-document.addEventListener('click',e=>{ if(e.target.classList?.contains('modal')&&_pressedOn!==e.target) e.stopPropagation(); },true);
 function closeDialog(target){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
   modal.classList.add('hidden');
   const opener=_dialogReturnFocus.get(modal); _dialogReturnFocus.delete(modal);
   syncSidebarUI();
-  if(_visibleDialog()) return;
   // The opener is often gone by now (a sidebar row that was re-rendered, a menu
   // item that closed), which used to leave focus on <body>. The composer is the
-  // place a keyboard user most likely wants next.
+  // place a keyboard user most likely wants next. A question that was asked on top of
+  // another dialog hands focus back into that one; it used to drop it behind both.
   requestAnimationFrame(()=>{
-    if(_visibleDialog()) return;
-    const el=document.activeElement;
+    const under=_visibleDialog(), el=document.activeElement;
     if(el&&el!==document.body&&el.isConnected&&!el.closest('.modal.hidden')) return;
-    if(opener&&opener.isConnected&&opener.getClientRects().length) opener.focus();
+    if(opener&&opener.isConnected&&opener.getClientRects().length&&(!under||under.contains(opener))) opener.focus();
+    else if(under) (_focusableIn(under)[0]||under).focus();
     else if(input&&!input.disabled) input.focus();
   });
 }
@@ -622,10 +619,18 @@ document.addEventListener('keydown',e=>{
   if(e.key!=='Tab') return;
   const modal=_visibleDialog(); if(!modal) return;
   const items=_focusableIn(modal); if(!items.length){ e.preventDefault(); modal.focus(); return; }
-  const first=items[0], last=items[items.length-1];
-  if(e.shiftKey&&document.activeElement===first){ e.preventDefault(); last.focus(); }
-  else if(!e.shiftKey&&document.activeElement===last){ e.preventDefault(); first.focus(); }
+  const first=items[0], last=items[items.length-1], outside=!modal.contains(document.activeElement);
+  if(e.shiftKey&&(outside||document.activeElement===first)){ e.preventDefault(); last.focus(); }
+  else if(!e.shiftKey&&(outside||document.activeElement===last)){ e.preventDefault(); first.focus(); }
 });
+// A click on the dimmed page closes a dialog. Selecting text in a field and letting go outside
+// the card also ends as a "click" there, and closed the dialog in the middle of an edit, so only
+// a press that began on the dimmed page counts.
+let _pressedOn=null;
+document.addEventListener('pointerdown',e=>{ _pressedOn=e.target; },true);
+document.addEventListener('click',e=>{
+  if(e.detail&&e.target!==_pressedOn&&e.target.matches&&e.target.matches('.modal')) e.stopPropagation();
+},true);
 
 // ---- HUD --------------------------------------------------------------------
 const HUD_RX = /```hud\s*\n?([\s\S]*?)```/g;
@@ -1898,7 +1903,7 @@ function showEmpty() {
   wrap.innerHTML=none
     ?'<h1 class="j-empty-title"></h1><p class="j-empty-sub"></p><div id="firstModel" class="first-model"></div>'
     :'<h1 class="j-empty-title">'+esc(greeting())+'</h1>'+
-      '<p class="j-empty-sub">Ask anything, or start with one of these.</p>';
+      '<p class="j-empty-sub">Ask anything<span class="j-empty-or">, or start with one of these</span>.</p>';
   log.appendChild(wrap);
   syncModelNeed(); drawFirstModel();
   $('#starterPromptsTitle').hidden=none;
@@ -3138,8 +3143,12 @@ function speak(text){
 let _speechRun=0;
 function populateVoiceSelect(){
   const sel=$('#setVoice'); if(!sel) return;
+  // Every voice, this device's language first. Only the English ones used to be listed, so
+  // someone who chats in Dutch could not pick the Dutch voice they have.
+  const mine=(navigator.language||'en').slice(0,2).toLowerCase(), rank=v=>{ const l=v.lang.slice(0,2).toLowerCase(); return l===mine?0:l==='en'?1:2; };
   sel.innerHTML='<option value="">Auto</option>'+
-    voices.filter(v=>/^en/i.test(v.lang)).map(v=>'<option value="'+esc(v.name)+'">'+esc(v.name+' — '+v.lang)+'</option>').join('');
+    [...voices].sort((a,b)=>rank(a)-rank(b)||a.lang.localeCompare(b.lang)||a.name.localeCompare(b.name))
+      .map(v=>'<option value="'+esc(v.name)+'">'+esc(v.name+' — '+v.lang)+'</option>').join('');
   sel.value=state.voiceName||'';
 }
 
@@ -3330,7 +3339,7 @@ $('#ctxMenu').addEventListener('focusout',e=>{
 
 function confirmDeleteChat(chatId){
   const c=state.chats.find(c=>c.id===chatId), name=c?plainTitle(c.title):'';
-  showConfirm('It will be removed from this computer. This can\u2019t be undone.',()=>deleteChat(chatId),
+  showConfirm('It will be removed from this computer, along with the copies of files you attached to it. This can\u2019t be undone.',()=>deleteChat(chatId),
     {title:name?'Delete \u201c'+name+'\u201d?':'Delete chat?',ok:'Delete chat'});
 }
 async function removeFromProject(chatId){
@@ -3792,7 +3801,12 @@ async function api(path,body){
   }
   let data;
   try{ data=await r.json(); }catch(e){
-    const error=new Error('The gateway returned an unreadable response.'); error.status=r.status; throw error;
+    // Every start of the app hands out a new key, so a browser tab from before a restart (an update,
+    // say) is refused from then on. "Unreadable response" gave no hint that a reload is all it takes.
+    const error=new Error(r.status===403
+      ?'This page isn\'t connected to Cagentic any more, most likely because the app was restarted. Reload the page.'
+      :'The gateway returned an unreadable response.');
+    error.status=r.status; throw error;
   }
   if(!r.ok||(data&&data.error)){
     const error=new Error((data&&data.error)||('Request failed ('+r.status+').'));
@@ -3950,6 +3964,7 @@ async function boot(){
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true);
     setCurrent(b.current); renderSessions(); setConnectionState('online');
+    stNoteFileProblem(b.settings.file_problem);
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.
     memPoll(); loadModelCatalog();
@@ -5201,6 +5216,8 @@ const ST_PANES={general:'General',appearance:'Appearance',personalization:'Perso
 let _stPane='general', _stStatusTimer=null, _stPairTimer=null;
 function stStatus(text,isErr){
   const el=$('#settingsStatus'); if(!el) return;
+  // Custom instructions are saved on closing too, when nobody can see this line any more.
+  if(isErr&&text&&$('#settingsModal').classList.contains('hidden')){ toast((/^Not saved/.test(text)?'':'Your last change is not saved. ')+text,true); return; }
   clearTimeout(_stStatusTimer);
   el.textContent=text||''; el.classList.toggle('error',!!isErr);
   if(text&&!isErr) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
@@ -5231,12 +5248,36 @@ function stFieldError(field,message){
   }
   note.textContent=message; field.setAttribute('aria-invalid','true'); field.setAttribute('aria-describedby',note.id);
 }
+// config.json could not be read (a hand edit, a power cut), so what is on screen may not be
+// what the person set. Said once per window; Settings > Data keeps the whole text.
+function stNoteFileProblem(text){
+  if(!text) return;
+  try{
+    if(sessionStorage.getItem('cagentic_file_problem')===text) return;
+    sessionStorage.setItem('cagentic_file_problem',text);
+  }catch(e){}
+  toast(text.replace(/^(.+?\.) .*$/s,'$1'),true,{label:'Details',run:()=>openSettings('data')});
+}
 // One request per change. On failure the control goes back to what the gateway
 // last confirmed, so the page never shows a value that was not saved.
+let _stNewest=0, _stSaving=0, _stPromptUnsaved=null;
 async function saveSetting(patch){
-  stStatus('Saving…'); const since=mm.changes;
+  const mine=++_stNewest, since=mm.changes; _stSaving++;
+  // Instructions someone wrote stay in the box until they are really saved, also when the
+  // dialog was closed in between: a failed save used to throw the text away.
+  if('system_prompt' in patch) _stPromptUnsaved=patch.system_prompt;
+  stStatus('Saving…');
   try{
-    adoptSettings(await api('/api/settings',patch),since);
+    let saved;
+    try{ saved=await api('/api/settings',patch); }finally{ _stSaving--; }
+    if(_stPromptUnsaved===patch.system_prompt) _stPromptUnsaved=null;
+    if(mine!==_stNewest){
+      // Something else was changed meanwhile. This answer may be older than that change, and
+      // filling the page from it put the control back; the last one to arrive settles it.
+      if(_stSaving) return true;
+      saved=await api('/api/settings');
+    }
+    adoptSettings(saved,since);
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
@@ -5290,12 +5331,15 @@ function stFill(){
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
   check('setStream',s.stream); check('setYolo',s.yolo);
   stFillApprovals(s.approvals||[]);
-  check('setPanels',s.panels!==false);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
+  $('#setDesktopNotifications').disabled=s.proactive_enabled===false;  // nothing looks, so nothing is sent
+  $('#stNotifyNote').hidden=(s.tool_groups||[]).some(g=>g.enabled&&(g.name==='reminders'||g.name==='life'));
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
-  set('setSysPrompt',s.system_prompt||''); stPromptCount();
+  const portNow=s.gateway_port_active, portMoved=portNow&&portNow!==(s.gateway_port||8700);
+  $('#stPortHint').textContent='Applies the next time Cagentic starts.'+(portMoved?' It is using '+portNow+' now.':'');
+  set('setSysPrompt',_stPromptUnsaved===null?s.system_prompt||'':_stPromptUnsaved); stPromptCount();
   check('setLan',s.lan);
   document.querySelectorAll('#settingsModal [role="radiogroup"][data-setting]').forEach(g=>stSetRadio(g,s[g.dataset.setting]||'default'));
   document.querySelectorAll('#settingsModal [role="radiogroup"][data-pref]').forEach(g=>{
@@ -5306,6 +5350,7 @@ function stFill(){
   $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
   $('#stWorkspaceCopy').hidden=!s.workspace;
   $('#stVersion').textContent=s.version||'--';
+  $('#stFileProblem').hidden=!s.file_problem; $('#stFileProblemText').textContent=s.file_problem||'';
   // Network access is read once, when the app starts listening. The app no
   // longer offers to turn it on (it isn't encrypted), so the group shows only
   // while it is on or still listening, which is someone's hand-set config.
@@ -5333,7 +5378,8 @@ function stFillModels(){
 }
 function stPromptCount(){
   const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
-  out.textContent=ta.value.length?ta.value.length.toLocaleString(UI_LANG)+' / 8,000':'';
+  const n=ta.value.length, full=n>=ta.maxLength;  // the box cuts a longer paste without a word
+  out.textContent=n?n.toLocaleString(UI_LANG)+' / 8,000'+(full?'. Anything longer is cut off here.':''):'';
 }
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
@@ -5370,7 +5416,14 @@ function stRenderProviders(){
 }
 function stRenderToolGroups(){
   const host=$('#stToolGroups'); if(!host) return;
-  const groups=(state.settings&&state.settings.tool_groups)||[];
+  const groups=(state.settings&&state.settings.tool_groups)||[], names=groups.map(g=>g.name).join(' ');
+  // Built once, then only updated: redrawing the rows after every save dropped the keyboard
+  // focus from the switch that had just been used.
+  if(host.dataset.names===names){
+    groups.forEach(g=>{ const c=document.getElementById('tg-'+g.name); if(c) c.checked=!!g.enabled; });
+    return;
+  }
+  host.dataset.names=names;
   host.innerHTML=groups.map(g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+
     '<span class="st-tag">'+g.tools+' tool'+(g.tools===1?'':'s')+'</span></label>'+(g.hint?'<small>'+esc(g.hint)+'</small>':'')+'</div>'+
     '<label class="toggle"><input id="tg-'+esc(g.name)+'" type="checkbox" data-group="'+esc(g.name)+'"'+(g.enabled?' checked':'')+' /><span></span></label></div>').join('');
@@ -5410,6 +5463,7 @@ function openSettings(pane,opts={}){
   closeSessions(false,false);
   let remembered='general';
   try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
+  stFieldError($('#setGwPort'),'');  // the field shows the saved port again, so its complaint goes too
   stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
   stSelectPane(typeof pane==='string'?pane:remembered);
   openDialog('#settingsModal','.st-tab.active',returnFocus);
@@ -5423,12 +5477,13 @@ function openSettings(pane,opts={}){
   });
   // Providers and model counts change outside this page (a download finishing,
   // Ollama starting), so ask again rather than showing what boot saw.
-  const since=mm.changes;
-  api('/api/settings').then(s=>{ adoptSettings(s,since); stFill(); loadModelCatalog(); }).catch(()=>{});
+  const since=mm.changes, at=_stNewest;
+  api('/api/settings').then(s=>{ if(at===_stNewest){ adoptSettings(s,since); stFill(); } loadModelCatalog(); }).catch(()=>{});
 }
 function closeSettings(){
-  // A prompt still inside its typing pause is saved rather than dropped.
-  if(_stPromptTimer){ clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:$('#setSysPrompt').value}); }
+  // Instructions still inside their typing pause are saved rather than dropped, and ones that
+  // could not be saved are tried again.
+  if(_stPromptTimer||(_stPromptUnsaved!==null&&!_stSaving)){ clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:$('#setSysPrompt').value}); }
   closeDialog('#settingsModal');
 }
 function stDesktopFill(){
@@ -5539,12 +5594,18 @@ $('#stProviders').addEventListener('keydown',e=>{
   const row=e.target.closest('.st-inline'); const btn=row&&row.querySelector('button[data-act]'); if(btn) btn.click();
 });
 $('#stBrowseModels').onclick=()=>{ closeSettings(); openModels(); };
-$('#prefVoiceOut').onchange=()=>toggleVoiceOut();
+// Without a voice on the device nothing is spoken and nothing said so.
+function stHasVoice(){
+  if(!voices.length) loadVoices();
+  if(!voices.length) stStatus('This device has no voices to read with.',true);
+  return !!voices.length;
+}
+$('#prefVoiceOut').onchange=()=>{ toggleVoiceOut(); if(state.voiceOut) stHasVoice(); };
 $('#setVoice').addEventListener('change',e=>{
   state.voiceName=e.target.value||'';
   try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(_){}
 });
-$('#stVoiceTest').onclick=()=>speak('This is how Cagentic sounds when it reads a reply aloud.');
+$('#stVoiceTest').onclick=()=>stHasVoice()&&speak('This is how Cagentic sounds when it reads a reply aloud.');
 $('#setAutostart').onchange=e=>{
   const api_=window.pywebview&&window.pywebview.api; if(!api_||!api_.set_autostart) return;
   api_.set_autostart(e.target.checked).then(r=>{ e.target.checked=!!(r&&r.enabled); stStatus('Saved'); })
@@ -5576,36 +5637,34 @@ $('#stPairBtn').onclick=async()=>{
   }catch(e){ stStatus(e.message||'Pairing could not be started.',true); }
 };
 $('#stPairCancel').onclick=async()=>{ try{ await api('/api/pair/cancel',{}); }catch(e){} stPairStop(); stFill(); };
+// The desktop window asks where to put the file, so "Exported" came too early there, and was
+// wrong when that was cancelled. The blob stays until that window can be long gone.
+function stSaveFile(kind,data,done){
+  const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  a.download='cagentic-'+kind+'-'+new Date().toISOString().slice(0,10)+'.json';
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),600000);
+  stStatus(IS_DESKTOP?'Choose where to save the file':done);
+}
 $('#stExport').onclick=async()=>{
   const btn=$('#stExport'); btn.disabled=true;
   try{
-    const data=await api('/api/chats/export');
-    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
-    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
-    a.download='cagentic-chats-'+new Date().toISOString().slice(0,10)+'.json';
-    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
-    const n=(data.chats||[]).length; stStatus('Exported '+n+' chat'+(n===1?'':'s'));
+    const data=await api('/api/chats/export'), n=(data.chats||[]).length;
+    stSaveFile('chats',data,'Exported '+n+' chat'+(n===1?'':'s'));
   }catch(e){ stStatus(e.message||'The export could not be made.',true); }
   btn.disabled=false;
 };
 $('#stExportAll').onclick=async()=>{
   const btn=$('#stExportAll'); btn.disabled=true;
-  try{
-    const data=await api('/api/export/everything');
-    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
-    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
-    a.download='cagentic-everything-'+new Date().toISOString().slice(0,10)+'.json';
-    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
-    stStatus('Exported everything');
-  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  try{ stSaveFile('everything',await api('/api/export/everything'),'Exported everything'); }
+  catch(e){ stStatus(e.message||'The export could not be made.',true); }
   btn.disabled=false;
 };
 $('#stEraseAll').onclick=()=>{
-  showConfirm('Every chat, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
+  showConfirm('Every chat with its attachments, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
     try{
       const r=await api('/api/data/erase',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||[];
-      _memData=null; _devices=[];
+      stLoadMemory(); stLoadDevices();  // or this dialog goes on listing what was just erased
       clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
       stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
     }catch(e){ stStatus(e.message||'The data could not be erased.',true); }
@@ -5613,7 +5672,7 @@ $('#stEraseAll').onclick=()=>{
 };
 $('#stDeleteAll').onclick=()=>{
   const n=state.chats.length;
-  showConfirm('Projects are kept, but every conversation is removed from this computer. This can\u2019t be undone.',async()=>{
+  showConfirm('Every conversation and its attachments are removed. Projects are kept, and the daily backups keep a copy for up to 7 days. This can\u2019t be undone.',async()=>{
     try{
       const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;
@@ -5748,6 +5807,7 @@ $('#stDevices').addEventListener('click',e=>{
     try{ _devices=(await api('/api/devices/remove',{id:d.id})).devices||[]; toast('Device removed'); }
     catch(e){ toast(e.message||'That device could not be removed.',true); }
     stRenderDevices();
+    ($('#stDevices button')||$('#setGwPort')).focus();  // the button that was used is gone
   },{title:'Remove “'+d.name+'”?',ok:'Remove device'});
 });
 $('#stDevicesRemoveAll').onclick=()=>{
@@ -5756,6 +5816,7 @@ $('#stDevicesRemoveAll').onclick=()=>{
     try{ _devices=(await api('/api/devices/remove',{all:true})).devices||[]; toast('All devices removed'); }
     catch(e){ toast(e.message||'Devices could not be removed.',true); }
     stRenderDevices();
+    ($('#stDevices button')||$('#setGwPort')).focus();
   },{title:'Remove all '+n+' devices?',ok:'Remove all'});
 };
 
@@ -5834,8 +5895,9 @@ function stMemEdit(row){
     if(done) return; done=true;
     const text=input.value.trim();
     if(save&&text&&text!==m.text){
+      // Refused or not arrived: the box stays open with what was typed, Esc puts the old text back.
       try{ _memData=await api('/api/memory/update',{id:m.id,text}); toast('Memory updated'); }
-      catch(e){ toast(e.message||'That memory could not be saved.',true); }
+      catch(e){ toast(e.message||'That memory could not be saved.',true); done=false; return; }
     }
     input.remove(); stRenderMemory();
     // Back to the row's own Edit button, not to the top of the dialog.
@@ -5880,6 +5942,7 @@ $('#stSkillList').addEventListener('click',e=>{
       try{ _memData=await api('/api/skills/delete',{name}); toast('Skill removed'); }
       catch(e){ toast(e.message||'That skill could not be removed.',true); }
       stRenderMemory();
+      ($('#stSkillList button')||$('#setMemory')).focus();
     });
   },{title:'Remove the skill “'+name+'”?',ok:'Remove skill'});
 });
@@ -5890,7 +5953,7 @@ $('#stMemFilter').addEventListener('keydown',e=>{
 });
 $('#stMemForgetAll').onclick=()=>{
   const n=((_memData&&_memData.memories)||[]).length;
-  showConfirm('Cagentic will start over knowing nothing about you. Skills it wrote are kept. This can\'t be undone.',async()=>{
+  showConfirm('Everything in this list is gone. Your name, your instructions and the skills Cagentic wrote are kept. This can\'t be undone.',async()=>{
     try{ _memData=await api('/api/memory/forget',{all:true}); toast('All memories forgotten'); }
     catch(e){ toast(e.message||'Memory could not be cleared.',true); }
     stRenderMemory();

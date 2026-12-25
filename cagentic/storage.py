@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -285,4 +286,22 @@ def erase_all() -> int:
         removed = cur.rowcount
     with _LOCK:
         _MIGRATED.clear()
+    compact()
     return removed
+
+
+def compact() -> None:
+    """Take deleted text out of the files as well.
+
+    SQLite only marks the space as free, so every chat stayed readable in the file, and in the
+    write-ahead log beside it. Best effort: an open terminal can hold the file.
+    """
+    with _LOCK:
+        db = _connect()
+        try:
+            db.execute("VACUUM")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("could not compact after erasing", exc_info=True)
+        finally:
+            db.close()
