@@ -597,7 +597,7 @@ def test_a_message_does_not_wait_for_what_the_model_learns_from_the_last(
     following = Turn(gw, "And how old is she?")
     assert following.ends_within(5)
     assert following.text("delta") == "Hello there."
-    assert "/api/chat" in ollama.hung_up
+    _until(lambda: "/api/chat" in ollama.hung_up)
     [passed] = [b for _, b in ollama.asked if "You maintain the long-term memory" in str(b)]
     assert passed["think"] is False  # it only has to fill in a form
 
@@ -699,7 +699,7 @@ def test_a_message_goes_before_a_routine(gw, ollama) -> None:
     turn = Turn(gw)
     assert turn.ends_within(5)
     assert turn.text("delta") == "Hello there."
-    assert ollama.hung_up == ["/api/chat"]
+    _until(lambda: ollama.hung_up == ["/api/chat"])
     ollama.can_work.set()
     assert routine.ends_within(5)
     assert routine.said == "All done."  # it was asked again, after the reply
@@ -745,7 +745,7 @@ def test_a_message_goes_before_a_helper(gw, ollama) -> None:
     following = Turn(gw, "And now?")
     assert following.ends_within(5)
     assert following.text("delta") == "Hello there."
-    assert ollama.hung_up == ["/api/chat"]
+    _until(lambda: ollama.hung_up == ["/api/chat"])
     ollama.can_work.set()
     _until(lambda: not gw._errands)
     last = Turn(gw, "Well?")
@@ -884,18 +884,21 @@ def test_ollama_is_started_for_a_message(gw, ollama, monkeypatch) -> None:
     # serve`", which a download and the Load button had long done by themselves.
     running = ollama.url
     gw.engine.client.host = "http://127.0.0.1:1"
+    turns: list[Turn] = []
+
+    def told() -> list[dict]:
+        return [d for turn in turns for kind, d in turn.events if kind == "model"]
 
     def wake(client) -> str:
-        time.sleep(0.3)
+        _until(lambda: "engine" in [d["waits_for"] for d in told()])  # the page says why it waits
         gw.engine.client.host = running
         return ""
 
     monkeypatch.setattr(desktop, "wake_ollama", wake)
     turn = Turn(gw)
+    turns.append(turn)
     assert turn.ends_within(10)
-    told = [d for k, d in turn.events if k == "model"]
-    assert "engine" in [d["waits_for"] for d in told]
-    assert told[-1]["state"] == "ready"
+    assert told()[-1]["state"] == "ready"
     assert turn.text("delta") == "Hello there."
 
 
