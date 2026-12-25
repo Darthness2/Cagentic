@@ -798,6 +798,32 @@ def test_a_load_says_that_it_waits_for_a_reply_and_can_be_cancelled(gateway, eng
     assert engine.asked == []  # and nobody freed the other one for it
 
 
+def test_a_load_says_it_makes_room_only_when_there_is_something_to_free(
+    gateway, engine, monkeypatch
+):
+    # With Magnitude installed each load began with a second of "Making room in memory", the time
+    # its list takes, also when it held nothing at all.
+    looked = threading.Event()
+    monkeypatch.setattr(OllamaClient, "load", lambda _self, _name, call: call.wait(5))
+    monkeypatch.setattr(engine, "rows", lambda: looked.wait(5) and list(engine.shown))
+    said = []
+
+    def reason():
+        op = gateway.model_memory._ops.get("qwen3:8b") or {}
+        said.append(op.get("waits_for", ""))
+        return said[-1]
+
+    gateway.model_memory.load("qwen3:8b")
+    time.sleep(0.2)
+    assert reason() == ""
+    engine.shown = [row(state="loaded")]
+    looked.set()
+    until(lambda: reason() == "room")
+    engine.shown = []
+    until(lambda: engine.asked == [("stop", BIG_ID)] and reason() == "")
+    gateway.unload_model("qwen3:8b")
+
+
 def test_delete_is_the_same_button_too(gateway, engine):
     engine.shown = [row()]
     result, status = gateway.delete_local_model(BIG)
