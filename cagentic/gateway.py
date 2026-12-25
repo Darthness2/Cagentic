@@ -2305,9 +2305,9 @@ class Gateway:
 
     def hub_search(self, query: str, sort: str) -> dict:
         try:
-            # Twice the rows that are shown: re-uploads of one model fold into a single entry,
-            # and a page of thirty must not shrink to a handful because of it.
-            found = model_hub.search_hf(query, sort, limit=60)
+            # Three times the rows that are shown: what can't chat is left out and re-uploads of
+            # one model fold into a single entry, and a page of thirty must not shrink to a handful.
+            found = model_hub.search_hf(query, sort, limit=100)
             return {"results": model_hub.group_repos(found)[:30]}
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}

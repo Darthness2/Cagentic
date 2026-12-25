@@ -201,7 +201,111 @@ def _hf_get(path: str, params: Any = None) -> Any:
 
 _QUANTIZED_OF = "base_model:quantized:"
 
-_EXPAND = ("author", "downloads", "likes", "gated", "lastModified", "pipeline_tag", "tags", "gguf")
+_EXPAND = (
+    *("author", "downloads", "likes", "gated", "lastModified", "pipeline_tag", "tags", "gguf"),
+    "siblings",  # the names of its files
+)
+
+# Models that aren't for chatting, by what Hugging Face says they are for. A search for "qwen3"
+# offered speech, pictures and embeddings among the models, and nothing told them apart (Dec 2026).
+_PURPOSES = {
+    **dict.fromkeys(
+        ("text-to-speech", "text-to-audio", "audio-to-audio", "automatic-speech-recognition")
+        + ("audio-classification", "voice-activity-detection"),
+        "sound",
+    ),
+    **dict.fromkeys(
+        ("text-to-image", "image-to-image", "image-text-to-image", "unconditional-image-generation")
+        + ("text-to-video", "image-to-video", "image-text-to-video", "video-to-video")
+        + ("image-to-3d",),
+        "pictures",
+    ),
+    **dict.fromkeys(
+        ("feature-extraction", "sentence-similarity", "text-ranking", "fill-mask")
+        + ("text-classification", "token-classification", "zero-shot-classification"),
+        "search",
+    ),
+}
+_CANNOT_CHAT = {
+    "sound": "This is a model for speech or sound, so you can't chat with it.",
+    "pictures": "This model makes pictures or videos, so you can't chat with it.",
+    "search": "This model sorts text or searches it, so you can't chat with it.",
+    "part": "These files are only a part that goes with another model, so you can't chat with them.",
+    "none": "This repository has no GGUF files.",
+    "unknown": "Nothing here says that this is a model you can talk to.",
+}
+# The same by words. These are in no chat model's name:
+_SURE_WORDS = {
+    **dict.fromkeys(("tts", "asr", "whisper"), "sound"),
+    **dict.fromkeys(("embedding", "embeddings", "reranker"), "search"),
+}
+# These are in some ("Voice-Actor-12B"), so they count only where nothing speaks for a chat.
+_LIKELY_WORDS = {
+    **dict.fromkeys(("audio", "audiocpp", "speech", "voice", "music", "transcribe"), "sound"),
+    **dict.fromkeys(("diffusion", "comfyui", "image", "video", "vae", "sdxl", "sd3"), "pictures"),
+    **dict.fromkeys(("flux", "flux1", "flux2", "krea", "krea2", "wan", "wan2", "ltx"), "pictures"),
+    **dict.fromkeys(("ltxv", "hyvid", "cosmos", "t2i", "t2v", "i2v", "ti2v"), "pictures"),
+}
+
+
+def _not_for_chat(item: dict, files: list[str] | None) -> str:
+    """Why nobody can chat with a repository, as a key of `_CANNOT_CHAT`; "" if one can or may.
+
+    *item* is what Hugging Face says about it, *files* the names of its GGUF files where known.
+    What it is said to be for counts first, then the kind of model, then its files, and words
+    only at the end: adapters carry the purpose of the model they go with, and many a good model
+    has none at all.
+    """
+    raw = item.get("gguf")
+    gguf: dict = raw if isinstance(raw, dict) else {}
+    kind = str(gguf.get("architecture") or "").lower()
+    purpose = str(item.get("pipeline_tag") or "")
+    tags = [t.lower() for t in item.get("tags") or [] if isinstance(t, str)]
+    name = _words(str(item.get("id") or "").rpartition("/")[2])
+
+    if purpose in _PURPOSES:
+        return _PURPOSES[purpose]
+    if re.search("bert|embed|t5enc", kind) or gguf.get("pooling_type"):
+        return "search"
+    if re.search("tts|asr|whisper", kind):
+        return "sound"
+    if kind == "strata-ple":  # a model in pieces, for an engine of its own
+        return "part"
+    for word in name:
+        if word in _SURE_WORDS:
+            return _SURE_WORDS[word]
+    talks = "conversational" in tags  # there is a template for conversations in the file
+    if not talks and purpose in ("", "any-to-any", "translation"):
+        for tag in tags:
+            if tag in _PURPOSES:
+                return _PURPOSES[tag]
+    likely = ""
+    if not purpose:
+        words = [*_words(kind), *name, *(w for tag in tags for w in _words(tag))]
+        likely = next((_LIKELY_WORDS[w] for w in words if w in _LIKELY_WORDS), "")
+
+    # Hugging Face reads one file of a repository. A language model says how long a context it
+    # takes and which token ends a text; an adapter or a steering vector doesn't.
+    writes = any(gguf.get(key) for key in ("context_length", "bos_token", "eos_token"))
+    # Where it read the part that sees or listens, that says nothing about the other files.
+    side = kind in ("clip", "mmproj") or bool(_PART_WORDS.intersection(_words(kind)))
+    if files is not None:
+        whole = [f for f in files if not _is_projector(f) and not _is_helper_file(f)]
+        if not whole:
+            return "part" if files else "none"
+        # Where it read an adapter, a model beside it has a quantization in its name.
+        if kind and not writes and not side:
+            parts = _PART_WORDS.difference(name, ("mtp", "fastmtp"))
+            if not any(
+                (quant_of(f) or _SHARD_RX.search(f)) and not parts.intersection(_words(f))
+                for f in whole
+            ):
+                return likely or "part"
+    if talks or purpose or writes:
+        return ""
+    if side or kind in _HELPER_ARCHITECTURES or 0 < (gguf.get("total") or 0) < 1e8:
+        kind = ""  # too small for a model, so it was an adapter without a sign of that in its name
+    return likely or ("unknown" if kind else "")
 
 
 def _repo_summary(item: dict) -> dict | None:
@@ -230,14 +334,31 @@ def _repo_summary(item: dict) -> dict | None:
         "context_length": int(gguf.get("context_length") or 0),
         "vision": "image-text-to-text" == item.get("pipeline_tag")
         or any(t in ("vision", "image-text-to-text", "multimodal") for t in tags),
+        "cannot_chat": cannot_chat(item, _gguf_names(item.get("siblings"), "rfilename")),
     }
 
 
+def cannot_chat(item: dict, files: list[str] | None) -> str:
+    """Why nobody can chat with a repository's models, as a sentence; "" if one can or may."""
+    return _CANNOT_CHAT.get(_not_for_chat(item, files), "")
+
+
+def _gguf_names(listing: Any, key: str) -> list[str] | None:
+    """The names of the GGUF files in one of Hugging Face's file lists; None if there is no list."""
+    if not isinstance(listing, list):
+        return None
+    names = [str(f.get(key) or "") for f in listing if isinstance(f, dict)]
+    return [name for name in names if name.lower().endswith(".gguf")]
+
+
 def search_hf(query: str = "", sort: str = "trending", limit: int = 30) -> list[dict]:
-    """GGUF repositories on the Hub matching *query*, most relevant first."""
+    """GGUF repositories on the Hub matching *query* that one can chat with, most relevant first.
+
+    One that can't chat is in it only when *query* is its full name, and says so (`cannot_chat`).
+    """
     query = (query or "").strip()[:120]
     sort_key = SORTS.get(sort, "trendingScore")
-    limit = max(1, min(int(limit or 30), 60))
+    limit = max(1, min(int(limit or 30), 100))
 
     def fetch() -> list[dict]:
         params: list[tuple[str, str]] = [
@@ -258,7 +379,8 @@ def search_hf(query: str = "", sort: str = "trending", limit: int = 30) -> list[
             data = _hf_get("/models", params)
         if not isinstance(data, list):
             raise HubError("Hugging Face returned an unexpected response.")
-        return [s for s in (_repo_summary(i) for i in data if isinstance(i, dict)) if s]
+        found = [s for s in (_repo_summary(i) for i in data if isinstance(i, dict)) if s]
+        return [s for s in found if not s["cannot_chat"] or s["id"].lower() == query.lower()]
 
     return _cached(f"search\0{query.lower()}\0{sort_key}\0{limit}", fetch)
 
@@ -437,6 +559,11 @@ def _is_table_file(path: str) -> bool:
     return any(w in _TABLE_WORDS and before != "no" for before, w in zip(["", *words], words))
 
 
+def _is_projector(path: str) -> bool:
+    """Whether a file is the part of a model that reads images."""
+    return "mmproj" in path.lower().rsplit("/", 1)[-1]
+
+
 def _is_helper_file(path: str) -> bool:
     """Whether a file's name says that it goes with a model and isn't one."""
     *folders, name = path.lower().split("/")
@@ -445,6 +572,8 @@ def _is_helper_file(path: str) -> bool:
         or name.startswith(_HELPER_PREFIXES)
         or any(folder.startswith("patch-") for folder in folders)
         or _HELPER_WORDS.intersection(_words(_stem(name)))
+        # What a quantizer worked from. "X-Q4_K_M-imatrix.gguf" is a model made with it.
+        or re.search(r"(^|[._])imatrix$", _stem(name))
         or _is_table_file(path)
     )
 
@@ -787,9 +916,7 @@ def split_files(model: str) -> dict | None:
     if any(path not in files for path in group["files"]):
         raise HubError("The files of this model changed on Hugging Face. Open its page again.")
     parts = [files[path] for path in group["files"]]
-    projector = _pick_projector(
-        [f for path, f in files.items() if "mmproj" in path.lower().rsplit("/", 1)[-1]]
-    )
+    projector = _pick_projector([f for path, f in files.items() if _is_projector(path)])
     if projector:
         parts.append({**projector, "projector": True})
     return {"repo": repo, "parts": parts}
@@ -816,7 +943,7 @@ def hf_files(repo: str) -> dict:
                 continue
             # Vision projectors ride along with the model; Ollama fetches the
             # one it needs, so they aren't a choice the user makes.
-            if "mmproj" in path.lower().rsplit("/", 1)[-1]:
+            if _is_projector(path):
                 projector = True
                 continue
             # Hugging Face hands out the helpers too, if a tag happens to name one first.

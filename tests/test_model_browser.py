@@ -338,6 +338,10 @@ GB = 10**9
             },
             ["chat-v2-imatrix", "BF16"],
         ),
+        # What a quantizer worked from, uploaded before the files that were made with it
+        # (mradermacher/Voidspark-26B-A4B-i1-GGUF).
+        ({"Voidspark-26B-A4B.imatrix.gguf": 0.02}, []),
+        ({"imatrix.gguf": 0.02, "Holo-3.1-35B-A3B-Q4_K_M.gguf": 22}, ["Q4_K_M"]),
         # A kind of helper that no list knows yet is still named after its model and tiny beside
         # it (unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF). A distilled model isn't one.
         (
@@ -591,8 +595,80 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
             "architecture": "",
             "context_length": 32768,
             "vision": True,
+            "cannot_chat": "",
         }
     ]
+
+
+def _found(repo, *files, purpose="", tags=(), context=0, **gguf):
+    """A search result as Hugging Face sends it."""
+    return {
+        "id": repo,
+        "pipeline_tag": purpose or None,
+        "tags": ["gguf", *tags],
+        "gguf": {**gguf, "context_length": context},
+        "siblings": [{"rfilename": name} for name in ("README.md", *files)],
+    }
+
+
+CHATS = [
+    _found("a/Qwen3-8B-GGUF", "q-Q4_K_M.gguf", purpose="text-generation", context=9),
+    # Models that read images, listen or translate answer in words all the same.
+    _found("a/gemma-4-GGUF", "g-Q4_K_M.gguf", "mmproj-F16.gguf", purpose="any-to-any", context=9),
+    _found("a/Hy-MT3-GGUF", "h-Q4_K_M.gguf", purpose="translation", context=9),
+    # Nobody said what it is for, and the file Hugging Face looked at goes with the model.
+    _found("a/Total-9B-GGUF", "t-Q4_K_M.gguf", context=9, architecture="qwen35"),
+    _found("a/Coder-MTP-GGUF", "mmproj.gguf", "c-Q4_K_M.gguf", architecture="clip"),
+    _found("a/X-GGUF", "lora/x.gguf", "x-Q4_K_M.gguf", purpose="text-generation", tags=["lora"]),
+    _found("a/L3-8B-Stheno-GGUF", "L3-8B-Stheno-Q4_K_M.gguf"),
+    _found("a/Voice-Actor-12B-GGUF", "v-Q4_K_M.gguf", tags=["conversational"], context=9),
+    _found("a/genesis", "g-00001-of-00002.gguf", purpose="text-generation", architecture="qwen35"),
+]
+CANNOT_CHAT = [
+    (_found("a/neutts-mini-1", "n-Q4_0.gguf", purpose="text-to-speech"), "speech"),
+    (_found("a/Orpheus-GGUF", "o-Q4_0.gguf", purpose="text-to-speech", context=9), "speech"),
+    (_found("a/whisper-GGUF", "w-Q8_0.gguf", purpose="automatic-speech-recognition"), "speech"),
+    (_found("a/Qwen3-TTS-GGUF", "t-Q8_0.gguf", architecture="qwen3tts", context=9), "speech"),
+    (_found("a/Z3", "z.gguf", purpose="any-to-any", tags=["text-to-speech"], context=9), "speech"),
+    (_found("a/YuE2-GGUF", "y-Q8_0.gguf", architecture="mert2", tags=["music"]), "sound"),
+    (_found("a/Qwen-Image-GGUF", "i-Q4_K_M.gguf", purpose="text-to-image"), "pictures"),
+    (_found("a/MiniMax-H3-GGUF", "h-Q4_K_M.gguf", purpose="image-text-to-video"), "pictures"),
+    (_found("a/FLUX.1-schnell-gguf", "flux1-q4_0.gguf", tags=["stable-diffusion.cpp"]), "pictures"),
+    (_found("a/Wan2.2-I2V-GGUF", "wan-Q4_K_M.gguf", architecture="wan"), "pictures"),
+    (_found("a/Kimodo", "k-Q4_K.gguf", architecture="llm2vec", total=7 * GB), "Nothing here says"),
+    (_found("a/Embed-GGUF", "e-Q8_0.gguf", purpose="feature-extraction", context=9), "text"),
+    (_found("a/bge-GGUF", "b-Q8_0.gguf", architecture="bert", context=9), "text"),
+    (_found("a/Qwen3-Embedding-GGUF", "e-Q8_0.gguf", architecture="qwen3", context=9), "text"),
+    (_found("a/Rank-GGUF", "r-Q8_0.gguf", architecture="qwen3", context=9, pooling_type=4), "text"),
+    # A purpose of chatting, taken over from the model that these go with.
+    (_found("a/Fix-LoRA", "fix.gguf", purpose="text-generation", architecture="qwen4exp"), "part"),
+    (_found("a/X-DFlash-GGUF", "dflash-x-Q8_0.gguf", purpose="text-generation", context=9), "part"),
+    (_found("a/X-GGUF", "mmproj-F16.gguf", purpose="image-text-to-text"), "part"),
+    (_found("a/X-i1-GGUF", "X.imatrix.gguf"), "part"),
+    (
+        _found("a/steer", "a.raw.gguf", purpose="text-generation", architecture="controlvector"),
+        "part",
+    ),
+    (_found("a/X-loom", purpose="text-generation"), "no GGUF"),
+]
+
+
+def test_only_models_to_chat_with_are_found(monkeypatch):
+    # Trending showed speech, pictures and a 1M "LoRA" among the models, with nothing to tell
+    # them apart. They download fine, and then can't answer.
+    everything = [*CHATS, *(repo for repo, _ in CANNOT_CHAT)]
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: everything)
+    found = model_hub.search_hf("")
+    assert [r["id"] for r in found] == [repo["id"] for repo in CHATS]
+    assert not any(r["cannot_chat"] for r in found)
+
+
+@pytest.mark.parametrize(("repo", "why"), CANNOT_CHAT)
+def test_a_model_that_cannot_chat_is_found_by_its_full_name_and_says_so(monkeypatch, repo, why):
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [repo])
+    (found,) = model_hub.search_hf(repo["id"].upper())
+    assert why in found["cannot_chat"]
+    assert model_hub.search_hf(repo["id"].partition("/")[2]) == []
 
 
 def test_search_results_are_cached_briefly(monkeypatch):
