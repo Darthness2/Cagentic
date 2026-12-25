@@ -205,7 +205,9 @@ def test_a_quant_that_cannot_be_downloaded_is_never_the_recommendation() -> None
 
 
 def test_a_quant_that_cannot_be_downloaded_offers_no_button() -> None:
-    assert "Can’t download" in _JS and "q.downloadable===false&&" in _JS
+    assert "cant:q.downloadable===false&&" in _JS
+    row = _JS[_JS.index("function mbRenderChoices(") : _JS.index("function mbIsWanted(")]
+    assert "(r.cant?'<span class=" in row and ":mbActionButton(" in row
 
 
 # -- one row per model --------------------------------------------------------------------------
@@ -349,7 +351,7 @@ def test_the_browser_opens_on_recommendations() -> None:
 
 def test_other_versions_stay_reachable_from_the_model() -> None:
     assert "function mbVariantsHtml(" in _JS
-    assert "Other versions" in _JS
+    assert "The same model from others" in _JS
     assert ".mb-variant" in _CSS
 
 

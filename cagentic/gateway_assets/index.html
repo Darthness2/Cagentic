@@ -130,6 +130,7 @@
           </label>
           <div class="mm-strip hidden" data-ollama-off role="status"><span>Ollama isn’t running, so the models on this computer can’t answer.</span><button type="button" class="mm-mem" data-ollama-start>Start Ollama</button></div>
           <div class="mm-list" id="mmList" role="listbox" aria-label="Models"></div>
+          <button type="button" class="mm-pulls hidden" id="mmPulls" title="Show downloads"></button>
           <div class="mm-memory mem-total hidden" data-mem-total><span></span><button type="button" class="mm-mem is-in" data-mem-all>Unload all</button></div>
           <div class="mm-effort">
             <span class="mm-effort-label" id="mmEffortLabel">Effort</span>
@@ -800,23 +801,20 @@
 <div id="modelsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modelsTitle">
   <div class="modal-card mb-card">
     <div class="mb-head">
-      <div class="mb-heading">
-        <span class="mb-kicker">Models</span>
-        <h2 id="modelsTitle">Discover and download</h2>
-      </div>
+      <h2 id="modelsTitle">Models</h2>
       <div class="mb-tabs" role="tablist" aria-label="Model sources">
         <button class="mb-tab" id="mbTabRec" type="button" role="tab" data-tab="recommended" aria-selected="true" aria-controls="mbPanel">For this PC</button>
         <button class="mb-tab" id="mbTabHf" type="button" role="tab" data-tab="hf" aria-selected="false" aria-controls="mbPanel">Hugging Face</button>
         <button class="mb-tab" id="mbTabLib" type="button" role="tab" data-tab="library" aria-selected="false" aria-controls="mbPanel">Ollama library</button>
         <button class="mb-tab" id="mbTabInstalled" type="button" role="tab" data-tab="installed" aria-selected="false" aria-controls="mbPanel">Installed <span id="mbInstalledCount" class="mb-count"></span></button>
       </div>
-      <button id="modelsClose" class="icon-btn" type="button" aria-label="Close model browser"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
+      <button id="modelsClose" class="icon-btn" type="button" aria-label="Close models"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <div class="mb-toolbar">
       <div class="mb-search">
         <svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg>
         <label class="sr-only" for="mbSearch">Search models</label>
-        <input id="mbSearch" type="search" placeholder="Search Hugging Face for GGUF models" autocomplete="off" spellcheck="false" />
+        <input id="mbSearch" type="search" placeholder="Search Hugging Face, or paste a link" autocomplete="off" spellcheck="false" />
         <button id="mbSearchClear" class="icon-btn sm hidden" type="button" title="Clear search" aria-label="Clear model search"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
       <label class="sr-only" for="mbSort">Sort by</label>
@@ -826,10 +824,16 @@
         <option value="likes">Most liked</option>
         <option value="updated">Recently updated</option>
       </select>
+      <label class="sr-only" for="mbOrder">Sort your models by</label>
+      <select id="mbOrder" class="mb-sort" hidden>
+        <option value="new">Newest first</option>
+        <option value="size">Largest first</option>
+        <option value="name">By name</option>
+      </select>
     </div>
     <div id="mbPanel" class="mb-body" role="tabpanel" aria-labelledby="mbTabRec">
       <div id="mbList" class="mb-list" role="listbox" aria-label="Models"></div>
-      <div id="mbDetail" class="mb-detail" aria-live="polite"></div>
+      <div id="mbDetail" class="mb-detail"></div>
     </div>
     <div id="mbDownloads" class="mb-downloads hidden" role="region" aria-label="Downloads"></div>
   </div>

@@ -190,6 +190,12 @@ class Dialog:
     def rows(self) -> list[str]:
         return self.page.locator("#mbList .mb-row-title").all_inner_texts()
 
+    def delete(self) -> None:
+        """Delete the first installed model, which is in the menu behind its three dots."""
+        self.page.click("#mbList [data-dots]")
+        self.page.click("#ctxMenu [data-do=delete]")
+        self.page.click("#confirmOk")
+
 
 @pytest.fixture(scope="module")
 def browser(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Any, int]]:
@@ -239,7 +245,7 @@ def test_a_search_typed_just_before_changing_tab_stays_in_its_own_tab(dialog: Di
     dialog.page.click("#mbTabInstalled")
     dialog.page.wait_for_selector("#mbList .mb-installed")
     dialog.page.wait_for_timeout(450)
-    assert dialog.rows() == ["llama3.2:3b"]
+    assert dialog.rows() == ["Llama 3.2 3B"]
     dialog.page.click("#mbTabHf")
     dialog.until(lambda: (SEARCH, {"q": "qwen", "sort": "trending"}) in dialog.asked, "the search")
 
@@ -256,10 +262,15 @@ def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dial
     assert dialog.rows() == []
     assert dialog.page.locator("#mbList .mb-skel").count() > 0
     dialog.let_go(LIBRARY)
-    dialog.until(lambda: dialog.rows() == ["qwen3", "gemma3"], "the library's own rows")
+    dialog.until(lambda: dialog.rows() == ["Qwen3", "Gemma 3"], "the library's own rows")
 
-    dialog.page.click("#mbTabHf")
-    dialog.until(lambda: "Tiny-GGUF" in dialog.rows(), "Hugging Face's rows")
+    # Left before its search was made, so the library has to ask when it is opened again.
+    dialog.page.evaluate(
+        """() => { const box = document.querySelector('#mbSearch'); box.value = 'gem';
+          box.dispatchEvent(new InputEvent('input', { bubbles: true }));
+          document.querySelector('#mbTabHf').click(); }"""
+    )
+    dialog.until(lambda: "Tiny" in dialog.rows(), "Hugging Face's rows")
     dialog.hold(LIBRARY)
     dialog.page.click("#mbTabLib")
     dialog.wait_for_request(LIBRARY, 2)
@@ -267,7 +278,7 @@ def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dial
     dialog.page.wait_for_selector("#mbDownloads .mb-dl", timeout=8000)
     assert dialog.rows() == []
     dialog.let_go(LIBRARY)
-    dialog.until(lambda: dialog.rows() == ["qwen3", "gemma3"], "the library's own rows")
+    dialog.until(lambda: dialog.rows() == ["Gemma 3"], "the library's own rows")
 
 
 # -- an answer that never came ------------------------------------------------------
@@ -288,7 +299,7 @@ def test_a_request_that_failed_says_so_and_offers_to_ask_again(dialog: Dialog) -
         dialog.says[path] = usual[path]
         empty.get_by_role("button", name="Try again").click()
         empty.wait_for(state="hidden")
-    dialog.until(lambda: dialog.rows() == ["Tiny-GGUF", "Big-GGUF"], "the search's rows")
+    dialog.until(lambda: dialog.rows() == ["Tiny", "Big"], "the search's rows")
 
 
 def test_suggestions_stay_when_a_later_request_for_them_fails(dialog: Dialog) -> None:
@@ -321,13 +332,13 @@ def test_the_installed_list_never_guesses_before_it_has_an_answer(dialog: Dialog
     assert "Your models couldn’t be listed" in empty.inner_text()
     assert "Ollama" not in empty.inner_text()
     empty.get_by_role("button", name="Try again").click()
-    dialog.until(lambda: dialog.rows() == ["llama3.2:3b"], "the installed models")
+    dialog.until(lambda: dialog.rows() == ["Llama 3.2 3B"], "the installed models")
 
     dialog.says[INSTALLED] = None
     dialog.page.click("#mbTabRec")
     dialog.page.click("#mbTabInstalled")
     dialog.page.wait_for_timeout(150)
-    assert dialog.rows() == ["llama3.2:3b"]  # what was known a moment ago still is
+    assert dialog.rows() == ["Llama 3.2 3B"]  # what was known a moment ago still is
 
 
 # -- the engine changes behind the dialog's back -----------------------------------
@@ -340,16 +351,16 @@ def test_a_model_removed_or_added_elsewhere_is_noticed_while_the_dialog_is_open(
     Delete for as long as the dialog stayed open."""
     dialog.page.clock.install()
     dialog.open("Installed")
-    dialog.until(lambda: dialog.rows() == ["llama3.2:3b"], "the installed models")
+    dialog.until(lambda: dialog.rows() == ["Llama 3.2 3B"], "the installed models")
     dialog.says[INSTALLED] = {"available": True, "models": [model("qwen3:8b"), model("phi4:14b")]}
     dialog.page.clock.run_for(25_000)
-    dialog.until(lambda: dialog.rows() == ["qwen3:8b", "phi4:14b"], "the new list")
+    dialog.until(lambda: dialog.rows() == ["Qwen3 8B", "Phi 4 14B"], "the new list")
     assert dialog.page.inner_text("#mbInstalledCount") == "2"
 
     # Coming back to the window is when it is most likely to have changed.
     dialog.says[INSTALLED] = {"available": True, "models": [model("qwen3:8b")]}
     dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
-    dialog.until(lambda: dialog.rows() == ["qwen3:8b"], "the new list")
+    dialog.until(lambda: dialog.rows() == ["Qwen3 8B"], "the new list")
 
     dialog.page.click("#modelsClose")
     dialog.page.clock.run_for(5_000)  # the two looks that were already due
@@ -369,7 +380,7 @@ def test_ollama_stopped_or_started_later_is_noticed_while_the_dialog_is_open(
     here = dialog.says[INSTALLED]
     dialog.says[RECOMMENDED]["picks"][0]["model"] = "llama3.2:3b"
     dialog.open("Installed")
-    dialog.until(lambda: dialog.rows() == ["llama3.2:3b"], "the installed models")
+    dialog.until(lambda: dialog.rows() == ["Llama 3.2 3B"], "the installed models")
     dialog.says[INSTALLED] = {"available": False, "reason": "nothing there", "models": []}
     dialog.says[LOADED] = {"available": False, "big": False, "models": []}
     dialog.page.clock.run_for(5_000)
@@ -407,14 +418,13 @@ def test_a_late_poll_cannot_hide_a_download_that_just_started(dialog: Dialog) ->
 
 def test_a_late_list_cannot_bring_a_deleted_model_back(dialog: Dialog) -> None:
     dialog.open("Installed")
-    dialog.until(lambda: dialog.rows() == ["llama3.2:3b"], "the installed models")
+    dialog.until(lambda: dialog.rows() == ["Llama 3.2 3B"], "the installed models")
     dialog.hold(INSTALLED)
     dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
     dialog.wait_held(INSTALLED)
     dialog.says["/api/models/delete"] = {"available": True, "models": []}
-    dialog.page.click("[data-delete]")
-    dialog.page.click("#confirmOk")
-    dialog.page.wait_for_selector("#mbList .mb-empty:has-text('No local models yet')")
+    dialog.delete()
+    dialog.page.wait_for_selector("#mbList .mb-empty:has-text('No models yet')")
     dialog.let_oldest_go(INSTALLED, dialog.says[INSTALLED])  # the list from before the delete
     assert dialog.page.inner_text("#mbInstalledCount") == ""
     dialog.page.fill("#mbSearch", "llama")
@@ -437,7 +447,7 @@ def test_the_same_model_downloaded_again_in_another_window_is_noticed(dialog: Di
         dialog.says[PULLS] = {"pulls": [pull(name, "done")]}
         dialog.page.clock.run_for(1_000)
         dialog.until(lambda: foot.inner_text() == "Use", "the finished model")
-        dialog.page.wait_for_selector("#mbToast.show:has-text('is ready to use')")
+        dialog.page.wait_for_selector("#mbDownloads .mb-dl-done")
         dialog.says[PULLS] = {"pulls": []}
         dialog.page.clock.run_for(5_000)
 
@@ -446,32 +456,31 @@ def test_the_same_model_downloaded_again_in_another_window_is_noticed(dialog: Di
 
 
 def test_a_finished_row_says_the_newest_thing_the_server_said(dialog: Dialog) -> None:
-    """A stopped download stayed at "Removing what had arrived…" long after it had been removed:
-    only a change of state redrew the bar, not a change of words."""
-    name = "qwen3:8b"
-    row = pull(name, "cancelled", status="Cancelled. Removing what had arrived…")
+    """An ended download kept the words it had ended with: only a change of state redrew the bar,
+    not a change of words."""
+    row = pull("llama3.2:3b", "done", status="Ready to use")
     dialog.says[PULLS] = {"pulls": [row]}
     dialog.page.clock.install()
     dialog.open("Hf")
     said = dialog.page.locator("#mbDownloads .mb-dl-meta")
     said.wait_for()
-    dialog.says[PULLS] = {"pulls": [{**row, "status": "Cancelled. Nothing was kept."}]}
+    last = "Ready to use. It had already finished when you cancelled."
+    dialog.says[PULLS] = {"pulls": [{**row, "status": last}]}
     dialog.page.clock.run_for(4_000)
-    dialog.until(lambda: said.inner_text() == "Cancelled. Nothing was kept.", "the last word")
+    dialog.until(lambda: said.inner_text() == last, "the last word")
 
 
 def test_a_finished_download_whose_model_is_gone_again_is_not_offered(dialog: Dialog) -> None:
-    """ "Ready to use · Use now" stayed for five minutes after the model had been deleted, and
+    """ "Ready to use" and its button stayed for five minutes after the model had been deleted, and
     pressing it chose a model that wasn't there."""
     name = "llama3.2:3b"
     dialog.says[PULLS] = {"pulls": [pull(name, "done", status="Ready to use")]}
     dialog.open("Installed")
     row = dialog.page.locator("#mbDownloads .mb-dl")
     row.wait_for()
-    assert row.get_by_role("button", name="Use now").count() == 1
+    assert row.get_by_role("button", name="Start using it").count() == 1
     dialog.says["/api/models/delete"] = dialog.says[INSTALLED] = {"available": True, "models": []}
-    dialog.page.click("[data-delete]")
-    dialog.page.click("#confirmOk")
+    dialog.delete()
     row.wait_for(state="detached")
     dialog.page.evaluate("() => { mbPoll(); }")
     dialog.page.wait_for_timeout(100)
@@ -515,7 +524,7 @@ def test_a_repositorys_files_follow_what_changes_on_this_computer(dialog: Dialog
 
     # Opened again: the old list at once, the new answer as soon as it is there.
     dialog.page.click("#mbList .mb-row >> nth=1")
-    dialog.page.wait_for_selector("h3:has-text('Big-GGUF')")
+    dialog.page.wait_for_selector("h3:has-text('Big')")
     dialog.hold(FILES)
     dialog.page.click("#mbList .mb-row >> nth=0")
     assert dialog.page.locator("#mbQuants .mb-quant").count() == 1
@@ -614,23 +623,28 @@ def test_a_pasted_link_opens_its_repository_at_the_file_it_names(dialog: Dialog)
         "recommended": f"hf.co/{q['repo']}:Q4_K_M",
     }
     title = dialog.page.locator("#mbDetail h3")
-    names = dialog.page.locator("#mbQuants .mb-quant-name")
+    names = dialog.page.locator("#mbQuants .mb-quant-text")
     dialog.open("Lib")
     dialog.paste(f"https://huggingface.co/{TINY}/blob/main/{FOLDER}")
     names.first.wait_for()
-    assert title.inner_text() == "Tiny-GGUF"
+    assert title.inner_text() == "Tiny"
     assert dialog.page.locator("#mbTabHf").get_attribute("aria-selected") == "true"
-    assert names.all_inner_texts() == ["UD-Q8_0\nFrom your link", "Q4_K_M\nRecommended"]
+    assert names.all_inner_texts() == [
+        "From your link\nUD-Q8_0",
+        "Recommended for this computer\nQ4_K_M",
+    ]
     dialog.page.click("#mbTabLib")
     assert dialog.page.input_value("#mbSearch") == ""
 
     # Typed, it waits for Enter: a pause in the middle of a name is not a choice.
     dialog.page.click("#mbTabHf")
     dialog.page.fill("#mbSearch", TINY)
-    dialog.until(lambda: dialog.rows() == ["Tiny-GGUF"], "the search's row")
-    assert title.inner_text() != "Tiny-GGUF"
+    dialog.until(lambda: title.count() == 0, "a new search")
+    dialog.until(lambda: dialog.rows() == ["Tiny"], "the search's row")
+    assert title.count() == 0
     dialog.page.press("#mbSearch", "Enter")
-    dialog.until(lambda: title.inner_text() == "Tiny-GGUF", "the repository")
+    title.wait_for()
+    assert title.inner_text() == "Tiny"
 
 
 def test_a_pasted_link_to_the_original_weights_finds_their_gguf_versions(dialog: Dialog) -> None:
@@ -639,7 +653,7 @@ def test_a_pasted_link_to_the_original_weights_finds_their_gguf_versions(dialog:
     dialog.says[SEARCH] = lambda q: {"results": found.get(q["q"], [])}
     dialog.open("Hf")
     dialog.paste("https://huggingface.co/maker/Tiny")
-    dialog.until(lambda: dialog.rows() == ["Tiny-GGUF"], "the versions others made")
+    dialog.until(lambda: dialog.rows() == ["Tiny"], "the versions others made")
     assert "No GGUF files in maker/Tiny" in dialog.page.inner_text("#mbList")
 
 
@@ -649,16 +663,16 @@ def test_the_library_search_finds_the_family_of_a_name_with_a_size(dialog: Dialo
     direct = dialog.page.locator("#mbList .mb-direct code")
     dialog.open("Lib")
     dialog.page.fill("#mbSearch", "qwen3:8b")
-    dialog.until(lambda: dialog.rows() == ["qwen3"], "its family")
+    dialog.until(lambda: dialog.rows() == ["Qwen3"], "its family")
     assert direct.inner_text() == "qwen3:8b"
 
     dialog.paste("https://ollama.com/library/gemma3")
-    dialog.page.wait_for_selector("#mbDetail h3:has-text('gemma3')")
+    dialog.page.wait_for_selector("#mbDetail h3:has-text('Gemma 3')")
 
     # A page of ollama.com or Hugging Face that isn't a model's is nothing to download.
     dialog.page.fill("#mbSearch", "https://ollama.com/search?q=gemma")
     dialog.until(lambda: direct.count() == 0, "no download on offer")
-    assert dialog.rows() == ["gemma3"]
+    assert dialog.rows() == ["Gemma 3"]
     dialog.page.fill("#mbSearch", "no such thing")
     empty = dialog.page.locator("#mbList .mb-empty")
     empty.wait_for()
@@ -673,18 +687,18 @@ def test_the_installed_filter_takes_words_in_any_order_and_links(dialog: Dialog)
     dialog.open("Installed")
     dialog.until(lambda: len(dialog.rows()) == 2, "the installed models")
     for text, left in (
-        ("4b gemma", ["gemma3:4b"]),
-        ("q8_0", ["acme/Tiny-GGUF:Q8_0"]),
-        ("hugging face", ["acme/Tiny-GGUF:Q8_0"]),
+        ("4b gemma", ["Gemma 3 4B"]),
+        ("q8_0", ["Tiny"]),
+        ("hugging face", ["Tiny"]),
         ("gemma q8_0", []),
     ):
         dialog.page.fill("#mbSearch", text)
         assert dialog.rows() == left, text
     dialog.paste("https://huggingface.co/acme/Tiny-GGUF")
-    assert dialog.rows() == ["acme/Tiny-GGUF:Q8_0"]
+    assert dialog.rows() == ["Tiny"]
     # A link to one that isn't here can only mean "get me this".
     dialog.paste("https://huggingface.co/other/Big-GGUF")
-    dialog.page.wait_for_selector("#mbDetail h3:has-text('Big-GGUF')")
+    dialog.page.wait_for_selector("#mbDetail h3:has-text('Big')")
 
 
 # -- one model, written two ways ----------------------------------------------------
@@ -726,7 +740,7 @@ def test_choosing_a_model_leads_to_the_composer(dialog: Dialog) -> None:
     dialog.hold(USE)
     dialog.page.click("#mbList [data-use]")
     dialog.wait_held(USE)
-    button = dialog.page.locator("#mbList .mb-row-actions button >> visible=true").nth(1)
+    button = dialog.page.locator("#mbList .mb-row-actions button").first
     assert button.inner_text() == "Switching…"
     button.click(force=True)  # a double click asks once
     dialog.page.wait_for_timeout(50)

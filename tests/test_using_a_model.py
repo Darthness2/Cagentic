@@ -47,6 +47,7 @@ Promise.resolve(run()).then(v => process.stdout.write(JSON.stringify(v)));
 
 def page(expr: str, *names: str, before: str = ""):
     """The value of *expr* with the named functions of app.js around it."""
+    before = "const mb={pulls:[]};" + before  # downloads: a name has to differ from theirs too
     done = subprocess.run(
         ["node", "-e", _HARNESS],
         input=json.dumps([JS, list(names), before, expr]),
@@ -330,7 +331,7 @@ def _choosing(expr: str, *, typed: str = "", busy: bool = False, rows=()) -> dic
         .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
     )
     wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
-    choosing = ("adoptModel", "chooseModel", "takeModel", "switchModel")
+    choosing = ("mbPull", "adoptModel", "chooseModel", "takeModel", "switchModel")
     return page(wrapped, *_STATES, "loadModel", "warmModel", *choosing, before=setup)
 
 

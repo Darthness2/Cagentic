@@ -27,6 +27,22 @@ publishes a release.
   there is a button to start it, and a name you don't have leads to its download.
 - Ctrl+Shift+M (Cmd on a Mac), "Switch model" in the Ctrl+K window and `/model` open the menu.
 
+### Finding and downloading models
+
+- **The Models window is rebuilt around one question: what should I download?** An opened model
+  shows the size that suits this computer with one clear Download button. The other sizes are
+  folded under it, instead of 23 names like Q5_K_S with the worst one first.
+- **A download says how far it is, how fast, and how much longer it takes.** The sidebar and the
+  model menu show the percentage while the window is closed.
+- **When it is done, one button starts using it,** also from the message that says so. A download
+  you stop is gone from the list at once, and past one gigabyte Cancel asks first.
+- Installed is a plain list: name, size, and Use. Loading, deleting, the model's page and its
+  exact name are behind "⋮". It can be sorted by age, size or name.
+- Each tab comes back as you left it, with your search and the model you had open.
+- Searching Hugging Face for "qwen3 8b" puts Qwen3 8B first, not whatever is trending.
+- A name that isn't in Ollama's list leads to Hugging Face, and an empty list to what runs well here.
+- On a small window an opened model takes the place of the list, and Esc goes back to it.
+
 ### Writing messages
 
 - **Several messages can wait for a reply**, each with Edit and Don't send. The second used to

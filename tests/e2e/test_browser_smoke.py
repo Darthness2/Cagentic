@@ -426,7 +426,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     monkeypatch.setattr(engine, "picks", lambda: [pick])
 
     pg.click("#sidebarModelsBtn")
-    card = pg.locator(".mb-pick", has_text="Big <b>model</b>")
+    card = pg.locator(".mb-pick", has_text="Big <b>70B A3B")
     sync_api.expect(card).to_contain_text("Up to 12.3 tokens a second")
     assert pg.locator(".mb-tab").count() == 4
     # The first one brings the program that runs it, and says so before installing anything.
@@ -435,18 +435,20 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     assert not here["program"]
     pg.click("#confirmOk")
     sync_api.expect(card.locator(".mb-inline-progress")).to_have_text("50%")
-    sync_api.expect(pg.locator("#mbDownloads")).to_contain_text("Downloading")
+    sync_api.expect(pg.locator("#mbDownloads [data-cancel]")).to_be_visible()
     shown[:] = [row("installed")]
     sync_api.expect(card.locator("[data-use]")).to_be_visible()
 
     pg.click("#mbTabInstalled")
-    listed = pg.locator(".mb-installed", has_text="unsloth/Big-<b>70B-A3B-GGUF:Q4_K_M")
-    listed.locator("[data-mem]").click()
+    listed = pg.locator(".mb-installed", has_text="Big <b>70B A3B")
+    listed.locator("[data-dots]").click()
+    pg.click("#ctxMenu >> text=Load into memory")
     sync_api.expect(listed.locator("[data-mem]")).to_have_text("Unload")
     sync_api.expect(listed).to_contain_text("In memory · 6 GB")
     listed.locator("[data-mem]").click()
-    sync_api.expect(listed.locator("[data-mem]")).to_have_text("Load")
-    listed.locator("[data-delete]").click()
+    sync_api.expect(listed.locator("[data-mem]")).to_be_hidden()
+    listed.locator("[data-dots]").click()
+    pg.click("#ctxMenu [data-do=delete]")
     pg.click("#confirmOk")
     sync_api.expect(listed).to_have_count(0)
     assert errors == [] and gw.is_busy() is False
@@ -501,7 +503,7 @@ def test_a_model_ollama_cannot_run_says_so_before_and_after_the_download(app, pa
     pg.click('.mb-tab[data-tab="hf"]')
     pg.click("#mbList .mb-row")
     pg.wait_for_selector("#mbQuants .mb-callout:has-text('dory2')")
-    assert not pg.is_visible("#mbQuants .mb-rec")
+    assert "Recommended" not in pg.inner_text("#mbQuants")
     assert not pg.is_visible("#mbQuants .mb-fit")
     _shot(pg, "before")
     pg.click("#mbQuants [data-pull]")
@@ -519,7 +521,12 @@ def test_a_model_ollama_cannot_run_says_so_before_and_after_the_download(app, pa
     pg.wait_for_selector(".mb-installed:has-text('Can’t run')")
     assert not pg.is_visible(".mb-installed [data-use]")
     assert not pg.is_visible(".mb-installed [data-mem]")
-    assert pg.is_visible(".mb-installed [data-delete]")
+    pg.click(".mb-installed [data-dots]")
+    assert pg.locator("#ctxMenu [role=menuitem]").all_inner_texts() == [
+        "Model page",
+        "Copy its exact name",
+        "Delete",
+    ]
     _shot(pg, "after")
     assert errors == []
 
@@ -540,9 +547,10 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
 
     pg.click("#sidebarModelsBtn")
     pg.click('.mb-tab[data-tab="installed"]')
-    for gone, badge in (("test-model", "Qwen3 8B"), ("qwen3:8b", "Choose a model")):
+    for gone, badge in (("Test Model", "Qwen3 8B"), ("Qwen3 8B", "Choose a model")):
         pg.wait_for_selector(".mb-installed.active:has-text('Selected')")
-        pg.click(f'[data-delete="{gone}"]')
+        pg.click(".mb-installed.active [data-dots]")
+        pg.click("#ctxMenu [data-do=delete]")
         pg.wait_for_selector("#confirmModal:not(.hidden) >> text=the selected model")
         _shot(pg, f"delete-{len(names)}")
         pg.click("#confirmOk")
