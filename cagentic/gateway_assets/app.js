@@ -4444,6 +4444,7 @@ const FIT={good:['Runs well','Fits this computer with room to spare.'],
   big:['Should run','Too big for the graphics card alone, so it runs across the card, memory and the SSD.'],
   maybe:['Might run','Bigger than this computer’s memory. Cagentic checks whether it can run before downloading anything.']};
 function modelFacts(m){
+  if(mb.deleting.has(mbKey(m.spec))) return 'Deleting…';
   if(m.missing) return 'Not installed';
   return [m.remote?'':fmtSize(m.size),m.fit==='no'?'Too big for this computer':(FIT[m.fit]||[''])[0],m.owner].filter(Boolean).join(' · ');
 }
@@ -4466,7 +4467,7 @@ function renderModelMenu(){
         (local&&!m.missing?'<span class="mm-sub mem-detail hidden" data-mem-detail="'+esc(m.spec)+'"></span>':'')+
         (facts?'<span class="mm-sub mm-facts'+(m.missing?' is-bad':'')+'">'+esc(facts)+'</span>':'')+'</span></button>'+
         (m.missing?'<button class="mm-mem" type="button" data-mm-get="'+esc(m.spec)+'">Download</button>'
-          :local?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
+          :local&&!mb.deleting.has(mbKey(m.spec))?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
       n++;
     });
   });
@@ -4543,7 +4544,7 @@ async function takeModel(m){
   return {};
 }
 async function switchModel(m){
-  if(!state.bootReady) return;
+  if(!state.bootReady||mb.deleting.has(mbKey(m))) return;
   const then=mm.then;
   closeModelMenu(); input.focus(); mm.chosenAt=performance.now();
   const r=await takeModel(m);
@@ -6309,7 +6310,7 @@ const mb={
   // How each search tab was left (see mbKeep), the search its results answer, and what is folded out.
   kept:{}, shownFor:'', more:new Set(), lead:false,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
-  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(),
+  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(),
 };
 function mbCount(n){
   n=+n||0;
@@ -6666,6 +6667,7 @@ function mbActionButton(model,opts={}){
 // For a model that is on this computer: Use, or why there is nothing to press.
 function mbUseButton(model,text='Use',primary=false){
   const row=mbInstalledRow(model);
+  if(mb.deleting.has(mbKey(model))) return '<span class="mb-state-pill">Deleting…</span>';
   if(mbKey(state.settings.model)===mbKey(model)) return '<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>';
   if(row&&row.unsupported) return mbCantRun(row.unsupported);
   if(row&&row.can_chat===false) return '<span class="mb-state-pill" title="It is made for searching texts and can’t chat.">Not for chat</span>';
@@ -6867,16 +6869,16 @@ function mbRenderInstalled(){
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
     (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>Ollama isn’t running, so the models it runs aren’t listed.</span><button class="mb-btn" type="button" data-ollama-start>Start Ollama</button></div>')+
     rows.map(m=>{
-      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner;
+      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner, going=mb.deleting.has(mbKey(m.name));
       return '<div class="mb-row mb-installed'+(active?' active':'')+'" data-row="'+esc(m.name)+'">'+
         '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
            '<span class="mb-row-sub mm-facts">'+mbLine([owner,m.source==='found'?'from another app':'',m.modified?'added '+mbAgo(m.modified):''])+'</span>')+'</span>'+
-        (m.remote||m.unsupported?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
+        (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
-        '<span class="mb-row-actions">'+mbUseButton(m.name)+
-        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button></span></div>';
+        '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':
+        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button></span></div>');
     }).join(''));
   mbBindActions(list); memPaint();
   list.querySelectorAll('[data-dots]').forEach(b=>b.onclick=e=>{ e.stopPropagation(); showModelCtx(e,b.dataset.dots); });
@@ -6934,12 +6936,13 @@ async function mbUse(model,button){
   if(mbIsOpen()) closeModels();
   input.focus();
 }
-// Deleting the selected model is allowed: the gateway moves to another one on this computer, and
-// says which, or selects none when that was the last.
+// Deleting the selected model is allowed: the gateway goes on with another one on this computer, the
+// newest that the same engine runs, or with none when that was the last.
 function mbDeleteNote(spec){
   if(mbKey(state.settings.model)!==mbKey(spec)) return '';
-  const others=mb.installed.some(m=>mbKey(m.name)!==mbKey(spec)&&m.can_chat!==false&&!m.unsupported);
-  return others?' It’s the selected model, so Cagentic switches to another one on this computer.':' It’s the selected model and the only one here, so you’ll need another to keep chatting.';
+  const others=mb.installed.filter(m=>mbKey(m.name)!==mbKey(spec)&&m.can_chat!==false&&!m.unsupported&&!m.remote);
+  const next=others.find(m=>isBig(m.name)===isBig(spec))||others[0];
+  return next?' It’s the selected model, so Cagentic goes on with '+modelTitle(next.name)+'.':' It’s the selected model and the only one here, so you’ll need another to keep chatting.';
 }
 async function mbSwitched(done,model){
   adoptModel(model); refreshContextMeter();
@@ -6951,13 +6954,17 @@ function mbDelete(model){
   model=mbOwnName(model);
   const label=modelTitle(model), row=mbInstalledRow(model);
   showConfirm((row&&row.size?'This frees '+fmtSize(row.size)+'.':'It is removed from this computer.')+' You can download it again later.'+mbDeleteNote(model),async()=>{
-    const since=mm.changes;
+    const since=mm.changes, key=mbKey(model), redraw=()=>{ mbRerender(); mbRenderDownloads(); refreshModelMenu(); };
+    // A model has to leave the memory first, and its files are large: seconds in which the row stood
+    // there with Load, Use and Delete, as if nothing had been pressed.
+    mb.deleting.add(key); redraw();
     try{
-      if(isBig(model)) mbToast('Deleting '+label+'…');
       const r=await api('/api/models/delete',{model});
+      mb.deleting.delete(key);
       if(r.settings) adoptSettings(r.settings,since);
-      mbTakeInstalled(r); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.');
-    }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
+      mbTakeInstalled(r); redraw();
+      if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.');
+    }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'The model could not be deleted.',true); }
   },{title:'Delete '+label+'?',ok:'Delete'});
 }
 async function mbRefreshSettings(){

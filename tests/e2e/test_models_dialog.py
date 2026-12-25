@@ -583,6 +583,36 @@ def test_a_late_list_cannot_bring_a_deleted_model_back(dialog: Dialog) -> None:
     assert dialog.rows() == []
 
 
+def test_a_model_being_deleted_says_so_at_once(dialog: Dialog) -> None:
+    """Thirteen seconds on a busy computer in which the row stood there with Load, Use and Delete, as
+    if nothing had been pressed. The natural thing was to press again."""
+    dialog.says[INSTALLED]["models"] = [model("llama3.2:3b"), model("qwen3:8b")]
+    dialog.open("Installed")
+    row = dialog.page.locator('#mbList [data-row="llama3.2:3b"]')
+    sync_api.expect(row.get_by_role("button", name="Use Llama")).to_be_visible()
+    dialog.hold("/api/models/delete")
+    dialog.delete()
+    sync_api.expect(row).to_contain_text("Deleting…")
+    assert row.locator("button:visible").count() == 0
+    # Drawn again meanwhile, it still says so. The other one can be used.
+    dialog.page.evaluate("mbRefreshInstalled()")
+    dialog.page.select_option("#mbOrder", "size")
+    sync_api.expect(row).to_contain_text("Deleting…")
+    assert dialog.page.locator('#mbList [data-row="qwen3:8b"] [data-use]').count() == 1
+    dialog.page.click("#mbTabRec")
+    dialog.page.click("#mbTabInstalled")
+    sync_api.expect(row).to_contain_text("Deleting…")
+    # It didn't work: the row is as it was, and the reason is said.
+    dialog.wait_held("/api/models/delete")
+    dialog.let_go("/api/models/delete", {"error": "This model is writing a reply."})
+    sync_api.expect(row.get_by_role("button", name="Use Llama")).to_be_visible()
+    sync_api.expect(dialog.page.locator("#mbToast.show")).to_have_text(
+        "This model is writing a reply."
+    )
+    # The keyboard is somewhere it can go on from, all the while.
+    assert dialog.page.evaluate("$('#modelsModal').contains(document.activeElement)")
+
+
 def test_the_same_model_downloaded_again_in_another_window_is_noticed(dialog: Dialog) -> None:
     """A finished model was remembered by name, so its second download ended without a word and the
     buttons kept offering it."""

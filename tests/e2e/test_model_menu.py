@@ -99,6 +99,7 @@ def ollama(monkeypatch) -> Ollama:
         OllamaClient, "list_models", lambda _s: [m["name"] for m in pretend.list_models_detailed()]
     )
     monkeypatch.setattr(OllamaClient, "model_limits", lambda _s, _m: {})
+    monkeypatch.setattr(OllamaClient, "delete_model", lambda _s, m: pretend.names.remove(m))
     monkeypatch.setattr(OllamaClient, "model_vram_status", lambda _s, m: pretend.inside.get(m))
     script = pretend.script
     for name in ("chat", "chat_stream", "chat_stream_assembled"):
@@ -444,6 +445,28 @@ def test_a_model_that_runs_on_ollamas_servers_is_not_on_this_computer(gw, pg, ol
     pg.click("#mmList .mm-item:has-text('GPT-OSS 120B')")
     expect(pg.locator("#msState")).to_have_text("Cloud")
     assert "Ollama\u2019s servers" in (pg.get_attribute("#modelSwitch", "title") or "")
+
+
+@pytest.mark.parametrize("names", [[LLAMA, QWEN, GEMMA], [QWEN, "nomic-embed-text", GEMMA], [QWEN]])
+def test_the_question_before_a_delete_names_the_model_that_answers_next(
+    gw, pg, ollama, names: list[str]
+) -> None:
+    """ "Cagentic switches to another one on this computer": to which one, the page knew and didn't
+    say. The sentence is the page's own, so this deletes the model and compares."""
+    ollama.names = list(names)
+    pg.evaluate("openModels('installed')")
+    expect(pg.locator("#mbList [data-dots]")).to_have_count(len(names))
+    pg.click(f'#mbList [data-dots="{QWEN}"]')
+    pg.click("#ctxMenu [data-do=delete]")
+    asked = pg.inner_text("#confirmMsg")
+    pg.click("#confirmOk")
+    until(pg, f"state.settings.model !== '{QWEN}'")
+    now = pg.evaluate("state.settings.model && modelTitle(state.settings.model)")
+    assert gw._model_spec == {3: names[0] if names[0] != QWEN else GEMMA, 1: ""}[len(names)]
+    if now:
+        assert f"goes on with {now}." in asked
+    else:
+        assert "only one here" in asked
 
 
 # -- when the app itself doesn't answer -------------------------------------------------------
