@@ -27,6 +27,7 @@ from .config import _one_process_at_a_time, _patiently, config_dir
 
 _log = logging.getLogger(__name__)
 _LOCK = threading.RLock()
+_WAIT = 10.0  # seconds for another program to let go of the database
 _MIGRATED: set[tuple[str, str]] = set()
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -42,14 +43,33 @@ def _connect() -> contextlib.AbstractContextManager[sqlite3.Connection]:
     return _open(database_path())
 
 
+class InUse(sqlite3.OperationalError):
+    """The database is there and can't be opened. The text is for the person."""
+
+
 @contextlib.contextmanager
 def _open(path: Path) -> Iterator[sqlite3.Connection]:
+    try:
+        with _open_file(path) as db:
+            yield db
+    except sqlite3.OperationalError as exc:
+        # "database is locked" was all that the start, the terminal and --doctor had to say.
+        if "locked" in str(exc) or "unable to open" in str(exc):
+            raise InUse(
+                f"Another program is using Cagentic's saved data ({path}), or doesn't let Cagentic "
+                "open it. Try again in a moment. If that doesn't help, restart your computer."
+            ) from exc
+        raise
+
+
+@contextlib.contextmanager
+def _open_file(path: Path) -> Iterator[sqlite3.Connection]:
     stuck = _leave_wal(path)
     if not _size(path) and list_backups():
         # SQLite would take an emptied or missing file for a new one, and every memory, goal and
         # event was gone without a word.
         raise _Damaged("the database is empty")
-    db = sqlite3.connect(path, timeout=10)
+    db = sqlite3.connect(path, timeout=_WAIT)
     # Closed by hand: a connection is part of a reference cycle, so without it each one stayed
     # open until the garbage collector came by. The app held a hundred, and Windows neither
     # replaces nor deletes a file that is open.

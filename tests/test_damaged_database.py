@@ -17,7 +17,10 @@ import time
 import pytest
 
 from cagentic import (
+    __version__,
+    cli,
     config,
+    diagnostics,
     gateway,
     memory,
     paired_devices,
@@ -279,3 +282,40 @@ def test_the_page_says_it_and_erasing_takes_the_damaged_file_along(tmp_path, mon
     assert gw.erase_all_data()["left_behind"] == []
     assert not list(root.glob("state.damaged-*"))
     assert gw.get_settings()["data_problem"] == ""
+
+
+def _checks() -> dict[str, dict]:
+    return {check["name"]: check for check in diagnostics.run({})["checks"]}
+
+
+def test_whoever_asks_what_is_wrong_hears_about_the_database(tmp_path, monkeypatch, capsys):
+    # "--doctor" had a tick beside "sqlite" while it was being put together again, the terminal
+    # said nothing, and no diagnosis named the version.
+    monkeypatch.setattr(gateway, "_warm_model_cache", lambda _cfg: None)
+    _chat("hello")
+    assert _checks()["sqlite"]["ok"]
+    _damage("header")
+    checks = _checks()
+    assert not checks["sqlite"]["ok"] and "was damaged" in checks["sqlite"]["detail"]
+    assert __version__ in checks["version"]["detail"]
+
+    agent = Agent(_NullClient(), "test-model", tmp_path, stream=True)
+    cli._settle_in(agent)
+    assert "was damaged" in " ".join(capsys.readouterr().out.split())
+    said = gateway.Gateway(agent, config.load(), port=18987).handle_cmd("diag")["text"]
+    assert __version__ in said and "was damaged" in said
+
+
+def test_a_database_that_another_program_holds_is_said_in_words(tmp_path, monkeypatch):
+    # "database is locked" was all there was, and "--doctor" itself died of it.
+    monkeypatch.setattr(storage, "_WAIT", 0.05)
+    _chat("hello")
+    with contextlib.closing(sqlite3.connect(storage.database_path())) as other:
+        other.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(storage.InUse, match="Another program is using"):
+            sessions.list_all()
+        checks = _checks()
+        assert not checks["sqlite"]["ok"]
+        assert "Another program is using" in checks["sqlite"]["detail"]
+        assert "git" in checks  # the rest of it comes all the same
+    assert _titles() == {"a chat"}

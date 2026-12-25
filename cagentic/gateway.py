@@ -31,7 +31,6 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
 import threading
 import time
 import unicodedata
@@ -361,8 +360,8 @@ def _in_plain_words(exc: Exception) -> str:
     """What the person reads when something failed that nobody had foreseen."""
     if cannot_save := storage.cannot_save():
         return cannot_save
-    if isinstance(exc, sqlite3.Error) and "locked" in str(exc):
-        return "Another program is using Cagentic's saved data. Try again in a moment."
+    if isinstance(exc, storage.InUse):
+        return str(exc)
     return (
         "Something went wrong in Cagentic. Try again. If it keeps happening, close Cagentic and "
         "open it again."
@@ -4763,7 +4762,14 @@ class Gateway:
             groups = (
                 agent.state.tool_groups if agent.state.tool_groups is not None else DEFAULT_GROUPS
             )
-            lines = [f"model:     {self._model_spec}"]
+            from . import diagnostics
+
+            # Whoever is sent this has to know which Cagentic it is, and what it has noticed itself.
+            lines = [f"version:   {diagnostics.about()}"]
+            for trouble in (_config.file_problem(), storage.problem()):
+                if trouble:
+                    lines.append(f"problem:   {trouble}")
+            lines.append(f"model:     {self._model_spec}")
             lines.append(f"name:     {agent.state.user_name or '(not set)'}")
             lines.append(f"workspace: {agent.state.workspace}")
             lines.append(
