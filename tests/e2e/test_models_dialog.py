@@ -1099,6 +1099,48 @@ def test_downloading_and_stopping_show_the_moment_they_are_pressed(dialog: Dialo
     sync_api.expect(row).to_have_count(0)
 
 
+def test_a_cancel_that_did_not_end_it_all_says_so(dialog: Dialog) -> None:
+    """A terminal went on with the same download, or the last byte had arrived a moment before. The
+    page said "Stopped downloading" and kept to itself what the gateway said a second later."""
+    page, name = dialog.page, "qwen3:8b"
+    cancel, row = "/api/models/pull/cancel", page.locator("#mbDownloads .mb-dl")
+
+    def stop_it(then: str) -> None:
+        dialog.says[PULLS] = {"pulls": [pull(name, total=5 * GB, completed=GB // 2)]}
+        page.evaluate("mbPoll()")
+        sync_api.expect(row.get_by_role("button", name="Cancel")).to_be_visible()
+        dialog.says[cancel] = {"pulls": [pull(name, "cancelled", status="Cancelled")]}
+        dialog.says[PULLS] = {"pulls": [pull(name, "cancelled", status=then)]}
+        row.get_by_role("button", name="Cancel").click()
+
+    dialog.open()
+    stop_it("Cancelled. Nothing was kept.")
+    sync_api.expect(page.locator("#mbToast.show")).to_have_text("Stopped downloading Qwen3 8B.")
+    page.wait_for_timeout(2500)
+    assert row.count() == 0  # as it should be: nobody has to clear that away
+
+    other = "Cancelled here. Another Cagentic, such as one in a terminal, is still downloading it."
+    stop_it(other)
+    sync_api.expect(row).to_contain_text(other)
+    dialog.says[PULLS] = {"pulls": []}
+    dialog.says["/api/models/pull/dismiss"] = {"pulls": []}
+    row.get_by_role("button", name="Dismiss").click()
+    sync_api.expect(row).to_have_count(0)
+
+    late = "Cancelled too late: it is installed. Delete it under Installed."
+    both = [model("llama3.2:3b"), model(name)]
+    dialog.says[INSTALLED] = {"available": True, "reason": "", "models": both}
+    stop_it(late)
+    sync_api.expect(row).to_contain_text(late)
+    sync_api.expect(row.get_by_role("button", name="Delete")).to_be_visible()
+
+    # The window was closed after Cancel: then a message says it.
+    dialog.says[INSTALLED] = {"available": True, "reason": "", "models": [model("llama3.2:3b")]}
+    stop_it(other)
+    page.keyboard.press("Escape")
+    sync_api.expect(page.locator("#appToast.show")).to_contain_text(f"Qwen3 8B: {other}")
+
+
 def test_a_download_that_waits_says_for_what_and_can_go_on_now(dialog: Dialog) -> None:
     """Without the internet the row said a speed or "waiting for the connection", its bar went on
     moving, and there was nothing to press for somebody whose cable was back in."""

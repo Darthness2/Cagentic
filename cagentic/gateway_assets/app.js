@@ -6311,7 +6311,7 @@ const mb={
   kept:{}, shownFor:'', more:new Set(), lead:false,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
   searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(),
-  said:[], pressed:new Map(), // the gateway's list of downloads, and what was pressed since (see mbPress)
+  said:[], pressed:new Map(), stoppedAt:0, // the gateway's list of downloads, and what was pressed since (see mbPress)
 };
 function mbCount(n){
   n=+n||0;
@@ -6822,7 +6822,7 @@ function mbTakeInstalled(r){
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
   // Asked again and again while the dialog is open, so only a change may redraw it.
   if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])===before) return;
-  mb.pulls=mb.pulls.filter(mbPullStands);
+  mb.pulls=mbPressed(mb.said).filter(mbPullStands);
   mbRenderDownloads(); mbRerender(); mbRecheckFiles();
   // The one that suits this computer best was deleted: it is a suggestion again.
   if(mb.rec&&mb.rec.best_installed&&!mbInstalledSet().has(mbKey(mb.rec.best_installed))) mbFetchRecommended().then(mbRenderRecommended,()=>{});
@@ -7018,6 +7018,7 @@ function mbTakePulls(pulls,asked=''){
     for(const p of mb.said){
       const key=mbKey(p.model), was=before.find(b=>mbKey(b.model)===key);
       if(p.state!=='running'&&(key===asked||was&&was.state==='running')) mbEnded(p);
+      else if(p.state!=='running'&&was&&was.state==='cancelled'&&was.status!==p.status) mbAfterCancel(p);
       else if(p.usable&&p.state==='running'&&!(was&&was.usable)){ mbRefreshInstalled(); mbRefreshSettings(); } // in every list from here on
     }
     mb.pulls=mb.pulls.filter(mbPullStands);
@@ -7028,20 +7029,30 @@ function mbTakePulls(pulls,asked=''){
     else { mbUpdateProgress(); mbPaintPulls(); }
     mbTellInterrupted(); mbLookAgain();
   }finally{
-    if(running||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
+    const clearing=mb.said.some(p=>p.state==='cancelled'&&(/…$/.test(p.status)||Date.now()-mb.stoppedAt<10000));
+    if(running||clearing||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:clearing?1500:4000);
   }
 }
 // "Ready to use" stops being true when the model is deleted, here or in a terminal; the server
 // lists the finished download for a few minutes more. One that was cancelled is just gone: a row
 // that says so had to be cleared away by the person who had pressed Cancel.
 function mbPullStands(p){
-  if(p.state==='cancelled') return false;
+  if(p.state==='cancelled') return mbNotGone(p);
   return p.state!=='done'||!mb.known||!mb.ollamaUp||mb.settling.has(mbKey(p.model))||mbInstalledSet().has(mbKey(p.model));
+}
+// Except when it isn't gone: a terminal goes on with the same download, or the last byte had arrived
+// a moment before. The gateway finds that out after it has answered Cancel.
+function mbNotGone(p){ return p.state==='cancelled'&&!/^Cancelled(?:\. (?:Nothing was kept\.|Removing .*…))?$/.test(p.status); }
+function mbAfterCancel(p){
+  if(!mbNotGone(p)&&p.state!=='done') return;
+  if(!mbIsOpen()) toast(modelTitle(p.model)+': '+p.status);
+  mbRefreshInstalled();
 }
 // The row in the window tells how a download ended. A message is for when nobody is looking at it.
 async function mbEnded(p){
   const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()};
-  if(p.state==='cancelled') mbToast('Stopped downloading '+name+'.');
+  if(p.state==='cancelled'&&!mbNotGone(p)) mbToast('Stopped downloading '+name+'.');
+  if(mbNotGone(p)) mbAfterCancel(p);
   if(p.state==='error'&&!mbIsOpen()) toast(name+' could not be downloaded.',true,look);
   if(p.state!=='done') return;
   // It isn't in the list of installed models yet, and its button would say Download again.
@@ -7134,7 +7145,7 @@ function mbDownloadRow(p){
   // Delete, rather than a button whose first reply would fail. While that is being found out, a minute
   // with a big model, it is installed: too late to cancel, and good to use.
   const action=running?(p.stopping?'':p.usable?mbUseButton(p.model,'Use now',true):(p.waiting?button('pull','Try now'):'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
-    :p.blocked?button('pull','Download anyway'):p.can_retry===false?button('find','Pick another','','Pick another instead of'):button('pull','Try again');
+    :p.state==='cancelled'?(mbInstalledRow(p.model)?button('delete','Delete'):''):p.blocked?button('pull','Download anyway'):p.can_retry===false?button('find','Pick another','','Pick another instead of'):button('pull','Try again');
   return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
     '<span class="mb-dl-meta">'+(running?esc(mbProgress(p)):mbReason(p.state==='error'?(p.error||p.status):(p.warning||p.status),p.model))+'</span>'+
     '<span class="mb-dl-actions">'+action+(running?'':'<button class="icon-btn mb-dl-x" type="button" data-dismiss'+of+'Dismiss '+esc(name)+'" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>')+'</span></div>'+
@@ -7151,7 +7162,7 @@ function mbBindDownloads(box){
 // Cancelling deletes what has arrived, so past a gigabyte it takes a second yes.
 function mbCancel(model){
   const p=mbPull(model), name=modelTitle(model);
-  const stop=()=>mbPress(model,{stop:true},'/api/models/pull/cancel',{model});
+  const stop=()=>{ mb.stoppedAt=Date.now(); mbPress(model,{stop:true},'/api/models/pull/cancel',{model}); };
   if(!p||p.completed<1e9){ stop(); return; }
   showConfirm(fmtSize(p.completed)+' has arrived so far. Stopping deletes it, and a new download starts from the beginning.',stop,
     {title:'Stop downloading '+name+'?',ok:'Stop download',cancel:'Keep downloading'});
