@@ -170,3 +170,35 @@ def test_creating_a_new_file_is_never_blocked(ctx, tmp_path):
     out = t_write_file({"path": "brand_new.txt", "content": "hello\n"}, ctx)
     assert out.startswith("OK:")
     assert (tmp_path / "brand_new.txt").read_text() == "hello\n"
+
+
+def test_a_file_a_command_changed_can_be_read_again_in_the_same_turn(ctx, sample):
+    """A formatter ran: every edit said "read it again", and reading it said "[CACHED]"."""
+    t_read_file({"path": "sample.py"}, ctx)
+    touch_externally(sample, "alpha = 10\nbeta = 20\n")
+    args = {"path": "sample.py", "old_string": "alpha = 10", "new_string": "alpha = 0"}
+    assert "changed on disk" in t_edit_file(args, ctx)
+    assert "alpha = 10" in t_read_file({"path": "sample.py"}, ctx)
+    assert t_edit_file(args, ctx).startswith("OK")
+
+
+def test_reading_the_same_thing_a_third_time_gives_it(ctx, sample):
+    """A long turn is shortened to fit the model, so the text it is told to use can be gone."""
+    assert "alpha = 1" in t_read_file({"path": "sample.py"}, ctx)
+    assert "CACHED" in t_read_file({"path": "sample.py"}, ctx)
+    assert "alpha = 1" in t_read_file({"path": "sample.py"}, ctx)
+
+
+def test_files_read_side_by_side_all_count_as_read(ctx, tmp_path):
+    """The engine reads several files at once, and they overwrote each other's note of it."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    names = [f"f{i}.txt" for i in range(8)]
+    for name in names:
+        (tmp_path / name).write_text("x\n")
+    for _ in range(40):
+        ctx.state.update(file_versions={}, files_read=set())
+        contexts = [ToolContext(root=tmp_path, state=ctx.state, read_cache={}) for _ in names]
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda name, c: t_read_file({"path": name}, c), names, contexts))
+        assert len(ctx.state.file_versions) == len(names)

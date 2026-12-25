@@ -216,9 +216,69 @@ def is_known_tool(name: str) -> bool:
 
 # What an approval prompt is asking to do. The table above is past tense
 # ("Ran command") because it labels finished work; a prompt is asked before the
-# tool runs, so it needs the request form. Only the tools that actually prompt
-# often are spelled out — the rest fall back to a readable form of the name.
+# tool runs, so it needs the request form. Every tool that can ask is here (a test
+# holds that): the fallback asks for a yes to "Use todo write".
 _ASKS: dict[str, str] = {
+    "read_file": "Read a file",
+    "list_dir": "Look in a folder",
+    "grep": "Search in files",
+    "glob": "Find files",
+    "git_status": "Look at the git status",
+    "git_diff": "Look at the git changes",
+    "git_log": "Look at the git history",
+    "git_commit": "Commit to git",
+    "push_workspace": "Change the working folder",
+    "pop_workspace": "Go back to the previous folder",
+    "enter_plan_mode": "Plan first, change nothing yet",
+    "exit_plan_mode": "Start on this plan",
+    "todo_write": "Update its checklist",
+    "brief": "Keep a short note for itself",
+    "task_create": "Add a task",
+    "task_update": "Change a task",
+    "task_delete": "Delete a task",
+    "task_wait": "Wait for a background job",
+    "task_stop": "Stop a background job",
+    "skill": "Use a skill",
+    "skill_save": "Save a skill",
+    "memory": "Change what it remembers",
+    "chat_search": "Search your chats",
+    "chat_get": "Read one of your chats",
+    "reminder_add": "Create a reminder",
+    "reminder_done": "Tick off a reminder",
+    "reminder_update": "Change a reminder",
+    "reminder_delete": "Delete a reminder",
+    "goal_create": "Add a goal",
+    "goal_update": "Change a goal",
+    "goal_delete": "Delete a goal",
+    "calendar_event_add": "Add to your calendar",
+    "calendar_event_update": "Change a calendar event",
+    "calendar_event_delete": "Delete a calendar event",
+    "calendar_connection_create": "Connect a calendar",
+    "calendar_connection_sync": "Refresh a calendar",
+    "calendar_connection_delete": "Disconnect a calendar",
+    "notification_update": "Change a notification",
+    "inbox_capture": "Add to your inbox",
+    "inbox_update": "Change something in your inbox",
+    "inbox_delete": "Delete something from your inbox",
+    "email_connection_create": "Connect an email account",
+    "email_connection_sync": "Check an email account",
+    "email_connection_delete": "Disconnect an email account",
+    "routine_create": "Create a routine",
+    "routine_update": "Change a routine",
+    "routine_delete": "Delete a routine",
+    "mcp_get_prompt": "Use a prompt from a connected tool",
+    "mcp_restart": "Restart a connected tool",
+    "browser_scroll": "Scroll in the browser",
+    "browser_close": "Close a browser tab",
+    "gh_create_issue": "Create a GitHub issue",
+    "github_api": "Use the GitHub API",
+    "team_create": "Create a team",
+    "team_delete": "Delete a team",
+    "teammate_create": "Add a teammate",
+    "teammate_delete": "Remove a teammate",
+    "send_message": "Message a teammate",
+    "coordinator_tick": "Let the team work",
+    "coordinator_run": "Let the team work",
     "run_bash": "Run a command",
     "bash_async": "Run a command in the background",
     "powershell": "Run a PowerShell command",
@@ -245,12 +305,36 @@ _ASKS: dict[str, str] = {
     "agent_call_async": "Start a helper agent",
 }
 
+# "Deleted a goal" is asked as "Delete a goal". It used to be "Use goal delete".
+_PRESENT = {past: verb.capitalize() for verb, past in _PAST_TENSE.items()} | {
+    "Asked": "Ask",
+    "Changed": "Change",
+    "Clicked": "Click",
+    "Committed": "Commit",
+    "Completed": "Complete",
+    "Downloaded": "Download",
+    "Filled": "Fill",
+    "Finished": "Finish",
+    "Loaded": "Load",
+    "Looked": "Look",
+    "Prepared": "Prepare",
+    "Replaced": "Replace",
+    "Restarted": "Restart",
+    "Returned": "Return",
+    "Reviewed": "Review",
+    "Scrolled": "Scroll",
+    "Showed": "Show",
+    "Switched": "Switch",
+    "Took": "Take",
+    "Used": "Use",
+    "Waited": "Wait",
+}
+
 
 def permission_label(name: str) -> str:
     """The heading of an approval prompt for one tool: "Run a command"."""
     key = str(name or "").strip()
     if key in _ASKS:
         return _ASKS[key]
-    words = key.replace("__", "_").replace("-", "_").split("_")
-    readable = " ".join(w for w in words if w)
-    return ("Use " + readable) if readable else "Use a tool"
+    verb, space, rest = label_pair(key)[0].partition(" ")
+    return _PRESENT.get(verb, verb) + space + rest

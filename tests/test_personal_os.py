@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import time
 
+from cagentic import gateway as gateway_module
 from cagentic import personal_os, storage
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -82,6 +83,35 @@ def test_gateway_uses_next_port_when_configured_port_is_busy(tmp_path, monkeypat
     assert gateway.url() == "http://localhost:8701"
     assert "already in use" in gateway.start_notice
     gateway.stop()
+
+
+def test_a_port_that_is_refused_never_keeps_the_app_from_opening(tmp_path, monkeypatch):
+    """Settings > Devices > Port takes any number, and Windows reserves ranges for Hyper-V.
+
+    "Access denied" ended the start, so the app that could have changed the port back no
+    longer opened.
+    """
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    real, tried = gateway_module._GatewayHTTPServer, []
+
+    def reserved(address, handler):
+        tried.append(address[1])
+        if address[1] != 0:
+            raise OSError(errno.EACCES, "forbidden by its access permissions")
+        return real(address, handler)
+
+    monkeypatch.setattr(gateway_module, "_GatewayHTTPServer", reserved)
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "test", tmp_path)
+    gateway = Gateway(agent, {"gateway": {"port": 80}}, port=80)
+    try:
+        assert gateway.start()
+        assert tried[0] == 80 and 8700 in tried and tried[-1] == 0
+        assert gateway.port > 0 and gateway.port_fallback
+        assert "can't be used on this computer" in gateway.start_notice
+        shown = gateway.get_settings()
+        assert (shown["gateway_port"], shown["gateway_port_active"]) == (80, gateway.port)
+    finally:
+        gateway.stop()
 
 
 def test_gateway_no_longer_serves_the_personal_os_dashboard(tmp_path, monkeypatch):

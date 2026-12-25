@@ -191,7 +191,7 @@ class ModelMemory:
                 self._ollama.look(10, after=self._ollama.mark())
         except (OllamaError, RuntimeError, OSError) as exc:
             error = str(exc)
-            op["until_running"] = isinstance(exc, OllamaUnreachableError)
+            op["code"] = getattr(exc, "code", "other")
         except Exception:
             _log.exception("loading a model failed")
             error = "The model could not be loaded."
@@ -218,7 +218,9 @@ class ModelMemory:
             if op["call"].ended:
                 return
             op.update(waits_for="", file_size=self._size_on_disk(op["model"]))
-            op["asked"] = time.monotonic()
+            # Only to tell which came first. Python 3.12's monotonic clock moves in steps of 16 ms
+            # on Windows, so two loads could have been asked for at the same time.
+            op["asked"] = time.perf_counter()
             try:
                 self._client().load(op["model"], op["call"])
                 return
@@ -391,7 +393,7 @@ class ModelMemory:
                 if op["state"] == "error" and (
                     key in rows
                     or age > ERROR_TTL
-                    or (op.get("until_running") and available and not slow)
+                    or (op.get("code") == "not_running" and available and not slow)
                 ):
                     del self._ops[key]
                     continue
@@ -403,6 +405,7 @@ class ModelMemory:
                     waits_for=op.get("waits_for", ""),
                     file_size=op.get("file_size", 0),
                     error=op.get("error", ""),
+                    code=op.get("code", "") or ("other" if op.get("error") else ""),
                 )
                 if op.get("asked") and op["asked"] > min(loading):
                     row["waits_for"] = "load"  # Ollama brings in one model at a time
@@ -468,6 +471,7 @@ def blank_row(name: str) -> dict:
         "context": 0,
         "expires_in": None,
         "error": "",
+        "code": "",  # what kind of error, see ERROR_CODES in ollama_client.py
     }
 
 

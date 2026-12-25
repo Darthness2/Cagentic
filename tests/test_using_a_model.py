@@ -9,6 +9,7 @@ the page's own functions run in Node, so what is tested is what the window shows
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -47,6 +48,7 @@ Promise.resolve(run()).then(v => process.stdout.write(JSON.stringify(v)));
 
 def page(expr: str, *names: str, before: str = ""):
     """The value of *expr* with the named functions of app.js around it."""
+    before = "const mb={pulls:[]};" + before  # downloads: a name has to differ from theirs too
     done = subprocess.run(
         ["node", "-e", _HARNESS],
         input=json.dumps([JS, list(names), before, expr]),
@@ -190,6 +192,7 @@ def test_the_line_under_a_reply_is_still_there_when_the_chat_is_opened_again(hom
 
 
 _STATS = r"""
+const UI_LANG='en';
 const document={createElement:()=>({})}, esc=x=>x, state={settings:{models:[]}}, mm={catalog:null};
 """
 
@@ -235,7 +238,7 @@ const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
 const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
 const getThread=()=>({querySelectorAll:()=>({length:1})});
 """
-_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "waitLabel", "waitHint")
+_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel", "waitHint")
 
 
 @needs_node
@@ -274,6 +277,7 @@ _STATES = (
     "isCloudModel",
     "modelState",
     "PROVIDER_NAMES",
+    "loadWaits",
     "describeModel",
 )
 
@@ -330,7 +334,7 @@ def _choosing(expr: str, *, typed: str = "", busy: bool = False, rows=()) -> dic
         .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
     )
     wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
-    choosing = ("adoptModel", "chooseModel", "takeModel", "switchModel")
+    choosing = ("mbPull", "adoptModel", "chooseModel", "takeModel", "switchModel")
     return page(wrapped, *_STATES, "loadModel", "warmModel", *choosing, before=setup)
 
 
@@ -405,7 +409,8 @@ def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) ->
 _BOX = r"""
 let _queue=[], _queueAt=null, _attachments=[];
 const state={busy:true}, input={value:''};
-const $=()=>null, renderQueue=()=>{}, syncHint=()=>{}, saveDraft=()=>{}, autoGrow=()=>{}, syncComposerState=()=>{};
+const $=id=>id==='#queueHead'?{textContent:''}:null, renderQueue=()=>{}, syncHint=()=>{}, saveDraft=()=>{}, autoGrow=()=>{};
+const syncComposerState=()=>{}, dropDictation=()=>{};
 const consumeAttachments=text=>({message:text,attachments:[]});
 const restoreComposerDraft=(text,p)=>{ input.value=p.displayText; };
 const type=text=>{ input.value=text; return queueMessage(); };
@@ -418,8 +423,9 @@ def _box(expr: str):
         f"(()=>{{ {expr} }})()",
         "fromComposer",
         "queueMessage",
+        "enqueue",
+        "commandIn",
         "unqueue",
-        "stashQueue",
         before=_BOX,
     )
 
@@ -453,13 +459,6 @@ def test_a_waiting_message_is_never_lost() -> None:
         "half",
         ["one"],
     ]
-    # Leaving the chat keeps them as its draft; sent later they would land in another chat.
-    assert _box(
-        "type('one'); type('two'); input.value='half'; stashQueue(); return [input.value, waiting()]"
-    ) == [
-        "one\n\ntwo\n\nhalf",
-        [],
-    ]
 
 
 def test_the_message_box_grows_and_long_messages_fold() -> None:
@@ -476,5 +475,137 @@ def test_escape_in_a_menu_closes_the_menu_and_not_the_reply() -> None:
 def test_the_first_screen_is_for_everybody_and_helps_without_a_model() -> None:
     quick = JS[JS.index("const QUICK=[") : JS.index("function showEmpty()")]
     assert "codebase" not in quick.split("const QUICK=[")[1]
-    assert "Get a model for this computer" in quick and "Use ChatGPT or Claude" in quick
-    assert "Choose a model first" in JS
+    # tests/e2e/test_models_dialog.py downloads the first model from here in a real browser.
+    assert "See other models" in quick and "Use ChatGPT or Claude" in quick
+    assert "Choose a model first" in JS and "Write your first message" in JS
+
+
+@needs_node
+def test_a_download_says_how_far_how_fast_and_how_long() -> None:
+    """It said "41%" and nothing else for half an hour."""
+
+    def says(**row) -> str:
+        so_far = {"status": "Downloading…", "completed": 7_800_000_000, "total": 22_800_000_000}
+        call = f"mbProgress({json.dumps({**so_far, **row})})"
+        return page(call, "fmtSize", "mbLeft", "mbProgress")
+
+    assert says() == "7.8 of 22.8 GB"
+    assert says(rate=90_000_000, eta=167) == "7.8 of 22.8 GB · 90 MB/s · about 3 min left"
+    assert says(rate=2_500_000, eta=6000) == "7.8 of 22.8 GB · 3 MB/s · about 1 h 40 min left"
+    assert says(rate=90_000_000, eta=12) == "7.8 of 22.8 GB · 90 MB/s · less than a minute left"
+    assert says(completed=560_000_000) == "560 MB of 22.8 GB"
+    # No connection for a while: a speed and a time from before would be guesses.
+    assert (
+        says(stalled=True, rate=90_000_000, eta=167)
+        == "7.8 of 22.8 GB · waiting for the connection"
+    )
+    assert says(status="Finishing up…") == "Finishing up…"
+
+
+def _ending(error: Exception | dict, *, model: str = "gemma3:12b", fixed: bool = False):
+    """What the page shows for a reply that ended like this: the sentence, then its buttons.
+
+    *fixed*: it has looked since, and what was missing is there."""
+    if isinstance(error, Exception):
+        error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
+    setup = (
+        f"const state={{settings:{{models:[],model:{json.dumps(model)}}}}}, mm={{catalog:null}},"
+        "mem={available:true}, _ctxUsage={adjustable:true}; function modelState(){ return {kind:'idle'}; }"
+        f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
+    )
+    return page(
+        f"(e=>{{ const ways=waysOut(e,note); return [endingText(e.text,ways),...ways.map(w=>w[0])]; }})({json.dumps(error)})",
+        *_NAMING,
+        "SAID_BY_BUTTON",
+        "endingText",
+        "waysOut",
+        before=setup,
+    )
+
+
+@needs_node
+def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
+    """Every failure ended in advice: start Ollama, open Settings, find Tuning, download it again,
+    send the message once more. All of it was somewhere else in the app. The sentences are the
+    server's own here, so one that is reworded has to keep its buttons."""
+    from cagentic import engine, openai_client
+    from cagentic import ollama_client as ollama
+
+    too_big = (
+        '{"error":"model requires more system memory (24.1 GiB) than is available (11.2 GiB)"}'
+    )
+    crash = '{"error":"CUDA error: an illegal memory access was encountered"}'
+    assert _ending(ollama._http_error(500, too_big)) == [
+        "This model ran out of memory: it needs 24.1 GB and 11.2 GB is free.",
+        "Try another model",
+        "Lower the context length",
+        "Try again",
+    ]
+    said, *ways = _ending(ollama._http_error(500, crash, 131072))
+    assert said.endswith("A large context size is the usual cause, and yours is 128K tokens.")
+    assert ways == ["Lower the context length", "Try another model", "Try again"]
+    said, *ways = _ending(ollama._http_error(500, crash, 8192))
+    assert said.endswith("Try a smaller model, or update Ollama if it keeps happening.")
+    assert ways == ["Try again", "Try another model"]
+
+    away = ollama._chat_connection_error(
+        "http://localhost:11434", ollama.requests.ConnectionError()
+    )
+    said, *ways = _ending(away)
+    assert said == "Ollama isn't running, so the model can't answer."
+    assert ways == ["Start Ollama", "Try another model"]
+    assert _ending(away, fixed=True)[1:] == ["Try again", "Try another model"]
+    remote = ollama._chat_connection_error(
+        "http://10.0.0.2:11434", ollama.requests.ConnectionError()
+    )
+    assert _ending(remote)[1:] == ["Try again", "Change the address"]
+
+    gone = ollama._http_error(404, '{"error":"model not found"}', model="qwen4:35b-a3b")
+    assert _ending(gone) == [
+        "Qwen4 35B A3B isn't installed.",
+        "Try another model",
+        "Download it",
+    ]
+    assert _ending(gone, fixed=True)[1:] == ["Try again", "Try another model"]
+
+    lost = ollama._chat_connection_error(
+        "http://localhost:11434", ollama.requests.ConnectionError(), began=True
+    )
+    assert _ending(lost)[1:] == ["Continue", "Try again"]
+    slow = ollama._chat_connection_error("http://localhost:11434", ollama.requests.ReadTimeout())
+    assert _ending(slow)[1:] == ["Try again", "Try another model", "Wait longer"]
+
+    key, _again = openai_client.explain_refusal("OpenAI", 401, "", "gpt-9")
+    assert _ending(RuntimeError(key), model="openai:gpt-9")[1:] == [
+        "Change the key",
+        "Try another model",
+    ]
+    name, _again = openai_client.explain_refusal("OpenAI", 404, "", "gpt-9")
+    assert _ending(RuntimeError(name)) == [
+        'OpenAI doesn\'t offer "gpt-9" to this key.',
+        "Try another model",
+    ]
+    assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]
+
+
+@needs_node
+def test_no_failure_sends_anybody_looking_for_a_setting() -> None:
+    """Whatever the server says about Settings has a button beside it that goes there."""
+    import ast
+
+    there = {"Change the key", "Change the address", "Lower the context length", "Wait longer"}
+    there |= {"Raise the limit", "Raise the context length", "Change it in Tuning"}
+    said = []
+    for file in ("ollama_client.py", "openai_client.py", "engine.py"):
+        nodes = [*ast.walk(ast.parse((ASSETS.parent / file).read_text(encoding="utf-8")))]
+        filled = [node.values for node in nodes if isinstance(node, ast.JoinedStr)]
+        parts = {id(part) for values in filled for part in values}
+        for values in filled + [[n] for n in nodes if id(n) not in parts]:
+            texts = [part.value if isinstance(part, ast.Constant) else "x" for part in values]
+            said.append("".join(text for text in texts if isinstance(text, str)))
+    said = [text for text in said if re.search(r"in Settings > (?:Tuning|Models)\.", text)]
+    said = [text for text in said if "Not enough free memory" not in text]  # said by the menu
+    assert len(said) >= 8, said
+    for text in said:
+        ways = _ending({"how": "failed", "text": text, "code": "other"})[1:]
+        assert there & set(ways), (text, ways)

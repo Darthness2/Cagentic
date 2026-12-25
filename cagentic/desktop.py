@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode, urlparse
 
-from . import __version__, config, desktop_background, updater
+from . import __version__, config, desktop_background, processes, updater
 
 _log = logging.getLogger("cagentic.desktop")
 
@@ -1167,7 +1167,7 @@ class DesktopApp:
         with self._try_lock:
             self._watch_over.set()
             self._retry.clear()
-        cfg, damage = config.read()
+        cfg = config.load()
         configured = os.environ.get("CAGENTIC_MODEL") or cfg.get("model")
         configured = configured.strip() if isinstance(configured, str) else ""
         if configured and parse_model(configured)[0] != "ollama":
@@ -1191,12 +1191,11 @@ class DesktopApp:
             return None
         if not chosen or configured:
             return configured  # not known yet, or none: `_catch_up` goes on from here
-        if not damage:  # `cli` saves then, once it has seen what has to be said about it
-            cfg["model"] = chosen
-            try:
-                config.save(cfg)
-            except (OSError, TypeError, ValueError):
-                _log.warning("could not save the chosen model", exc_info=True)
+        cfg["model"] = chosen
+        try:
+            config.save(cfg)
+        except (OSError, TypeError, ValueError):
+            _log.warning("could not save the chosen model", exc_info=True)
         _log.info("no model configured; using installed %s", chosen)
         return chosen
 
@@ -1228,7 +1227,6 @@ class DesktopApp:
                 "ollama",
                 title="Can't reach Ollama",
                 detail=f"Cagentic is set to use Ollama at {host}, which isn't answering.",
-                remote=True,
             )
 
     def _watch_for_ollama(self, client: Any) -> None:
@@ -1486,6 +1484,7 @@ def _leave(app: DesktopApp) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     log_path = setup_logging()
+    processes.hide_consoles()
     if "--self-test" in args:
         return self_test()
     debug = "--debug" in args

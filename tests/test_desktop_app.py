@@ -418,17 +418,6 @@ def test_localhost_is_looked_for_where_ollama_listens(monkeypatch):
     assert tried == [("192.168.1.20", 11434), ("127.0.0.1", 1), ("::1", 1)]
 
 
-def test_a_request_to_localhost_does_not_take_seconds(listening):
-    # Says something on Windows only: everywhere else a closed port refuses at once.
-    from cagentic.ollama_client import OllamaClient
-
-    client = OllamaClient(f"http://localhost:{listening}")
-    client.loaded_models(strict=True)
-    start = time.monotonic()
-    client.loaded_models(strict=True)
-    assert time.monotonic() - start < 1
-
-
 def test_ollama_behind_a_proxy_is_not_ours_to_start(monkeypatch):
     # One started here would answer at another address than the one Cagentic asks.
     for host in ("https://localhost", "http://127.0.0.1:8080/ollama", "http://192.168.1.20:11434"):

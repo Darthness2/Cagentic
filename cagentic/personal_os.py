@@ -506,10 +506,13 @@ def system_context(now: float | None = None) -> str:
     data = briefing(now=now)
     active_goals = [g for g in data["goals"] if g.get("status") == "active"][:6]
     upcoming = data["agenda"][:8]
+    if not active_goals and not upcoming:
+        # It asked for goal and calendar tools to be used that are switched off at first.
+        return ""
     lines = [
         "=== PERSONAL OS CONTEXT ===",
-        "Use goal and calendar tools to keep this information current. Proactively flag "
-        "conflicts, approaching deadlines, and realistic next actions when relevant.",
+        "Proactively flag conflicts, approaching deadlines, and realistic next actions when "
+        "relevant.",
     ]
     if active_goals:
         lines.append("Active goals:")

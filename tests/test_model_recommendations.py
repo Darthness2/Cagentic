@@ -274,7 +274,7 @@ def test_the_conversation_counts_at_the_size_the_app_asks_for() -> None:
     assert card["fit"] == "slow" and "context length of 32K" in card["fit_note"]
     # A model that can't take that much doesn't get it.
     assert hardware.fit(OFFICE_LAPTOP, _gb(2.0), context=32768, longest=8192, **llama) == "good"
-    assert hardware.DEFAULT_CONTEXT == tuning.BY_NAME["num_ctx"].default
+    assert hardware.DEFAULT_CONTEXT == tuning.AUTO_CONTEXT
 
 
 def test_the_note_says_why() -> None:
@@ -599,7 +599,9 @@ def test_a_quant_that_cannot_be_downloaded_is_never_the_recommendation() -> None
 
 
 def test_a_quant_that_cannot_be_downloaded_offers_no_button() -> None:
-    assert "Can’t download" in _JS and "q.downloadable===false&&" in _JS
+    assert "cant:q.downloadable===false&&" in _JS
+    row = _JS[_JS.index("function mbRenderChoices(") : _JS.index("function mbIsWanted(")]
+    assert "(r.cant?'<span class=" in row and ":mbActionButton(" in row
 
 
 # -- one row per model --------------------------------------------------------------------------
@@ -783,7 +785,7 @@ def test_the_browser_opens_on_recommendations() -> None:
 
 def test_other_versions_stay_reachable_from_the_model() -> None:
     assert "function mbVariantsHtml(" in _JS
-    assert "Other versions" in _JS
+    assert "The same model from others" in _JS
     assert ".mb-variant" in _CSS
 
 

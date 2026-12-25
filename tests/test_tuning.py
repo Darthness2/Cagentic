@@ -20,6 +20,7 @@ from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
 from cagentic.providers import build_client
+from cagentic.services.compact import approx_tokens as estimate_tokens
 
 _ASSETS = Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets"
 _HTML = (_ASSETS / "index.html").read_text(encoding="utf-8")
@@ -185,9 +186,15 @@ def test_compacting_later_still_leaves_room_for_the_tools(gw, monkeypatch) -> No
     gw.config["model"] = "test"
     gw.update_settings({"tuning": {"num_ctx": 32768, "compact_at": 95}})
     monkeypatch.setattr(gw.engine, "_tool_schema_tokens", lambda: 9000)
-    assert gw.engine.compact_threshold() == 32768 - 9000 - 2048
+    # The threshold counts everything the model reads, tools included, like the meter does.
+    assert gw.engine.compact_threshold() == 32768 - 2048
+    gw.update_settings({"tuning": {"compact_at": 60}})
+    assert gw.engine.compact_threshold() == int(32768 * 0.6)
+    # Lower than the instructions and tools alone would condense every message; the chat always
+    # keeps a fifth of the window.
     gw.update_settings({"tuning": {"compact_at": 30}})
-    assert gw.engine.compact_threshold() == int(32768 * 0.3)
+    fixed = estimate_tokens(gw.engine.messages[:1]) + 9000
+    assert gw.engine.compact_threshold() == int(fixed + 32768 * 0.2)
 
 
 def test_steps_per_message_is_a_limit(gw, sent, monkeypatch) -> None:

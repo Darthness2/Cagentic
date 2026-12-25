@@ -25,6 +25,7 @@ sync_api = pytest.importorskip("playwright.sync_api")
 from cagentic import gateway as gateway_module  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
+from cagentic.ollama_client import ModelMemoryError  # noqa: E402
 
 PORT = 18984
 # A model thinking about its own instructions, markup and all.
@@ -40,6 +41,8 @@ class ScriptedClient:
         self.title_delay = 0.0
         # Seconds before a reply starts streaming.
         self.reply_delay = 0.0
+        # What a reply fails with, in place of an answer.
+        self.fail: Exception | None = None
 
     def list_models(self):
         return [{"name": "test-model"}]
@@ -109,7 +112,13 @@ class ScriptedClient:
     def chat_stream_assembled(self, model=None, messages=(), **_k):
         self.calls += 1
         time.sleep(self.reply_delay)
+        if self.fail:
+            raise self.fail
         msg = self._reply(messages)
+        if "ponder" in str(messages[-1].get("content")):
+            for _ in range(80):  # nothing but thoughts, until somebody stops it
+                yield "thinking", "Hm. "
+                time.sleep(0.1)
         # Small pieces, so the page sees reasoning whose closing tag has not
         # arrived yet, the way a real model streams it.
         for kind, text in (("thinking", msg.get("thinking") or ""), ("delta", msg["content"])):
@@ -129,6 +138,7 @@ def app(tmp_path, monkeypatch):
     workspace.mkdir()
     (workspace / "notes.txt").write_text("one\ntwo\n")
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:1")  # not the one this computer may run
     agent = Agent(ScriptedClient(), "test-model", workspace, stream=True)
     gw = Gateway(agent, {"gateway": {"port": PORT}}, port=PORT)
     assert gw.start()
@@ -205,8 +215,8 @@ def test_stop_closes_an_open_approval_card(page):
     send(pg, "please write the file")
     pg.wait_for_selector(".perm-box .perm-btns", timeout=15000)
     pg.click("#stopBtn")
-    pg.wait_for_selector(".perm-box.decided", timeout=5000)
-    assert pg.query_selector(".perm-box .perm-btns") is None
+    # The card goes; its tool row says the call never ran.
+    pg.wait_for_selector(".perm-box", state="detached", timeout=5000)
     assert pg.query_selector(".tool-row.pending") is None
     assert errors == []
 
@@ -295,6 +305,125 @@ def test_tuning_saves_each_dial_and_refuses_a_bad_one(page, app):
     assert errors == []
 
 
+def test_the_tuning_page_names_the_model_and_who_runs_it(page):
+    # A model that Magnitude runs on this computer was called a cloud model there.
+    pg, errors = page
+    pg.evaluate("openSettings('tuning')")
+    big = "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf"
+    shown = pg.evaluate(
+        """specs => specs.map(spec => { state.settings.model=spec;
+          _tuneStatus={local:false, model:spec}; tnFill();
+          return [$('#tnModel').textContent, $('#tnLoaded').textContent]; })""",
+        [big, "openai:gpt-5.5", ""],
+    )
+    names = [name for name, _says in shown]
+    assert names == ["Qwen4 35B A3B", "GPT-5.5", "Local model"]
+    for (_name, says), start in zip(
+        shown, ("Magnitude runs this", "This is a cloud", "No model is")
+    ):
+        assert says.startswith(start)
+    assert errors == []
+
+
+def test_every_settings_section_is_in_reach_in_a_small_window(page):
+    # At the app's smallest window the sections became one row that was cut off after "Tools".
+    pg, errors = page
+    pg.evaluate("openSettings('general')")
+    unseen = """() => { const box=document.querySelector('#settingsModal .st-card').getBoundingClientRect();
+      return [...document.querySelectorAll('.st-tab')].filter(t => { const r=t.getBoundingClientRect();
+        return r.right>box.right || r.bottom>box.bottom; }).map(t => t.dataset.pane) }"""
+    for width, height in ((1280, 840), (760, 520)):
+        pg.set_viewport_size({"width": width, "height": height})
+        assert pg.evaluate(unseen) == [], (width, height)
+    # On a phone it is a row you swipe, which follows the section that is open.
+    pg.set_viewport_size({"width": 390, "height": 740})
+    pg.evaluate("stSelectPane('about')")
+    pg.wait_for_function(
+        """() => { const r=document.querySelector('.st-tab.active').getBoundingClientRect();
+          return r.left>=0 && r.right<=innerWidth }"""
+    )
+    assert errors == []
+
+
+def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, monkeypatch):
+    # A refused key said "Check the…" in small gray letters, cut off, and after a good one the
+    # person was left in Settings with no model chosen.
+    from cagentic import providers
+
+    pg, errors = page
+    gw, _workspace = app
+    gw._select_no_model()
+    listed: list[str] = []
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_cloud_models", lambda _cfg, _provider: list(listed))
+    monkeypatch.setattr(providers, "on_this_computer", lambda _cfg, **_k: {})
+    pg.reload()
+    pg.click(".qcard:has-text('Use ChatGPT or Claude')")
+    pg.wait_for_selector("#setOpenaiKey:focus")
+    pg.keyboard.type("sk-half-a-k")
+    pg.keyboard.press("Enter")
+    pg.wait_for_selector("[data-provider=openai] .st-problem:has-text('copied all of it')")
+    assert pg.evaluate("document.activeElement.id") == "setOpenaiKey"
+
+    listed.append("openai:gpt-5.5")
+    pg.keyboard.type("sk-the-whole-key")
+    pg.keyboard.press("Enter")
+    pg.wait_for_selector("#settingsModal", state="hidden")
+    pg.click("#modelMenu:not(.hidden) [role=option]:has-text('GPT-5.5')")
+    pg.wait_for_selector("#msName:has-text('GPT-5.5')")
+    assert gw.get_settings()["model"] == "openai:gpt-5.5"
+    pg.wait_for_selector(".j-empty-title:has-text('What should we work on')")
+    assert errors == []
+
+
+def test_a_failed_reply_is_put_right_where_it_failed(page, app):
+    """It said what to do (lower the context length, unload something, send it again) and left the
+    finding of each to you. The buttons are there after a restart too, and only under the last
+    message: they act on that one."""
+    pg, errors = page
+    client = app[0].engine.client
+    client.fail = ModelMemoryError(
+        "This model ran out of memory: it needs 24.1 GB and 11.2 GB is free. Unload other models, "
+        "lower the context length in Settings > Tuning, or use a smaller model."
+    )
+    buttons = ".ending .note-act:visible"
+    ways = ["Try another model", "Lower the context length", "Try again"]
+    send(pg, "hello there")
+    pg.wait_for_selector(buttons, timeout=15000)
+    said = "This model ran out of memory: it needs 24.1 GB and 11.2 GB is free."
+    assert pg.inner_text(".ending .note-text") == said
+    assert pg.locator(buttons).all_inner_texts() == ways
+    pg.reload()
+    pg.wait_for_selector(buttons, timeout=15000)
+    assert pg.inner_text(".ending .note-text") == said
+    assert pg.locator(buttons).all_inner_texts() == ways
+
+    pg.click(f"{buttons} >> text=Lower the context length")
+    pg.wait_for_function("document.activeElement.id==='tn-num_ctx'", timeout=5000)
+    pg.keyboard.press("Escape")
+    pg.wait_for_selector("#settingsModal", state="hidden", timeout=5000)
+
+    client.fail = None
+    pg.click(f"{buttons} >> text=Try again")
+    pg.wait_for_selector(".msg-row.assistant:has-text('Hello from the fake model')", timeout=15000)
+    assert pg.locator(".ending").count() == 0
+    assert pg.locator(".msg-row.user").count() == 1, "the message was not sent a second time"
+    assert errors == []
+
+
+def test_a_reply_stopped_while_it_only_thought_can_be_tried_again(page):
+    # It ended in "This reply was stopped." and nothing to press: Regenerate was hidden until the
+    # pointer found it, beside a thought and no answer.
+    pg, errors = page
+    send(pg, "ponder this")
+    pg.wait_for_selector(".think-box", timeout=15000)
+    pg.click("#stopBtn")
+    again = pg.locator(".ending .note-act:visible")
+    sync_api.expect(again).to_have_text("Try again")
+    assert not pg.is_visible(".msg-row.assistant .msg-actions")
+    assert errors == []
+
+
 def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     # It showed only while a reply streamed, then turned into "↓5 ↑5" and vanished.
     pg, errors = page
@@ -304,6 +433,15 @@ def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
     pg.wait_for_selector("#stopBtn", state="hidden")
     pg.wait_for_selector("#tokenStats:has-text('Context')")
+    # "Context 23%" after one short question read like a warning: a ring until half is used.
+    pg.evaluate("showContextMeter({..._ctxUsage, used: 23, limit: 100})")
+    assert not pg.is_visible("#ctxText")
+    pg.hover("#tokenStats")
+    assert pg.is_visible("#ctxText")
+    pg.mouse.move(0, 0)
+    pg.evaluate("showContextMeter({..._ctxUsage, used: 60, limit: 100})")
+    assert pg.is_visible("#ctxText")
+    pg.evaluate("refreshContextMeter()")
 
     pg.click("#tokenStats")
     rows = pg.inner_text("#ctxRows")
@@ -322,13 +460,40 @@ def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     assert errors == []
 
 
+def test_the_chat_lines_up_with_the_box_it_is_typed_in(page):
+    # The chat was narrower than the box in a big window and wider in a small one, and the box
+    # moved up when the first reply had ended.
+    pg, errors = page
+    edges = """s => { const r=document.querySelector(s).getBoundingClientRect();
+      return [r.left, r.right, r.top].map(Math.round) }"""
+    pg.emulate_media(reduced_motion="reduce")  # the sidebar slides otherwise
+    pg.set_viewport_size({"width": 760, "height": 520})
+    send(pg, "hello")
+    pg.wait_for_selector(".msg-row.user")
+    before = pg.evaluate(edges, ".cmd-box")
+    pg.wait_for_selector("#stopBtn", state="hidden")
+    pg.wait_for_selector("#tokenStats:not(.hidden)")
+    assert pg.evaluate(edges, ".cmd-box") == before
+    for width, height in ((1280, 840), (760, 520), (390, 740)):
+        pg.set_viewport_size({"width": width, "height": height})
+        left, right, _top = pg.evaluate(edges, ".cmd-box")
+        assert pg.evaluate(edges, ".msg-row.user .bubble")[1] == right, width
+        assert pg.evaluate(edges, ".msg-row.assistant")[0] == left, width
+    assert errors == []
+
+
 def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(app, page):
     # Mete, Dec 2026: the row showed "http: no Location header in response" and nothing else.
     from cagentic import model_hub
 
+    errors_to_come = ["pull model manifest: 520: error code: 520"]
+    again = threading.Event()
+
     class _Fails:
         def pull_stream(self, model):
-            yield {"error": "pull model manifest: 520: error code: 520"}
+            if not errors_to_come:
+                again.wait(10)
+            yield {"error": (errors_to_come or ["http: no Location header in response"]).pop()}
 
     gw, _ = app
     gw.pulls = model_hub.PullManager(_Fails, retry_delays=())
@@ -339,11 +504,15 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
     pg.wait_for_selector(".mb-direct code")
     assert pg.inner_text(".mb-direct code") == "hf.co/a/B-GGUF:Q4_K_M"
     pg.click(".mb-direct [data-pull]")
+    # A server with problems is waited out, because ending here would delete what has arrived.
+    pg.wait_for_selector(".mb-dl-running .mb-dl-meta:has-text('having problems')")
+    assert pg.is_visible(".mb-dl [data-cancel]") and not pg.is_visible(".mb-dl [data-pull]")
+    again.set()
     pg.wait_for_selector(".mb-dl-error")
-    assert "having problems" in pg.inner_text(".mb-dl-error .mb-dl-meta")
+    assert "in a way Ollama doesn't accept" in pg.inner_text(".mb-dl-error .mb-dl-meta")
     assert not pg.is_visible(".mb-dl-raw code")
     pg.click(".mb-dl-raw summary")
-    assert "520" in pg.inner_text(".mb-dl-raw code")
+    assert "no Location header" in pg.inner_text(".mb-dl-raw code")
     if os.environ.get("CAGENTIC_E2E_SHOT"):
         pg.screenshot(path=os.environ["CAGENTIC_E2E_SHOT"])
     assert errors == []
@@ -356,13 +525,14 @@ def test_the_page_says_what_a_message_waits_for(app, page, monkeypatch) -> None:
     steps = {name: threading.Event() for name in ("engine", "loading", "loaded")}
     model = {"model": "qwen3:8b", "name": "qwen3:8b", "size": 5_200_000_000}
 
-    def bring_in(_engine, emit, _call) -> None:
+    def bring_in(_engine, emit, _call) -> int:
         emit("model", {"state": "loading", "waits_for": "engine", **model, "size": 0})
         steps["engine"].wait(10)
         emit("model", {"state": "loading", "waits_for": "", **model})
         steps["loading"].wait(10)
         emit("model", {"state": "ready", "waits_for": "", **model})
         steps["loaded"].wait(10)
+        return 0  # milliseconds of loading
 
     monkeypatch.setattr(gw, "_bring_in_model", bring_in)
     send(pg, "hi there")
@@ -478,12 +648,12 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     here = {"program": False}
 
     def row(state, **over):
-        base = {**magnitude.simplify({"modelId": big}), "name": "Big", "size": 30 * 1024**3}
+        base = {**magnitude.simplify({"modelId": big}), "name": "Big", "size": 22 * 1024**3}
         return {**base, "state": state, "fit": "yes", "gpu": 9, "ram": 1, **over}
 
     def act(action, _model):
         if action == "pull":
-            shown[:] = [row("downloading", completed=1, total=2)]
+            shown[:] = [row("downloading", stage="downloading", completed=1, total=2)]
         elif action in ("load", "stop"):
             shown[:] = [row("loaded" if action == "load" else "installed", memory=6 * 10**9)]
 
@@ -500,11 +670,12 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     monkeypatch.setattr(engine, "follow", lambda _model: shown[0])
     monkeypatch.setattr(engine, "act", act)
     monkeypatch.setattr(engine, "delete", lambda _model: shown.clear())
-    pick = {"id": big, "name": "Big <b>model</b>", "size": 30 * 1024**3, "desc": "", "speed": 12.3}
+    monkeypatch.setattr(engine, "discard", lambda _model: True)
+    pick = {"id": big, "name": "Big <b>model</b>", "size": 22 * 1024**3, "desc": "", "speed": 12.3}
     monkeypatch.setattr(engine, "picks", lambda: [pick])
 
     pg.click("#sidebarModelsBtn")
-    card = pg.locator(".mb-pick", has_text="Big <b>model</b>")
+    card = pg.locator(".mb-pick", has_text="Big <b>70B A3B")
     sync_api.expect(card).to_contain_text("Up to 12.3 tokens a second")
     assert pg.locator(".mb-tab").count() == 4
     # The first one brings the program that runs it, and says so before installing anything.
@@ -513,18 +684,20 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     assert not here["program"]
     pg.click("#confirmOk")
     sync_api.expect(card.locator(".mb-inline-progress")).to_have_text("50%")
-    sync_api.expect(pg.locator("#mbDownloads")).to_contain_text("Downloading")
+    sync_api.expect(pg.locator("#mbDownloads [data-cancel]")).to_be_visible()
     shown[:] = [row("installed")]
     sync_api.expect(card.locator("[data-use]")).to_be_visible()
 
     pg.click("#mbTabInstalled")
-    listed = pg.locator(".mb-installed", has_text="unsloth/Big-<b>70B-A3B-GGUF:Q4_K_M")
-    listed.locator("[data-mem]").click()
+    listed = pg.locator(".mb-installed", has_text="Big <b>70B A3B")
+    listed.locator("[data-dots]").click()
+    pg.click("#ctxMenu >> text=Load into memory")
     sync_api.expect(listed.locator("[data-mem]")).to_have_text("Unload")
     sync_api.expect(listed).to_contain_text("In memory · 6 GB")
     listed.locator("[data-mem]").click()
-    sync_api.expect(listed.locator("[data-mem]")).to_have_text("Load")
-    listed.locator("[data-delete]").click()
+    sync_api.expect(listed.locator("[data-mem]")).to_be_hidden()
+    listed.locator("[data-dots]").click()
+    pg.click("#ctxMenu [data-do=delete]")
     pg.click("#confirmOk")
     sync_api.expect(listed).to_have_count(0)
     assert errors == [] and gw.is_busy() is False
@@ -579,7 +752,7 @@ def test_a_model_ollama_cannot_run_says_so_before_and_after_the_download(app, pa
     pg.click('.mb-tab[data-tab="hf"]')
     pg.click("#mbList .mb-row")
     pg.wait_for_selector("#mbQuants .mb-callout:has-text('dory2')")
-    assert not pg.is_visible("#mbQuants .mb-rec")
+    assert "Recommended" not in pg.inner_text("#mbQuants")
     assert not pg.is_visible("#mbQuants .mb-fit")
     _shot(pg, "before")
     pg.click("#mbQuants [data-pull]")
@@ -597,7 +770,12 @@ def test_a_model_ollama_cannot_run_says_so_before_and_after_the_download(app, pa
     pg.wait_for_selector(".mb-installed:has-text('Can’t run')")
     assert not pg.is_visible(".mb-installed [data-use]")
     assert not pg.is_visible(".mb-installed [data-mem]")
-    assert pg.is_visible(".mb-installed [data-delete]")
+    pg.click(".mb-installed [data-dots]")
+    assert pg.locator("#ctxMenu [role=menuitem]").all_inner_texts() == [
+        "Model page",
+        "Copy its exact name",
+        "Delete",
+    ]
     _shot(pg, "after")
     assert errors == []
 
@@ -618,9 +796,10 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
 
     pg.click("#sidebarModelsBtn")
     pg.click('.mb-tab[data-tab="installed"]')
-    for gone, badge in (("test-model", "Qwen3 8B"), ("qwen3:8b", "Choose a model")):
+    for gone, badge in (("Test Model", "Qwen3 8B"), ("Qwen3 8B", "Choose a model")):
         pg.wait_for_selector(".mb-installed.active:has-text('Selected')")
-        pg.click(f'[data-delete="{gone}"]')
+        pg.click(".mb-installed.active [data-dots]")
+        pg.click("#ctxMenu [data-do=delete]")
         pg.wait_for_selector("#confirmModal:not(.hidden) >> text=the selected model")
         _shot(pg, f"delete-{len(names)}")
         pg.click("#confirmOk")
@@ -630,10 +809,12 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
     pg.click("#modelsModal [id$=Close]")
     pg.fill("#input", "hello")
     pg.keyboard.press("Enter")
-    # Sending without a model opens the model menu, and the message waits in the box.
-    pg.wait_for_selector("#modelMenu:not(.hidden) >> text=No models yet")
+    # Sending without a model leads to the one suggested above, and the message stays in the box.
+    pg.wait_for_selector("#firstModel [data-pull]:focus")
     assert pg.input_value("#input") == "hello"
     _shot(pg, "no-model")
+    pg.click("#modelSwitch")
+    pg.wait_for_selector("#modelMenu:not(.hidden) >> text=No models yet")
     assert errors == []
 
 
@@ -678,4 +859,40 @@ def test_the_question_before_a_quit_is_one_of_the_pages_own_dialogs(page):
     sync_api.expect(question).to_have_count(0)
     assert pg.evaluate("() => said") == [False, True]
     pg.evaluate("() => { state.busy = false; }")
+
+
+def test_a_long_chat_shows_once_where_the_models_summary_begins(app, page):
+    # "Older messages condensed, 35 tokens freed" stood above every reply from the fourth on, and
+    # after a real one the condensed messages were gone when the chat was opened again.
+    pg, errors = page
+    gw, _workspace = app
+    chat = []
+    for i in range(12):
+        chat += [
+            {"role": "user", "content": f"question {i}"},
+            {"role": "assistant", "content": f"answer {i} " + "word " * 900},
+        ]
+    gw.engine.load_messages(chat)
+    gw._save_current()
+    pg.reload()
+    pg.wait_for_selector(".msg-row.user:has-text('question 11')")
+    assert pg.query_selector(".compact-mark") is None
+
+    # Which message the line stands above, and whether it is the only one.
+    below = """() => [...document.querySelectorAll('.compact-mark')]
+        .map(mark => mark.nextElementSibling.querySelector('.user-message-text').textContent)"""
+    send(pg, "hi there")
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=15000)
+    pg.wait_for_selector("#stopBtn", state="hidden")
+    live = pg.evaluate(below)
+    assert len(live) == 1 and live[0].startswith("question ")
+    send(pg, "hi again")
+    pg.wait_for_selector(".msg-row.user:has-text('hi again')")
+    pg.wait_for_selector("#stopBtn", state="hidden")
+    assert pg.evaluate(below) == live
+
+    pg.reload()
+    pg.wait_for_selector(".msg-row.user:has-text('hi again')")
+    assert pg.evaluate(below) == live
+    assert pg.locator(".msg-row.user").count() == 14
     assert errors == []

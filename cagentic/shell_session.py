@@ -19,11 +19,12 @@ Two things this has to get right or it is worse than no session at all:
 
   * **Deadlock.** A pipe fills and the shell blocks writing while we block
     reading something else. Stderr is merged into stdout (one stream, one
-    reader) and a dedicated thread drains it into a queue, so the shell is
-    never blocked on us.
+    reader) and a dedicated thread drains it, so the shell is never blocked
+    on us.
   * **Poisoning.** If a command times out, its output is still arriving and
     would be attributed to the *next* command. A timed-out session is killed
-    rather than reused, and the caller falls back to a one-shot run.
+    rather than reused. The command is not run again: it used to be, one-shot,
+    so everything slow, and everything that ended in `exit 1`, happened twice.
 
 POSIX only. Windows shells differ enough (cmd.exe quoting, the WSL launcher
 problem documented in `tools._shell_run_invocation`) that a half-working
@@ -34,20 +35,28 @@ from __future__ import annotations
 
 import logging
 import os
-import queue
+import re
 import secrets
-import signal
+import shlex
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import Callable
+
+from . import processes
 
 _log = logging.getLogger(__name__)
 
 # Marks the end of one command's output. Randomised per session so output that
 # happens to contain the literal text can't fake a command boundary.
 _SENTINEL_PREFIX = "__cagentic_done_"
+
+# Why a session ended, as ShellSession.run reports it.
+NOT_RUNNING = "shell session is not running"
+EXITED = "the shell exited"
+STOPPED = "stopped by the user"
 
 # A session that has gone unused this long is closed; an idle shell holding a
 # sandbox and a pipe pair forever is just a leak.
@@ -68,8 +77,13 @@ class ShellSession:
         self.lock = threading.Lock()
         self.last_used = time.time()
         self._proc: subprocess.Popen | None = None
-        self._out: queue.Queue[str | None] = queue.Queue()
-        self._reader: threading.Thread | None = None
+        # What the reader thread does with output: keeps it while a command runs,
+        # and otherwise throws it away (a server left in the background talks on).
+        self._news = threading.Condition()
+        self._capture: processes.Capture | None = None
+        self._end = b""
+        self._exit_code: int | None = None
+        self._closed = False
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -80,23 +94,21 @@ class ShellSession:
             self._proc = subprocess.Popen(
                 self.argv,
                 cwd=str(self.workspace),
+                env=processes.child_environment(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 # One stream: two pipes with one reader is how these deadlock.
                 stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                bufsize=1,
                 # Own process group, so a timeout can kill the whole job tree
                 # rather than just the shell that spawned it.
-                start_new_session=True,
+                **processes.own_group(),
             )
         except OSError:
             _log.warning("could not start a shell session", exc_info=True)
             self._proc = None
             return False
-        self._reader = threading.Thread(target=self._drain, daemon=True)
-        self._reader.start()
+        self._closed = False
+        threading.Thread(target=self._drain, args=(self._proc,), daemon=True).start()
         return True
 
     @property
@@ -108,87 +120,100 @@ class ShellSession:
         self._proc = None
         if proc is None:
             return
+        processes.kill_tree(proc)
         try:
-            if proc.poll() is None:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (OSError, ProcessLookupError):
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
             pass
-        for stream in (proc.stdin, proc.stdout):
-            try:
-                if stream is not None:
-                    stream.close()
-            except OSError:
-                pass
 
     # -- running ------------------------------------------------------------
 
-    def _drain(self) -> None:
-        """Pump the shell's output into the queue so it can never block on us."""
-        proc = self._proc
-        if proc is None or proc.stdout is None:
-            return
+    def _drain(self, proc: subprocess.Popen) -> None:
+        """Pump the shell's output so it can never block on us."""
+        assert proc.stdout is not None
         try:
-            for line in proc.stdout:
-                self._out.put(line)
+            while block := os.read(proc.stdout.fileno(), 65536):
+                with self._news:
+                    if self._capture is None:
+                        continue
+                    self._capture.add(block)
+                    # The marker can arrive in two halves.
+                    self._end = (self._end + block)[-(len(self.nonce) + 32) :]
+                    found = re.search(self.nonce.encode() + rb"(\d+)\n", self._end)
+                    if found:
+                        self._exit_code = int(found.group(1))
+                        self._news.notify_all()
         except (OSError, ValueError):
             pass
         finally:
-            self._out.put(None)  # EOF marker
+            with self._news:
+                self._closed = True
+                self._news.notify_all()
+            proc.stdout.close()
 
-    def run(self, command: str, timeout: float) -> tuple[int, str, str]:
+    def run(
+        self, command: str, timeout: float, stop: Callable[[], bool] | None = None
+    ) -> tuple[int, str, str]:
         """Run `command`. Returns (exit_code, output, error).
 
-        `error` is non-empty when the *session* failed (died, timed out) — as
-        opposed to the command merely exiting non-zero, which is normal and
-        reported through exit_code.
+        `error` is non-empty when the *session* ended (it exited, or was ended
+        because the command took too long or was stopped), as opposed to the
+        command merely exiting non-zero, which is normal and reported through
+        exit_code. The command has run by then: running it again is not the
+        caller's to decide.
         """
-        if not self.alive or self._proc is None or self._proc.stdin is None:
-            return -1, "", "shell session is not running"
+        proc = self._proc
+        if not self.alive or proc is None or proc.stdin is None:
+            return -1, "", NOT_RUNNING
 
         self.last_used = time.time()
-        # Drop anything left over from a previous command before issuing the
-        # next one, so stale bytes can't be misread as this command's output.
-        while True:
-            try:
-                self._out.get_nowait()
-            except queue.Empty:
-                break
-
-        marker = self.nonce
+        capture = processes.Capture()
+        with self._news:
+            self._capture, self._end, self._exit_code = capture, b"", None
+        # eval, so that the command is one argument: typed in as it came, a program
+        # that reads its input swallowed the lines below, and so did an open quote.
+        # `$?` is captured immediately, before printf can overwrite it. The marker
+        # starts a line of its own: `printf hello` has no line end, the marker then
+        # stood behind the hello, and the command took until its time-out to "end".
+        script = (
+            f"eval {shlex.quote(command)} </dev/null\n__cag_rc=$?\n"
+            f"printf '\\n%s%s\\n' '{self.nonce}' \"$__cag_rc\"\n"
+        )
+        error = ""
         try:
-            # `$?` is captured immediately, before printf can overwrite it.
-            self._proc.stdin.write(
-                f"{command}\n__cag_rc=$?\nprintf '%s%s\\n' '{marker}' \"$__cag_rc\"\n"
-            )
-            self._proc.stdin.flush()
+            proc.stdin.write(script.encode("utf-8", errors="surrogateescape"))
+            proc.stdin.flush()
+            deadline = time.monotonic() + timeout
+            with self._news:
+                while self._exit_code is None and not error:
+                    if self._closed:
+                        error = EXITED
+                    elif stop is not None and stop():
+                        error = STOPPED
+                    elif time.monotonic() >= deadline:
+                        error = processes.timed_out(timeout)
+                    else:
+                        self._news.wait(0.1)
         except (OSError, ValueError):
+            error = EXITED
+        except BaseException:  # Ctrl-C at the terminal
             self.close()
-            return -1, "", "shell session closed unexpectedly"
-
-        lines: list[str] = []
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                # The command is still running and still producing output that
-                # would contaminate the next one. Kill the session; the caller
-                # falls back to a one-shot run.
-                self.close()
-                return -1, "".join(lines), f"timed out after {timeout:.0f}s"
+            raise
+        code = self._exit_code if self._exit_code is not None else -1
+        if error == EXITED:
             try:
-                line = self._out.get(timeout=min(remaining, 0.5))
-            except queue.Empty:
-                continue
-            if line is None:
-                self.close()
-                return -1, "".join(lines), "the shell exited"
-            if line.startswith(marker):
-                code_text = line[len(marker) :].strip()
-                try:
-                    return int(code_text), "".join(lines), ""
-                except ValueError:
-                    return 0, "".join(lines), ""
-            lines.append(line)
+                code = proc.wait(2)
+            except subprocess.TimeoutExpired:
+                pass
+        if error:
+            # Its output is still arriving and would land in the next command's.
+            self.close()
+        with self._news:
+            self._capture = None
+        output = capture.text()
+        cut = output.rfind("\n" + self.nonce)
+        return code, output[:cut] if cut >= 0 else output, error
 
 
 class SessionPool:

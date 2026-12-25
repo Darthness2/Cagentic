@@ -37,7 +37,7 @@ from typing import Any
 
 from . import hardware, magnitude, model_hub, ollama_support, pull_progress, pull_records
 from .magnitude_client import PREFIX, MagnitudeClient
-from .model_memory import seconds_left
+from .model_memory import blank_row, seconds_left
 from .ollama_client import OllamaClient, model_key
 
 _log = logging.getLogger(__name__)
@@ -514,14 +514,14 @@ class Memory:
             op = self._ops.get(model)
             if op and op["state"] == "loading":
                 return
-            op = {"state": "loading", "error": "", "since": time.monotonic()}
+            op = {"state": "loading", "error": "", "code": "", "since": time.monotonic()}
             self._ops[model] = op
         threading.Thread(
             target=self._load, args=(model, op), name="cagentic-model-load", daemon=True
         ).start()
 
     def _load(self, model: str, op: dict) -> None:
-        error = ""
+        error, code = "", "other"
         try:
             if self._make_room is not None:
                 self._make_room()
@@ -530,7 +530,7 @@ class Memory:
             elif op["state"] == "loading":
                 magnitude.engine.act("load", model)
         except magnitude.MagnitudeError as exc:
-            error = str(exc)
+            error, code = str(exc), exc.code
         except Exception:
             _log.exception("loading a model failed")
             error = "The model could not be loaded."
@@ -538,7 +538,7 @@ class Memory:
             if self._ops.get(model) is not op:
                 return
             if error:
-                op.update(state="error", error=error, since=time.monotonic())
+                op.update(state="error", error=error, code=code, since=time.monotonic())
             else:
                 # From here Magnitude's own list says how far it is, and why if it fails.
                 op.update(state="watched", since=time.monotonic())
@@ -573,7 +573,7 @@ class Memory:
                     size = (m["memory"] or held) if m["state"] == "loaded" else 0
                     share = m["ram"] / held if held else 0
                     rows[m["id"]] = {
-                        **_row(m["id"], m["state"], ""),
+                        **_row(m["id"], m["state"]),
                         "size": size,
                         "vram": round(size * (1 - share)),
                         "cpu_percent": round(share * 100),
@@ -583,7 +583,7 @@ class Memory:
                         del self._ops[m["id"]]
                 elif op and op["state"] == "watched" and now - op["since"] > self.SETTLE:
                     if m["error"]:
-                        op.update(state="error", error=m["error"], since=now)
+                        op.update(state="error", error=m["error"], code="other", since=now)
                     else:
                         del self._ops[m["id"]]
             for model, op in list(self._ops.items()):
@@ -591,7 +591,7 @@ class Memory:
                     del self._ops[model]
                 elif model not in rows:
                     state = "error" if op["state"] == "error" else "loading"
-                    rows[model] = _row(model, state, op["error"])
+                    rows[model] = _row(model, state, op["error"], op["code"])
         return list(rows.values())
 
 
@@ -619,14 +619,5 @@ def for_one_request(client: Any) -> Any:
     return client.for_one_request() if isinstance(client, OllamaClient) else client
 
 
-def _row(model: str, state: str, error: str) -> dict:
-    return {
-        "name": PREFIX + model,
-        "state": state,
-        "size": 0,
-        "vram": 0,
-        "cpu_percent": 0,
-        "context": 0,
-        "expires_in": None,
-        "error": error,
-    }
+def _row(model: str, state: str, error: str = "", code: str = "") -> dict:
+    return {**blank_row(PREFIX + model), "state": state, "error": error, "code": code}

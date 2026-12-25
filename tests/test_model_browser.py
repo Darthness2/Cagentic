@@ -996,10 +996,12 @@ class _FakeClient:
     def __init__(self, events, gate: threading.Event | None = None):
         self.events = events
         self.gate = gate
+        self.asked = threading.Event()
         self.closed = False
 
     def pull_stream(self, model):
         try:
+            self.asked.set()
             for i, event in enumerate(self.events):
                 if self.gate is not None and i == 1:
                     self.gate.wait(5)
@@ -1595,6 +1597,7 @@ def test_cancel_is_immediate_and_a_new_start_is_not_overwritten_by_the_old_worke
     clients = [first, second]
     manager = model_hub.PullManager(lambda: clients.pop(0), retry_delays=())
     manager.start("qwen3:8b")
+    assert first.asked.wait(5)  # a cancel before that would find nothing to close
     assert manager.cancel("qwen3:8b")
     assert manager.list()[0]["state"] == "cancelled"  # not "Cancelling…" until Ollama speaks
     manager.start("qwen3:8b")  # again, while the first worker is still blocked
@@ -2284,6 +2287,7 @@ def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, ins
     assert gateway._model_spec == gateway.config["model"] == ""
     # The app has to keep working around the gap.
     assert gateway.bootstrap()["settings"]["model"] == ""
+    assert "" not in gateway.bootstrap()["settings"]["models"]  # it read "1 model is ready"
     assert gateway.model_catalog()["active"] == ""
     assert gateway.tuning_status()["local"] is False
     assert "error" not in gateway.new_chat()

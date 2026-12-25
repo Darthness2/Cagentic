@@ -135,21 +135,25 @@ def test_the_model_in_the_settings_is_switched_like_in_the_menu(gw, monkeypatch)
     assert refused["error"] == "That model is gone." and refused["model"] == "test"
 
 
-def test_a_change_that_cant_be_written_to_disk_is_not_called_saved(gw, monkeypatch) -> None:
-    # The write failed, a line went to the log, and Settings said "Saved": the change was gone
-    # after the next start.
+def test_a_setting_that_could_not_be_saved_says_so(gw, monkeypatch) -> None:
+    # A full disk or a read-only folder was logged and answered with "Saved".
     def full(_cfg):
         raise OSError(28, "No space left on device", "/home/me/.config.x.tmp")
 
-    monkeypatch.setattr(_config, "save", full)
+    monkeypatch.setattr(gateway_module._config, "save", full)
 
-    result = gw.update_settings({"user_name": "Mete"})
+    result = gw.update_settings({"user_name": "Mete", "effort": "high"})
 
-    assert "No space left on device" in result["error"] and "closed" in result["error"]
-    assert "Errno" not in result["error"] and ".tmp" not in result["error"]
-    assert result["user_name"] == "Mete"  # it does work until then
-    # Effort writes the file by itself first, and the sentence stood there twice.
-    assert gw.update_settings({"effort": "high"})["error"].count("closed") == 1
+    assert result["error"] == (
+        "Not saved (No space left on device). The change lasts until you close Cagentic."
+    )
+    assert result["user_name"] == "Mete", "it is still applied, so the page must show it"
+
+
+def test_a_port_that_cannot_work_is_refused_out_loud(gw) -> None:
+    for port in (0, 70000, "x", True, None):
+        assert "port" in gw.update_settings({"gateway_port": port})["error"]
+    assert gw.config["gateway"]["port"] == 19514
 
 
 def test_a_saved_key_is_never_sent_back(gw) -> None:
@@ -184,6 +188,32 @@ def test_a_key_from_the_environment_is_reported_as_such(gw, monkeypatch) -> None
     provider = gw.get_settings()["providers"]["openai"]
 
     assert provider["configured"] and provider["from_env"]
+
+
+@pytest.mark.parametrize(
+    "pasted",
+    [
+        "  sk-0123456789abcdef\n",
+        '"sk-0123456789abcdef"',
+        "\u201csk-0123456789abcdef\u201d",
+        "\u200bsk-0123456789abcdef",
+        "OPENAI_API_KEY=sk-0123456789abcdef",
+        "export OPENAI_API_KEY='sk-0123456789abcdef'",
+        '$env:OPENAI_API_KEY = "sk-0123456789abcdef"',
+        "Bearer sk-0123456789abcdef",
+    ],
+)
+def test_the_key_is_found_in_what_was_pasted(gw, pasted) -> None:
+    # Quotes and a whole line of a .env file were saved as part of the key, which the provider
+    # then refused.
+    assert "error" not in gw.update_settings({"openai_api_key": pasted})
+    assert gw.config["providers"]["openai"]["api_key"] == "sk-0123456789abcdef"
+
+
+def test_a_key_that_only_looks_wrapped_is_left_alone(gw) -> None:
+    for key in ("QUJDREVGR0hJSg==", "local_KEY-1=2"):
+        gw.update_settings({"openai_api_key": key})
+        assert gw.config["providers"]["openai"]["api_key"] == key
 
 
 def test_something_that_is_not_a_key_is_refused(gw) -> None:
@@ -366,6 +396,51 @@ def test_tool_groups_switch_on_and_off(gw) -> None:
     assert now["notes"] and not now["web"] and now["files"]
     assert "notes" in gw.agent.state.tool_groups and "web" not in gw.agent.state.tool_groups
     assert "notes" in gw.config["tool_groups"]
+
+
+def test_every_tool_off_means_none_not_the_defaults(gw) -> None:
+    # Six places read an empty set as "nothing chosen": the prompt went on describing files, web
+    # and memory, and the gate let those tools run if the model named one anyway.
+    from cagentic.permissions import can_use_tool
+
+    names = [group["name"] for group in gw.get_settings()["tool_groups"]]
+    result = gw.update_settings({"tool_groups": dict.fromkeys(names, False)})
+
+    assert not any(group["enabled"] for group in result["tool_groups"])
+    prompt = gw.engine.messages[0]["content"]
+    assert "**Files**" not in prompt and "WHAT YOU REMEMBER" not in prompt
+    assert "Tools you have" not in prompt and "Switched off right now: looking things up" in prompt
+    allowed, reason = can_use_tool("read_file", {"path": "a.txt"}, gw.agent.state)
+    assert not allowed and "not in an enabled tool group" in reason
+    assert not gw.engine._learning_allowed()
+
+    chat = _save_chat("own engine")
+    assert gw._session_actor(chat)["engine"].state.tool_groups == set()
+
+
+def test_charts_have_one_switch_and_it_does_both_halves(gw, monkeypatch) -> None:
+    # There were two, a setting and a tool group, on the same page. Group off: the model was
+    # still told to draw. Setting off: the group said "on" and its tool was held back.
+    monkeypatch.setattr(gw.engine, "context_window", lambda ask=True: 65536)  # room for them all
+    gw._refresh_shared_prompts()
+
+    def drawing() -> tuple[bool, bool, bool]:
+        row = next(g for g in gw.get_settings()["tool_groups"] if g["name"] == "widgets")
+        offered = {s["function"]["name"] for s in gw.engine._tool_schemas()}
+        told = "Visual workspace" in gw.engine.messages[0]["content"]
+        return row["enabled"], "show_widget" in offered, told
+
+    assert drawing() == (True, True, True)
+    gw.update_settings({"tool_groups": {"widgets": False}})
+    assert drawing() == (False, False, False)
+    gw.update_settings({"tool_groups": {"widgets": True}})
+    assert drawing() == (True, True, True)
+    # The older field, and what someone's config already says, end up in the same place.
+    gw.update_settings({"panels": False})
+    assert drawing() == (False, False, False)
+    assert gw.handle_cmd("groups", "enable", "widgets")["ok"]
+    assert drawing() == (True, True, True)
+    assert gw.config["gateway"]["panels"] is True and "widgets" in gw.config["tool_groups"]
 
 
 def test_an_unknown_tool_group_changes_nothing(gw) -> None:

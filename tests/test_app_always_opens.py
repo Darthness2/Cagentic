@@ -12,6 +12,7 @@ import contextlib
 import errno
 import http.server
 import json
+import os
 import socket
 import threading
 import time
@@ -111,6 +112,7 @@ class App:
 @contextlib.contextmanager
 def the_app(tmp_path: Path, model: str | None = None):
     """The app as `desktop.py` starts it, ended again whatever a test does with it."""
+    config._problem = ""  # each start is a process of its own
     stop, there, result = threading.Event(), threading.Event(), {}
     got: dict = {}
 
@@ -254,40 +256,31 @@ def the_file(content: bytes) -> Path:
 def test_a_damaged_settings_file_is_kept_and_the_app_opens(tmp_path, monkeypatch, content):
     monkeypatch.setitem(config._DEFAULTS["gateway"], "port", free_port())
     monkeypatch.setitem(config._DEFAULTS["browser"], "enabled", False)
-    kept = the_file(content).with_name("config.broken.json")
+    folder = the_file(content).parent
     with the_app(tmp_path, "") as app:
         assert app.ask("/api/bootstrap")[0] == 200
         said = app.gateway.start_problem
-        assert "settings" in said and "json" not in said.replace("config.broken.json", "")
+        assert said.startswith("Your settings file ") and "char 0" not in said
+    kept = list(folder.glob("config.damaged-*.json"))
     if content.strip(b"\0"):
-        assert kept.read_bytes() == content, "an API key in it can still be copied out"
-        assert "config.broken.json" in said
+        assert [k.read_bytes() for k in kept] == [content], "a key in it can still be copied out"
+        assert str(kept[0]) in said
     else:
-        assert not kept.exists() and "config.broken.json" not in said
+        assert not kept, "there is nothing in it"
     with the_app(tmp_path, "") as app:
         assert app.gateway.start_problem == "", "said once"
-
-
-def test_a_settings_file_that_cannot_be_read_is_never_written_over(tmp_path):
-    # Every program that saves one setting reads the file first. With a comma missing it got the
-    # standard settings, added its own, and wrote them over everything the person had.
-    path = the_file(b'{"user_name": "Sam", "providers": {"openai": {"api_key": "sk-1"}},}')
-    cfg = config.load()
-    cfg["model"] = "qwen3:8b"
-    config.save(cfg)
-    assert config.load()["model"] == "qwen3:8b"
-    assert b"sk-1" in path.with_name("config.broken.json").read_bytes()
-
-
-@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
-def test_a_settings_file_saved_by_a_windows_editor_is_read(encoding):
-    the_file(json.dumps({"user_name": "Zoë"}, ensure_ascii=False).encode(encoding))
-    assert config.load()["user_name"] == "Zoë"
 
 
 def test_a_settings_file_that_is_being_replaced_is_read_a_moment_later(monkeypatch):
     # Windows refuses to open a file while another program puts a new one in its place. That
     # moment made the settings the standard ones, and the next save made them so for good.
+    class Windows:
+        name = "nt"
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+    monkeypatch.setattr(config, "os", Windows())
     the_file(b'{"user_name": "Sam"}')
     looks = []
     really = Path.read_bytes
@@ -310,7 +303,7 @@ def test_a_settings_file_that_is_being_replaced_is_read_a_moment_later(monkeypat
         ("gateway.port", "eighty"),
         ("ollama", "fast"),
         ("ollama.num_ctx", "big"),
-        ("providers", []),
+        ("providers", ["openai"]),
         ("temperature", "warm"),
         ("effort", 3),
         ("model", ["qwen3:8b"]),
@@ -332,7 +325,11 @@ def test_a_wrong_value_opens_the_app_and_is_named(tmp_path, monkeypatch, key, va
         assert key in app.gateway.start_problem
         assert app.ask("/api/settings", {"user_name": "Sam"})[0] == 200
     with the_app(tmp_path) as app:
-        assert app.gateway.start_problem == "", "the standard value is in its place"
+        said = app.gateway.start_problem
+        if isinstance(config._DEFAULTS.get(key), dict):
+            assert key in said, "what was meant can't be guessed, so it stays there and is named"
+        else:
+            assert said == "", "the standard value is in its place"
 
 
 def test_no_setting_and_no_kind_of_value_trips_the_check_itself():

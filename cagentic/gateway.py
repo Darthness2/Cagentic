@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import logging
 import math
@@ -30,10 +31,12 @@ import os
 import re
 import secrets
 import select
+import shutil
 import socket
 import socketserver
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,6 +46,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import (
     command_utils,
+    documents,
     hang_up,
     hardware,
     inbox,
@@ -59,17 +63,15 @@ from . import (
     reasoning,
     routines,
     sessions,
+    storage,
     tuning,
 )
 from . import config as _config
 from . import learn as _learn
-from .background import BackgroundExecutor
-from .engine import process_user_input
 from .fmt import fmt_bytes
-from .ollama_client import can_chat
+from .ollama_client import OllamaError, can_chat
 from .providers import (
     MissingKeyError,
-    abilities,
     takes_tools,
 )
 from .providers import (
@@ -91,14 +93,17 @@ from .providers import (
 from .providers import (
     warm_model_cache as _warm_model_cache,
 )
+from .services import transcript as _transcript
 from .services.compact import (
     SUMMARY_MARKER,
-    approx_schema_tokens,
-    approx_tokens,
-    auto_compact,
+    chat_before,
+    digest,
+    is_turn_start,
+    manage_context,
+    summarised_turn,
 )
 from .token_count import count_messages
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups
 from .workspaces import WorkspaceError, WorkspacePolicy
 
 if TYPE_CHECKING:
@@ -113,12 +118,6 @@ def _sandbox_windows_enabled(config: object) -> bool:
     return _sandbox.windows_sandbox_enabled(config)
 
 
-def _sandbox_backend(config: object) -> str:
-    from . import sandbox as _sandbox
-
-    return _sandbox.backend(config)
-
-
 # Why network access can't be switched on from the app for now. Shared by the
 # settings page, the web /token and the terminal's /token so they say one thing.
 LAN_PAUSED = (
@@ -128,15 +127,24 @@ LAN_PAUSED = (
 
 # The events that show that a reply has begun: from then on others get their turn, too.
 _FIRST_WORDS = {"delta", "thinking", "tool_call", "assistant", "done", "error"}
+STILL_WORKING = "Cagentic is still working on the previous message."
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
 # How many seconds a new chat's first reply waits for the chat's name.
 TITLE_PATIENCE = 5.0
 # And a routine for a model somebody is using to leave the memory.
 ROUTINE_PATIENCE = 2 * 3600.0
-CANNOT_SEE = (
-    "{name} can't see pictures, so it only knows that you attached one. "
-    "Choose a model that can to ask about it."
+
+# What Edit and Regenerate get for a message the page still shows and the chat no longer has.
+NOT_IN_CHAT = (
+    "This message is no longer in the saved chat, so it can't be sent again. "
+    "Write a new message instead."
+)
+
+# Said under a reply that is on the screen and in no file.
+NOT_SAVED = (
+    "This chat can't be saved right now, so closing Cagentic would lose it. Check that your disk "
+    "isn't full, and copy what you want to keep."
 )
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
@@ -298,24 +306,40 @@ def _gateway_usage(name: str) -> str:
     return f"usage: /{name}{f' {args}' if args else ''}"
 
 
-_HIDDEN_USER_PREFIXES = (
-    "Tool result for ",
-    "[background] ",
-    "STOP. ",
-    "You called ",
-    "[older context, compacted]",
-)
-
-
 def _visible_user_indices(messages: list[dict]) -> list[int]:
     """Indices whose user messages are actually rendered in the web chat."""
-    return [
-        index
-        for index, message in enumerate(messages)
-        if message.get("role") == "user"
-        and bool(str(message.get("content") or "").strip())
-        and not str(message.get("content") or "").strip().startswith(_HIDDEN_USER_PREFIXES)
-    ]
+    return [index for index, message in enumerate(messages) if is_turn_start(message)]
+
+
+def _name_user_messages(messages: list[dict]) -> None:
+    """Give the user's messages ids in a chat saved before the engine did.
+
+    Worked out from the message, so a page that is still open after the app restarted
+    asks for the same ones.
+    """
+    for n, index in enumerate(_visible_user_indices(messages)):
+        message = messages[index]
+        if not message.get("_id"):
+            seed = f"{n}\n{message.get('content')}".encode("utf-8", "replace")
+            message["_id"] = hashlib.sha256(seed).hexdigest()[:32]
+
+
+def _load(engine, messages: list[dict]) -> None:
+    """Go on from a saved chat, with a name for each of the user's messages."""
+    engine.load_messages(messages)
+    _name_user_messages(engine.messages)
+
+
+def _find_user_message(messages: list[dict], index: int, message_id: str = "") -> int | None:
+    """Where the message a client means sits, or None when the chat no longer has it.
+
+    By id, which names one message whatever the page shows. Only a client that has no
+    ids is answered by position among the visible user messages.
+    """
+    if message_id:
+        return next((i for i, m in enumerate(messages) if m.get("_id") == message_id), None)
+    visible = _visible_user_indices(messages)
+    return visible[index] if 0 <= index < len(visible) else None
 
 
 class _GatewayHTTPServer(ThreadingHTTPServer):
@@ -347,6 +371,14 @@ class _Stream:
         except OSError:
             raise _ClientGone()
 
+    def ping(self) -> None:
+        """An SSE comment, which every client skips. See _await_answer."""
+        try:
+            self._handler.wfile.write(b": waiting\n\n")
+            self._handler.wfile.flush()
+        except OSError:
+            raise _ClientGone()
+
     def gone(self) -> bool:
         """Whether the page has closed the connection. It sends nothing after its request, so
         whatever there is to read is the end of it."""
@@ -364,11 +396,24 @@ class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
 
-class _NoReply(Exception):
+class _NoReply(OllamaError):
     """There won't be an answer to this message, and why, in words for the person."""
 
+    def __init__(self, text: str, code: str = "other") -> None:
+        super().__init__(text, retry=False)
+        self.code = code
 
-from .engine import _PLAN_RX, _extract_plan, normalize_messages_for_api
+
+from .engine import (
+    _MAX_IMAGE_BYTES,
+    SENT_IN_PART,
+    SMALL_WINDOW,
+    _calls_of,
+    _extract_plan,
+    _text_calls,
+    normalize_messages_for_api,
+    without_plans,
+)
 
 _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 
@@ -378,38 +423,38 @@ UPLOAD_DIR = ".cagentic/uploads"
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 # One page of browser context; a whole article would swamp the turn.
 MAX_PAGE_CONTEXT = 8000
-_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
-_UNSAFE_NAME_RX = re.compile(r"[^A-Za-z0-9._-]+")
+_PICTURE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+_IMAGE_SUFFIXES = set(_PICTURE_TYPES)
+# Letters of every alphabet stay: "ödev şeması.xlsx" came back from a reload as "_dev_emas_.xlsx".
+_UNSAFE_NAME_RX = re.compile(r"[^\w .()&,+-]+")
+# Names that Windows keeps for devices, with any extension.
+_DEVICE_NAME_RX = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\.|$)", re.I)
+# An @path in a message, quoted when it holds spaces: the pattern the page writes and reads.
+_MENTION_RX = re.compile(r'(?<!\S)@(?:"([^"]+)"|(\S+))')
 
 
 def _safe_upload_name(name: str) -> str:
     """Reduce a browser-supplied filename to something safe to join onto a path.
 
     Deliberately strict rather than clever: strip every directory component,
-    collapse anything outside [A-Za-z0-9._-], and refuse names that are only
-    dots. `_resolve_contained` is still the real boundary — this just means a
-    hostile name never gets that far.
+    collapse anything but letters, digits and a few harmless marks, and refuse
+    names that are only dots. `_resolve_contained` is still the real boundary —
+    this just means a hostile name never gets that far.
     """
     base = str(name or "").replace("\\", "/").split("/")[-1].strip()
-    base = _UNSAFE_NAME_RX.sub("_", base).strip("._")
-    if not base:
-        return ""
-    return base[:120]
-
-
-def _search_snippet(messages: list, needle: str, width: int = 90) -> str:
-    """A short window of text around the first match, for the search results."""
-    for m in messages:
-        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
-            continue
-        content = str(m.get("content") or "")
-        at = content.lower().find(needle)
-        if at < 0:
-            continue
-        lo = max(0, at - width // 3)
-        text = " ".join(content[lo : lo + width].split())
-        return ("…" if lo else "") + text + ("…" if lo + width < len(content) else "")
-    return ""
+    # A Mac spells "ö" as "o" and two dots, which are not a letter.
+    base = _UNSAFE_NAME_RX.sub("_", unicodedata.normalize("NFC", base)).strip("._ ")
+    if _DEVICE_NAME_RX.match(base):
+        base = "_" + base
+    # Cut from the middle: the end says what kind of file it is.
+    return base if len(base) <= 120 else base[:100].rstrip() + base[-20:]
 
 
 def _percent(row: dict) -> int:
@@ -421,7 +466,7 @@ def _upload_kind(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in _IMAGE_SUFFIXES:
         return "image"
-    if suffix in {".pdf", ".docx"}:
+    if documents.is_document(path):
         return "document"
     return "text"
 
@@ -437,58 +482,58 @@ def _as_title(text: str) -> str:
     return line if len(line.split()) <= 10 and len(line) <= 80 else ""
 
 
-def _exported(message: dict) -> str:
-    """What a person would call this message's text: "" for tool results and the like."""
-    if message.get("role") == "user":
-        return str(message.get("content") or "")
-    if message.get("role") == "assistant":
-        return reasoning.answer_of(str(message.get("content") or ""))
-    return ""
+class _ReplyRecord:
+    """What a reply put on screen beside the model's own words, kept with the chat.
 
-
-class _PartialReply:
-    """What has reached the screen of a reply that the engine has not recorded yet.
-
-    The engine appends a reply only once its stream completes, so a stopped turn left the user's
-    message with nothing after it: the half-written answer vanished on reload, and the next
-    message sat directly after the first, where context collapse merged the two into one bubble.
+    Notes and the time spent thinking were drawn from the stream and lived only in the open page,
+    so a chat opened again had lost them. They are stored on the message they followed, under
+    keys normalize_messages_for_api drops: no model reads them.
     """
 
-    def __init__(self) -> None:
-        self._forget()
+    def __init__(self, engine) -> None:
+        self._engine = engine
+        self._arriving = False  # part of a message is on screen, and not in the chat yet
+        self._held: list[dict] = []
+        self._before = self._last()
+        self._before_text = (self._before or {}).get("content")
 
-    def _forget(self) -> None:
-        self._thinking = self._answer = ""
-        self._clock = reasoning.Clock()
+    def _last(self) -> dict | None:
+        # System messages are not saved with the chat, so nothing can be kept on one.
+        return next((m for m in reversed(self._engine.messages) if m.get("role") != "system"), None)
 
-    def note(self, event) -> None:
-        text = str(event.data.get("text") or "")
-        if event.kind == "delta":
-            self._answer += text
-            self._clock.note(reasoning.TEXT)
-        elif event.kind == "thinking" and event.data.get("delta"):
-            self._thinking += text
-            if event.data.get("reclaim"):
-                self._answer = ""
-            self._clock.note(reasoning.RECLAIM if event.data.get("reclaim") else reasoning.THINKING)
-        elif event.kind in ("assistant", "tool_call", "context", "done"):
-            self._forget()  # the engine has recorded it itself, or starts the next step
+    def _keep(self, *notes: dict) -> None:
+        last = self._last()
+        if last is self._before and (last or {}).get("content") == self._before_text:
+            return  # a hook refused the message: a note must not land on the reply before it
+        if notes and last is not None:
+            last.setdefault("_notes", []).extend(notes)
 
-    def keep(self, messages: list[dict]) -> None:
-        """Add it to a stopped chat. Only when the user's message is still the last one: a turn
-        stopped between a tool call and its result must keep the engine's own pairing."""
-        thinking, answer = self._thinking.strip(), self._answer.strip()
-        if not (thinking or answer) or not messages or messages[-1].get("role") != "user":
-            return
-        message: dict[str, Any] = {"role": "assistant", "content": answer}
-        if thinking:
-            message["thinking"] = thinking
-            message["thinking_ms"] = max(1, self._clock.stop())
-        messages.append(message)
+    def note(self, kind: str, data: dict) -> None:
+        """Take one event of the turn, before the page gets it."""
+        if kind in ("info", "warn"):
+            if data["text"] == SENT_IN_PART or data.get("topic"):
+                return  # the message itself shows it: read in part, or the files it came with
+            if self._arriving and not data.get("restart"):
+                self._held.append({"text": data["text"]})  # it belongs below what is arriving
+            else:
+                self._keep({"text": data["text"]})
+        elif kind in ("user", "delta") or (kind == "thinking" and data.get("delta")):
+            self._arriving = True
+        else:
+            self.close()
+            if kind == "done":
+                messages = self._engine.messages
+                asked = next(iter(_visible_user_indices(messages)[-1:]), 0)
+                data["thinking_ms"] = sum(m.get("thinking_ms") or 0 for m in messages[asked:])
+
+    def close(self) -> None:
+        """What was arriving is in the chat now, and so are the notes about it."""
+        self._arriving, held, self._held = False, self._held, []
+        self._keep(*held)
 
 
 def _clean(text: str) -> str:
-    text = _PLAN_RX.sub("", reasoning.answer_of(text))
+    text = without_plans(reasoning.answer_of(text))
     text = _STEP_RX.sub("", text)
     return text.strip()
 
@@ -516,6 +561,21 @@ def _display_user_content(message: dict) -> str:
     return content
 
 
+def _attachments(text: str, uploads: dict) -> list[dict]:
+    """The files a message was sent with, by the names and sizes they had when it was sent.
+
+    The path holds only a name that is safe on disk: "Ödev taslağı.docx" came back from a
+    reload as "_dev_tasla__.docx".
+    """
+    found = []
+    for match in _MENTION_RX.finditer(text):
+        path = match.group(1) or match.group(2)
+        if f"{UPLOAD_DIR}/" in path:
+            upload = uploads.get(path) or {"name": path.rsplit("/", 1)[-1]}
+            found.append({"path": path, "size": 0, "kind": "file", **upload})
+    return found
+
+
 def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> list[dict]:
     """Pair an assistant message's stored tool_calls with the result
     messages recorded right after it, in call order.
@@ -523,20 +583,23 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     Results are stored as {"role": "tool", "name": ..., "content": ...} or
     user messages of the form "Tool result for <name>:\\n<result>". Returns
     one {name, summary, ok, first_line} dict per call; ok is None when no
-    result was found (e.g. the turn was aborted mid-call).
+    result was found (e.g. the turn was aborted mid-call). A call the loop
+    guard dropped is left out: it never ran, and the live page never showed it.
     """
     from .engine import _summarize_args
-    from .tool_labels import label_pair
+    from .tool_labels import label_pair, permission_label
+    from .tools import canonical_name
 
-    results: list[tuple[str, str]] = []  # (tool name, result text)
+    results: list[tuple[str, str, bool]] = []  # tool name, result text, whether it ran
     for m in messages[start : start + len(tool_calls) * 2]:
         role = m.get("role")
         content = m.get("content") or ""
+        ran = not m.get("_unrun")
         if role == "tool":
-            results.append((m.get("name", "?"), content))
+            results.append((m.get("name", "?"), content, ran))
         elif role == "user" and content.startswith("Tool result for "):
             header, _, rest = content.partition("\n")
-            results.append((header[len("Tool result for ") :].rstrip(":"), rest))
+            results.append((header[len("Tool result for ") :].rstrip(":"), rest, ran))
         elif role == "system":
             continue  # loop-steering notes interleave with results
         else:
@@ -553,24 +616,52 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
             except json.JSONDecodeError:
                 args = {}
         ok = None
-        first_line = ""
-        for j, (rname, result) in enumerate(results):
+        first_line = result = ""
+        ran = True
+        for j, (rname, result, ran) in enumerate(results):
             if rname == name:
                 ok = not result.startswith("ERROR")
-                first_line = result.splitlines()[0][:120] if result else ""
+                first_line = result.splitlines()[0][:300] if result else ""
                 results.pop(j)
                 break
-        details.append(
-            {
-                "name": name,
-                "label": label_pair(name)[0],
-                "label_plural": label_pair(name)[1],
-                "summary": _summarize_args(name, args),
-                "ok": ok,
-                "first_line": first_line,
+        if ok is not None and not ran:
+            continue
+        tool = canonical_name(name)  # the live row says "Ran command" for a call to `bash` too
+        detail: dict[str, Any] = {
+            "name": name,
+            "label": label_pair(tool)[0],
+            "label_plural": label_pair(tool)[1],
+            "ask": permission_label(tool),
+            "summary": _summarize_args(tool, args),
+            "ok": ok,
+            "first_line": first_line,
+        }
+        # What these two put on the page besides their row. The stream sends it as an event of
+        # its own; a chat opened again has only the call to rebuild it from.
+        if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
+            detail["widget"] = {k: args.get(k) for k in ("type", "title", "data")}
+        elif name == "ask_user_question" and not first_line.startswith("ERROR: no terminal"):
+            detail["question"] = {
+                "question": str(args.get("question") or args.get("prompt") or args.get("q") or ""),
+                "answer": result if ok else "",
             }
-        )
+        details.append(detail)
     return details
+
+
+def _written_call(messages: list[dict], start: int, content: str) -> tuple[list[dict], str]:
+    """The tool call a model without tool support wrote into its text, and the rest of the text.
+
+    Only when the next message is a result: the same JSON in an answer is part of the answer.
+    """
+    following = next((m for m in messages[start:] if m.get("role") != "system"), {})
+    if following.get("role") == "user" and str(following.get("content") or "").startswith(
+        "Tool result for "
+    ):
+        found, rest = _text_calls(content, native=False)
+        if found:
+            return [{"function": {"name": n, "arguments": a}} for n, a in found], rest
+    return [], content
 
 
 # Taught to the gateway's engine only — lets the model create visual output by
@@ -626,6 +717,21 @@ Rules:
 # Long enough for any real procedure; a runaway file is cut rather than shipped
 # whole to the Settings page on every open.
 _SKILL_STEPS_CHARS = 6000
+
+
+_KEY_WRAPPER = re.compile(
+    r"^(?:export\s+|set\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)\s*=\s*(?=[^=\s])|^Bearer\s+"
+)
+
+
+def _pasted_key(text: str) -> str:
+    """The key itself, out of what people paste.
+
+    A line of a .env file, quotes from a chat or an invisible character from a web page were
+    stored along with the key, and all the person got was a provider that refused it.
+    """
+    seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
+    return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
 
 
 def _skill_steps(path: object) -> str:
@@ -734,8 +840,6 @@ class Gateway:
         # Simple in-memory rate limit for the email-verification endpoint:
         # list of monotonic timestamps of recent sends.
         self._turn_lock = threading.Lock()
-        # The call each turn is on, by the id of the `emit` it talks to the page through.
-        self._calls: dict[int, hang_up.Call] = {}
         # Turns whose model hasn't said a word yet, and what makes way for them: see `_errand`.
         self._unanswered: set[int] = set()
         self._errands: set[hang_up.Errand] = set()
@@ -749,6 +853,8 @@ class Gateway:
         self._routine_waits: dict[str, float] = {}  # since when, by id: see _routine_may_load
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
+        # The app-wide approval switches, kept here while a chat with its own mode runs.
+        self._lent_flags: dict[str, bool] | None = None
         self._thread_context = threading.local()
         self._active_emit = None
         # Holds a chosen model together with its client, and with the start and end of a reply.
@@ -794,17 +900,18 @@ class Gateway:
         # can't resolve a different prompt (avoids the old set-before-clear
         # race on a single process-global answer).
         self._perm_cv = threading.Condition()
-        self._perm_id: str | None = None  # id of the prompt currently awaiting an answer
-        self._perm_pending: set[str] = set()
+        # prompt_id -> the engine whose turn is waiting on it. Two chats can each have one
+        # open, and stopping the one must not answer for the other.
+        self._perm_pending: dict[str, object] = {}
         self._perm_answers: dict[str, str] = {}  # prompt_id -> answer
-        # prompt_id -> the rule strings that prompt offered, so an answer
-        # can only install a rule the user was actually shown.
-        self._perm_rules: dict[str, tuple[str, ...]] = {}
+        # prompt_id -> the rule that prompt offered, so an answer can only
+        # install a rule the user was actually shown.
+        self._perm_rules: dict[str, str] = {}
         # `ask_user_question` needs an answer from whoever is watching. Kept apart from the
         # permission prompts above: a question is not an approval, it can be outstanding at the
         # same time as one, and answering the wrong kind must not satisfy the other.
         self._ask_cv = threading.Condition()
-        self._ask_pending: set[str] = set()
+        self._ask_pending: dict[str, object] = {}
         self._ask_answers: dict[str, str] = {}
 
         # Page context queued by the extension side panel, folded into the
@@ -843,8 +950,17 @@ class Gateway:
         # The current chat is a session record (shared store with the REPL).
         self.session = sessions.make(self._model_spec)
         self.engine.session_id = self.session["id"]
-        self._backgrounds: dict[str, BackgroundExecutor] = {}  # by the id of their chat
-        self._own_background()
+        # What a chat has running in the background makes way for a message, in whichever chat.
+        self.engine.background.errand = lambda: self._errand(
+            self.engine, lambda: bool(self._unanswered)
+        )
+        # The record and the engine's messages are one chat and have to change together. The list
+        # is refreshed from other threads: one of those in the middle of a switch filed the old
+        # chat's messages under the new one, and the chat was there twice.
+        self._chat_lock = threading.RLock()
+        self._saved_mark = self._chat_mark()
+        # The engine is part-way through a reply in the open chat, on some thread.
+        self._in_turn = False
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -872,8 +988,10 @@ class Gateway:
         ports = [self.requested_port]
         if auto_port:
             ports.extend(range(self.requested_port + 1, min(65535, self.requested_port + 20) + 1))
-            # Windows keeps whole blocks of a hundred for itself (Hyper-V, WSL) and refuses all of
-            # them, so in the end whichever one is free.
+            # Then the usual ones, then whatever is free. The port is a setting inside the app, so
+            # one that can't be used must never be what keeps the app from opening. And Windows
+            # sets whole ranges aside for Hyper-V and WSL, other ones after a restart.
+            ports.extend(port for port in range(8700, 8721) if port not in ports)
             ports.append(0)
         server = None
         taken = False
@@ -885,6 +1003,8 @@ class Gateway:
             except OSError as e:
                 _log.info("port %s can't be used: %s", candidate, e)
                 if candidate == self.requested_port:
+                    # Anything else is a port nobody may have ("access denied"): one of those
+                    # ranges, or a low one that takes an administrator.
                     taken = e.errno in (errno.EADDRINUSE, 48, 98, 10048)
         if server is None:
             self.error = (
@@ -986,81 +1106,141 @@ class Gateway:
     def _resolve(self, name: str, args: dict, state) -> str:
         emit = getattr(self._thread_context, "emit", None) or self._active_emit
         if emit is None:
-            return "no"
+            return "unanswered"
         import uuid
 
         from .engine import _summarize_args
-        from .permissions import describe_change, suggest_rule
+        from .tool_labels import permission_label
 
         prompt_id = str(uuid.uuid4())
-        with self._perm_cv:
-            self._perm_answers.pop(prompt_id, None)
-            self._perm_pending.add(prompt_id)
-            self._perm_id = prompt_id
         payload: dict[str, object] = {
             "id": prompt_id,
             "tool": name,
             "summary": _summarize_args(name, args),
         }
-        # Same patch the REPL shows before a y/n — plain text, since ANSI
-        # escapes would be rendered literally in the browser.
-        patch = describe_change(name, args, state, colorize=False)
-        if patch:
-            payload["diff"] = patch
-        # The narrow standing approval the terminal already offers. Without it
-        # the browser's only durable choice is "always allow this whole tool",
-        # which is exactly the coarse grant Phase 1d set out to replace.
-        rule = suggest_rule(name, args)
-        if rule:
-            payload["rule"] = rule
-            with self._perm_cv:
-                self._perm_rules[prompt_id] = (rule,)
-        # Say which confinement a shell command will actually run under —
-        # "approve this command" means something different with the sandbox off.
-        if name in ("run_bash", "bash_async") or (
-            name == "powershell" and _sandbox_backend(self.config) == "appcontainer"
-        ):
-            from . import sandbox as _sandbox
-
-            shell_cfg = self.config.get("shell") if isinstance(self.config, dict) else None
-            shell_cfg = shell_cfg if isinstance(shell_cfg, dict) else {}
-            if str(shell_cfg.get("sandbox", "auto")).lower() == "off":
-                payload["sandbox"] = "unconfined (shell.sandbox=off)"
-            else:
-                net = bool(args.get("network")) or (
-                    str(shell_cfg.get("network", "deny")).lower() == "allow"
-                )
-                payload["sandbox"] = _sandbox.describe(self.config) + (
-                    " · network allowed" if net else " · no network"
-                )
-            payload["network"] = bool(args.get("network"))
-        from .permissions import FETCH_TOOLS, NOVEL_FETCH_NOTE
-
-        if name in FETCH_TOOLS:
-            # It only reaches the prompt when the address is new (see
-            # permissions.fetch_is_novel), so say why it is being asked.
-            payload["note"] = NOVEL_FETCH_NOTE
         # A plain-words name for the prompt's heading ("Run a command"); `tool`
         # stays as it was, because the extension reads it.
-        from .tool_labels import permission_label
-
         payload["label"] = permission_label(name)
-        emit("permission", payload)
+        # Same patch the REPL shows before a y/n — plain text, since ANSI
+        # escapes would be rendered literally in the browser.
+        patch = permissions.describe_change(name, args, state, colorize=False)
+        if patch:
+            payload["diff"] = patch
+        else:
+            # All of it: the summary is one cut line, and for a dozen tools nothing at all.
+            payload["request"] = permissions.describe_request(name, args)
+        rule = ""
+        if permissions.asks_every_time(name, args, state):
+            # No "always" for a call that hands out permission itself; the gate
+            # would not honour one, so the page must not offer it.
+            payload["once"] = True
+            if name == "exit_plan_mode":
+                payload["plan"] = payload.pop("request", "")
+            else:
+                payload["note"] = permissions.EVERY_TIME_NOTE
+        else:
+            # The narrow standing approval the terminal already offers. Without it
+            # the browser's only durable choice is "always allow this whole tool",
+            # which is exactly the coarse grant Phase 1d set out to replace.
+            rule = permissions.suggest_rule(name, args, state.workspace)
+        if rule:
+            payload["rule"] = rule
+            payload["rule_label"] = permissions.rule_title(rule)
+        if name in permissions.SHELL_TOOLS:
+            payload["any_label"] = "any command"
+            payload.update(self._confinement(name, args))
+        if name in permissions.FETCH_TOOLS:
+            # It only reaches the prompt when the address is new (see
+            # permissions.fetch_is_novel), so say why it is being asked.
+            payload["note"] = permissions.NOVEL_FETCH_NOTE
+        with self._perm_cv:
+            self._perm_pending[prompt_id] = self._waiting_engine()
+            if rule:
+                self._perm_rules[prompt_id] = rule
         try:
-            with self._perm_cv:
-                deadline = time.monotonic() + 300
-                while prompt_id not in self._perm_answers:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or self._was_stopped(emit):
-                        return "no"
-                    self._perm_cv.wait(min(remaining, 0.25))
-                return self._perm_answers.pop(prompt_id)
+            emit("permission", payload)
+            answer = self._await_answer(self._perm_cv, self._perm_answers, prompt_id, emit)
+            return answer or "unanswered"
         finally:
             with self._perm_cv:
-                if self._perm_id == prompt_id:
-                    self._perm_id = next(iter(self._perm_pending - {prompt_id}), None)
-                self._perm_pending.discard(prompt_id)
+                self._perm_pending.pop(prompt_id, None)
+                self._perm_answers.pop(prompt_id, None)
                 self._perm_rules.pop(prompt_id, None)
+
+    def _confinement(self, name: str, args: dict) -> dict[str, object]:
+        """What a shell command could reach if it is approved, for its prompt.
+
+        "Approve this command" means something different with the sandbox off."""
+        from . import sandbox as _sandbox
+
+        shell_cfg = self.config.get("shell") if isinstance(self.config, dict) else None
+        shell_cfg = shell_cfg if isinstance(shell_cfg, dict) else {}
+        backend = _sandbox.backend(self.config)
+        if name == "powershell" and backend != "appcontainer":
+            backend = "none"  # never wrapped elsewhere, see t_powershell
+        if backend == "none" or str(shell_cfg.get("sandbox", "auto")).lower() == "off":
+            # Without a sandbox there is nothing to say "no network" about: it
+            # used to say so anyway, next to "none".
+            return {
+                "sandbox": "Not confined: it can change any file you can",
+                "unconfined": True,
+            }
+        network = bool(args.get("network")) or (
+            str(shell_cfg.get("network", "deny")).lower() == "allow"
+        )
+        return {
+            "sandbox": "Can only change files in this folder" + ("" if network else ", no network"),
+            "network": bool(args.get("network")),
+        }
+
+    def _waiting_engine(self) -> Any:
+        """The engine whose turn is running on this thread."""
+        return getattr(self._thread_context, "engine", None) or self.engine
+
+    def _await_answer(
+        self, cv: threading.Condition, answers: dict[str, str], prompt_id: str, emit
+    ) -> str | None:
+        """Park the turn until its prompt is answered. None: nobody is going to.
+
+        As long as a page is showing the prompt there is no deadline. It used to
+        be five minutes, after which the call counted as "user denied" while the
+        card still offered to approve it: come back from lunch, press Approve,
+        and nothing ran. What does end the wait is the page going away, and only
+        writing to it finds that out, hence the ping. A caller that can't be
+        pinged keeps the five minutes, or a turn nobody watches would hold the
+        chat for good.
+        """
+        ping = getattr(emit, "ping", None)
+        engine = self._waiting_engine()
+        deadline = time.monotonic() + 300
+        while True:
+            with cv:
+                if prompt_id not in answers:
+                    cv.wait(1.0)
+                if prompt_id in answers:
+                    return answers.pop(prompt_id)
+            if engine.stopping():
+                return None  # the Stop came just before the prompt, and found nothing to wake
+            if ping is None:
+                if time.monotonic() >= deadline:
+                    return None
+                continue
+            try:
+                ping()
+            except _ClientGone:
+                return None
+
+    def _drop_prompts(self, engine: object) -> None:
+        """Wake a stopped turn that is waiting on the person, unanswered."""
+        for cv, pending, answers in (
+            (self._perm_cv, self._perm_pending, self._perm_answers),
+            (self._ask_cv, self._ask_pending, self._ask_answers),
+        ):
+            with cv:
+                for prompt_id, owner in pending.items():
+                    if owner is engine:
+                        answers[prompt_id] = ""
+                cv.notify_all()
 
     def ask_user(self, question: str, options: list[str] | None = None) -> str:
         """Put a question to whoever is watching this turn and block until they answer.
@@ -1078,78 +1258,58 @@ class Gateway:
 
         choices = [str(o) for o in (options or []) if str(o).strip()]
         prompt_id = str(uuid.uuid4())
+        engine = self._waiting_engine()
         with self._ask_cv:
-            self._ask_answers.pop(prompt_id, None)
-            self._ask_pending.add(prompt_id)
-        emit("question", {"id": prompt_id, "question": question, "options": choices})
+            self._ask_pending[prompt_id] = engine
         try:
-            with self._ask_cv:
-                # The same five minutes a permission prompt gets. Past that the turn has to be
-                # able to continue rather than hold the lock forever.
-                deadline = time.monotonic() + 300
-                while prompt_id not in self._ask_answers:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return "ERROR: no answer — the question timed out."
-                    if self._was_stopped(emit):
-                        # Stop used to answer permissions only, so a reply stopped at a question
-                        # kept every new message out for the rest of its five minutes.
-                        return "ERROR: the reply was stopped before the question was answered."
-                    self._ask_cv.wait(min(remaining, 0.25))
-                return self._ask_answers.pop(prompt_id)
+            emit("question", {"id": prompt_id, "question": question, "options": choices})
+            answer = self._await_answer(self._ask_cv, self._ask_answers, prompt_id, emit)
+            if answer:
+                return answer
+            if engine.stopping():
+                return "ERROR: not answered, because the reply was stopped."
+            return "ERROR: nobody answered the question."
         finally:
             with self._ask_cv:
-                self._ask_pending.discard(prompt_id)
+                self._ask_pending.pop(prompt_id, None)
+                self._ask_answers.pop(prompt_id, None)
 
-    def deliver_answer(self, answer: str, prompt_id: str | None = None) -> None:
-        """Record an answer for a pending question and wake the turn waiting on it."""
+    def deliver_answer(self, answer: str, prompt_id: str) -> bool:
+        """Hand an answer to the turn waiting on that question. False when none is.
+
+        A stale id is refused rather than applied to whatever is pending now: answering a
+        question that has already gone away must not silently answer the next one.
+        """
         with self._ask_cv:
-            if prompt_id is None:
-                prompt_id = next(iter(self._ask_pending), None)
-            # A stale id is ignored rather than applied to whatever is pending now: answering a
-            # question that has already timed out must not silently answer the next one.
-            if prompt_id is None or prompt_id not in self._ask_pending:
-                return
+            if prompt_id not in self._ask_pending:
+                return False
             self._ask_answers[prompt_id] = str(answer)
             self._ask_cv.notify_all()
+            return True
 
-    def deliver_permission(
-        self, answer: str, prompt_id: str | None = None, rule: str | None = None
-    ) -> None:
-        """Record an answer for a pending permission prompt.
-
-        When `prompt_id` is given it must match the prompt currently awaiting
-        an answer; a mismatched/stale id is ignored. When omitted (e.g. an
-        internal abort), the answer is applied to whatever prompt is active.
+    def deliver_permission(self, answer: str, prompt_id: str, rule: str | None = None) -> bool:
+        """Hand an answer to the turn waiting on that prompt. False when none is.
 
         `answer == "rule"` means "allow, and remember this narrow pattern" —
         the browser's equivalent of the terminal resolver's `rule` choice. The
-        rule is session-scoped; persisting it stays an explicit /rules call so
-        a single click can't silently edit config on disk.
+        gate files it with the chat the prompt belongs to (see can_use_tool);
+        it lasts until the app closes, and persisting it stays an explicit
+        /rules call so a single click can't silently edit config on disk.
         """
-        if answer == "rule" and rule:
-            rules = dict(getattr(self.agent.state, "permission_rules", None) or {})
-            allow = list(rules.get("allow") or [])
-            # Only accept a rule this prompt actually offered, so a crafted
-            # request can't inject an arbitrary standing approval.
-            if rule in self._perm_rules.get(prompt_id or "", ()):
-                if rule not in allow:
-                    allow.append(rule)
-                rules["allow"] = allow
-                self.agent.state.update(permission_rules=rules)
-            else:
-                _log.warning("ignoring permission rule that was not offered for this prompt")
-            answer = "yes"
-        answer = answer if answer in ("yes", "no", "always", "never") else "no"
         with self._perm_cv:
-            target = prompt_id or self._perm_id
-            if target is None:
-                return
-            if prompt_id is not None and prompt_id not in self._perm_pending:
+            if prompt_id not in self._perm_pending:
                 _log.warning("ignoring permission answer for stale/unknown prompt id")
-                return
-            self._perm_answers[target] = answer
+                return False
+            if answer == "rule" and rule != self._perm_rules.get(prompt_id):
+                # Only the rule this prompt offered, so a crafted request can't
+                # inject an arbitrary standing approval.
+                _log.warning("ignoring permission rule that was not offered for this prompt")
+                answer = "yes"
+            if answer not in ("yes", "no", "always", "rule", "never"):
+                answer = "no"
+            self._perm_answers[prompt_id] = answer
             self._perm_cv.notify_all()
+            return True
 
     @property
     def panels_enabled(self) -> bool:
@@ -1158,13 +1318,24 @@ class Gateway:
         Off means the instructions never reach the prompt, so the model stops
         producing them at all rather than producing them for nobody: only the web
         page renders panels, and the phone strips them out of the reply.
+
+        One answer for the setting and the "Charts and tables" tool group. They were two
+        switches: with the group off the model was still told to draw, and with the setting
+        off the group went on saying "on" while its tool was held back.
         """
         raw_gw = self.config.get("gateway") if isinstance(self.config, dict) else None
         gw_cfg = raw_gw if isinstance(raw_gw, dict) else {}
-        return command_utils.boolean_value(gw_cfg.get("panels", True), True)
+        groups = self.agent.state.tool_groups
+        return command_utils.boolean_value(
+            gw_cfg.get("panels", True), True
+        ) and "widgets" in active_groups(groups)
 
     def _composed_suffix(
-        self, *, system_prompt: str | None = None, panels: bool | None = None
+        self,
+        *,
+        system_prompt: str | None = None,
+        panels: bool | None = None,
+        engine=None,
     ) -> str:
         """Build the live gateway prompt without a per-turn device tail.
 
@@ -1180,19 +1351,46 @@ class Gateway:
         style = _RESPONSE_STYLE_PROMPTS.get(self._response_style)
         if style:
             parts.append(style)
-        if self.panels_enabled if panels is None else panels:
+        # A thousand tokens about panels are more than a small model has to spare for looks.
+        window = (engine or self.engine).context_window(ask=False)
+        if (self.panels_enabled if panels is None else panels) and not 0 < window < SMALL_WINDOW:
             parts.append(_HUD_INSTRUCTIONS)
         parts.append(personal_os.system_context())
         parts.append(inbox.system_context())
         parts.append(routines.system_context())
-        return "\n\n".join(parts)
+        return "\n\n".join(part for part in parts if part)
 
     @staticmethod
-    def chat_config(session: dict | None) -> dict:
+    def _own_mode(session: dict | None) -> str | None:
+        """The approval mode this chat was given, or None when it has none of its own."""
+        raw = (session or {}).get("chat_config")
+        mode = raw.get("mode") if isinstance(raw, dict) else None
+        return permissions.normalize_mode(mode) if mode else None
+
+    def _approval_flags(self) -> dict[str, bool]:
+        """The app-wide approval switches, also while a chat with its own mode has them on loan."""
+        state = self.agent.state
+        return dict(
+            self._lent_flags
+            or {
+                field: getattr(state, field, False)
+                for field in permissions.CHAT_MODES["restricted"]
+            }
+        )
+
+    def _shared_mode(self) -> str:
+        flags = self._approval_flags()
+        return next(
+            (name for name, stands_for in permissions.CHAT_MODES.items() if stands_for == flags),
+            permissions.DEFAULT_CHAT_MODE,
+        )
+
+    def chat_config(self, session: dict | None) -> dict:
         """A chat's own profile and approval mode, normalised.
 
         Stored on the session so it travels with the chat: reopening it on the phone, the web page
-        or the terminal all find the same setting, and it survives a restart.
+        or the terminal all find the same setting, and it survives a restart. A chat nobody gave a
+        mode follows the app-wide switch, and reports that.
         """
         data = session if isinstance(session, dict) else {}
         raw = data.get("chat_config")
@@ -1210,7 +1408,7 @@ class Gateway:
         from .engine import EFFORT_LEVELS
 
         return {
-            "mode": permissions.normalize_mode(raw.get("mode")),
+            "mode": self._own_mode(data) or self._shared_mode(),
             "profile": {
                 "name": str(profile.get("name") or "").strip(),
                 "system_prompt": str(profile.get("system_prompt") or "").strip(),
@@ -1233,9 +1431,8 @@ class Gateway:
         previous_panels = getattr(state, "panels_enabled", True)
         previous_temperature = getattr(engine, "temperature", None)
         previous_effort = getattr(state, "effort", None)
-        previous_flags = {
-            field: getattr(state, field, False) for field in permissions.CHAT_MODES["restricted"]
-        }
+        shared = state is self.agent.state
+        lends_flags = shared and self._own_mode(session) is not None
 
         # Panels are a property of the *client*, not the chat: only the web page draws them, and
         # the phone strips them out of the reply. A client that says it cannot render them gets a
@@ -1243,25 +1440,39 @@ class Gateway:
         # produces charts for nobody.
         if panels is not None:
             state.update(panels_enabled=panels)
+        # Asks a model that is used for the first time how much it can read, before the prompt
+        # is written for it.
+        engine.context_window()
         engine.system_suffix = self._composed_suffix(
             system_prompt=profile["system_prompt"] or None,
             panels=panels,
+            engine=engine,
         )
         if profile["temperature"] is not None:
             engine.temperature = profile["temperature"]
         if profile["effort"]:
             state.update(effort=profile["effort"])
-        state.update(**permissions.mode_flags(config["mode"]))
+        if lends_flags:
+            self._lent_flags = self._approval_flags()
+        # A chat without a mode of its own runs under the app-wide switches, which the shared
+        # state already holds. It used to be put in "restricted" here, so Auto-approve was on in
+        # Settings and every tool still asked.
+        if lends_flags or not shared:
+            state.update(**permissions.mode_flags(config["mode"]))
         # After the state changes, so the effort dial reaches the prompt it is injected into.
         engine.refresh_system_prompt()
         try:
             yield config
         finally:
-            if previous_temperature is not None:
+            # Only what this turn set goes back. Putting everything back undid a setting the
+            # person changed while the reply was running, though Settings had said "Saved".
+            if profile["temperature"] is not None and engine.temperature == profile["temperature"]:
                 engine.temperature = previous_temperature
-            if previous_effort is not None and profile["effort"]:
+            if profile["effort"] and state.effort == profile["effort"]:
                 state.update(effort=previous_effort)
-            state.update(**previous_flags)
+            if lends_flags:
+                flags, self._lent_flags = self._approval_flags(), None
+                state.update(**flags)
             if panels is not None:
                 state.update(panels_enabled=previous_panels)
 
@@ -1273,15 +1484,19 @@ class Gateway:
             return {"error": f"chat {chat_id} not found"}
 
         existing = self.chat_config(data)
-        merged = {
-            "mode": permissions.normalize_mode(existing["mode"] if mode is None else mode),
+        # None while the chat has no mode of its own: giving it a profile must not also pin it to
+        # whatever the app-wide switch says today.
+        own_mode = self._own_mode(data) if mode is None else permissions.normalize_mode(mode)
+        data["chat_config"] = {
+            "mode": own_mode,
             "profile": existing["profile"] if profile is None else profile,
         }
-        data["chat_config"] = merged
         normalised = self.chat_config(data)
-        data["chat_config"] = normalised
+        data["chat_config"] = {**normalised, "mode": own_mode}
         if target is None:
-            sessions.save(data)
+            sessions.save(data, touch=False)
+        else:
+            self._save_current()
         return {"ok": True, "chat_config": normalised}
 
     def _rebuild_suffix(self) -> None:
@@ -1309,12 +1524,17 @@ class Gateway:
 
     def _refresh_shared_prompts(self) -> None:
         """Refresh both engines after changing their shared AppState."""
-        self.engine.refresh_system_prompt()
+        self._rebuild_suffix()  # turning charts off takes their instructions out as well
         if self.agent.engine is not self.engine:
             self.agent.engine.refresh_system_prompt()
 
     def _apply_shared_runtime_setting(self, key: str, value) -> bool:
         """Apply one global setting to the web and terminal engines."""
+        if key == "yolo" and self._lent_flags is not None:
+            # A chat with a mode of its own is running. It keeps that mode, and this is what
+            # goes back when it is done.
+            self._lent_flags["yolo"] = value
+            return True
         applied = command_utils.apply_runtime_setting(self.agent.state, self.engine, key, value)
         if self.agent.engine is not self.engine:
             applied = (
@@ -1337,27 +1557,125 @@ class Gateway:
         return applied
 
     def _persist_command_config(self) -> str | None:
+        """Save the settings. Returns what to tell the person when that fails."""
         try:
             _config.save(self.config)
             return None
         except (OSError, TypeError, ValueError) as exc:
-            _log.warning("gateway command could not save config", exc_info=True)
-            reason = getattr(exc, "strerror", None) or exc
-            return f"This works now, but it couldn't be saved ({reason}), so it is gone once Cagentic is closed."
+            _log.warning("could not save the settings", exc_info=True)
+            reason = getattr(exc, "strerror", None) or str(exc)
+            return f"Not saved ({reason}). The change lasts until you close Cagentic."
 
     # -- chats --------------------------------------------------------------
 
-    def _save_current(self, *, allow_empty: bool = False) -> None:
-        msgs = [
+    @staticmethod
+    def _stored_messages(engine) -> list[dict]:
+        """An engine's conversation without the system prompt, which is built anew each time."""
+        return [
             m
-            for m in self.engine.messages
+            for m in engine.messages
             if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
         ]
-        if not msgs and not allow_empty:
-            return  # don't persist empty chats
-        self.session["model"] = self._model_spec
-        self.session["messages"] = msgs
-        sessions.save(self.session)
+
+    def _chat_mark(self) -> tuple[list[str], str]:
+        """What was said in the open chat, and everything else that is stored with it."""
+        messages = self._stored_messages(self.engine)
+        setup = [self.session.get(k) for k in ("title", "project_id", "project", "chat_config")]
+        rest = json.dumps([self._model_spec, *setup, messages], default=str)
+        return sessions.said(messages), rest
+
+    def _save_current(self, *, allow_empty: bool = False) -> None:
+        """Store the open chat if anything in it has changed.
+
+        Every switch and every refresh of the list comes through here. Writing it each time gave
+        an old chat today's date for being looked at, brought back one that had been deleted in
+        the terminal, and put this copy over what the terminal had added.
+
+        During a turn the engine is in the middle of that list of messages, so what somebody else
+        added to the chat has to wait until the turn is over.
+        """
+        with self._chat_lock:
+            messages = self._stored_messages(self.engine)
+            if not messages and not allow_empty:
+                return  # don't persist empty chats
+            mark = self._chat_mark()
+            if mark == self._saved_mark or (self._in_turn and sessions.newer(self.session)):
+                return
+            self.session["model"] = self._model_spec
+            self.session["messages"] = messages
+            sessions.save(self.session, touch=mark[0] != self._saved_mark[0])
+            if self.session["messages"] is not messages:
+                _load(self.engine, self.session["messages"])  # somebody else added to it
+            self._saved_mark = self._chat_mark()
+
+    def _save_actor(self, actor: dict, *, mid_turn: bool = False) -> None:
+        """_save_current for a chat that is answered without being the open one."""
+        session, engine = actor["session"], actor["engine"]
+        if mid_turn and sessions.newer(session):
+            return
+        session["model"] = actor["model_spec"]
+        session["messages"] = messages = self._stored_messages(engine)
+        sessions.save(session)
+        if session["messages"] is not messages:
+            _load(engine, session["messages"])
+
+    def _save_step(self) -> None:
+        """Store the open chat in the middle of a turn.
+
+        A turn can run for many minutes, and what the app is closed or killed in the middle of was
+        only stored at its end: the question and all the work so far were gone. A step begins with
+        every message complete and every tool call answered."""
+        try:
+            self._save_current()
+        except Exception:
+            _log.warning("failed to save chat during a turn", exc_info=True)
+
+    def _save_after_turn(self, save: Callable[[], None], emit) -> None:
+        """Store a chat at the end of a turn. A reply that can't be kept (a full disk) is on the
+        screen all the same, so the person has to hear that it will be gone when it is closed."""
+        try:
+            save()
+        except Exception:
+            _log.warning("failed to save chat after turn", exc_info=True)
+            try:
+                emit("warn", {"text": NOT_SAVED})
+            except _ClientGone:
+                pass
+
+    def _catch_up(self) -> None:
+        """Take in what the terminal or another window has done to the open chat since."""
+        with self._chat_lock:
+            try:
+                newer = sessions.newer(self.session)
+                if newer is None:
+                    return
+                if self._chat_mark() != self._saved_mark:
+                    self._save_current()  # joins the two
+                    return
+            except Exception:
+                # A turn starts with this, holding the lock that every later message needs.
+                _log.warning("could not read the open chat again", exc_info=True)
+                return
+            self.session = newer
+            _load(self.engine, newer["messages"])
+            try:
+                self._activate_session_project()
+            except WorkspaceError:
+                _log.warning("the open chat's folder is gone", exc_info=True)
+            self._saved_mark = self._chat_mark()
+
+    def _flush(self) -> None:
+        """Bring the store and the open chat together before something reads the store.
+
+        Not during a turn: that one saves its own steps, and may be halfway through one."""
+        if self._turn_lock.locked():
+            return
+        try:
+            self._catch_up()
+            self._save_current()
+        except Exception:
+            # The list has to come up all the same; the app doesn't open without it.
+            _log.warning("could not save the open chat", exc_info=True)
 
     def _detach_current_session(self) -> None:
         """Drop the loaded chat without persisting it.
@@ -1369,8 +1687,16 @@ class Gateway:
         `_save_current` skips a chat with no messages, so emptying the engine is what makes
         those flushes no-ops.
         """
+        self.engine.learner.drop(self.engine.messages)  # nor remember what it said
         self.engine.reset()
         self.session["messages"] = []
+
+    def _drop_learning(self) -> None:
+        """What was just deleted must not come back as something Cagentic "noticed"."""
+        engines = [self.engine, self.agent.engine]
+        engines += [actor["engine"] for actor in self._actors.values()]
+        for engine in engines:
+            engine.learner.drop(engine.messages)
 
     def _interrupt_turn(self, timeout: float = 15.0) -> bool:
         """Abort any in-flight turn and wait for it to finish saving into the
@@ -1423,12 +1749,9 @@ class Gateway:
         call = hang_up.turns.get(engine)
         if call is not None:
             call.hang_up()
-
-    def _was_stopped(self, emit) -> bool:
-        """Has the turn that talks through *emit* been stopped? For what it waits for besides a
-        model, whichever thread that is on."""
-        call = self._calls.get(id(emit))
-        return call is not None and call.ended
+        # One that waits for the person has to be woken to see that. It was done for approvals
+        # only: with a question open, opening another chat hung for 15 seconds and then refused.
+        self._drop_prompts(engine)
 
     @contextlib.contextmanager
     def _stoppable(self, engine, emit) -> Iterator[hang_up.Call]:
@@ -1440,7 +1763,7 @@ class Gateway:
         message" for as long, about an answer nobody would see. It also makes up for a Stop
         pressed so soon after Send that it got here first, because the page hangs up as well.
         """
-        call = hang_up.turns[engine] = self._calls[id(emit)] = hang_up.Call()
+        call = hang_up.turns[engine] = hang_up.Call()
         # A Stop left over from the last turn would end this one unseen.
         engine._abort_turn = False
         over = threading.Event()
@@ -1461,7 +1784,15 @@ class Gateway:
             over.set()
             watcher.join()  # or it could still stop the turn after this one
             hang_up.turns.pop(engine, None)
-            self._calls.pop(id(emit), None)
+
+    def _claim_turn(self, timeout: float = 20.0) -> bool:
+        """Take the turn lock for a new message, or say that a reply is running.
+
+        A reply that was stopped is waited for: a model still reading the prompt only notices
+        at its first word, and the message sent right after Stop was refused until then."""
+        if self._turn_lock.acquire(blocking=False):
+            return True
+        return self.engine._abort_turn and self._turn_lock.acquire(timeout=timeout)
 
     def is_busy(self) -> bool:
         """Is a turn in flight, on the main engine or any saved-session actor?
@@ -1561,7 +1892,7 @@ class Gateway:
             time.sleep(0.02)
 
     def list_chats(self) -> list[dict]:
-        self._save_current()
+        self._flush()
         out = []
         for s in sessions.list_all():
             out.append(
@@ -1579,7 +1910,9 @@ class Gateway:
     def render_messages(self, messages: list[dict]) -> list[dict]:
         """Turn stored messages into display items for the web UI."""
         out: list[dict] = []
-        visible_users = set(_visible_user_indices(messages))
+        visible_users = _visible_user_indices(messages)
+        summarised = summarised_turn(messages)
+        uploads = (getattr(self, "session", None) or {}).get("uploads") or {}
         for i, m in enumerate(messages):
             role = m.get("role")
             if role == "system":
@@ -1587,14 +1920,33 @@ class Gateway:
             content = (m.get("content") or "").strip()
             if role == "user":
                 if i in visible_users:
-                    out.append({"role": "user", "content": _display_user_content(m)})
-            elif role == "assistant":
-                tool_calls = m.get("tool_calls") or []
-                tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]
+                    text = _display_user_content(m)
+                    shown: dict[str, Any] = {"role": "user", "content": text}
+                    attachments = _attachments(text, uploads)
+                    if m.get("_id"):
+                        shown["id"] = m["_id"]
+                    if m.get("_replaced"):
+                        shown["replaced"] = True
+                    if attachments:
+                        shown["attachments"] = attachments
+                    if summarised is not None and visible_users.index(i) == summarised:
+                        # The page draws a line above it: what comes before reaches the model
+                        # as a summary. On the message, so clients that don't know it lose
+                        # nothing.
+                        shown["summary_above"] = True
+                    if "content" in (m.get("_sent") or {}):
+                        # Said when it was sent; the message is still only read in part.
+                        shown["note"] = SENT_IN_PART
+                    out.append(shown)
+            elif role == "assistant" and not m.get("_retracted"):
                 thinking, content = reasoning.split(content, m.get("thinking") or "")
-                plan, _without_plan = _extract_plan(content)
-                cleaned = _clean(content)
-                if cleaned or tools or thinking or plan:
+                plan, without_plan = _extract_plan(content)
+                tool_calls = _calls_of(m)
+                if not tool_calls:
+                    tool_calls, content = _written_call(messages, i + 1, without_plan)
+                tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]
+                cleaned = _clean(str(m.get("_shown", content)))
+                if cleaned or tools or thinking or plan or m.get("ending"):
                     msg = {
                         "role": "assistant",
                         "content": cleaned,
@@ -1608,11 +1960,18 @@ class Gateway:
                         msg["plan"] = plan
                     if m.get("stats"):
                         msg["stats"] = m["stats"]
+                    if m.get("ending"):
+                        # Why it ends there: stopped, failed or cut off (see `engine.STOPPED`).
+                        msg["ending"] = m["ending"]
                     if tool_calls:
                         # Rich per-call info (args summary + outcome) so
                         # clients can re-render tool chips after a reload.
                         msg["tool_details"] = _tool_details(tool_calls, messages, i + 1)
                     out.append(msg)
+            # What the page said beside the text (see _ReplyRecord). A tool's result has no
+            # item of its own, so what followed one goes with the message that called it.
+            if out and m.get("_notes"):
+                out[-1].setdefault("notes", []).extend(m["_notes"])
         return out
 
     def add_page_context(self, text: str) -> dict:
@@ -1656,17 +2015,15 @@ class Gateway:
         except Exception:
             _log.warning("chat search failed", exc_info=True)
             return {"query": query, "results": []}
-        needle = query.lower()
         results = []
         for data in found:
-            if not isinstance(data, dict) or not data.get("id"):
-                continue
+            around = sessions.snippets(data["messages"], query)
             results.append(
                 {
-                    "id": data.get("id"),
-                    "title": data.get("title") or "Untitled",
+                    "id": data["id"],
+                    "title": data["title"] if data["title"] != "untitled" else "New chat",
                     "project_id": data.get("project_id"),
-                    "snippet": _search_snippet(data.get("messages") or [], needle),
+                    "snippet": around[0][1] if around else "",
                 }
             )
         return {"query": query, "results": results}
@@ -1688,16 +2045,17 @@ class Gateway:
 
         safe = _safe_upload_name(name)
         if not safe:
-            return {"error": "invalid file name"}, 400
+            return {"error": "This file's name can't be used. Rename it and add it again."}, 400
         try:
             raw = base64.b64decode(data_b64 or "", validate=True)
         except (ValueError, TypeError):
             return {"error": "attachment was not valid base64"}, 400
         if not raw:
-            return {"error": "attachment was empty"}, 400
-        if len(raw) > MAX_UPLOAD_BYTES:
-            limit = MAX_UPLOAD_BYTES // (1024 * 1024)
-            return {"error": f"attachment is larger than {limit}MB"}, 413
+            return {"error": "This file is empty."}, 400
+        picture = Path(safe).suffix.lower() in _IMAGE_SUFFIXES
+        most = _MAX_IMAGE_BYTES if picture else MAX_UPLOAD_BYTES
+        if len(raw) > most:
+            return {"error": f"This file is larger than {most // (1024 * 1024)} MB."}, 413
 
         chat_id = str(self.session.get("id") or "chat")
         rel = f"{UPLOAD_DIR}/{_safe_upload_name(chat_id) or 'chat'}/{safe}"
@@ -1719,7 +2077,12 @@ class Gateway:
             target.write_bytes(raw)
         except OSError as exc:
             _log.warning("upload failed", exc_info=True)
-            return {"error": f"could not save attachment: {exc}"}, 500
+            return {"error": f"The file could not be saved: {exc.strerror or exc}."}, 500
+        problem, chars = ("", 0) if picture else documents.check(target)
+        if problem:
+            with contextlib.suppress(OSError):
+                target.unlink()
+            return {"error": problem}, 415
 
         try:
             # Compare against the RESOLVED workspace: _resolve_contained hands
@@ -1729,13 +2092,39 @@ class Gateway:
             mention = str(target.relative_to(workspace.resolve())).replace("\\", "/")
         except ValueError:  # pragma: no cover - _resolve_contained guarantees it
             mention = str(target)
+        kind = _upload_kind(target)
+        original = str(name).replace("\\", "/").rsplit("/", 1)[-1].strip()
+        self.session.setdefault("uploads", {})[mention] = {
+            "name": original,
+            "size": len(raw),
+            "kind": kind,
+        }
         return {
             "ok": True,
             "name": target.name,
             "path": mention,
             "size": len(raw),
-            "kind": _upload_kind(target),
+            "kind": kind,
+            "chars": chars,
+            # Said while there is still time to pick another model.
+            "unseen": picture and self.engine.sees_pictures(self.agent.model) is False,
         }, 200
+
+    def read_picture(self, path: str) -> tuple[bytes, str] | None:
+        """A picture someone sent, for the page to show in their message. Only what save_upload
+        wrote, and only pictures: this is not a way to read the workspace."""
+        from .tools import PathEscapeError, _resolve_contained
+
+        workspace = self.agent.state.workspace
+        kind = _PICTURE_TYPES.get(Path(path).suffix.lower())
+        try:
+            target = _resolve_contained(path, workspace)
+            uploads = _resolve_contained(UPLOAD_DIR, workspace)
+            if kind and target.is_relative_to(uploads):
+                return target.read_bytes(), kind
+        except (PathEscapeError, OSError, ValueError):
+            pass
+        return None
 
     def context_status(self) -> dict:
         """The context meter for the open chat, whether or not a reply is running."""
@@ -1745,6 +2134,7 @@ class Gateway:
         return {"id": self.session["id"], **self.engine.context_usage()}
 
     def current_chat(self) -> dict:
+        _name_user_messages(self.engine.messages)
         current = {
             "id": self.session["id"],
             "title": self.session.get("title") or "New chat",
@@ -1761,36 +2151,24 @@ class Gateway:
     def new_chat(self, project: dict | None = None) -> dict:
         locked = self._interrupt_turn()
         if not locked:
-            return {"error": "Cagentic is still working on the previous message."}
+            return {"error": STILL_WORKING}
         try:
             return self._new_chat_unlocked(project)
         finally:
             self._turn_lock.release()
 
-    def _own_background(self) -> None:
-        """What a chat has started in the background tells its result to that chat alone.
-
-        It goes in front of the next message. There was one background for all chats, so that
-        could be another chat's, and what a local model had found out was read by the company
-        whose model answers there (Dec 2026).
-        """
-        chat = str(self.session["id"])
-        self._backgrounds = {k: b for k, b in self._backgrounds.items() if not b.idle()}
-        mine = self._backgrounds.setdefault(chat, BackgroundExecutor(tasks=self.engine.task_graph))
-        mine.errand = lambda: self._errand(self.engine, lambda: bool(self._unanswered))
-        self.engine.background = self.engine.executor.background = mine
-
     def _new_chat_unlocked(self, project: dict | None = None) -> dict:
         self._save_current()
         if project is not None:
             project = self.validate_project(project)
-        self.session = sessions.make(self._model_spec, project=project)
-        self.engine.project_system_prompt = ""
-        self.engine.project_context = ""
-        self.engine.reset()
-        self.engine.session_id = self.session["id"]
-        self._own_background()
-        self._activate_session_project()
+        with self._chat_lock:
+            self.session = sessions.make(self._model_spec, project=project)
+            self.engine.project_system_prompt = ""
+            self.engine.project_context = ""
+            self.engine.reset()
+            self.engine.session_id = self.session["id"]
+            self._activate_session_project()
+            self._saved_mark = self._chat_mark()
         if project is not None:
             sessions.save(self.session)
         return self.current_chat()
@@ -1831,36 +2209,76 @@ class Gateway:
         workspace = self._default_workspace
         repository = None
         boundary = None
-        context_parts = []
-        pid = self.session.get("project_id")
-        if pid:
-            local_project = projects.load(pid)
-            if local_project and local_project.get("context"):
-                context_parts.append(local_project["context"])
         if project and project.get("kind") == "gatewayFolder":
             workspace = self.workspace_policy.validate(project.get("value"))
             boundary = workspace
-            context_parts.append(
-                f"Pinned gateway folder project: {workspace}. Use it as the working directory."
-            )
         elif project and project.get("kind") == "repository":
             repository = project.get("value")
-            context_parts.append(
-                f"Pinned GitHub repository project: {repository}. Use it as the default repository for GitHub operations."
-            )
         self.agent.state.update(
             workspace=workspace,
             default_repository=repository,
             workspace_boundary=boundary,
             worktree_stack=[],
         )
-        self.engine.project_context = "\n\n".join(context_parts)
-        self.engine.refresh_system_prompt()
+        self._apply_project_text(self.engine, self.session)
+
+    @staticmethod
+    def _apply_project_text(engine, session: dict) -> None:
+        """Give the engine that answers in this chat its project's instructions and background.
+
+        Every way in and out of a project goes through here. A chat answered from a phone had
+        neither, and a deleted project's instructions went on being sent until another chat was
+        opened."""
+        project = projects.load(session.get("project_id") or "") or {}
+        context = [project.get("context") or ""]
+        pinned = session.get("project") or {}
+        if pinned.get("kind") == "gatewayFolder":
+            context.append(
+                f"Pinned gateway folder project: {pinned.get('value')}. Use it as the working "
+                "directory."
+            )
+        elif pinned.get("kind") == "repository":
+            context.append(
+                f"Pinned GitHub repository project: {pinned.get('value')}. Use it as the default "
+                "repository for GitHub operations."
+            )
+        engine.project_system_prompt = project.get("system_prompt") or ""
+        engine.project_context = "\n\n".join(text for text in context if text)
+        engine.refresh_system_prompt()
+
+    def open_shown_chat(self, chat_id: str, empty: bool = False) -> str:
+        """Open the chat a window is showing, before that window does something in it.
+
+        Every window of the app works on one open chat: the desktop app, a browser tab, the side
+        panel in Chrome. What was typed in one went into whatever another had opened last, and
+        Regenerate there deleted messages from it. `empty` means the window shows a new chat,
+        which is in no file yet. Returns why it can't be opened, or "".
+        """
+        if not chat_id or chat_id == self.session.get("id"):
+            return ""
+        if not self._turn_lock.acquire(blocking=False):
+            return "Cagentic is still writing a reply in another window."
+        try:
+            if empty and sessions.load(chat_id) is None:
+                self._new_chat_unlocked()
+                if re.fullmatch(r"[0-9a-f]{12}", chat_id):  # the window goes on under its own id
+                    self.session["id"] = self.engine.session_id = chat_id
+                    for project in projects.list_all():
+                        if chat_id in project["chats"]:
+                            self.session["project_id"] = project["id"]
+                    self._apply_project_text(self.engine, self.session)
+                return ""
+            error = self._load_chat_unlocked(chat_id).get("error")
+            if error and sessions.load(chat_id) is None:
+                return "This chat was deleted in another window."
+            return error or ""
+        finally:
+            self._turn_lock.release()
 
     def load_chat(self, chat_id: str) -> dict:
         locked = self._interrupt_turn()
         if not locked:
-            return {"error": "Cagentic is still working on the previous message."}
+            return {"error": STILL_WORKING}
         try:
             return self._load_chat_unlocked(chat_id)
         finally:
@@ -1874,47 +2292,54 @@ class Gateway:
                 return {"error": _CHAT_BUSY}
         data = sessions.load(chat_id)
         if not data:
-            return {"error": _CHAT_GONE}
+            return {"error": "It has been deleted."}
         if data.get("project") is not None:
             try:
                 data["project"] = self.validate_project(data["project"])
             except WorkspaceError as exc:
-                return {"error": f"cannot load chat project: {exc}"}
+                folder = (data["project"] or {}).get("value")
+                return {
+                    "error": f"Its folder can't be used: {folder} ({exc}). Put the folder back, "
+                    "then open the chat again."
+                }
         chat_model = self._model_for_chat(data.get("model") or "")
         model_error = self._activate_model(chat_model) if chat_model else None
         if model_error:
-            return {"error": f"cannot load chat model: {model_error}"}
-        self.session = data
-        self.engine.load_messages(data.get("messages", []))
-        self.engine.session_id = self.session["id"]
-        self._own_background()
-        # Apply project config if chat belongs to a project
-        pid = data.get("project_id", "")
-        if pid:
-            proj = projects.load(pid)
-            if proj:
-                self.engine.project_system_prompt = proj.get("system_prompt", "")
-                self.engine.project_context = proj.get("context", "")
-            else:
-                self.engine.project_system_prompt = ""
-                self.engine.project_context = ""
-        else:
-            self.engine.project_system_prompt = ""
-            self.engine.project_context = ""
-        self._activate_session_project()
+            # Its provider has no key any more. The selected model stays, as for a chat whose model
+            # was deleted: refusing here locked every chat ever made with that provider.
+            _log.warning("chat %s opens with the selected model: %s", chat_id, model_error)
+        with self._chat_lock:
+            self.session = data
+            _load(self.engine, data.get("messages", []))
+            self.engine.session_id = self.session["id"]
+            self._activate_session_project()
+            self._saved_mark = self._chat_mark()
         return self.current_chat()
 
     def delete_chat(self, chat_id: str) -> dict:
         locked = self._interrupt_turn()
         if not locked:
-            return {"error": "Cagentic is still working on the previous message."}
+            return {"error": STILL_WORKING}
         try:
             with self._actors_lock:
                 actor = self._actors.get(chat_id)
                 if actor is not None and actor["lock"].locked():
                     return {"error": _CHAT_BUSY}
                 self._actors.pop(chat_id, None)
-            sessions.delete(chat_id)
+            # Asked while the chat is still there to say where it kept them.
+            folder = _safe_upload_name(chat_id)
+            attachments = [kept / folder for kept in self._upload_folders()] if folder else []
+            try:
+                sessions.delete(chat_id)
+            except OSError:
+                # Windows won't delete a file another program has open, a backup for instance.
+                _log.warning("could not delete chat %s", chat_id, exc_info=True)
+                return {
+                    "error": "The chat could not be deleted: another program is using its file. "
+                    "Try again in a moment."
+                }
+            for copies in attachments:
+                shutil.rmtree(copies, ignore_errors=True)
             # Remove from any project
             for proj in projects.list_all():
                 if chat_id in proj.get("chats", []):
@@ -1937,10 +2362,7 @@ class Gateway:
             self._turn_lock.release()
 
     @staticmethod
-    def _needs_autotitle(session: dict, messages: list[dict]) -> bool:
-        """Return True only before the first authored turn in an unnamed chat."""
-        if session.get("title") not in (None, "", "untitled", "New chat"):
-            return False
+    def _is_first_message(messages: list[dict]) -> bool:
         return not any(m.get("role") == "user" for m in messages)
 
     @staticmethod
@@ -1949,7 +2371,8 @@ class Gateway:
         convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
         prompt = (
             "Give this conversation a short title: 3-6 plain words, no "
-            "quotes, no trailing punctuation. Reply with the title only.\n\n" + convo
+            "quotes, no trailing punctuation. Reply with the title only, in "
+            "the same language as the conversation.\n\n" + convo
         )
         try:
             # A new chat is named before its first reply starts, so this call is time the user
@@ -1965,8 +2388,27 @@ class Gateway:
                 _log.warning("autotitle: model call failed, falling back", exc_info=True)
             return ""
 
-    def _title_before_reply(self, engine, session: dict, message: str, emit, call) -> bool:
-        """Name a new chat and put it in the sidebar before its first reply.
+    def _list_chat(self, session: dict, message: str, emit, save) -> str:
+        """Put a new chat in the sidebar, under its first words. Returns those, for a model to
+        find a better name, or "" when the person has given it one ("/new My title").
+
+        As soon as the message is in it. The model can take minutes to load, and leaving the chat
+        in that time, or closing the app, lost the message for good: it was in no list, in no file
+        and no longer in the box.
+        """
+        named = session.get("title") not in (None, "", "untitled", "New chat")
+        if not named:
+            session["title"] = sessions.derive_title([{"role": "user", "content": message}])
+        self._show_title(session, emit, save)
+        return "" if named else session["title"]
+
+    @staticmethod
+    def _show_title(session: dict, emit, save) -> None:
+        save()
+        emit("chat_titled", {k: session.get(k) for k in ("id", "title", "project_id")})
+
+    def _name_chat(self, engine, session: dict, words: str, message: str, emit, call, save) -> None:
+        """Have the model name a new chat, which has been called *words* so far.
 
         Mete's call (Dec 21): the title used to be written after the reply, and
         before the stream ended, so on a large local model a finished reply kept
@@ -1975,10 +2417,11 @@ class Gateway:
         TITLE_PATIENCE is hung up on, and its chats are named by their first words from then on.
         Not every client's request can be hung up on, so it runs on its own thread while
         this waits for Stop: New chat still answers at once.
-        Returns False when the turn was stopped while waiting.
         """
-        result: dict[str, str] = {}
         client, model, spec = engine.client, engine.model, self._spec_of(engine)
+        if spec in self._slow_to_name:
+            return
+        result: dict[str, str] = {}
         # An attachment by its name. Its whole path ended up in the sidebar.
         message = re.sub(rf'@"?{re.escape(UPLOAD_DIR)}/[^/\s]+/([^\s"]+)"?', r"\1", message)
         first = [{"role": "user", "content": message}]
@@ -1989,8 +2432,7 @@ class Gateway:
                 result["title"] = self._ask_title(client, model, first)
 
         worker = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
-        if spec not in self._slow_to_name:
-            worker.start()
+        worker.start()
         patience = time.monotonic() + TITLE_PATIENCE
         while worker.is_alive() and not call.ended:
             if time.monotonic() > patience:
@@ -1998,15 +2440,18 @@ class Gateway:
                 break
             worker.join(0.1)
         asking.hang_up()
-        if call.ended:
-            return False
-        title = result.get("title") or sessions.derive_title(first)
-        session["title"] = title
-        # Saved with the user's message so the sidebar lists it; the save after
-        # the turn replaces this copy with the whole conversation.
-        sessions.save({**session, "messages": list(session.get("messages") or []) or first})
-        emit("chat_titled", {"id": session.get("id"), "title": title})
-        return True
+        if not call.ended and result.get("title") and not self._named_by_hand(session, words):
+            session["title"] = result["title"]
+            self._show_title(session, emit, save)
+
+    @staticmethod
+    def _named_by_hand(session: dict, given: str) -> bool:
+        """Whether the person has named this chat since it was called *given*, here or elsewhere.
+        That name is never replaced by one a model thought of."""
+        elsewhere = sessions.newer(session)
+        if elsewhere is not None and elsewhere["title"] != given:
+            session["title"] = elsewhere["title"]
+        return session["title"] != given
 
     def rename_chat(self, chat_id: str, title: str) -> dict:
         title = (title or "").strip()
@@ -2017,7 +2462,7 @@ class Gateway:
             data = sessions.load(chat_id)
             if data:
                 data["title"] = title or "New chat"
-                sessions.save(data)
+                sessions.save(data, touch=False)
         return {"chats": self.list_chats()}
 
     # -- projects ------------------------------------------------------------
@@ -2031,6 +2476,7 @@ class Gateway:
 
     def delete_project(self, project_id: str) -> dict:
         projects.delete(project_id)
+        self._apply_project_text(self.engine, self.session)
         return {"projects": self.list_projects()}
 
     def rename_project(self, project_id: str, name: str) -> dict:
@@ -2052,17 +2498,14 @@ class Gateway:
         data = sessions.load(chat_id)
         if data:
             data["project_id"] = project_id
-            sessions.save(data)
+            sessions.save(data, touch=False)
         # If this is the current chat, apply project config
         if self.session.get("id") == chat_id:
             # The open chat lives in memory, and every list/switch flushes that
             # copy back to disk (`_save_current`) — so without this the write
             # above was overwritten at once and filing the open chat did nothing.
             self.session["project_id"] = project_id
-            if proj:
-                self.engine.project_system_prompt = proj.get("system_prompt", "")
-                self.engine.project_context = proj.get("context", "")
-            self.engine.refresh_system_prompt()
+            self._apply_project_text(self.engine, self.session)
         return {
             "project": proj,
             "projects": self.list_projects(),
@@ -2074,16 +2517,14 @@ class Gateway:
         data = sessions.load(chat_id)
         if data and data.get("project_id") == project_id:
             data["project_id"] = ""
-            sessions.save(data)
+            sessions.save(data, touch=False)
         # If this is the current chat, clear project config
         if self.session.get("id") == chat_id:
             # Same in-memory copy as in add_chat_to_project: clear it too, or
             # the next flush files the chat straight back.
             if self.session.get("project_id") == project_id:
                 self.session["project_id"] = ""
-            self.engine.project_system_prompt = ""
-            self.engine.project_context = ""
-            self.engine.refresh_system_prompt()
+            self._apply_project_text(self.engine, self.session)
         return {
             "project": proj,
             "projects": self.list_projects(),
@@ -2092,11 +2533,9 @@ class Gateway:
 
     def update_project_config(self, project_id: str, system_prompt: str, context: str) -> dict:
         proj = projects.update_config(project_id, system_prompt, context)
-        # If the current chat belongs to this project, refresh the system prompt
-        if self.session.get("project_id") == project_id:
-            self.engine.project_system_prompt = system_prompt
-            self.engine.project_context = context
-            self.engine.refresh_system_prompt()
+        if proj is None:
+            return {"error": "That project no longer exists."}
+        self._apply_project_text(self.engine, self.session)
         return {"project": proj, "projects": self.list_projects()}
 
     # -- personal OS --------------------------------------------------------
@@ -2208,8 +2647,11 @@ class Gateway:
             "tuning_defaults": tuning.defaults(),
             "user_name": self.agent.state.user_name or "",
             "stream": self.engine.stream,
-            "yolo": self.agent.state.yolo,
+            "yolo": self._approval_flags()["yolo"],
+            "approvals": permissions.standing_answers(self.engine.state),
             "gateway_port": gateway_port,
+            # Where it listens now: another one after a change, or when that port was taken.
+            "gateway_port_active": self.port,
             "gateway_auto_start": command_utils.boolean_value(gw_cfg.get("auto_start", True), True),
             "panels": self.panels_enabled,
             # The Windows AppContainer is opt-in (appcontainer.py says why); the
@@ -2239,6 +2681,7 @@ class Gateway:
             "lan_url": self.lan_url() if self.lan else "",
             "workspace": str(self.agent.state.workspace),
             "version": __import__("cagentic").__version__,
+            "file_problem": _config.file_problem(),
         }
 
     # The settings page shows the tool groups by what they let the assistant do,
@@ -2282,7 +2725,7 @@ class Gateway:
                     "label": label,
                     "hint": hint,
                     "tools": len(names),
-                    "enabled": name in active,
+                    "enabled": self.panels_enabled if name == "widgets" else name in active,
                 }
             )
         return groups
@@ -2707,8 +3150,6 @@ class Gateway:
         return {**status, "big": True, "models": rows, "total": sum(r["size"] for r in rows)}
 
     def unload_model(self, model: str, everything: bool = False) -> tuple[dict, int]:
-        from .ollama_client import OllamaError
-
         provider, name = _parse_model((model or "").strip())
         big = provider == "magnitude" and magnitude.valid_model(name)
         if not (everything or big) and (
@@ -2762,8 +3203,6 @@ class Gateway:
             time.sleep(0.1)
 
     def delete_local_model(self, model: str) -> tuple[dict, int]:
-        from .ollama_client import OllamaError
-
         model = (model or "").strip()
         big = local_models.is_big(model)
         if not (
@@ -3088,6 +3527,24 @@ class Gateway:
         """Abort the current streaming generation."""
         self._stop(self.engine)
 
+    def _ask_again(self, key: str) -> None:
+        """Take back an "always allow", or a saved rule (update_settings saves the config)."""
+        state = self.engine.state
+        if key in state.permissions:
+            state.update(permissions={k: v for k, v in state.permissions.items() if k != key})
+        saved = self.config.get("permissions")
+        if not isinstance(saved, dict):
+            return
+        rules = {
+            bucket: [rule for rule in entries if rule != key]
+            if isinstance(entries, list)
+            else entries
+            for bucket, entries in saved.items()
+        }
+        if rules != saved:
+            self.config["permissions"] = rules
+            state.update(permission_rules=json.loads(json.dumps(rules)))
+
     def update_settings(self, data: dict) -> dict:
         cfg = self.config
         errors: list[str] = []
@@ -3133,10 +3590,12 @@ class Gateway:
             if enabled is not None:
                 self._apply_shared_runtime_setting("ollama.stream", enabled)
                 _config.set_value(cfg, "ollama.stream", self.engine.stream)
+        if "ask_again" in data:
+            self._ask_again(str(data["ask_again"]))
         if "yolo" in data:
             enabled = incoming_bool("yolo")
             if enabled is not None:
-                self.agent.state.update(yolo=enabled)
+                self._apply_shared_runtime_setting("yolo", enabled)
                 cfg["yolo"] = enabled
         if "gateway_port" in data:
             try:
@@ -3144,10 +3603,11 @@ class Gateway:
                 if isinstance(raw_port, bool):
                     raise ValueError
                 port = int(raw_port)
-                if 1 <= port <= 65535:
-                    _config.set_value(cfg, "gateway.port", port)
+                if not 1 <= port <= 65535:
+                    raise ValueError
+                _config.set_value(cfg, "gateway.port", port)
             except (TypeError, ValueError):
-                _log.warning("ignoring invalid gateway_port %r", data.get("gateway_port"))
+                errors.append("The port must be a number from 1 to 65535.")
         if "gateway_auto_start" in data:
             enabled = incoming_bool("gateway_auto_start")
             if enabled is not None:
@@ -3162,10 +3622,9 @@ class Gateway:
         if "panels" in data:
             enabled = incoming_bool("panels")
             if enabled is not None:
-                _config.set_value(cfg, "gateway.panels", enabled)
-                # The instructions live in the system prompt, so the change only takes
-                # effect once that prompt is rebuilt.
-                self._rebuild_suffix()
+                error = self._update_tool_groups({"widgets": enabled})
+                if error:
+                    errors.append(error)
         if "proactive_enabled" in data:
             enabled = incoming_bool("proactive_enabled")
             if enabled is not None:
@@ -3239,9 +3698,11 @@ class Gateway:
                 errors.append(f"{field} must be text")
                 continue
             # Empty removes the saved key. The key is stored and never sent back.
-            key = (raw_key or "").strip() or None
-            if key and (len(key) > 512 or any(ch.isspace() for ch in key)):
-                errors.append("That doesn't look like an API key.")
+            key = _pasted_key(raw_key or "") or None
+            if key and (len(key) > 512 or not key.isascii() or any(ch.isspace() for ch in key)):
+                errors.append(
+                    "That doesn't look like an API key. Copy it again and paste only the key."
+                )
                 continue
             _config.set_value(cfg, f"providers.{provider}.api_key", key)
             providers_changed = True
@@ -3259,11 +3720,14 @@ class Gateway:
             # the time this request returns rather than a minute later.
             self._refresh_model_list()
             self._use_new_key()
-        save_error = self._persist_command_config()
-        if save_error:
-            errors.append(save_error)
+        # Said out loud: this used to go to the log only, so Settings answered "Saved" on a full
+        # disk or a read-only folder and the change was gone after a restart.
+        not_saved = self._persist_command_config()
+        if not_saved:
+            errors.append(not_saved)
         result = self.get_settings()
         if errors:
+            # Once each: the effort dial saves on its own as well.
             result["error"] = "; ".join(dict.fromkeys(errors))
         return result
 
@@ -3320,7 +3784,7 @@ class Gateway:
                     "id": m.id,
                     "text": m.text,
                     "kind": m.kind,
-                    "kind_label": _memory.KINDS.get(m.kind, m.kind),
+                    "kind_label": _memory.KIND_LABELS.get(m.kind, m.kind),
                     "folder": m.scope,
                     "source": m.source,
                     "updated_at": m.updated_at,
@@ -3346,6 +3810,9 @@ class Gateway:
         from . import memory as _memory
 
         if data.get("all") is True:
+            # First, or a pass that is waiting for the model writes some of them back.
+            with self._actors_lock:
+                self._drop_learning()
             count = _memory.forget_all()
             self._refresh_shared_prompts()
             return {"ok": True, "forgotten": count, **self.memory_overview()}
@@ -3415,6 +3882,8 @@ class Gateway:
                 groups.discard(name)
         state.update(tool_groups=groups)
         _config.set_value(self.config, "tool_groups", sorted(groups))
+        if "widgets" in changes:
+            _config.set_value(self.config, "gateway.panels", changes["widgets"])
         self._refresh_shared_prompts()
         return None
 
@@ -3440,23 +3909,31 @@ class Gateway:
         """Delete every saved chat and start a fresh one. There is no undo."""
         locked = self._interrupt_turn()
         if not locked:
-            return {"error": "Cagentic is still working on the previous message."}
+            return {"error": STILL_WORKING}
         try:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": "a chat is busy in another request"}
+                self._drop_learning()
                 self._actors.clear()
             # Detach the chat on screen first, or the save that precedes opening a
             # new one would write it straight back (the same trap delete_chat avoids).
             self._detach_current_session()
+            self._remove_attachments()
             removed = 0
             for entry in sessions.list_all():
                 chat_id = entry["id"]
-                if sessions.delete(chat_id):
-                    removed += 1
+                try:
+                    removed += sessions.delete(chat_id)
+                except OSError:
+                    # In use by another program (Windows). The rest can still go.
+                    _log.warning("could not delete chat %s", chat_id, exc_info=True)
+                    continue
                 for proj in projects.list_all():
                     if chat_id in proj.get("chats", []):
                         projects.remove_chat(proj["id"], chat_id)
+            _transcript.forget_all()
+            storage.compact()
             self._new_chat_unlocked()
             return {
                 "removed": removed,
@@ -3468,8 +3945,12 @@ class Gateway:
             self._turn_lock.release()
 
     def export_chats(self) -> dict:
-        """Every saved chat as one JSON document, for the settings page's export."""
-        self._save_current()
+        """Every saved chat as one JSON document, for the settings page's export.
+
+        As the page shows them. The export held what the model was sent instead: the whole text
+        of every attached file inside the person's messages, and the app's own notes to it.
+        """
+        self._flush()
         chats = []
         for entry in sessions.list_all():
             session = sessions.load(entry["id"])
@@ -3484,9 +3965,9 @@ class Gateway:
                     "updated_at": session.get("updated_at"),
                     "project": session.get("project"),
                     "messages": [
-                        {"role": m["role"], "content": text}
-                        for m in session.get("messages") or []
-                        if (text := _exported(m))
+                        {"role": m["role"], "content": m["content"]}
+                        for m in self.render_messages(session["messages"])
+                        if m["content"]
                     ],
                 }
             )
@@ -3506,21 +3987,34 @@ class Gateway:
 
         "Export chats" covered conversations only; memories, goals, calendar,
         inbox, tasks and notes had no way out but copying the database (audit
-        gap 7). Every secret-named field is dropped, so the file carries no
-        passwords or keys, and settings come with their secrets masked.
+        gap 7). Every secret-named field is dropped, in the settings too, so the
+        file carries no passwords or keys.
         """
+        from . import integrations as _integrations
         from . import notes as _notes
         from . import storage as _storage
 
-        self._save_current()
+        self._flush()
 
-        def scrub(value):
+        def scrub(value, key=""):
             if isinstance(value, dict):
-                return {k: scrub(v) for k, v in value.items() if not _config.is_secret_key(str(k))}
+                if key in ("env", "headers"):
+                    # An MCP server's keys go by any name here, so none of the values go along.
+                    return dict.fromkeys(value, "(left out)")
+                return {
+                    k: scrub(v, str(k))
+                    for k, v in value.items()
+                    if not _config.is_secret_key(str(k))
+                }
             if isinstance(value, list):
                 return [scrub(v) for v in value]
             return value
 
+        store = scrub(_storage.export_all(exclude=self._EXPORT_SKIP))
+        for calendar in store.get(_integrations._NS, []):
+            # A calendar's private address is its password: whoever has it can read everything.
+            if isinstance(calendar, dict) and calendar.get("url"):
+                calendar["url"] = urlparse(str(calendar["url"])).hostname or ""
         notes_out: dict[str, str] = {}
         try:
             for path in sorted(_notes.notes_dir(create=False).glob("*.md")):
@@ -3535,10 +4029,31 @@ class Gateway:
             "kind": "everything",
             "version": __import__("cagentic").__version__,
             "exported_at": int(time.time()),
-            "store": scrub(_storage.export_all(exclude=self._EXPORT_SKIP)),
+            "store": store,
             "notes": notes_out,
-            "settings": _config.redact_secrets(self.config),
+            "settings": scrub(self.config),
         }
+
+    def _upload_folders(self) -> list[Path]:
+        """Where chats kept their attachments: in the workspace and in each project's folder."""
+        folders = {self._default_workspace, self.agent.state.workspace}
+        for entry in sessions.list_all():
+            project = entry.get("project") or {}
+            if project.get("kind") == "gatewayFolder":
+                with contextlib.suppress(WorkspaceError):
+                    folders.add(self.workspace_policy.validate(project.get("value")))
+        return [folder / UPLOAD_DIR for folder in sorted(folders)]
+
+    def _remove_attachments(self) -> bool:
+        """Delete the files attached to every chat, while the chats still say where they are.
+
+        They are copies kept beside the workspace's own files, so without this "Delete all
+        chats" left each one behind where nobody would think to look. False if some stayed.
+        """
+        folders = self._upload_folders()
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
+        return not any(folder.exists() for folder in folders)
 
     # Folders and files under the config folder that hold the person's data.
     # Settings (config.json), the browser bridge key and the desktop app's own
@@ -3556,27 +4071,30 @@ class Gateway:
     _ERASE_FILES = ("reminders.json", "history")
 
     def erase_all_data(self) -> dict:
-        """Delete every chat, memory, note, skill, task, goal, event, inbox item,
-        routine, paired device and backup on this computer (audit gap 8).
+        """Delete every chat with its attachments, memory, note, skill, task, goal, event,
+        inbox item, routine, paired device and backup on this computer (audit gap 8).
 
         "Delete all chats" removed chats only, and the uninstaller leaves the
         folder behind, so there was no one place to start over from.
         """
-        import shutil
-
         from . import storage as _storage
 
         locked = self._interrupt_turn()
         if not locked:
-            return {"error": "Cagentic is still working on the previous message."}
+            return {"error": STILL_WORKING}
         try:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": "a chat is busy in another request"}
+                self._drop_learning()
                 self._actors.clear()
             self._detach_current_session()
+            with self._context_lock:
+                self._pending_context.clear()
             root = _config.config_dir()
             failed: list[str] = []
+            if not self._remove_attachments():
+                failed.append("attachments")
             # Files first: the JSON mirrors would otherwise be migrated straight
             # back into the database the next time something lists them.
             for name in self._ERASE_DIRS:
@@ -3707,19 +4225,10 @@ class Gateway:
 
     @staticmethod
     def _fit_to_model(engine, *, ask: bool = True) -> None:
-        """Have *engine* offer its tools in the way its model can take them.
-
-        Named in the instructions instead of defined beside them when the model doesn't know
-        tools: it refuses the whole message over them. And when the definitions leave no room for
-        the chat: they are 4,400 tokens of what may be 8,000, where the names are a hundred.
-        """
+        """Have *engine* offer its tools in the way its model can take them: named in the
+        instructions instead of defined beside them when the model doesn't know tools, because it
+        refuses the whole message over those."""
         native = takes_tools(Gateway._spec_of(engine), engine.config or {}, ask=ask)
-        if native:
-            window = engine.context_window()
-            fixed = approx_schema_tokens(engine._tool_schemas()) + approx_tokens(
-                [m for m in engine.messages if m.get("role") == "system"]
-            )
-            native = window - fixed >= max(2048, window // 4)
         if native != engine.state.tools_enabled:
             engine.state.update(tools_enabled=native)
             engine.refresh_system_prompt()
@@ -3727,11 +4236,13 @@ class Gateway:
     def _begin_reply(self, emit: Any) -> None:
         with self._model_lock:
             self._active_emit = emit
+            self._in_turn = True
             self._use_chosen_model()
         self._thread_context.emit = emit
 
     def _end_reply(self) -> None:
         with self._model_lock:
+            self._in_turn = False
             self._active_emit = None
             self._thread_context.emit = None
             self._use_chosen_model()  # another one may have been chosen meanwhile
@@ -3775,7 +4286,7 @@ class Gateway:
             # Collama-compat keys, kept for existing API clients.
             "workspace": str(self.agent.state.workspace),
             "effort": getattr(self.agent.state, "effort", "medium"),
-            "yolo": self.agent.state.yolo,
+            "yolo": settings["yolo"],
             "models": settings.get("models") or [],
         }
 
@@ -3797,7 +4308,7 @@ class Gateway:
     def begin_collama_turn(self, project) -> None:
         """Preflight a Collama turn while retaining the turn lock for streaming."""
         if not self._turn_lock.acquire(blocking=False):
-            raise WorkspaceError("Cagentic is still working on the previous message.", 409)
+            raise WorkspaceError(STILL_WORKING, 409)
         try:
             if project is None and self.session.get("project") is None:
                 raise WorkspaceError("a project is required for Collama requests")
@@ -3865,14 +4376,18 @@ class Gateway:
             target_model = str(target.get("model") or self._model_spec)
             context_window = command_utils.context_window(self.config, model_spec=target_model)
             max_tokens = max(1, int(context_window * threshold_value))
-            before = count_messages(working, target_model)
-            report = auto_compact(
+            before = count_messages(normalize_messages_for_api(working), target_model)
+            report = manage_context(
                 working,
                 max_tokens=max_tokens,
                 keep_recent=6,
                 summarize_with_model=lambda older: self._summarize_compaction(older, target_model),
             )
-            after = count_messages(working, target_model) if report.triggered else before
+            after = (
+                count_messages(normalize_messages_for_api(working), target_model)
+                if report.triggered
+                else before
+            )
 
             if report.triggered:
                 persisted = [
@@ -3914,7 +4429,10 @@ class Gateway:
         )
         if not local_models.in_memory(client, model_name):
             return None  # it isn't worth pushing out the model in use; the plain summary will do
-        transcript = json.dumps(normalize_messages_for_api(older), ensure_ascii=False, default=str)
+        # Within the model's own window: sent whole, a chat too long to continue was also too
+        # long to sum up.
+        window = command_utils.context_window(self.config, model_spec=model_spec)
+        transcript = digest(older, max(500, window // 2))
         prompt = (
             "Create a compact but complete hidden context summary of the conversation below. "
             "Preserve requirements, decisions and rationale, changed files, exact identifiers, "
@@ -4064,38 +4582,87 @@ class Gateway:
 
     # -- a chat turn --------------------------------------------------------
 
-    def edit_and_resend(self, index: int, message: str, emit) -> None:
-        """Truncate history after the *index*-th user message, replace its text
-        with *message*, and re-run the turn from that point."""
+    def edit_and_resend(
+        self, index: int, message: str, emit, message_id: str = "", prelocked: bool = False
+    ) -> None:
+        """Truncate history after the user message named by *message_id* (or, for a client
+        without ids, the *index*-th one), replace its text with *message*, and re-run the turn
+        from that point."""
         # Like delete_message and the other history-mutators, interrupt any
         # in-flight turn first so it can't keep appending into the history we
         # are about to rewrite.
-        if not self._interrupt_turn():
-            emit("error", {"text": "Cagentic is still working on the previous message."})
+        if not prelocked and not self._interrupt_turn():
+            emit("error", {"text": STILL_WORKING, "refused": True})
             return
-        # Find user messages in the engine's message list
-        user_indices = _visible_user_indices(self.engine.messages)
-        if index < 0 or index >= len(user_indices):
+        self._catch_up()
+        target = _find_user_message(self.engine.messages, index, message_id)
+        if target is None:
             self._turn_lock.release()
-            emit("error", {"text": f"invalid message index {index}"})
+            emit("error", {"text": NOT_IN_CHAT, "refused": True})
             return
-        target = user_indices[index]
+        # The web page it was sent with belongs to the question, not to one answer.
+        page = str(self.engine.messages[target].get("_page_context") or "")
         # Truncate to before the target user message so submit_message adds it fresh
-        self.engine.messages = self.engine.messages[:target]
-        self._run_on_main(message, message, emit)
+        before = self.engine.messages
+        self.engine.messages = before[:target]
+        self._run_on_main(message, emit, page=page, replaces=(before, target))
 
-    def delete_message(self, index: int) -> dict:
-        """Delete the *index*-th user message and everything after it."""
+    def _settle_edit(self, before: list[dict], target: int) -> None:
+        """What becomes of the messages that an edit or a regenerate took out of the chat.
+
+        With a new answer there, they stay with the message that took their place, one click away
+        (swap_version) until the next message is sent. Stopped or failed before a word was
+        written, the edit is undone: a good reply was gone, with nothing in its place.
+        """
+        messages, removed = self.engine.messages, before[target:]
+        known = {m.get("_id") for m in before}
+        at = next(
+            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
+        )
+        answer = messages[at + 1 :] if at is not None else []
+        if at is not None and any(
+            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
+        ):
+            messages[at]["_replaced"] = [
+                {k: v for k, v in m.items() if k != "_replaced"} for m in removed
+            ]
+        else:
+            self.engine.messages = messages[:at] + removed
+
+    def swap_version(self, message_id: str) -> dict:
+        """Show what the last Edit or Regenerate replaced, and keep what replaced it instead."""
+        if not self._interrupt_turn():
+            return {"error": STILL_WORKING}
+        try:
+            messages = self.engine.messages
+            target = _find_user_message(messages, -1, message_id) if message_id else None
+            other = messages[target].get("_replaced") if target is not None else None
+            if target is None or not other:
+                return {"error": "The other version is no longer in the saved chat."}
+            shown = [dict(m) for m in messages[target:]]
+            shown[0].pop("_replaced", None)
+            self.engine.messages = [
+                *messages[:target],
+                {**other[0], "_replaced": shown},
+                *other[1:],
+            ]
+            self._save_current()
+            return self.current_chat()
+        finally:
+            self._turn_lock.release()
+
+    def delete_message(self, index: int, message_id: str = "") -> dict:
+        """Delete a user message (see _find_user_message) and everything after it."""
         locked = self._interrupt_turn()
         if not locked:
-            return {"error": "Cagentic is still working on the previous message."}
+            return {"error": STILL_WORKING}
         try:
-            user_indices = _visible_user_indices(self.engine.messages)
-            if index < 0 or index >= len(user_indices):
-                return {"error": f"invalid message index {index}"}
-            target = user_indices[index]
+            self._catch_up()
+            target = _find_user_message(self.engine.messages, index, message_id)
+            if target is None:
+                return {"error": "This message is no longer in the saved chat."}
             # Truncate everything from this user message onward
-            self.engine.messages = self.engine.messages[:target]
+            self.engine.messages = chat_before(self.engine.messages, target)
             self._save_current()
             return self.current_chat()
         finally:
@@ -4105,21 +4672,39 @@ class Gateway:
         self, message: str, emit, prelocked: bool = False, panels: bool | None = None
     ) -> None:
         if not prelocked and not self._turn_lock.acquire(blocking=False):
-            emit("error", {"text": "Cagentic is still working on the previous message."})
+            emit("error", {"text": STILL_WORKING, "refused": True})
             return
-        self._run_on_main(self._consume_pending_context(message), message, emit, panels)
+        self._catch_up()
+        page = self._consume_pending_context(message).removesuffix(message).strip()
+        self._run_on_main(message, emit, panels, page)
 
-    def _run_on_main(self, message: str, shown: str, emit, panels: bool | None = None) -> None:
+    def _run_on_main(
+        self,
+        message: str,
+        emit,
+        panels: bool | None = None,
+        page: str = "",
+        replaces: tuple[list[dict], int] | None = None,
+    ) -> None:
         """A turn of the chat that is open, for a caller that holds the turn lock; it is released
-        here."""
+        here.
+
+        *replaces* is the chat before an edit, and where in it the edited message was.
+        """
         try:
             self._begin_reply(emit)
-            self._answer(self.engine, self.session, message, shown, emit, panels)
+            # An edit is stored when it is done: until then the chat as it was is the one to keep.
+            save = (lambda: None) if replaces else self._save_step
+            self._answer(self.engine, self.session, message, emit, save, panels, page)
         finally:
             try:
                 self._end_reply()
-                self._save_current()
+                if replaces:
+                    self._settle_edit(*replaces)
+                self._save_after_turn(self._save_current, emit)
             except Exception:
+                # The lock is given back whatever happens: without that, every message was refused
+                # as "still working on the previous message" until the app was started again.
                 _log.warning("failed to finish a turn", exc_info=True)
             self._turn_lock.release()
             self.model_memory.reply_over()
@@ -4136,8 +4721,9 @@ class Gateway:
             return row, True
         return row, None if self.model_memory.still_asking() else False
 
-    def _bring_in_model(self, engine, emit, call: hang_up.Call) -> None:
-        """Have this turn's local model in memory before anything is asked of it.
+    def _bring_in_model(self, engine, emit, call: hang_up.Call) -> int:
+        """Have this turn's local model in memory before anything is asked of it. Returns the
+        milliseconds that loading it took.
 
         Asked while it isn't, its engine loads it first and says nothing until that is done:
         minutes for a model bigger than the graphics card. Until Dec 2026 the page said "Thinking"
@@ -4147,6 +4733,7 @@ class Gateway:
         `model` events. Raises _NoReply when no answer will come.
         """
         spec = waiting = began = ""
+        since = 0.0
         told: dict[str, Any] = {}
 
         def tell(state: str, waits_for: str = "", size: int = 0) -> None:
@@ -4159,6 +4746,7 @@ class Gateway:
                 told = now
                 emit("model", dict(now))
 
+        self._waiting = engine is self.engine
         try:
             while not call.ended:
                 if engine is self.engine:
@@ -4184,7 +4772,7 @@ class Gateway:
                 if known is False and not row:
                     break  # a server that doesn't say what is loaded: just ask the model
                 if waiting and state == "error":
-                    raise _NoReply(row["error"])
+                    raise _NoReply(row["error"], row["code"])
                 if waiting and known and not row:
                     name = model_display_name(spec)[0]
                     raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
@@ -4194,20 +4782,24 @@ class Gateway:
                 elif not waiting and (known or row):
                     waiting = began = spec
                     self._memory_of(spec).load(_parse_model(spec)[1])
+                    since = since or time.monotonic()
                     continue
+                since = since or time.monotonic()
                 call.wait(1.0 if local_models.is_big(spec) else 0.25)
         except _ClientGone:
             call.hang_up()  # nobody is left to read an answer
             raise
         finally:
+            self._waiting = False
             if call.ended and began:
                 self._stop_loading(began)
         if call.ended:
-            return
+            return 0
         if began and not local_models.is_big(spec):
             engine.client.use_briefly(engine.model)  # also when a Stop comes before the reply
         if told:
             tell("ready")
+        return int((time.monotonic() - since) * 1000) if since else 0
 
     @staticmethod
     def _runs_here(engine) -> bool:
@@ -4229,98 +4821,77 @@ class Gateway:
             _log.warning("could not stop loading %s", spec, exc_info=True)
 
     def _answer(
-        self, engine, session: dict, message: str, shown: str, emit, panels: bool | None = None
+        self,
+        engine,
+        session: dict,
+        message: str,
+        emit,
+        save: Callable[[], None],
+        panels: bool | None = None,
+        page: str = "",
     ) -> None:
         """One message and its reply, the same whichever way it was sent.
 
-        *shown* is what the person typed; *message* can carry more, for the model. However this
-        ends, the message and what was written of the reply stay in the chat.
+        *page* is the text of the web pages added to the message. However this ends, the engine
+        leaves the message and what was written of the reply in the chat. *save* stores the chat
+        as it stands: when the message is in it, and before each step of the reply.
         """
-        taken = completed = False
-        partial = _PartialReply()
+        # Going on from this version is the choice between the two (see _settle_edit).
+        for earlier in engine.messages:
+            earlier.pop("_replaced", None)
+        record = _ReplyRecord(engine)
+        is_first = self._is_first_message(engine.messages)
         self._unanswered.add(id(engine))
         with self._stoppable(engine, emit) as call:
+
+            def get_ready() -> int:
+                """The message is in the chat. What there is to do before its model is asked."""
+                loading = 0
+                try:
+                    words = self._list_chat(session, message, emit, save) if is_first else ""
+                    loading = self._bring_in_model(engine, emit, call)
+                    if not call.ended:
+                        self._fit_to_model(engine)
+                    if words and not call.ended:
+                        self._name_chat(engine, session, words, message, emit, call, save)
+                except _ClientGone:
+                    call.hang_up()  # nobody is left to read an answer
+                return loading
+
+            engine.get_ready = get_ready
             try:
                 if engine is self.engine:
                     # Refresh the user's live goals/calendar context before every turn.
                     self._rebuild_suffix()
-                nameless = self._needs_autotitle(session, engine.messages)
-                self._waiting = engine is self.engine
-                try:
-                    self._bring_in_model(engine, emit, call)
-                finally:
-                    self._waiting = False
-                if call.ended:
-                    return
-                own_session = getattr(engine.client, "_session", None)
-                if own_session is not None:  # a cloud model's: its requests end with a Stop, too
-                    hang_up.listen(own_session)
                 # Inside the turn lock, so the chat's own profile and approval mode apply to this
                 # turn and are put back before anything else uses the shared engine.
                 with self._chat_settings_applied(session, engine, engine.state, panels=panels):
-                    self._fit_to_model(engine)
-                    if nameless and not self._title_before_reply(
-                        engine, session, shown, emit, call
+                    for ev in engine.submit_message(
+                        message, display_prompt=message, page_context=page
                     ):
-                        return
-                    blind = "vision" not in (
-                        abilities(self._spec_of(engine), self.config) or ["vision"]
-                    )
-                    before = engine.messages[-1:]
-                    for ev in engine.submit_message(message, display_prompt=shown):
-                        # The first event comes just before the message is in the chat.
-                        taken = taken or ev.kind != "user"
                         if ev.kind in _FIRST_WORDS:
                             self._unanswered.discard(id(engine))
-                        if blind and engine.messages[-1:] != before:
-                            blind = False
-                            if engine.messages[-1].get("images"):
-                                name = model_display_name(self._spec_of(engine))[0]
-                                emit("warn", {"text": CANNOT_SEE.format(name=name)})
-                        if call.ended:
-                            # The engine clears its flag as it starts, which loses a Stop from
-                            # right before. And whatever it complains about now is only the
-                            # request we hung up on.
-                            engine._abort_turn = True
-                            if ev.kind in ("warn", "error", "assistant"):
-                                continue
-                        if ev.kind == "done":
-                            completed = True
-                        partial.note(ev)
+                        record.note(ev.kind, ev.data)
+                        # With "user" the message has joined the chat, unless a hook refused it.
+                        asked = ev.kind == "user" and "id" in ev.data
+                        if ev.kind == "context" or (asked and not is_first):
+                            save()
                         emit(ev.kind, ev.data)
-                    taken = True
             except _ClientGone:
                 raise
-            except _NoReply as e:
-                emit("error", {"text": str(e)})
             except Exception as e:
                 # The emit callback may discard this (a headless caller, a dead SSE
                 # client, a test stub), so log the traceback too. Flattening every
                 # failure into an "error" event once hid a broken submit_message call
                 # signature behind a test that failed on a missing chat title instead.
                 _log.warning("gateway turn failed", exc_info=True)
-                emit("error", {"text": f"{type(e).__name__}: {e}"})
+                emit("error", {"text": f"{type(e).__name__}: {e}", "code": "other"})
             finally:
-                if not taken:
-                    self._keep_question(engine, message, shown)
-                if not completed:
-                    partial.keep(engine.messages)
+                engine.get_ready = None
+                record.close()
                 self._unanswered.discard(id(engine))
                 if call.ended:  # Stop is for everything the model does
                     self._stop_learning()
-
-    @staticmethod
-    def _keep_question(engine, message: str, shown: str) -> None:
-        """Put the message in the chat when the turn ended before the engine did.
-
-        A Stop while the model is loading comes that early. What was typed is there after a reload
-        then, and can be edited and sent again like any other.
-        """
-        asked = process_user_input(message, engine.state.workspace, engine.state.home)
-        asked.pop("_attachment_count", None)
-        if str(asked.get("content") or "") != shown:
-            asked["_display_content"] = shown
-        engine.messages.append(asked)
 
     def _session_actor(self, session_id: str) -> dict | None:
         """Build an isolated engine/runtime for a saved-session API actor."""
@@ -4343,7 +4914,6 @@ class Gateway:
             except RuntimeError:
                 return None
             shared = self.agent.state
-            shared_groups = set(shared.tool_groups) if shared.tool_groups else set()
             state = AppState(
                 workspace=self._default_workspace,
                 home=shared.home,
@@ -4353,20 +4923,17 @@ class Gateway:
                 insecure_ssl=shared.insecure_ssl,
                 tools_enabled=shared.tools_enabled,
                 effort=shared.effort,
-                tool_groups=shared_groups or None,
+                tool_groups=None if shared.tool_groups is None else set(shared.tool_groups),
                 mcp=shared.mcp,
                 browser=shared.browser,
                 active_model_spec=model_spec,
             )
             project = data.get("project")
-            context = ""
             if project and project.get("kind") == "gatewayFolder":
                 folder = self.workspace_policy.validate(project.get("value"))
                 state.update(workspace=folder, workspace_boundary=folder)
-                context = f"Pinned gateway folder project: {folder}."
             elif project and project.get("kind") == "repository":
                 state.update(default_repository=project.get("value"))
-                context = f"Pinned GitHub repository project: {project.get('value')}."
             engine = QueryEngine(
                 client=client,
                 state=state,
@@ -4379,9 +4946,8 @@ class Gateway:
             engine.executor.widget_action = self.engine.executor.widget_action
             engine.executor.ask_user = self.ask_user
             engine.background.errand = lambda: self._errand(engine, lambda: bool(self._unanswered))
-            engine.system_suffix = self._composed_suffix()
-            engine.project_context = context
-            engine.load_messages(data.get("messages", []))
+            engine.system_suffix = self._composed_suffix(engine=engine)
+            _load(engine, data.get("messages", []))
             engine.session_id = session_id
             actor = {
                 "lock": threading.Lock(),
@@ -4409,30 +4975,44 @@ class Gateway:
     def run_session_turn(
         self, session_id: str, message: str, emit, panels: bool | None = None
     ) -> None:
-        actor = self._session_actor(session_id)
+        try:
+            actor = self._session_actor(session_id)
+        except WorkspaceError as exc:
+            emit("error", {"text": f"This chat's folder can't be used: {exc}.", "refused": True})
+            return
         if actor is None:
             missing = sessions.load(session_id) is None
-            emit("error", {"text": _CHAT_GONE if missing else NO_MODEL})
+            emit("error", {"text": _CHAT_GONE if missing else NO_MODEL, "refused": True})
             return
         if not actor["lock"].acquire(blocking=False):
-            emit("error", {"text": _CHAT_BUSY})
+            emit("error", {"text": _CHAT_BUSY, "refused": True})
             return
         engine = actor["engine"]
+        newer = sessions.newer(actor["session"])
+        if newer is not None:
+            # Said in the window or the terminal since this copy was made. Going on without it
+            # answered from an old conversation and then saved that one over the new messages.
+            actor["session"] = newer
+            _load(engine, newer["messages"])
         data = actor["session"]
         self._thread_context.emit = emit
+        self._thread_context.engine = engine
+
+        def save_step() -> None:
+            try:
+                self._save_actor(actor, mid_turn=True)
+            except Exception:
+                _log.warning("failed to save chat during a turn", exc_info=True)
+
         try:
+            self._apply_project_text(engine, data)  # it may have been filed or changed since
             # A saved-session actor has its own engine and state, so its chat's profile and mode
             # apply here without touching the primary engine at all.
-            self._answer(engine, data, message, message, emit, panels)
+            self._answer(engine, data, message, emit, save_step, panels)
         finally:
             self._thread_context.emit = None
-            data["model"] = actor["model_spec"]
-            data["messages"] = [
-                item
-                for item in engine.messages
-                if item.get("role") != "system" or SUMMARY_MARKER in str(item.get("content") or "")
-            ]
-            sessions.save(data)
+            self._thread_context.engine = None
+            self._save_after_turn(lambda: self._save_actor(actor), emit)
             actor["lock"].release()
             self.model_memory.reply_over()
 
@@ -4485,7 +5065,7 @@ class Gateway:
             if not self._interrupt_turn():
                 return {
                     "ok": False,
-                    "text": "Cagentic is still working on the previous message.",
+                    "text": STILL_WORKING,
                 }
             try:
                 self.engine.reset()
@@ -4629,58 +5209,36 @@ class Gateway:
             if not arg1:
                 lines = ["tool groups (✓ = sent to the model):"]
                 for g, names in sorted(TOOL_GROUPS.items()):
-                    mark = "✓" if g in active else "✗"
-                    lines.append(f"  {mark} {g} ({len(names)} tools)")
+                    on = self.panels_enabled if g == "widgets" else g in active
+                    lines.append(f"  {'✓' if on else '✗'} {g} ({len(names)} tools)")
                 return {"ok": True, "text": "\n".join(lines)}
             action = arg1.lower()
             group = arg2.lower()
-            if action == "enable" and group:
-                if group not in TOOL_GROUPS:
+            if action in ("enable", "disable") and group:
+                if self._update_tool_groups({group: action == "enable"}):
                     return {"ok": False, "text": f"unknown tool group '{arg2}'"}
-                groups = set(active)
-                groups.add(group)
-                agent.state.update(tool_groups=groups)
-                _cfg.set_value(cfg, "tool_groups", sorted(groups))
                 save_error = self._persist_command_config()
                 if save_error:
                     return {"ok": False, "text": save_error}
-                self._refresh_shared_prompts()
-                return {
-                    "ok": True,
-                    "text": f"enabled '{group}' — {len(groups)} group(s) active",
-                }
-            if action == "disable" and group:
-                if group not in TOOL_GROUPS:
-                    return {"ok": False, "text": f"unknown tool group '{arg2}'"}
-                groups = set(active)
-                groups.discard(group)
-                agent.state.update(tool_groups=groups)
-                _cfg.set_value(cfg, "tool_groups", sorted(groups))
-                save_error = self._persist_command_config()
-                if save_error:
-                    return {"ok": False, "text": save_error}
-                self._refresh_shared_prompts()
-                return {
-                    "ok": True,
-                    "text": f"disabled '{group}' — {len(groups)} group(s) active",
-                }
+                count = len(agent.state.tool_groups or ())
+                return {"ok": True, "text": f"{action}d '{group}' — {count} group(s) active"}
             return {
                 "ok": False,
                 "text": "usage: /groups  |  /groups enable <name>  |  /groups disable <name>",
             }
 
         if cmd == "yolo":
-            enabled = command_utils.switch_value(arg1, agent.state.yolo)
+            enabled = command_utils.switch_value(arg1, self._approval_flags()["yolo"])
             if enabled is None:
                 return {"ok": False, "text": "usage: /yolo [on|off]"}
-            agent.state.update(yolo=enabled)
-            cfg["yolo"] = agent.state.yolo
+            self._apply_shared_runtime_setting("yolo", enabled)
+            cfg["yolo"] = enabled
             save_error = self._persist_command_config()
             if save_error:
                 return {"ok": False, "text": save_error}
             return {
                 "ok": True,
-                "text": f"yolo mode: {'ON (auto-approve)' if agent.state.yolo else 'OFF (ask every time)'}",
+                "text": f"yolo mode: {'ON (auto-approve)' if enabled else 'OFF (ask every time)'}",
             }
 
         if cmd == "effort":
@@ -4832,13 +5390,17 @@ class Gateway:
             user_indices = _visible_user_indices(self.engine.messages)
             if not user_indices:
                 return {"ok": False, "text": "nothing to retry yet"}
-            visible_index = len(user_indices) - 1
-            content = str(self.engine.messages[user_indices[-1]].get("content") or "").strip()
-            return {
-                "ok": True,
-                "text": "retrying the most recent message",
-                "action": {"type": "retry", "index": visible_index, "message": content},
+            last = self.engine.messages[user_indices[-1]]
+            # What the user wrote, not what the model was sent: re-sending the text of an
+            # attached file as the message put the whole file in the bubble, and in the chat twice.
+            again: dict[str, Any] = {
+                "type": "retry",
+                "index": len(user_indices) - 1,
+                "message": _display_user_content(last),
             }
+            if last.get("_id"):
+                again["id"] = last["_id"]
+            return {"ok": True, "text": "retrying the most recent message", "action": again}
 
         return {
             "ok": False,
@@ -5065,6 +5627,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return
         if path == "/api/bootstrap":
             self._json(self._gw().bootstrap())
+        elif path == "/api/upload":
+            asked = parse_qs(urlparse(self.path).query).get("path") or [""]
+            found = self._gw().read_picture(asked[0])
+            if found:
+                self._send(*found)
+            else:
+                self._json({"error": "not found"}, status=404)
         elif path == "/api/settings":
             self._json(self._gw().get_settings())
         elif path == "/api/tuning":
@@ -5186,6 +5755,8 @@ class _Handler(BaseHTTPRequestHandler):
             message = str(b.get("message") or b.get("prompt") or "").strip()
             prelocked = False
             session_id = str(b.get("id") or "")
+            if self._refuse_other_chat(b):
+                return
             if b.get("client") == "collama":
                 if session_id and session_id != gw.session.get("id"):
                     result, status = gw.validate_session_turn(session_id, b.get("project"))
@@ -5208,12 +5779,12 @@ class _Handler(BaseHTTPRequestHandler):
             elif not gw._model_spec:
                 self._json({"error": NO_MODEL}, status=409)
                 return
-            elif not gw._turn_lock.acquire(blocking=False):
+            elif not gw._claim_turn():
                 # Reject before beginning an SSE response. The browser can
                 # then roll back its optimistic user bubble and restore the
                 # draft instead of displaying a rejected message as sent.
                 self._json(
-                    {"error": "Cagentic is still working on the previous message."},
+                    {"error": STILL_WORKING},
                     status=409,
                 )
                 return
@@ -5231,25 +5802,45 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chat/edit":
             b = self._body()
-            self._stream_chat_edit(int(b.get("index", 0)), str(b.get("message", "")).strip())
+            if self._refuse_other_chat(b):
+                return
+            message_id = str(b.get("id") or "")
+            # The turn first: an edit that was stopped puts the old message back as it ends.
+            if not gw._interrupt_turn():
+                self._json({"error": STILL_WORKING}, status=409)
+                return
+            if message_id and _find_user_message(gw.engine.messages, -1, message_id) is None:
+                # Answered before the stream begins, so the page can leave the chat as it is.
+                gw._turn_lock.release()
+                self._json({"error": NOT_IN_CHAT}, status=409)
+                return
+            self._stream_chat_edit(
+                int(b.get("index") or 0), str(b.get("message", "")).strip(), message_id
+            )
+            return
+        if path == "/api/chat/swap":
+            b = self._body()
+            if self._refuse_other_chat(b):
+                return
+            self._json(gw.swap_version(str(b.get("id") or "")))
             return
         if path == "/api/chat/delete-msg":
             b = self._body()
-            self._json(self._gw().delete_message(int(b.get("index", 0))))
+            self._json(gw.delete_message(int(b.get("index") or 0), str(b.get("id") or "")))
             return
         if path == "/api/answer":
             b = self._body()
-            gw.deliver_answer(str(b.get("answer") or ""), str(b.get("id") or "") or None)
-            self._json({"ok": True})
+            self._answered(gw.deliver_answer(str(b.get("answer") or ""), str(b.get("id") or "")))
             return
         if path == "/api/permission":
             b = self._body()
-            gw.deliver_permission(
-                str(b.get("answer", "no")),
-                str(b["id"]) if b.get("id") else None,
-                str(b["rule"]) if b.get("rule") else None,
+            self._answered(
+                gw.deliver_permission(
+                    str(b.get("answer", "no")),
+                    str(b.get("id") or ""),
+                    str(b["rule"]) if b.get("rule") else None,
+                )
             )
-            self._json({"ok": True})
             return
         # Collama-compat session routes — same chats, different paths and
         # response shapes.
@@ -5469,6 +6060,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/cmd":
             b = self._body()
+            if self._refuse_other_chat(b):
+                return
             self._json(
                 gw.handle_cmd(
                     str(b.get("cmd", "")),
@@ -5478,6 +6071,22 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         self._send(b"not found", "text/plain", status=404)
+
+    def _answered(self, accepted: bool) -> None:
+        """Reply to an answered approval or question, honestly: a page that shows
+        "Approved" for a prompt nobody is waiting on any more is lying."""
+        if accepted:
+            self._json({"ok": True})
+        else:
+            self._json({"error": "This was no longer waiting for an answer."}, status=409)
+
+    def _refuse_other_chat(self, body: dict) -> bool:
+        """Open the chat the window shows (see `open_shown_chat`). When that isn't possible the
+        request is answered here, and nothing is done in another chat instead."""
+        error = self._gw().open_shown_chat(str(body.get("chat") or ""), bool(body.get("empty")))
+        if error:
+            self._json({"error": error}, status=409)
+        return bool(error)
 
     def _begin_sse(self) -> _Stream:
         """Set up SSE response headers and return an emit callback."""
@@ -5496,10 +6105,17 @@ class _Handler(BaseHTTPRequestHandler):
         session_id: str | None = None,
         panels: bool | None = None,
     ) -> None:
-        emit = self._begin_sse()
+        try:
+            emit = self._begin_sse()
+        except OSError:
+            # Gone while it waited for its turn. Without this the turn was never given back, and
+            # every later message was refused until the app restarted.
+            if prelocked:
+                self._gw()._turn_lock.release()
+            return
         if not message:
             try:
-                emit("error", {"text": "empty message"})
+                emit("error", {"text": "empty message", "refused": True})
             except _ClientGone:
                 pass
             if prelocked:
@@ -5514,22 +6130,25 @@ class _Handler(BaseHTTPRequestHandler):
         except _ClientGone:
             return
 
-    def _stream_chat_edit(self, index: int, message: str) -> None:
-        emit = self._begin_sse()
-        if not message:
-            try:
-                emit("error", {"text": "empty message"})
-            except _ClientGone:
-                pass
-            return
+    def _stream_chat_edit(self, index: int, message: str, message_id: str = "") -> None:
+        """Run an edit whose turn is already claimed; the turn is given back in every case."""
+        gw, held = self._gw(), True
         try:
-            if not self._gw()._model_spec:
-                emit("error", {"text": NO_MODEL})
+            emit = self._begin_sse()
+            if not message:
+                emit("error", {"text": "empty message", "refused": True})
                 return
-            self._gw().edit_and_resend(index, message, emit)
+            if not gw._model_spec:
+                emit("error", {"text": NO_MODEL, "refused": True})
+                return
+            held = False  # edit_and_resend gives it back
+            gw.edit_and_resend(index, message, emit, message_id, prelocked=True)
             emit("end", {})
-        except _ClientGone:
+        except (_ClientGone, OSError):
             return
+        finally:
+            if held:
+                gw._turn_lock.release()
 
 
 # ---------------------------------------------------------------- the page --

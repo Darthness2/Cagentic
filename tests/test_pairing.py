@@ -27,7 +27,8 @@ def _gateway(tmp_path, monkeypatch, *, cfg=None) -> Gateway:
     monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     agent = Agent(_NullClient(), "test-model", tmp_path, stream=True)
-    return Gateway(agent, cfg if cfg is not None else {}, port=18991)
+    # The window the app ships with. Without one a model counts as small and gets no panels.
+    return Gateway(agent, {"ollama": {"num_ctx": 32768}, **(cfg or {})}, port=18991)
 
 
 # -- the pairing window ------------------------------------------------------
@@ -309,6 +310,16 @@ def test_panels_are_on_by_default(tmp_path, monkeypatch):
     assert gw.panels_enabled is True
     assert "Visual workspace" in gw._composed_suffix()
     assert gw.get_settings()["panels"] is True
+
+
+def test_a_model_with_a_small_window_is_not_told_about_panels(tmp_path, monkeypatch):
+    # Panels and their tool are over a thousand tokens. In 8,192 that is room the chat needs.
+    gw = _gateway(tmp_path, monkeypatch, cfg={"ollama": {"num_ctx": 8192}})
+
+    assert "Visual workspace" not in gw._composed_suffix()
+    names = {(s.get("function") or {}).get("name") for s in gw.engine._tool_schemas()}
+    assert "show_widget" not in names
+    assert "read_file" in names
 
 
 def test_turning_panels_off_takes_the_instructions_out_of_the_prompt(tmp_path, monkeypatch):

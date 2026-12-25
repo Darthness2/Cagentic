@@ -33,6 +33,7 @@ import copy
 import json
 import logging
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -245,7 +246,13 @@ def apply(result: dict, workspace: Path | None) -> dict:
 
 
 def learn(
-    client: Any, model: str, messages: list[dict], *, user_name: str, workspace: Path | None
+    client: Any,
+    model: str,
+    messages: list[dict],
+    *,
+    user_name: str,
+    workspace: Path | None,
+    keep: Callable[[dict, Path | None], dict] = apply,
 ) -> dict:
     """One learning pass over `messages`, synchronously. Never raises."""
     try:
@@ -264,7 +271,7 @@ def learn(
         if not parsed:
             _log.info("learning pass: no JSON in the reply; nothing learned")
             return {}
-        changed = apply(parsed, workspace)
+        changed = keep(parsed, workspace)
         if any(changed.values()):
             _log.info("learning pass: %s", changed)
         return changed
@@ -307,6 +314,8 @@ class Learner:
         self._call = hang_up.Call()
         # Which model had what still to read when its pass was ended.
         self._unread: tuple[Any, list[dict]] = (None, [])
+        self._drops = 0
+        self._writing = threading.Lock()
 
     def note_turn(self, tool_calls: int) -> None:
         self.turns += 1
@@ -337,6 +346,18 @@ class Learner:
         self.turns = 0
         self.tool_calls = 0
 
+    def drop(self, messages: list[dict]) -> None:
+        """Learn nothing from what was said so far, a pass already under way included.
+
+        For a chat or memories the person just deleted. A deleted chat used to get a last pass
+        like any chat that ends, so seconds after "Erase all data" Cagentic knew their name again.
+        """
+        self.restart(messages)
+        with self._writing:
+            self._drops += 1
+            self._unread = (None, [])
+        self.stop()
+
     def run_async(
         self, client: Any, model: str, chunk: list[dict], *, user_name: str, workspace: Path | None
     ) -> bool:
@@ -344,19 +365,33 @@ class Learner:
             return False
         # Only the same model gets to read it: another one can be in somebody else's hands.
         reader = (type(client), getattr(client, "host", ""), model)
-        if self._unread[0] == reader:
-            chunk = [*self._unread[1], *chunk]
-        self._unread = (None, [])
+        with self._writing:
+            drops = self._drops
+            if self._unread[0] == reader:
+                chunk = [*self._unread[1], *chunk]
+            self._unread = (None, [])
         call = self._call = hang_up.Call()
         self.using = (client, model)
+
+        def _keep(result: dict, folder: Path | None) -> dict:
+            with self._writing:
+                return apply(result, folder) if drops == self._drops else {}
 
         def _run() -> None:
             try:
                 with hang_up.on(call):
-                    learn(client, model, chunk, user_name=user_name, workspace=workspace)
+                    learn(
+                        client,
+                        model,
+                        chunk,
+                        user_name=user_name,
+                        workspace=workspace,
+                        keep=_keep,
+                    )
             finally:
-                if call.ended:
-                    self._unread = (reader, chunk[-40:])
+                with self._writing:
+                    if call.ended and drops == self._drops:
+                        self._unread = (reader, chunk[-40:])
                 self.using = None
                 self._lock.release()
 

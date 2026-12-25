@@ -131,6 +131,20 @@ class TestSearchPathsAgree(_Tree):
         if shutil.which("rg"):
             self.assertEqual(self._grep_files(use_rg=True), python_path)
 
+    def test_a_link_out_of_the_workspace_is_not_searched(self) -> None:
+        """read_file refuses such a link; the fallback read straight through it."""
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        (outside / "secret.txt").write_text("NEEDLE secret", encoding="utf-8")
+        self.write("app.py", "NEEDLE here")
+        try:
+            (self.root / "link.txt").symlink_to(outside / "secret.txt")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        self.assertEqual(self._grep_files(use_rg=False), ["app.py"])
+        if shutil.which("rg"):
+            self.assertEqual(self._grep_files(use_rg=True), ["app.py"])
+
     def test_fallback_reports_relative_paths_under_a_non_canonical_root(self) -> None:
         """The fallback relativized resolved files against the *unresolved*
         root, so a workspace behind a symlink (macOS /var -> /private/var) or
@@ -151,7 +165,7 @@ class TestSearchPathsAgree(_Tree):
             out = t_grep({"pattern": "NEEDLE", "path": "."}, ToolContext(root=link))
         finally:
             shutil.which = original
-        self.assertEqual(out.split(":")[0], str(Path("src") / "app.py"))
+        self.assertEqual(out.split(":")[0], "src/app.py")
 
 
 class TestGlobRespectsIgnores(_Tree):

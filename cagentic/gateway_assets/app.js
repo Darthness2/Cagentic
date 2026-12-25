@@ -10,9 +10,18 @@ window.fetch = (resource, options={}) => {
     const headers = new Headers(options.headers || (resource&&resource.headers) || {});
     headers.set('X-Cagentic-Token', _gatewayToken);
     options={...options,headers};
+    return _nativeFetch(resource,options).then(r=>{ if(r.status===403) sayRestarted(); return r; });
   }
   return _nativeFetch(resource,options);
 };
+// The page's token is made anew each time the app starts. A page left open over a restart was
+// refused everything it asked, as "failed (403)", with no word on what to do.
+let _saidRestarted=false;
+function sayRestarted(){
+  if(_saidRestarted) return;
+  _saidRestarted=true;
+  addNote('Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+}
 let state = {
   chats: [], currentId: null, settings: {}, busy: false, bootReady: false, creatingChat: false,
   voiceOut: false, voiceName: '', renderedPanels: new Set(), closedWindows: [],
@@ -194,152 +203,254 @@ function _codeBlockHTML(lang, code){
 function _tableHTML(rows, aligns){
   const cell=(text,i,tag)=>{
     const a=aligns[i]?' style="text-align:'+aligns[i]+'"':'';
-    return '<'+tag+a+'>'+_inline(text.trim())+'</'+tag+'>';
+    return '<'+tag+a+'>'+_inline(text||'')+'</'+tag+'>';
   };
-  let out='<div class="md-table-wrap"><table class="md-table"><thead><tr>';
-  rows[0].forEach((c,i)=>{ out+=cell(c,i,'th'); });
-  out+='</tr></thead><tbody>';
-  rows.slice(1).forEach(r=>{
-    out+='<tr>'; r.forEach((c,i)=>{ out+=cell(c,i,'td'); }); out+='</tr>';
-  });
-  return out+'</tbody></table></div>';
+  // Every row gets the header's columns: a model that drops or adds a "|" must not shift the rest
+  // or lose what it wrote.
+  const last=aligns.length-1, line=(r,tag)=>'<tr>'+aligns.map((_,i)=>cell(i===last?r.slice(i).join(' | '):r[i],i,tag)).join('')+'</tr>';
+  return '<div class="md-table-wrap"><table class="md-table"><thead>'+line(rows[0],'th')+
+    '</thead><tbody>'+rows.slice(1).map(r=>line(r,'td')).join('')+'</tbody></table></div>';
 }
+// A "|" that is escaped or inside `code` belongs to the cell.
 function _splitRow(line){
-  return line.replace(/^\s*\|/,'').replace(/\|\s*$/,'').split('|');
+  const cells=line.trim().replace(/^\|/,'').match(/(?:\\\||`[^`]*`|[^|])*(?:\||$)/g)||[];
+  if(cells.length&&cells[cells.length-1]==='') cells.pop();
+  return cells.map(c=>c.replace(/\|$/,'').replace(/\\\|/g,'|').trim());
 }
-// Inline formatting only — the caller has already escaped and de-blocked.
+const _TABLE_RULE=/^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+// Maths as text: no local model leaves LaTeX out, and "\frac{a}{b} \times 100" was shown as typed.
+// Not typesetting. Takes escaped text, gives escaped text with <sup> and <sub>.
+const _TEX={alpha:'α',beta:'β',gamma:'γ',delta:'δ',epsilon:'ε',varepsilon:'ε',zeta:'ζ',eta:'η',theta:'θ',iota:'ι',kappa:'κ',lambda:'λ',mu:'μ',nu:'ν',xi:'ξ',pi:'π',rho:'ρ',sigma:'σ',tau:'τ',phi:'φ',varphi:'φ',chi:'χ',psi:'ψ',omega:'ω',
+  Gamma:'Γ',Delta:'Δ',Theta:'Θ',Lambda:'Λ',Xi:'Ξ',Pi:'Π',Sigma:'Σ',Phi:'Φ',Psi:'Ψ',Omega:'Ω',
+  times:'×',cdot:'·',div:'÷',pm:'±',mp:'∓',ast:'∗',circ:'∘',bullet:'•',le:'≤',leq:'≤',ge:'≥',geq:'≥',ne:'≠',neq:'≠',approx:'≈',equiv:'≡',sim:'∼',cong:'≅',propto:'∝',ll:'≪',gg:'≫',infty:'∞',
+  partial:'∂',nabla:'∇',sum:'∑',prod:'∏',int:'∫',oint:'∮',sqrt:'√',to:'→',rightarrow:'→',leftarrow:'←',leftrightarrow:'↔',Rightarrow:'⇒',Leftarrow:'⇐',Leftrightarrow:'⇔',implies:'⇒',iff:'⇔',mapsto:'↦',
+  in:'∈',notin:'∉',subset:'⊂',subseteq:'⊆',supset:'⊃',supseteq:'⊇',cup:'∪',cap:'∩',setminus:'∖',emptyset:'∅',varnothing:'∅',forall:'∀',exists:'∃',neg:'¬',land:'∧',wedge:'∧',lor:'∨',vee:'∨',oplus:'⊕',otimes:'⊗',perp:'⊥',parallel:'∥',mid:'|',angle:'∠',
+  ldots:'…',dots:'…',cdots:'⋯',vdots:'⋮',prime:'′',hbar:'ℏ',ell:'ℓ',langle:'⟨',rangle:'⟩',lfloor:'⌊',rfloor:'⌋',lceil:'⌈',rceil:'⌉',therefore:'∴',because:'∵',quad:'  ',qquad:'    ',
+  left:'',right:'',big:'',Big:'',bigg:'',Bigg:'',bigl:'',bigr:'',displaystyle:'',textstyle:'',limits:'',nolimits:''};
+const _TEX_SETS={R:'ℝ',N:'ℕ',Z:'ℤ',Q:'ℚ',C:'ℂ',P:'ℙ',E:'𝔼'};
+function _tex(s){
+  const arg='\\{((?:[^{}]|\\{(?:[^{}]|\\{[^{}]*\\})*\\})*)\\}', part=x=>/^[\w.α-ωΑ-Ω√]*$/.test(x)?x:'('+x+')';
+  const swap=(rx,fn)=>{ for(let i=0,was='';i<8&&was!==s;i++){ was=s; s=s.replace(rx,fn); } };
+  s=s.replace(/\\(?:begin|end)\{[^}]*\}(?:\{[lcr|\s]*\})?/g,'').replace(/\\([{}])/g,(m,c)=>c==='{'?'\x02':'\x03');
+  swap(new RegExp('\\\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathsf|mathcal|operatorname|boxed|overline|vec|hat|bar)\\*?'+arg,'g'),'$1');
+  s=s.replace(/\\mathbb\{(\w)\}/g,(m,c)=>_TEX_SETS[c]||c);
+  swap(new RegExp('\\\\[dt]?frac\\s*'+arg+'\\s*'+arg,'g'),(m,a,b)=>part(_tex(a))+'/'+part(_tex(b)));
+  swap(new RegExp('\\\\sqrt\\s*(?:\\[([^\\]]*)\\])?\\s*'+arg,'g'),(m,n,x)=>(n?'<sup>'+n+'</sup>':'')+'√'+part(_tex(x)));
+  s=s.replace(/\\\\(?:\[[^\]]*\])?/g,'<br>').replace(/\\[,;:! ]/g,' ').replace(/&amp;/g,' ').replace(/~/g,' ');
+  s=s.replace(/\\([A-Za-z]+)/g,(m,name)=>_TEX[name]!==undefined?_TEX[name]:name).replace(/\\([%$#_])/g,'$1');
+  swap(new RegExp('([\\^_])(?:'+arg+'|(&\\w+;|[^\\s{}<]))','g'),(m,k,a,b)=>{ const t=k==='^'?'sup':'sub'; return '<'+t+'>'+(a!==undefined?a:b)+'</'+t+'>'; });
+  return s.replace(/[{}]/g,'').replace(/\x02/g,'{').replace(/\x03/g,'}').replace(/^(?:\s|<br>)+|(?:\s|<br>)+$/g,'');
+}
+// Inline formatting only. Takes escaped text. What must not be read as markup again (code, maths,
+// addresses) is set aside first: `a*b*c` used to lose its stars and go italic inside the code.
 function _inline(s){
-  s=s.replace(/`([^`\n]+)`/g,(m,c)=>'<code>'+c+'</code>');
-  s=s.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
-  s=s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g,'$1<em>$2</em>');
-  s=s.replace(/(^|\s)_([^_\n]+)_(?!\w)/g,'$1<em>$2</em>');
-  s=s.replace(/~~([^~]+)~~/g,'<del>$1</del>');
+  const held=[], hold=h=>'\x01'+(held.push(h)-1)+'\x01';
+  // Inside an attribute only text may stand: markup in there would close it.
+  const plainly=t=>t.replace(/\x01(\d+)\x01/g,(m,n)=>held[+n].replace(/<[^>]*>/g,''));
+  s=s.replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g,(m,t,c)=>hold('<code>'+c.replace(/^ (.*\S.*) $/,'$1')+'</code>'));
+  // C:\Users\me\.config is a path, not escapes.
+  s=s.replace(/(?:\b[A-Za-z]:|%\w+%|(?<![^\s(])(?:~|\.{1,2})|\\\\[\w.$-]+)\\(?:(?!&(?:quot|lt|gt|#39);)[^\s|*?\x01])*/g,m=>hold(m));
+  s=s.replace(/\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]|\$\$([\s\S]+?)\$\$/g,(m,a,b,c)=>hold('<span class="tex">'+_tex(a||b||c)+'</span>'));
+  // One dollar is mostly money. Maths has something a price does not.
+  s=s.replace(/(^|[^\w$\\])\$(?=\S)([^$\n]*?[^\s$\\])\$(?![\w$])/g,(m,p,t)=>/[\\^_=]|^[A-Za-z]$|^[A-Za-z]\W/.test(t)?p+hold('<span class="tex">'+_tex(t)+'</span>'):m);
+  s=s.replace(/\\([\\`*_{}\[\]()#+\-.!|~$])/g,(m,c)=>hold(c));
+  s=s.replace(/&amp;(nbsp|lt|gt|amp|quot|#\d{1,6}|#x[\da-f]{1,6});/gi,'&$1;').replace(/&lt;br\s*\/?&gt;/gi,'<br>');
+  // An address may hold a pair of brackets: …/wiki/Lira_(currency)
+  const to='\\(\\s*((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+(?:&quot;|&#39;)[\\s\\S]*?(?:&quot;|&#39;))?\\s*\\)';
+  const link=(u,t)=>hold('<a href="'+esc(safeUrl(plainly(u).replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">')+t.replace(/https?:\/\/[^\s<\x01]+/g,m=>hold(m))+hold('</a>');
   // Images before links — otherwise the link rule eats the ](…) and leaves a
   // stray "!". safeImgUrl drops anything that isn't http(s) or a data:image.
-  s=s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g,(m,alt,u)=>{
-    return gatedImgHTML(u.replace(/&amp;/g,'&'),alt,'md-img');
+  s=s.replace(new RegExp('!\\[([^\\]]*)\\]'+to,'g'),(m,alt,u)=>hold(gatedImgHTML(plainly(u).replace(/&amp;/g,'&'),plainly(alt),'md-img')));
+  // A link to a file on this computer can't be opened from the page, so its name and place are shown.
+  s=s.replace(new RegExp('\\[((?:[^\\[\\]]|\\[[^\\[\\]]*\\])+)\\]'+to,'g'),(m,t,u)=>/^https?:/i.test(u)?link(u,t):(t===u||held[+t.slice(1,-1)]==='<code>'+u+'</code>'?t:t+' ('+hold(u.replace(/^mailto:/i,''))+')'));
+  s=s.replace(/&lt;(https?:\/\/[^\s<]+?)&gt;/g,(m,u)=>link(u,hold(u)));
+  // The full stop, quote or bracket after an address is the sentence's, not the address's.
+  s=s.replace(/(^|[^\w\/"=])(https?:\/\/[^\s<\x01]+)/g,(m,p,u)=>{
+    let end=''; for(let t;(t=/(?:[.,;:!?*_~'\]]|&quot;|&#39;|&gt;|&lt;.*|\))$/.exec(u))&&!(t[0]===')'&&u.split('(').length>=u.split(')').length);){ end=t[0]+end; u=u.slice(0,-t[0].length); }
+    return p+link(u,hold(u))+end;
   });
-  s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
-    (m,t,u)=>'<a href="'+esc(safeUrl(u.replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">'+t+'</a>');
+  // A marker opens before a letter and closes after one, so 5 * 3 * 2 keeps its stars, and any
+  // script may follow it directly: **kelime**si, **重要**です.
+  s=s.replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g,'<strong><em>$1</em></strong>');
+  s=s.replace(/\*\*(?=[^\s*])([\s\S]*?\S)\*\*/g,'<strong>$1</strong>');
+  s=s.replace(/(^|[^\p{L}\p{N}_])__(?=\S)([^_]*[^\s_]\s[^_]*[^\s_]|[^_]*[^\p{L}\p{N}_\s])__(?![\p{L}\p{N}_])/gu,'$1<strong>$2</strong>');
+  s=s.replace(/(^|[^\p{L}\p{N}_*\\)\]])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\p{N}_*])/gu,'$1<em>$2</em>');
+  s=s.replace(/(^|[^\p{L}\p{N}_])_(?=[^\s_])([^_\n]*?[^\s_])_(?![\p{L}\p{N}_])/gu,'$1<em>$2</em>');
+  s=s.replace(/~~(?=\S)([\s\S]*?\S)~~/g,'<del>$1</del>');
+  for(let i=0;i<4&&s.includes('\x01');i++) s=s.replace(/\x01(\d+)\x01/g,(m,n)=>held[+n]);
   return s;
 }
-// Block-level renderer. Line-oriented rather than one big regex chain, which
-// is what makes nested lists, tables and blockquotes tractable at all.
-function md(src) {
-  const blocks=[];
-  let s=(src||'').replace(/```(\w*)\n?([\s\S]*?)```/g,(m,lang,code)=>{
-    blocks.push(_codeBlockHTML(lang,code));
-    return '\x00B'+(blocks.length-1)+'\x00';
-  });
-  s=esc(s);
-  let html=_mdBlocks(s.split('\n'));
-  html=html.replace(/\x00B(\d+)\x00/g,(m,idx)=>blocks[+idx]);
-  return html;
+// Each block is one element, so a reply that grows is repainted from the block that changed.
+function mdBlocks(src){ return _mdBlocks(_lines(src)); }
+function md(src){ return mdBlocks(src).join(''); }
+const _FENCE=/^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/, _ITEM=/^(\s*)([-*+•]|\d{1,9}[.)])(?:\s+(.*)|)$/;
+const _RULE=/^([-*_])(?:\s*\1){2,}$/;
+// Where the code opened on line i ends: at its closing fence, or with the text. A Markdown file
+// shown as code holds fences of its own.
+function _fenceEnd(lines,i){
+  const f=_FENCE.exec(lines[i]), nested=/^(?:md|markdown)$/i.test(f[3]); let open=1;
+  while(++i<lines.length){
+    const g=_FENCE.exec(lines[i]); if(!g||g[2][0]!==f[2][0]||g[2].length<f[2].length) continue;
+    if(!g[3]&&!--open) break;
+    if(g[3]&&nested) open++;
+  }
+  return i;
 }
-// Takes ALREADY-ESCAPED lines. Blockquotes recurse straight back in here
-// rather than un-escaping and re-running md(), which used to turn a literal
-// "&amp;" in the source into a visible "&amp;".
+// Small models open a fence at the end of a sentence and close it at the end of the last line of
+// code. Each gets a line of its own here.
+function _lines(src){
+  const all=String(src||'').replace(/\r\n?/g,'\n').replace(/[\x00-\x03]/g,'').split('\n'), out=[]; let code='';
+  all.forEach(line=>{
+    const f=_FENCE.exec(line), glued=f?null:(code?/^([^`]*[^\s`])\s*(`{3,})\s*$/:/^([^`]*(?::\s*|[^\s`]\s*(?=`{3,}\w)))(`{3,}[\w+#.-]*)\s*$/).exec(line);
+    if(f) code=!code?f[2]:!f[3]&&f[2].startsWith(code)?'':code;
+    else if(glued&&(!code||glued[2].startsWith(code))){ code=code?'':'```'; out.push(glued[1],glued[2]); return; }
+    out.push(line);
+  });
+  return out;
+}
+const _indent=line=>/^\s*/.exec(line)[0].replace(/\t/g,'    ').length;
+// Line-oriented rather than one big regex chain, which is what makes nested lists, code in lists,
+// tables and blockquotes tractable at all. Quotes and list items come back in here with their own
+// lines, their margin taken off.
 function _mdBlocks(lines) {
   const out=[];
   let para=[];
-  const flushPara=()=>{ if(para.length){ out.push('<p>'+_inline(para.join('<br>'))+'</p>'); para=[]; } };
-
+  const flushPara=()=>{ if(para.length){ out.push('<p>'+_inline(esc(para.join('\n')).replace(/\n/g,'<br>'))+'</p>'); para=[]; } };
   for(let i=0;i<lines.length;i++){
-    const line=lines[i];
-    const bare=line.trim();
-
+    const line=lines[i], bare=line.trim();
     if(!bare){ flushPara(); continue; }
-    if(/^\x00B\d+\x00$/.test(bare)){ flushPara(); out.push(bare); continue; }
 
-    // Table: a header row followed by a |---|---| delimiter.
-    if(bare.includes('|') && i+1<lines.length && /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(lines[i+1]) && lines[i+1].includes('-')){
-      const header=_splitRow(bare);
-      const aligns=_splitRow(lines[i+1].trim()).map(c=>{
-        const t=c.trim();
-        if(t.startsWith(':')&&t.endsWith(':')) return 'center';
-        if(t.endsWith(':')) return 'right';
-        return '';
-      });
-      const rows=[header]; i+=2;
-      while(i<lines.length && lines[i].trim() && lines[i].includes('|')){ rows.push(_splitRow(lines[i].trim())); i++; }
-      i--;
-      flushPara(); out.push(_tableHTML(rows,aligns)); continue;
+    // Code: up to a closing fence of the same kind, at least as long, or the end of the text.
+    const f=_FENCE.exec(line);
+    if(f){
+      const end=_fenceEnd(lines,i), body=lines.slice(i+1,end).map(l=>l.slice(Math.min(f[1].length,/^\s*/.exec(l)[0].length)));
+      i=end; flushPara(); out.push(_codeBlockHTML(f[3],body.join('\n'))); continue;
     }
-
+    // Maths on lines of its own.
+    const m=/^(\\\[|\$\$)(.*)$/.exec(bare);
+    if(m){
+      const end=m[1]==='$$'?'$$':'\\]', body=[m[2]]; let j=i;
+      while(!body[body.length-1].trimEnd().endsWith(end)&&j+1<lines.length&&lines[j+1].trim()) body.push(lines[++j]);
+      const text=body.join('\n').trimEnd();
+      if(text.endsWith(end)){ i=j; flushPara(); out.push('<div class="tex">'+_tex(esc(text.slice(0,-2)))+'</div>'); continue; }
+    }
+    // Table: a header row followed by a |---|---| delimiter with as many columns.
+    if(bare.includes('|')&&i+1<lines.length&&_TABLE_RULE.test(lines[i+1])&&_splitRow(lines[i+1]).length===_splitRow(bare).length){
+      const aligns=_splitRow(lines[i+1]).map(c=>c.endsWith(':')?(c.startsWith(':')?'center':'right'):'');
+      const rows=[_splitRow(esc(bare))]; i+=2;
+      while(i<lines.length&&lines[i].trim()&&lines[i].includes('|')) rows.push(_splitRow(esc(lines[i++])));
+      i--; flushPara(); out.push(_tableHTML(rows,aligns)); continue;
+    }
     // Headings — real levels, not everything flattened to h3.
-    const h=bare.match(/^(#{1,6})\s+(.+)$/);
-    if(h){ flushPara(); const lv=Math.min(6,h[1].length); out.push('<h'+lv+'>'+_inline(h[2])+'</h'+lv+'>'); continue; }
-
-    if(/^(?:---|\*\*\*|___)$/.test(bare)){ flushPara(); out.push('<hr>'); continue; }
-
+    const h=/^(#{1,6})\s+(.+?)(?:\s+#+)?$/.exec(bare);
+    if(h){ flushPara(); const lv=h[1].length; out.push('<h'+lv+'>'+_inline(esc(h[2]))+'</h'+lv+'>'); continue; }
+    if(_RULE.test(bare)){ flushPara(); out.push('<hr>'); continue; }
     // Blockquote — consecutive "> " lines become one quote.
-    if(/^&gt;\s?/.test(bare)){
-      flushPara(); const buf=[];
-      while(i<lines.length && /^\s*&gt;\s?/.test(lines[i])){ buf.push(lines[i].replace(/^\s*&gt;\s?/,'')); i++; }
-      i--;
-      out.push('<blockquote>'+_mdBlocks(buf)+'</blockquote>');
-      continue;
+    if(bare[0]==='>'){
+      const body=[];
+      while(i<lines.length&&/^\s*>/.test(lines[i])) body.push(lines[i++].replace(/^\s*>\s?/,''));
+      i--; flushPara(); out.push('<blockquote>'+_mdBlocks(body).join('')+'</blockquote>'); continue;
     }
-
-    // Lists, with indentation-driven nesting for both bullets and numbers.
-    const li=line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-    if(li){
-      flushPara();
-      const items=[];
-      while(i<lines.length){
-        const m2=lines[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-        if(!m2){
-          // A plain indented line continues the previous item.
-          if(items.length && /^\s{2,}\S/.test(lines[i]) && lines[i].trim()){ items[items.length-1].text+='<br>'+lines[i].trim(); i++; continue; }
-          break;
-        }
-        items.push({depth:Math.floor(m2[1].replace(/\t/g,'  ').length/2), ordered:/\d/.test(m2[2]), text:m2[3]});
-        i++;
-      }
-      i--;
-      out.push(_renderList(items,0,{i:0}));
-      continue;
+    // A number starts a list anywhere but in the middle of a sentence: "in\n1984. Then".
+    const li=_ITEM.exec(line);
+    if(li&&(li[3]||i+1===lines.length||!para.length)&&!(para.length&&/\d/.test(li[2])&&parseInt(li[2])!==1)){
+      flushPara(); const next=_listAt(lines,i); out.push(next.html); i=next.end-1; continue;
     }
-
     para.push(bare);
   }
   flushPara();
-  return out.join('');
+  return out;
 }
-function _renderList(items, depth, cur){
-  const ordered=items[cur.i] && items[cur.i].ordered;
-  let out='<'+(ordered?'ol':'ul')+'>';
-  while(cur.i<items.length){
-    const it=items[cur.i];
-    if(it.depth<depth) break;
-    if(it.depth>depth){ out+=_renderList(items,it.depth,cur); continue; }
-    cur.i++;
-    let inner='<li>'+_inline(it.text);
-    if(cur.i<items.length && items[cur.i].depth>depth) inner+=_renderList(items,items[cur.i].depth,cur);
-    out+=inner+'</li>';
+// One list, from its first item to the line where it ends. Blank lines between items do not end
+// it: "1. … 2. … 3. …" written with room between them came out as 1. 1. 1.
+function _listAt(lines, start){
+  const base=_indent(lines[start]), ordered=/^\s*\d/.test(lines[start]), items=[];
+  const sibling=line=>{ const m=_ITEM.exec(line||''); return m&&_indent(line)<=base+1&&/\d/.test(m[2])===ordered&&!_RULE.test(line.trim())?m:null; };
+  const text=j=>{ while(j<lines.length&&!lines[j].trim()) j++; return j; };
+  let i=start;
+  for(let m;(m=sibling(lines[i]));){
+    // What belongs to the item: everything further in than its marker, and a sentence that goes on
+    // below it. Code inside runs to its own end, whatever its margin.
+    const body=[m[3]||''];
+    for(i++;i<lines.length;i++){
+      const line=lines[i], f=_FENCE.test(line);
+      if(!line.trim()){ if(_indent(lines[text(i)]||'')<=base+1) break; }
+      else if(_indent(line)<=base+1&&(_ITEM.test(line)||!/^\s*\p{Ll}/u.test(line))) break;
+      if(f){ const end=_fenceEnd(lines,i); body.push(...lines.slice(i,end+1)); i=end; }
+      else body.push(line);
+    }
+    items.push({value:ordered?parseInt(m[2]):0,html:_itemHTML(body)});
+    if(sibling(lines[text(i)])) i=text(i);
   }
-  return out+'</'+(ordered?'ol':'ul')+'>';
+  // The numbers are the model's. A list that goes on after a code block starts where it left off,
+  // and only one that writes "1." every time is counted for it.
+  const from=items[0].value, all1=items.every(it=>it.value===1), tag=ordered?'ol':'ul';
+  const html='<'+tag+(ordered&&from!==1?' start="'+from+'"':'')+'>'+items.map((it,n)=>
+    '<li'+(ordered&&!all1&&it.value!==from+n?' value="'+it.value+'"':'')+(it.html.startsWith('<input')?' class="task"':'')+'>'+it.html+'</li>').join('')+'</'+tag+'>';
+  return {html,end:i};
+}
+function _itemHTML(body){
+  const margin=Math.min(...body.slice(1).filter(l=>l.trim()).map(l=>/^\s*/.exec(l)[0].length));
+  const lines=body.map((l,n)=>n&&isFinite(margin)?l.slice(Math.min(margin,/^\s*/.exec(l)[0].length)):l);
+  const task=/^\[([ xX])\]\s+/.exec(lines[0]); if(task) lines[0]=lines[0].slice(task[0].length);
+  const blocks=_mdBlocks(lines), one=blocks.length?/^<p>([\s\S]*)<\/p>$/.exec(blocks[0]):null;
+  // The first line sits beside its marker, without the space of a paragraph.
+  if(one) blocks[0]=blocks.length>1&&blocks[1].startsWith('<p>')?blocks[0]:one[1];
+  return (task?'<input type="checkbox" disabled'+(task[1]===' '?'':' checked')+'> ':'')+blocks.join('');
 }
 // strip plain text of markdown/HUD for speech
 function plain(text){
-  return stripHud(text).replace(/```[\s\S]*?```/g,' code block ')
+  return shownText(text).replace(/```[\s\S]*?```/g,' code block ')
     .replace(/[#*`>_]/g,'').replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/\s+/g,' ').trim();
 }
-// Pin-to-bottom, but only when the user is already there. Unconditionally
-// yanking the viewport down on every streamed token makes it impossible to
-// read back through a long reply while it is still generating.
-const STICK_SLACK=80;   // px from the bottom that still counts as "at bottom"
-let _stick=true;
-function atBottom(){ return log.scrollHeight-log.scrollTop-log.clientHeight<=STICK_SLACK; }
+// The view follows the reply until the person moves up, by however little, and follows again once
+// they are back at the end. "Near the bottom" used to count as following, 80px of it: a touchpad
+// scrolls a few pixels at a time, so every step was undone by the next piece of text.
+const END_SLACK=48;     // px from the end, on the way down, that counts as being back
+let _stick=true, _lastTop=0;
+function gapBelow(){ return log.scrollHeight-log.scrollTop-log.clientHeight; }
 log.addEventListener('scroll',()=>{
-  _stick=atBottom();
-  const btn=$('#jumpBtn'); if(btn) btn.classList.toggle('hidden',_stick);
+  const top=log.scrollTop, gap=gapBelow();
+  // The page itself only moves the view down, or up with content that went away, and then the
+  // end is still on screen. A display scaled to 125% leaves up to a pixel of gap there.
+  if(top<_lastTop){ if(gap>1.5) _stick=false; }
+  else if(top>_lastTop&&gap<=END_SLACK) _stick=true;
+  _lastTop=top; syncJump();
 });
+// Before the scroll it causes: text arriving in between would take the step back.
+log.addEventListener('wheel',e=>{
+  if(e.deltaY>=0||log.scrollTop<=0) return;
+  // Over a code block or a list that scrolls by itself, the chat does not move.
+  for(let n=e.target;n&&n!==log;n=n.parentElement) if(n.scrollTop>0&&/auto|scroll/.test(getComputedStyle(n).overflowY)) return;
+  _stick=false; syncJump();
+},{passive:true});
+// Opening the thoughts or the tools of a reply is reading, not following: the end must not come
+// up from below and push them out of view.
+log.addEventListener('click',e=>{
+  const summary=e.target.closest&&e.target.closest('summary'); if(!summary) return;
+  if(!summary.parentElement.open) _stick=false;
+  else setTimeout(()=>{ if(gapBelow()<=END_SLACK) _stick=true; syncJump(); });
+},true);
+function syncJump(){
+  const btn=$('#jumpBtn'); if(!btn) return;
+  const away=!_stick&&gapBelow()>END_SLACK, card=away&&getThread().querySelector('.perm-box:not(.decided)');
+  btn.classList.toggle('hidden',!away);
+  // The reply waits for an answer nobody can see from here.
+  const text=card?(card.classList.contains('ask-box')?'Question for you':'Approval needed'):'Latest', label=btn.querySelector('span');
+  if(label&&label.textContent!==text){ label.textContent=text; btn.setAttribute('aria-label',card?text+', jump to it':'Jump to latest message'); }
+}
+let _drawing=false;      // a saved chat is being put together: measured once, at its end
 function scrollDown(force){
   if(force===true) _stick=true;
-  if(!_stick) return;
-  log.scrollTop=log.scrollHeight;
+  if(_drawing) return;
+  // Noted here, or the event this causes would read as the person moving down.
+  if(_stick){ log.scrollTop=log.scrollHeight; _lastTop=log.scrollTop; }
+  syncJump();
 }
+// What grows after it was drawn (an image, the line under a reply, the message box taking room
+// from the chat, a smaller window) used to leave the end of the reply below the edge.
+const _sizes=new ResizeObserver(()=>scrollDown());
+_sizes.observe(log);
 // Long sessions otherwise grow an unbounded DOM: a few hundred tool rows and
 // code blocks visibly degrade scrolling. Trim from the top, which is the part
 // already scrolled past, and say so rather than silently dropping history —
@@ -348,7 +459,8 @@ const MAX_THREAD_NODES=320;
 const TRIM_TO=240;
 function trimThread(){
   const thread=log.querySelector('.j-thread');
-  if(!thread||thread.children.length<=MAX_THREAD_NODES) return;
+  // Never while a saved chat is drawn: the note below sends people there to see it whole.
+  if(_drawing||!thread||thread.children.length<=MAX_THREAD_NODES) return;
   const before=log.scrollHeight;
   let drop=thread.children.length-TRIM_TO;
   while(drop-- > 0 && thread.firstElementChild){
@@ -362,9 +474,9 @@ function trimThread(){
     thread.insertBefore(note,thread.firstChild);
   }
   // Keep the viewport where the user was reading rather than jumping.
-  if(!_stick) log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight));
+  if(!_stick){ log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight)); _lastTop=log.scrollTop; }
 }
-function getThread(){ let t=log.querySelector('.j-thread'); if(!t){t=document.createElement('div');t.className='j-thread';log.appendChild(t);} return t; }
+function getThread(){ let t=log.querySelector('.j-thread'); if(!t){t=document.createElement('div');t.className='j-thread';log.appendChild(t);_sizes.disconnect();_sizes.observe(log);_sizes.observe(t);} return t; }
 function setEmptyMode(empty){
   const app=$('#app'), starter=$('#starterPrompts'), list=$('#starterPromptList');
   if(app) app.classList.toggle('empty-chat',empty);
@@ -402,6 +514,8 @@ function showContextMeter(d){
   const level=share>=0.9?'hot':share>=0.75?'warn':'';
   $('#ctxRing').style.strokeDashoffset=String(100-share*100);
   $('#ctxText').textContent='Context '+pct;
+  // Half of a window is no news, and "Context 23%" after one short question reads like a warning.
+  el.classList.toggle('quiet',share<0.5);
   for(const node of [el,$('#ctxPanel')]){
     node.classList.toggle('ctx-warn',level==='warn'); node.classList.toggle('ctx-hot',level==='hot');
   }
@@ -421,15 +535,17 @@ function renderContextPanel(){
     +'<li><span class="ctx-dot" aria-hidden="true"></span><span>Free</span><span class="ctx-num">'+ctxTokens(Math.max(0,d.limit-d.used),d.limit)+'</span></li>';
   const fixed=(+parts.instructions||0)+(+parts.tools||0);
   // Shortening only touches the chat, so when the fixed part is the problem say that instead.
-  $('#ctxNote').textContent=fixed>=d.limit*0.5
+  $('#ctxNote').textContent=d.fewer_tools
+    ?'This model reads only '+ctxTokens(d.limit,d.limit)+' tokens at once, so Cagentic gives it fewer tools. '+(d.adjustable?'A longer context length or another model':'Another model')+' brings them back.'
+    :fixed>=d.limit*0.5
     ?'Instructions and tools fill most of this model\u2019s context before you type. '+(d.adjustable?'A longer context or fewer tools':'Turning off tools you don\u2019t need')+' leaves more room for the chat.'
-    :d.shorten_at?'Cagentic condenses older messages when this reaches about '+ctxPercent(d.shorten_at,d.limit)+'.':'Cagentic condenses older messages when the chat gets long.';
+    :(d.shorten_at?'At about '+ctxPercent(d.shorten_at,d.limit):'When the chat gets long')+', the model gets a summary of the oldest messages. You still see all of them.';
   $('#ctxLength').hidden=!d.adjustable;
 }
 // Asks for the meter of the open chat: after a reply, on opening a chat, and after anything
 // that changes the size of the window or what is in it.
 async function refreshContextMeter(){
-  if(!getThread().querySelector('.msg-row')){ hideContextMeter(); return; }
+  if(!state.settings.model||!getThread().querySelector('.msg-row')){ hideContextMeter(); return; }
   const seq=++_ctxSeq;
   let d;
   try{ d=await api('/api/context'); }catch(e){ return; }
@@ -464,8 +580,10 @@ const _dialogReturnFocus=new WeakMap();
 // The last open dialog is the top one: the confirm can stack over the model browser.
 function _visibleDialog(){ const open=document.querySelectorAll('.modal:not(.hidden)'); return open[open.length-1]||null; }
 function _focusableIn(el){
-  return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-    .filter(node=>!node.hidden&&node.getClientRects().length);
+  // tabIndex: the tabs and radio buttons that are not chosen are reached with the arrow keys.
+  // Counting them as "first" and "last" let Shift+Tab walk out of the dialog.
+  return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]')]
+    .filter(node=>node.tabIndex>=0&&!node.hidden&&node.getClientRects().length);
 }
 function openDialog(target, initialSelector, returnFocus){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
@@ -485,15 +603,15 @@ function closeDialog(target){
   modal.classList.add('hidden');
   const opener=_dialogReturnFocus.get(modal); _dialogReturnFocus.delete(modal);
   syncSidebarUI();
-  if(_visibleDialog()) return;
   // The opener is often gone by now (a sidebar row that was re-rendered, a menu
   // item that closed), which used to leave focus on <body>. The composer is the
-  // place a keyboard user most likely wants next.
+  // place a keyboard user most likely wants next. A question that was asked on top of
+  // another dialog hands focus back into that one; it used to drop it behind both.
   requestAnimationFrame(()=>{
-    if(_visibleDialog()) return;
-    const el=document.activeElement;
+    const under=_visibleDialog(), el=document.activeElement;
     if(el&&el!==document.body&&el.isConnected&&!el.closest('.modal.hidden')) return;
-    if(opener&&opener.isConnected&&opener.getClientRects().length) opener.focus();
+    if(opener&&opener.isConnected&&opener.getClientRects().length&&(!under||under.contains(opener))) opener.focus();
+    else if(under) (_focusableIn(under)[0]||under).focus();
     else if(input&&!input.disabled) input.focus();
   });
 }
@@ -501,13 +619,39 @@ document.addEventListener('keydown',e=>{
   if(e.key!=='Tab') return;
   const modal=_visibleDialog(); if(!modal) return;
   const items=_focusableIn(modal); if(!items.length){ e.preventDefault(); modal.focus(); return; }
-  const first=items[0], last=items[items.length-1];
-  if(e.shiftKey&&document.activeElement===first){ e.preventDefault(); last.focus(); }
-  else if(!e.shiftKey&&document.activeElement===last){ e.preventDefault(); first.focus(); }
+  const first=items[0], last=items[items.length-1], outside=!modal.contains(document.activeElement);
+  if(e.shiftKey&&(outside||document.activeElement===first)){ e.preventDefault(); last.focus(); }
+  else if(!e.shiftKey&&(outside||document.activeElement===last)){ e.preventDefault(); first.focus(); }
 });
+// A click on the dimmed page closes a dialog. Selecting text in a field and letting go outside
+// the card also ends as a "click" there, and closed the dialog in the middle of an edit, so only
+// a press that began on the dimmed page counts.
+let _pressedOn=null;
+document.addEventListener('pointerdown',e=>{ _pressedOn=e.target; },true);
+document.addEventListener('click',e=>{
+  if(e.detail&&e.target!==_pressedOn&&e.target.matches&&e.target.matches('.modal')) e.stopPropagation();
+},true);
 
 // ---- HUD --------------------------------------------------------------------
 const HUD_RX = /```hud\s*\n?([\s\S]*?)```/g;
+// What a reply carries for the app rather than for the reader: a chart's JSON, the plan, step
+// markers, a tool call written out by a model without tool support. The page draws each of them
+// itself. One function for the live text, the saved text and Copy: each used to strip its own
+// share, so the plan was shown twice and raw JSON came back after a reload.
+const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?```|<plan>[\s\S]*?<\/plan>|<step\s+\d+(?:\s*\/\s*\d+)?\s*>|<tool>[\s\S]*?<\/tool>/gi;
+// The same while it is still being typed, from a whole opening mark down to "<pl" or "```h".
+const OPEN_DIRECTIVE_RX=/(?:```hud|<plan>|<tool>|<step\s|<[\uFF5C|]tool\u2581)[\s\S]*$/i;
+const STARTED_DIRECTIVE_RX=/(?:<(?:p(?:l(?:an?)?)?|t(?:o(?:ol?)?)?|s(?:t(?:ep?)?)?)?|```h(?:ud?)?)$/i;
+function shownText(text,arriving){
+  let t=String(text||'').replace(DIRECTIVES_RX,'');
+  if(arriving) t=t.replace(OPEN_DIRECTIVE_RX,'').replace(STARTED_DIRECTIVE_RX,'').replace(/^\s*\n/,'');
+  return arriving?t:t.trim();
+}
+// The steps of a plan that is still arriving; the gateway sends the finished list.
+function planSteps(text){
+  const m=/<plan>([\s\S]*?)(?:<\/plan>|$)/i.exec(text||''); if(!m) return [];
+  return m[1].split('\n').map(l=>l.trim().replace(/^(?:[-*\u2022]|\d+[.)])\s*/,'')).filter(l=>l&&!/^<\/?\w*$/.test(l));
+}
 function extractHud(text){
   const out=[]; let m;
   HUD_RX.lastIndex=0;
@@ -522,9 +666,10 @@ function extractHud(text){
    reply has at most one block, at the top of its content and above the tools,
    the way the other assistants show it. Later steps of the same reply (think,
    use a tool, think again) add to that block and to its time. */
+function thinkBoxOf(row){ return row.querySelector(':scope > .assistant-content > .think-box'); }
 function rowThinkBox(row){
   const content=row&&row.querySelector('.assistant-content'); if(!content) return null;
-  let box=content.querySelector(':scope > .think-box');
+  let box=thinkBoxOf(row);
   if(!box){
     box=document.createElement('details'); box.className='think-box';
     box.innerHTML='<summary><svg class="ico sm think-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="think-label">Thought process</span></summary><div class="think-body"></div>';
@@ -546,7 +691,7 @@ function labelThinkBox(box){
 }
 function addThinking(row,text,ms){
   const box=text?rowThinkBox(row):null; if(!box) return null;
-  const body=box.lastElementChild, follow=body.scrollHeight-body.scrollTop-body.clientHeight<24;
+  const body=box.lastElementChild, follow=!_drawing&&body.scrollHeight-body.scrollTop-body.clientHeight<24;
   // A text node: what a model thinks is never read as markup.
   box._text.appendData(text);
   box._ms+=ms||0; labelThinkBox(box);
@@ -554,33 +699,45 @@ function addThinking(row,text,ms){
   return box;
 }
 function liveThinking(d){
-  const row=ensureLiveAssistant();
-  let text=d.text||''; if(!text) return;
-  const box=rowThinkBox(row);
+  let text=d.text||'';
+  const old=live.row&&thinkBoxOf(live.row), more=!!(old&&(old._from||d.reclaim));
+  // Each step's thoughts are a paragraph of their own, without the blank lines models wrap
+  // them in: those were on screen while it streamed and gone in the saved chat.
+  if(!more) text=text.replace(/^\s+/,'');
+  if(!text) return;
+  if(!more&&old&&old._text.length) text='\n\n'+text;
+  const row=ensureLiveAssistant(), box=rowThinkBox(row);
+  if(!more&&!live.stepThoughts) live.stepThoughts={length:box._text.length,ms:box._ms};
   if(d.reclaim){
     // What this step had shown as its answer was still the model thinking, and so was the
     // time it took.
-    if(live.body){
-      if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
-      live.body.remove(); live.body=null; live.raw='';
-    }
+    dropLiveBody();
     if(box._ended) box._ms+=Date.now()-box._ended;
-  } else if(!box._from&&box._text.length&&!/^\n/.test(text)) text='\n\n'+text;
+  }
   if(d.delta&&!box._from){ box._from=Date.now(); box.classList.add('live'); live.thinkBox=box; }
-  addThinking(row,text,0);
+  addThinking(row,text,d.ms);
 }
 function finishThinking(){
   const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
   box._ended=Date.now(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
+  box._text.data=box._text.data.trimEnd();
   box.classList.remove('live'); labelThinkBox(box);
 }
-function addPlanBlock(steps){
-  if(!steps||!steps.length) return null;
-  const p=document.createElement('div'); p.className='plan-box';
-  p.innerHTML='<div class="ph">Plan</div><ol>'+steps.map(s=>'<li>'+esc(s)+'</li>').join('')+'</ol>';
-  getThread().appendChild(p); scrollDown(); return p;
+// The plan of a reply, above the text it came with. One per reply, like the gateway's: a model
+// that repeats it in every step does not get a second box.
+function addPlanBlock(steps,done){
+  if(live.planned||!steps||!steps.length) return;
+  let box=live.planBox;
+  if(!box){
+    box=live.planBox=document.createElement('div'); box.className='plan-box';
+    box.innerHTML='<div class="ph">Plan</div><ol></ol>';
+    ensureLiveAssistant();
+    if(live.body) live.body.before(box); else addPart(box);
+  }
+  const html=steps.map(s=>'<li>'+_inline(esc(s))+'</li>').join('');
+  if(box._html!==html) box.lastElementChild.innerHTML=box._html=html;
+  live.planned=done===true;
 }
-function stripHud(text){ return (text||'').replace(HUD_RX,'').trim(); }
 
 // Panel types that render inline in the chat and the user can act on.
 const INTERACTIVE_TYPES=new Set(['actions','choices','form','checklist']);
@@ -593,14 +750,13 @@ function renderPanels(text){
   found.forEach(({raw,obj})=>{
     const type=(obj.panel||'').toLowerCase();
     if(type==='clear') return;
-    if(state.renderedPanels.has(raw)) return;
-    // Interactive panels live inline in the conversation thread.
+    // Interactive panels live inline in the conversation, in the reply that asked.
     if(INTERACTIVE_TYPES.has(type)){
       const el=buildInteractive(obj); if(!el) return;
-      state.renderedPanels.add(raw);
-      getThread().appendChild(el); scrollDown();
+      addPart(el); scrollDown();
       return;
     }
+    if(state.renderedPanels.has(raw)) return;
     // Durable visual output belongs in the workspace beside the conversation.
     const inner=buildPanelInner(obj); if(!inner) return;
     state.renderedPanels.add(raw);
@@ -620,7 +776,8 @@ function renderPanels(text){
 // ---- INTERACTIVE WIDGETS ----------------------------------------------------
 function _sendFromWidget(text){
   text=(text||'').trim();
-  if(!text||state.busy) return;
+  if(!text) return;
+  if(state.busy){ enqueue({message:text,presentation:{displayText:text,attachments:[]}}); return; }
   if(log.querySelector('.j-empty')) clearLog();
   send(text);
 }
@@ -1727,37 +1884,93 @@ const QUICK=[
   {icon:'i-search',title:'Look something up',sub:'Search the web and compare what it says',run:()=>startWith('Look up ')},
   {icon:'i-edit',title:'Write something',sub:'An email, a post, a plan, a first draft',run:()=>startWith('Help me write ')},
 ];
-// Without a model there is nobody to talk to, so the first screen is about getting one.
+// Without a model there is nobody to talk to, so the first screen is about getting one. The model
+// that suits this computer is one click away right on it (#firstModel, above the message box), and
+// these are the other ways.
 const NO_MODEL=[
-  {icon:'i-cube',title:'Get a model for this computer',sub:'Free and private. See which ones run well here',run:()=>openModels('recommended')},
-  {icon:'i-plus',title:'Use ChatGPT or Claude',sub:'With your own OpenAI or Anthropic key',run:()=>openSettings('models',{focus:'#stProviders'})},
+  {icon:'i-cube',title:'See other models',sub:'From the Ollama library and Hugging Face',run:()=>openModels('recommended')},
+  {icon:'i-plus',title:'Use ChatGPT or Claude',sub:'With your own OpenAI or Anthropic key',run:()=>openSettings('models',{focus:'#setOpenaiKey'})},
 ];
 let _fileQuestion=false;
 function startWith(text){ input.value=text; autoGrow(); syncComposerState(); input.focus(); input.setSelectionRange(text.length,text.length); }
+function greeting(){ const who=(state.userName||'').trim().split(/\s+/)[0]; return 'What should we work on'+(who?', '+who:'')+'?'; }
 function showEmpty() {
   clearLog();
   setEmptyMode(true);
   const wrap=document.createElement('div'); wrap.className='j-empty';
-  const who=(state.userName||'').trim().split(/\s+/)[0], none=!state.settings.model;
+  const none=!state.settings.model;
+  $('#app').classList.toggle('no-model',none);
   wrap.innerHTML=none
-    ?'<h1 class="j-empty-title">Choose a model to start</h1><p class="j-empty-sub">A model is what answers you. It can run on this computer or in the cloud.</p>'
-    :'<h1 class="j-empty-title">What should we work on'+(who?', '+esc(who):'')+'?</h1>'+
-      '<p class="j-empty-sub">Ask anything, or start with one of these.</p>';
+    ?'<h1 class="j-empty-title"></h1><p class="j-empty-sub"></p><div id="firstModel" class="first-model"></div>'
+    :'<h1 class="j-empty-title">'+esc(greeting())+'</h1>'+
+      '<p class="j-empty-sub">Ask anything<span class="j-empty-or">, or start with one of these</span>.</p>';
   log.appendChild(wrap);
-  syncModelNeed();
-  const promptList=$('#starterPromptList');
-  if(!promptList) return;
-  const have=(state.settings.models||[]).length, cards=none
-    ?[...(have?[{icon:'i-check',title:'Pick one you already have',sub:have===1?'1 model is ready':have+' models are ready',run:()=>toggleModelMenuSoon()}]:[]),...NO_MODEL]:QUICK;
+  syncModelNeed(); drawFirstModel();
   $('#starterPromptsTitle').hidden=none;
-  promptList.innerHTML=cards.map((q,i)=>`<button class="qcard" type="button" style="--i:${i}">`+
+  if(!none) drawCards(QUICK);
+}
+let _cards='';
+function drawCards(cards){
+  const list=$('#starterPromptList'), html=cards.map((q,i)=>`<button class="qcard" type="button" style="--i:${i}">`+
       `<svg class="ico qcard-icon" aria-hidden="true"><use href="#${q.icon}"/></svg>`+
       `<span class="qcard-text"><span class="qcard-title">${esc(q.title)}</span>`+
       `<span class="qcard-sub">${esc(q.sub)}</span></span></button>`).join('');
-  promptList.querySelectorAll('.qcard').forEach((c,i)=>{ c.onclick=()=>cards[i].run(); });
+  if(html===_cards&&list.childElementCount) return; // redrawn, it would drop the focus on one of them
+  list.innerHTML=_cards=html;
+  list.querySelectorAll('.qcard').forEach((c,i)=>{ c.onclick=()=>cards[i].run(); });
 }
-// "Ask Cagentic…" with nobody there to ask.
-function syncModelNeed(){ input.placeholder=state.settings.model?'Ask Cagentic\u2026':'Choose a model first'; }
+function waysToAModel(){
+  const have=(state.settings.models||[]).length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
+  // The best one for a strong computer is a download of an hour on a slow line.
+  const pull=firstPull(), quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||pull.state==='error'&&mbKey(pull.model)!==mbKey(small.model));
+  return [
+    ...(have?[{icon:'i-check',title:'Pick one you already have',sub:have===1?'1 model is ready':have+' models are ready',run:()=>toggleModelMenuSoon()}]:[]),
+    ...(quick?[{icon:'i-arrow-down',title:'Start with a smaller one',sub:modelTitle(small.model)+', about '+fmtSize(small.size)+'. Quicker to download and to answer',run:()=>getFirst(small.model)}]:[]),
+    ...NO_MODEL];
+}
+// The next thing to do is to write, so the message box gets the focus and not the Cancel button.
+async function getFirst(model){ await mbStartPull(model,modelTitle(model)); if(!_visibleDialog()) input.focus(); }
+// The way to a first model, on the first screen itself: what to download, how far it is, and what
+// went wrong if it did. It led to a window with four tabs, and the wait was spent looking at it.
+function drawFirstModel(){
+  const box=$('#firstModel'); if(!box) return;
+  const pull=firstPull(), going=pull&&pull.state!=='error'&&!pull.warning, name=pull?modelTitle(pull.model):'';
+  const say=(el,text)=>{ if(el.textContent!==text) el.textContent=text; };
+  say(box.parentElement.querySelector('.j-empty-title'),going?'Your model is on its way':'Choose a model to start');
+  say(box.parentElement.querySelector('.j-empty-sub'),going?'Write your first message now if you like. It is sent when '+name+' is ready.'
+    :'A model is what answers you. It can run on this computer or in the cloud.');
+  drawCards(waysToAModel());
+  if(pull){ mbDraw(box,mbDownloadRow(pull)); mbBindDownloads(box); return; }
+  // Models to choose from make a download the second-best idea; the list below leads with them.
+  if((state.settings.models||[]).some(m=>!isCloudModel(m))){ box.innerHTML=''; return; }
+  if(ollamaOff()){
+    box.innerHTML='<div class="first-card"><div class="first-text"><strong>Ollama isn’t running</strong><span class="mb-line">It downloads and runs the models on this computer.</span></div>'+
+      '<button class="mb-btn primary" type="button" data-ollama-start>Start Ollama</button></div>';
+    return;
+  }
+  const pick=mb.rec&&(mb.rec.picks||[])[0];
+  if(pick){
+    mbDraw(box,'<div class="first-card" data-row="'+esc(pick.model)+'"><div class="first-text"><span class="mb-eyebrow">'+((mb.rec.hardware||{}).known?'Recommended for this computer':'Runs on almost any computer')+'</span>'+
+      '<strong title="'+esc(pick.model)+'">'+esc(modelTitle(pick.model))+'</strong><span class="mb-line">'+mbLine([pick.size?'About '+fmtSize(pick.size):'','Free','Stays on this computer'])+'</span></div>'+
+      mbActionButton(pick.model,{primary:true,fit:pick.fit})+'</div>');
+    mbBindActions(box);
+    const get=box.querySelector('[data-pull]'); if(get&&pick.fit!=='no') get.onclick=()=>getFirst(pick.model);
+    return;
+  }
+  if(mb.rec||mb.recError){ box.innerHTML=''; return; } // nothing to suggest: the ways below remain
+  box.innerHTML='<div class="first-card" aria-hidden="true"><div class="mb-skel-lines"><i></i><i></i></div></div>';
+  mbFetchRecommended().catch(()=>{}).then(drawFirstModel);
+}
+function firstPull(){ return mb.pulls.find(p=>p.state==='running')||mb.pulls.find(p=>p.state==='error'||p.warning||mb.settling.has(mbKey(p.model))); }
+// "Ask Cagentic\u2026" with nobody there to ask.
+function syncModelNeed(){
+  input.placeholder=state.settings.model?'Ask Cagentic\u2026':mb.pulls.some(p=>p.state==='running')?'Write your first message\u2026':'Choose a model first';
+}
+// What was written before there was a model goes out now that there is one.
+function sendWaiting(){
+  if(!state.settings.model||state.busy||!_queue.length) return;
+  const q=unqueue(false); if(q) send(q.message,q.presentation);
+}
 
 // ---- RENDERING --------------------------------------------------------------
 let _userMsgIdx=0;
@@ -1773,6 +1986,10 @@ const _ICO={
 const REPLY_ACTIONS_HTML=
   '<button class="msg-act-btn" type="button" data-act="copy" title="Copy reply" aria-label="Copy reply">'+_ICO.copy+'<span>Copy</span></button>'+
   '<button class="msg-act-btn" type="button" data-act="regen" title="Regenerate this reply" aria-label="Regenerate this reply">'+_ICO.redo+'<span>Regenerate</span></button>';
+// Beside Regenerate, while there is another version to go back to (see offerOtherVersion).
+const OTHER_VERSION_HTML=
+  '<button class="msg-act-btn" type="button" data-act="swap" title="Show the other version" aria-label="Show the other version">'+
+  '<svg class="ico sm" aria-hidden="true"><use href="#i-back"/></svg><span>Other version</span></button>';
 function _wireCopy(btn, getText){
   btn.onclick=()=>{
     const label=btn.querySelector('span'), icon=btn.querySelector('use');
@@ -1781,16 +1998,29 @@ function _wireCopy(btn, getText){
       // The label is hidden on the icon-only toolbar, so the icon answers too.
       if(icon) icon.setAttribute('href','#i-check');
       setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy');},1400);
-    }).catch(()=>{ label.textContent='Failed'; });
+    }).catch(()=>toast('This could not be copied. Select the text and press '+MOD_KEY+'+C.',true));
   };
 }
 function wireMsgActions(row, idx, rawText, displayText){
-  _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row.querySelector('.bubble').textContent||'');
+  // The words, not the bubble: that ended in the names of the files, stuck to the last word.
+  _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row._displayMessage||'');
   row.querySelector('[data-act="edit"]').onclick=()=>editMsg(idx,row,displayText??rawText);
+}
+// Edit and Regenerate wait for the reply that is running. They used to do nothing at all then.
+function waitForReply(){
+  if(state.busy) toast('Wait for the reply to finish, or stop it first.');
+  return state.busy;
+}
+// Everything after the message goes with its old answer, and nothing brings it back. With later
+// messages there, say so first.
+function confirmRewind(row,opts,go){
+  const rows=[...getThread().querySelectorAll('.msg-row.user')], later=rows.length-1-rows.indexOf(row);
+  if(later<1){ go(); return; }
+  showConfirm((later===1?'The message you sent after it, and its reply,':'The '+later+' messages you sent after it, and their replies,')+' will be removed from this chat.',go,opts);
 }
 // Regenerate: find the user turn this reply answered and re-run it.
 function regenerate(replyRow){
-  if(state.busy) return;
+  if(waitForReply()) return;
   const thread=getThread();
   const kids=[...thread.children];
   let userRow=null;
@@ -1801,7 +2031,20 @@ function regenerate(replyRow){
   const rows=[...thread.querySelectorAll('.msg-row.user')];
   const idx=rows.indexOf(userRow);
   const text=userRow._rawMessage||userRow.querySelector('.bubble').textContent||'';
-  streamEdit(idx,text);
+  confirmRewind(userRow,{title:'Regenerate this reply?',ok:'Regenerate'},()=>streamEdit(idx,text));
+}
+// Edit and Regenerate name a message by the id the gateway gave it. Its place on the page is not
+// its place in the saved chat once a long chat has been trimmed here or condensed there: sending
+// that replaced an older message and deleted everything after it. A turn stopped early can end
+// before the page heard the id, so ids are also read back from the saved chat, newest first.
+function adoptIds(cur){
+  if(cur.id!==state.currentId) return;
+  const rows=[...log.querySelectorAll('.msg-row.user')], saved=(cur.messages||[]).filter(m=>m.role==='user');
+  while(rows.length&&saved.length){
+    const row=rows.pop(), m=saved.pop();
+    if(String(m.content||'').trim()!==String(row._rawMessage||'').trim()) return;
+    row._id=m.id;
+  }
 }
 const UPLOAD_MARKER='.cagentic/uploads/';
 function _splitUserPayload(raw, explicitAttachments){
@@ -1829,20 +2072,37 @@ function _splitUserPayload(raw, explicitAttachments){
 function _userAttachmentsHTML(attachments){
   if(!attachments.length) return '';
   return '<div class="user-attachments" aria-label="Attachments">'+attachments.map(a=>
-    '<span class="user-attachment"><svg class="ico sm" aria-hidden="true"><use href="#i-attach"/></svg>'+
-    '<span class="user-attachment-name">'+esc(a.name)+'</span>'+
-    (a.size?'<span class="user-attachment-size">'+esc(fmtBytes(a.size))+'</span>':'')+'</span>'
+    '<span class="user-attachment"'+(/\.(png|jpe?g|gif|webp|bmp)$/i.test(a.path)?' data-picture="'+esc(a.path)+'"':'')+'>'+
+    '<svg class="ico sm" aria-hidden="true"><use href="#i-attach"/></svg>'+
+    '<span class="user-attachment-name">'+esc(a.name)+'</span></span>'
   ).join('')+'</div>';
+}
+// A picture that was sent is shown, not named. An <img src> can't carry the page's token, so the
+// bytes are fetched like everything else. One that is gone keeps its name.
+const _pictures=new Map();
+function showPictures(row){
+  row.querySelectorAll('[data-picture]').forEach(async el=>{
+    const path=el.dataset.picture;
+    try{
+      if(!_pictures.has(path)){
+        const r=await fetch('/api/upload?path='+encodeURIComponent(path)); if(!r.ok) return;
+        _pictures.set(path,URL.createObjectURL(await r.blob()));
+      }
+    }catch(e){ return; }
+    const img=document.createElement('img'); img.className='user-picture'; img.alt=img.title=el.textContent;
+    img.onload=()=>{ el.replaceWith(img); scrollDown(); };
+    img.src=_pictures.get(path);
+  });
 }
 function addUser(text,presentation={}){
   const parsed=_splitUserPayload(text,presentation.attachments);
   const displayText=presentation.displayText!==undefined?presentation.displayText:parsed.text;
   const idx=_userMsgIdx++;
   const r=document.createElement('div'); r.className='msg-row user'; r.dataset.idx=idx;
-  r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments;
+  r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
-  wireMsgActions(r,idx,text,displayText);
+  wireMsgActions(r,idx,text,displayText); showPictures(r);
   getThread().appendChild(r); foldLong(r); trimThread(); scrollDown(true); return r;
 }
 // A pasted log or file filled several screens before the answer. It folds, and opens on request.
@@ -1870,58 +2130,93 @@ function truncateAfter(row, includeSelf){
   // current zero-based position. Keep the next locally assigned index aligned
   // after truncating an earlier branch of the conversation.
   _userMsgIdx=thread.querySelectorAll('.msg-row.user').length;
+  return toRemove;
 }
 
-// reconcileCurrent() re-renders the chat from the saved session, which wipes the
-// error note the stream already showed. Carry the reason into the note it adds, or
-// a model that fails to load (Mac, Dec 2026) reads only as "could not be completed".
-function withReason(summary,reason){
-  const why=String(reason||'').trim();
-  return why?summary+' '+why:summary+' The conversation was restored to the gateway state.';
-}
+// Draws the chat again from what is saved, where a failed reply says why it failed. `message` is
+// for what the chat doesn't know, such as a message that was never accepted.
 async function reconcileCurrent(message){
   try{
-    const b=await api('/api/bootstrap'), current=requireCurrent(b);
+    const b=await api('/api/bootstrap'); let current=requireCurrent(b);
     state.chats=b.chats||[]; state.projects=b.projects||[];
+    if(current.id!==state.currentId&&state.chats.some(c=>c.id===state.currentId)) current=requireCurrent(await api('/api/chats/load',{id:state.currentId}));
     clearViewport(); setCurrent(current); renderSessions(); setConnectionState('online');
-    if(message) addNote(message,true);
+    const last=(current.messages||[]).at(-1);
+    if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
     return true;
   }catch(e){
     setConnectionState('offline'); setBootReady(false);
-    addNote('The gateway could not confirm the saved conversation. Reload this page before continuing.',true);
+    addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
     return false;
   }
 }
-async function streamEdit(idx,text){
-  resetLive();
-  showThinking(); setBusy(true); compactOrb(true);
+// Regenerate used to throw the old reply away, and the new one is not always better. What Edit or
+// Regenerate replaced stays with the saved chat until the next message is sent; pressing this
+// again switches back.
+function offerOtherVersion(row){
+  getThread().querySelectorAll('[data-act="swap"]').forEach(b=>b.remove());
+  const replies=row&&row._replaced?[...getThread().querySelectorAll('.msg-row.assistant .msg-actions.reply')]:[];
+  const regen=replies.length&&replies[replies.length-1].querySelector('[data-act="regen"]');
+  if(!regen) return;
+  regen.insertAdjacentHTML('afterend',OTHER_VERSION_HTML);
+  regen.nextElementSibling.onclick=async()=>{
+    if(waitForReply()) return;
+    try{ setCurrent(await api('/api/chat/swap',{id:row._id,...shownChat()})); getThread().querySelector('[data-act="swap"]')?.focus({preventScroll:true}); }
+    catch(e){ toast(e.status?e.message:'The other version could not be opened. Try again.',true); }
+  };
+}
+// Stopped or failed before a word was written, an edit is undone here as it is in the gateway.
+// Gives what is left to do once the turn is over, or null when the new reply stays.
+function undoEmptyEdit(){
+  const undo=live.undoEdit, thread=getThread(), kids=[...thread.children]; live.undoEdit=null;
+  if(!undo||kids.slice(kids.indexOf(live.userRow)+1).some(el=>el.querySelector('.tool-row')||[...el.querySelectorAll('.msg-body')].some(b=>b.textContent.trim()))) return null;
+  return undo();
+}
+// Resolves to false when the gateway refused and nothing was changed. `edit` is the editor the new
+// text came from: `cancel` puts the old text back, `reopen` offers the new one again.
+async function streamEdit(idx,text,edit){
+  const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
+  resetLive(); live.userRow=target;
+  showThinking(); setBusy(true); compactOrb(true); input.focus({preventScroll:true});
+  _abortCtrl=new AbortController();
   try{
-    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:idx,message:text})});
+    if(target&&!target._id) adoptIds(requireCurrent(await api('/api/bootstrap')));
+    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text,...shownChat()}),signal:_abortCtrl.signal});
+    if(response.status===409){
+      const why=String((await response.json().catch(()=>({}))).error||'');
+      clearThinking(); finishTurn(false,false); addNote(why||'This message can\u2019t be sent again.',true); return false;
+    }
     if(!response.ok||!response.body) throw new Error('Edit request failed'+(response?' ('+response.status+')':'')+'.');
-    const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
     if(target){
       // The indicator was appended after the turn being regenerated, so the
       // history truncation removes it along with the stale reply. Reattach the
       // same live node (and its running timer) before consuming the new stream.
-      const thinking=live.thinking;
-      truncateAfter(target,false);
+      const thinking=live.thinking, was={id:target._id,replaced:target._replaced}, gone=truncateAfter(target,false).filter(el=>el!==thinking);
       if(thinking&&!thinking.isConnected){ getThread().appendChild(thinking); scrollDown(); }
+      live.undoEdit=()=>{
+        truncateAfter(target,false); getThread().append(...gone); _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
+        target._id=was.id; target._replaced=was.replaced; if(edit) edit.cancel();
+        return edit?edit.reopen:()=>{};
+      };
     }
     setConnectionState('online');
     const outcome=await readSSE(response,handle);
     clearThinking();
-    if(state.busy) finishTurn(!outcome.hadError,!outcome.hadError);
-    if(outcome.hadError) await reconcileCurrent(withReason('The edited turn could not be completed.',outcome.errorText));
+    const undone=outcome.hadError?undoEmptyEdit():null;
+    if(state.busy) finishTurn(!outcome.hadError,!undone&&!outcome.refused);
+    if(undone){ addNote('There is no new reply, so the old one is back. '+(outcome.errorText||''),true); undone(); return; }
+    if(outcome.refused) await reconcileCurrent(outcome.errorText);
+    else if(target){ target._replaced=true; offerOtherVersion(target); }
   }catch(e){
-    if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false,false); return; }
+    if(e&&e.name==='AbortError') return;
     setConnectionState('offline'); clearThinking();
     if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The edit was interrupted. The conversation was restored to the gateway state.');
+    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
   }
 }
 
 function editMsg(idx,row,origText){
-  if(state.busy) return;
+  if(waitForReply()) return;
   row.classList.add('editing');
   const bubble=row.querySelector('.bubble');
   const actions=row.querySelector('.msg-actions');
@@ -1936,128 +2231,126 @@ function editMsg(idx,row,origText){
   // The label says what the button does (it sends), and the pair is the app's
   // usual solid + ghost, not a green and a red outline.
   actions.innerHTML='<button class="msg-act-btn edit-cancel" type="button" title="Cancel (Esc)"><span>Cancel</span></button>'+
-    '<button class="msg-act-btn edit-save" type="button" title="Send (Enter)"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
+    '<button class="msg-act-btn edit-save" type="button" title="Send ('+(prefs.sendKey==='mod'?MOD_KEY+'+Enter':'Enter')+')"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
   const save=()=>{
-    const newText=ta.value.trim(); if(!newText){cancel();return;}
+    if(!ta.value.trim()){cancel();return;}
+    if(!waitForReply()) confirmRewind(row,{title:'Send the edited message?',ok:'Send'},resend);
+  };
+  const resend=async()=>{
+    const newText=ta.value.trim();
     row.classList.remove('editing');
-    const mentions=originalAttachments.filter(a=>a.path).map(a=>a.path.includes(' ')?'@"'+a.path+'"':'@'+a.path).join(' ');
-    const newRaw=mentions?newText+'\n\n'+mentions:newText;
+    const newRaw=withMentions(newText,originalAttachments.filter(a=>a.path));
     row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=originalAttachments;
     bubble.innerHTML='<div class="user-message-text">'+esc(newText)+'</div>'+_userAttachmentsHTML(originalAttachments);
-    actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText);
-    streamEdit(idx,newRaw);
+    actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText); showPictures(row);
+    const reopen=()=>{
+      row.querySelector('[data-act="edit"]').click();
+      const again=row.querySelector('.edit-area'); if(again){ again.value=newText; again.dispatchEvent(new Event('input')); }
+    };
+    // Refused: the message keeps its old text, and the new text is not lost.
+    if(await streamEdit(idx,newRaw,{cancel,reopen})===false){ cancel(); restoreComposerDraft(newRaw,{displayText:newText,attachments:originalAttachments}); input.focus(); }
   };
   const cancel=()=>{
     row.classList.remove('editing');
     bubble.innerHTML=originalBubble;
-    row._rawMessage=originalRaw; row._attachments=originalAttachments;
+    row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments;
     actions.innerHTML=MSG_ACTIONS_HTML;
     wireMsgActions(row,idx,originalRaw,origText);
     actions.querySelector('[data-act="edit"]').focus();
   };
-  actions.querySelector('.edit-save').onclick=save;
-  actions.querySelector('.edit-cancel').onclick=cancel;
+  // The second half of a double click on the pencil lands on whatever is there by now. It sent
+  // the message again before there was a chance to change it, or took the cursor out of the text.
+  addEventListener('mousedown',e=>{ if(e.detail>1) e.preventDefault(); },{once:true,capture:true});
+  actions.querySelector('.edit-save').onclick=e=>{ if(e.detail<2) save(); };
+  actions.querySelector('.edit-cancel').onclick=e=>{ if(e.detail<2) cancel(); };
   ta.addEventListener('keydown',e=>{
-    if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();save();}
-    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();cancel();}
+    if(sendsMessage(e)){e.preventDefault();save();}
+    // Only the editor closes: the same Esc went on and stopped the reply being written.
+    if(e.key==='Escape'&&!e.isComposing){e.preventDefault();e.stopPropagation();cancel();}
   });
 }
-function addAssistant(html, tools, raw){
-    const r=document.createElement('div'); r.className='msg-row assistant';
-    if(raw) r._rawParts=[raw];
-    if(!html) r.classList.add('tool-only');
-    r.innerHTML=avatarHTML()+'<div class="assistant-content">'+
-      '<details class="tool-activity hidden"><summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary">Used tools</span></summary><div class="tool-list"></div></details>'+
-      '<div class="msg-body">'+(html||'')+'</div>'+
-      '<div class="msg-actions reply">'+REPLY_ACTIONS_HTML+'</div></div>';
-    wireReplyActions(r);
-    getThread().appendChild(r);
-    (tools||[]).forEach(t=>addToolRow(typeof t==='string'?{name:t}:t,true,r));
-    trimThread(); scrollDown(); return r;
-  }
+/* A reply is one row, whatever it took: the mark, then the reasoning and the tools folded at the
+   top, then what happened in the order it happened (text, plan, notes, a question), the numbers
+   and the buttons. Live and saved replies are both drawn by handle(), event by event. The page
+   had a second renderer for saved chats that made a row out of every step, and whatever was added
+   to the first was missing there. */
+function addAssistant(){
+  const r=document.createElement('div'); r.className='msg-row assistant tool-only';
+  r.innerHTML=avatarHTML()+'<div class="assistant-content">'+
+    '<details class="tool-activity hidden"><summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary">Used tools</span></summary><div class="tool-list"></div></details>'+
+    '<div class="msg-actions reply">'+REPLY_ACTIONS_HTML+'</div></div>';
+  wireReplyActions(r);
+  getThread().appendChild(r);
+  trimThread(); scrollDown(); return r;
+}
+// Add something to the reply being drawn, after everything that came before it.
+function addPart(el){
+  const row=ensureLiveAssistant();
+  row.querySelector('.msg-actions.reply').before(el);
+  keepThinkingLast(); return el;
+}
 function wireReplyActions(row){
   const acts=row.querySelector('.msg-actions.reply'); if(!acts) return;
-  _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>{
-    // Copy the reply as text the user can paste elsewhere — code blocks keep
-    // their fences, everything else loses its markup.
-    // The reply's own markdown is the faithful copy: lists keep their numbers
-    // and line breaks, which reading the rendered blocks back ran together.
-    const raw=(row._rawParts||[]).map(t=>stripHud(t)).filter(Boolean).join('\n\n');
-    if(raw) return raw;
-    const bodies=[...row.querySelectorAll('.msg-body')]; if(!bodies.length) return '';
-    const parts=[];
-    bodies.forEach(body=>body.childNodes.forEach(n=>{
-        if(n.nodeType===1&&n.classList&&n.classList.contains('codeblock')){
-          const lang=(n.querySelector('.cb-lang')||{}).textContent||'';
-          parts.push('```'+lang+'\n'+(n.dataset.raw||'')+'\n```');
-        } else if(n.nodeType===1&&(n.tagName==='OL'||n.tagName==='UL')){
-          parts.push([...n.children].map((li,i)=>(n.tagName==='OL'?(i+1)+'. ':'- ')+(li.textContent||'').trim()).join('\n'));
-        } else parts.push((n.textContent||'').trim());
-      }));
-    return parts.filter(Boolean).join('\n\n');
-  });
+  // The reply's own markdown is the faithful copy: lists keep their numbers and line breaks,
+  // which reading the rendered blocks back ran together.
+  _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>replyText(row));
   acts.querySelector('[data-act="regen"]').onclick=()=>regenerate(row);
 }
+function replyText(row){ return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n'); }
 function syncToolActivity(activity){
   if(!activity) return;
   const rows=[...activity.querySelectorAll('.tool-row')];
   if(!rows.length){ activity.classList.add('hidden'); return; }
   activity.classList.remove('hidden');
   const pending=rows.some(row=>row.classList.contains('pending'));
-  const count=rows.reduce((total,row)=>total+(parseInt(row.dataset.cnt)||1),0);
+  const count=rows.length, unrun=rows.filter(row=>row.classList.contains('unrun')).length;
+  const failed=rows.filter(row=>row.classList.contains('bad')).length-unrun;
   const label=activity.querySelector('.tool-summary');
-  if(label) label.textContent=(pending?'Using ':'Used ')+count+' tool'+(count===1?'':'s')+(pending?'\u2026':'');
+  // The rows are folded away, so what went wrong in them has to be said here.
+  const text=(pending?'Using ':'Used ')+count+' tool'+(count===1?'':'s')+(pending?'\u2026':
+    (failed?', '+failed+' failed':'')+(unrun?', '+unrun+' not run':''));
+  if(label&&label.textContent!==text) label.textContent=text;
   activity.classList.toggle('running',pending);
-  activity.classList.toggle('has-error',!pending&&rows.some(row=>row.classList.contains('bad')));
+  activity.classList.toggle('has-error',!pending&&failed>0);
 }
-// The gateway sends both a singular phrase and a plural template with every tool
-// event, so a collapsed run reads "Listed 4 directories" rather than "list_dir x4".
-// Falling back to the raw name keeps an older gateway working.
-function toolLabel(t, count){
-  const one=t.label||t.name||'';
-  if(!count||count<=1) return one;
-  const many=t.label_plural;
-  if(many) return many.replace('{n}', count);
-  return one+' \u00d7'+count;
-}
-function addToolRow(t, done, hostRow){
-  // Collapse same-name tool calls, skipping over non-tool-row elements
-  // (info notes, assistant text, etc.) so that calls across iterations
-  // of the tool loop still collapse into one row.
-  const activity=hostRow&&hostRow.querySelector('.tool-activity');
-  const thread=activity?activity.querySelector('.tool-list'):getThread();
-  let prev=null;
-  for(let el=thread.lastElementChild; el; el=el.previousElementSibling){
-    if(el.classList.contains('tool-row')){ prev=el; break; }
-  }
-  if(prev && prev.dataset.name===t.name){
-    let cnt=prev.dataset.cnt ? parseInt(prev.dataset.cnt)+1 : 2;
-    prev.dataset.cnt=cnt;
-    const nameEl=prev.querySelector('.tname');
-    if(nameEl) nameEl.textContent=toolLabel(t,cnt);
-    if(t.summary){
-      const sumEl=prev.querySelector('.tsum');
-      if(sumEl) sumEl.textContent=t.summary;
-    }
-    if(!done){ prev.classList.remove('ok','bad'); prev.classList.add('pending'); }
-    else finishToolRow(prev,t);
-    syncToolActivity(activity);
-    scrollDown(); return prev;
-  }
-  const outcome=done?(t.ok===false?' bad':' ok'):' pending';
-  const row=document.createElement('div'); row.className='tool-row'+outcome;
-  row.setAttribute('role','status'); row.setAttribute('aria-live','polite');
-  row.dataset.name=t.name||'';
+// One row for each call. Calls of one tool used to share a row that kept only the last one's
+// target and result, so of five reads you could see one file, and a failed one not at all.
+function addToolRow(t){
+  const activity=ensureLiveAssistant().querySelector('.tool-activity');
+  const row=document.createElement('div'); row.className='tool-row pending';
+  row.dataset.name=t.name||''; row._tool=t;
   /* One status mark per row: a spinner while it runs, a check when it worked,
      a cross when it failed. It used to be a check from the start (and a
      chevron for commands), so a running or failed call looked done. */
   row.innerHTML='<span class="tool-icon" aria-hidden="true"><span class="tool-spin"></span>'+
     '<svg class="ico sm tool-ok"><use href="#i-check"/></svg><svg class="ico sm tool-bad"><use href="#i-close"/></svg></span>'+
-    '<span class="tname">'+esc(toolLabel(t,1))+'</span>'+
-    (t.summary?'<span class="tsum">'+esc(t.summary)+'</span>':'')+
+    '<span class="tname">'+esc(t.ask||t.label||t.name||'')+'</span>'+
+    (t.summary?'<span class="tsum" title="'+esc(t.summary)+'">'+esc(t.summary)+'</span>':'')+
     '<span class="tres"></span>';
-  if(done) finishToolRow(row,t);
-  thread.appendChild(row); syncToolActivity(activity); scrollDown(); return row;
+  activity.querySelector('.tool-list').appendChild(row);
+  live.toolRows.set(t.id||row,row);
+  syncToolActivity(activity); scrollDown(); return row;
+}
+// Results arrive with the id of their call. The page used to keep only the last row it had
+// drawn, so with several calls in one message a row span for ever or showed another's result.
+function toolRowFor(d){
+  const row=live.toolRows.get(d.id); if(row) return row;
+  return [...live.toolRows.values()].find(r=>r.classList.contains('pending')&&r.dataset.name===(d.name||''));
+}
+// Why a call never ran, as words for a person, or '' when it did run.
+function unrunReason(line){
+  const m=/^ERROR:\s*(?:(?:permission denied|blocked by hook) \((.*)\)|((?:denied by|the user did not approve|not approved|plan mode is|dry run is|tool '\S+' is not in).*?)\.?)\s*$/i.exec(String(line||'')); if(!m) return '';
+  const why=m[1]||m[2];
+  if(/^denied by the user, who said never/i.test(why)) return 'Not run: you said never for this tool';
+  if(/^(?:user denied|denied by the user|the user did not approve)/i.test(why)) return 'You said no';
+  if(/nobody answered/i.test(why)) return 'Not run: nobody answered in time';
+  if(/^the reply was stopped/i.test(why)) return 'Stopped';
+  if(/^permission cache: never/i.test(why)) return 'Not run: you said never for this tool';
+  if(/^plan mode/i.test(why)) return 'Not run: plan mode is on';
+  if(/^dry run/i.test(why)) return 'Not run: dry run is on';
+  if(/^denied by rule/i.test(why)) return 'Not run: your rule '+why.replace(/^denied by rule\s*/i,'')+' forbids it';
+  if(/not in an enabled tool group/i.test(why)) return 'Not run: this tool is turned off in Settings';
+  return 'Not run: '+why;
 }
 // What a successful memory or skill_save call says, as words for a person:
 // "OK: remembered [m_3f2a]: Prefers tabs" -> {title:'Memory updated', text:'Prefers tabs'}.
@@ -2072,14 +2365,16 @@ function memoryChipOf(name,line){
   return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2]};
 }
 function finishToolRow(row,t){
+  const tool=row._tool||{}, name=row.querySelector('.tname'), res=row.querySelector('.tres');
   const chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
+  row.classList.remove('pending','ok','bad','unrun');
+  closeCard(row,t);
   if(chip){
     // Saving something about you is worth seeing, the way other assistants say
     // "Memory updated", with a way straight to the list to check or undo it.
-    row.classList.remove('pending','bad'); row.classList.add('ok','memory-row');
-    const n=row.querySelector('.tname'); if(n) n.textContent=chip.title;
+    row.classList.add('ok','memory-row');
+    name.textContent=chip.title;
     const sum=row.querySelector('.tsum'); if(sum) sum.remove();
-    let res=row.querySelector('.tres'); if(!res){ res=document.createElement('span'); res.className='tres'; row.appendChild(res); }
     res.textContent=chip.text.slice(0,120);
     if(!row.querySelector('.memory-manage')){
       const b=document.createElement('button'); b.type='button'; b.className='memory-manage';
@@ -2089,18 +2384,17 @@ function finishToolRow(row,t){
     syncToolActivity(row.closest('.tool-activity'));
     return;
   }
-  row.classList.remove('pending','ok','bad');
-  if(t.ok===true) row.classList.add('ok');
-  else if(t.ok===false) row.classList.add('bad');
-  let res=row.querySelector('.tres');
-  if(t.ok===true||t.ok===false){
-    if(!res){res=document.createElement('span');res.className='tres';row.appendChild(res);}
-    // The icon carries pass/fail now, so the result is just what happened, in
-    // words: no tick prefix, and no "ERROR:" (the engine's marker, not a sentence).
-    const line=String(t.first_line||'').replace(/^ERROR:\s*/i,'');
-    res.textContent=line?line.slice(0,90):(t.ok?'':'Failed');
-    res.title=line;
-  } else if(res) res.textContent='';
+  // No outcome at all: the reply ended while it ran (Stop, or the app was closed).
+  const known=t.ok===true||t.ok===false, unrun=known?unrunReason(t.first_line):'Stopped';
+  row.classList.add(t.ok===true?'ok':'bad');
+  if(unrun) row.classList.add('unrun');
+  // "Ran command" is for one that ran; the others keep what was asked for.
+  name.textContent=(unrun?tool.ask:tool.label)||tool.label||tool.name||'';
+  // The icon carries pass/fail now, so the result is just what happened, in
+  // words: no tick prefix, and no "ERROR:" (the engine's marker, not a sentence).
+  const line=unrun||String(t.first_line||'').replace(/^ERROR:\s*/i,'')||(t.ok?'':'Failed');
+  res.textContent=line.slice(0,90);
+  res.title=line.slice(0,300);
   // The header counted "Using 3 tools…" and was never told the calls had
   // finished, so it said "Using" under a completed answer.
   syncToolActivity(row.closest('.tool-activity'));
@@ -2126,26 +2420,49 @@ function toast(text,isErr,action){
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
 }
-function addCompactMark(d){
-  const n=document.createElement('div'); n.className='compact-mark'; n.setAttribute('role','status');
-  const freed=(+d.before||0)-(+d.after||0);
-  n.textContent='Older messages condensed'+(freed>0?', '+fmtTokens(freed)+' tokens freed':'');
-  getThread().appendChild(n); scrollDown();
+// Where the model's own view of a long chat begins, above *row*. It said "Older messages condensed,
+// 35 tokens freed" over reply after reply, which told nobody what had happened to their chat.
+// There is one line at most, in the same place live and after a reload, and nothing is removed.
+function markSummary(row){
+  getThread().querySelectorAll('.compact-mark').forEach(n=>n.remove());
+  if(!row||!row.previousElementSibling) return;
+  const n=document.createElement('div'); n.className='compact-mark'; n.setAttribute('role','note');
+  n.textContent='The model gets a summary of the messages above';
+  n.title='This chat is longer than the model can read at once. You still have every message.';
+  row.before(n);
+}
+// A note stands where it happened: inside the reply once there is one, above it until then. All
+// of them used to go to the end of the chat, below a reply that went on growing above them.
+function placeNote(n){
+  if(live.row&&live.row.isConnected) addPart(n); else { getThread().appendChild(n); keepThinkingLast(); }
+  scrollDown();
+}
+// What /help, /models and /diag answer: lines, many of them a name and its meaning lined up with
+// spaces for the terminal. Run together they were one solid paragraph.
+function noteLines(p,text){
+  p.classList.add('lines');
+  text.split('\n').forEach(line=>{
+    const pair=/^(\s*\S.*?)\s{2,}(\S.*)$/.exec(line);
+    (pair?pair.slice(1):[line]).forEach(part=>{
+      const cell=document.createElement('span'); cell.textContent=part||' '; if(!pair) cell.className='whole'; p.append(cell);
+    });
+  });
 }
 // A line about the chat itself. `how` is true for a problem, or {bad, actions:[{label, run}]}:
 // a problem with a known way out carries the button for it, so nobody has to go looking.
 function addNote(text, how){
-  const {bad=false,actions=[]}=how&&typeof how==='object'?how:{bad:!!how};
+  const {bad=false,actions=[],once=false}=how&&typeof how==='object'?how:{bad:!!how};
   text=String(text||'').trim();
   // Engine notes are written lowercase for the terminal ("the 54 enabled
   // tools take…"); in the chat they read as sentences.
   if(text) text=text.charAt(0).toUpperCase()+text.slice(1);
   // The context-size warning arrived on every turn, so a chat grew one
-  // identical paragraph per message. Say a note once per chat.
-  if(!bad&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
+  // identical paragraph per message. Those are said once per chat.
+  if(once&&text&&[...getThread().querySelectorAll('.note-row:not(.err)')].some(el=>el.firstChild.textContent===text)) return null;
   const n=document.createElement('div'); n.className='note-row'+(bad?' err':'');
   n.setAttribute('role',bad?'alert':'status');
-  const p=document.createElement('div'); p.className='note-text'; p.textContent=text; n.append(p);
+  const p=document.createElement('div'); p.className='note-text'; n.append(p);
+  if(text.includes('\n')) noteLines(p,text); else p.textContent=text;
   if(actions.length){
     const row=document.createElement('div'); row.className='note-acts';
     actions.forEach(a=>{
@@ -2156,8 +2473,95 @@ function addNote(text, how){
     });
     n.append(row);
   }
-  getThread().appendChild(n); scrollDown();
+  placeNote(n); return n;
+}
+// Approval and question cards sit in the reply, below what led to them, and belong to the row of
+// their tool call. Once that call has a result the row says how it went and the card is done.
+function placeCard(box,tool,settle){
+  const waiting=[...live.toolRows.values()].filter(r=>r.classList.contains('pending'));
+  // A model may write `bash` where the card says `run_bash`: then it is the call that waits.
+  const row=waiting.filter(r=>r.dataset.name===tool).pop()||waiting.pop();
+  if(row) row._closeCard=settle;
+  addPart(box); scrollDown();
+}
+// The turn is parked on the answer, so the card gets the keyboard. Not while a dialog is open, not
+// if the user is mid-sentence in the composer, and not while they read further up: a button out of
+// sight would take the next Enter or Space for a yes.
+function focusCard(box){
+  const target=box.querySelector('.ask-input,.perm-btns .yes');
+  if(target&&_stick&&!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) target.focus({preventScroll:true});
+}
+function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; if(close) close(t); }
+// Why a reply ends where it does: stopped, failed or cut off. Saved with the chat (`ending`), so
+// this line is the same live and after coming back to it, where the reason used to be gone and
+// only the question was left. The sentences are written for the terminal too, so the part that only
+// says what a button here does is left out.
+const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Turn thinking off, or raise|Then send your message again\.$|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
+function endingText(text,ways){
+  if(!ways.length) return text;
+  return text.replace(SAID_BY_BUTTON,'').replace(/^"([^"]+)"(?= isn't installed)/,(all,name)=>modelTitle(name));
+}
+function addEnding(e){
+  if(!e||!e.text) return null;
+  const failed=e.how==='failed', n=document.createElement('div');
+  n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
+  n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
+  getThread().appendChild(n); paintEnding(n); scrollDown();
+  // Until it has looked again, the page still believes what this failure just disproved.
+  const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'?memPoll():null;
+  if(look) look.then(()=>{ n.looked=true; paintEnding(n); });
   return n;
+}
+// Drawn again when a model comes, goes or loads: once the missing model is back or Ollama is
+// running, what is left to do is to ask again.
+function paintEnding(n){
+  const ways=waysOut(n.ending,n), box=n.querySelector('.note-acts'), now=ways.map(w=>w[0]).join('|');
+  if(n.busy||n.shown===now) return;
+  n.shown=now;
+  n.querySelector('.note-text').textContent=endingText(n.ending.text,ways);
+  box.replaceChildren(...ways.map(([label,run,during])=>{
+    const b=document.createElement('button'); b.type='button'; b.className='note-act'; b.textContent=label;
+    b.onclick=async()=>{
+      if(state.busy||n.busy) return;
+      if(during){ n.busy=b.disabled=true; b.textContent=during; }
+      await run();
+      if(during){ n.busy=false; n.shown=''; paintEnding(n); }
+    };
+    return b;
+  }));
+}
+function paintLastEnding(){ const n=log.querySelector('.j-thread > .ending:last-child'); if(n&&n.ending) paintEnding(n); }
+// What can be done about an ending, the likeliest first: by its `code` (see ERROR_CODES in
+// ollama_client.py), and by what its text says. Each of these ended with advice to follow elsewhere.
+function waysOut({how,code,text},note){
+  const spec=state.settings.model||'', says=what=>text.includes(what);
+  const again=['Try again',()=>regenerate(note)], go=['Continue',()=>send('Continue')];
+  const other=['Try another model',()=>toggleModelMenuSoon(0,()=>regenerate(note))];
+  const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:'#tn-'+dial})];
+  const setup=(label,at)=>[label,()=>openSettings('models',{focus:at})];
+  // Words that did arrive have Copy and Regenerate under them. A thought alone, or nothing, does not.
+  if(how==='stopped') return note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
+  if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
+  if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
+  if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
+    :[['Start Ollama',async()=>{ if(await startOllama()){ note.busy=false; regenerate(note); } },'Starting…'],other];
+  if(code==='not_installed') return note.looked&&modelState(spec).kind!=='missing'?[again,other]:[other,['Download it',()=>findModel(spec,true)]];
+  if(code==='cant_run'||says('Pick another model.')) return [other];
+  if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
+  if(code==='no_memory') return [other,tune('Lower the context length','num_ctx'),again];
+  if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],...(says('context length')&&_ctxUsage?.adjustable?[tune('Raise the context length','num_ctx')]:[])];
+  if(says('Turn thinking off')) return [tune('Change it in Tuning','think'),again,other];
+  if(says('"Give up after"')) return [again,other,tune('Wait longer','read_timeout')];
+  if(says('refused the API key')) return [setup('Change the key','#stProviders'),other];
+  if(/address in Settings > Models/.test(text)) return [again,setup('Change the address',modelParts(spec).provider==='openai'?'#setOpenaiBase':'#setOllamaHost')];
+  return [again,other];
+}
+// The question goes along: a chat that is full is no use, but what was just asked still is.
+async function askInNewChat(note){
+  let row=note; while(row&&!row.matches('.msg-row.user')) row=row.previousElementSibling;
+  await newChat();
+  if(row&&!getThread().contains(row)) restoreComposerDraft(row._rawMessage||row.querySelector('.bubble')?.textContent||'',{attachments:row._attachments});
+  input.focus();
 }
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
@@ -2166,11 +2570,12 @@ function showPermission(d){
   // know it. The id alone meant nothing to anyone who had not read the source.
   const what=d.label||('Use '+String(d.tool||'a tool').replace(/_/g,' '));
   box.innerHTML='<div class="pq"><span class="pq-kicker">Approval needed</span><strong class="pq-what">'+esc(what)+'</strong>'+
-    (d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
+    (d.summary&&!d.request?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
   // Show the patch before the buttons — approving a file change you can't see
   // is exactly what this preview exists to prevent.
   if(d.diff){
-    const pre=document.createElement('pre'); pre.className='perm-diff';
+    const pre=document.createElement('pre'); pre.className='perm-diff'; pre.tabIndex=0;
+    pre.setAttribute('aria-label','The change');
     d.diff.split('\n').forEach(line=>{
       const span=document.createElement('span');
       span.className = line.startsWith('+++')||line.startsWith('---') ? 'dh'
@@ -2180,12 +2585,21 @@ function showPermission(d){
       span.textContent=line+'\n'; pre.appendChild(span);
     });
     box.appendChild(pre);
+  } else if(d.plan){
+    // Drawn like a reply: it is one, and the raw version was a wall of ** and ##.
+    const plan=document.createElement('div'); plan.className='perm-plan msg-body'; plan.tabIndex=0;
+    plan.innerHTML=md(d.plan); box.appendChild(plan);
+  } else if(d.request){
+    // The whole of it. The summary is one cut line, and the end of a long command
+    // is exactly the part that matters.
+    const pre=document.createElement('pre'); pre.className='perm-diff perm-req';
+    pre.textContent=d.request; pre.tabIndex=0; box.appendChild(pre);
   }
-  // What the user needs to know before deciding, not after: which sandbox a
-  // command will run under, and whether it asked for network access.
+  // What the user needs to know before deciding, not after: what a command can
+  // reach, and whether it asked for the network.
   const facts=[];
-  if(d.sandbox) facts.push({text:d.sandbox, warn:/unconfined/.test(d.sandbox)});
-  if(d.network) facts.push({text:'requests network access', warn:true});
+  if(d.sandbox) facts.push({text:d.sandbox, warn:!!d.unconfined});
+  if(d.network) facts.push({text:'Asks for the network', warn:true});
   if(d.note) facts.push({text:d.note, warn:true});
   if(facts.length){
     const row=document.createElement('div'); row.className='perm-facts';
@@ -2197,25 +2611,42 @@ function showPermission(d){
     box.appendChild(row);
   }
   const btns=document.createElement('div'); btns.className='perm-btns';
-  const answer=(a,past,rule)=>{
-    const denied=a==='no';
+  const summary=d.plan?'':d.summary||String(d.request||'').split('\n')[0].slice(0,120);
+  const decide=(past,denied)=>{
     box.classList.add('decided');
-    box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(d.summary?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'</div>'+
+    box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(summary?'<span class="pq-sum">'+esc(summary)+'</span>':'')+'</div>'+
       '<div class="perm-decided'+(denied?' denied':'')+'"><svg class="ico sm" aria-hidden="true"><use href="#'+(denied?'i-close':'i-check')+'"/></svg>'+esc(past)+'</div>';
+  };
+  const answer=(a,past,rule)=>{
+    decide(past,a==='no');
     // The buttons that had focus are gone; go back to the composer, not <body>.
     if(!_visibleDialog()) input.focus();
-    fetch('/api/permission',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})});
+    // "Approved" is only true once Cagentic has taken the answer.
+    postAnswer('/api/permission',rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})
+      .then(taken=>{ if(!taken&&a!=='no') decide('Too late: this was no longer waiting, so nothing ran',true); });
+    if(a!=='always'&&a!=='rule') return;
+    // The way back, where it was given. Settings > Tools lists it too.
+    const undo=document.createElement('button'); undo.type='button'; undo.className='perm-undo'; undo.textContent='Undo';
+    undo.onclick=async()=>{
+      try{ await api('/api/settings',{ask_again:rule||d.tool}); decide('Approved once. You will be asked next time'); }
+      catch(e){ toast(e.message||'That could not be undone. Try again.',true); }
+    };
+    box.querySelector('.perm-decided').append(undo);
   };
   const choices=[['yes','Approve','Approved',null]];
   // Offer the narrow standing grant ahead of the blanket one — "always allow
   // git status" is a far smaller decision than "always allow every command".
-  if(d.rule) choices.push(['rule','Always allow '+d.rule,'Always allowed: '+d.rule,d.rule]);
-  choices.push(['always','Always allow this tool','Always allowed',null]);
-  choices.push(['no','Deny','Denied',null]);
+  // Both end when Cagentic closes, and say so.
+  if(d.rule){
+    const covers=d.rule_label||d.rule;
+    choices.push(['rule','Always allow '+covers,'Approved. Won’t ask again for '+covers+' until you close Cagentic',d.rule]);
+  }
+  if(!d.once) choices.push(['always','Always allow '+(d.any_label||'this tool'),'Approved. Won’t ask again for '+(d.any_label||'this tool')+' until you close Cagentic',null]);
+  choices.push(d.plan?['no','Keep planning','Not approved',null]:['no','Deny','Denied',null]);
   choices.forEach(([a,l,p,rule])=>{
     const b=document.createElement('button'); b.type='button';
     b.className=a==='rule'?'rule':a; b.textContent=l;
+    if(a==='rule'||a==='always') b.title='Until you close Cagentic';
     if(a==='yes') b.innerHTML=esc(l)+'<kbd>Enter</kbd>';
     if(a==='no') b.innerHTML=esc(l)+'<kbd>Esc</kbd>';
     b.onclick=()=>answer(a,p,rule); btns.appendChild(b);
@@ -2223,37 +2654,54 @@ function showPermission(d){
   // Esc denies while focus is inside the prompt. Scoped to the box, and stopped
   // here, so it is not also read as "stop the reply".
   box.addEventListener('keydown',e=>{
-    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); answer('no','Denied',null); }
+    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); btns.querySelector('.no').click(); }
   });
-  box.appendChild(btns); getThread().appendChild(box); scrollDown(true);
-  // The turn is parked on this answer, so the answer gets the keyboard: Enter
-  // approves at once. It used to need the mouse or a long Shift+Tab. Not while a
-  // dialog is open, and not if the user is mid-sentence in the composer.
-  if(!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) btns.querySelector('.yes').focus({preventScroll:true});
+  box.appendChild(btns);
+  placeCard(box,d.tool,()=>{
+    // Answered on another screen, or the reply was stopped: buttons nobody waits for go too.
+    const focused=box.contains(document.activeElement); box.remove();
+    if(focused&&!_visibleDialog()) input.focus();
+  });
+  // Enter approves at once. It used to need the mouse or a long Shift+Tab.
+  focusCard(box);
+}
+
+// Whether the turn that asked was still waiting for this answer.
+async function postAnswer(url,body){
+  try{
+    const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    return r.ok;
+  }catch(e){ return false; }
 }
 
 // The model asking *us* something. Distinct from an approval: it wants information, not
 // permission, and the turn is parked on the answer exactly the same way. Before this the tool
 // was terminal-only, so on the web the model was told to ask in its reply instead — which turned
 // a question with defined options into prose somebody had to answer in prose.
-function showQuestion(d){
+function showQuestion(d,saved){
   const box=document.createElement('div'); box.className='perm-box ask-box';
   box.setAttribute('role','group'); box.setAttribute('aria-label','Question');
-  box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>';
-
-  const send=(text)=>{
+  const question='<div class="pq">'+esc(d.question||'')+'</div>';
+  // The question stays in the chat with its answer: what follows makes no sense without them.
+  const settle=(text,denied)=>{
+    const focused=box.contains(document.activeElement);
     box.classList.add('decided');
-    box.innerHTML='<div class="pq">'+esc(d.question||'')+'</div>'
-      +'<div class="perm-decided">'+esc(text)+'</div>';
-    fetch('/api/answer',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({id:d.id,answer:text})});
+    box.innerHTML=question+'<div class="perm-decided'+(denied?' denied':'')+'">'+esc(text)+'</div>';
+    if(focused&&!_visibleDialog()) input.focus();
+  };
+  if(saved){ addPart(box); settle(d.answer||'Not answered',!d.answer); return; }
+  box.innerHTML=question;
+  const send=(text)=>{
+    settle(text);
+    postAnswer('/api/answer',{id:d.id,answer:text})
+      .then(taken=>{ if(!taken) settle('Too late: this was no longer waiting for an answer',true); });
   };
 
   const options=Array.isArray(d.options)?d.options.filter(Boolean):[];
   if(options.length){
     const btns=document.createElement('div'); btns.className='perm-btns';
     options.forEach(opt=>{
-      const b=document.createElement('button');
+      const b=document.createElement('button'); b.type='button';
       b.className='yes'; b.textContent=opt;
       b.onclick=()=>send(opt); btns.appendChild(b);
     });
@@ -2261,7 +2709,7 @@ function showQuestion(d){
   }
 
   // Always offer free text, even with options: a list the model wrote may not contain the
-  // answer, and being unable to say so would park the turn for five minutes.
+  // answer, and the turn is parked until there is one.
   const row=document.createElement('div'); row.className='ask-row';
   const field=document.createElement('input');
   field.type='text'; field.className='ask-input';
@@ -2271,17 +2719,19 @@ function showQuestion(d){
   go.type='button'; go.className='yes'; go.textContent='Answer';
   const submit=()=>{ const v=field.value.trim(); if(v) send(v); };
   go.onclick=submit;
-  field.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); submit(); } });
+  field.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); submit(); } });
   row.appendChild(field); row.appendChild(go); box.appendChild(row);
 
-  getThread().appendChild(box); scrollDown(true);
-  field.focus();
+  placeCard(box,'ask_user_question',t=>{
+    if(!box.classList.contains('decided')) settle(t.ok?t.result||t.first_line:'Not answered',!t.ok);
+  });
+  focusCard(box);
 }
 
 // ---- SSE STREAM READER (shared) -------------------------------------------
 async function readSSE(response, onEvent){
   if(!response||!response.body) throw new Error('Response stream is unavailable.');
-  const reader=response.body.getReader(), dec=new TextDecoder(); let buf='', ended=false, hadError=false, errorText='';
+  const reader=response.body.getReader(), dec=new TextDecoder(); let buf='', ended=false, hadError=false, errorText='', refused=false;
   while(true){
     let chunk;
     try{chunk=await reader.read();}catch(e){
@@ -2293,7 +2743,8 @@ async function readSSE(response, onEvent){
     while((i=buf.indexOf('\n\n'))>=0){ const line=buf.slice(0,i); buf=buf.slice(i+2);
       if(line.startsWith('data: ')){
         let event; try{event=JSON.parse(line.slice(6));}catch(e){throw new Error('The gateway sent an invalid stream event.');}
-        if(event.kind==='error'){ hadError=true; errorText=String((event.data&&event.data.text)||''); }
+        // `refused`: the turn never began, so the saved chat doesn't have this message.
+        if(event.kind==='error'){ hadError=true; errorText=String((event.data&&event.data.text)||''); refused=!!(event.data&&event.data.refused); }
         onEvent(event);
         /* "end" is the turn's last word. Waiting for the socket to close as well
            kept Stop showing, and the next message queued, for as long as the
@@ -2305,44 +2756,31 @@ async function readSSE(response, onEvent){
     if(ended) break;
   }
   if(!ended) throw new Error('Response stream ended before completion.');
-  return {hadError,errorText};
+  return {hadError,errorText,refused};
 }
 
 // ---- LIVE TURN --------------------------------------------------------------
-let live={row:null,body:null,raw:'',toolRow:null,thinking:null,thinkBox:null,turnStart:null,tokensIn:0,tokensOut:0};
+// The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is final.
+const newLive=()=>({row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,turnStart:null,tokensIn:0,tokensOut:0});
+let live=newLive();
 let _liveRenderFrame=0;
 let _liveLastPaint=0;
 function resetLive(){
   if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
   _liveRenderFrame=0;
-  live={row:null,body:null,raw:'',toolRow:null,thinking:null,thinkBox:null,turnStart:null,tokensIn:0,tokensOut:0};
+  live=newLive();
 }
 function ensureLiveAssistant(){
   if(live.row&&live.row.isConnected) return live.row;
-  live.row=addAssistant('');
+  live.row=addAssistant();
   // Copy and Regenerate appear when the reply is finished: while it streamed
   // they looked ready, but Regenerate did nothing and Copy took half a reply.
   live.row.classList.add('live');
   return live.row;
 }
 function ensureLiveBody(){
-  const row=ensureLiveAssistant();
-  let body=row.querySelector('.msg-body:not([data-settled])');
-  if(!body){
-    body=document.createElement('div'); body.className='msg-body';
-    row.querySelector('.msg-actions.reply').before(body);
-  }
-  live.body=body; live.raw=''; return body;
-}
-// Keep each finished stretch of the live reply as markdown, for Copy.
-function stashLiveRaw(){
-  if(live.row&&live.raw) (live.row._rawParts=live.row._rawParts||[]).push(live.raw);
-}
-function settleLiveSegment(){
-  stashLiveRaw();
-  if(live.body){ flushLiveBody(); live.body.classList.remove('cursor'); live.body.dataset.settled='true'; }
-  finishThinking();
-  live.body=null; live.raw='';
+  const body=document.createElement('div'); body.className='msg-body';
+  addPart(body); live.body=body; live.raw=''; return body;
 }
 // md() parses a whole document, so running it on a half-arrived reply makes the
 // block structure flicker frame to frame: an unterminated ``` fence renders as
@@ -2353,41 +2791,54 @@ function settleLiveSegment(){
 // while the viewport is pinned to the bottom, which is what made the page bob
 // as it streamed. Complete the document before rendering it.
 function completeStreamingMarkdown(src,final){
-  let s=src||'';
-  // An odd number of fences means one is still open. Close it so the code
-  // renders as code from its first line rather than reflowing when it ends.
-  if(((s.match(/```/g)||[]).length)%2){ s+=(s.endsWith('\n')?'':'\n')+'```'; }
-  // Hold back a trailing line that is a block marker with nothing after it yet,
-  // or a table row whose delimiter has not arrived. One line of latency buys a
-  // stable layout; the next delta is milliseconds away.
-  if(final) return s;
-  const lines=s.split('\n');
-  // The line still being typed: hold it back while it is nothing but the start
-  // of a block marker. "1" is a paragraph, "1." is a paragraph, "1. go" is a
-  // list item — rendering the first two and then swallowing them is itself a
-  // height change, so nothing is shown until the line means something. Only a
-  // line with no newline after it is still being typed; a terminated one is
-  // final content and must render.
-  if(!s.endsWith('\n')&&lines.length){
-    const last=lines[lines.length-1];
-    if(last.trim()&&/^\s*(?:[-*+>|]+|#{1,6}|\d+[.)]?)\s*$/.test(last)) lines.pop();
+  const s=src||''; if(final) return s;
+  const lines=_lines(s); let last=lines.pop();   // the line still being typed
+  for(let i=0;i<lines.length;i++) if(_FENCE.test(lines[i])&&(i=_fenceEnd(lines,i))>=lines.length)
+    return lines.concat(/^\s*(?:`+|~+)\s*$/.test(last)?[]:last.replace(/`+$/,'')).join('\n');
+  // Hold it back while it is nothing but the start of a block marker or a fence. "1" is a
+  // paragraph, "1." is a paragraph, "1. go" is a list item — rendering the first two and then
+  // swallowing them is itself a height change, so nothing is shown until the line means something.
+  if(/^\s*(?:[-*+>|]+|#{1,6}|\d+[.)]?|``.*|~~~.*|\\\[?|\$\$?)\s*$/.test(last)) last='';
+  // A table is only a table once its |---| line is there in full; until then its header
+  // would be a paragraph.
+  const above=lines[lines.length-1]||'', first=!/^\s*\|/.test(above);
+  if(/^\s*\|/.test(last)&&first) last='';
+  else if(!first&&!/^\s*\|/.test(lines[lines.length-2]||'')&&/^[\s:|-]*$/.test(last)&&!(_TABLE_RULE.test(last)&&_splitRow(last).length===_splitRow(above).length)){ last=''; lines.pop(); }
+  // Close what is open in it, so a phrase is bold, code or a link from its first word and does not
+  // turn into one, with its markers in sight until then.
+  last=last.replace(/(^|[^\\])\\$/,'$1').replace(/\s*`{2,}[\w+#.-]*$/,'');
+  if((last.match(/`/g)||[]).length%2) last=last.endsWith('`')?last.slice(0,-1):last+'`';
+  else{
+    last=last.replace(/!\[[^\]]*(?:\](?:\([^)]*)?)?$/,'').replace(/(^|[^\\])\[([^\]]*)(?:\](?:\([^)]*)?)?$/,'$1$2').replace(/([^*])\*$/,'$1');
+    if((last.match(/\*\*/g)||[]).length%2) last=/\*\*\s*$/.test(last)?last.replace(/\*\*\s*$/,''):last.trimEnd()+'**';
+    else if(/(?:^|[\s(])\*[^\s*][^*]*$/.test(last)) last=last.trimEnd()+'*';
   }
-  // A table is only a table once its |---| delimiter lands; until then every
-  // row it has so far renders as a paragraph. A trailing empty element is the
-  // line that has not started yet, not a blank line, so it cannot end the run.
-  let end=lines.length;
-  while(end>0&&lines[end-1]==='') end--;
-  let cut=end;
-  while(cut>0&&/^\s*\|/.test(lines[cut-1])) cut--;
-  if(cut<end&&!lines.slice(cut,end).some(l=>l.includes('-')&&/^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(l))){
-    lines.length=cut;
-  }
-  return lines.join('\n');
+  // Maths can take several lines. A $$ or \[ inside code is none.
+  const all=lines.concat(last).join('\n');
+  let from=lines.length; while(from&&lines[from-1].trim()&&!_FENCE.test(lines[from-1])) from--;
+  const tail=lines.slice(from).concat(last).join('\n').replace(/`[^`]*`/g,'');
+  const open=[['\\[','\\]'],['\\(','\\)']].find(([a,b])=>tail.lastIndexOf(a)>tail.lastIndexOf(b));
+  if(open) return all.trimEnd()+open[1];
+  return tail.split('$$').length%2?all:all.trimEnd()+'$$';
+}
+// Only from the first block that changed. Drawing the whole reply again for every piece of text
+// threw away the reader's selection and any click on a code block's Copy, and made a long reply
+// slower with every line.
+function paintBlocks(body,blocks){
+  const old=body._blocks||[]; let same=0;
+  while(same<old.length&&same<blocks.length&&old[same]===blocks[same]) same++;
+  while(body.children.length>same) body.lastElementChild.remove();
+  if(blocks.length>same) body.insertAdjacentHTML('beforeend',blocks.slice(same).join(''));
+  body._blocks=blocks;
 }
 function paintLiveBody(final){
   _liveRenderFrame=0; _liveLastPaint=Date.now();
   if(!live.body||!live.body.isConnected) return;
-  live.body.innerHTML=md(completeStreamingMarkdown(stripHud(live.raw),final===true));
+  if(!final&&!live.planned) addPlanBlock(planSteps(live.raw));
+  const text=shownText(live.raw,final!==true);
+  // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
+  if(text.trim()) live.row.classList.remove('tool-only');
+  paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true)));
   live.body.classList.add('cursor'); scrollDown();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
@@ -2404,18 +2855,38 @@ function flushLiveBody(){
   if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
   paintLiveBody(true);
 }
-function settleLiveBody(discard=false){
+// The stretch of text being written is finished: a tool runs, a card opens, the reply ends.
+function settleLiveBody(){
   finishThinking();
-  if(!live.body) return;
-  if(discard){
-    if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
-    _liveRenderFrame=0;
-    live.body.closest('.msg-row.assistant')?.remove();
-  } else {
-    flushLiveBody(); stashLiveRaw();
-    live.body.classList.remove('cursor');
-  }
+  const body=live.body; if(!body) return;
+  flushLiveBody();
+  body.classList.remove('cursor');
+  // Kept as markdown for Copy. What held only a plan or a tool call has nothing to show.
+  if(shownText(live.raw)) (live.row._rawParts=live.row._rawParts||[]).push(live.raw); else body.remove();
   live.body=null; live.raw='';
+}
+function dropLiveBody(){
+  if(_liveRenderFrame){ clearTimeout(_liveRenderFrame); _liveRenderFrame=0; }
+  if(live.body) live.body.remove();
+  live.body=null; live.raw='';
+  if(live.row&&!live.row.querySelector('.msg-body')) live.row.classList.add('tool-only');
+}
+// The engine asked this step again and here is the new answer. Only the step goes: the whole reply
+// used to be removed, with the tools it had already used and the thoughts that led to them.
+function dropStep(){
+  live.retrying=false; finishThinking(); dropLiveBody();
+  const row=live.row, box=row&&thinkBoxOf(row), before=live.stepThoughts; live.stepThoughts=null;
+  if(box&&before){
+    box._text.data=box._text.data.slice(0,before.length); box._ms=before.ms;
+    if(before.length) labelThinkBox(box); else box.remove();
+  }
+  if(row&&!row.querySelector('.tool-row')&&row.querySelector('.assistant-content').children.length===2){ row.remove(); live.row=null; }
+}
+// The finished text of one step, live or saved, and the panels it asked for below it.
+function showAnswer(text){
+  if(!live.body&&shownText(text)) ensureLiveBody();
+  if(live.body){ live.raw=text; settleLiveBody(); }
+  renderPanels(text);
 }
 // ---- WAITING FOR THE MODEL ----------------------------------------------------
 // The wait before a local model's first word is mostly not thinking: a 21 GB model takes a minute
@@ -2521,8 +2992,8 @@ function statsRow(s){
      turn was free. */
   if(s.cost&&s.cost.spent>0) parts.push(fmtCost(s.cost.spent)+(s.cost.saved>=0.005?' (saved '+fmtCost(s.cost.saved)+')':''));
   const read=(+s.input||0)+(+s.cache_read||0);
-  if(read) facts.push('Read '+read.toLocaleString()+' tokens'+(s.cache_read?', '+(+s.cache_read).toLocaleString()+' of them from the cache':''));
-  if(out) facts.push('Wrote '+out.toLocaleString()+' tokens'+(writing>=.2?' in '+writing.toFixed(1)+' s':''));
+  if(read) facts.push('Read '+read.toLocaleString(UI_LANG)+' tokens'+(s.cache_read?', '+(+s.cache_read).toLocaleString(UI_LANG)+' of them from the cache':''));
+  if(out) facts.push('Wrote '+out.toLocaleString(UI_LANG)+' tokens'+(writing>=.2?' in '+writing.toFixed(1)+' s':''));
   if(s.load_ms>=1000) facts.push('Loading the model took '+fmtSeconds(s.load_ms));
   if(s.model) facts.push(s.model.replace(/^ollama:/,''));
   if(!parts.length) return null;
@@ -2537,81 +3008,83 @@ function placeStats(reply,stats){
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
   if(k==='model'){ waitForModel(d); return; }
+  if(k==='ping') return;
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
   if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
   // Every step of a turn starts with one. After a tool has run, a local model reads the result for
   // seconds or minutes, and the screen showed nothing at all.
   if(k==='context'&&state.busy&&!live.thinking&&live.row) showThinking(true);
-  if(k!=='thinking'&&k!=='context'&&k!=='chat_titled') finishThinking();
-  if(k==='delta'){
+  if(k!=='thinking'&&k!=='chat_titled') finishThinking();
+  if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
+  if(k==='user'){
+    if(d.id&&live.userRow) live.userRow._id=d.id;
+  } else if(k==='delta'){
     if(!live.body) ensureLiveBody();
-    live.row.classList.remove('tool-only');
     live.raw+=d.text||'';
     live.tokensOut+=Math.round((d.text||'').length/4);
     scheduleLiveBody();
-  } else if(k==='assistant'){
+  } else if(k==='assistant'||k==='narration'){
+    // `narration` is what a model says before it uses a tool when replies aren't streamed. It was
+    // left out here, and there after a reload.
     const txt=(d.text||'');
-    if(!live.body&&stripHud(txt)){ensureLiveBody();live.body.innerHTML=md(stripHud(txt));live.raw=txt;live.row.classList.remove('tool-only');}
-    else if(live.body){ live.raw=txt; flushLiveBody(); }
-    if(live.body) live.body.classList.remove('cursor');
-    renderPanels(txt);
+    showAnswer(txt);
     if(state.voiceOut){ const p=plain(txt); if(p) speak(p); }
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
-    addPlanBlock(d.steps||[]); settleLiveSegment();
+    addPlanBlock(d.steps||[],true);
   } else if(k==='tool_call'){
-    // The engine sends the plain-words label with every call. Dropping it here showed
-    // "read_file" while a reply streamed, and "Read a file" only after a reload.
-    const row=ensureLiveAssistant(); settleLiveSegment(); live.toolRow=addToolRow({name:d.name,label:d.label,label_plural:d.label_plural,summary:d.summary},false,row);
+    // Text still open here was the call itself, written out by a model without tool support:
+    // anything meant for the reader has arrived as `assistant` by now.
+    dropLiveBody(); addToolRow(d);
   } else if(k==='tool_result'){
-    if(live.toolRow){
-      // Live and reloaded tool rows deliberately share one finalizer so their
-      // status, result excerpt, and error treatment cannot drift again.
-      finishToolRow(live.toolRow,{ok:d.ok,first_line:d.first_line});
-      // The group's heading counts pending rows; without this it kept saying
-      // "Using 1 tool…" after the tool had finished and the reply was written.
-      syncToolActivity(live.toolRow.closest('.tool-activity'));
-      live.toolRow=null;
-    }
-  } else if(k==='permission'){ settleLiveSegment(); showPermission(d);
-  } else if(k==='question'){ settleLiveSegment(); showQuestion(d);
+    const row=toolRowFor(d); if(row) finishToolRow(row,d);
+  } else if(k==='permission'){ showPermission(d);
+  } else if(k==='question'){ showQuestion(d);
   } else if(k==='context'){
     // Used to arrive as an `info` message reading "sending ~N tokens to <model>", which this
     // had to recognise by its wording to keep out of the transcript. It is a number now.
-    live.tokensIn=+d.used||0;
+    live.tokensIn=+d.used||0; live.stepThoughts=null;
     showContextMeter(d);
   } else if(k==='compact'){
-    // Dropping old reasoning and joining two unanswered messages lose nothing of the chat, and said
-    // "Older messages condensed" on the third message of a new one.
-    if(d.strategy==='snipCompact'||d.strategy==='contextCollapse') return;
-    // One quiet line where it happened. The terminal's "compacting context (~96,412 \u2192
-    // \u226496,000 tokens)\u2026" used to be printed into the chat, and what it freed never was.
-    settleLiveBody(false); addCompactMark(d); keepThinkingLast();
-  } else if(k==='info'){
-    if(d.topic==='compact') return;
-    addNote(d.text,false); settleLiveBody(false); keepThinkingLast();
-  } else if(k==='warn'){ settleLiveBody(true); addNote(d.text,false); keepThinkingLast();
-  } else if(k==='error'){ settleLiveBody(false); addNote(d.text||'Something went wrong. Try again.',true);
+    // `turn` counts the person's messages; null means the model reads the whole chat again.
+    markSummary(d.turn==null?null:getThread().querySelector('.msg-row.user[data-idx="'+(+d.turn)+'"]'));
+  } else if(d.topic==='attached'){
+    // The message itself shows its files; the terminal has only this line.
+  } else if(k==='info'||k==='warn'){
+    // `restart`: this step is being asked again. What it wrote stays until the new answer
+    // arrives; when that fails too, half an answer is better than none.
+    if(d.restart){ live.retrying=true; finishThinking(); if(!live.thinking) showThinking(!!live.row); }
+    else { live.retrying=false; settleLiveBody(); }
+    const note=addNote(d.text,{once:true});
+    if(note&&d.restart&&live.body) live.body.before(note);
+    keepThinkingLast();
+  } else if(k==='error'){
+    live.retrying=false; settleLiveBody();
+    addEnding({how:'failed',text:d.text||'Something went wrong. Try again.',code:d.code});
   } else if(k==='widget'){
     // show_widget SSE event — render a dedicated specialty card in the output
     // workspace, using the same renderer as fenced visual-output directives.
-    live.body=null;
     renderWidget(d);
   } else if(k==='chat_titled'){
-    // A new chat is named before its first reply, so it joins the sidebar now
-    // rather than once the reply (and, before that, its title) had finished.
-    if(d.id===state.currentId&&d.title) setConversationTitle(d.title);
-    api('/api/bootstrap').then(b=>{ if(b&&Array.isArray(b.chats)){ state.chats=b.chats; state.projects=b.projects||state.projects; renderSessions(); } }).catch(()=>{});
+    // A new chat joins the sidebar as soon as its first message is sent, under its first words.
+    // This comes again when the model has thought of a name, which can take as long as it loads.
+    const known=state.chats.find(c=>c.id===d.id);
+    if(known) known.title=d.title;
+    else state.chats.unshift({id:d.id,title:d.title,updated_at:Date.now()/1000,turns:1,project_id:d.project_id||''});
+    if(d.id===state.currentId) setConversationTitle(d.title);
+    renderSessions();
     return;
   } else if(k==='done'){
-    flushLiveBody(); stashLiveRaw(); live.raw='';
-    if(live.body) live.body.classList.remove('cursor'); live.body=null;
+    settleLiveBody();
+    // The gateway's own count of the reasoning: a chat opened again shows that number.
+    const box=live.row&&thinkBoxOf(live.row); if(box&&d.thinking_ms){ box._ms=d.thinking_ms; labelThinkBox(box); }
     // `stats` is this turn alone; `usage` is the session's running total, which read like a
     // per-turn cost while silently growing every turn.
     const stats=statsRow(d.stats||{...(d.turn_usage||{}),cost:d.cost});
     if(stats) placeStats(live.row,stats);
+    addEnding(d.ending);
     live.turnStart=null;
   }
   scrollDown();
@@ -2620,17 +3093,19 @@ function handle(ev){
 // http on localhost, where navigator.clipboard is available in Chrome but not
 // everywhere) — falls back to a hidden textarea + execCommand.
 function copyText(text){
-  if(navigator.clipboard && window.isSecureContext){
-    return navigator.clipboard.writeText(text);
-  }
+  // Refused in some windows (no permission, or not in front), where the older way still works.
+  if(navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text).catch(()=>copyBySelection(text));
+  return copyBySelection(text);
+}
+function copyBySelection(text){
   return new Promise((resolve,reject)=>{
     try{
-      const ta=document.createElement('textarea');
+      const ta=document.createElement('textarea'), was=document.activeElement;
       ta.value=text; ta.setAttribute('readonly','');
       ta.style.cssText='position:fixed;top:-1000px;opacity:0';
       document.body.appendChild(ta); ta.select();
       const ok=document.execCommand('copy');
-      document.body.removeChild(ta);
+      document.body.removeChild(ta); if(was) was.focus({preventScroll:true});
       ok?resolve():reject(new Error('copy rejected'));
     }catch(err){ reject(err); }
   });
@@ -2687,8 +3162,12 @@ function speak(text){
 let _speechRun=0;
 function populateVoiceSelect(){
   const sel=$('#setVoice'); if(!sel) return;
+  // Every voice, this device's language first. Only the English ones used to be listed, so
+  // someone who chats in Dutch could not pick the Dutch voice they have.
+  const mine=(navigator.language||'en').slice(0,2).toLowerCase(), rank=v=>{ const l=v.lang.slice(0,2).toLowerCase(); return l===mine?0:l==='en'?1:2; };
   sel.innerHTML='<option value="">Auto</option>'+
-    voices.filter(v=>/^en/i.test(v.lang)).map(v=>'<option value="'+esc(v.name)+'">'+esc(v.name+' — '+v.lang)+'</option>').join('');
+    [...voices].sort((a,b)=>rank(a)-rank(b)||a.lang.localeCompare(b.lang)||a.name.localeCompare(b.name))
+      .map(v=>'<option value="'+esc(v.name)+'">'+esc(v.name+' — '+v.lang)+'</option>').join('');
   sel.value=state.voiceName||'';
 }
 
@@ -2714,22 +3193,31 @@ if(!SR){
   mic.title='Voice input isn\u2019t available in this window';
 }
 if(SR){
-  recog=new SR(); recog.lang='en-US'; recog.interimResults=true; recog.continuous=false;
+  recog=new SR(); recog.interimResults=true; recog.continuous=false;
   recog.onstart=()=>setVoiceInputState(true);
   recog.onend=()=>setVoiceInputState(false);
-  recog.onerror=e=>{ setVoiceInputState(false); announceVoiceError(e&&e.error==='not-allowed'?'Microphone access was denied.':'Voice input stopped. You can keep typing your draft.'); };
+  recog.onerror=e=>{
+    setVoiceInputState(false); if(e.error==='aborted') return;   // see dropDictation
+    announceVoiceError({'not-allowed':'Microphone access was denied.','audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
+      'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input could not reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing your draft.');
+  };
   recog.onresult=e=>{
     let txt=''; for(let i=0;i<e.results.length;i++) txt+=e.results[i][0].transcript;
     const left=_dictationBase.slice(0,_dictationStart), right=_dictationBase.slice(_dictationEnd);
     const before=left&&!/\s$/.test(left)?' ':''; const after=right&&!/^\s/.test(right)?' ':'';
-    input.value=left+before+txt.trim()+after+right; autoGrow(); syncComposerState();
+    input.value=left+before+txt.trim()+after+right; autoGrow(); syncComposerState(); scheduleDraftSave();
     if(e.results[e.results.length-1].isFinal) input.focus();
   };
 }
+// The words still being recognised belong to a message that has gone, or to the chat that was
+// left: they came back into the box after sending.
+function dropDictation(){ if(recognizing) recog.abort(); }
 function toggleMic(){
   if(!SR){ toast('Voice input isn\u2019t available in this window.',true); return; }
   if(recognizing){ recog.stop(); } else {
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
+    // It always listened for English, whatever the person speaks.
+    recog.lang=navigator.language||'en-US';
     try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input could not start. You can keep typing your draft.'); }
   }
 }
@@ -2744,9 +3232,10 @@ function showConfirm(msg,cb,opts={}){
   $('#confirmTitle').textContent=opts.title||'Are you sure?';
   const ok=$('#confirmOk'); ok.textContent=opts.ok||'Delete';
   ok.className=opts.danger===false?'btn-primary':'btn-danger';
+  $('#confirmCancel').textContent=opts.cancel||'Cancel';
   openDialog('#confirmModal','#confirmCancel');
 }
-$('#confirmOk').onclick=()=>{ closeDialog('#confirmModal'); if(_confirmCb) _confirmCb(); _confirmCb=null; };
+$('#confirmOk').onclick=()=>{ const go=_confirmCb; _confirmCb=null; closeDialog('#confirmModal'); if(go) go(); };
 $('#confirmCancel').onclick=()=>{ closeDialog('#confirmModal'); _confirmCb=null; };
 $('#confirmClose').onclick=()=>{ closeDialog('#confirmModal'); _confirmCb=null; };
 $('#confirmModal').addEventListener('click',e=>{ if(e.target.id==='confirmModal'){ closeDialog('#confirmModal'); _confirmCb=null; } });
@@ -2754,12 +3243,17 @@ $('#confirmModal').addEventListener('click',e=>{ if(e.target.id==='confirmModal'
 // ---- CONTEXT MENU (⋮) -------------------------------------------------------
 let _ctxChatId=null, _projCtxId=null, _ctxMode='chat', _ctxOpener=null;
 function positionCtxMenu(menu,event){
-  const anchor=event.currentTarget?.getBoundingClientRect();
-  const keyboard=!event.clientX&&!event.clientY&&anchor;
-  const x=keyboard?anchor.right-24:event.clientX;
-  const y=keyboard?anchor.bottom:event.clientY;
-  menu.style.left=Math.max(8,Math.min(x,window.innerWidth-170))+'px';
-  menu.style.top=Math.max(8,Math.min(y,window.innerHeight-140))+'px';
+  // Under the button that opened it; at the pointer for a right-click, which comes without a type.
+  const anchor=event.currentTarget?.getBoundingClientRect(), button=event.type==='click'&&anchor;
+  const x=button?anchor.left:event.clientX;
+  const y=button?anchor.bottom+4:event.clientY;
+  menu.style.left=Math.max(8,Math.min(x,window.innerWidth-menu.offsetWidth-8))+'px';
+  menu.style.top=Math.max(8,Math.min(y,window.innerHeight-menu.offsetHeight-8))+'px';
+}
+// A second press on the same button closes it again.
+function _ctxToggles(e){
+  if(e.type!=='click'||!_ctxOpener||_ctxOpener!==e.currentTarget) return false;
+  hideCtx(); return true;
 }
 // The menu's opener is the "..." button, so focus returns to it; a right-click
 // passes the same button for the row that was clicked.
@@ -2778,6 +3272,7 @@ function chatMenuItemsHTML(chatId){
     (filed?'<button class="ctx-item" type="button" role="menuitem" data-action="unfile"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg> Remove from project</button>':'');
 }
 function showCtx(e,chatId){
+  if(_ctxToggles(e)) return;
   _ctxChatId=chatId; _ctxMode='chat';
   _ctxOpen(e.currentTarget);
   const m=$('#ctxMenu');
@@ -2794,12 +3289,13 @@ function showCtx(e,chatId){
 let _newProjectForChat=null;
 function showNewProjectModal(forChat=null){
   _newProjectForChat=forChat||null;
-  $('#newProjectInput').value='';
+  $('#newProjectInput').value=''; $('#newProjectOk').disabled=true;
   openDialog('#newProjectModal','#newProjectInput');
 }
 function closeNewProjectModal(){ closeDialog('#newProjectModal'); }
 
 function showProjectCtx(e,projectId){
+  if(_ctxToggles(e)) return;
   _projCtxId=projectId; _ctxMode='project';
   _ctxOpen(e.currentTarget);
   const m=$('#ctxMenu');
@@ -2836,9 +3332,11 @@ document.addEventListener('click',e=>{
     else if(action==='proj-delete'){
       const p=state.projects.find(p=>p.id===projId);
       showConfirm('Its chats are kept and move back to Chats. The project\u2019s instructions are deleted.',async()=>{
-        const r=await api('/api/projects/delete',{id:projId});
-        state.projects=r.projects; state.activeProjectId=null; renderSessions();
-        toast('Project deleted');
+        try{
+          const r=await api('/api/projects/delete',{id:projId});
+          state.projects=r.projects; state.activeProjectId=null; renderSessions();
+          toast('Project deleted');
+        }catch(e){ toast('The project could not be deleted. Try again.',true); }
       },{title:'Delete \u201c'+(p?p.name:'this project')+'\u201d?',ok:'Delete project'});
     }
     else if(action==='proj-config'){ showProjectConfig(projId); }
@@ -2854,12 +3352,13 @@ $('#ctxMenu').addEventListener('keydown',e=>{
   else if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); hideCtx(true); }
 });
 $('#ctxMenu').addEventListener('focusout',e=>{
-  if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget)) hideCtx();
+  // Its own button is about to be clicked, which closes it (see _ctxToggles).
+  if(e.relatedTarget&&e.relatedTarget!==_ctxOpener&&!e.currentTarget.contains(e.relatedTarget)) hideCtx();
 });
 
 function confirmDeleteChat(chatId){
   const c=state.chats.find(c=>c.id===chatId), name=c?plainTitle(c.title):'';
-  showConfirm('It will be removed from this computer. This can\u2019t be undone.',()=>deleteChat(chatId),
+  showConfirm('It will be removed from this computer, along with the copies of files you attached to it. This can\u2019t be undone.',()=>deleteChat(chatId),
     {title:name?'Delete \u201c'+name+'\u201d?':'Delete chat?',ok:'Delete chat'});
 }
 async function removeFromProject(chatId){
@@ -2871,8 +3370,9 @@ async function removeFromProject(chatId){
 }
 // A project had no way to start a chat inside it: you made a chat, then filed it.
 async function newChatInProject(projectId){
-  await newChat();
-  const p=state.projects.find(p=>p.id===projectId); if(!p||!state.currentId) return;
+  const p=state.projects.find(p=>p.id===projectId);
+  // Without a new chat it was the old one, still open, that moved into the project.
+  if(!p||!await newChat()) return;
   try{
     const r=await api('/api/projects/add_chat',{project_id:projectId,chat_id:state.currentId});
     state.projects=r.projects; state.chats=r.chats;
@@ -2896,31 +3396,39 @@ let _renameMode='chat'; // 'chat' or 'project'
 function showRename(chatId){
   _renameId=chatId; _renameMode='chat';
   const c=state.chats.find(c=>c.id===chatId);
-  $('#renameInput').value=c?c.title:'';
-  openDialog('#renameModal','#renameInput');
+  askNewName('Rename chat',c?plainTitle(c.title):'');
 }
 function showRenameProject(projectId){
   _renameId=projectId; _renameMode='project';
   const p=state.projects.find(p=>p.id===projectId);
-  $('#renameInput').value=p?p.name:'';
-  openDialog('#renameModal','#renameInput');
+  askNewName('Rename project',p?p.name:'');
+}
+// The old name is selected, so typing replaces it.
+function askNewName(title,name){
+  $('#renameTitle').textContent=title; $('#renameInput').value=name; $('#renameOk').disabled=!name.trim();
+  openDialog('#renameModal','#renameInput'); $('#renameInput').select();
 }
 function closeRename(){ closeDialog('#renameModal'); _renameId=null; _renameMode='chat'; }
 $('#renameClose').onclick=closeRename;
 $('#renameCancel').onclick=closeRename;
 $('#renameOk').onclick=async()=>{
   const val=$('#renameInput').value.trim(); if(!val||!_renameId) return;
-  if(_renameMode==='project'){
-    const r=await api('/api/projects/rename',{id:_renameId,name:val});
-    state.projects=r.projects; renderSessions(); closeRename();
-  } else {
-    const r=await api('/api/chats/rename',{id:_renameId,title:val});
-    state.chats=r.chats;
-    if(_renameId===state.currentId) setConversationTitle(val);
+  try{
+    if(_renameMode==='project'){
+      const r=await api('/api/projects/rename',{id:_renameId,name:val});
+      state.projects=r.projects;
+    } else {
+      const r=await api('/api/chats/rename',{id:_renameId,title:val});
+      state.chats=r.chats;
+      if(_renameId===state.currentId) setConversationTitle(val);
+    }
     renderSessions(); closeRename();
-  }
+  }catch(e){ toast(e.status?e.message:'The new name could not be saved. Try again.',true); }
 };
-$('#renameInput').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#renameOk').click(); });
+$('#renameInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) $('#renameOk').click(); });
+// Without a name these buttons did nothing and didn't say why.
+$('#renameInput').addEventListener('input',e=>{ $('#renameOk').disabled=!e.target.value.trim(); });
+$('#newProjectInput').addEventListener('input',e=>{ $('#newProjectOk').disabled=!e.target.value.trim(); });
 $('#renameModal').addEventListener('click',e=>{ if(e.target.id==='renameModal') closeRename(); });
 $('#newProjectModal').addEventListener('click',e=>{ if(e.target.id==='newProjectModal') closeNewProjectModal(); });
 
@@ -2980,15 +3488,22 @@ function showProjectConfig(projectId){
 function closeProjectConfig(){ closeDialog('#projConfigModal'); _projConfigId=null; }
 $('#projConfigClose').onclick=closeProjectConfig;
 $('#projConfigCancel').onclick=closeProjectConfig;
-$('#projConfigModal').addEventListener('click',e=>{ if(e.target.id==='projConfigModal') closeProjectConfig(); });
+$('#projConfigModal').addEventListener('click',e=>{
+  if(e.target.id!=='projConfigModal') return;
+  // Clicking beside it closes a dialog, but not over instructions that aren't saved yet.
+  const p=state.projects.find(p=>p.id===_projConfigId)||{};
+  if($('#projConfigPrompt').value===(p.system_prompt||'')&&$('#projConfigContext').value===(p.context||'')) closeProjectConfig();
+});
 $('#projConfigSave').onclick=async()=>{
   if(!_projConfigId) return;
-  const r=await api('/api/projects/config',{
-    id:_projConfigId,
-    system_prompt:$('#projConfigPrompt').value,
-    context:$('#projConfigContext').value
-  });
-  state.projects=r.projects; closeProjectConfig();
+  try{
+    const r=await api('/api/projects/config',{
+      id:_projConfigId,
+      system_prompt:$('#projConfigPrompt').value,
+      context:$('#projConfigContext').value
+    });
+    state.projects=r.projects; closeProjectConfig(); toast('Project settings saved');
+  }catch(e){ toast(e.status?e.message:'The project settings could not be saved. Try again.',true); }
 };
 
 // ---- SESSIONS ---------------------------------------------------------------
@@ -3002,30 +3517,24 @@ function setConversationTitle(value){
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
 }
+// Search takes capitals, accents and the dot on an i as the same letter, and finds words in any
+// order (sessions.fold and sessions.search); what is marked follows the same rule.
+function foldText(text){ return String(text||'').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/\u0131/g,'i'); }
 function _highlightSnippet(text, q){
-  // esc() first, then wrap matches — never the other way round.
-  const safe=esc(text||'');
-  if(!q) return safe;
-  const needle=esc(q).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-  return safe.replace(new RegExp(needle,'gi'), m=>'<mark>'+m+'</mark>');
-}
-function renderSearchResults(list){
-  const q=$('#chatSearch').value.trim();
-  const meta=document.createElement('div'); meta.className='search-meta';
-  meta.textContent=_searchResults.length
-    ? _searchResults.length+' chat'+(_searchResults.length===1?'':'s')+' matching "'+q+'"'
-    : 'No chats match "'+q+'"';
-  list.appendChild(meta);
-  _searchResults.forEach(r=>{
-    const el=document.createElement('button'); el.type='button';
-    el.className='search-result'+(r.id===state.currentId?' active':'');
-    if(r.id===state.currentId) el.setAttribute('aria-current','true');
-    el.innerHTML='<div class="sr-title">'+_highlightSnippet(plainTitle(r.title),q)+'</div>'+
-      // Snippets are raw message text; show words, not ``` and ** marks.
-      (r.snippet?'<div class="sr-snip">'+_highlightSnippet(plainTitle(r.snippet),q)+'</div>':'');
-    el.onclick=()=>{ clearChatSearch(); loadChat(r.id); };
-    list.appendChild(el);
-  });
+  text=String(text||'');
+  const phrase=foldText(q).split(/\s+/).filter(Boolean).join(' ');
+  if(!phrase) return esc(text);
+  let flat=''; const chars=[...text], places=[];
+  chars.forEach((c,i)=>{ const f=foldText(c); flat+=f; for(let k=0;k<f.length;k++) places.push(i); });
+  const marked=new Set();
+  for(const word of (flat.includes(phrase)?[phrase]:phrase.split(' '))){
+    for(let at=flat.indexOf(word);at>=0;at=flat.indexOf(word,at+word.length)) for(let k=at;k<at+word.length;k++) marked.add(places[k]);
+  }
+  // Each piece is escaped on its own, never the finished markup.
+  let html='', piece='', on=false;
+  const close=()=>{ if(piece) html+=on?'<mark>'+esc(piece)+'</mark>':esc(piece); piece=''; };
+  chars.forEach((c,i)=>{ if(marked.has(i)!==on){ close(); on=marked.has(i); } piece+=c; }); close();
+  return html;
 }
 function wireDisclosure(el,isOpen,label,focusKey,onToggle){
   el.setAttribute('aria-expanded',isOpen?'true':'false');
@@ -3040,73 +3549,71 @@ function wireDisclosure(el,isOpen,label,focusKey,onToggle){
     });
   };
 }
+let _listDay='';   // the day "Today" stood for when the list was drawn
+let _listedChat='';   // the chat whose row was last brought into view
 function renderSessions(){
   const list=$('#sessionList'); if(!list) return; list.innerHTML='';
-  // Search replaces the tree entirely while active — a filtered tree with
-  // half-empty project groups reads worse than a flat ranked list.
-  if(_searchResults!==null){ renderSearchResults(list); return; }
+  _listDay=new Date().toDateString();
+  // Opening a chat shows where it is, also from the search: its project opens and its row comes
+  // into view. Once per chat, so the project can be closed again.
+  const here=state.chats.find(c=>c.id===state.currentId), found=here&&_listedChat!==here.id;
+  if(found){
+    _listedChat=here.id;
+    if(state.projects.some(p=>p.id===here.project_id)){ state._openProjectsRoot=true; state._openProjects.add(here.project_id); }
+  }
   // Build a map of project_id -> chat list
   const projChats={};
   state.projects.forEach(p=>{ projChats[p.id]=state.chats.filter(c=>c.project_id===p.id); });
   // A chat whose project was deleted still carries that id; it belongs under
   // Chats again rather than nowhere.
   const unaffiliated=state.chats.filter(c=>!c.project_id||!projChats[c.project_id]);
-  // --- Projects expandable group ---
-  const projGrp=document.createElement('div'); projGrp.className='sess-group';
-  const projHead=document.createElement('div'); projHead.className='sess-group-head'+(state._openProjectsRoot?' open':'');
-  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Projects</span><span class="sg-count">'+(state.projects.length||'')+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
-  wireDisclosure(projHead.querySelector('.sg-disclosure'),state._openProjectsRoot,'projects','projects-root',()=>{
-    state._openProjectsRoot=!state._openProjectsRoot; renderSessions();
-  });
-  projHead.querySelector('.sg-add').onclick=e=>{ e.stopPropagation(); showNewProjectModal(); };
-  projGrp.appendChild(projHead);
-  const projBody=document.createElement('div'); projBody.id='projectGroups';
-  projBody.className='sess-group-chats'+(state._openProjectsRoot?' open':'');
-  projHead.querySelector('.sg-disclosure').setAttribute('aria-controls',projBody.id);
+  const icon=(name,cls)=>'<svg class="ico '+cls+'" aria-hidden="true"><use href="#'+name+'"/></svg>';
+  const section=(name,key,open,toggle,extra)=>{
+    const group=document.createElement('div'); group.className='sess-group';
+    const head=document.createElement('div'); head.className='sess-group-head sess-section'+(open?' open':'');
+    head.innerHTML='<button class="sg-disclosure" type="button"><span class="sg-name">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+(extra||'');
+    const body=document.createElement('div'); body.id=key+'Body'; body.className='sess-group-chats'+(open?' open':'');
+    wireDisclosure(head.querySelector('.sg-disclosure'),open,name.toLowerCase(),key+'-root',()=>{ toggle(); renderSessions(); });
+    head.querySelector('.sg-disclosure').setAttribute('aria-controls',body.id);
+    group.append(head,body); list.appendChild(group);
+    return {head,body};
+  };
+  let chatBody=list;
   if(!state.projects.length){
-     projBody.innerHTML='<div class="empty-hint">No projects yet</div>';
+    // A heading, an arrow and "No projects yet" were three things about something not in use. One
+    // row that starts the first project is enough.
+    const add=document.createElement('button'); add.type='button'; add.className='sidebar-new-chat first-project';
+    add.innerHTML=icon('i-folder','')+'<span>New project</span>';
+    add.onclick=()=>showNewProjectModal();
+    list.appendChild(add);
   } else {
+    const {head,body}=section('Projects','projects',state._openProjectsRoot,()=>{ state._openProjectsRoot=!state._openProjectsRoot; },
+      '<button class="sg-add" type="button" title="New project" aria-label="New project">'+icon('i-plus','sm')+'</button>');
+    head.querySelector('.sg-add').onclick=e=>{ e.stopPropagation(); showNewProjectModal(); };
     state.projects.forEach((p,projectIndex)=>{
-      const chats=projChats[p.id]||[];
-      const isOpen=state._openProjects.has(p.id);
-      const pGrp=document.createElement('div'); pGrp.className='sess-group';
-      const pHead=document.createElement('div'); pHead.className='sess-group-head'+(isOpen?' open':'');
+      const chats=projChats[p.id]||[], isOpen=state._openProjects.has(p.id), name=esc(p.name);
+      const pHead=document.createElement('div'); pHead.className='sess-group-head sess-project'+(isOpen?' open':'');
       pHead.dataset.project=p.id;
-      pHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-dot" style="background:'+esc(p.color)+'"></span><span class="sg-name">'+esc(p.name)+'</span><span class="sg-count">'+chats.length+'</span></button><button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+esc(p.name)+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
+      pHead.innerHTML='<button class="sg-disclosure" type="button">'+icon('i-folder','sg-folder')+'<span class="sg-name" title="'+name+'">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+
+        '<button class="sg-new" type="button" title="New chat in this project" aria-label="New chat in '+name+'">'+icon('i-plus','sm')+'</button>'+
+        '<button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+name+'" aria-haspopup="menu" aria-expanded="false">'+icon('i-more','sm')+'</button>';
       wireDisclosure(pHead.querySelector('.sg-disclosure'),isOpen,p.name,'project-'+p.id,()=>{
         if(state._openProjects.has(p.id)) state._openProjects.delete(p.id); else state._openProjects.add(p.id);
         renderSessions();
       });
+      pHead.querySelector('.sg-new').onclick=e=>{ e.stopPropagation(); newChatInProject(p.id); };
       pHead.querySelector('.sg-menu').onclick=e=>{ e.stopPropagation(); showProjectCtx(e,p.id); };
-      pGrp.appendChild(pHead);
       const pBody=document.createElement('div'); pBody.id='projectChats'+projectIndex;
-      pBody.className='sess-group-chats'+(isOpen?' open':'');
+      pBody.className='sess-group-chats sess-in-project'+(isOpen?' open':'');
       pHead.querySelector('.sg-disclosure').setAttribute('aria-controls',pBody.id);
       chats.forEach(c=>{ pBody.appendChild(makeChatItem(c)); });
-      if(!chats.length){
-        pBody.innerHTML='<div class="empty-hint">No chats yet <button type="button" class="empty-action">New chat</button></div>';
-        pBody.querySelector('.empty-action').onclick=()=>newChatInProject(p.id);
-      }
-      pGrp.appendChild(pBody);
-      projBody.appendChild(pGrp);
+      if(!chats.length) pBody.innerHTML='<div class="empty-hint">No chats yet</div>';
+      body.append(pHead,pBody);
     });
+    chatBody=section('Chats','chats',state._openUnaffiliated!==false,()=>{ state._openUnaffiliated=state._openUnaffiliated===false; }).body;
   }
-  projGrp.appendChild(projBody);
-  list.appendChild(projGrp);
-  // --- Chats expandable group ---
-  const chatGrp=document.createElement('div'); chatGrp.className='sess-group';
-  const chatHead=document.createElement('div'); chatHead.className='sess-group-head'+(state._openUnaffiliated!==false?' open':'');
-  chatHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Chats</span></button>';
-  wireDisclosure(chatHead.querySelector('.sg-disclosure'),state._openUnaffiliated!==false,'chats','chats-root',()=>{
-    state._openUnaffiliated=state._openUnaffiliated===false?true:false;
-    renderSessions();
-  });
-  chatGrp.appendChild(chatHead);
-  const chatBody=document.createElement('div'); chatBody.id='unfiledChats';
-  chatBody.className='sess-group-chats'+(state._openUnaffiliated!==false?' open':'');
-  chatHead.querySelector('.sg-disclosure').setAttribute('aria-controls',chatBody.id);
   if(!unaffiliated.length){
-    chatBody.innerHTML='<div class="empty-hint">No chats yet</div>';
+    chatBody.insertAdjacentHTML('beforeend','<div class="empty-hint">No chats yet</div>');
   } else {
     // Grouped by when each chat was last used, newest first: a long history is
     // found by "that was last week" far more often than by its title.
@@ -3121,20 +3628,34 @@ function renderSessions(){
       chatBody.appendChild(makeChatItem(c));
     });
   }
-  chatGrp.appendChild(chatBody);
-  list.appendChild(chatGrp);
+  if(found) list.querySelector('.chat-item-j.active')?.scrollIntoView({block:'nearest'});
+}
+// The app speaks English on every computer, so its weekdays and months do too: on a German Windows
+// the list read "Yesterday", "Previous 7 days", "Dezember". The clock stays the computer's own.
+const UI_LANG='en';
+function daysAgo(then){
+  const day=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();
+  return Math.round((day(new Date())-day(then))/86400000);
 }
 function chatDateBucket(ts){
-  const then=new Date((+ts||0)*1000), now=new Date();
-  const day=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();
-  const days=Math.round((day(now)-day(then))/86400000);
+  const then=new Date((+ts||0)*1000), now=new Date(), days=daysAgo(then);
   if(!ts||days<=0) return 'Today';
   if(days===1) return 'Yesterday';
   if(days<=7) return 'Previous 7 days';
   if(days<=30) return 'Previous 30 days';
   return then.getFullYear()===now.getFullYear()
-    ? then.toLocaleString(undefined,{month:'long'})
-    : then.toLocaleString(undefined,{month:'long',year:'numeric'});
+    ? then.toLocaleString(UI_LANG,{month:'long'})
+    : then.toLocaleString(UI_LANG,{month:'long',year:'numeric'});
+}
+// The same for one chat, the way a mail program says it. "Previous 7 days" is a heading.
+function chatWhen(ts){
+  if(!ts) return '';
+  const then=new Date(ts*1000), days=daysAgo(then);
+  if(days<=0) return then.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+  if(days===1) return 'Yesterday';
+  if(days<7) return then.toLocaleDateString(UI_LANG,{weekday:'long'});
+  const day={month:'short',day:'numeric'};
+  return then.toLocaleDateString(UI_LANG,then.getFullYear()===new Date().getFullYear()?day:{...day,year:'numeric'});
 }
 function makeChatItem(c){
   const item=document.createElement('div'); item.className='chat-item-j'+(c.id===state.currentId?' active':'');
@@ -3156,11 +3677,25 @@ function _drafts(){ try{ return JSON.parse(localStorage.getItem(DRAFTS_KEY)||'{}
 function saveDraft(){
   clearTimeout(_draftTimer); _draftTimer=null;
   if(!_draftKey) return;
-  const all=_drafts(), text=input.value;
-  // A slash command is an action, not a thought to come back to.
-  if(text.trim()&&!text.startsWith('/')) all[_draftKey]=text; else delete all[_draftKey];
+  const all=_drafts(), files=list=>list.filter(a=>a.path&&!a.error).map(_draftFile);
+  const draft={
+    // A slash command is an action, not a thought to come back to.
+    text:commandIn(input.value)?'':input.value, files:files(_attachments),
+    // A message waiting for the reply to end has not been sent either: closing the window lost it.
+    queue:_queue.map(q=>({text:q.presentation.displayText||'',files:files(q.presentation.attachments)})),
+  };
+  if(draft.text.trim()||draft.files.length||draft.queue.length) all[_draftKey]=draft; else delete all[_draftKey];
   // Bounded: drafts for chats long gone must not pile up for ever.
   const keys=Object.keys(all); if(keys.length>40) keys.slice(0,keys.length-40).forEach(k=>delete all[k]);
+  try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
+}
+function _draftFile({name,path,size,kind,chars}){ return {name,path,size,kind,chars}; }
+// Up to 0.7.0 a draft was its text.
+function _draftOf(kept){ return {text:'',files:[],queue:[],...(typeof kept==='string'?{text:kept}:kept)}; }
+// A file that was still being added when its chat was left waits there.
+function addToDraft(key,entry){
+  const all=_drafts(), draft=_draftOf(all[key]);
+  draft.files.push(_draftFile(entry)); all[key]=draft;
   try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
 }
 function scheduleDraftSave(){ clearTimeout(_draftTimer); _draftTimer=setTimeout(saveDraft,300); }
@@ -3168,14 +3703,59 @@ function clearDrafts(){ try{ localStorage.removeItem(DRAFTS_KEY); }catch(e){} }
 function switchDraft(cur){
   const key=(cur.messages&&cur.messages.length)?cur.id:'new';
   if(key===_draftKey) return;
-  if(_draftKey){ stashQueue(); saveDraft(); }
+  dropDictation();
+  if(_draftKey) saveDraft();
   _draftKey=key;
-  input.value=_drafts()[key]||'';
-  autoGrow(); syncComposerState();
+  const draft=_draftOf(_drafts()[key]);
+  input.value=draft.text;
+  // Attached files and waiting messages stay with the chat they were meant for. They used to stay
+  // where they were, and went out in whichever chat was opened.
+  _attachments=draft.files.map(a=>({...a,pending:false,error:null,thumb:null}));
+  _queue=draft.queue.map(q=>({message:withMentions(q.text,q.files),presentation:{displayText:q.text,attachments:q.files}})); _queueAt=null;
+  renderAttachments(); renderQueue(); autoGrow();
+  // No reply left to wait for (the window was closed, or the chat was left): as after a stop.
+  if(!state.busy&&state.settings.model) unqueue(true);
 }
 window.addEventListener('pagehide',saveDraft);
 
+// A saved chat goes through the code that draws the live one, step by step, so the two cannot
+// drift apart.
+function drawSaved(messages){
+  let i=0;
+  const endReply=()=>{ if(live.row) live.row.classList.remove('live'); resetLive(); };
+  endReply();
+  // Every message scrolled to the end as it was added, and each time the browser laid out all of
+  // the chat so far: 300 messages took two seconds to open.
+  _drawing=true;
+  try{ messages.forEach(m=>{
+    if(m.role==='user'){
+      endReply();
+      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._replaced=m.replaced; row.style.setProperty('--i',Math.min(i++,5));
+      if(m.summary_above) markSummary(row);
+      if(m.note) addNote(m.note,{once:true});
+    } else {
+      liveThinking({text:(m.thinking||[]).join('\n\n'),ms:m.thinking_ms});
+      addPlanBlock(m.plan,true);
+      if(m.content) showAnswer(m.content);
+      // Chats from before the results were kept have only the names of their tools.
+      const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]).map(t=>typeof t==='string'?{name:t,ok:true}:t);
+      tools.forEach(t=>{
+        const row=addToolRow(t);
+        if(t.question) showQuestion(t.question,true);
+        finishToolRow(row,t);
+        if(t.widget) renderWidget(t.widget);
+      });
+    }
+    (m.notes||[]).forEach(n=>addNote(n.text,{once:true}));
+    addEnding(m.ending);
+    const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(live.row,stats);
+  }); } finally { _drawing=false; }
+  endReply(); scrollDown();
+}
 function setCurrent(cur){
+  // Leaving a chat ends its reply on the page as well. It used to go on into the chat that was
+  // opened, and the message waiting for it was sent there.
+  if(state.busy&&cur.id!==state.currentId){ if(_abortCtrl) _abortCtrl.abort(); clearThinking(); finishTurn(false,false); }
   switchDraft(cur);
   state.currentId=cur.id;
   adoptModel(cur.model);
@@ -3187,34 +3767,9 @@ function setCurrent(cur){
   hideContextMeter();
   if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); return; }
   compactOrb(true);
-  let idx=0, pendingTools=[], pendingThinks=[], pendingMs=0;
-  // Reasoning is shown inside the reply it led to, so it waits for that row.
-  const withThinks=row=>{ if(pendingThinks.length){ addThinking(row,pendingThinks.join('\n\n'),pendingMs); pendingThinks=[]; pendingMs=0; } return row; };
   _stick=true;
-  cur.messages.forEach(m=>{
-    let row;
-    if(m.role==='user'){
-      if(pendingTools.length||pendingThinks.length){ const toolsRow=withThinks(addAssistant('',pendingTools)); toolsRow.style.setProperty('--i',Math.min(idx++,5)); pendingTools=[]; }
-      row=addUser(m.content); idx++;
-    }
-    else {
-      pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim())); pendingMs+=m.thinking_ms||0;
-      addPlanBlock(m.plan||[]);
-      const html=md(stripHud(m.content));
-      const hasContent=html&&html.trim();
-      // The backend pairs persisted calls with their summaries and results.
-      // Use that same shape as the live SSE renderer; falling back to names
-      // keeps older saved chats compatible.
-      const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]);
-      if(hasContent){
-        row=withThinks(addAssistant(html,pendingTools.concat(tools),m.content)); pendingTools=[]; renderPanels(m.content); idx++;
-        const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(row,stats);
-      }
-      else pendingTools.push(...tools);
-    }
-    if(row) row.style.setProperty('--i',Math.min(idx-1,5));
-  });
-  if(pendingTools.length||pendingThinks.length){ const row=withThinks(addAssistant('',pendingTools)); row.style.setProperty('--i',Math.min(idx,5)); }
+  drawSaved(cur.messages);
+  offerOtherVersion([...getThread().querySelectorAll('.msg-row.user')].pop());
   scrollDown(true);
   refreshContextMeter();
 }
@@ -3250,6 +3805,9 @@ function showBootState(kind){
   }
   log.appendChild(wrap);
 }
+// Which chat this window shows. Another window may have opened a different one since, and what is
+// typed here must not go into that one.
+function shownChat(){ return {chat:state.currentId,empty:!getThread().querySelector('.msg-row')}; }
 async function api(path,body){
   let r;
   try{
@@ -3262,7 +3820,12 @@ async function api(path,body){
   }
   let data;
   try{ data=await r.json(); }catch(e){
-    const error=new Error('The gateway returned an unreadable response.'); error.status=r.status; throw error;
+    // Every start of the app hands out a new key, so a browser tab from before a restart (an update,
+    // say) is refused from then on. "Unreadable response" gave no hint that a reload is all it takes.
+    const error=new Error(r.status===403
+      ?'This page isn\'t connected to Cagentic any more, most likely because the app was restarted. Reload the page.'
+      :'The gateway returned an unreadable response.');
+    error.status=r.status; throw error;
   }
   if(!r.ok||(data&&data.error)){
     const error=new Error((data&&data.error)||('Request failed ('+r.status+').'));
@@ -3279,7 +3842,11 @@ function noteFailure(what,e){
 }
 function requireCurrent(result){
   const current=result&&result.current;
-  if(!current||current.error) throw new Error((current&&current.error)||'The gateway returned an incomplete chat.');
+  if(!current||current.error){
+    const error=new Error((current&&current.error)||'The gateway returned an incomplete chat.');
+    if(current) error.status=409;   // it answered, and said why not
+    throw error;
+  }
   return current;
 }
 function setBootReady(ready){
@@ -3359,6 +3926,7 @@ function modelParts(spec){
 function _knownModels(){
   const specs=new Set((state.settings&&state.settings.models)||[]);
   ((mm.catalog&&mm.catalog.groups)||[]).forEach(g=>g.models.forEach(m=>specs.add(m.spec)));
+  mb.pulls.forEach(p=>specs.add(p.model));
   return [...specs];
 }
 function modelTitle(spec){
@@ -3381,9 +3949,9 @@ function fmtSize(n){
 function setModelBadge(m){
   const n=$('#msName'); if(!n) return;
   n.textContent=m?modelTitle(m):'Choose a model'; paintModelState();
+  syncModelNeed();
   // Having a model or not changes what the first screen is for.
-  const had=input.placeholder!=='Choose a model first'; syncModelNeed();
-  if(had!==!!m&&log.querySelector('.j-empty')) showEmpty();
+  if(log.querySelector('.j-empty')&&$('#app').classList.contains('no-model')===!!state.settings.model) showEmpty();
 }
 // Which model answers is the gateway's to say: an opened chat brings its own along, another window
 // or /model changes it, a deleted one is replaced. Every answer that names it ends here, so the
@@ -3392,8 +3960,10 @@ function setModelBadge(m){
 function adoptModel(spec,since=mm.changes){
   if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
   if(spec!==state.settings.model){ mm.changes++; refreshContextMeter(); }
+  if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
   state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
   setModelBadge(spec); refreshModelMenu();
+  const got=mbPull(spec); if(got&&got.state==='done'&&!got.warning) mbDismiss(got.model);
 }
 // The gateway's settings, as a request sent at *since* got them.
 function adoptSettings(settings,since){
@@ -3413,6 +3983,7 @@ async function boot(){
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true);
     setCurrent(b.current); renderSessions(); setConnectionState('online');
+    stNoteFileProblem(b.settings.file_problem);
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.
     memPoll(); loadModelCatalog();
@@ -3427,14 +3998,22 @@ async function boot(){
 async function newChat(){
   if(!state.bootReady||state.creatingChat) return;
   state.creatingChat=true; setBootReady(true);
+  const from=_draftKey;
   try{
     // Starting over while a response is streaming first asks the engine to
     // stop, then lets the server serialize the session swap behind that turn.
     // This avoids the intermittent lock conflict users saw from a direct swap.
     if(state.busy) await abortGeneration({announce:false,refresh:false});
+    // What is typed from here on is for the new chat. A model can take seconds to stop, and by the
+    // time the new chat opened, the next question had gone into the old one or into its box.
+    switchDraft({});
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
     clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
+    return true;
   }catch(e){
+    state.sendInNewChat=false;
+    // Still in the old chat, so its box comes back, unless something has been typed since.
+    if(input.value.trim()) _draftKey=from; else if(from&&from!=='new') switchDraft({id:from,messages:[1]});
     if(e&&e.isNetworkError){
       setConnectionState('offline'); addNote('The local gateway could not be reached. Try New chat again.',true);
     }else if(e&&e.status===409){
@@ -3444,6 +4023,7 @@ async function newChat(){
     }
   }finally{
     state.creatingChat=false; setBootReady(state.bootReady);
+    if(state.sendInNewChat){ state.sendInNewChat=false; submit(); }
   }
 }
 // Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
@@ -3452,26 +4032,53 @@ function focusChat(){ (matchMedia('(hover: hover)').matches?input:$('#mainConten
 async function loadChat(id){
   if(!state.bootReady) return;
   try{
+    // As for New chat: the gateway ends the running reply to switch, and a reply that ends sends
+    // the message waiting for it, which then went to the chat being opened.
+    if(state.busy) await abortGeneration({announce:false,refresh:false});
     const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(focusChat);
-  }catch(e){ noteFailure('That chat could not be opened.',e); }
+  }catch(e){ await switchFailed('That chat could not be opened.',e); }
 }
 async function deleteChat(id){
   if(!state.bootReady) return;
   try{
+    if(state.busy&&id===state.currentId) await abortGeneration({announce:false,refresh:false});
     const r=await api('/api/chats/delete',{id}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects; setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
-  }catch(e){ noteFailure('The chat could not be deleted.',e); }
+  }catch(e){ await switchFailed('The chat could not be deleted.',e); }
+}
+// The list may be why: a chat deleted in the terminal, or in another window, still stood in it.
+async function switchFailed(what,e){
+  if(e&&e.status) await refreshChats();
+  noteFailure(what,e);
 }
 async function refreshChats(){
   const since=mm.changes;
   try{
     const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
     adoptModel(b.model,since);
-    renderSessions(); setConversationTitle(current.title); setOrbLabel(current.title||'New Chat');
-    setConnectionState('online');
+    renderSessions(); setConversationTitle(currentTitle());
+    adoptIds(current); setConnectionState('online');
   }catch(e){ setConnectionState('offline'); }
 }
+
+// Coming back to the window. It stays open for days in the tray, and the terminal and the side panel
+// in Chrome write chats too: "Today" was yesterday, and their chats showed up only after a message.
+let _caughtUpAt=0;
+async function catchUp(){
+  if(!state.bootReady||state.busy||state.creatingChat||Date.now()-_caughtUpAt<3000) return;
+  _caughtUpAt=Date.now();
+  let b;
+  try{ b=await api('/api/bootstrap'); requireCurrent(b); }catch(e){ return; }
+  if(state.busy||state.creatingChat||!Array.isArray(b.chats)) return;
+  const day=new Date().toDateString(), same=JSON.stringify([b.chats,b.projects])===JSON.stringify([state.chats,state.projects]);
+  if(same&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
+  const turns=list=>(list.find(c=>c.id===state.currentId)||{}).turns, before=turns(state.chats);
+  state.chats=b.chats; state.projects=b.projects||[];
+  if(b.current.id===state.currentId&&turns(state.chats)!==before) setCurrent(b.current);
+  setConversationTitle(currentTitle()); renderSessions();
+}
+window.addEventListener('focus',()=>setTimeout(catchUp,300));
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
@@ -3487,12 +4094,20 @@ function fallbackCatalog(){
   return {active:state.settings.model,effort:state.settings.effort||'',local_available:true,
     groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
 }
+// Ollama lists its cloud models with the rest, but they aren't "On this computer".
+function cloudApart(groups){
+  return groups.flatMap(g=>{
+    if(g.id!=='local') return [g];
+    const [here,away]=[false,true].map(far=>g.models.filter(m=>!!m.remote===far));
+    return [{...g,models:here},{...g,id:'ollama-cloud',label:'Ollama cloud',models:away}].filter(x=>x.models.length);
+  });
+}
 async function loadModelCatalog(){
   const seq=++mm.seq, since=mm.changes;
   try{
     const c=await api('/api/models/catalog');
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
-    mm.catalog=c;
+    c.groups=cloudApart(c.groups); mm.catalog=c;
     state.settings.effort=c.effort||state.settings.effort;
     adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels();
   }catch(e){}
@@ -3534,7 +4149,7 @@ const PROVIDER_NAMES={openai:'OpenAI',anthropic:'Anthropic'};
 function describeModel(spec){
   const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
   if(st.kind==='none') return {dot:'',text:'',tip:'Choose a model to chat with'};
-  if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'someone else')+'’s servers. Your messages are sent there.'};
+  if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'Ollama')+'’s servers. Your messages are sent there.'};
   if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':mem.problem||'Ollama runs the models on this computer, and it isn’t running.'};
   if(st.kind==='loading'||st.kind==='starting'){
@@ -3555,6 +4170,7 @@ function paintModelState(){
   text.classList.toggle('hidden',!now.text); text.classList.toggle('is-bad',now.dot==='bad');
   sw.title=now.tip+(spec?'\n'+spec.replace(/^ollama:/,''):'');
   sw.setAttribute('aria-label',(spec?'Model: '+modelTitle(spec):'Choose a model')+(now.text?', '+now.text:''));
+  paintLastEnding();
 }
 function memPending(){ return [...mem.rows.values()].some(r=>r.state==='loading'||r.state==='unloading'); }
 function memWatched(){
@@ -3608,9 +4224,9 @@ function memPaint(){
   const chosen=mbKey(String(state.settings.model||'').replace(/^ollama:/,''));
   document.querySelectorAll('[data-mem]').forEach(b=>{
     const row=memRow(b.dataset.mem), state=row?row.state:'', name=modelTitle(b.dataset.mem);
-    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':'Load';
-    // In the menu a click on a model already loads it, so only the one in use offers Load.
-    const spare=b.classList.contains('mm-mem')&&(!state||state==='error')&&mbKey(b.dataset.mem.replace(/^ollama:/,''))!==chosen;
+    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':state==='error'?'Try again':'Load';
+    // Choosing a model already loads it, so only the one in use offers Load.
+    const spare=(!state||state==='error')&&mbKey(b.dataset.mem.replace(/^ollama:/,''))!==chosen;
     b.classList.toggle('hidden',!memCan(b.dataset.mem)||spare);
     b.classList.toggle('is-in',!!state&&state!=='error');
     // aria-disabled, not disabled: a disabled button loses the keyboard focus it was pressed with.
@@ -3641,14 +4257,16 @@ function ollamaOff(){ return mem.ollama==='stopped'; }
 function paintOllamaStrip(){
   const starting=mem.ollama==='starting', off=ollamaOff()||starting;
   document.querySelectorAll('[data-ollama-off]').forEach(el=>{
+    // Settings says it above the button already.
     const words=el.querySelector('span'), text=starting?'Ollama is starting…':mem.problem||'Ollama isn’t running, so the models on this computer can’t answer.';
-    if(off&&words.textContent!==text) words.textContent=text;
+    if(off&&words&&words.textContent!==text) words.textContent=text;
     // Not where it can't help: Ollama isn't installed, or runs on another computer.
     el.querySelector('[data-ollama-start]').classList.toggle('hidden',starting||!!mem.problem);
     if(el.classList.contains('hidden')===!off) return;
     el.classList.toggle('hidden',!off);
     if(!off){ loadModelCatalog(); if(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed') mbRefreshInstalled(); }
   });
+  if(!$('#settingsModal').classList.contains('hidden')) stRenderProviders();
 }
 async function startOllama(){
   const all=document.querySelectorAll('[data-ollama-start]');
@@ -3715,10 +4333,14 @@ function modelMenuFilter(catalog,query){
 }
 // The line under a name says what the model asks of this computer, in words. The codes (35B, Q4_K_M)
 // stood beside the name and pushed it out of sight ("unsloth/Qwen4-35B-A3…"); they are in the tooltip.
-const FIT_WORDS={good:'Runs well',slow:'Runs slowly',no:'Too big for this computer',big:'Should run',maybe:'Might run'};
+const FIT={good:['Runs well','Fits this computer with room to spare.'],
+  slow:['Runs slowly','It loads, but part of it runs from ordinary memory, so replies are slow.'],
+  no:['Too big','It needs more memory than this computer has.'],
+  big:['Should run','Too big for the graphics card alone, so it runs across the card, memory and the SSD.'],
+  maybe:['Might run','Bigger than this computer’s memory. Cagentic checks whether it can run before downloading anything.']};
 function modelFacts(m){
   if(m.missing) return 'Not installed';
-  return [m.remote?'':fmtSize(m.size),FIT_WORDS[m.fit]||'',m.owner].filter(Boolean).join(' · ');
+  return [m.remote?'':fmtSize(m.size),m.fit==='no'?'Too big for this computer':(FIT[m.fit]||[''])[0],m.owner].filter(Boolean).join(' · ');
 }
 // Every model that can be chosen: one list for the menu, the settings and the command palette.
 function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.models); }
@@ -3817,9 +4439,11 @@ async function takeModel(m){
 }
 async function switchModel(m){
   if(!state.bootReady) return;
+  const then=mm.then;
   closeModelMenu(); input.focus(); mm.chosenAt=performance.now();
   const r=await takeModel(m);
   if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
+  else if(r&&then) then();
 }
 async function setMenuEffort(level){
   const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
@@ -3834,6 +4458,7 @@ function toggleModelMenu(open){
   const menu=$('#modelMenu'), opening=open===true||menu.classList.contains('hidden');
   if(!opening){ closeModelMenu(); return; }
   closeHeaderMenu();
+  mm.from=document.activeElement===input?input:$('#modelSwitch'); // where Esc goes back to
   $('#mmSearch').value='';
   menu.classList.remove('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','true');
@@ -3842,9 +4467,11 @@ function toggleModelMenu(open){
   requestAnimationFrame(()=>$('#mmSearch').focus());
 }
 // From inside a click: the same click, on its way up, would close the menu again.
-function toggleModelMenuSoon(ms=0){ setTimeout(()=>toggleModelMenu(true),ms); }
+// *then* runs once a model has been chosen in it ("Try another model" under a failed reply).
+function toggleModelMenuSoon(ms=0,then=null){ setTimeout(()=>{ toggleModelMenu(true); mm.then=then; },ms); }
 function modelMenuOpen(){ return !$('#modelMenu').classList.contains('hidden'); }
 function closeModelMenu(){
+  mm.then=null;
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
 }
@@ -3878,7 +4505,7 @@ $('#mmSearch').addEventListener('keydown',e=>{
   }
 });
 $('#modelMenu').addEventListener('keydown',e=>{
-  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); $('#modelSwitch').focus(); }
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); mm.from.focus(); }
 });
 $('#mmEffort').addEventListener('click',e=>{
   const b=e.target.closest('[data-effort]'); if(b&&b.getAttribute('aria-checked')!=='true') setMenuEffort(b.dataset.effort);
@@ -3894,7 +4521,7 @@ $('#mmList').addEventListener('click',e=>{
   if(!get&&!first&&!find) return;
   const query=$('#mmSearch').value.trim();
   closeModelMenu();
-  if(first) openModels(); else findModel(get?get.dataset.mmGet:query);
+  if(first) openModels(); else findModel(get?get.dataset.mmGet:query,!!get);
 });
 $('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
 $('#mmTuning').onclick=()=>{ closeModelMenu(); openSettings('tuning'); };
@@ -3958,7 +4585,7 @@ function syncSidebarUI(){
   app.inert=dialogOpen||drawerOpen||workspaceOverlay;
   $('#workspacePane').inert=dialogOpen||drawerOpen;
   $('#restorePill').inert=dialogOpen||drawerOpen||workspaceOverlay;
-  $('#ctxMenu').inert=dialogOpen;
+  $('#ctxMenu').inert=dialogOpen&&_ctxMode!=='model'; // the Models window has one of its own
   if(!desktop) backdrop.classList.toggle('hidden',!open);
   requestAnimationFrame(clampHudWindows);
 }
@@ -4018,14 +4645,14 @@ function syncComposerState(){
   const typed=input.value.trim(), something=!!typed||ready;
   // The next message can be written, given files and sent while a reply is still coming; it waits its
   // turn above the box. Only a command can't wait, because it acts on the chat as it is now.
-  const next=state.busy&&something&&!typed.startsWith('/');
+  const next=state.busy&&something&&!commandIn(typed);
   input.disabled=!state.bootReady;
   $('#attachBtn').disabled=!state.bootReady;
   $('#micBtn').disabled=state.busy||!state.bootReady;
   sendBtn.classList.toggle('hidden',state.busy&&!next);
   $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
   sendBtn.disabled=!state.bootReady||uploading||!something;
-  sendBtn.title=uploading?'Waiting for the file to upload':state.busy?'Send when this reply is done (Enter)':'Send (Enter)';
+  sendBtn.title=uploading?'Your file is still being added':state.busy?'Send when this reply is done (Enter)':'Send (Enter)';
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
@@ -4036,29 +4663,15 @@ function setBusy(on){
   if(bl){ bl.textContent=on&&live.thinking?waitLabel()+'…':''; }
   syncHint(); syncComposerState(); renderQueue(); _syncWorkspacePane();
 }
-// A turn that ends early (Stop, an error, a dropped connection) can leave an
-// approval card with live buttons and a tool row that says "Running…" forever.
-// The gateway has already answered "no" for the card, so a click would only post
-// an answer nobody is waiting for. Close them as what they are: not run.
+// A turn that ends early (Stop, an error, a dropped connection) can leave a tool row that says
+// "Running…" for ever, and a card with live buttons that nobody is waiting for any more.
 function settleStaleTurnUI(){
-  getThread().querySelectorAll('.perm-box:not(.decided)').forEach(box=>{
-    box.classList.add('decided');
-    box.querySelectorAll('.perm-btns,.ask-row').forEach(el=>el.remove());
-    const note=document.createElement('div'); note.className='perm-decided denied';
-    note.textContent='Not answered: the reply stopped';
-    box.appendChild(note);
-  });
-  getThread().querySelectorAll('.tool-row.pending').forEach(row=>{
-    row.classList.remove('pending'); row.classList.add('bad');
-    let res=row.querySelector('.tres'); if(!res){ res=document.createElement('span'); res.className='tres'; row.appendChild(res); }
-    res.textContent='Stopped';
-    syncToolActivity(row.closest('.tool-activity'));
-  });
-  live.toolRow=null;
+  [...live.toolRows.values()].forEach(row=>{ if(row.classList.contains('pending')) finishToolRow(row,{}); });
 }
 function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI(); _warmed='';
-  setBusy(false); refreshContextMeter();
+  // What is said from here on is not part of this reply.
+  setBusy(false); resetLive(); refreshContextMeter();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
@@ -4067,48 +4680,69 @@ function finishTurn(announce=true, refresh=true){
   // `announce` is true only for a reply that completed normally.
   const next=unqueue(!announce);
   if(next&&announce){
-    // The first message of a chat gives it its id; file later drafts under it.
     setTimeout(()=>send(next.message,next.presentation),0);
     return;
   }
-  if(_draftKey==='new'&&state.currentId&&getThread().querySelector('.msg-row.user')) _draftKey=state.currentId;
   if(refresh) refreshChats();
 }
-let _abortCtrl=null;
+let _abortCtrl=null, _stopping=false;
 async function abortGeneration({announce=true,refresh=true}={}){
-  if(!state.busy) return;
-  try{ await fetch('/api/abort',{method:'POST'}); }catch(e){}
-  if(_abortCtrl) try{ _abortCtrl.abort(); }catch(e){}
+  if(!state.busy||_stopping) return;
+  _stopping=true;
+  // Let go of the stream before telling the gateway. The other way round, a reply that ended by
+  // itself in between sent the waiting message, and this Stop then cut off its answer.
+  const own=_abortCtrl; if(own) own.abort();
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
-  clearThinking(); settleLiveBody(false);
-  if(announce) addNote('Stopped.',false); finishTurn(false,refresh);
+  clearThinking(); settleLiveBody(); settleStaleTurnUI();
+  try{ await fetch('/api/abort',{method:'POST'}); }catch(e){}
+  _stopping=false;
+  if(_abortCtrl!==own) return;   // another chat was opened while the gateway answered
+  const undone=undoEmptyEdit();
+  if(announce&&!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
+  finishTurn(false,refresh&&!undone);
+  if(announce&&undone){ undone(); toast('Stopped. The old reply is still here.'); }
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
-  if(!input.value) input.value=display||'';
+  // What was typed since stays, below it: one of the two used to be dropped without a word.
+  input.value=[display||'',input.value].filter(t=>t.trim()).join('\n\n');
   const returning=(presentation.attachments||[]).filter(a=>a.path).map(a=>({...a,pending:false,error:null}));
   const existing=new Set(_attachments.map(a=>a.path).filter(Boolean));
   _attachments=[...returning.filter(a=>!existing.has(a.path)),..._attachments];
-  renderAttachments(); autoGrow(); syncComposerState();
+  renderAttachments(); autoGrow(); syncComposerState(); saveDraft();
 }
 function removeOptimisticTurn(row){
   if(row&&row.isConnected) row.remove();
   _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
+  if(!_userMsgIdx) _draftKey='new';
+}
+// The command a message is, or ''. "/etc/hosts explained" and "/home is full" are messages; they
+// were answered with "Unknown command" and their text was gone. One unknown word on its own is
+// more likely a slip, and the gateway says so.
+function commandIn(text){
+  const m=/^\/([a-z?]+)(?=\s|$)/i.exec(text); if(!m) return '';
+  const name=m[1].toLowerCase();
+  return m[0]===text.trim()||name==='?'||(state.commands||[]).some(c=>c.name===name)?name:'';
 }
 async function send(text,presentation={}){
   if(state.busy||!state.bootReady) return;
   // Slash commands → /api/cmd instead of /api/chat
-  if(text.startsWith('/')){
+  const cmd=commandIn(text);
+  if(cmd==='clear'&&!presentation.sure&&getThread().querySelector('.msg-row')){
+    showConfirm('Every message in this chat will be removed.',()=>send(text,{...presentation,sure:true}),{title:'Clear this chat?',ok:'Clear'});
+    return;
+  }
+  if(cmd){
     const parts=text.split(/\s+/);
-    const cmd=parts[0].slice(1);
     // Without a name it printed the model's tag into the chat; the menu shows it and can change it.
     if(/^models?$/.test(cmd)&&!parts[1]){ toggleModelMenuSoon(); return; }
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
-    setBusy(true);
+    setBusy(true); _abortCtrl=new AbortController();
+    let done=false;
     try{
-      const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2})});
+      const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2,...shownChat()}),signal:_abortCtrl.signal});
       const d=await r.json();
       if(!r.ok||d.error) throw new Error(d.error||('Command failed ('+r.status+').'));
       if(d.current){ if(d.current.error) throw new Error(d.current.error); setCurrent(d.current); }
@@ -4116,52 +4750,63 @@ async function send(text,presentation={}){
       if(d.ok && d.action && d.action.type==='retry'){
         clearThinking(); setBusy(false);
         const rows=[...getThread().querySelectorAll('.msg-row.user')];
-        const idx=Number(d.action.index), row=rows[idx];
-        if(!Number.isInteger(idx)||!row){ addNote('Nothing to retry in this chat.',true); return; }
+        const idx=rows.length-1, row=rows[idx];
+        if(!row){ addNote('Nothing to retry in this chat.',true); return; }
+        row._id=d.action.id||row._id;
         streamEdit(idx,String(d.action.message||''));
         return;
       }
-      addNote(d.text||'Done',!d.ok); refreshContextMeter();
-    }catch(e){ restoreComposerDraft(text,presentation); addNote('Command failed: '+(e.message||e),true); }
-    clearThinking(); setBusy(false);
+      // What a command changes (effort, the model, a name) also shows elsewhere on the page.
+      if(d.ok) mbRefreshSettings(); else restoreComposerDraft(text,presentation);
+      // Columns are lined up with spaces, for the terminal's fixed-width letters.
+      addNote(String(d.text||'Done').replace(/(\S) {2,}/g,'$1\t'),!d.ok); done=true;
+    }catch(e){
+      if(e&&e.name==='AbortError') return;   // stopped: the page has already moved on
+      restoreComposerDraft(text,presentation); addNote('Command failed: '+(e.message||e),true);
+    }
+    clearThinking(); finishTurn(done);
     return;
   }
+  const shown=shownChat();
   if(log.querySelector('.j-empty')) clearLog();
+  offerOtherVersion(null);
   const optimistic=addUser(text,presentation);
-  resetLive();
+  // The first message gives a chat its id. What is typed from here on is filed under it: under
+  // "new" it came back in the next new chat.
+  if(_draftKey==='new') _draftKey=state.currentId;
+  resetLive(); live.userRow=optimistic;
   showThinking(); setBusy(true); compactOrb(true);
   _abortCtrl=new AbortController();
   let res;
-  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text}),signal:_abortCtrl.signal}); }
+  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal:_abortCtrl.signal}); }
   catch(e){
-    if(e.name==='AbortError'){if(state.busy)finishTurn(false);return;}
+    if(e.name==='AbortError') return;   // Stop and leaving the chat tidy up themselves
     setConnectionState('offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    addNote('The local gateway could not be reached. Your draft was restored.',true); finishTurn(false); return;
+    addNote('Cagentic isn\u2019t responding. Your draft was restored.',true); finishTurn(false); return;
   }
   if(!res||!res.ok||!res.body){
     let detail='';
     if(res&&!res.ok) try{ detail=String((await res.json()).error||''); }catch(e){}
     const conflict=!!res&&res.status===409;
     setConnectionState(conflict?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    addNote(conflict?(detail||'The previous response is still finishing.')+' Your message was not sent and your draft was restored.':'The request could not be completed'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
+    if(!res||res.status!==403) addNote(conflict?(detail||'The previous response is still finishing.')+' Your message was not sent and your draft was restored.':'Your message could not be sent'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
   }
   setConnectionState('online');
   try{
     const outcome=await readSSE(res, handle);
     clearThinking();
     if(outcome.hadError){
-      const rejected=/still working|session is busy|busy or unavailable/i.test(outcome.errorText||'');
-      if(rejected){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
-      if(state.busy) finishTurn(false,false);
-      await reconcileCurrent(rejected?'Your message was not sent because the previous response was still finishing. Your draft was restored.':withReason('The response could not be completed.',outcome.errorText));
+      if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
+      if(state.busy) finishTurn(false,!outcome.refused);
+      if(outcome.refused) await reconcileCurrent(outcome.errorText+' Your message was not sent and your draft was restored.');
       return;
     }
     if(state.busy) finishTurn(true);
   }catch(e){
-    if(e&&e.name==='AbortError'){ if(state.busy) finishTurn(false); return; }
-    setConnectionState('offline'); settleLiveBody(false); clearThinking();
+    if(e&&e.name==='AbortError') return;
+    setConnectionState('offline'); settleLiveBody(); clearThinking();
     if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The response was interrupted. The conversation was restored to the gateway state.');
+    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
   }
 }
 
@@ -4190,12 +4835,12 @@ function renderAttachments(){
     chip.className='attach-chip'+(a.pending?' pending':'')+(a.error?' failed':'');
     const thumb=a.thumb?'<img class="ac-thumb" src="'+esc(a.thumb)+'" alt="">':_attachIcon(a.kind);
     chip.innerHTML=thumb+'<span class="ac-name">'+esc(a.name)+'</span>'+
-      '<span class="ac-meta">'+(a.error?esc(a.error):(a.pending?'uploading…':fmtBytes(a.size)))+'</span>'+
+      '<span class="ac-meta">'+(a.error?esc(a.error):(a.pending?'adding…':fmtBytes(a.size)))+'</span>'+
       '<button class="ac-x" title="Remove" aria-label="Remove attachment"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    chip.querySelector('.ac-x').onclick=()=>{ _attachments=_attachments.filter(x=>x!==a); renderAttachments(); };
+    chip.querySelector('.ac-x').onclick=()=>{ a.removed=true; _attachments=_attachments.filter(x=>x!==a); renderAttachments(); input.focus({preventScroll:true}); };
     bar.appendChild(chip);
   });
-  syncComposerState();
+  syncComposerState(); scheduleDraftSave();
 }
 function _readAsBase64(file){
   return new Promise((resolve,reject)=>{
@@ -4206,35 +4851,45 @@ function _readAsBase64(file){
   });
 }
 async function addFiles(files){
-  for(const file of Array.from(files||[])){
-    if(file.size>MAX_ATTACH_BYTES){
-      addNote(file.name+' is larger than '+fmtBytes(MAX_ATTACH_BYTES)+' — not attached.',true);
-      continue;
-    }
-    const entry={name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
-    if(/^image\//.test(file.type)){
+  // Every file at once: they appeared one by one, each after the one before it had been read.
+  const home=_draftKey, added=Array.from(files||[]).map(file=>{
+    const entry={file,name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
+    if(file.size>MAX_ATTACH_BYTES){ entry.pending=false; entry.error='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.'; }
+    else if(/^image\//.test(file.type)){
       entry.kind='image';
       try{ entry.thumb=URL.createObjectURL(file); }catch(e){}
     }
-    _attachments.push(entry); renderAttachments();
+    return entry;
+  });
+  _attachments.push(...added); renderAttachments();
+  for(const entry of added){
+    if(entry.error||entry.removed) continue;
     try{
-      const data=await _readAsBase64(file);
-      const r=await api('/api/upload',{name:file.name,data});
-      if(r&&r.ok){ entry.path=r.path; entry.kind=r.kind||entry.kind; entry.size=r.size; entry.pending=false; }
-      else { entry.pending=false; entry.error=(r&&r.error)||'upload failed'; }
-    }catch(e){ entry.pending=false; entry.error='upload failed'; }
+      const data=await _readAsBase64(entry.file);
+      const r=await api('/api/upload',{name:entry.name,data});
+      Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
+      if(_draftKey!==home){ if(!entry.removed) addToDraft(home,entry); continue; }
+      if(r.unseen&&_attachments.includes(entry)) toast('This model can\u2019t see pictures. Choose one with vision before you send it.',true);
+    }catch(e){
+      // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
+      entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'This file could not be added. Try again.';
+    }
     renderAttachments();
   }
 }
 // Turn ready attachments into @path mentions appended to the outgoing message.
 function consumeAttachments(text){
   const ready=_attachments.filter(a=>a.path&&!a.error);
-  if(!ready.length) return {message:text,attachments:[]};
-  // Quote paths containing spaces so the mention regex takes the whole path.
-  const mentions=ready.map(a=>a.path.includes(' ')?'@"'+a.path+'"':'@'+a.path).join(' ');
-  const attachments=ready.map(a=>({name:a.name,path:a.path,size:a.size,kind:a.kind}));
-  _attachments=[]; renderAttachments();
-  return {message:text?text+'\n\n'+mentions:mentions,attachments};
+  if(!ready.length&&!text) return {message:'',attachments:[]};
+  const attachments=ready.map(a=>({name:a.name,path:a.path,size:a.size,kind:a.kind,chars:a.chars}));
+  ready.forEach(a=>{ if(a.thumb) _pictures.set(a.path,a.thumb); });
+  if(_attachments.length){ _attachments=[]; renderAttachments(); }
+  return {message:withMentions(text,attachments),attachments};
+}
+function withMentions(text,attachments){
+  // Quoted unless it is plain, so the mention regex takes the whole path.
+  const mentions=attachments.map(a=>/^[~\w./\\-]+$/.test(a.path)?'@'+a.path:'@"'+a.path+'"').join(' ');
+  return [text,mentions].filter(Boolean).join('\n\n');
 }
 $('#attachBtn').onclick=()=>$('#fileInput').click();
 $('#fileInput').addEventListener('change',e=>{
@@ -4259,31 +4914,11 @@ window.addEventListener('dragleave',e=>{ if(--_dragDepth<=0){ _dragDepth=0; drop
 window.addEventListener('drop',e=>{
   if(!e.dataTransfer||!e.dataTransfer.files.length) return;
   e.preventDefault(); _dragDepth=0; dropOverlay.classList.add('hidden');
-  addFiles(e.dataTransfer.files);
+  // A folder looks like a file until it is read, and then it only says "failed".
+  const folders=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(x=>x&&x.isDirectory).map(x=>x.name);
+  if(folders.length) toast('Folders can\u2019t be added. Open \u201c'+folders[0]+'\u201d and add the files you need.',true);
+  addFiles([...e.dataTransfer.files].filter(f=>!folders.includes(f.name)));
 });
-
-// ---- CHAT SEARCH ------------------------------------------------------------
-let _searchTimer=null, _searchResults=null;
-async function runChatSearch(q){
-  if(!q.trim()){ _searchResults=null; renderSessions(); return; }
-  try{
-    const r=await api('/api/chats/search',{query:q});
-    _searchResults=r.results||[];
-  }catch(e){ _searchResults=[]; }
-  renderSessions();
-}
-$('#chatSearch').addEventListener('input',e=>{
-  const q=e.target.value;
-  $('#chatSearchClear').classList.toggle('hidden',!q);
-  clearTimeout(_searchTimer);
-  _searchTimer=setTimeout(()=>runChatSearch(q),180);
-});
-$('#chatSearch').addEventListener('keydown',e=>{ if(e.key==='Escape'){ e.stopPropagation(); clearChatSearch(); } });
-function clearChatSearch(){
-  $('#chatSearch').value=''; $('#chatSearchClear').classList.add('hidden');
-  _searchResults=null; renderSessions();
-}
-$('#chatSearchClear').onclick=clearChatSearch;
 
 // ---- THEME ------------------------------------------------------------------
 // Three states so "follow the OS" stays reachable after an explicit choice.
@@ -4369,7 +5004,9 @@ function renderQueue(){
   const box=$('#queueBox'); if(!box) return;
   box.classList.toggle('hidden',!_queue.length);
   if(!_queue.length){ $('#queueList').innerHTML=''; return; }
-  $('#queueHead').textContent=state.busy?'Sent when this reply is done':'Sent after your next message';
+  const first=!state.settings.model&&firstPull();
+  $('#queueHead').textContent=state.busy?'Sent when this reply is done':first&&first.state==='running'?'Sent when '+modelTitle(first.model)+' is ready'
+    :state.settings.model?'Sent after your next message':'Sent when you have a model';
   $('#queueList').innerHTML=_queue.map((q,i)=>{
     const files=(q.presentation.attachments||[]).map(a=>a.name), text=q.presentation.displayText||files.join(', ');
     return '<li class="queue-row"><span class="queue-text" title="'+esc(text)+'">'+esc(text)+'</span>'+
@@ -4379,44 +5016,47 @@ function renderQueue(){
   }).join('');
 }
 function fromComposer(){
-  const typed=input.value.trim(), outgoing=consumeAttachments(typed);
+  const typed=input.value.trim();
+  // Files wait for a message: a command has no use for them.
+  const outgoing=commandIn(typed)?{message:typed,attachments:[]}:consumeAttachments(typed);
   if(!outgoing.message) return null;
+  dropDictation();
   input.value=''; autoGrow(); syncComposerState(); saveDraft();
   return {message:outgoing.message,presentation:{displayText:typed,attachments:outgoing.attachments}};
 }
+function enqueue(q){
+  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null;
+  saveDraft(); renderQueue(); syncHint();
+  const status=$('#responseStatus'); if(status) status.textContent='Message queued. '+$('#queueHead').textContent+'.';
+}
 function queueMessage(){
-  if(input.value.trim().startsWith('/')) return false;
+  if(commandIn(input.value.trim())) return false;
   const q=fromComposer(); if(!q) return false;
-  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null; renderQueue(); syncHint();
-  const status=$('#responseStatus'); if(status) status.textContent='Message queued. It will be sent when this reply finishes.';
+  enqueue(q);
   return true;
 }
 // The next message to send or, after a stop or a failure (`restore`), the first one back in the box.
 function unqueue(restore){
   if(!_queue.length||(restore&&(input.value.trim()||_attachments.length))){ renderQueue(); return null; }
-  const q=_queue.shift(); if(_queueAt) _queueAt--; renderQueue(); syncHint();
-  if(restore){ restoreComposerDraft(q.message,q.presentation); saveDraft(); }
+  const q=_queue.shift(); if(_queueAt) _queueAt--;
+  if(restore) restoreComposerDraft(q.message,q.presentation); else saveDraft();
+  renderQueue(); syncHint();
   return q;
-}
-// Leaving a chat turns what was waiting into its draft: sending it later would send it to the chat
-// that is open by then.
-function stashQueue(){
-  if(!_queue.length) return;
-  const waiting=_queue.map(q=>q.presentation.displayText).filter(Boolean); _queue=[];
-  input.value=[...waiting,input.value.trim()].filter(Boolean).join('\n\n'); renderQueue();
 }
 $('#queueList').addEventListener('click',e=>{
   const edit=e.target.closest('[data-q-edit]'), drop=e.target.closest('[data-q-drop]'); if(!edit&&!drop) return;
   const i=+(edit||drop).dataset[edit?'qEdit':'qDrop'];
   if(drop){
-    const [q]=_queue.splice(i,1); renderQueue(); syncHint(); input.focus();
-    toast('Message removed',false,{label:'Undo',run:()=>{ _queue.splice(Math.min(i,_queue.length),0,q); renderQueue(); syncHint(); }});
+    const [q]=_queue.splice(i,1), changed=()=>{ saveDraft(); renderQueue(); syncHint(); };
+    changed(); input.focus();
+    const chat=_draftKey;
+    toast('Message removed',false,{label:'Undo',run:()=>{ if(_draftKey!==chat) return; _queue.splice(Math.min(i,_queue.length),0,q); changed(); }});
     return;
   }
   // Whatever is in the box takes the place of the one being edited, so neither is lost.
   const mine=fromComposer(), [q]=_queue.splice(i,1,...(mine?[mine]:[]));
   _queueAt=mine?null:i;
-  restoreComposerDraft(q.message,q.presentation); saveDraft(); renderQueue(); syncHint();
+  restoreComposerDraft(q.message,q.presentation); renderQueue(); syncHint();
   input.focus(); input.setSelectionRange(input.value.length,input.value.length);
 });
 // The one line under the composer: which key sends, or what Enter does right now.
@@ -4428,10 +5068,26 @@ function syncHint(){
   else if(document.activeElement===input&&!input.value) text=key+' to send \u00b7 '+other+' for a new line';
   el.textContent=text; el.classList.toggle('show',!!text);
 }
-function submit(){
+// A paste many times longer than the model can read went out without a word, and the answer was
+// about what was left of it. Four characters to a token is close enough to tell.
+async function tooLong(chars){
+  let d; try{ d=await api('/api/context'); }catch(e){ return ''; }
+  const parts=d.parts||{}, room=(d.limit||0)-(parts.instructions||0)-(parts.tools||0), size=Math.round(chars/4);
+  if(room<=0||size<room*.9) return '';
+  return 'It is about '+fmtTokens(size)+' tokens long and the model has room for '+fmtTokens(room)+', so it would miss part of it. Shorten it, or '+
+    (d.adjustable?'raise the context length in Settings > Tuning.':'choose a model with a longer context.');
+}
+function submit(checked){
   if(!state.bootReady) return;
-  // Enter went ahead without a file that was still uploading.
-  if(_attachments.some(a=>a.pending)){ toast('One moment, the file is still uploading'); return; }
+  if(state.creatingChat){ state.sendInNewChat=true; return; }
+  if(_attachments.some(a=>a.pending)){ toast('Your file is still being added. Send again in a moment.'); return; }
+  const chars=input.value.length+_attachments.reduce((n,a)=>n+(a.chars||0),0);
+  if(checked!==true&&chars>8000){
+    tooLong(chars).then(why=>{
+      if(why) showConfirm(why,()=>submit(true),{title:'This is too long for the model',ok:'Send anyway',danger:false}); else submit(true);
+    });
+    return;
+  }
   if(state.busy){
     if(!queueMessage()){
       // Nothing to queue (empty, or a command that can't wait): draw the eye to
@@ -4440,18 +5096,23 @@ function submit(){
     }
     return;
   }
-  if(!state.settings.model&&!input.value.trim().startsWith('/')){ toggleModelMenuSoon(); return; }
+  if(!state.settings.model&&!commandIn(input.value.trim())){
+    // One is on its way: the message waits for it. Otherwise, the way to one.
+    if(mb.pulls.some(p=>p.state==='running')){ queueMessage(); return; }
+    const get=$('#firstModel button'); if(get) get.focus(); else toggleModelMenuSoon();
+    return;
+  }
   const q=fromComposer(); if(q) send(q.message,q.presentation);
 }
 input.addEventListener('input',()=>{ autoGrow(); syncComposerState(); scheduleDraftSave(); syncHint(); warmModel(); });
 input.addEventListener('focus',()=>syncHint());
 input.addEventListener('blur',()=>syncHint());
-input.addEventListener('keydown', e=>{
-  if(e.key!=='Enter'||e.isComposing) return;
-  // Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
-  const sends=prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey;
-  if(sends){ e.preventDefault(); submit(); }
-});
+// Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
+// Enter that picks a word in an input method (Japanese, Chinese, an accent) never sends.
+function sendsMessage(e){
+  return e.key==='Enter'&&!e.isComposing&&(prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey);
+}
+input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); submit(); } });
 // Up in an empty composer edits your last message, as in the other chat apps.
 input.addEventListener('keydown',e=>{
   if(e.key!=='ArrowUp'||input.value||state.busy||e.isComposing) return;
@@ -4464,8 +5125,10 @@ function copyLastReply(){
   const btn=last&&last.querySelector('.msg-actions.reply [data-act="copy"]');
   if(btn){ btn.click(); toast('Reply copied'); } else toast('There is no reply to copy yet.',true);
 }
-sendBtn.onclick=submit;
-$('#stopBtn').onclick=abortGeneration;
+// Back to the box: Send hides while a reply is written, and what was typed next went nowhere.
+sendBtn.onclick=()=>{ submit(); if(!_visibleDialog()) input.focus({preventScroll:true}); };
+// Stop takes the place of Send, so a double click on Send stopped the reply it had just asked for.
+$('#stopBtn').onclick=e=>{ if(e.detail<2) abortGeneration(); };
 $('#micBtn').onclick=toggleMic;
 $('#logsBtn').onclick=toggleSessions;
 $('#newMissionBtn').onclick=newChat;
@@ -4484,8 +5147,7 @@ function syncHeaderMenu(){
 function conversationText(){
   return [...getThread().querySelectorAll('.msg-row')].map(row=>{
     if(row.classList.contains('user')) return 'You:\n'+(row._displayMessage||row.querySelector('.bubble').textContent||'').trim();
-    const raw=(row._rawParts||[]).map(t=>stripHud(t)).filter(Boolean).join('\n\n');
-    const text=raw||[...row.querySelectorAll('.msg-body')].map(b=>(b.textContent||'').trim()).filter(Boolean).join('\n\n');
+    const text=replyText(row);
     return text?'Cagentic:\n'+text:'';
   }).filter(Boolean).join('\n\n');
 }
@@ -4499,7 +5161,10 @@ $('#hmCopy').onclick=()=>{
 $('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentId); };
 // The title is the chat's name; clicking it renames, as a file name would.
 $('#conversationTitle').onclick=()=>{ if(state.chats.some(c=>c.id===state.currentId)) showRename(state.currentId); };
-$('#jumpBtn').onclick=()=>{ scrollDown(true); $('#jumpBtn').classList.add('hidden'); };
+$('#jumpBtn').onclick=()=>{
+  scrollDown(true);
+  const card=getThread().querySelector('.perm-box:not(.decided)'); if(card) focusCard(card);
+};
 $('#voiceOutBtn').onclick=()=>{ toggleVoiceOut(); closeHeaderMenu(true); };
 
 $('#closeSessionsBtn').onclick=()=>closeSessions(true);
@@ -4526,11 +5191,12 @@ $('#newProjectOk').onclick=async()=>{
     renderSessions();
   }catch(e){ toast(e.message||'The project could not be created.',true); }
 };
-$('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#newProjectOk').click(); });
+$('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) $('#newProjectOk').click(); });
 $('#backdrop').onclick=()=>{closeSessions();};
 $('#closeSettings').onclick=closeSettings;
 $('#settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal')closeSettings();});
 document.addEventListener('keydown',e=>{
+  if(e.isComposing) return;   // Esc drops the word an input method is offering, not the reply
   // Dialogs own the keyboard while open; global chat shortcuts must not
   // create a conversation or open another surface behind the modal.
   if(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open')) return;
@@ -4542,7 +5208,7 @@ document.addEventListener('keydown',e=>{
   // Ctrl+S used to open Settings too; it means "save" everywhere else, and
   // Ctrl+, is the settings key people already know.
   if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.key==='f'){ e.preventDefault(); openSessions(); $('#chatSearch').focus(); return; }
+  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); openPalette(); return; }
   if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='b'){ e.preventDefault(); toggleSessions(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='c'){ e.preventDefault(); copyLastReply(); return; }
   // "/" from anywhere that isn't a text field puts the cursor in the composer.
@@ -4553,14 +5219,14 @@ document.addEventListener('keydown',e=>{
     // Whatever is open on top closes first. Stop used to win outright, so Esc in
     // Settings during a reply threw the reply away and left the dialog open.
     if(!$('#confirmModal').classList.contains('hidden')){ closeDialog('#confirmModal'); _confirmCb=null; }
+    else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
     else if(!$('#newProjectModal').classList.contains('hidden')) closeNewProjectModal();
     else if(!$('#renameModal').classList.contains('hidden')) closeRename();
     else if(!$('#projectModal').classList.contains('hidden')) closeProjectPicker();
     else if(!$('#projConfigModal').classList.contains('hidden')) closeProjectConfig();
     else if(!$('#paletteModal').classList.contains('hidden')) closePalette();
     else if(!$('#settingsModal').classList.contains('hidden')) closeSettings();
-    else if(!$('#modelsModal').classList.contains('hidden')) closeModels();
-    else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
+    else if(!$('#modelsModal').classList.contains('hidden')) mbEsc();
     else if(!$('#headerMenu').classList.contains('hidden')) closeHeaderMenu(true);
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
@@ -4581,6 +5247,8 @@ const ST_PANES={general:'General',appearance:'Appearance',personalization:'Perso
 let _stPane='general', _stStatusTimer=null, _stPairTimer=null;
 function stStatus(text,isErr){
   const el=$('#settingsStatus'); if(!el) return;
+  // Custom instructions are saved on closing too, when nobody can see this line any more.
+  if(isErr&&text&&$('#settingsModal').classList.contains('hidden')){ toast((/^Not saved/.test(text)?'':'Your last change is not saved. ')+text,true); return; }
   clearTimeout(_stStatusTimer);
   el.textContent=text||''; el.classList.toggle('error',!!isErr);
   if(text&&!isErr) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
@@ -4596,6 +5264,8 @@ function stSelectPane(name,{focus=false}={}){
   document.querySelectorAll('.st-pane').forEach(p=>{ p.hidden=p.dataset.pane!==name; });
   $('#stPaneTitle').textContent=ST_PANES[name];
   $('#stBody').scrollTop=0;
+  // In the strip on a phone the chosen section could be out of sight.
+  requestAnimationFrame(()=>$('.st-tab.active').scrollIntoView({block:'nearest',inline:'center'}));
   if(name==='tuning') tnLoadStatus();
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
 }
@@ -4609,12 +5279,36 @@ function stFieldError(field,message){
   }
   note.textContent=message; field.setAttribute('aria-invalid','true'); field.setAttribute('aria-describedby',note.id);
 }
+// config.json could not be read (a hand edit, a power cut), so what is on screen may not be
+// what the person set. Said once per window; Settings > Data keeps the whole text.
+function stNoteFileProblem(text){
+  if(!text) return;
+  try{
+    if(sessionStorage.getItem('cagentic_file_problem')===text) return;
+    sessionStorage.setItem('cagentic_file_problem',text);
+  }catch(e){}
+  toast(text.replace(/^(.+?\.) .*$/s,'$1'),true,{label:'Details',run:()=>openSettings('data')});
+}
 // One request per change. On failure the control goes back to what the gateway
 // last confirmed, so the page never shows a value that was not saved.
+let _stNewest=0, _stSaving=0, _stPromptUnsaved=null;
 async function saveSetting(patch){
-  stStatus('Saving…'); const since=mm.changes;
+  const mine=++_stNewest, since=mm.changes; _stSaving++;
+  // Instructions someone wrote stay in the box until they are really saved, also when the
+  // dialog was closed in between: a failed save used to throw the text away.
+  if('system_prompt' in patch) _stPromptUnsaved=patch.system_prompt;
+  stStatus('Saving…');
   try{
-    adoptSettings(await api('/api/settings',patch),since);
+    let saved;
+    try{ saved=await api('/api/settings',patch); }finally{ _stSaving--; }
+    if(_stPromptUnsaved===patch.system_prompt) _stPromptUnsaved=null;
+    if(mine!==_stNewest){
+      // Something else was changed meanwhile. This answer may be older than that change, and
+      // filling the page from it put the control back; the last one to arrive settles it.
+      if(_stSaving) return true;
+      saved=await api('/api/settings');
+    }
+    adoptSettings(saved,since);
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
@@ -4624,12 +5318,30 @@ async function saveSetting(patch){
     return false;
   }
 }
+// What "always allow" has let through, with the way back. It was nowhere to be seen, and
+// a click too many could only be undone by restarting the app.
+function stFillApprovals(list){
+  const box=$('#stApprovals'); if(!box) return;
+  box.hidden=!list.length; box.replaceChildren();
+  list.forEach(a=>{
+    const row=document.createElement('div'); row.className='st-row';
+    const label=document.createElement('div'); label.className='st-label';
+    const what=document.createElement('label'); what.textContent=(a.allowed?'Runs without asking: ':'Never runs: ');
+    const code=document.createElement('code'); code.textContent=a.text; what.append(code);
+    const when=document.createElement('small'); when.textContent=a.saved?'A saved rule.':'Until you close Cagentic.';
+    label.append(what,when);
+    const b=document.createElement('button'); b.type='button'; b.className='btn-ghost'; b.textContent=a.saved?'Remove':'Ask again';
+    b.setAttribute('aria-label',b.textContent+': '+a.text);
+    b.onclick=async()=>{ if(await saveSetting({ask_again:a.key})) stFillApprovals(state.settings.approvals||[]); };
+    row.append(label,b); box.append(row);
+  });
+}
 function stAfterSave(){
   const s=state.settings;
   state.userName=s.user_name||'';
   refreshModelMenu(); refreshContextMeter();
   const title=document.querySelector('.j-empty-title');
-  if(title){ const who=state.userName.trim().split(/\s+/)[0]; title.textContent='What should we work on'+(who?', '+who:'')+'?'; }
+  if(title&&s.model) title.textContent=greeting();
   stFill();
 }
 function stSetRadio(group,value){
@@ -4649,12 +5361,16 @@ function stFill(){
   stFillModels();
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
   check('setStream',s.stream); check('setYolo',s.yolo);
-  check('setPanels',s.panels!==false);
+  stFillApprovals(s.approvals||[]);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
+  $('#setDesktopNotifications').disabled=s.proactive_enabled===false;  // nothing looks, so nothing is sent
+  $('#stNotifyNote').hidden=(s.tool_groups||[]).some(g=>g.enabled&&(g.name==='reminders'||g.name==='life'));
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
-  set('setSysPrompt',s.system_prompt||''); stPromptCount();
+  const portNow=s.gateway_port_active, portMoved=portNow&&portNow!==(s.gateway_port||8700);
+  $('#stPortHint').textContent='Applies the next time Cagentic starts.'+(portMoved?' It is using '+portNow+' now.':'');
+  set('setSysPrompt',_stPromptUnsaved===null?s.system_prompt||'':_stPromptUnsaved); stPromptCount();
   check('setLan',s.lan);
   document.querySelectorAll('#settingsModal [role="radiogroup"][data-setting]').forEach(g=>stSetRadio(g,s[g.dataset.setting]||'default'));
   document.querySelectorAll('#settingsModal [role="radiogroup"][data-pref]').forEach(g=>{
@@ -4665,6 +5381,7 @@ function stFill(){
   $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
   $('#stWorkspaceCopy').hidden=!s.workspace;
   $('#stVersion').textContent=s.version||'--';
+  $('#stFileProblem').hidden=!s.file_problem; $('#stFileProblemText').textContent=s.file_problem||'';
   // Network access is read once, when the app starts listening. The app no
   // longer offers to turn it on (it isn't encrypted), so the group shows only
   // while it is on or still listening, which is someone's hand-set config.
@@ -4692,7 +5409,8 @@ function stFillModels(){
 }
 function stPromptCount(){
   const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
-  out.textContent=ta.value.length?ta.value.length.toLocaleString()+' / 8,000':'';
+  const n=ta.value.length, full=n>=ta.maxLength;  // the box cuts a longer paste without a word
+  out.textContent=n?n.toLocaleString(UI_LANG)+' / 8,000'+(full?'. Anything longer is cut off here.':''):'';
 }
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
@@ -4702,7 +5420,8 @@ function stRenderProviders(){
     const count=p.models?p.models+' model'+(p.models===1?'':'s'):'';
     let label, on, saved=false;
     if(name==='ollama'){
-      on=p.models>0; label=on?count:'No models found';
+      const off=ollamaOff();
+      on=p.models>0&&!off; label=off?'Not running':on?count:'No models yet';
       const host=$('#setOllamaHost');
       if(host!==document.activeElement) host.value=p.host||'';
       host.disabled=!!p.host_from_env;
@@ -4712,9 +5431,10 @@ function stRenderProviders(){
       // A saved key that lists no models is most often a wrong key, so it does not
       // get the green dot a working one does.
       saved=!!p.configured; on=saved&&p.models>0;
-      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count)
-        :'Key saved, but no models came back. Check the key.';
-      const key=card.querySelector('input[type="password"]');
+      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count):'Not working';
+      const key=card.querySelector('input[type="password"]'), wrong=card.querySelector('.st-problem');
+      wrong.textContent=saved&&!on?'No models came back with this key. Check that you copied all of it.':'';
+      key.toggleAttribute('aria-invalid',saved&&!on);
       key.placeholder=p.from_env?'Set by an environment variable':(saved?'Enter a new key to replace it':(name==='openai'?'sk-...':'sk-ant-...'));
       key.disabled=!!p.from_env;
       card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
@@ -4727,7 +5447,14 @@ function stRenderProviders(){
 }
 function stRenderToolGroups(){
   const host=$('#stToolGroups'); if(!host) return;
-  const groups=(state.settings&&state.settings.tool_groups)||[];
+  const groups=(state.settings&&state.settings.tool_groups)||[], names=groups.map(g=>g.name).join(' ');
+  // Built once, then only updated: redrawing the rows after every save dropped the keyboard
+  // focus from the switch that had just been used.
+  if(host.dataset.names===names){
+    groups.forEach(g=>{ const c=document.getElementById('tg-'+g.name); if(c) c.checked=!!g.enabled; });
+    return;
+  }
+  host.dataset.names=names;
   host.innerHTML=groups.map(g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+
     '<span class="st-tag">'+g.tools+' tool'+(g.tools===1?'':'s')+'</span></label>'+(g.hint?'<small>'+esc(g.hint)+'</small>':'')+'</div>'+
     '<label class="toggle"><input id="tg-'+esc(g.name)+'" type="checkbox" data-group="'+esc(g.name)+'"'+(g.enabled?' checked':'')+' /><span></span></label></div>').join('');
@@ -4744,10 +5471,9 @@ function stRenderKeys(){
     ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
     ['New line',send?['Enter']:['Shift','Enter']],
     ['Stop a response',['Esc']],
-    ['Search and commands',[MOD_KEY,'K']],
+    ['Search chats, models and actions',[MOD_KEY,'K']],
     ['New chat',[MOD_KEY,'Shift','O']],
     ['Switch model',[MOD_KEY,'Shift','M']],
-    ['Search chats in the sidebar',[MOD_KEY,'F']],
     ['Show or hide the sidebar',[MOD_KEY,'B']],
     ['Jump to the message box',['/']],
     ['Edit your last message',['\u2191']],
@@ -4768,21 +5494,27 @@ function openSettings(pane,opts={}){
   closeSessions(false,false);
   let remembered='general';
   try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
+  stFieldError($('#setGwPort'),'');  // the field shows the saved port again, so its complaint goes too
   stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
   stSelectPane(typeof pane==='string'?pane:remembered);
   openDialog('#settingsModal','.st-tab.active',returnFocus);
   // A link to one part of a pane ("Manage" on a memory chip) lands on it
   // rather than at the top of a long page.
   const target=opts&&opts.focus&&$(opts.focus);
-  if(target) requestAnimationFrame(()=>target.scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'}));
+  if(target) requestAnimationFrame(()=>{
+    const field=target.tagName==='INPUT'; // the box to paste a key into: ready to paste
+    (field?target.closest('.st-provider,.st-row'):target).scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'});
+    if(field) target.focus({preventScroll:true});
+  });
   // Providers and model counts change outside this page (a download finishing,
   // Ollama starting), so ask again rather than showing what boot saw.
-  const since=mm.changes;
-  api('/api/settings').then(s=>{ adoptSettings(s,since); stFill(); loadModelCatalog(); }).catch(()=>{});
+  const since=mm.changes, at=_stNewest;
+  api('/api/settings').then(s=>{ if(at===_stNewest){ adoptSettings(s,since); stFill(); } loadModelCatalog(); }).catch(()=>{});
 }
 function closeSettings(){
-  // A prompt still inside its typing pause is saved rather than dropped.
-  if(_stPromptTimer){ clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:$('#setSysPrompt').value}); }
+  // Instructions still inside their typing pause are saved rather than dropped, and ones that
+  // could not be saved are tried again.
+  if(_stPromptTimer||(_stPromptUnsaved!==null&&!_stSaving)){ clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:$('#setSysPrompt').value}); }
   closeDialog('#settingsModal');
 }
 function stDesktopFill(){
@@ -4878,7 +5610,14 @@ $('#stProviders').addEventListener('click',async e=>{
   btn.disabled=false;
   // Clear the field either way: a key is never left sitting in the page.
   if(key&&(act==='save-key'||act==='remove-key')) key.value='';
-  if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
+  const works=((state.settings.providers||{})[provider]||{}).models>0;
+  if(ok&&act==='save-key'&&!works){ stStatus(''); key.focus(); } // the line under it says what is wrong
+  else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
+  // Somebody without a model came for this one's, so the next step is to choose it.
+  if(ok&&act==='save-key'&&!state.settings.model&&works){
+    await loadModelCatalog(); closeSettings();
+    requestAnimationFrame(()=>toggleModelMenuSoon()); // after the closing window gave the focus back
+  }
 });
 $('#stProviders').addEventListener('keydown',e=>{
   if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
@@ -4886,12 +5625,18 @@ $('#stProviders').addEventListener('keydown',e=>{
   const row=e.target.closest('.st-inline'); const btn=row&&row.querySelector('button[data-act]'); if(btn) btn.click();
 });
 $('#stBrowseModels').onclick=()=>{ closeSettings(); openModels(); };
-$('#prefVoiceOut').onchange=()=>toggleVoiceOut();
+// Without a voice on the device nothing is spoken and nothing said so.
+function stHasVoice(){
+  if(!voices.length) loadVoices();
+  if(!voices.length) stStatus('This device has no voices to read with.',true);
+  return !!voices.length;
+}
+$('#prefVoiceOut').onchange=()=>{ toggleVoiceOut(); if(state.voiceOut) stHasVoice(); };
 $('#setVoice').addEventListener('change',e=>{
   state.voiceName=e.target.value||'';
   try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(_){}
 });
-$('#stVoiceTest').onclick=()=>speak('This is how Cagentic sounds when it reads a reply aloud.');
+$('#stVoiceTest').onclick=()=>stHasVoice()&&speak('This is how Cagentic sounds when it reads a reply aloud.');
 $('#setAutostart').onchange=e=>{
   const api_=window.pywebview&&window.pywebview.api; if(!api_||!api_.set_autostart) return;
   api_.set_autostart(e.target.checked).then(r=>{ e.target.checked=!!(r&&r.enabled); stStatus('Saved'); })
@@ -4923,36 +5668,34 @@ $('#stPairBtn').onclick=async()=>{
   }catch(e){ stStatus(e.message||'Pairing could not be started.',true); }
 };
 $('#stPairCancel').onclick=async()=>{ try{ await api('/api/pair/cancel',{}); }catch(e){} stPairStop(); stFill(); };
+// The desktop window asks where to put the file, so "Exported" came too early there, and was
+// wrong when that was cancelled. The blob stays until that window can be long gone.
+function stSaveFile(kind,data,done){
+  const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  a.download='cagentic-'+kind+'-'+new Date().toISOString().slice(0,10)+'.json';
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),600000);
+  stStatus(IS_DESKTOP?'Choose where to save the file':done);
+}
 $('#stExport').onclick=async()=>{
   const btn=$('#stExport'); btn.disabled=true;
   try{
-    const data=await api('/api/chats/export');
-    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
-    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
-    a.download='cagentic-chats-'+new Date().toISOString().slice(0,10)+'.json';
-    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
-    const n=(data.chats||[]).length; stStatus('Exported '+n+' chat'+(n===1?'':'s'));
+    const data=await api('/api/chats/export'), n=(data.chats||[]).length;
+    stSaveFile('chats',data,'Exported '+n+' chat'+(n===1?'':'s'));
   }catch(e){ stStatus(e.message||'The export could not be made.',true); }
   btn.disabled=false;
 };
 $('#stExportAll').onclick=async()=>{
   const btn=$('#stExportAll'); btn.disabled=true;
-  try{
-    const data=await api('/api/export/everything');
-    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
-    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
-    a.download='cagentic-everything-'+new Date().toISOString().slice(0,10)+'.json';
-    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
-    stStatus('Exported everything');
-  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  try{ stSaveFile('everything',await api('/api/export/everything'),'Exported everything'); }
+  catch(e){ stStatus(e.message||'The export could not be made.',true); }
   btn.disabled=false;
 };
 $('#stEraseAll').onclick=()=>{
-  showConfirm('Every chat, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
+  showConfirm('Every chat with its attachments, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
     try{
       const r=await api('/api/data/erase',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||[];
-      _memData=null; _devices=[];
+      stLoadMemory(); stLoadDevices();  // or this dialog goes on listing what was just erased
       clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
       stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
     }catch(e){ stStatus(e.message||'The data could not be erased.',true); }
@@ -4960,7 +5703,7 @@ $('#stEraseAll').onclick=()=>{
 };
 $('#stDeleteAll').onclick=()=>{
   const n=state.chats.length;
-  showConfirm('Projects are kept, but every conversation is removed from this computer. This can\u2019t be undone.',async()=>{
+  showConfirm('Every conversation and its attachments are removed. Projects are kept, and the daily backups keep a copy for up to 7 days. This can\u2019t be undone.',async()=>{
     try{
       const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;
@@ -4977,8 +5720,7 @@ $('#stDeleteAll').onclick=()=>{
 // pane opens rather than on every settings read, because it talks to Ollama.
 let _tuneStatus=null, _tuneAsk=0;
 const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
-const tnGB=b=>(b/1073741824).toFixed(1)+' GB';
-const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString();
+const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString(UI_LANG);
 // The slider stops at what the model supports; the box beside it takes any number.
 function tnStops(){
   const max=_tuneStatus&&_tuneStatus.limits&&_tuneStatus.limits.context;
@@ -5024,16 +5766,17 @@ function tnFill(){
   range.setAttribute('aria-valuetext',tnK(t.num_ctx)+' tokens');
   tnCtxHint(t.num_ctx);
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
-  $('#tnModel').textContent=st&&st.model?st.model:'Local model';
+  $('#tnModel').textContent=st&&st.model?modelTitle(state.settings.model||st.model):'Local model';
   const now=$('#tnLoaded'); now.classList.remove('pending');
   if(!st) now.textContent='Ollama\u2019s status isn\u2019t available right now.';
-  else if(!st.local) now.textContent='This is a cloud model. Only temperature, steps and the summary settings affect it.';
+  else if(!state.settings.model) now.textContent='No model is chosen yet.';
+  else if(!st.local) now.textContent=(isBig(state.settings.model)?'Magnitude runs this one and manages its memory itself.':'This is a cloud model.')+' Only temperature, steps and how the chat is shortened affect it.';
   else if(!st.loaded) now.textContent='Not loaded right now. Your next message loads it with these settings.';
   else {
     // Apple silicon shares one memory, so "on the processor" means nothing there.
     const l=st.loaded, cpu=st.unified?0:Math.round(l.cpu_percent||0), ctx=l.context?' with '+tnK(l.context)+' context':'';
     now.classList.toggle('pending',cpu>0);
-    now.textContent='Loaded'+ctx+', using '+tnGB(l.size)+(cpu>0
+    now.textContent='Loaded'+ctx+', using '+fmtSize(l.size)+(cpu>0
       ?'. '+cpu+'% of it is on the processor, which is slower. A shorter context leaves more room on the graphics card.'
       :st.unified?' of memory.':', all of it on the graphics card.');
   }
@@ -5050,7 +5793,7 @@ document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
     // A number box holding something that isn't a number reads as empty; badInput tells them apart.
     if(el.validity.badInput||(el.value!==''&&!el.validity.valid)){
       const lo=+el.min, hi=+el.max, whole=el.step==='1'?'a whole number':'a number';
-      stFieldError(el,hi>=1048576?'Enter '+whole+', '+lo.toLocaleString()+' or more.':'Enter '+whole+' from '+lo+' to '+hi.toLocaleString()+'.');
+      stFieldError(el,hi>=1048576?'Enter '+whole+', '+lo.toLocaleString(UI_LANG)+' or more.':'Enter '+whole+' from '+lo+' to '+hi.toLocaleString(UI_LANG)+'.');
       return;
     }
     stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
@@ -5063,7 +5806,7 @@ $('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent
 $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
 $('#tnReset').onclick=()=>showConfirm('Every setting on this page, temperature included, goes back to how Cagentic came.',
-  ()=>{ saveSetting({tuning_reset:true}); },{title:'Reset tuning?',ok:'Reset all'});
+  ()=>{ saveSetting({tuning_reset:true}); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };
@@ -5084,7 +5827,7 @@ function stRenderDevices(){
   $('#stDevicesRemoveAll').hidden=all.length<2;
   list.innerHTML=all.length?all.map(d=>
     '<div class="st-mem-row" data-id="'+esc(d.id)+'"><div class="st-mem-text"><span>'+esc(d.name)+'</span>'+
-    '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
+    '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(UI_LANG,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
     '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="remove" aria-label="Remove '+esc(d.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
   ).join(''):'<div class="st-mem-empty">No devices are paired with this computer.</div>';
 }
@@ -5095,6 +5838,7 @@ $('#stDevices').addEventListener('click',e=>{
     try{ _devices=(await api('/api/devices/remove',{id:d.id})).devices||[]; toast('Device removed'); }
     catch(e){ toast(e.message||'That device could not be removed.',true); }
     stRenderDevices();
+    ($('#stDevices button')||$('#setGwPort')).focus();  // the button that was used is gone
   },{title:'Remove “'+d.name+'”?',ok:'Remove device'});
 });
 $('#stDevicesRemoveAll').onclick=()=>{
@@ -5103,6 +5847,7 @@ $('#stDevicesRemoveAll').onclick=()=>{
     try{ _devices=(await api('/api/devices/remove',{all:true})).devices||[]; toast('All devices removed'); }
     catch(e){ toast(e.message||'Devices could not be removed.',true); }
     stRenderDevices();
+    ($('#stDevices button')||$('#setGwPort')).focus();
   },{title:'Remove all '+n+' devices?',ok:'Remove all'});
 };
 
@@ -5181,8 +5926,9 @@ function stMemEdit(row){
     if(done) return; done=true;
     const text=input.value.trim();
     if(save&&text&&text!==m.text){
+      // Refused or not arrived: the box stays open with what was typed, Esc puts the old text back.
       try{ _memData=await api('/api/memory/update',{id:m.id,text}); toast('Memory updated'); }
-      catch(e){ toast(e.message||'That memory could not be saved.',true); }
+      catch(e){ toast(e.message||'That memory could not be saved.',true); done=false; return; }
     }
     input.remove(); stRenderMemory();
     // Back to the row's own Edit button, not to the top of the dialog.
@@ -5227,6 +5973,7 @@ $('#stSkillList').addEventListener('click',e=>{
       try{ _memData=await api('/api/skills/delete',{name}); toast('Skill removed'); }
       catch(e){ toast(e.message||'That skill could not be removed.',true); }
       stRenderMemory();
+      ($('#stSkillList button')||$('#setMemory')).focus();
     });
   },{title:'Remove the skill “'+name+'”?',ok:'Remove skill'});
 });
@@ -5237,7 +5984,7 @@ $('#stMemFilter').addEventListener('keydown',e=>{
 });
 $('#stMemForgetAll').onclick=()=>{
   const n=((_memData&&_memData.memories)||[]).length;
-  showConfirm('Cagentic will start over knowing nothing about you. Skills it wrote are kept. This can\'t be undone.',async()=>{
+  showConfirm('Everything in this list is gone. Your name, your instructions and the skills Cagentic wrote are kept. This can\'t be undone.',async()=>{
     try{ _memData=await api('/api/memory/forget',{all:true}); toast('All memories forgotten'); }
     catch(e){ toast(e.message||'Memory could not be cleared.',true); }
     stRenderMemory();
@@ -5245,11 +5992,12 @@ $('#stMemForgetAll').onclick=()=>{
   },{title:'Forget all '+n+' memor'+(n===1?'y':'ies')+'?',ok:'Forget all'});
 };
 
-// ---- COMMAND PALETTE ----------------------------------------------------------
-// Ctrl/Cmd+K: one box that finds a chat, switches model, or runs an action.
-// Titles match instantly from what the sidebar already holds; message text is
-// searched on the gateway after a short pause and merged in below.
-const pal={items:[],at:0,timer:null,seq:0};
+// ---- SEARCH -------------------------------------------------------------------
+// "Search chats" in the sidebar and Ctrl/Cmd+K: one box that finds a chat, switches model, or runs
+// an action. There were two, a box in the sidebar and this window, and they found different things.
+// Titles match instantly from what the sidebar already holds; what was said is searched on the
+// gateway after a short pause and added at the end, so nothing moves under the pointer.
+const pal={items:[],at:0,timer:null,seq:0,looking:false,go:false};
 function paletteActions(){
   const chosen=document.documentElement.dataset.theme||'auto';
   const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
@@ -5270,28 +6018,54 @@ function paletteActions(){
     {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
   ];
   mmModels().map(m=>m.spec).forEach(m=>{
-    if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelTitle(m),group:'Models',run:()=>switchModel(m)});
+    const chosen=m===state.settings.model;
+    acts.push({icon:'i-cube',label:(chosen?'':'Use ')+modelTitle(m),hint:chosen?'Selected':'',group:'Models',run:()=>{ if(!chosen) switchModel(m); }});
   });
   return acts.map(a=>({group:'Actions',...a}));
 }
 function paletteCompute(q,found){
-  const needle=q.trim().toLowerCase();
-  const hit=text=>!needle||String(text).toLowerCase().includes(needle);
-  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0))
-    .filter(c=>hit(plainTitle(c.title))).slice(0,needle?8:5)
-    .map(c=>({group:needle?'Chats':'Recent chats',icon:'i-chat',label:plainTitle(c.title),hint:chatDateBucket(c.updated_at),run:()=>loadChat(c.id)}));
-  const known=new Set(state.chats.filter(c=>hit(plainTitle(c.title))).map(c=>c.id));
-  const inText=(found||[]).filter(r=>!known.has(r.id)).slice(0,6)
-    .map(r=>({group:'In messages',icon:'i-search',label:plainTitle(r.title),sub:r.snippet||'',run:()=>loadChat(r.id)}));
+  const needle=q.trim(), words=foldText(needle).split(/\s+/).filter(Boolean);
+  const hit=text=>{ const flat=foldText(text); return words.every(w=>flat.includes(w)); };
+  const row=c=>{
+    const project=state.projects.find(p=>p.id===c.project_id);
+    return {icon:'i-chat',label:plainTitle(c.title),hint:(project?project.name+' \u00b7 ':'')+chatWhen(c.updated_at),run:()=>loadChat(c.id)};
+  };
+  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0));
   const actions=paletteActions().filter(a=>hit(a.label));
-  // With nothing typed the actions lead, since that is what Ctrl+K is reached for
-  // first; once there is a query, the chats it names come first.
-  return needle?[...chats,...inText,...actions]:[...actions.filter(a=>a.group==='Actions').slice(0,5),...chats];
+  if(!needle){
+    const [first,...rest]=actions.filter(a=>a.group==='Actions');
+    return [{...first,group:''},...chats.slice(0,6).map(c=>({group:'Recent chats',...row(c)})),...rest.slice(0,3)];
+  }
+  const titled=chats.filter(c=>hit(plainTitle(c.title))), known=new Set(titled.map(c=>c.id));
+  const said=(found||[]).filter(r=>!known.has(r.id))
+    .map(r=>({group:'In messages',...row({...r,...chats.find(c=>c.id===r.id)}),sub:r.snippet?plainTitle(r.snippet):'',run:()=>openFound(r.id,needle)}));
+  return [...titled.slice(0,40).map(c=>({group:'Chats',...row(c)})),...actions,...said];
+}
+// A chat opens at its end, and what was found is somewhere above it. It opens there instead, with the
+// paragraph lit up for a moment. The words are looked for the way sessions.snippets does it.
+async function openFound(id,q){
+  await loadChat(id);
+  if(state.currentId!==id) return;
+  const words=foldText(q).split(/\s+/).filter(Boolean), flat=el=>foldText(el.textContent).replace(/\s+/g,' ');
+  const places=[...getThread().querySelectorAll('.user-message-text, .msg-row.assistant :is(p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote)')]
+    .filter(el=>!el.closest('details,.msg-actions'));
+  let place=null;
+  for(const wanted of [words.join(' '),...[...words].sort((a,b)=>b.length-a.length)]){
+    // The last of several that hold one another is the innermost.
+    place=places.find((el,i)=>flat(el).includes(wanted)&&!(places[i+1]&&el.contains(places[i+1])&&flat(places[i+1]).includes(wanted)));
+    if(place) break;
+  }
+  if(!place) return;
+  if(place.classList.contains('folded')) place.parentElement.querySelector('.fold-btn')?.click();
+  _stick=false; place.scrollIntoView({block:'center'}); _lastTop=log.scrollTop; syncJump();
+  const lit=place.closest('.bubble')||place;
+  lit.classList.add('found'); setTimeout(()=>lit.classList.remove('found'),2500);
 }
 function paletteRender(){
   const list=$('#paletteList'), q=$('#paletteInput').value;
   if(!pal.items.length){
-    list.innerHTML='<div class="pal-empty">Nothing matches “'+esc(q.trim())+'”</div>'; return;
+    list.innerHTML='<div class="pal-empty" role="status">'+(pal.looking?'Searching your messages\u2026':'Nothing found for “'+esc(q.trim())+'”')+'</div>';
+    $('#paletteInput').removeAttribute('aria-activedescendant'); return;
   }
   pal.at=Math.max(0,Math.min(pal.at,pal.items.length-1));
   let group='', html='';
@@ -5309,15 +6083,17 @@ function paletteRender(){
 }
 function paletteUpdate(){
   const q=$('#paletteInput').value, seq=++pal.seq;
-  pal.items=paletteCompute(q); pal.at=0; paletteRender();
   clearTimeout(pal.timer);
-  if(q.trim().length<2) return;
+  pal.go=false; pal.looking=q.trim().length>1;
+  pal.items=paletteCompute(q); pal.at=0; paletteRender();
+  if(!pal.looking) return;
   pal.timer=setTimeout(async()=>{
-    try{
-      const r=await api('/api/chats/search',{query:q.trim()});
-      if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
-      const keep=pal.at; pal.items=paletteCompute(q,r.results||[]); pal.at=keep; paletteRender();
-    }catch(e){}
+    let found=[];
+    try{ found=(await api('/api/chats/search',{query:q.trim()})).results||[]; }catch(e){}
+    if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
+    const top=$('#paletteList').scrollTop;
+    pal.looking=false; pal.items=paletteCompute(q,found); paletteRender(); $('#paletteList').scrollTop=top;
+    if(pal.go) paletteRun(0);   // Enter was pressed while it was still looking
   },220);
 }
 function openPalette(){
@@ -5339,8 +6115,9 @@ $('#paletteInput').addEventListener('keydown',e=>{
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
     e.preventDefault(); if(!pal.items.length) return;
     pal.at=(pal.at+(e.key==='ArrowDown'?1:-1)+pal.items.length)%pal.items.length; paletteRender();
-  } else if(e.key==='Enter'){ e.preventDefault(); paletteRun(pal.at); }
+  } else if(e.key==='Enter'){ e.preventDefault(); if(pal.items.length) paletteRun(pal.at); else pal.go=pal.looking; }
   else if(e.key==='Tab'){ e.preventDefault(); }
+  else if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); e.stopPropagation(); closePalette(); }
 });
 $('#paletteList').addEventListener('click',e=>{ const b=e.target.closest('.pal-item'); if(b) paletteRun(+b.dataset.i); });
 $('#paletteList').addEventListener('mousemove',e=>{
@@ -5349,7 +6126,7 @@ $('#paletteList').addEventListener('mousemove',e=>{
   $('#paletteList').querySelectorAll('.pal-item').forEach(x=>{ const on=x===b; x.classList.toggle('active',on); x.setAttribute('aria-selected',on); });
 });
 $('#paletteModal').addEventListener('click',e=>{ if(e.target.id==='paletteModal') closePalette(); });
-$('#sidebarPaletteBtn').onclick=()=>openPalette();
+$('#sidebarSearchBtn').onclick=()=>openPalette();
 
 // ---- SLASH COMMANDS -----------------------------------------------------------
 // Typing "/" lists what the gateway accepts, so the commands are discoverable
@@ -5403,9 +6180,11 @@ $('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.sla
 // that runs a model (Ollama, or Magnitude for one bigger than the graphics card)
 // and downloads on its own threads, so this page only polls progress — closing the dialog, or the tab, doesn't stop a download.
 const mb={
-  tab:'recommended', rec:null, group:null, query:{hf:'',library:''}, sort:'trending', results:[], selected:null,
+  tab:'recommended', rec:null, group:null, query:{hf:'',library:'',installed:''}, sort:'trending', order:'new', results:[], selected:null,
+  // How each search tab was left (see mbKeep), the search its results answer, and what is folded out.
+  kept:{}, shownFor:'', more:new Set(), lead:false,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
-  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', narrowDetail:false, settling:new Set(),
+  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(),
 };
 function mbCount(n){
   n=+n||0;
@@ -5413,25 +6192,14 @@ function mbCount(n){
   if(n>=1e3) return (n/1e3).toFixed(n>=1e4?0:1).replace(/\.0$/,'')+'K';
   return String(n);
 }
-function mbParams(n){
-  n=+n||0; if(!n) return '';
-  if(n>=1e9) return (n/1e9).toFixed(n>=1e10?0:1).replace(/\.0$/,'')+'B';
-  return Math.round(n/1e6)+'M';
-}
+// "3 days ago", in words: "1mo ago" and "7d ago" had to be deciphered.
 function mbAgo(iso){
   const t=Date.parse(iso||''); if(!t) return '';
-  const d=Math.max(0,(Date.now()-t)/1000);
-  if(d<3600) return Math.max(1,Math.round(d/60))+'m ago';
-  if(d<86400) return Math.round(d/3600)+'h ago';
-  if(d<86400*30) return Math.round(d/86400)+'d ago';
-  if(d<86400*365) return Math.round(d/86400/30)+'mo ago';
-  return Math.round(d/86400/365)+'y ago';
-}
-// A stable hue per publisher, so bartowski's repos look like bartowski's at a glance.
-function mbHue(s){ let h=0; for(const c of s||'') h=(h*31+c.charCodeAt(0))>>>0; return h%360; }
-function mbAvatar(name){
-  const letter=esc((name||'?').replace(/[^A-Za-z0-9]/g,'').charAt(0).toUpperCase()||'?');
-  return '<span class="mb-avatar" style="--h:'+mbHue(name)+'" aria-hidden="true">'+letter+'</span>';
+  const days=Math.floor((Date.now()-t)/864e5), of=(n,unit)=>n+' '+unit+(n===1?'':'s')+' ago';
+  if(days<1) return 'today';
+  if(days<2) return 'yesterday';
+  if(days<31) return of(days,'day');
+  return days<365?of(Math.floor(days/30.5),'month'):of(Math.floor(days/365),'year');
 }
 // One key per model. Ollama itself takes these spellings for the same one.
 function mbKey(name){ return (name||'').toLowerCase().replace(/^ollama:/,'').replace(/^huggingface\.co\//,'hf.co/').replace(/:latest$/,''); }
@@ -5443,34 +6211,46 @@ function mbInstalledRow(name){ return mb.installed.find(m=>mbKey(m.name)===mbKey
 // What to call a model when asking for it: the name it is installed by, if it is.
 function mbOwnName(name){ return (mbInstalledRow(name)||{name}).name; }
 function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
+// What a model can do, as words in the line under its name. ("Vision", "Tools" and "Reasoning" stood
+// there as chips, three to a row, and said the same on nearly every one.)
 function mbCaps(caps){
-  const label={vision:'Vision',tools:'Tools',thinking:'Reasoning',embedding:'Embedding',gated:'Gated'};
-  const icon={vision:'i-eye',gated:'i-lock'};
-  return (caps||[]).map(c=>'<span class="mb-cap mb-cap-'+esc(c)+'">'+(icon[c]?'<svg class="ico" aria-hidden="true"><use href="#'+icon[c]+'"/></svg>':'')+esc(label[c]||c)+'</span>').join('');
+  const say={vision:'Reads images',tools:'Uses tools',thinking:'Reasons first',embedding:'For searching, not for chat',gated:'Has a licence to accept'};
+  return (caps||[]).map(c=>say[c]||c);
 }
+function mbLine(parts){ return parts.filter(Boolean).map(esc).join(' \u00b7 '); }
 
-function openModels(tab){
+function openModels(tab,go){
   closeHeaderMenu(); closeModelMenu();
-  if(tab) mb.tab=tab;
+  if(!mbIsOpen()) mb.query.installed=''; // a filter from last time looked like missing models
   openDialog('#modelsModal','#mbSearch');
-  mbSelectTab(mb.tab,{focus:false});
+  mbSelectTab(tab||mb.tab,{focus:false,go});
   if(mb.tab==='recommended') requestAnimationFrame(()=>$('#mbTabRec').focus());
   mbRefreshInstalled();
   mbPoll(); memPoll();
 }
-// Looks for a model by whatever is known of it: the name of one that was deleted, or what somebody
-// typed into the model menu.
-function findModel(text){
-  const repo=/^(?:hf\.co|huggingface\.co)\/([^/]+\/[^:]+)/.exec(text);
-  const tab=repo?'hf':'library', query=repo?repo[1]:text.replace(/^ollama:/,'').split(':')[0];
-  mb.query[tab]=query; openModels(tab);
+// Looks for a model by what is known of it: what somebody typed into the model menu or, when it is
+// the *exact* name of one that isn't here any more, the page it came from with that build on top.
+function findModel(text,exact){
+  const big=/^magnitude:hf:([^/]+\/[^/]+)\/(.+)$/.exec(text);
+  const name=big?'https://huggingface.co/'+big[1]+'/blob/main/'+big[2]:text.replace(/^ollama:/,'');
+  const tab=/^(?:https:\/\/)?(?:hf\.co|huggingface\.co)\//.test(name)?'hf':'library';
+  mb.query[tab]=name; openModels(tab,exact?'paste':'');
 }
 function closeModels(){ closeDialog('#modelsModal'); }
+// Each search tab comes back as it was left: what was found, what was open, how far down. A look at
+// another tab, or closing the window, used to empty it.
+function mbKeep(){
+  if(mb.tab!=='hf'&&mb.tab!=='library') return;
+  mb.kept[mb.tab]=mb.loading||mb.error||!mb.results.length?null:{results:mb.results,selected:mb.selected,group:mb.group,
+    query:mb.shownFor,sort:mb.sort,list:$('#mbList').scrollTop,detail:$('#mbDetail').scrollTop};
+}
 function mbSelectTab(tab,{focus=true,go=''}={}){
   // A search still in its pause belongs to the tab being left, which keeps the words in mb.query.
-  // It ran on whatever tab was open by then: Installed listed the Ollama library as its own.
-  clearTimeout(mb.searchTimer);
-  mb.tab=tab; mb.selected=null; mb.group=null; mb.narrowDetail=false; mb.error='';
+  // It ran on whatever tab was open by then: Installed listed the Ollama library as its own. So did
+  // one that was already asked, when its answer came.
+  clearTimeout(mb.searchTimer); mbKeep(); ++mb.seq;
+  const kept=go?null:mb.kept[tab];
+  mb.tab=tab; mb.selected=null; mb.group=null; mb.error=''; mb.loading=false;
   mb.results=[]; mb.goTo=go; // what was found belongs to the tab it was found in
   $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   document.querySelectorAll('.mb-tab').forEach(b=>{
@@ -5479,81 +6259,105 @@ function mbSelectTab(tab,{focus=true,go=''}={}){
   });
   const search=$('#mbSearch');
   search.value=mb.query[tab]||''; $('#mbSearchClear').classList.toggle('hidden',!search.value);
-  search.placeholder={hf:'Search Hugging Face for GGUF models',library:'Search the Ollama library, or type any model name',installed:'Filter installed models'}[tab];
-  $('#mbSort').hidden=tab!=='hf';
+  search.placeholder={hf:'Search Hugging Face, or paste a link',library:'Search the Ollama library, or paste a name',installed:'Filter your models'}[tab]||'';
+  $('#mbSort').hidden=tab!=='hf'; $('#mbOrder').hidden=tab!=='installed';
   $('#modelsModal .mb-card').dataset.tab=tab;
   if(tab==='recommended') mbLoadRecommended();
+  else if(kept&&kept.query===mb.query[tab]&&(tab==='library'||kept.sort===mb.sort)) mbBringBack(kept);
   else if(tab==='hf') mbSearchHf();
   else if(tab==='library'){ $('#mbList').innerHTML=mbSkeleton(7); mbSearchLibrary(); }
   else { mbShowInstalled(); mbRefreshInstalled(); memPoll(); }
   if(focus&&tab!=='recommended') search.focus();
 }
-function mbSkeleton(n){
-  return Array.from({length:n},()=>'<div class="mb-row mb-skel" aria-hidden="true"><span class="mb-avatar"></span><span class="mb-skel-lines"><i></i><i></i></span></div>').join('');
+function mbBringBack(kept){
+  ++mb.seq; mb.results=kept.results; mb.shownFor=kept.query;
+  if(mb.tab==='hf') mbRenderHfList(); else mbShowLibrary();
+  $('#mbDetail').innerHTML=mb.tab==='hf'?mbHfIntro():mbLibraryIntro();
+  if(kept.selected&&mb.tab==='hf') mbOpenRepo(mbGroupRepos(kept.group).find(r=>r.id===kept.selected),kept.group);
+  else if(kept.selected) mbOpenFamily(kept.results.find(m=>m.name===kept.selected));
+  $('#mbList').scrollTop=kept.list; $('#mbDetail').scrollTop=kept.detail;
 }
-function mbEmpty(icon,title,body,action){
-  return '<div class="mb-empty"><span class="mb-empty-icon" aria-hidden="true"><svg class="ico"><use href="#'+icon+'"/></svg></span>'+
-    '<strong>'+esc(title)+'</strong><p>'+body+'</p>'+(action||'')+'</div>';
+function mbSkeleton(n){
+  return Array.from({length:n},()=>'<div class="mb-row mb-skel" aria-hidden="true"><span class="mb-skel-lines"><i></i><i></i></span></div>').join('');
+}
+// Lists here are drawn again while somebody is in them: a download moves on, a model is deleted. The
+// buttons are thrown away with that, and the keyboard focus went with them, back to the top of the
+// page. It stays on the same button of the same row now, or on that row's first one.
+function mbDraw(box,html){
+  const had=box.contains(document.activeElement)?document.activeElement:null, row=had&&had.closest('[data-row]');
+  const at=row?[...row.querySelectorAll('button')].indexOf(had):-1;
+  box.innerHTML=html;
+  if(!row) return;
+  const again=[...box.querySelectorAll('[data-row]')].find(r=>r.dataset.row===row.dataset.row);
+  const buttons=again?[...again.querySelectorAll('button')]:[];
+  (buttons[at]||buttons[0]||(box.id==='mbList'?$('#mbSearch'):null))?.focus({preventScroll:true});
+}
+function mbEmpty(title,body,action){
+  return '<div class="mb-empty"><strong>'+esc(title)+'</strong><p>'+esc(body)+'</p>'+(action||'')+'</div>';
 }
 function mbWhy(e){ return (e&&e.message)||'Try again in a moment.'; }
 // A request that failed is not an empty answer: say so, with the way to ask again under it.
 function mbFail(box,title,why,again){
-  box.innerHTML=mbEmpty('i-warning',title,esc(why),'<button class="btn-ghost mb-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>');
+  box.innerHTML=mbEmpty(title,why,'<button class="mb-btn mb-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>');
   box.querySelector('.mb-retry').onclick=again;
 }
 
 // -- For this PC --
-// The gateway reads memory and the graphics card once and sizes every suggestion against them.
-// "unknown" draws no badge at all: a label the machine can't back up would be a guess.
-function mbFit(fit,compact){
-  const label={good:'Runs well',slow:'Runs slowly',no:'Too big',big:'Should run',maybe:'Might run'}[fit]; if(!label) return '';
-  const title={good:'Fits this computer with room to spare.',slow:'Loads, but part of it runs from system memory, so replies are slow.',no:'Needs more memory than this computer has.',
-    big:'Too big for the usual way, so it runs across the graphics card, memory and SSD with Magnitude.',maybe:'Bigger than this computer’s memory. Cagentic checks whether it can run before downloading anything.'}[fit];
-  return '<span class="mb-fit mb-fit-'+fit+(compact?' compact':'')+'" title="'+esc(title)+'"><i aria-hidden="true"></i>'+label+'</span>';
+// Whether this computer can run it, in the same words here and in the model menu. "Unknown" draws
+// nothing: a label the machine can't back up would be a guess.
+function mbFit(fit,note){
+  const is=FIT[fit];
+  return is?'<span class="mb-fit mb-fit-'+fit+'" title="'+esc(note||is[1])+'"><i aria-hidden="true"></i>'+is[0]+'</span>':'';
+}
+async function mbFetchRecommended(){
+  try{ mb.rec=await api('/api/models/recommended'); mb.recError=false; }
+  catch(e){ mb.recError=true; throw e; }
 }
 async function mbLoadRecommended(){
   const seq=++mb.seq;
   $('#mbList').innerHTML='';
   if(!mb.rec) $('#mbDetail').innerHTML='<div class="mb-rec-page">'+mbSkeleton(4)+'</div>';
   else mbRenderRecommended();
-  try{
-    const r=await api('/api/models/recommended');
-    if(seq!==mb.seq) return;
-    mb.rec=r;
-  }catch(e){
+  try{ await mbFetchRecommended(); }
+  catch(e){
     // Suggestions from a moment ago are still good. With none, an empty page read as a fact about
     // this computer ("its memory couldn’t be read").
     if(seq===mb.seq&&!mb.rec) mbFail($('#mbDetail'),'Suggestions couldn’t be loaded',mbWhy(e),mbLoadRecommended);
     return;
   }
-  mbRenderRecommended();
+  if(seq===mb.seq) mbRenderRecommended();
 }
 function mbRenderRecommended(){
   const box=$('#mbDetail'), r=mb.rec; if(!r||mb.tab!=='recommended') return;
-  const hw=r.hardware||{facts:[]};
-  const role={big:'Bigger and more capable',best:'Best fit',alt:'Also a good fit',fast:'Faster',code:'For code',vision:'For images'};
-  let lead;
-  if(!hw.known) lead='This computer’s memory couldn’t be read, so these are models that run almost anywhere.';
-  else if(hw.comfortable>=1e9) lead='Models up to about '+fmtSize(hw.comfortable)+' run well here'+(hw.dedicated?'':', on the processor')+'. Bigger ones may still load, slowly.';
-  else lead='This computer is short on memory for local models. The smallest ones are your best bet.';
-  const facts=(hw.facts||[]).map(f=>'<span>'+esc(f)+'</span>').join('');
-  const cards=(r.picks||[]).map((p,i)=>'<div class="mb-pick'+(i===0?' lead':'')+'">'+
-    '<div class="mb-pick-head"><span class="mb-pick-role">'+esc(role[p.role]||'')+'</span>'+mbFit(p.fit)+'</div>'+
-    '<div class="mb-pick-name"><code title="'+esc(p.model)+'">'+esc(p.title||p.model)+'</code><span class="mb-pick-size">'+(p.size?'about '+esc(fmtSize(p.size)):'')+'</span></div>'+
-    '<p class="mb-pick-why">'+esc([p.why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
-    '<div class="mb-pick-foot"><span class="mb-caps">'+mbCaps(p.caps)+'</span>'+mbActionButton(p.model,p.title||p.model,{primary:i===0,fit:p.fit})+'</div></div>').join('');
-  box.innerHTML='<div class="mb-rec-page">'+
-    '<div class="mb-hw"><div class="mb-hw-text"><h3>Recommended for this computer</h3><p>'+esc(lead)+'</p></div>'+
-    (facts?'<div class="mb-hw-facts">'+facts+'</div>':'')+'</div>'+
-    (cards?'<div class="mb-picks">'+cards+'</div>':mbEmpty('i-cube','No suggestions right now','Browse the Ollama library or Hugging Face to pick a model yourself.'))+
-    '<p class="mb-footnote">Sizes are estimates for the standard 4-bit build. Want something else? <button type="button" class="mb-linkbtn" data-goto="library">Browse the Ollama library</button> or <button type="button" class="mb-linkbtn" data-goto="hf">search Hugging Face</button>.'+((r.picks||[]).some(p=>isBig(p.model))?' The bigger models run with <a class="mb-linkbtn" href="https://magnitude.dev" target="_blank" rel="noopener noreferrer">Magnitude</a>, which is free and open source.':'')+'</p></div>';
+  const hw=r.hardware||{}, picks=r.picks||[], facts=hw.facts||[];
+  const lead=!hw.known?'This computer’s memory couldn’t be read, so these are models that run almost anywhere.'
+    :hw.comfortable>=1e9?'Models up to about '+Math.round(hw.comfortable/1e9)+' GB run well here'+(hw.dedicated?'':', on the processor')+'. Bigger ones may still load, slowly.'
+    :'This computer is short on memory for models. The smallest ones are your best bet.';
+  const role={best:'Best for this computer',alt:'From another maker',fast:'Faster',code:'For writing code',vision:'For images',big:'Bigger and more capable'}, had=new Set();
+  const cards=picks.map((p,i)=>{
+    // Two cards under one heading left it open what tells them apart.
+    const says=!had.has(p.role)?role[p.role]||'':p.role==='big'?'Another big one':'Another choice'; had.add(p.role);
+    return '<div class="mb-pick'+(i?'':' lead')+'" data-row="'+esc(p.model)+'">'+
+      '<div class="mb-pick-head"><span class="mb-eyebrow">'+esc(says)+'</span>'+mbFit(p.fit,p.fit_note)+'</div>'+
+      '<h4 title="'+esc(p.model)+'">'+esc(modelTitle(p.model))+'</h4>'+
+      '<p>'+esc([p.why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
+      '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([p.size?'About '+fmtSize(p.size):'',...mbCaps((p.caps||[]).filter(c=>c==='vision'))])+'</span>'+
+      mbActionButton(p.model,{primary:!i,fit:p.fit})+'</div></div>';
+  }).join('');
+  mbDraw(box,'<div class="mb-rec-page"><div class="mb-hw"><h3>Recommended for this computer</h3><p>'+esc(lead)+'</p>'+
+    (facts.length?'<p class="mb-line">'+mbLine(facts)+'</p>':'')+'</div>'+
+    (cards?'<div class="mb-picks">'+cards+'</div>':mbEmpty('No suggestions right now','Look in the Ollama library or on Hugging Face instead.'))+
+    '<p class="mb-footnote">Looking for something else? <button type="button" class="mb-linkbtn" data-goto="library">Browse the Ollama library</button> or <button type="button" class="mb-linkbtn" data-goto="hf">search Hugging Face</button>.'+
+    (picks.some(p=>isBig(p.model))?' The bigger models run with <a class="mb-linkbtn" href="https://magnitude.dev" target="_blank" rel="noopener noreferrer">Magnitude</a>, which is free and open source.':'')+'</p></div>');
   mbBindActions(box);
   box.querySelectorAll('[data-goto]').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.goto));
 }
 
 // -- Hugging Face --
 async function mbSearchHf(){
-  const seq=++mb.seq, at=mbRead(mb.query.hf); mb.loading=true; mb.error='';
+  // The words are noted now: by the time the answer comes, more may have been typed, and what was
+  // found for "" was then kept as what "qwen" had found.
+  const seq=++mb.seq, words=mb.query.hf, at=mbRead(words); mb.loading=true; mb.error='';
   $('#mbList').innerHTML=mbSkeleton(7);
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
   const ask=async q=>(await api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(mb.sort))).results||[];
@@ -5568,7 +6372,11 @@ async function mbSearchHf(){
       if(others.length){ found=others; instead=true; }
     }
     if(seq!==mb.seq) return;
-    mb.results=found;
+    // The model that was asked for by name leads. "qwen3 8b" began with a vision model and somebody's
+    // variant with 200 downloads, because both were trending more than Qwen3 8B itself.
+    const plain=t=>t.toLowerCase().replace(/\b(?:instruct|it|chat|gguf)\b/g,'').split(/[^a-z0-9.]+/).filter(Boolean).join(' ');
+    const asked=plain(words), named=m=>asked&&plain(mbRepoTitle(m))===asked;
+    mb.results=[...found.filter(named),...found.filter(m=>!named(m))]; mb.shownFor=words;
   }catch(e){
     if(seq!==mb.seq) return;
     mb.results=[]; mb.error=mbWhy(e);
@@ -5577,71 +6385,109 @@ async function mbSearchHf(){
   if(instead) $('#mbList').insertAdjacentHTML('afterbegin','<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg><span>No GGUF files in '+esc(at.hub)+'. These come closest by name.</span></div>');
   if(mb.goTo&&!mb.error){ mb.goTo=''; if(exact) mbOpenRepo(exact.repo,exact.group,at.file); }
 }
+function mbShowFiles(repo){
+  const info=mb.files[repo], box=$('#mbQuants'); if(!info||!box) return;
+  mbRenderChoices(box,(info.quants||[]).map(q=>({model:q.model,name:q.label,size:q.size,fit:info.unsupported?'':q.fit,note:q.fit_note,
+    wanted:mbIsWanted(q),best:q.model===info.recommended&&!info.unsupported,cant:q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))})),
+    {warn:info.unsupported,sizes:'Smaller files are quicker and less exact. Bigger ones answer more like the original.',
+     none:'Nothing here can be downloaded: there is no complete GGUF file.'+(mbGroupRepos(mb.group).length>1?' Try the same model from others, below.':'')});
+}
+// What there is to download of one model. The choice made for this computer stands on top with the
+// one solid button in view, and the rest is folded under it. It was a wall of 23 names like Q5_K_S,
+// and the first one in sight was the worst. *rows* go from small to large.
+function mbRenderChoices(box,rows,o){
+  const can=rows.filter(r=>!r.cant), wanted=can.find(r=>r.wanted), best=can.find(r=>r.best&&r.fit!=='no');
+  const top=[wanted,best].filter((r,i,all)=>r&&all.indexOf(r)===i), rest=rows.filter(r=>!top.includes(r));
+  const size=r=>r.size?(r.about?'about ':'')+fmtSize(r.size):'';
+  const row=(r,lead)=>'<div class="mb-quant'+(lead?' lead':'')+'" data-row="'+esc(r.model)+'"><div class="mb-quant-text">'+
+      (lead?'<span class="mb-eyebrow">'+(r===wanted?'The one you asked for':r.fit==='slow'?'Best choice for this computer':'Recommended for this computer')+'</span>':'')+
+      '<span class="mb-quant-name"><code>'+esc(r.name)+'</code></span></div>'+
+      '<span class="mb-quant-fit">'+mbFit(r.fit,r.note)+'</span><span class="mb-quant-size">'+esc(size(r))+'</span>'+
+      '<span class="mb-quant-action">'+(r.cant?'<span class="mb-state-pill" title="These files don’t add up to one model.">Incomplete</span>'
+        :mbActionButton(r.model,{primary:lead&&r===top[0],fit:r.fit,blocked:!!o.warn}))+'</span></div>';
+  const open=rest.length&&(!top.length||rest.length<=5||mb.more.has('sizes'));
+  let html=o.warn?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+esc(o.warn)+'</span></div>':'';
+  if(!can.length) html+=mbEmpty('Nothing to download',o.none);
+  else if(!top.length&&can.every(r=>r.fit==='no')) html+='<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>All of these are too big for this computer. They would be very slow, or not start at all.</span></div>';
+  if(top.length) html+='<div class="mb-quants">'+top.map(r=>row(r,true)).join('')+'</div>';
+  if(rest.length&&can.length) html+=(top.length?'<button class="mb-fold" type="button" data-fold aria-expanded="'+!!open+'"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>'+(rest.length===1?'One other size':rest.length+' other sizes')+'</button>':'')+
+    '<div class="mb-others'+(open?'':' hidden')+'"><div class="mb-quants">'+rest.map(r=>row(r,false)).join('')+'</div>'+(o.sizes?'<p class="mb-footnote">'+esc(o.sizes)+'</p>':'')+'</div>';
+  mbDraw(box,html);
+  mbBindActions(box);
+  const fold=box.querySelector('[data-fold]');
+  if(fold) fold.onclick=()=>{
+    const now=fold.getAttribute('aria-expanded')!=='true';
+    fold.setAttribute('aria-expanded',now); fold.nextElementSibling.classList.toggle('hidden',!now); mb.more[now?'add':'delete']('sizes');
+  };
+  // Opened from the keyboard: Enter on a model, and Enter again downloads it.
+  if(mb.lead){ mb.lead=false; box.querySelector('.mb-quant button')?.focus(); }
+}
 // One repository among search rows, each of which can stand for several.
 function mbFindRepo(rows,id){
   for(const group of rows) for(const repo of [group,...(group.variants||[])]) if(repo.id.toLowerCase()===id.toLowerCase()) return {repo,group};
   return null;
 }
 function mbHfIntro(){
-  return '<div class="mb-intro">'+
-    '<span class="mb-intro-mark" aria-hidden="true"><svg class="ico"><use href="#i-cube"/></svg></span>'+
-    '<h3>Run any GGUF model from Hugging Face</h3>'+
-    '<p>Pick a model on the left to see its files. Cagentic picks what runs it best on this computer, so all you choose is the model.</p>'+
-    '<ul class="mb-tips"><li><strong>Q4_K_M</strong> is the best balance of quality and size for most machines.</li>'+
-    '<li>Pick a file smaller than your free memory (GPU memory if you have one).</li>'+
-    '<li>Larger quants like <strong>Q8_0</strong> are closer to the original but need more memory.</li></ul></div>';
+  return '<p class="mb-intro">Choose a model to see what it needs. Cagentic picks the file that suits this computer.</p>';
+}
+// One row of the two search lists.
+function mbRow(r){
+  return '<button class="mb-row'+(r.on?' active':'')+'" type="button" role="option" aria-selected="'+!!r.on+'" data-i="'+r.i+'" data-row="'+esc(r.raw)+'">'+
+    '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(r.raw)+'">'+esc(r.title)+'</span>'+
+    (r.desc?'<span class="mb-row-desc">'+esc(r.desc)+'</span>':'')+'<span class="mb-row-sub">'+mbLine(r.line)+'</span></span>'+
+    '<span class="mb-row-side">'+(r.have?'<span class="mb-have"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Installed</span>':r.side||'')+'</span></button>';
+}
+function mbRepoTitle(m){ return modelParts('hf.co/'+m.id).title; }
+// Whether any build of any upload in this group is on this computer already.
+function mbHaveRepo(group){
+  const here=[...mbInstalledSet()];
+  return [group,...(group.variants||[])].some(r=>{ const id=r.id.toLowerCase(); return here.some(n=>n.startsWith('hf.co/'+id+':')||n.startsWith('magnitude:hf:'+id+'/')); });
 }
 function mbRenderHfList(){
   const list=$('#mbList');
   if(mb.error){ mbFail(list,'Hugging Face couldn’t be searched',mb.error,mbSearchHf); return; }
-  if(!mb.results.length){
-    list.innerHTML=mbEmpty('i-search','No GGUF models found','Try a model family such as <em>qwen</em>, <em>gemma</em> or <em>llama</em>.'); return;
-  }
-  list.innerHTML=mb.results.map((m,i)=>{
-    const meta=[mbParams(m.params)&&mbParams(m.params)+' params', m.context_length?Math.round(m.context_length/1024)+'K context':'', mbAgo(m.updated)].filter(Boolean);
-    const caps=[]; if(m.vision) caps.push('vision'); if(m.gated) caps.push('gated');
-    const on=mbGroupHas(m,mb.selected);
-    return '<button class="mb-row'+(on?' active':'')+'" type="button" role="option" aria-selected="'+on+'" data-i="'+i+'">'+
-      mbAvatar(m.author)+
-      '<span class="mb-row-main"><span class="mb-row-title">'+esc(m.name)+'</span>'+
-      '<span class="mb-row-sub">'+esc(m.author)+(meta.length?' · '+esc(meta.join(' · ')):'')+'</span>'+
-      (caps.length||(m.variants||[]).length?'<span class="mb-caps">'+mbCaps(caps)+((m.variants||[]).length?'<span class="mb-cap mb-cap-size" title="Other people’s uploads of this model, listed when you open it">+'+m.variants.length+(m.variants.length===1?' version':' versions')+'</span>':'')+'</span>':'')+'</span>'+
-      '<span class="mb-row-stats"><span title="Downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'+
-      '<span title="Likes"><svg class="ico" aria-hidden="true"><use href="#i-heart"/></svg>'+mbCount(m.likes)+'</span></span></button>';
-  }).join('');
-  list.querySelectorAll('.mb-row').forEach(b=>b.onclick=()=>mbOpenRepo(mb.results[+b.dataset.i]));
+  if(!mb.results.length){ list.innerHTML=mbEmpty('Nothing found','Try a shorter name, such as qwen, gemma or llama.'); return; }
+  mbDraw(list,mb.results.map((m,i)=>mbRow({i,raw:m.id,title:mbRepoTitle(m),on:mbGroupHas(m,mb.selected),have:mbHaveRepo(m),
+    line:[m.author,...mbCaps([m.vision?'vision':'',m.gated?'gated':''].filter(Boolean)),m.updated?'updated '+mbAgo(m.updated):''],
+    side:mbFit(m.fit,m.fit_note)+'<span title="'+mbCount(m.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'})).join(''));
+  list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenRepo(mb.results[+b.dataset.i],null,'',!e.detail));
 }
 function mbGroupHas(group,id){ return !!id&&!!group&&(group.id===id||(group.variants||[]).some(v=>v.id===id)); }
+function mbGroupRepos(group){ return group?[group,...(group.variants||[])]:[]; }
 // A search row stands for every upload of one model. The others are listed under the files of
 // whichever one is open, so a particular quantizer's build is still two clicks away.
 function mbVariantsHtml(group,currentId){
-  const all=group?[group,...(group.variants||[])].filter(v=>v.id!==currentId):[];
+  const all=group?[group,...(group.variants||[])].filter(v=>v.id!==currentId):[], few=mb.more.has('uploads')?all.length:4;
   if(!all.length) return '';
-  return '<div class="mb-section-label">Other versions of this model</div><div class="mb-variants">'+all.map(v=>
-    '<button class="mb-variant" type="button" data-variant="'+esc(v.id)+'">'+mbAvatar(v.author)+'<span class="mb-variant-main"><span class="mb-variant-author">'+esc(v.author)+'</span><span class="mb-variant-name">'+esc(v.name)+'</span></span>'+
-    '<span class="mb-row-stats"><span title="Downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+'</div>'+
-    '<p class="mb-footnote">Other versions are the same model packaged by someone else. The files and sizes on offer can differ.</p>';
+  return '<h4 class="mb-section">The same model from others</h4><div class="mb-variants">'+all.map((v,i)=>
+    '<button class="mb-variant'+(i<few?'':' hidden')+'" type="button" data-variant="'+esc(v.id)+'" title="'+esc(v.id)+'"><span class="mb-variant-main"><span class="mb-variant-author">'+esc(v.author)+'</span><span class="mb-variant-name">'+esc(v.name.replace(/[-_.]gguf$/i,''))+'</span></span>'+
+    '<span class="mb-row-side"><span title="'+mbCount(v.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+
+    (all.length>few?'<button class="mb-variant mb-all" type="button" data-all>Show all '+all.length+'</button>':'')+'</div>';
 }
-async function mbOpenRepo(m,group,want){
+// The top of an opened model, the same for both sources.
+function mbHead(title,raw,line,url,link){
+  return '<div class="mb-detail-head"><button class="icon-btn mb-back" type="button" aria-label="Back to the list"><svg class="ico" aria-hidden="true"><use href="#i-back"/></svg></button>'+
+    '<div class="mb-detail-title"><h3 title="'+esc(raw)+'">'+esc(title)+'</h3>'+(line?'<p class="mb-line">'+line+'</p>':'')+'</div>'+
+    '<a class="btn-ghost mb-ext" href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+link+'<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>';
+}
+async function mbOpenRepo(m,group,want,byKey){
   if(!m) return;
   group=group||mb.results.find(r=>mbGroupHas(r,m.id))||m;
-  mb.group=group; mb.selected=m.id; mb.want=(want||'').toLowerCase(); mb.narrowDetail=true;
+  if(m.id!==mb.selected) mb.more.clear();
+  mb.group=group; mb.selected=m.id; mb.want=(want||'').toLowerCase(); mb.lead=!!byKey;
   $('#modelsModal .mb-card').classList.add('mb-show-detail');
   document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mbGroupHas(mb.results[+b.dataset.i],m.id); b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
-  const head='<div class="mb-detail-head">'+
-    '<button class="icon-btn mb-back" type="button" aria-label="Back to results"><svg class="ico" aria-hidden="true"><use href="#i-back"/></svg></button>'+
-    mbAvatar(m.author)+'<div class="mb-detail-title"><h3>'+esc(m.name)+'</h3><span>'+esc(m.author)+'</span></div>'+
-    '<a class="btn-ghost mb-ext" href="https://huggingface.co/'+esc(m.id)+'" target="_blank" rel="noopener noreferrer">Model card<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>';
-  const facts=[
-    ['Downloads',mbCount(m.downloads)],['Likes',mbCount(m.likes)],
-    ['Parameters',mbParams(m.params)||'—'],['Context',m.context_length?Math.round(m.context_length/1024)+'K tokens':'—'],
-    ['Architecture',m.architecture||'—'],['Updated',mbAgo(m.updated)||'—'],
-  ];
-  const factHtml='<dl class="mb-facts">'+facts.map(f=>'<div><dt>'+esc(f[0])+'</dt><dd>'+esc(f[1])+'</dd></div>').join('')+'</dl>';
-  const gated=m.gated?'<div class="mb-callout warn"><svg class="ico sm" aria-hidden="true"><use href="#i-lock"/></svg><span>This repository is gated. Accept its licence on Hugging Face and add your Ollama public key to your Hugging Face account before downloading.</span></div>':'';
-  $('#mbDetail').innerHTML=head+factHtml+gated+'<div class="mb-section-label">Files</div><div class="mb-quants" id="mbQuants">'+mbSkeleton(4)+'</div>'+mbVariantsHtml(group,m.id);
-  $('#mbDetail').querySelector('.mb-back').onclick=mbBack;
-  $('#mbDetail').querySelectorAll('[data-variant]').forEach(b=>b.onclick=()=>{ const v=[group,...(group.variants||[])].find(x=>x.id===b.dataset.variant); $('#mbDetail').scrollTop=0; mbOpenRepo(v,group); });
+  const box=$('#mbDetail'), ctx=+m.context_length||0;
+  const line=[m.author,m.downloads?mbCount(m.downloads)+' downloads':'',m.vision?'Reads images':'',ctx?(ctx>=1e6?Math.round(ctx/1048576)+'M':Math.round(ctx/1024)+'K')+' context':'',m.updated?'updated '+mbAgo(m.updated):''];
+  box.innerHTML=mbHead(mbRepoTitle(m),m.id,mbLine(line),'https://huggingface.co/'+m.id,'Model page')+
+    (m.gated?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-lock"/></svg><span>Its makers ask you to accept their licence first. Do that on its page, and add this computer’s Ollama key to your Hugging Face account.</span></div>':'')+
+    '<div id="mbQuants">'+mbSkeleton(2)+'</div>'+mbVariantsHtml(group,m.id);
+  box.scrollTop=0;
+  box.querySelector('.mb-back').onclick=mbBack;
+  box.querySelectorAll('[data-variant]').forEach(b=>b.onclick=e=>mbOpenRepo(mbGroupRepos(group).find(x=>x.id===b.dataset.variant),group,'',!e.detail));
+  box.querySelectorAll('[data-all]').forEach(b=>b.onclick=()=>{
+    mb.more.add('uploads'); b.remove(); const more=box.querySelectorAll('.mb-variant.hidden'); more.forEach(v=>v.classList.remove('hidden')); more[0]?.focus();
+  });
   mbLoadFiles(m.id);
 }
 // The files known from last time are shown at once and asked for again. Which engine a file goes to
@@ -5659,16 +6505,6 @@ async function mbLoadFiles(repo){
   r.raw=JSON.stringify(r); mb.files[repo]=r;
   if(mb.selected===repo&&(!had||had.raw!==r.raw)) mbShowFiles(repo);
 }
-// By size, except that the file a link named comes first, then the recommended one. It could be the
-// 16th of 23 and out of sight, and somebody who doesn't know the names takes the first one they see,
-// which is the worst.
-function mbShowFiles(repo){
-  const info=mb.files[repo]; if(!info) return;
-  const place=q=>mbIsWanted(q)?0:q.model===info.recommended&&!info.unsupported?1:2;
-  info.quants=[...(info.quants||[])].sort((a,b)=>place(a)-place(b));
-  mbRenderQuants(repo);
-  if(info.quants.some(mbIsWanted)) $('#mbQuants .mb-quant-name').insertAdjacentHTML('beforeend','<span class="mb-rec">From your link</span>');
-}
 function mbIsWanted(q){
   const names=[q.label,(q.model||'').split(':').pop(),...(q.files||[]).flatMap(f=>[f,f.split('/').pop()])];
   return !!mb.want&&names.some(n=>(n||'').toLowerCase()===mb.want);
@@ -5676,27 +6512,30 @@ function mbIsWanted(q){
 // Something changed on this computer that the open repository's files may depend on.
 function mbRecheckFiles(){ if(mbIsOpen()&&mb.tab==='hf'&&mb.selected) mbLoadFiles(mb.selected); }
 function mbBack(){
-  mb.narrowDetail=false; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
-  requestAnimationFrame(()=>$('#mbList .mb-row.active, #mbList .mb-row')?.focus());
+  $('#modelsModal .mb-card').classList.remove('mb-show-detail');
+  requestAnimationFrame(()=>($('#mbList .mb-row.active')||$('#mbList .mb-row'))?.focus());
 }
 // `primary` is for the one row a list recommends; every other Download is an
 // outline, so a list of sizes is not a wall of solid buttons. `fit` travels
 // with the button so a model marked "Too big" asks before it downloads.
 function mbCantRun(why){ return '<span class="mb-state-pill" title="'+esc(why)+'">Can’t run</span>'; }
-function mbActionButton(model,label,opts={}){
-  const pull=mbPull(model);
+function mbActionButton(model,opts={}){
+  const pull=mbPull(model), name=modelTitle(model);
   if(pull&&(pull.state==='running'||mb.settling.has(mbKey(model)))){
-    const pct=pull.total?Math.floor(pull.completed/pull.total*100):0;
-    return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(model)+'"><i style="width:'+pct+'%"></i><b>'+(pull.total?pct+'%':'Starting')+'</b></span>';
+    const pct=mbPercent(pull);
+    return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+(pull.total?pct+'%':'Starting')+'</b></span>';
   }
-  if(mbInstalledSet().has(mbKey(model))){
-    const row=mbInstalledRow(model), active=mbKey(state.settings.model)===mbKey(model);
-    if(row&&row.unsupported&&!active) return mbCantRun(row.unsupported);
-    if(!active&&!mb.ollamaUp&&!isBig(model)) return '<span class="mb-state-pill" title="Ollama isn’t running, so this model can’t be used right now.">Installed</span>';
-    return active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>'
-      :'<button class="mb-btn" type="button" data-use="'+esc(model)+'">Use</button>';
-  }
-  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+'><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
+  if(mbInstalledSet().has(mbKey(model))) return mbUseButton(model);
+  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
+}
+// For a model that is on this computer: Use, or why there is nothing to press.
+function mbUseButton(model,text='Use',primary=false){
+  const row=mbInstalledRow(model);
+  if(mbKey(state.settings.model)===mbKey(model)) return '<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>';
+  if(row&&row.unsupported) return mbCantRun(row.unsupported);
+  if(row&&row.can_chat===false) return '<span class="mb-state-pill" title="It is made for searching texts and can’t chat.">Not for chat</span>';
+  if(!mb.ollamaUp&&!isBig(model)) return '<span class="mb-state-pill" title="Ollama isn’t running, so this model can’t be used right now.">Installed</span>';
+  return '<button class="mb-btn'+(primary?' primary':'')+'" type="button" data-use="'+esc(model)+'" aria-label="'+esc(text==='Use'?'Use '+modelTitle(model):text)+'">'+esc(text)+'</button>';
 }
 // A press is answered at once, before the gateway has: the button says what it is doing and takes no
 // second press. aria-disabled, because a disabled button loses the keyboard focus it was pressed with.
@@ -5708,49 +6547,26 @@ function mbBusy(button,text){
 }
 function mbBindActions(root){
   root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>{
-    if(b.dataset.blocked!==undefined){
-      showConfirm('Your Ollama can’t run this kind of model, so it won’t start until Ollama adds support for it.',
-        ()=>mbStartPull(b.dataset.pull,b.dataset.label,true),
-        {title:'Download '+(b.dataset.label||b.dataset.pull)+' anyway?',ok:'Download anyway',danger:false});
-      return;
-    }
-    if(b.dataset.fit!=='no'){ mbStartPull(b.dataset.pull,b.dataset.label); return; }
-    showConfirm('It needs more memory than this computer has, so it may not load, or will run very slowly.',
-      ()=>mbStartPull(b.dataset.pull,b.dataset.label),
-      {title:'Download '+(b.dataset.label||b.dataset.pull)+' anyway?',ok:'Download anyway',danger:false});
+    const model=b.dataset.pull, name=b.dataset.label||modelTitle(model), sure=(why,anyway)=>
+      showConfirm(why,()=>mbStartPull(model,name,anyway),{title:'Download '+name+' anyway?',ok:'Download anyway',danger:false});
+    if(b.dataset.blocked!==undefined) sure('Your Ollama can’t run this kind of model, so it won’t start until Ollama adds support for it.',true);
+    else if(b.dataset.fit==='no') sure('It needs more memory than this computer has, so it may not load, or will run very slowly.');
+    else mbStartPull(model,name);
   });
   root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use,b));
   root.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>mbDelete(b.dataset.delete));
-}
-function mbRenderQuants(repo){
-  const box=$('#mbQuants'), info=mb.files[repo]; if(!box||!info) return;
-  if(!info.quants||!info.quants.length){
-    box.innerHTML=mbEmpty('i-cube','No downloadable GGUF files','This repository doesn’t have a GGUF file that can be downloaded.'); return;
-  }
-  const name=repo.split('/').pop();
-  box.innerHTML=(info.unsupported?'<div class="mb-callout warn"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+esc(info.unsupported)+'</span></div>':'')+info.quants.map(q=>{
-    // Recommending a file of a model that can't start here would contradict the notice above it.
-    const rec=q.model===info.recommended&&!info.unsupported;
-    return '<div class="mb-quant'+(rec?' recommended':'')+'">'+
-      '<span class="mb-quant-name"><code>'+esc(q.label)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+(q.split?'<span class="mb-cap" title="Stored in several files. Cagentic downloads them all.">'+q.files.length+' files</span>':'')+'</span>'+
-      '<span class="mb-quant-size">'+(info.unsupported?'':mbFit(q.fit,true))+esc(fmtSize(q.size))+'</span>'+
-      // Files that share a label but aren't the parts of one model: a Download button
-      // there only leads to a failed row in Downloads.
-      '<span class="mb-quant-action">'+(q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))?'<span class="mb-state-pill" title="These files don’t add up to one model, so there is nothing to download.">Can’t download</span>':mbActionButton(q.model,name+' '+q.label,{primary:rec,fit:q.fit,blocked:!!info.unsupported}))+'</span></div>';
-  }).join('')+(info.vision?'<p class="mb-footnote"><svg class="ico sm" aria-hidden="true"><use href="#i-eye"/></svg>Includes a vision projector, so this model can read images.</p>':'');
-  mbBindActions(box);
 }
 
 // -- Ollama library --
 async function mbSearchLibrary(){
   // The size is no part of a family's name: "qwen3:8b" is in the list as "qwen3".
-  const seq=++mb.seq, at=mbRead(mb.query.library), q=at.name?at.name.split(':')[0]:at.hub||at.words; mb.loading=true;
+  const seq=++mb.seq, words=mb.query.library, at=mbRead(words), q=at.name?at.name.split(':')[0]:at.hub||at.words; mb.loading=true;
   if(mb.error){ mb.error=''; $('#mbList').innerHTML=mbSkeleton(7); }
   if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
   try{
     const r=await api('/api/models/library?q='+encodeURIComponent(q));
     if(seq!==mb.seq) return;
-    mb.results=r.results||[];
+    mb.results=r.results||[]; mb.shownFor=words;
   }catch(e){
     if(seq!==mb.seq) return;
     mb.results=[]; mb.error=mbWhy(e);
@@ -5758,7 +6574,7 @@ async function mbSearchLibrary(){
   mb.loading=false; mbShowLibrary();
   if(!mb.goTo||mb.error) return;
   const family=mb.results.find(m=>m.name.toLowerCase()===q.toLowerCase());
-  if(family) mbOpenFamily(family);
+  if(family) mbOpenFamily(family,false,(at.name||'').split(':')[1]);
   else if(mb.goTo==='enter') $('#mbList .mb-direct button')?.focus();
   mb.goTo='';
 }
@@ -5766,12 +6582,7 @@ function mbShowLibrary(){
   if(mb.error) mbFail($('#mbList'),'The library couldn’t be loaded',mb.error,mbSearchLibrary);
   else mbRenderLibraryList();
 }
-function mbLibraryIntro(){
-  return '<div class="mb-intro"><span class="mb-intro-mark" aria-hidden="true"><svg class="ico"><use href="#i-cube"/></svg></span>'+
-    '<h3>Ollama’s model library</h3><p>Popular open models, packaged and tuned by Ollama. Choose a family to pick a size.</p>'+
-    '<ul class="mb-tips"><li>Smaller sizes (1b to 8b) run on most laptops.</li><li>Models marked <strong>Tools</strong> can use Cagentic’s tools: files, web, calendar and more.</li>'+
-    '<li>Know the exact name? Type it in the search box, like <code>qwen3:8b</code>.</li></ul></div>';
-}
+function mbLibraryIntro(){ return '<p class="mb-intro">Choose a model to see its sizes. The one that suits this computer is marked.</p>'; }
 // What people paste is often a command or a page's address, not the name. Says what a text names:
 // {hub:'owner/repo', file} on Hugging Face (the file by its path or quantization, if it says one),
 // {name} for one of Ollama's, or {words} to search for, which is all a text naming neither can be.
@@ -5809,43 +6620,41 @@ function mbCleanName(text){
   return at.hub?'hf.co/'+at.hub+(tag?':'+tag:''):at.name||'';
 }
 function mbRenderLibraryList(){
-  const list=$('#mbList'), q=mbCleanName(mb.query.library||'');
-  let html='';
-  if(q&&/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(q)){
-    html+='<div class="mb-direct"><span class="mb-direct-text"><span>Download by name</span><code>'+esc(q)+'</code></span>'+mbActionButton(q,q,{primary:true})+'</div>';
-  }
-  if(!mb.results.length){
-    list.innerHTML=html+mbEmpty('i-search','Not in the curated list','Ollama has hundreds more models. If you know the '+(html?'name, download it above.':'exact name, type it, like <code>qwen3:8b</code>.'));
-    mbBindActions(list); return;
-  }
-  html+=mb.results.map((m,i)=>'<button class="mb-row'+(mb.selected===m.name?' active':'')+'" type="button" role="option" aria-selected="'+(mb.selected===m.name)+'" data-i="'+i+'">'+
-    mbAvatar(m.name)+'<span class="mb-row-main"><span class="mb-row-title">'+esc(m.name)+'</span>'+
-    '<span class="mb-row-sub mb-row-desc">'+esc(m.desc)+'</span>'+
-    '<span class="mb-caps">'+mbCaps(m.caps)+(m.sizes.length?'<span class="mb-cap mb-cap-size">'+esc(m.sizes[0]+(m.sizes.length>1?' – '+m.sizes[m.sizes.length-1]:''))+'</span>':'')+'</span></span></button>').join('');
-  list.innerHTML=html;
+  const list=$('#mbList'), typed=(mb.query.library||'').trim(), name=mbCleanName(typed), here=[...mbInstalledSet()];
+  // A tag or an owner in it means one exact model. A single word is a search, unless it finds nothing.
+  const exact=/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(name)&&(/[:/]/.test(name)||!mb.results.length);
+  const direct=exact?'<div class="mb-direct" data-row="'+esc(name)+'"><span class="mb-direct-text"><span>Download by its exact name</span><code>'+esc(name)+'</code></span>'+mbActionButton(name,{primary:true})+'</div>':'';
+  const rows=mb.results.map((m,i)=>{
+    const sizes=m.sizes.map(s=>s.toUpperCase()), fits=Object.values(m.fits||{});
+    return mbRow({i,raw:m.name,title:modelParts(m.name).title,desc:m.desc,on:mb.selected===m.name,have:here.some(n=>(n===m.name||n.startsWith(m.name+':'))&&!(mbInstalledRow(n)||{}).remote),
+      line:[sizes.length>1?sizes[0]+' to '+sizes[sizes.length-1]:sizes[0]||'',...mbCaps((m.caps||[]).filter(c=>c==='vision'||c==='embedding'))],
+      side:m.best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(m.best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
+  }).join('');
+  mbDraw(list,direct+(rows||mbEmpty('Not in this list','The list has Ollama’s best known models. Hugging Face has many more.',
+    typed?'<button class="mb-btn" type="button" data-hub>Search Hugging Face instead</button>':'')));
   mbBindActions(list);
-  list.querySelectorAll('.mb-row').forEach(b=>b.onclick=()=>mbOpenFamily(mb.results[+b.dataset.i]));
+  list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenFamily(mb.results[+b.dataset.i],!e.detail));
+  const hub=list.querySelector('[data-hub]'); if(hub) hub.onclick=()=>{ mb.query.hf=typed; mbSelectTab('hf'); };
 }
-function mbOpenFamily(m){
+function mbOpenFamily(m,byKey,want){
   if(!m) return;
-  mb.selected=m.name; mb.narrowDetail=true;
+  if(m.name!==mb.selected) mb.more.clear();
+  mb.selected=m.name; mb.want=want||''; mb.lead=!!byKey;
   $('#modelsModal .mb-card').classList.add('mb-show-detail');
   document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mb.results[+b.dataset.i]?.name===m.name; b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
+  const caps=m.caps||[], box=$('#mbDetail');
+  box.innerHTML=mbHead(modelParts(m.name).title,m.name,mbLine(mbCaps(caps)),m.url,'Model page')+'<p class="mb-desc">'+esc(m.desc)+'</p>'+
+    (caps.length&&!caps.includes('tools')?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>It wasn’t trained to use tools, so files, web search and the calendar work less reliably with it.</span></div>':'')+
+    '<div id="mbQuants"></div>';
+  box.scrollTop=0;
+  box.querySelector('.mb-back').onclick=mbBack;
   mbRenderFamily();
 }
 function mbRenderFamily(){
-  const m=mb.results.find(r=>r.name===mb.selected); if(!m) return;
-  const tags=m.sizes.length?m.sizes.map(s=>m.name+':'+s):[m.name];
-  $('#mbDetail').innerHTML='<div class="mb-detail-head">'+
-    '<button class="icon-btn mb-back" type="button" aria-label="Back to results"><svg class="ico" aria-hidden="true"><use href="#i-back"/></svg></button>'+
-    mbAvatar(m.name)+'<div class="mb-detail-title"><h3>'+esc(m.name)+'</h3><span>Ollama library</span></div>'+
-    '<a class="btn-ghost mb-ext" href="'+esc(m.url)+'" target="_blank" rel="noopener noreferrer">Details<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>'+
-    '<p class="mb-desc">'+esc(m.desc)+'</p>'+(m.caps.length?'<div class="mb-caps lg">'+mbCaps(m.caps)+'</div>':'')+
-    '<div class="mb-section-label">Sizes</div><div class="mb-quants">'+
-    tags.map(t=>{ const size=t.slice(m.name.length+1), rec=!!m.best&&size===m.best; return '<div class="mb-quant'+(rec?' recommended':'')+'"><span class="mb-quant-name"><code>'+esc(t)+'</code>'+(rec?'<span class="mb-rec">Recommended</span>':'')+'</span><span class="mb-quant-size">'+mbFit((m.fits||{})[size],true)+'</span><span class="mb-quant-action">'+mbActionButton(t,t,{primary:rec,fit:(m.fits||{})[size]})+'</span></div>'; }).join('')+'</div>'+
-    '<p class="mb-footnote">The number is the parameter count. Roughly, a 4-bit model needs about 0.6 GB of memory per billion parameters.</p>';
-  $('#mbDetail').querySelector('.mb-back').onclick=mbBack;
-  mbBindActions($('#mbDetail'));
+  const m=mb.results.find(r=>r.name===mb.selected), box=$('#mbQuants'); if(!m||!box) return;
+  const sizes=m.sizes.length?m.sizes:[''];
+  mbRenderChoices(box,sizes.map(s=>({model:s?m.name+':'+s:m.name,name:s?s.toUpperCase():'Standard',size:(m.about||{})[s],about:true,fit:(m.fits||{})[s],best:!!s&&s===m.best,wanted:!!s&&s===mb.want})),
+    {sizes:'Bigger models answer better, but more slowly.'});
 }
 
 // -- Installed --
@@ -5873,6 +6682,7 @@ function mbTakeInstalled(r){
   if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])===before) return;
   mb.pulls=mb.pulls.filter(mbPullStands);
   mbRenderDownloads(); mbRerender(); mbRecheckFiles();
+  loadModelCatalog(); // or the header goes on saying "Not installed" of a model that just arrived
 }
 function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }
 // A model can be removed in a terminal or another window, and Ollama can stop or start, while the
@@ -5887,7 +6697,7 @@ function mbLookAgain(){
 window.addEventListener('focus',()=>{ if(mbIsOpen()) mbRefreshInstalled(); });
 // Every word of the filter has to be somewhere in the row, in any order, like in the model menu.
 function mbMatches(m,text){
-  const at=mbRead(text), row=[m.name,mbTitle(m),m.family,m.params,m.quant,m.source==='huggingface'?'hugging face':''].join(' ').toLowerCase();
+  const at=mbRead(text), row=[m.name,modelTitle(m.name),m.family,m.params,m.quant,m.source==='huggingface'?'hugging face':''].join(' ').toLowerCase();
   return (at.hub||at.name||at.words).toLowerCase().split(/\s+/).every(w=>row.includes(w));
 }
 function mbShowInstalled(){
@@ -5896,50 +6706,74 @@ function mbShowInstalled(){
   if(mb.listError) mbFail($('#mbList'),'Your models couldn’t be listed',mb.listError,()=>{ mb.listError=''; mbShowInstalled(); mbRefreshInstalled(); });
   else $('#mbList').innerHTML=mbSkeleton(4);
 }
-function mbTitle(m){ return m.title||m.name.replace(/^(hf\.co|huggingface\.co)\//,''); }
-// What a model is called on screen. A bigger model's own name is a path to a file.
-function mbName(name){
-  const m=mbInstalledRow(name), p=mbPull(name);
-  return m?mbTitle(m):isBig(name)?(p&&p.label)||modelTitle(name):name.replace(/^(hf\.co|huggingface\.co)\//,'');
-}
 function mbRenderInstalled(){
-  const list=$('#mbList'), q=($('#mbSearch').value||'').trim().toLowerCase();
+  const list=$('#mbList'), q=mb.query.installed.trim(), none=!mb.installed.length, typing=document.activeElement===$('#mbSearch');
   $('#mbDetail').innerHTML='';
-  const down='<button class="btn-ghost mb-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Check again</button>';
-  if(!mb.ollamaUp&&!mb.installed.length){
-    list.innerHTML=mbEmpty('i-warning','Ollama isn’t running','Local models are run by Ollama. Start it (or <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer">install it</a>), then try again.',down);
-    list.querySelector('.mb-retry').onclick=mbRefreshInstalled; return;
+  // Nothing to filter or sort yet: the one thing to do gets the page, and the keyboard.
+  $('#modelsModal .mb-card').classList.toggle('mb-none',none);
+  if(none&&typing) requestAnimationFrame(()=>{ const next=list.querySelector('.btn-primary'); if(next) next.focus(); });
+  if(!mb.ollamaUp&&none){
+    list.innerHTML=mbEmpty('Ollama isn’t running','It runs the models on this computer, so they are listed again as soon as it does.','<button class="btn-primary" type="button" data-ollama-start>Start Ollama</button>'); return;
   }
   const rows=mb.installed.filter(m=>mbMatches(m,q));
   if(!rows.length){
-    list.innerHTML=q?mbEmpty('i-search','No installed model matches','Clear the filter to see everything you have.')
-      :mbEmpty('i-cube','No local models yet','Download one from Hugging Face or the Ollama library to chat offline.','<button class="btn-primary mb-go-hf" type="button">Browse Hugging Face</button>');
-    list.querySelector('.mb-go-hf')?.addEventListener('click',()=>mbSelectTab('hf'));
+    list.innerHTML=q?mbEmpty('No model here matches','','<button class="mb-btn" type="button" data-get>Search for “'+esc(q)+'” to download</button>')
+      :mbEmpty('No models yet','A model is what answers you. It runs on this computer and costs nothing.','<button class="btn-primary" type="button" data-get>See what runs well here</button>');
+    list.querySelector('[data-get]').onclick=()=>{ if(!q){ mbSelectTab('recommended'); return; } mb.query.library=q; mbSelectTab('library'); };
     return;
   }
-  const total=mb.installed.reduce((a,m)=>a+(m.size||0),0);
-  list.innerHTML=(mb.ollamaUp?'':'<div class="mb-callout warn mb-down"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>Ollama isn’t running, so the models it runs aren’t listed.</span>'+down+'</div>')+
-    '<div class="mb-installed-summary">'+mb.installed.length+' model'+(mb.installed.length===1?'':'s')+' · '+esc(fmtSize(total))+' on disk'+
-    '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+rows.map(m=>{
-    const active=mbKey(state.settings.model)===mbKey(m.name);
-    const meta=[m.params,m.quant,fmtSize(m.size),m.modified?'added '+mbAgo(m.modified):''].filter(Boolean).join(' · ');
-    const label=mbTitle(m);
-    return '<div class="mb-row mb-installed'+(active?' active':'')+'">'+mbAvatar(label)+
-      '<span class="mb-row-main"><span class="mb-row-title" title="Runs with '+(isBig(m.name)?'Magnitude':'Ollama')+'">'+esc(label)+'</span><span class="mb-row-sub">'+esc(meta)+'</span>'+
-      (m.unsupported?'<span class="mb-row-why">'+esc(m.unsupported)+'</span>':m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
-      '<span class="mb-caps"><span class="mb-cap">'+esc(m.source==='huggingface'?'Hugging Face':m.source==='found'?'From another app':'Ollama')+'</span>'+(m.family?'<span class="mb-cap">'+esc(m.family)+'</span>':'')+'</span></span>'+
-      '<span class="mb-row-actions">'+(m.remote||m.unsupported?'':'<button class="mb-btn hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+(m.unsupported&&!active?mbCantRun(m.unsupported):active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>':'<button class="mb-btn" type="button" data-use="'+esc(m.name)+'">Use</button>')+
-      (m.external?'':'<button class="icon-btn mb-del" type="button" data-delete="'+esc(m.name)+'" aria-label="Delete '+esc(label)+'" title="Delete"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button>')+'</span></div>';
-  }).join('');
-  if(!mb.ollamaUp) list.querySelector('.mb-retry').onclick=mbRefreshInstalled;
+  // The gateway sends the newest first.
+  if(mb.order==='size') rows.sort((a,b)=>(b.size||0)-(a.size||0));
+  if(mb.order==='name') rows.sort((a,b)=>modelTitle(a.name).localeCompare(modelTitle(b.name)));
+  const here=mb.installed.filter(m=>!m.remote), total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
+  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer</span>'+
+    '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
+    (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>Ollama isn’t running, so the models it runs aren’t listed.</span><button class="mb-btn" type="button" data-ollama-start>Start Ollama</button></div>')+
+    rows.map(m=>{
+      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner;
+      return '<div class="mb-row mb-installed'+(active?' active':'')+'" data-row="'+esc(m.name)+'">'+
+        '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
+        (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
+          :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
+           '<span class="mb-row-sub mm-facts">'+mbLine([owner,m.source==='found'?'from another app':'',m.modified?'added '+mbAgo(m.modified):''])+'</span>')+'</span>'+
+        (m.remote||m.unsupported?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
+        '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
+        '<span class="mb-row-actions">'+mbUseButton(m.name)+
+        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button></span></div>';
+    }).join(''));
   mbBindActions(list); memPaint();
+  list.querySelectorAll('[data-dots]').forEach(b=>b.onclick=e=>{ e.stopPropagation(); showModelCtx(e,b.dataset.dots); });
+}
+// What is done now and then to a model, out of the way of the one thing done to it daily. Load, Use
+// and a bin on each row made fifteen buttons for five models.
+function showModelCtx(e,name){
+  const m=mbInstalledRow(name); if(!m||_ctxToggles(e)) return;
+  const row=memRow(name), inside=!!row&&(row.state==='loaded'||row.state==='loading'), hub=/^(?:hf\.co|huggingface\.co|magnitude:hf:)\/?([^/]+\/[^/:]+)/i.exec(m.name.replace(/^magnitude:hf:/,'hf.co/'));
+  const page=hub?'https://huggingface.co/'+hub[1]:m.source==='found'?'':'https://ollama.com/library/'+m.name.split(':')[0];
+  const icon=id=>'<svg class="ico sm" aria-hidden="true"><use href="#'+id+'"/></svg> ';
+  const item=(act,id,text,cls='')=>'<button class="ctx-item'+cls+'" type="button" role="menuitem" data-do="'+act+'">'+icon(id)+text+'</button>';
+  _ctxMode='model'; _ctxOpen(e.currentTarget);
+  const menu=$('#ctxMenu'); menu.inert=false;
+  menu.innerHTML=(m.remote||m.unsupported||!memCan(name)?'':item('mem','i-cube',inside?'Free its memory':'Load into memory'))+
+    (page?'<a class="ctx-item" role="menuitem" href="'+esc(page)+'" target="_blank" rel="noopener noreferrer">'+icon('i-external')+'Model page</a>':'')+
+    item('copy','i-copy','Copy its exact name')+(m.external?'':'<div class="ctx-sep"></div>'+item('delete','i-trash','Delete',' ctx-danger'));
+  menu.classList.remove('hidden'); positionCtxMenu(menu,e);
+  menu.querySelectorAll('.ctx-item').forEach(b=>b.onclick=ev=>{
+    ev.stopPropagation(); hideCtx(true);
+    const act=b.dataset.do;
+    if(act==='mem') memAct(inside?'/api/models/unload':'/api/models/load',{model:name});
+    else if(act==='copy') copyText(m.name).then(()=>mbToast('Name copied'),()=>mbToast('The name could not be copied.',true));
+    else if(act==='delete') mbDelete(name);
+  });
+  requestAnimationFrame(()=>menu.querySelector('.ctx-item')?.focus());
 }
 function mbRerender(){
   if(!mbIsOpen()) return;
   if(mb.tab==='installed'){ mbShowInstalled(); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
-  if(mb.tab==='hf'&&mb.selected) mbShowFiles(mb.selected);
-  if(mb.tab==='library'&&!mb.loading){ mbShowLibrary(); if(mb.selected) mbRenderFamily(); }
+  if(mb.loading) return;
+  if(mb.tab==='hf'){ if(!mb.error&&mb.results.length) mbRenderHfList(); if(mb.selected) mbShowFiles(mb.selected); }
+  else { mbShowLibrary(); if(mb.selected) mbRenderFamily(); }
 }
 
 // -- actions --
@@ -5965,37 +6799,41 @@ async function mbUse(model,button){
 }
 // Deleting the selected model is allowed: the gateway moves to another one on this computer, and
 // says which, or selects none when that was the last.
-function mbDeleteNote(spec){ return mbKey(state.settings.model)===mbKey(spec)?' It’s the selected model, so Cagentic will switch to another one on this computer, if there is one.':''; }
+function mbDeleteNote(spec){
+  if(mbKey(state.settings.model)!==mbKey(spec)) return '';
+  const others=mb.installed.some(m=>mbKey(m.name)!==mbKey(spec)&&m.can_chat!==false&&!m.unsupported);
+  return others?' It’s the selected model, so Cagentic switches to another one on this computer.':' It’s the selected model and the only one here, so you’ll need another to keep chatting.';
+}
 async function mbSwitched(done,model){
   adoptModel(model); refreshContextMeter();
   await Promise.all([mbRefreshSettings(),loadModelCatalog()]);
   mbRerender(); mbRenderDownloads();
-  mbToast(done+(model?' Now using '+modelTitle(model):' Choose another model to keep chatting.'));
+  mbToast(done+(model?' Now using '+modelTitle(model)+'.':' Choose another model to keep chatting.'));
 }
 function mbDelete(model){
   model=mbOwnName(model);
-  const label=mbName(model);
-  $('#confirmOk').textContent='Delete';
-  showConfirm('It will be removed from this computer and free its disk space. You can download it again later.'+mbDeleteNote(model),async()=>{
+  const label=modelTitle(model), row=mbInstalledRow(model);
+  showConfirm((row&&row.size?'This frees '+fmtSize(row.size)+'.':'It is removed from this computer.')+' You can download it again later.'+mbDeleteNote(model),async()=>{
     const since=mm.changes;
     try{
       if(isBig(model)) mbToast('Deleting '+label+'…');
       const r=await api('/api/models/delete',{model});
       if(r.settings) adoptSettings(r.settings,since);
-      mbTakeInstalled(r); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label);
+      mbTakeInstalled(r); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.');
     }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
-  },{title:'Delete '+label+'?',ok:'Delete model'});
+  },{title:'Delete '+label+'?',ok:'Delete'});
 }
 async function mbRefreshSettings(){
   const since=mm.changes;
   try{ adoptSettings(await api('/api/settings'),since); refreshModelMenu(); }catch(e){}
 }
 function mbToast(text,isErr){
+  if(!mbIsOpen()){ toast(text,isErr); return; }
   let t=$('#mbToast');
-  if(!t){ t=document.createElement('div'); t.id='mbToast'; t.className='mb-toast'; t.setAttribute('role','status'); t.setAttribute('aria-live','polite'); $('#modelsModal .mb-card').appendChild(t); }
-  t.textContent=text; t.classList.toggle('err',!!isErr); t.classList.add('show');
+  // In the panel, not the window: at the window's bottom edge it lay over the downloads.
+  if(!t){ t=document.createElement('div'); t.id='mbToast'; t.className='mb-toast'; t.setAttribute('role','status'); t.setAttribute('aria-live','polite'); $('#mbPanel').appendChild(t); }
+  t.textContent=text; t.classList.toggle('err',!!isErr); t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),3200);
-  if($('#modelsModal').classList.contains('hidden')) toast(text,isErr);
 }
 
 // The field's own clear button, in place of the browser's (which was the one
@@ -6011,13 +6849,10 @@ async function mbPoll(){
   try{ pulls=(await api('/api/models/pulls')).pulls; }catch(e){} // nothing new, so ask again later
   if(seq===mb.pullSeq) mbTakePulls(pulls);
 }
-// Every answer about downloads comes in here: a poll's, and the list that starting, stopping or
-// dismissing one sends back. That list is newer than a poll already on its way, whose answer is
-// dropped: it said "no downloads" just after one was started, and the row vanished for a moment.
 function mbTakePulls(pulls){
   clearTimeout(mb.pollTimer); ++mb.pullSeq;
   const before=mb.pulls; mb.pulls=pulls||mb.pulls;
-  const running=mb.pulls.filter(p=>p.state==='running').length;
+  const running=mb.pulls.some(p=>p.state==='running');
   try{
     for(const p of mb.pulls){
       const was=before.find(b=>mbKey(b.model)===mbKey(p.model));
@@ -6028,73 +6863,113 @@ function mbTakePulls(pulls){
     // runs its bar is moved in place, so a 700ms poll never steals focus or hover.
     const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?'':p.status,p.error,p.warning].join('\u0000')).join('\u0001');
     if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); mbRecheckFiles(); }
-    else mbUpdateProgress();
-    const badge=$('#sidebarPullBadge');
-    if(badge){ badge.classList.toggle('hidden',!running); badge.textContent=running?String(running):''; }
+    else { mbUpdateProgress(); mbPaintPulls(); }
     mbLookAgain();
   }finally{
     if(running||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
   }
 }
 // "Ready to use" stops being true when the model is deleted, here or in a terminal; the server
-// lists the finished download for a few minutes more.
+// lists the finished download for a few minutes more. One that was cancelled is just gone: a row
+// that says so had to be cleared away by the person who had pressed Cancel.
 function mbPullStands(p){
+  if(p.state==='cancelled') return false;
   return p.state!=='done'||!mb.known||!mb.ollamaUp||mb.settling.has(mbKey(p.model))||mbInstalledSet().has(mbKey(p.model));
 }
+// The row in the window tells how a download ended. A message is for when nobody is looking at it.
 async function mbEnded(p){
-  if(p.state==='error'){ mbToast(p.error||'A download failed.',true); return; }
+  const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()};
+  if(p.state==='cancelled') mbToast('Stopped downloading '+name+'.');
+  if(p.state==='error'&&!mbIsOpen()) toast(name+' could not be downloaded.',true,look);
   if(p.state!=='done') return;
   // It isn't in the list of installed models yet, and its button would say Download again.
   mb.settling.add(mbKey(p.model));
   await mbRefreshInstalled(); await mbRefreshSettings();
-  mb.settling.delete(mbKey(p.model)); mbRerender();
-  if(p.warning) mbToast((p.label||p.model)+' downloaded, but Ollama can\u2019t run it.',true);
-  else mbToast((p.label||p.model)+' is ready to use');
+  mb.settling.delete(mbKey(p.model)); mbRenderDownloads(); mbRerender();
+  if(p.warning){ if(!mbIsOpen()) toast(name+' is downloaded, but can’t run here.',true,look); return; }
+  if(!state.settings.model) await takeModel(mbOwnName(p.model)); // nobody else to answer
+  if(mbKey(state.settings.model)===mbKey(p.model)) mbToast(name+' is ready.');
+  else if(!mbIsOpen()) toast(name+' is ready.',false,{label:'Use it',run:()=>takeModel(mbOwnName(p.model))});
+}
+function mbPercent(p){ return p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0; }
+function mbLeft(seconds){
+  if(!(seconds>0)) return '';
+  const min=Math.round(seconds/60), tens=Math.round(min/10)*10;
+  return min<1?'less than a minute left':'about '+(min<60?min+' min':Math.floor(tens/60)+' h'+(tens%60?' '+tens%60+' min':''))+' left';
+}
+// What a download is doing: how far it is, how fast, how much longer. Before its size is known, and
+// once everything has arrived, it is the step it is at.
+function mbProgress(p){
+  if(!p.total||p.completed>=p.total||!/^Downloading/.test(p.status)) return p.status;
+  const done=fmtSize(p.completed)||'0 GB', all=fmtSize(p.total), unit=all.slice(all.indexOf(' '));
+  return [(done.endsWith(unit)?done.slice(0,-unit.length):done)+' of '+all,
+    p.stalled?'waiting for the connection':p.rate?fmtSize(p.rate)+'/s':'',p.stalled?'':mbLeft(p.eta)].filter(Boolean).join(' \u00b7 ');
 }
 function mbUpdateProgress(){
   for(const p of mb.pulls){
     if(p.state!=='running') continue;
-    const pct=p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0;
-    document.querySelectorAll('#modelsModal [data-model]').forEach(el=>{
+    const pct=mbPercent(p), text=mbProgress(p);
+    document.querySelectorAll('#modelsModal [data-model],#firstModel [data-model]').forEach(el=>{
       if(mbKey(el.dataset.model)!==mbKey(p.model)) return;
       const bar=el.querySelector('i'); if(bar) bar.style.width=pct+'%';
       el.setAttribute('aria-valuenow',pct);
       el.classList.toggle('indeterminate',!p.total);
       const label=el.querySelector('b'); if(label) label.textContent=p.total?pct+'%':'Starting';
       const meta=el.closest('.mb-dl')?.querySelector('.mb-dl-meta');
-      if(meta) meta.textContent=p.status+(p.total?' \u00b7 '+fmtSize(p.completed)+' of '+fmtSize(p.total):'');
+      if(meta&&meta.textContent!==text) meta.textContent=text;
     });
   }
 }
+// Outside the window, downloads show on the sidebar's Models button and in the model menu. The badge
+// was a bare "1", which said that something was going on and not how far it was.
+function mbPaintPulls(){
+  const running=mb.pulls.filter(p=>p.state==='running'), ready=mb.pulls.find(p=>p.state==='done'&&!p.warning);
+  const total=running.reduce((a,p)=>a+p.total,0), pct=total?Math.floor(running.reduce((a,p)=>a+p.completed,0)/total*100)+'%':'';
+  const one=running.length===1?'Downloading '+modelTitle(running[0].model):running.length?'Downloading '+running.length+' models':ready?modelTitle(ready.model)+' is ready to use':'';
+  const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
+  const short=running.length?pct||'\u2026':ready?'Ready':'';
+  badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
+  $('#sidebarModelsBtn').title=text;
+  strip.classList.toggle('hidden',!text); if(strip.textContent!==text) strip.textContent=text;
+}
 function mbRenderDownloads(){
   const box=$('#mbDownloads'); if(!box) return;
-  if(!mb.pulls.length){ box.classList.add('hidden'); box.innerHTML=''; return; }
-  box.classList.remove('hidden');
-  box.innerHTML='<div class="mb-dl-head">Downloads</div>'+mb.pulls.map(p=>{
-    const pct=p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0;
-    const running=p.state==='running';
-    const sizes=p.total?fmtSize(p.completed)+' of '+fmtSize(p.total):'';
-    const name=(p.label||p.model).replace(/^(hf\.co|huggingface\.co)\//,'');
-    let action='';
-    if(running) action='<button class="icon-btn mb-dl-x" type="button" data-cancel="'+esc(p.model)+'" aria-label="Cancel download of '+esc(name)+'" title="Cancel"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    // Downloaded but Ollama can't start it (a model newer than its llama.cpp): say why
-    // and offer Delete, rather than a "Use now" whose first reply would fail.
-    else if(p.state==='done'&&p.warning) action='<button class="mb-btn" type="button" data-delete="'+esc(p.model)+'">Delete</button>'+
-      '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    else if(p.state==='done') action=(mbKey(state.settings.model)===mbKey(p.model)?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>':'<button class="mb-btn primary" type="button" data-use="'+esc(p.model)+'">Use now</button>')+
-      '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    else action=(p.state==='error'||p.state==='cancelled'?'<button class="mb-btn" type="button" data-pull="'+esc(p.model)+'" data-label="'+esc(p.label||'')+'"'+(p.blocked?' data-blocked':'')+'>'+(p.blocked?'Download anyway':p.state==='error'?'Retry':'Download')+'</button>':'')+
-      '<button class="icon-btn mb-dl-x" type="button" data-dismiss="'+esc(p.model)+'" aria-label="Dismiss" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
-      '<span class="mb-dl-meta">'+esc(p.state==='error'?(p.error||p.status):(p.warning||p.status))+(running&&sizes?' · '+esc(sizes):'')+'</span>'+
-      '<span class="mb-dl-actions">'+action+'</span></div>'+
-      (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="'+esc(name)+'"><i style="width:'+pct+'%"></i></div>':'')+
-      // The exact words, for searching or a bug report; the sentence above is for reading.
-      (p.state==='error'&&p.detail?'<details class="mb-dl-raw"><summary>Technical details</summary><code>'+esc(p.detail)+'</code></details>':'')+'</div>';
-  }).join('');
-  box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/cancel',{model:b.dataset.cancel}); mbTakePulls(r.pulls); }catch(e){} });
-  box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/dismiss',{model:b.dataset.dismiss}); mbTakePulls(r.pulls); }catch(e){} });
+  mbPaintPulls();
+  box.classList.toggle('hidden',!mb.pulls.length);
+  mbDraw(box,mb.pulls.map(mbDownloadRow).join(''));
+  mbBindDownloads(box);
+  // The first screen follows the same download, and so does what the message box says.
+  drawFirstModel(); if(!state.settings?.model){ syncModelNeed(); renderQueue(); }
+}
+function mbDownloadRow(p){
+  const running=p.state==='running', name=modelTitle(p.model), of='="'+esc(p.model)+'" aria-label="';
+  const button=(act,text,cls='')=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(text+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
+  // Downloaded, but Ollama can't start it (a model newer than its llama.cpp): say why and offer
+  // Delete, rather than a button whose first reply would fail.
+  const action=running?button('cancel','Cancel',' quiet'):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
+    :p.blocked?button('pull','Download anyway'):p.can_retry===false?'':button('pull','Try again');
+  return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
+    '<span class="mb-dl-meta">'+esc(running?mbProgress(p):p.state==='error'?(p.error||p.status):(p.warning||p.status))+'</span>'+
+    '<span class="mb-dl-actions">'+action+(running?'':'<button class="icon-btn mb-dl-x" type="button" data-dismiss'+of+'Dismiss '+esc(name)+'" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>')+'</span></div>'+
+    (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+mbPercent(p)+'" aria-label="'+esc(name)+'"><i style="width:'+mbPercent(p)+'%"></i></div>':'')+
+    // The exact words, for searching or a bug report; the sentence above is for reading.
+    (p.state==='error'&&p.detail?'<details class="mb-dl-raw"><summary>Technical details</summary><code>'+esc(p.detail)+'</code></details>':'')+'</div>';
+}
+function mbBindDownloads(box){
+  box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>mbCancel(b.dataset.cancel));
+  box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=()=>mbDismiss(b.dataset.dismiss));
   mbBindActions(box);
+}
+// Cancelling deletes what has arrived, so past a gigabyte it takes a second yes.
+function mbCancel(model){
+  const p=mbPull(model), name=modelTitle(model);
+  const stop=async()=>{ try{ mbTakePulls((await api('/api/models/pull/cancel',{model})).pulls); }catch(e){ mbToast(mbWhy(e),true); } };
+  if(!p||p.completed<1e9){ stop(); return; }
+  showConfirm(fmtSize(p.completed)+' has arrived so far. Stopping deletes it, and a new download starts from the beginning.',stop,
+    {title:'Stop downloading '+name+'?',ok:'Stop download',cancel:'Keep downloading'});
+}
+async function mbDismiss(model){
+  try{ mbTakePulls((await api('/api/models/pull/dismiss',{model})).pulls); }catch(e){}
 }
 
 // -- wiring --
@@ -6102,6 +6977,8 @@ $('#modelsClose').onclick=closeModels;
 $('#modelsModal').addEventListener('click',e=>{ if(e.target.id==='modelsModal') closeModels(); });
 
 $('#sidebarModelsBtn').onclick=()=>openModels();
+$('#mmPulls').onclick=()=>openModels();
+if(IS_MAC) $('#mbTabRec').textContent='For this Mac';
 document.querySelectorAll('.mb-tab').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.tab));
 $('.mb-tabs').addEventListener('keydown',e=>{
   if(e.key!=='ArrowRight'&&e.key!=='ArrowLeft') return;
@@ -6110,6 +6987,10 @@ $('.mb-tabs').addEventListener('keydown',e=>{
   e.preventDefault(); mbSelectTab(next.dataset.tab,{focus:false}); next.focus();
 });
 function mbSearchNow(go){ clearTimeout(mb.searchTimer); mb.goTo=go||''; return mb.tab==='hf'?mbSearchHf():mbSearchLibrary(); }
+// Esc goes back one step: on a narrow window an opened model covers the list it came from.
+function mbEsc(){
+  if($('#modelsModal .mb-card').classList.contains('mb-show-detail')&&getComputedStyle($('#mbList')).display==='none') mbBack(); else closeModels();
+}
 $('#mbSearch').addEventListener('input',e=>{
   const v=e.target.value, pasted=/^insertFrom(?:Paste|Drop)$/.test(e.inputType||'');
   // A pasted link or command names one model in one place, so it goes there and opens it. The box it
@@ -6118,24 +6999,31 @@ $('#mbSearch').addEventListener('input',e=>{
     const at=mbRead(v), home=at.hub?'hf':at.name&&/\bollama\b/i.test(v)?'library':mb.tab;
     if(home!==mb.tab){ mb.query[home]=v; mbSelectTab(home,{go:'paste'}); return; }
   }
+  mb.query[mb.tab]=v;
   if(mb.tab==='installed'){ mbShowInstalled(); return; }
-  mb.query[mb.tab]=v; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
+  mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   clearTimeout(mb.searchTimer); mb.goTo='';
   if(pasted) mbSearchNow('paste');
   else mb.searchTimer=setTimeout(mbSearchNow, mb.tab==='hf'?350:80);
 });
 $('#mbSearch').addEventListener('keydown',e=>{
+  if(e.key==='Escape') e.preventDefault(); // the browser would empty the box on the way out
   if(e.key==='Enter'&&!e.isComposing&&(mb.tab==='hf'||mb.tab==='library')){ e.preventDefault(); mbSearchNow('enter'); return; }
   if(e.key==='ArrowDown'){ const first=$('#mbList .mb-row, #mbList button'); if(first){ e.preventDefault(); first.focus(); } }
 });
+// Up and down move from row to row. In a row of buttons they stay on the same one.
 $('#mbList').addEventListener('keydown',e=>{
   if(e.key!=='ArrowDown'&&e.key!=='ArrowUp') return;
-  const rows=[...$('#mbList').querySelectorAll('button.mb-row')]; const at=rows.indexOf(document.activeElement);
+  const rows=[...$('#mbList').querySelectorAll('[data-row]')], row=document.activeElement.closest('[data-row]'), at=rows.indexOf(row);
   if(at<0) return; e.preventDefault();
   if(e.key==='ArrowUp'&&at===0){ $('#mbSearch').focus(); return; }
-  rows[Math.min(rows.length-1,Math.max(0,at+(e.key==='ArrowDown'?1:-1)))].focus();
+  const next=rows[Math.min(rows.length-1,at+(e.key==='ArrowDown'?1:-1))], buttons=r=>[...r.querySelectorAll('button:not(.hidden)')];
+  if(next.tagName==='BUTTON'){ next.focus(); return; }
+  const cls=document.activeElement.classList.contains('mb-dots')?next.querySelector('.mb-dots'):null;
+  (cls||buttons(next)[0]||next).focus();
 });
 $('#mbSort').addEventListener('change',e=>{ mb.sort=e.target.value; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail'); mbSearchHf(); });
+$('#mbOrder').addEventListener('change',e=>{ mb.order=e.target.value; mbShowInstalled(); });
 // Pick up downloads that were started before this page loaded (another tab,
 // or a reload mid-download) so their progress is never invisible.
 mbPoll();

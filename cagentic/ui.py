@@ -1222,7 +1222,10 @@ def input_prompt(label: str, default: str | None = None) -> str:
     clean_default = single_line(default) if default else ""
     suffix = f" [{clean_default}]" if clean_default else ""
     prompt = color("  › ", GLOW + BOLD) + color(f"{clean_label}{suffix}: ", SURFACE)
-    return input(prompt)
+    from .typeahead import keyboard_for_prompt  # it imports this module
+
+    with keyboard_for_prompt():
+        return input(prompt)
 
 
 def prompt_prefix() -> str:

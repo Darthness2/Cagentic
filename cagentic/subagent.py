@@ -26,7 +26,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import hang_up
-from .permissions import auto_deny_resolver
+from .permissions import auto_deny_resolver, session_rules
 from .state import AppState
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -153,6 +153,7 @@ def fork_subagent(
     role: str | None = None,
     tool_groups: set[str] | None = None,
     on_event: "Callable[[str, dict], None] | None" = None,
+    stop_asked: "Callable[[], bool] | None" = None,
 ) -> str:
     """Run a sub-agent and return its final answer.
 
@@ -163,6 +164,8 @@ def fork_subagent(
     `tool_groups` narrows what the child is offered; None inherits the parent's.
     `on_event` is called with (kind, data) for each of the child's events, so a
     caller can render what it is doing instead of waiting on a silent string.
+    `stop_asked` says when the caller's own turn was stopped. Only for one that is waited for: a
+    child in the background is meant to outlive the turn that started it.
     """
     from .engine import QueryEngine  # local import — avoids circular at module load
     from .providers import takes_tools
@@ -195,11 +198,20 @@ def fork_subagent(
         plan_mode=parent.state.plan_mode,
         approval_mode=parent.state.approval_mode,
         ask_all=parent.state.ask_all,
-        permission_rules=dict(parent.state.permission_rules),
+        permission_rules={
+            **parent.state.permission_rules,
+            # The narrow ones the person approved at a prompt ("git status …")
+            # hold for a helper too: it has nobody to ask, so without them it is
+            # refused what was already allowed.
+            "allow": [
+                *(parent.state.permission_rules.get("allow") or []),
+                *session_rules(parent.state),
+            ],
+        },
         tool_groups=(
             set(tool_groups)
             if tool_groups
-            else (set(parent.state.tool_groups) if parent.state.tool_groups else None)
+            else (None if parent.state.tool_groups is None else set(parent.state.tool_groups))
         ),
         tool_allowlist=parent.state.tool_allowlist,
         # Fresh permission cache — a black-box sub-agent must not inherit or
@@ -223,9 +235,13 @@ def fork_subagent(
     )
     # A helper's transcript is mostly what it read, not what the user said.
     sub.learning = False
+    sub.stop_asked = stop_asked
 
-    if role and sub.messages and sub.messages[0].get("role") == "system":
-        sub.messages[0]["content"] = sub.messages[0]["content"] + "\n\n=== ROLE ===\n" + role
+    if role:
+        # Not onto the message itself: the prompt is written again when the helper changes
+        # folder or its model turns out to have no tools, and the role was gone from then on.
+        sub.system_suffix = "=== ROLE ===\n" + role
+        sub.refresh_system_prompt()
 
     # Several helpers at once run on threads of their own, where Stop didn't reach them: the turn
     # went on until the last of them had finished everything it had to do.

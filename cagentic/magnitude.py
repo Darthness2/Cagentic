@@ -102,6 +102,8 @@ class MagnitudeError(OllamaError):
 class MagnitudeRefused(MagnitudeError):
     """It can't run this model on this computer, so asking again won't help."""
 
+    code = "cant_run"
+
     def __init__(self, text: str) -> None:
         super().__init__(text, STAYS, can_retry=False)
 

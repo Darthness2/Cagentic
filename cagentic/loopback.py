@@ -11,6 +11,7 @@ had to get past both:
   Windows asks a port that refused it again and again before it believes it, for two seconds, and
   they stood in front of every single request: the first word of a reply, each step of one that
   uses tools, each look at what is in memory. Browsers hide it by trying both addresses at once.
+  With Ollama off it was four seconds before that could be said.
 
 Neither is a setting of `requests`: a proxy can be refused call by call, where one that is forgotten
 is the same bug again, and the order of the addresses not at all. So `install()` puts itself in
@@ -19,6 +20,7 @@ front of the two functions that decide, and changes the answer for this computer
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import socket
 import sys
@@ -30,8 +32,15 @@ import urllib3.util.connection
 
 _should_bypass_proxies = requests.utils.should_bypass_proxies
 _create_connection = urllib3.util.connection.create_connection
+_ADDRESSES = {
+    "localhost": ("127.0.0.1", "::1"),
+    "127.0.0.1": ("127.0.0.1",),
+    "::1": ("::1",),
+}
 # Where something answered at "localhost", by port. A server in WSL may be at ::1 alone.
 _answers_at: dict[int, str] = {}
+# What listens on this computer is there at once, however busy it is: Windows itself picks up.
+_PATIENCE = 0.5
 
 
 def is_this_computer(name: str) -> bool:
@@ -51,19 +60,22 @@ def should_bypass_proxies(url: Any, no_proxy: str | None = None) -> bool:
     return (name is not None and is_this_computer(name)) or _should_bypass_proxies(url, no_proxy)
 
 
-def create_connection(address: tuple[str, int], *args: Any, **kwargs: Any) -> socket.socket:
+def create_connection(
+    address: tuple[str, int], timeout: Any = None, *args: Any, **kwargs: Any
+) -> socket.socket:
     host, port = address
-    if host.lower() != "localhost":
-        return _create_connection(address, *args, **kwargs)
-    first = _answers_at.get(port, "127.0.0.1")
-    second = "::1" if first == "127.0.0.1" else "127.0.0.1"
-    try:
-        connection = _create_connection((first, port), *args, **kwargs)
-        _answers_at[port] = first
-    except OSError:
-        connection = _create_connection((second, port), *args, **kwargs)
-        _answers_at[port] = second
-    return connection
+    addresses = _ADDRESSES.get(host.strip("[]").lower())
+    if addresses is None:
+        return _create_connection(address, timeout, *args, **kwargs)
+    patience = min(timeout, _PATIENCE) if isinstance(timeout, (int, float)) else _PATIENCE
+    for at in sorted(addresses, key=lambda a: a != _answers_at.get(port)):
+        try:
+            connection = _create_connection((at, port), patience, *args, **kwargs)
+        except OSError:
+            continue
+        _answers_at[port] = at
+        return connection
+    raise ConnectionRefusedError(errno.ECONNREFUSED, f"nothing listens at {host}:{port}")
 
 
 def install() -> None:

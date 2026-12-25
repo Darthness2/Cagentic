@@ -1,0 +1,599 @@
+"""What a person does to a conversation in the page, in a real browser.
+
+Sending, stopping, queueing, editing, regenerating, attaching and commands are held together by
+state that lives only in the page: which chat is open, which reply is running, what is still in
+the message box. Python tests can't see it go wrong. Each test here is a journey that lost a
+message, sent one twice, or left a person without a way on.
+
+Skipped unless Playwright is installed, like test_browser_smoke.py.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic import sessions  # noqa: E402
+from cagentic.agent import Agent  # noqa: E402
+from cagentic.gateway import Gateway  # noqa: E402
+from cagentic.ollama_client import OllamaError  # noqa: E402
+
+PORT = 18981
+
+
+class EchoClient:
+    """Answers "re: <last line>". A last line with "slow" streams for a while, "quiet" says
+    nothing for a while first, and "fail" fails."""
+
+    def __init__(self) -> None:
+        self.requests: list[list[dict]] = []
+        self.down = False
+        self.wait = 0.0
+
+    def list_models(self):
+        return [{"name": "test-model"}]
+
+    def _answer(self, messages) -> str:
+        self.requests.append(list(messages))
+        users = [str(m["content"]) for m in messages if m["role"] == "user"]
+        asked = users[-1].strip().splitlines()[-1]
+        time.sleep(self.wait)
+        if self.down or "fail" in asked:
+            raise OllamaError("model runner has unexpectedly stopped")
+        return f"re: {asked}"
+
+    def chat(self, model=None, messages=(), **_k):
+        if "short title" in str(messages[-1]["content"]):
+            return {"role": "assistant", "content": "Echo"}
+        return {"role": "assistant", "content": self._answer(messages)}
+
+    def chat_stream(self, model=None, messages=(), **_k):
+        yield self._answer(messages)
+
+    def chat_stream_assembled(self, model=None, messages=(), **_k):
+        said = self._answer(messages)
+        if "quiet" in said:
+            time.sleep(1.5)
+        if "slow" in said:
+            for i in range(60):
+                yield ("delta", f"word{i} ")
+                time.sleep(0.05)
+        yield ("delta", said)
+        message = {"role": "assistant", "content": said}
+        yield (
+            "done",
+            {"message": message, "eval_count": 5, "prompt_eval_count": 5, "total_duration_ns": 1},
+        )
+
+
+@pytest.fixture()
+def app(tmp_path, monkeypatch):
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))
+    agent = Agent(EchoClient(), "test-model", workspace, stream=True)
+    gw = Gateway(agent, {"gateway": {"port": PORT}}, port=PORT)
+    gw.engine.learning = False
+    # Opening a chat switches to its model, which would replace the scripted client.
+    monkeypatch.setattr(gw, "_activate_model", lambda *_a, **_k: None)
+    assert gw.start()
+    try:
+        yield gw, Path(workspace)
+    finally:
+        gw.stop()
+
+
+@pytest.fixture()
+def page(app):
+    exe = os.environ.get("CAGENTIC_E2E_CHROMIUM") or None
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=exe)
+        pg = browser.new_page()
+        pg.set_default_timeout(8000)
+        errors: list[str] = []
+        pg.on("pageerror", lambda exc: errors.append(str(exc)))
+        pg.goto(f"http://127.0.0.1:{app[0].port}/")
+        pg.wait_for_selector("#input:enabled")
+        yield pg
+        browser.close()
+    assert errors == []
+
+
+def until(check, timeout: float = 10.0):
+    """Wait for `check()` to be true and return what it gave (the page's CSP blocks
+    wait_for_function)."""
+    end = time.time() + timeout
+    while True:
+        got = check()
+        if got or time.time() > end:
+            return got
+        time.sleep(0.05)
+
+
+def busy(pg) -> bool:
+    return pg.is_visible("#stopBtn")
+
+
+def say(pg, text: str, wait: bool = True) -> None:
+    pg.fill("#input", text)
+    pg.press("#input", "Enter")
+    if wait:
+        assert until(lambda: not busy(pg) and not pg.input_value("#input"))
+
+
+def rows(pg) -> list[str]:
+    """The conversation on the page: user messages and replies, in order."""
+    return pg.eval_on_selector_all(
+        ".msg-row",
+        "els => els.map(e => e.querySelector('.user-message-text, .msg-body, .edit-area').textContent.trim())",
+    )
+
+
+def saved(gw) -> list[str]:
+    """What was said. A reply that failed before its first word is saved too, as its reason."""
+    data = sessions.load(gw.session["id"]) or {}
+    return [m["content"] for m in data.get("messages") or [] if m["content"]]
+
+
+def act(pg, row: int, name: str) -> None:
+    pg.locator(".msg-row").nth(row).locator(f'[data-act="{name}"]').click(force=True)
+
+
+# -- editing and regenerating -------------------------------------------------
+
+
+def test_regenerate_in_a_long_chat_replaces_only_that_reply(page, app):
+    # After a new message the page keeps the last 240 rows. Regenerate sent the row's place among
+    # those, which in the saved chat was a message 41 turns earlier: all of them were deleted.
+    gw, _workspace = app
+    turns = []
+    for i in range(200):
+        turns += [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"}]
+    chat = {"id": "long", "title": "Long", "model": gw._model_spec, "messages": turns}
+    sessions.save(chat)
+    page.evaluate("loadChat('long')")
+    assert until(lambda: rows(page)[-1:] == ["a199"])
+    say(page, "q200")
+    assert len(rows(page)) < 400
+    act(page, len(rows(page)) - 3, "regen")
+    page.click("#confirmOk")
+    assert until(lambda: rows(page)[-1] == "re: q199" and not busy(page))
+    assert until(lambda: len(saved(gw)) == 400)
+    assert saved(gw)[-3:] == ["a198", "q199", "re: q199"]
+
+
+def test_editing_after_a_failed_turn_changes_the_message_that_was_picked(page, app):
+    gw, _workspace = app
+    say(page, "alpha fail")
+    say(page, "bravo")
+    say(page, "charlie")
+    act(page, 1, "edit")
+    page.fill(".edit-area", "bravo two")
+    page.press(".edit-area", "Enter")
+    page.click("#confirmOk")
+    assert until(lambda: rows(page) == ["alpha fail", "bravo two", "re: bravo two"])
+    assert until(lambda: saved(gw) == ["alpha fail", "bravo two", "re: bravo two"])
+
+
+def test_a_condensed_message_keeps_its_text_and_so_does_the_edit(page, app):
+    # The page still shows messages that were condensed out of the saved chat. Editing one
+    # ended in "invalid message index 6" and emptied the page down to what was left.
+    gw, _workspace = app
+    say(page, "one")
+    say(page, "two")
+    gw.engine.messages = [m for m in gw.engine.messages if m["content"] not in ("one", "re: one")]
+    act(page, 0, "edit")
+    page.fill(".edit-area", "one again")
+    page.press(".edit-area", "Enter")
+    page.click("#confirmOk")
+    assert until(
+        lambda: page.query_selector(".note-row.err:has-text('no longer in the saved chat')")
+    )
+    assert rows(page) == ["one", "re: one", "two", "re: two"]
+    assert page.input_value("#input") == "one again"
+
+
+# -- queueing, stopping and drafts ----------------------------------------------
+
+
+def start(pg, text: str) -> None:
+    say(pg, text, wait=False)
+    assert until(lambda: busy(pg))
+
+
+def attach(pg, name: str, data: bytes) -> None:
+    pg.set_input_files(
+        "#fileInput", files=[{"name": name, "mimeType": "text/plain", "buffer": data}]
+    )
+    assert until(lambda: name in attached(pg) and not pg.query_selector(".attach-chip.pending"))
+
+
+def attached(pg) -> str:
+    return " ".join(pg.locator(".attach-chip").all_inner_texts())
+
+
+def test_everything_written_during_a_reply_is_sent(page, app):
+    # A second message replaced the first one, and a file attached meanwhile was left behind.
+    gw, _workspace = app
+    start(page, "slow")
+    attach(page, "one.txt", b"what the file says")
+    say(page, "first thought", wait=False)
+    say(page, "second thought", wait=False)
+    # One reply for each, in the order they were written.
+    assert until(lambda: len(saved(gw)) == 6 and not busy(page))
+    _slow, reply, first, _re_first, second, _re_second = saved(gw)
+    assert "re: slow" in reply
+    assert first.startswith("first thought") and "what the file says" in first
+    assert second == "second thought"
+
+
+def test_a_waiting_message_never_goes_to_another_chat(page, app):
+    # Opening another chat ended the reply, and the message waiting for it was sent there.
+    gw, _workspace = app
+    say(page, "chat one")
+    one = page.evaluate("state.currentId")
+    page.evaluate("newChat()")
+    assert until(lambda: not rows(page))
+    say(page, "chat two")
+    two = page.evaluate("state.currentId")
+    start(page, "slow")
+    say(page, "for chat two", wait=False)
+    page.evaluate(f"loadChat('{one}')")
+    assert until(lambda: rows(page) == ["chat one", "re: chat one"] and not busy(page))
+    time.sleep(0.5)
+    assert rows(page) == ["chat one", "re: chat one"]
+    assert page.input_value("#input") == ""
+    page.evaluate(f"loadChat('{two}')")
+    assert until(lambda: page.input_value("#input") == "for chat two")
+
+
+def test_what_was_not_sent_is_still_there_after_a_reload(page):
+    say(page, "hello")
+    start(page, "slow")
+    attach(page, "one.txt", b"what the file says")
+    say(page, "waiting", wait=False)
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    assert until(lambda: page.input_value("#input") == "waiting")
+    assert "one.txt" in attached(page)
+
+
+def test_an_attached_file_stays_with_its_chat(page):
+    # It stayed in the box and went out with the next message of whichever chat was opened.
+    say(page, "chat one")
+    one = page.evaluate("state.currentId")
+    attach(page, "for-one.txt", b"1")
+    page.evaluate("newChat()")
+    assert until(lambda: not rows(page))
+    assert attached(page) == ""
+    page.evaluate(f"loadChat('{one}')")
+    assert until(lambda: "for-one.txt" in attached(page))
+
+
+def test_what_is_typed_during_the_first_reply_does_not_reach_the_next_new_chat(page):
+    start(page, "slow")
+    page.type("#input", "typed meanwhile")
+    assert until(lambda: not busy(page))
+    page.evaluate("newChat()")
+    assert until(lambda: not rows(page))
+    assert page.input_value("#input") == ""
+
+
+def test_a_message_right_after_stop_is_sent(page, app):
+    # A model that is still reading only notices Stop at its first word, and until then the next
+    # message was refused with "Cagentic is still working on the previous message."
+    gw, _workspace = app
+    say(page, "hello")
+    start(page, "quiet")
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+    say(page, "next")
+    assert rows(page)[-2:] == ["next", "re: next"]
+    assert until(lambda: saved(gw)[-2:] == ["next", "re: next"])
+
+
+def test_a_message_stopped_while_it_waited_stays_in_the_chat(page, app):
+    gw, _workspace = app
+    say(page, "hello")
+    start(page, "quiet")
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+    start(page, "slow after stop")
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+    assert until(lambda: saved(gw)[2:4] == ["quiet", "slow after stop"])
+
+
+def test_stop_never_sends_the_waiting_message(page):
+    # The page told the gateway first and let go of the reply after that. A reply that ended by
+    # itself in between sent the waiting message, and Stop then cut off its answer.
+    say(page, "hello")
+    start(page, "quiet")
+    say(page, "waiting", wait=False)
+    page.evaluate(
+        "() => { const f = window.fetch; window.fetch = (u, o) => String(u).includes('/api/abort')"
+        " ? new Promise(r => setTimeout(() => r(f(u, o)), 2500)) : f(u, o); }"
+    )
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+    time.sleep(0.5)
+    assert page.input_value("#input") == "waiting"
+    assert rows(page) == ["hello", "re: hello", "quiet"]
+
+
+# -- attachments, long messages and double clicks ----------------------------------
+
+
+def double_click(pg, selector: str) -> None:
+    """With the mouse itself: the second click lands on whatever is there by then."""
+    box = pg.locator(selector).last.bounding_box()
+    pg.mouse.dblclick(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+
+
+def test_a_refused_file_says_why_and_does_not_hold_up_the_message(page, app):
+    # Every refusal read "upload failed", and the chip stayed after the message was sent.
+    gw, _workspace = app
+    page.set_input_files(
+        "#fileInput",
+        files=[
+            {"name": "old.doc", "mimeType": "application/msword", "buffer": b"\xd0\xcf\x11\xe0\0"}
+        ],
+    )
+    assert until(lambda: "save it as .docx" in attached(page))
+    say(page, "hello")
+    assert attached(page) == ""
+    assert saved(gw)[:2] == ["hello", "re: hello"]
+
+
+def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
+    pixel = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    page.set_input_files(
+        "#fileInput",
+        files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": pixel}],
+    )
+    assert until(lambda: "tatil fotoğrafı.png" in attached(page) and "adding" not in attached(page))
+    say(page, "look")
+    shown = "img.user-picture[alt='tatil fotoğrafı.png']"
+    assert until(lambda: page.query_selector(shown))
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    assert until(lambda: page.query_selector(shown))
+
+
+def test_a_message_too_long_for_the_model_is_asked_about_first(page, app):
+    gw, _workspace = app
+    paste = "a paragraph of text. " * 20000
+    page.fill("#input", paste)
+    page.press("#input", "Enter")
+    assert until(lambda: page.is_visible("#confirmModal"))
+    page.click("#confirmCancel")
+    assert page.input_value("#input") == paste
+    assert not busy(page) and saved(gw) == []
+
+
+def test_a_double_click_on_the_pencil_opens_the_editor_and_sends_nothing(page, app):
+    # Send appeared under the pointer, and the second click pressed it.
+    gw, _workspace = app
+    say(page, "hello")
+    page.hover(".msg-row.user")
+    double_click(page, '[data-act="edit"]')
+    time.sleep(0.4)
+    page.keyboard.type(" again")
+    assert page.input_value(".edit-area") == "hello again"
+    assert len(gw.engine.client.requests) == 1
+
+
+def test_a_double_click_on_send_does_not_stop_the_reply(page):
+    page.fill("#input", "quiet")
+    double_click(page, "#send")
+    assert until(lambda: rows(page)[-1:] == ["re: quiet"])
+    assert not page.query_selector(".note-row:has-text('Stopped')")
+
+
+# -- the version that was replaced ------------------------------------------------
+
+
+def test_the_replaced_version_is_one_click_away(page, app):
+    # Regenerate threw the old reply away, and the new one is not always better.
+    gw, _workspace = app
+    say(page, "one")
+    act(page, 0, "edit")
+    page.fill(".edit-area", "one, better")
+    page.press(".edit-area", "Enter")
+    new, old = ["one, better", "re: one, better"], ["one", "re: one"]
+    assert until(lambda: rows(page) == new and not busy(page))
+    page.click('[data-act="swap"]')
+    assert until(lambda: rows(page) == old)
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    page.click('[data-act="swap"]')
+    assert until(lambda: rows(page) == new)
+    say(page, "two")
+    assert not page.query_selector('[data-act="swap"]')
+    assert until(lambda: saved(gw) == [*new, "two", "re: two"])
+
+
+def test_regenerate_without_a_new_reply_keeps_the_old_one(page, app):
+    # The reply was gone at once. Stop, or a model that fails, left the question alone there.
+    gw, _workspace = app
+    say(page, "one")
+    client = gw.engine.client
+    client.down = True
+    act(page, 1, "regen")
+    assert until(lambda: page.query_selector(".note-row.err:has-text('the old one is back')"))
+    assert rows(page) == ["one", "re: one"]
+    assert until(lambda: saved(gw) == ["one", "re: one"])
+    client.down, client.wait = False, 1.5
+    act(page, 1, "regen")
+    assert until(lambda: busy(page) and rows(page) == ["one"])
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page) and rows(page) == ["one", "re: one"])
+    # At once again, while the stopped one is still winding down.
+    client.wait, asked = 0.0, len(client.requests)
+    act(page, 1, "regen")
+    assert until(lambda: len(client.requests) > asked and not busy(page))
+    assert rows(page) == ["one", "re: one"]
+    assert until(lambda: saved(gw) == ["one", "re: one"])
+
+
+def test_an_edit_that_fails_can_be_sent_again(page, app):
+    gw, _workspace = app
+    say(page, "one")
+    gw.engine.client.down = True
+    act(page, 0, "edit")
+    page.fill(".edit-area", "one, better")
+    page.press(".edit-area", "Enter")
+    assert until(lambda: page.query_selector(".note-row.err") and not busy(page))
+    assert page.input_value(".edit-area") == "one, better"
+    gw.engine.client.down = False
+    page.press(".edit-area", "Enter")
+    assert until(lambda: rows(page) == ["one, better", "re: one, better"] and not busy(page))
+
+
+# -- commands, keys, copying and dictation ----------------------------------------
+
+
+def test_a_message_that_starts_with_a_path_is_a_message(page, app):
+    # Both were answered with "Unknown command", and the text was gone.
+    say(page, "/etc/hosts, what is it for?")
+    say(page, "/home is full")
+    assert rows(page)[1::2] == ["re: /etc/hosts, what is it for?", "re: /home is full"]
+
+
+def test_a_command_that_fails_can_be_corrected_and_one_that_works_shows_everywhere(page):
+    page.fill("#input", "/hlep")
+    page.press("#input", "Enter")
+    assert until(lambda: page.query_selector(".note-row.err:has-text('Unknown command')"))
+    assert page.input_value("#input") == "/hlep"
+    say(page, "/effort high")
+    assert until(lambda: page.evaluate("state.settings.effort") == "high")
+    page.fill("#input", "/help ")
+    page.press("#input", "Enter")
+    listed = page.locator(".note-text:has-text('Show every command')")
+    assert until(lambda: listed.count() == 1)
+    # One command a line. They ran together into one paragraph.
+    assert listed.bounding_box()["height"] > 200
+
+
+def test_clear_asks_before_it_empties_the_chat(page, app):
+    gw, _workspace = app
+    say(page, "keep me")
+    say(page, "/clear ", wait=False)
+    page.click("#confirmCancel")
+    assert rows(page) == ["keep me", "re: keep me"]
+    say(page, "/clear ", wait=False)
+    page.click("#confirmOk")
+    assert until(lambda: rows(page) == [] and saved(gw) == [])
+
+
+def test_keys_that_belong_to_an_input_method_do_nothing_else(page):
+    # Enter picks the word it offers and Esc drops it. They sent the message, or stopped the reply.
+    def composing(key: str, where: str) -> None:
+        page.evaluate(
+            "([key, where]) => document.querySelector(where).dispatchEvent(new KeyboardEvent("
+            "'keydown', {key, isComposing: true, bubbles: true, cancelable: true}))",
+            [key, where],
+        )
+
+    say(page, "one")
+    act(page, 0, "edit")
+    composing("Enter", ".edit-area")
+    composing("Escape", ".edit-area")
+    assert page.is_visible(".edit-area") and rows(page)[1] == "re: one"
+    start(page, "slow")
+    composing("Escape", "#input")
+    assert busy(page)
+    # The editor is what is on top, so Esc closes that and not the reply too.
+    page.press(".edit-area", "Escape")
+    assert not page.query_selector(".edit-area") and busy(page)
+
+
+def test_copy_works_without_permission_and_takes_only_the_words(page):
+    attach(page, "list.txt", b"a file")
+    say(page, "what is in it?")
+    page.evaluate(
+        "() => { window.copied = []; navigator.clipboard.writeText = () => Promise.reject(new Error());"
+        " document.addEventListener('copy', () => copied.push(document.activeElement.value)); }"
+    )
+    act(page, 0, "copy")
+    assert until(lambda: page.evaluate("copied") == ["what is in it?"])
+
+
+def test_dictation_follows_the_browser_language_and_ends_with_the_message(app):
+    # It listened for English whatever was spoken, and words recognised after Send came back
+    # into the empty box.
+    exe = os.environ.get("CAGENTIC_E2E_CHROMIUM") or None
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=exe)
+        page = browser.new_page(locale="tr-TR")
+        page.add_init_script(
+            "window.webkitSpeechRecognition = window.SpeechRecognition = class {"
+            " constructor() { window.heard = this; }"
+            " start() { this.on = true; this.onstart(); }"
+            " abort() { this.on = false; this.onerror({error: 'aborted'}); this.onend(); }"
+            " say(text) { if (!this.on) return; const r = [{transcript: text}]; r.isFinal = true;"
+            " this.onresult({results: [r]}); } };"
+        )
+        page.goto(f"http://127.0.0.1:{app[0].port}/")
+        page.wait_for_selector("#input:enabled")
+        page.click("#micBtn")
+        page.evaluate("heard.say('merhaba')")
+        assert page.input_value("#input") == "merhaba"
+        assert page.evaluate("heard.lang") == "tr-TR"
+        page.press("#input", "Enter")
+        page.evaluate("heard.say('merhaba dünya')")
+        assert until(lambda: rows(page) == ["merhaba", "re: merhaba"])
+        assert page.input_value("#input") == ""
+        browser.close()
+
+
+# -- when something is slow or gone -------------------------------------------------
+
+
+def test_a_file_that_is_still_being_added_goes_with_its_chat(page):
+    # Left before the file was in, the chat had lost it on the way back. A second file did not
+    # even show until the first one was in.
+    say(page, "chat one")
+    one = page.evaluate("state.currentId")
+    page.evaluate(
+        "() => { const f = window.fetch; window.fetch = (u, o) => String(u).includes('/api/upload')"
+        " ? new Promise(r => setTimeout(() => r(f(u, o)), 700)) : f(u, o); }"
+    )
+    names = ["removed.txt", "late.txt"]
+    page.set_input_files(
+        "#fileInput", files=[{"name": n, "mimeType": "text/plain", "buffer": b"x"} for n in names]
+    )
+    assert until(lambda: all(n in attached(page) for n in names), 0.5)
+    page.locator(".attach-chip .ac-x").first.click()
+    page.evaluate("newChat()")
+    assert until(lambda: not rows(page))
+    time.sleep(1.8)
+    assert attached(page) == ""
+    page.evaluate(f"loadChat('{one}')")
+    assert until(lambda: "late.txt" in attached(page))
+    assert "removed.txt" not in attached(page)
+
+
+def test_after_a_restart_the_page_says_to_reload(page, app):
+    # Every action failed with "(403)": the token is a new one each time the app starts.
+    gw, _workspace = app
+    say(page, "hello")
+    gw.token = "made anew"
+    page.fill("#input", "still there?")
+    page.press("#input", "Enter")
+    page.click(".note-row.err button:has-text('Reload')")
+    page.wait_for_selector("#input:enabled")
+    # Kept with the chat it was written in.
+    page.evaluate(f"loadChat('{gw.session['id']}')")
+    assert until(lambda: "still there?" in page.evaluate("localStorage.getItem('cagentic_drafts')"))

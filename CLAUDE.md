@@ -151,8 +151,12 @@ Mutate via `state.update(**changes)`, never by assigning fields — subscribers
 (autosave, tool-support detection) fire on update only. The REPL agent and the
 gateway share one `AppState`.
 
-Every tool call passes `permissions.can_use_tool()`: per-tool cache → plan mode →
-`READ_ONLY` → yolo → a `Resolver` callback. Resolvers are the UI seam —
+Every tool call passes `permissions.can_use_tool()`: deny rules and "never" → plan
+mode → what was allowed at a prompt → `READ_ONLY` → configured allow rules → yolo →
+a `Resolver` callback. A command rule covers that command only: anything chained,
+piped, substituted or redirected onto it asks again, and `asks_every_time()` names
+what no "always" may cover (permission files, `.git`, the config folder, a plan).
+Resolvers are the UI seam —
 `terminal_resolver` prompts on stdin, `Gateway._resolve` blocks on a condition
 variable until the browser answers, `auto_deny_resolver` is the headless default
 (and what sub-agents get). `READ_ONLY` doubles as `CONCURRENT_SAFE`: the executor
@@ -175,6 +179,11 @@ launches the command in an AppContainer through ctypes, so callers go through
 installed per-user can't run inside it. Where no backend exists it degrades
 to unconfined — and that degradation must stay **visible to the user**, because
 a sandbox that silently isn't there is worse than none.
+
+`processes.py` is the one place that starts a command and ends it: empty input,
+output kept up to 1 MB, and the whole process tree gone on a time-out, on Stop and
+when the app closes. Don't call `subprocess.run(..., timeout=)` on a command the
+model wrote; it leaves the children running and loses what was printed.
 
 `hooks.py` adds config-declared command handlers per lifecycle event
 (`config.json` → `"hooks"`). Exit code 2 on a gating event (`PreToolUse`,
