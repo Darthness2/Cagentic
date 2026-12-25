@@ -598,6 +598,11 @@ def _summarize_args(name: str, args: dict) -> str:
     if name == "browser_download":
         url = str(args.get("url", ""))
         return url if len(url) < 80 else url[:77] + "…"
+    if name in ("calendar_event_add", "goal_create", "routine_create"):
+        # "Added an event" said nothing about which one, or when.
+        title = str(args.get("title") or args.get("name") or "")
+        at = args.get("start") or args.get("target") or args.get("schedule_time")
+        return title[:60] + (f"  @ {at}" if at else "")
     return ""
 
 

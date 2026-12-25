@@ -1318,32 +1318,27 @@ def repl(
                 reminder_action = arg1.lower()
                 if reminder_action == "add":
                     if not arg2:
-                        ui.warn(
-                            "usage: /remind add <text>  (or include time: 'call mom @ tomorrow')"
-                        )
+                        ui.warn("usage: /remind add <text>  (like: call mom tomorrow at 9)")
                         continue
-                    # Crude '@ when' splitter
-                    text, when = arg2, None
-                    if " @ " in arg2:
-                        text, when = arg2.rsplit(" @ ", 1)
+                    # "@" still works, for a time that isn't at the end of the sentence.
+                    text, _, said = arg2.rpartition(" @ ") if " @ " in arg2 else (arg2, "", "")
                     if not text.strip():
                         ui.warn("reminder text cannot be empty")
                         continue
-                    due = _reminders.parse_when(when) if when else None
-                    if when and due is None:
-                        ui.warn(
-                            f"couldn't understand due time {when!r}; "
-                            "nothing was saved — try 'tomorrow', 'in 2h', or YYYY-MM-DD"
-                        )
+                    try:
+                        added_reminder = _reminders.add_said(text.strip(), said.strip())
+                    except ValueError as e:
+                        ui.warn(f"{e}. Nothing was saved.")
                         continue
-                    added_reminder = _reminders.add(text.strip(), due_at=due)
                     ui.info(f"added: {added_reminder.short().strip()}")
+                    if not added_reminder.due_at:
+                        ui.meta("no time given, so it will not ring")
                     continue
                 if reminder_action == "done":
                     if not arg2:
                         ui.warn("usage: /remind done <id>")
                         continue
-                    updated_reminder = _reminders.update(arg2, status="done")
+                    updated_reminder = _reminders.done(arg2)
                     if updated_reminder:
                         ui.info(f"marked done: {updated_reminder.short().strip()}")
                     else:
