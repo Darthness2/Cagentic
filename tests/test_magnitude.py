@@ -74,6 +74,8 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(magnitude, "_home", lambda: tmp_path / "home")
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(magnitude, "engine", magnitude.Engine())
+    monkeypatch.setattr(magnitude_client, "_contexts", {})
+    monkeypatch.setattr(magnitude_client, "_always_think", set())
 
 
 # -- the chat protocol ------------------------------------------------------
@@ -91,19 +93,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        data = [{"id": MODEL, "context_length": 131072}]
-        self._send(200, json.dumps({"object": "list", "data": data}).encode())
+        body = {"object": "list", "data": self.server.models}
+        self._send(200, json.dumps(body).encode())
 
     def do_POST(self):
         size = int(self.headers["Content-Length"])
-        self.server.bodies.append(json.loads(self.rfile.read(size)))
-        self._send(*self.server.reply)
+        body = json.loads(self.rfile.read(size))
+        self.server.bodies.append(body)
+        reply = self.server.reply
+        self._send(*(reply(body) if callable(reply) else reply))
 
 
 @pytest.fixture()
 def server():
     httpd = HTTPServer(("127.0.0.1", 0), _Handler)
     httpd.bodies = []
+    httpd.models = [{"id": MODEL, "context_length": 131072}]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield httpd
     httpd.shutdown()
@@ -192,6 +197,43 @@ def test_dials_are_sent_under_magnitudes_names(server):
     assert body["repetition_penalty"] == 1.2
     assert body["max_tokens"] == 50 and body["enable_thinking"] is False
     assert "num_ctx" not in body and "repeat_penalty" not in body
+
+
+def _always_thinks(body):
+    """LFM2.5: what 0.3.51 says to a request that wants its thoughts left out."""
+    if body.get("enable_thinking") is False:
+        why = "reasoning cannot be disabled for this model; supported values: high"
+        return 400, json.dumps({"error": {"message": why, "code": "invalid_request"}}).encode()
+    if body.get("stream"):
+        return _stream(_delta(reasoning_content="Hm."), _delta(content="Yellow", finish="stop"))
+    message = {"message": {"content": "Colour of lemons", "reasoning_content": "Hm."}}
+    return 200, json.dumps({"choices": [message]}).encode()
+
+
+def test_a_model_that_always_thinks_answers_with_thinking_switched_off(server):
+    # Every message ended in "reasoning cannot be disabled for this model; supported values: high",
+    # and no chat with such a model ever got a name.
+    server.reply = _always_thinks
+    client = _client(server, think=False)
+    for _ in range(2):
+        done = list(client.chat_stream_assembled(MODEL, ASK))[-1][1]
+        assert done["message"]["content"] == "Yellow"
+    assert len(server.bodies) == 3  # it isn't asked for the impossible twice
+    assert client.short_answer(MODEL, "Name this chat") == "Colour of lemons"
+    assert len(server.bodies) == 4
+    # Its thoughts come first, and 32 tokens were over before the name began.
+    assert server.bodies[-1]["max_tokens"] > 300
+    client.short_answer("hf:a/b/other.gguf", "Name this chat")
+    assert server.bodies[4]["enable_thinking"] is False and server.bodies[4]["max_tokens"] == 32
+
+
+def test_whether_a_model_always_thinks_is_known_from_its_listing(server):
+    server.models = [{"id": MODEL, "context_length": 131072, "reasoning": {"mandatory": True}}]
+    server.reply = _always_thinks
+    client = _client(server, think=False)
+    client.models()
+    client.chat(MODEL, ASK)
+    assert len(server.bodies) == 1 and "enable_thinking" not in server.bodies[0]
 
 
 def test_the_context_window_is_the_one_magnitude_serves(server):

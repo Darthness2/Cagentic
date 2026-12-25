@@ -38,6 +38,13 @@ NOT_RUNNING = (
 # What Magnitude said it serves each model with. `providers.context_window_for` has no client to
 # ask and is called on every step of a turn, so the last answer is remembered here.
 _contexts: dict[str, int] = {}
+# The models that think before every answer. One of them refuses a request that wants its thoughts
+# left out, instead of answering it with them: with thinking off in Settings that was every message,
+# and always the one for the chat's name (LFM2.5, Dec 2026).
+_always_think: set[str] = set()
+_CANT_STOP_THINKING = re.compile(r"reasoning cannot be disabled", re.IGNORECASE)
+# How many tokens such a model may think before a short answer, whose own limit is for a few words.
+_THOUGHTS = 512
 
 # Cagentic's dial names (Ollama's) and Magnitude's. The rest of the dials have no equivalent.
 _OPTIONS = {
@@ -120,7 +127,15 @@ class MagnitudeClient(OpenAIClient):
         for m in rows:
             if isinstance(m.get("context_length"), int) and m["context_length"] > 0:
                 _contexts[m["id"]] = m["context_length"]
+            if isinstance(m.get("reasoning"), dict) and m["reasoning"].get("mandatory") is True:
+                _always_think.add(m["id"])
         return rows
+
+    def _learn(self, model: str) -> None:
+        """Have what Magnitude says about *model*, before the first request to it."""
+        if model not in _contexts:
+            with contextlib.suppress(OllamaError):
+                self.models()
 
     def list_models(self) -> list[str]:
         return sorted(PREFIX + m["id"] for m in self.models())
@@ -139,7 +154,7 @@ class MagnitudeClient(OpenAIClient):
         limit = (options or {}).get("num_predict", self.num_predict)
         if isinstance(limit, int) and limit > 0:
             body["max_tokens"] = limit
-        if self.think is not None:
+        if self.think is not None and (self.think or model not in _always_think):
             body["enable_thinking"] = self.think
         return body
 
@@ -158,24 +173,29 @@ class MagnitudeClient(OpenAIClient):
             except requests.RequestException as exc:
                 raise OpenAIError(f"Magnitude didn't answer: {exc}") from exc
             if r.ok:
-                if body["model"] not in _contexts:
-                    # The engine may have started just now, so nothing has listed it yet.
-                    with contextlib.suppress(OllamaError):
-                        self.models()
+                self._learn(body["model"])  # it may have started just now, and said nothing yet
                 return r
             with r:
-                raise OpenAIError(_reason(r))
+                why = _reason(r)
+            if body.get("enable_thinking") is False and _CANT_STOP_THINKING.search(why):
+                _always_think.add(body["model"])
+                body = {k: v for k, v in body.items() if k != "enable_thinking"}
+                return self._post(body, stream=stream)
+            raise OpenAIError(why)
         raise OllamaUnreachableError(NOT_RUNNING)
 
     def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
         """A few words for the app itself, such as a chat's name. Like `OllamaClient`'s."""
+        self._learn(model)
+        thinks = model in _always_think
         body = self._body(
             model,
             [{"role": "user", "content": prompt}],
             None,
-            {"temperature": 0.2, "num_predict": limit},
+            {"temperature": 0.2, "num_predict": limit + _THOUGHTS * thinks},
         )
-        body["enable_thinking"] = False  # or it reasons about a name first, limit and all
+        if not thinks:
+            body["enable_thinking"] = False  # or it reasons about a name first, limit and all
         try:
             message = self._post(body, stream=False).json()["choices"][0]["message"]
         except (ValueError, KeyError, IndexError, TypeError):
