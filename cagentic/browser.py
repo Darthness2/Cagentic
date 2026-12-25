@@ -281,6 +281,7 @@ class BrowserBridge:
         self._seen: dict[str, float] = {}
         self._browser = ""  # the one that commands go to
         self._called_away = float("-inf")  # when another Cagentic asked for Chrome (monotonic)
+        self._page_port = 0  # where the page is, when this is the app
         # The tab the assistant used last, and the reply it did that for.
         self.last_tab: tuple[object, int | None] = (None, None)
         # Token rejections are throttled — see note_auth_failure().
@@ -408,27 +409,43 @@ class BrowserBridge:
 
     # -- one Chrome, and more than one Cagentic ------------------------------
 
-    def _chrome_goes_to(self) -> int | None:
-        """The port the extension is told to go to, or None when it isn't in place."""
+    def _told(self) -> dict:
+        """What the extension reads before every poll, or {} when it isn't in place."""
         try:
-            return int(json.loads((extension_folder() / _CONNECTION).read_text("utf-8"))["port"])
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
+            said = json.loads((extension_folder() / _CONNECTION).read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return said if isinstance(said, dict) else {}
 
-    def _send_chrome_to(self, port: int) -> bool:
+    def _tell(self, **news: int) -> bool:
+        file, before = extension_folder() / _CONNECTION, self._told()
         # The usual port as well: that is where the extension looks when nobody answers on the
         # other one, as after a terminal that was closed.
-        told = json.dumps({"port": port, "usual": self._usual, "token": self.token})
-        file = extension_folder() / _CONNECTION
+        told = {**before, **news, "usual": self._usual, "token": self.token}
         try:
-            if not file.is_file() or file.read_text("utf-8") != told:
+            if told != before:
                 # In one step: the extension reads it every few seconds, and half a file made it
                 # take a break of three seconds, as if there were no Cagentic.
-                _replace_file(file, told)
-        except (OSError, ValueError):
+                _replace_file(file, json.dumps(told))
+        except OSError:
             _log.warning("could not write %s", file, exc_info=True)
             return False
         return True
+
+    def page_is_at(self, port: int) -> None:
+        """The app's page, which the side panel shows, is on this port. It took the usual one for
+        granted, and stayed empty when another program had that, or another was set."""
+        self._page_port = port
+        if self._told():
+            self._tell(page=port)
+
+    def _chrome_goes_to(self) -> int | None:
+        """The port the extension is told to go to, or None when it isn't in place."""
+        port = self._told().get("port")
+        return port if isinstance(port, int) else None
+
+    def _send_chrome_to(self, port: int) -> bool:
+        return self._tell(port=port, **({"page": self._page_port} if self._page_port else {}))
 
     def _other(self) -> dict:
         """What the other Cagentic says that Chrome is told to go to, or {} when none runs."""
@@ -505,12 +522,11 @@ class BrowserBridge:
             suppressed = self._auth_warn_suppressed
             self._auth_warn_suppressed = 0
             self._auth_warn_at = now + _AUTH_WARN_INTERVAL
-        # Never log the token value — only where the real one lives.
+        # Never the key itself.
         _log.warning(
-            "rejected bridge request with missing/invalid token%s — re-pair the "
-            "Chrome extension with the token in %s",
+            "the Cagentic extension in Chrome has an old key, so it can't connect%s. "
+            "/browser, or Settings > Tools > Browser in the app, says what to do",
             f" ({suppressed} more suppressed)" if suppressed else "",
-            _token_path(),
         )
 
     def verify_token(self, presented: str | None) -> bool:

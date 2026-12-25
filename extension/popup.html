@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="color-scheme" content="dark light" />
-<title>Cagentic browser bridge</title>
+<title>Cagentic</title>
 <link rel="stylesheet" href="theme.css" />
 <style>
   html { background: var(--cag-bg); }
@@ -67,15 +67,13 @@
   }
   .dot.on { background: var(--cag-ok); }
   .dot.off { background: var(--cag-error); }
+  .dot.wait { background: var(--cag-warn); }
   .status-text { font-weight: 600; }
-  .status-sub {
-    margin-left: auto;
-    color: var(--cag-text-3);
-    font-variant-numeric: tabular-nums;
-  }
+  .status-help { margin: 2px 0 0; color: var(--cag-text-2); }
+  .use-here { width: calc(100% - 32px); margin: 8px 16px 0; }
 
   .details { padding: 12px 16px 8px; }
-  .details.hidden { display: none; }
+  .hidden { display: none !important; }
   .kv {
     display: flex;
     min-height: 40px;
@@ -247,9 +245,12 @@
 
   <div class="status-card" role="status" aria-live="polite">
     <span class="dot" id="dot" aria-hidden="true"></span>
-    <span class="status-text" id="statusText">Connecting…</span>
-    <span class="status-sub" id="statusSub"></span>
+    <div>
+      <span class="status-text" id="statusText">Connecting…</span>
+      <p class="status-help hidden" id="statusHelp"></p>
+    </div>
   </div>
+  <button id="useHere" class="site-btn use-here hidden">Use this browser</button>
 
   <div class="details hidden" id="details">
     <div class="kv">
@@ -260,30 +261,31 @@
       <span class="k">Activity</span>
       <span class="v"><span class="activity" id="vActivity">&mdash;</span></span>
     </div>
-    <div class="section-label">Site permissions</div>
+    <div class="section-label">Which sites it can use</div>
     <div class="sites" id="sites"></div>
-    <div class="site-actions">
-      <button id="allowSite" class="site-btn">Allow this site</button>
+    <div class="site-actions" id="siteActions">
+      <button id="allowSite" class="site-btn">Only allow this site</button>
       <button id="denySite" class="site-btn danger">Block this site</button>
     </div>
-    <div class="section-label">Recent browser actions</div>
+    <div class="section-label">What it did last</div>
     <div class="recent" id="recent"></div>
+    <div class="ver" id="ver"></div>
   </div>
 
-  <footer>
-    <label for="token">Bridge token</label>
+  <footer id="pairing" class="hidden">
+    <label for="token">Key</label>
     <div class="field-row">
-      <input id="token" type="password" placeholder="Paste token from Cagentic"
+      <input id="token" type="password" placeholder="Paste the key from Cagentic"
              autocomplete="off" spellcheck="false" />
     </div>
-    <label for="port">Bridge port</label>
+    <label for="port">Port</label>
     <div class="field-row">
       <input id="port" type="number" value="8765" inputmode="numeric" />
       <button id="save" class="save-btn">Save</button>
     </div>
-    <div class="ver" id="ver"></div>
   </footer>
 
+  <script src="connection.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

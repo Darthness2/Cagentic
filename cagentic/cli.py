@@ -3081,6 +3081,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
                 args.result["error"] = gw.error
             return 1
         gateway_holder["server"] = gw
+        if agent.state.browser is not None:
+            agent.state.browser.page_is_at(gw.port)
         if gw.start_notice:
             ui.warn(gw.start_notice)
         args.on_gateway(gw)

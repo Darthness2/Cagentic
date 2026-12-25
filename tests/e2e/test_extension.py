@@ -253,6 +253,47 @@ def test_the_users_own_tabs_stay_where_they_are(use, chrome):
     assert groups == [-1]
 
 
+@pytest.fixture
+def popup(chrome):
+    """The popup, over a page of www.bank.test."""
+    page = chrome.new_page()
+    page.add_init_script(
+        "chrome.tabs.query = async () => [{ url: 'https://www.bank.test/accounts' }]"
+    )
+    page.goto(chrome.service_workers[0].url.replace("background.js", "popup.html"))
+    yield page
+    page.close()
+
+
+def test_the_popup_says_that_it_is_connected(chrome, popup):
+    """It asked for a key to be pasted, while the extension had found it by itself."""
+    sync_api.expect(popup.locator("#statusText")).to_have_text("Connected")
+    assert not popup.locator("#pairing").is_visible()
+    chrome.bridge.use("another browser")
+    chrome.bridge._polls["another browser"] = 1
+    try:
+        popup.click("#useHere")
+        sync_api.expect(popup.locator("#statusText")).to_have_text("Connected")
+        assert chrome.bridge.send("tabs")["ok"], "and commands come here again"
+    finally:
+        chrome.bridge._polls["another browser"] = 0
+
+
+def test_a_site_blocked_in_the_popup_stays_closed(use, chrome, popup):
+    """www.bank.test alone was blocked, and login.bank.test wasn't."""
+    popup.click("text=Block this site")
+    sync_api.expect(popup.locator("#sites")).to_contain_text("bank.test")
+    try:
+        assert "is blocked" in use("browser_open", url="https://login.bank.test/")
+        popup.click("text=Unblock this site")
+        sync_api.expect(popup.locator("#sites")).to_have_text("Cagentic can use every site.")
+        popup.click("text=Only allow this site")
+        sync_api.expect(popup.locator("#sites")).to_contain_text("sites with a tick")
+        assert "blocked" in use("browser_open", url="/")
+    finally:
+        chrome.bridge.set_site_rules({})
+
+
 def test_a_terminal_borrows_the_browser_from_the_app(use, chrome):
     terminal = BrowserBridge(port=chrome.bridge.port)
     assert terminal.start(), terminal.error
