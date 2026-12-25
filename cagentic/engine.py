@@ -656,13 +656,33 @@ def chosen_groups(state: AppState) -> set[str]:
     return resolve_groups(state.tool_groups) if state.tool_groups else set(DEFAULT_GROUPS)
 
 
+def _memories(workspace: Path) -> dict[str, str]:
+    """Every memory that applies here, shown in the prompt or not, by its id."""
+    from . import memory as _memory
+    from .config import config_dir
+
+    try:
+        # Looking must not create the database (see memory.prompt_section).
+        if not (config_dir() / "state.sqlite3").exists():
+            return {}
+        return {m.id: m.text for m in _memory.list_memories(workspace)}
+    except Exception:
+        return {}
+
+
 def fetch_system_prompt_parts(
-    state: AppState, *, model: str = "", groups: set[str] | None = None, window: int = 0
+    state: AppState,
+    *,
+    model: str = "",
+    groups: set[str] | None = None,
+    window: int = 0,
+    settle: Callable[[str, dict[str, str], str], str] = lambda _what, _items, text: text,
 ) -> str:
     """Assemble the personal-assistant system prompt.
 
     `groups` are the tool groups the model is given, when its *window* is too small for all
-    of the chosen ones.
+    of the chosen ones. `settle` decides whether a section that grows in the background is
+    written anew; see `QueryEngine._as_the_chat_began`.
     """
     from .providers import parse_model
 
@@ -681,7 +701,11 @@ def fetch_system_prompt_parts(
     abilities = ", ".join(can[:-1]) + (", and " if can[1:] else "") + can[-1]
     tool_sections = _tool_sections(groups, user_name)
     coding_workflow = _coding_section(groups)
-    skills = _skills_section(workspace).replace("{user}", user_name) if "system" in groups else ""
+    skills = ""
+    if "system" in groups:
+        skills = _skills_section(workspace).replace("{user}", user_name)
+        listed = {line: line for line in skills.splitlines() if line.startswith("- ")}
+        skills = settle(f"skills {workspace}", listed, skills)
 
     base = f"""You are Cagentic — {user_name}'s personal assistant, an app on their own computer.{privacy}
 
@@ -763,7 +787,8 @@ After the call, STOP. The harness emits tool outputs; you must NOT.
     if "memory" in groups:
         from . import memory as _memory
 
-        base += _memory.prompt_section(workspace, user_name)
+        section = _memory.prompt_section(workspace, user_name)
+        base += settle(f"memory {workspace}", _memories(workspace), section)
 
     return base
 
@@ -1297,6 +1322,8 @@ class QueryEngine:
         self._own_window: dict[str, tuple[int, float]] = {}
         self._refused_window: dict[str, tuple[int, int]] = {}
         self._token_scale: dict[str, float] = {}
+        # Sections of the prompt as this chat first had them; see `_as_the_chat_began`.
+        self._sections: dict[str, tuple[dict[str, str], str]] = {}
         self.messages: list[dict] = [{"role": "system", "content": self._system_content()}]
         self._recent_calls: list[tuple[str, str]] = []
         self._recent_results: list[tuple[str, str]] = []
@@ -1565,6 +1592,11 @@ class QueryEngine:
                 self.learner.mark = i + 1
                 break
         after = summarised_turn(self.messages)
+        if report.summary_added:
+            # Nearly everything is read anew now anyway, and a memory saved from what was just
+            # summed up is no longer in front of the model.
+            self._sections.clear()
+            self.refresh_system_prompt()
         if after != before:
             yield Message(
                 "compact", {"turn": after, "before": report.before, "after": report.after}
@@ -1623,6 +1655,20 @@ class QueryEngine:
         )
         return True
 
+    def _as_the_chat_began(self, what: str, items: dict[str, str], text: str) -> str:
+        """A prompt section as this chat first had it, if *items* have only been added since.
+
+        About every fourth message a memory or a skill is saved in the background, out of this
+        very chat. The prompt changed each time, so a local model read everything again before
+        it answered: instructions, tool definitions and the whole chat. What was removed or
+        corrected is taken over at once, and a new chat starts with all of it.
+        """
+        known, before = self._sections.get(what, ({}, ""))
+        if before and all(items.get(key) == value for key, value in known.items()):
+            return before
+        self._sections[what] = (items, text)
+        return text
+
     def _prompt_facts(self) -> tuple:
         """What the prompt says that can change while a chat stays open."""
         return _today(), self._spec, self.tool_groups()
@@ -1634,6 +1680,7 @@ class QueryEngine:
             model=self._spec,
             groups=self.tool_groups(),
             window=self.context_window(ask=False),
+            settle=self._as_the_chat_began,
         )
         # Rebuilt from the list, not carried in the string. A skill used to be
         # concatenated onto messages[0] by the tool, and refresh_system_prompt
@@ -1684,6 +1731,7 @@ class QueryEngine:
 
     def reset(self) -> None:
         self.maybe_learn(ending=True)
+        self._sections.clear()
         self.messages = [{"role": "system", "content": self._system_content()}]
         self._warned_window = 0
         self.learner.restart(self.messages)
@@ -1694,6 +1742,7 @@ class QueryEngine:
             record_transcript(self.session_id or "", role, content, **extra)
 
     def load_messages(self, messages: list[dict]) -> None:
+        self._sections.clear()
         first_content = str(messages[0].get("content") or "") if messages else ""
         if (
             not messages
@@ -1826,6 +1875,7 @@ class QueryEngine:
         # stays open for weeks) changes what the prompt has to say.
         self.context_window()
         if self._prompt_facts() != self._prompt_made_for:
+            self._sections.clear()
             self.refresh_system_prompt()
         yield from self._warn_if_hopeless()
         self._refusals = 0
