@@ -13,20 +13,27 @@ TOOL_SCHEMAS list that `cagentic.tools` merges into its registry.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
+import uuid
 from typing import Any
 
 from .tools import (
     _EDIT_NOT_FOUND,
     PathEscapeError,
     ToolContext,
+    ToolError,
+    _blocked,
     _contain,
+    _find_file,
     _loose_note,
+    _note_file_version,
     _plan_edit,
     _read_text_robust,
     _record_edit,
     _resolve,
     _resolve_contained,
+    _restore_eol,
     _stale_file_error,
     _truncate,
     _write_text_raw,
@@ -273,19 +280,10 @@ def t_check_syntax(args: dict, ctx: ToolContext) -> str:
     any_fail = False
     for raw in paths:
         try:
-            p = _resolve_contained(raw, ctx.root)
-        except Exception as e:
-            lines.append(f"FAIL  {raw}  resolve error: {e}")
-            any_fail = True
-            continue
-        if not p.exists():
-            lines.append(f"FAIL  {raw}  no such file")
-            any_fail = True
-            continue
-        try:
-            src = p.read_text(encoding="utf-8")
-        except Exception as e:
-            lines.append(f"FAIL  {raw}  read error: {e}")
+            p = _find_file(raw, ctx.root)
+            src = _read_text_robust(p)
+        except (PathEscapeError, ToolError, OSError, ValueError) as e:
+            lines.append(f"FAIL  {raw}  {e}")
             any_fail = True
             continue
         lang = language or _SYNTAX_EXT_LANG.get(p.suffix.lower())
@@ -377,42 +375,44 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
     path = args["path"]
     op = str(args.get("op", "replace")).strip().lower()  # replace | insert | delete | get
     cell_index = args.get("cell_index")
-    new_source = args.get("source", "")
+    new_source = args.get("source")
     requested_cell_type = args.get("cell_type")
     cell_type = (
         ("code" if op == "insert" else None) if requested_cell_type is None else requested_cell_type
     )
     if op not in {"get", "replace", "insert", "delete"}:
-        return f"ERROR: unknown op '{op}'"
+        return f"ERROR: unknown op '{op}': use get, replace, insert or delete"
     if cell_type is not None and cell_type not in {"code", "markdown", "raw"}:
         return f"ERROR: invalid cell_type '{cell_type}'"
-    if not isinstance(new_source, (str, list)) or (
-        isinstance(new_source, list) and any(not isinstance(line, str) for line in new_source)
+    if op in ("replace", "insert") and new_source is None:
+        # Replacing is the default, and left out this counted as "": it emptied the cell.
+        return f"ERROR: missing argument 'source': the text of the cell to {op}"
+    if new_source is not None and (
+        not isinstance(new_source, (str, list))
+        or (isinstance(new_source, list) and any(not isinstance(line, str) for line in new_source))
     ):
         return "ERROR: source must be a string or list of strings"
+    # A list of lines, each with its ending: how Jupyter writes it, so a small change stays one.
+    source = new_source if isinstance(new_source, list) else (new_source or "").splitlines(True)
     try:
         p = _resolve_contained(path, ctx.root)
-    except PathEscapeError as exc:
+        existed = p.exists()
+        if existed or op != "insert" or cell_index not in (None, 0, "0"):
+            p = _find_file(path, ctx.root)
+    except (PathEscapeError, ToolError) as exc:
         return f"ERROR: {exc}"
-    existed = p.exists()
     raw = ""
-    if not p.exists():
-        if op == "insert" and cell_index in (None, 0, "0"):
-            p.parent.mkdir(parents=True, exist_ok=True)
-            nb: dict[str, Any] = {
-                "cells": [],
-                "metadata": {},
-                "nbformat": 4,
-                "nbformat_minor": 5,
-            }
-        else:
-            return f"ERROR: file not found: {path}"
+    if not existed:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        nb: dict[str, Any] = {"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
     else:
         try:
             raw = _read_text_robust(p)
             parsed = _json.loads(raw)
         except _json.JSONDecodeError as exc:
             return f"ERROR: invalid notebook JSON: {exc}"
+        except (OSError, ValueError) as exc:
+            return f"ERROR: could not read {path}: {exc}"
         if not isinstance(parsed, dict):
             return "ERROR: notebook root must be a JSON object"
         nb = parsed
@@ -431,7 +431,13 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         except (TypeError, ValueError):
             return None, f"cell_index must be an integer, got {cell_index!r}"
 
+    def missing(i: int) -> str:
+        there = f"{len(cells)} cells, 0 to {len(cells) - 1}" if cells else "no cells"
+        return f"ERROR: cell_index {i} out of range: the notebook has {there}"
+
     if op == "get":
+        # This shows the notebook, so it can be edited after it like after read_file.
+        _note_file_version(ctx, p)
         if cell_index is None:
             return _truncate(
                 "\n\n".join(
@@ -448,7 +454,7 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         if error or i is None:
             return f"ERROR: {error}"
         if not 0 <= i < len(cells):
-            return f"ERROR: cell_index {i} out of range"
+            return missing(i)
         c = cells[i]
         return f"cell {i} [{c.get('cell_type', '?')}]\n" + (
             "".join(c.get("source", []))
@@ -464,10 +470,17 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         if error or i is None:
             return f"ERROR: {error}"
         if not 0 <= i < len(cells):
-            return f"ERROR: cell_index {i} out of range"
-        cells[i]["source"] = new_source
+            return missing(i)
+        cells[i]["source"] = source
         if cell_type:
             cells[i]["cell_type"] = cell_type
+            # Jupyter refuses a text cell that still has results, and a code cell without any.
+            if cell_type == "code":
+                cells[i].setdefault("execution_count", None)
+                cells[i].setdefault("outputs", [])
+            else:
+                cells[i].pop("execution_count", None)
+                cells[i].pop("outputs", None)
     elif op == "insert":
         i, error = index_value(required=False)
         if error:
@@ -475,9 +488,11 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         i = len(cells) if i is None else i
         new_cell: dict[str, Any] = {
             "cell_type": cell_type or "code",
-            "source": new_source,
+            "source": source,
             "metadata": {},
         }
+        if (nb.get("nbformat"), nb.get("nbformat_minor")) >= (4, 5):
+            new_cell["id"] = uuid.uuid4().hex[:8]
         if cell_type == "code":
             new_cell["execution_count"] = None
             new_cell["outputs"] = []
@@ -487,7 +502,7 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         if error or i is None:
             return f"ERROR: {error}"
         if not 0 <= i < len(cells):
-            return f"ERROR: cell_index {i} out of range"
+            return missing(i)
         del cells[i]
 
     # The same precondition every other write path has; this was the one tool
@@ -500,8 +515,15 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
         if blocked:
             return blocked
 
-    rendered = _json.dumps(nb, indent=1) + "\n"
-    _write_text_raw(p, rendered)
+    # Written the way it was: escaping every accent or changing the indentation would make one
+    # changed cell a change to the whole file.
+    indent = re.match(r"\{\r?\n([ \t]+)", raw)
+    rendered = _json.dumps(nb, indent=indent[1] if indent else 1, ensure_ascii=False)
+    rendered = _restore_eol(raw, rendered + ("\n" if not raw or raw.endswith("\n") else ""))
+    try:
+        _write_text_raw(p, rendered)
+    except OSError as exc:
+        return f"ERROR: {_blocked(path, exc)}"
     _record_edit(ctx, p, raw, rendered, "edit" if existed else "create")
     return f"OK: {op} on {path} (now {len(cells)} cells)"
 
