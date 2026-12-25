@@ -8,7 +8,7 @@ the arithmetic isn't something a person picking a model should have to know.
 So this file gives Magnitude the surface Ollama's side already has, and the gateway puts the two
 together behind one set of routes:
 
-  * `Downloads` looks like `model_hub.PullManager`: the same rows, states and retries.
+  * `Downloads` is a `model_hub.PullManager`: one downloader, asking the other engine.
   * `Memory` looks like `model_memory.ModelMemory`.
   * `engine_for` and `big_picks` decide which model goes where.
 
@@ -35,7 +35,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from . import hardware, magnitude, model_hub
+from . import hardware, magnitude, model_hub, pull_progress, pull_records
 from .magnitude_client import PREFIX, MagnitudeClient
 from .model_memory import seconds_left
 from .ollama_client import OllamaClient, model_key
@@ -43,7 +43,6 @@ from .ollama_client import OllamaClient, model_key
 _log = logging.getLogger(__name__)
 
 _GB = hardware.GB
-KEEP_FINISHED = 300.0  # as long as a finished Ollama download stays listed
 ERROR_TTL = 60.0
 
 
@@ -210,228 +209,250 @@ def installed(ollama_names: set[str]) -> list[dict]:
     except magnitude.MagnitudeError:
         rows = []
     rows = [m for m in rows if m["state"] in magnitude.HAVE] or magnitude.engine.known_models()
-    out = []
-    for m in rows:
-        if m.get("found_in") == "Ollama" and m["name"] in ollama_names:
-            continue
-        fit = m.get("fit")
-        out.append(
-            {
-                **facts(m),
-                "modified": "",
-                "family": "",
-                "format": "gguf",
-                "unsupported": "It needs more memory than this computer has."
-                if fit == "no"
-                else "Magnitude can't run this kind of model yet."
-                if fit == "unsupported"
-                else "",
-            }
-        )
-    return out
+    return [
+        {
+            **facts(m),
+            "modified": "",
+            "family": "",
+            "format": "gguf",
+            "unsupported": _cannot_run(m),
+        }
+        for m in rows
+        if m.get("found_in") != "Ollama" or m["name"] not in ollama_names
+    ]
+
+
+def _cannot_run(row: dict) -> str:
+    """Why Magnitude can't run a model that is here; "" when it can, or may."""
+    if row.get("fit") == "no":
+        return "It needs more memory than this computer has."
+    if row.get("fit") == "unsupported":
+        return "Magnitude can't run this kind of model yet."
+    return ""
 
 
 # --------------------------------------------------------------- downloads ----
 
 
-class Downloads:
-    """Magnitude's downloads as `model_hub.PullManager` shows Ollama's.
+class _Shelf:
+    """What `PullManager` asks about installed models, answered by Magnitude."""
 
-    One thread per download asks Magnitude how far it is. *fallback* gets `(model, label)` when
-    Magnitude won't take a model, and answers whether Ollama took it instead.
+    @staticmethod
+    def list_models_detailed() -> list[dict]:
+        rows = [m for m in magnitude.engine.rows() if m["state"] in magnitude.HAVE]
+        return [{"name": PREFIX + m["id"]} for m in rows or magnitude.engine.known_models()]
+
+    @staticmethod
+    def delete_model(name: str) -> None:
+        magnitude.engine.delete(bare(name))
+
+
+class _Arriving:
+    """The files of one download, with the surface of `pull_cleanup.Unfinished`."""
+
+    def __init__(self, spec: str) -> None:
+        self._model = bare(spec)
+        self.seen: dict[str, int] = {}
+        self.touched = self.removed = False
+        magnitude.engine.note(self._model)
+
+    def saw(self, *files: str) -> None:
+        self.touched = True
+
+    def settle(self) -> None:
+        """Magnitude ends a download at once, so there is nothing to wait for."""
+
+    def room(self, _files: Any) -> None:
+        """Magnitude looks for itself whether the drive has room, before it begins."""
+
+    def remove(self, _used: Any) -> bool:
+        gone = magnitude.engine.discard(self._model)
+        self.removed = self.removed or (gone and self.touched)
+        return gone
+
+    def finished(self) -> None:
+        magnitude.engine.finished(self._model)
+
+
+class Downloads(model_hub.PullManager):
+    """Magnitude's downloads, by the same rules as Ollama's: the rows, their words, what is waited
+    out, what is tried again, and that a stopped one leaves nothing.
+
+    Its own until Dec 2026, this gave up after four short breaks of the line in a whole night, and
+    showed an error of Magnitude's as it came. Here is only what differs: Magnitude is asked how
+    far it is, and the first download may have to install it.
+
+    *fallback* gets `(model, label)` when Magnitude won't take a model, and answers whether Ollama
+    took it instead.
     """
 
-    RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
-    LOOK_EVERY = 1.5
+    ENGINE = "Magnitude"
+    LOOK_EVERY = 30.0  # each look is a process, see `magnitude.Engine.look`
+    ASK_EVERY = 0.5  # seconds between two questions how far a download is
+    MISSING = 6.0  # seconds after which one that isn't listed is really gone
+    # Magnitude tries a new model out right after its download, and the computer itself before the
+    # first one: a minute to five. A message sent meanwhile waits for that without a word.
+    SETTLING = 900.0
 
     def __init__(
         self,
         on_change: Callable[[], None] | None = None,
         fallback: Callable[[str, str], bool] | None = None,
+        *,
+        on_ready: Callable[[str], None] | None = None,
+        closes: str = "",
     ) -> None:
-        self._on_change = on_change
+        super().__init__(
+            _Shelf,
+            on_change,
+            on_ready=on_ready,
+            load_check=self._settles,
+            track=_Arriving,
+            records=pull_records.Records(closes, table="magnitude_downloads"),
+        )
         self._fallback = fallback
-        self._lock = threading.Lock()
-        self._rows: dict[str, dict] = {}
-        self._cancels: dict[str, threading.Event] = {}
         self.refused: set[str] = set()
 
-    def start(self, spec: str, label: str = "") -> dict:
-        model = bare(spec)
-        if not magnitude.valid_model(model):
-            raise ValueError("That isn't a model name.")
-        spec = PREFIX + model
-        with self._lock:
-            current = self._rows.get(spec)
-            if current and current["state"] == "running":
-                return dict(current)
-            row = {
-                "model": spec,
-                "label": (label or facts(_blank(model))["title"])[:200],
-                "state": "running",
-                "status": "Starting download…",
-                "completed": 0,
-                "total": 0,
-                "error": "",
-                "detail": "",
-                "warning": "",
-                "blocked": False,
-                "attempt": 1,
-                "started": time.time(),
-                "finished": 0.0,
-            }
-            cancel = threading.Event()
-            self._rows[spec], self._cancels[spec] = row, cancel
-        threading.Thread(
-            target=self._run, args=(spec, cancel), name="cagentic-pull", daemon=True
-        ).start()
-        return dict(row)
+    def _name(self, model: str) -> str:
+        name = bare(model)
+        if magnitude.valid_model(name):
+            return PREFIX + name
+        return PREFIX + _hub_file(name)
 
-    def cancel(self, spec: str) -> bool:
-        with self._lock:
-            row = self._rows.get(spec)
-            if not row or row["state"] != "running":
-                return False
-            self._cancels[spec].set()
-            row.update(state="cancelled", status="Cancelled", finished=time.time())
-        return True
+    def _start(self, run: model_hub._Run, label: str) -> dict:
+        run.whole = True  # Magnitude adds up all the files before it begins
+        return super()._start(run, label or facts(_blank(bare(run.model)))["title"])
 
-    def dismiss(self, spec: str) -> None:
-        with self._lock:
-            if spec in self._rows and self._rows[spec]["state"] != "running":
-                del self._rows[spec], self._cancels[spec]
-
-    def list(self) -> list[dict]:
-        now = time.time()
-        with self._lock:
-            for spec, row in list(self._rows.items()):
-                if row["state"] in ("done", "cancelled") and now - row["finished"] > KEEP_FINISHED:
-                    del self._rows[spec], self._cancels[spec]
-            return [dict(row) for row in self._rows.values()]
-
-    def active(self) -> bool:
-        with self._lock:
-            return any(row["state"] == "running" for row in self._rows.values())
-
-    def _owns(self, spec: str, cancel: threading.Event) -> bool:
-        with self._lock:
-            return self._cancels.get(spec, cancel) is cancel
-
-    def _set(self, spec: str, cancel: threading.Event, **changes) -> None:
-        with self._lock:
-            # A cancelled row is final, and after a new start this one belongs to another thread.
-            if self._cancels.get(spec) is cancel and self._rows[spec]["state"] == "running":
-                self._rows[spec].update(changes)
-
-    def _run(self, spec: str, cancel: threading.Event) -> None:
+    def _pull(self, run: model_hub._Run, client: Any, silence: threading.Timer) -> str:
+        """One request to Magnitude, followed to its end. It goes on where the last one stopped."""
+        engine, model = magnitude.engine, bare(run.model)
+        self._set_up(run)
+        if run.had is None:
+            run.had = self._was_installed(client, run.model)
+            if run.had:
+                return "here"
+        if run.cancel.is_set():
+            return "cancelled"
+        run.at, run.meter = model_hub.LOOKING, pull_progress.Meter(_as_of)
+        run.meter.count(0)
         try:
-            error = self._download(spec, cancel)
-        except magnitude.MagnitudeError as exc:
-            error = str(exc)
-        except Exception:
-            _log.exception("the download of %s failed", spec)
-            error = "Something went wrong. Try again."
-        if cancel.is_set():
-            return
-        self._set(
-            spec,
-            cancel,
-            state="error" if error else "done",
-            status="Download failed" if error else "Ready to use",
-            error=error,
-            finished=time.time(),
-        )
-        if not error and self._on_change is not None:
-            self._on_change()
-
-    def _download(self, spec: str, cancel: threading.Event) -> str:
-        """Follow one download to its end. Answers why it failed, or ""."""
-        engine, model = magnitude.engine, bare(spec)
-        if magnitude.executable() is None:
-            self._set(spec, cancel, status="Setting up Magnitude, once. This takes a few minutes…")
-            engine.install()
-        else:
-            self._set(spec, cancel, status="Starting…")
-            if not engine.ensure():
-                return "Magnitude, which runs this model, didn't start. Try again in a minute."
-        failures = best = asked = 0
-        while not cancel.is_set():
-            self._set(spec, cancel, status="Checking that it runs here…")
+            engine.act("pull", model)
+        except magnitude.MagnitudeRefused:
+            self.refused.add(run.model)
+            raise
+        began = {model: run.here}  # what the first look finds beyond this has just come
+        seen = time.monotonic()
+        while not run.cancel.wait(self.ASK_EVERY):
             try:
-                engine.act("pull", model)
-            except magnitude.MagnitudeRefused:
-                self.refused.add(spec)
-                if not cancel.is_set() and self._hand_to_ollama(spec, cancel):
-                    cancel.set()
-                    return ""
-                raise
-            asked = 1
-            row = self._follow(spec, cancel)
-            if cancel.is_set():
-                # Unless it was started again meanwhile: then it is the same download.
-                if self._owns(spec, cancel):
-                    engine.act("cancel", model)
-                return ""
-            if row is None:
-                return "The download stopped. Try again."
-            if row["state"] != "failed":
-                return ""
-            if row["completed"] > best:
-                failures, best = 0, row["completed"]  # it was getting somewhere
-            if not row["passing"] or failures >= len(self.RETRY_DELAYS):
-                engine.give_up(model)
-                return f"{row['error']} What had arrived was removed."
-            delay = self.RETRY_DELAYS[failures]
-            failures += 1
-            self._set(
-                spec,
-                cancel,
-                attempt=failures + 1,
-                status=f"The connection dropped. Trying again in {delay:g}s…",
-            )
-            cancel.wait(delay)
-        if asked and self._owns(spec, cancel):
-            engine.give_up(model)
-        return ""
-
-    def _follow(self, spec: str, cancel: threading.Event) -> dict | None:
-        """The row it ended with, or None if it went away."""
-        missing = 0
-        while not cancel.wait(self.LOOK_EVERY):
-            try:
-                row = magnitude.engine.follow(bare(spec))
-            except magnitude.MagnitudeError:
-                row = None  # one slow answer isn't the end of a download
+                row, trouble = engine.follow(model), None
+            except magnitude.MagnitudeError as exc:
+                row, trouble = None, exc
             if row is None or row["state"] == "available":
-                missing += 1
-                if missing >= 4:
-                    return None
-                continue
-            missing = 0
+                if not magnitude.alive(magnitude.base_url()):
+                    raise magnitude.MagnitudeError("Magnitude closed or restarted.")
+                # One slow answer isn't the end of a download, nor is a list that is behind.
+                if time.monotonic() - seen < self.MISSING:
+                    continue
+                if trouble is not None:
+                    raise trouble
+                raise magnitude.MagnitudeError(
+                    "The download was stopped in Magnitude.", model_hub.STAYS
+                )
+            seen = time.monotonic()
             if row["state"] != "downloading":
-                return row
-            self._set(
-                spec,
-                cancel,
-                status="Downloading",
-                completed=row["completed"],
-                total=row["total"],
-            )
+                if row["problem"] is not None:
+                    raise magnitude.MagnitudeError(*row["problem"])
+                self._update(run, **run.all_here())
+                return "done"
+            if row["stage"] in ("verifying", "publishing"):  # some of these come with "0 of 0"
+                self._update(run, **run.all_here())
+                self._busy(run, "Downloaded. Checking the files…")
+            elif row["stage"] == "downloading" and row["total"]:
+                tracked = self._tracked.get(run.key)
+                if tracked is not None:
+                    tracked.saw(model)
+                began[model] = min(began[model], row["completed"])  # a damaged file starts over
+                if run.count(model, row["completed"], row["total"], began) and run.problem:
+                    run.problem, run.failures = None, 0  # it goes on
+                    self._update(run, detail="")
+                self._moving(run)
+        return "cancelled"
+
+    def _set_up(self, run: model_hub._Run) -> None:
+        engine = magnitude.engine
+        if magnitude.executable() is None:
+            self._busy(run, "Setting up Magnitude, once. This takes a few minutes…")
+            engine.install()
+        elif not magnitude.alive(magnitude.base_url()):
+            self._busy(run, "Starting Magnitude…")
+            if not engine.ensure():
+                raise magnitude.MagnitudeError("Magnitude, which runs this model, didn't start.")
+
+    def _settles(self, spec: str, cancel: threading.Event) -> str | None:
+        """Wait until Magnitude is through with a new model; why it can't run, or None."""
+        end = time.monotonic() + self.SETTLING
+        while time.monotonic() < end and not cancel.wait(self.ASK_EVERY):
+            row = magnitude.engine.follow(bare(spec))
+            if row is None or not row["tuning"] and row["fit"] != "checking":
+                return _cannot_run(row or {}) or None
         return None
 
-    def _hand_to_ollama(self, spec: str, cancel: threading.Event) -> bool:
-        with self._lock:
-            label = self._rows[spec]["label"] if self._cancels.get(spec) is cancel else ""
+    def _end(
+        self, run: model_hub._Run, state: str, problem: model_hub.PullProblem | None, detail: str
+    ) -> None:
+        if state != "error" or not self._hand_to_ollama(run):
+            super()._end(run, state, problem, detail)
+
+    def _hand_to_ollama(self, run: model_hub._Run) -> bool:
+        label = self._look_up(run).get("label")
+        if run.model not in self.refused or run.cancel.is_set() or self._fallback is None:
+            return False
         try:
-            if not label or self._fallback is None or not self._fallback(spec, label):
+            if not label or not self._fallback(run.model, label):
                 return False
         except Exception:
-            _log.warning("handing %s to Ollama failed", spec, exc_info=True)
+            _log.warning("handing %s to Ollama failed", run.model, exc_info=True)
             return False
+        with self._files:
+            if self._owns(run):
+                self._forget(run)
+                self._records.end(run.key)
         with self._lock:
-            if self._cancels.get(spec) is cancel:
-                del self._rows[spec], self._cancels[spec]
+            if self._runs.get(run.key) is run:
+                self._drop(run.key)
         return True
+
+
+def _as_of() -> float:
+    """The time of the last look at Magnitude. Between two of them nothing is known, so a speed
+    must not sink until the next one. When none comes any more, time goes on."""
+    now, looked = time.monotonic(), magnitude.engine.looked
+    return looked if now - looked < 10 else now
+
+
+def _hub_file(name: str) -> str:
+    """Magnitude's id for `owner/repo:size`, as somebody typed it. ValueError says what is wrong.
+
+    Magnitude takes such a name too, but lists the model under the id: looked for under the typed
+    name, a download was "stopped" while it went on, and couldn't be cancelled (Dec 2026).
+    """
+    typed = re.fullmatch(
+        r"([\w.-]+/[\w.-]+?)(?::([\w.-]+))?",
+        model_hub.clean_model_name(name).removeprefix("hf.co/"),
+    )
+    if not typed:
+        raise ValueError(
+            "That isn't a model name. Paste the address of the model's page on huggingface.co."
+        )
+    try:
+        info = model_hub.hf_files(typed[1])
+    except model_hub.HubError as exc:
+        raise ValueError(str(exc)) from exc
+    size = (typed[2] or info.get("recommended", "").rpartition(":")[2]).lower()
+    for q in info["quants"]:
+        if size in (q["quant"].lower(), q["model"].rpartition(":")[2].lower()) and q["files"]:
+            return f"hf:{info['repo']}/{sorted(q['files'])[0]}"
+    raise ValueError("That size isn't in this repository. Pick one from the list.")
 
 
 def _blank(model: str) -> dict:

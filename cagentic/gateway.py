@@ -353,10 +353,6 @@ def _percent(row: dict) -> int:
     return min(99, 100 * int(row["completed"]) // int(row["total"])) if row["total"] else 0
 
 
-def _half_here(row: dict) -> bool:
-    return row["state"] == "running" and not (row["total"] and row["completed"] >= row["total"])
-
-
 def _upload_kind(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in _IMAGE_SUFFIXES:
@@ -697,8 +693,12 @@ class Gateway:
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
         self.big_pulls = local_models.Downloads(
-            on_change=self._big_model_ready, fallback=self._pull_with_ollama
+            on_change=self._refresh_model_list,
+            on_ready=self._choose_if_first,
+            fallback=self._pull_with_ollama,
+            closes="Cagentic",
         )
+        self.big_pulls.recall()
         self.big_memory = local_models.Memory(make_room=lambda: self._make_room("magnitude"))
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
@@ -846,7 +846,8 @@ class Gateway:
         backup_stop = getattr(self, "_backup_stop", None)
         if backup_stop is not None:
             backup_stop.set()
-        self.pulls.stop(0)
+        for pulls in (self.pulls, self.big_pulls):
+            pulls.stop(0)
         if self.advertiser is not None:
             try:
                 self.advertiser.stop()
@@ -860,7 +861,9 @@ class Gateway:
             except Exception:
                 _log.warning("error shutting down gateway server", exc_info=True)
             self._server = None
-        self.pulls.stop()
+        deadline = time.monotonic() + 8
+        for pulls in (self.pulls, self.big_pulls):
+            pulls.stop(max(0.0, deadline - time.monotonic()))
         # Only the copy this process started: it is holding a model's worth of memory.
         magnitude.engine.stop()
 
@@ -2358,7 +2361,7 @@ class Gateway:
         A download that ends with the app is a stopped one, and leaves nothing on the disk. A
         night's work used to go that way without a word.
         """
-        rows = [*self.pulls.unfinished(), *(p for p in self.big_pulls.list() if _half_here(p))]
+        rows = [*self.pulls.unfinished(), *self.big_pulls.unfinished()]
         if not rows:
             return ""
         if not any(p["completed"] for p in rows):
@@ -2405,17 +2408,13 @@ class Gateway:
         """
         if self._model_spec:
             return
+        if local_models.is_big(model):
+            self.choose_first_model(model)
+            return
         key = model_hub.pull_key(model)
         for m in _build_client(self.config, "ollama").list_models_detailed():
             if model_hub.pull_key(m["name"]) == key and can_chat(m) and not m.get("remote_host"):
                 self.choose_first_model(m["name"])
-
-    def _big_model_ready(self) -> None:
-        """The same for Magnitude, which says that something was downloaded, but not what."""
-        self._refresh_model_list()
-        ready = [p for p in self.big_pulls.list() if p["state"] == "done" and not p["warning"]]
-        if ready and not self._model_spec:
-            self.choose_first_model(max(ready, key=lambda p: p["finished"])["model"])
 
     def _ollama_client(self) -> Any:
         """The chat's own client when it is on Ollama, so a load uses the exact options the next
