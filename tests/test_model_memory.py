@@ -331,6 +331,32 @@ def test_unload_during_a_reply_happens_when_the_reply_is_over() -> None:
     assert fake.unloads == ["idle", "m"]
 
 
+def test_an_unload_only_claims_a_reply_once_ollama_has_said_yes() -> None:
+    # On a busy computer the yes itself took eight seconds, and after three the page said that an
+    # answer was being finished. Nobody was writing one.
+    fake, may_answer = FakeOllama(), threading.Event()
+    memory = ModelMemory(lambda: fake)
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+
+    def unload(model: str, timeout: float = 5) -> bool:
+        may_answer.wait(5)
+        fake.inside[model]["expires_at"] = _in(0)  # another program is still using it
+        return True
+
+    fake.unload = unload  # type: ignore[method-assign]
+    memory.unload("m")
+    op = memory._ops["m"]
+    op["since"] -= 60
+    assert memory.status()["models"][0]["waits_for"] == ""
+    may_answer.set()
+    _until(lambda: op.get("agreed"))
+    assert memory.status()["models"][0]["waits_for"] == ""
+    op["agreed"] -= 4
+    assert memory.status()["models"][0]["waits_for"] == "reply"
+    fake.inside.clear()
+    _until(lambda: _states(memory) == {})
+
+
 def test_a_reply_that_slips_in_after_the_unload_only_delays_it() -> None:
     fake, busy = FakeOllama(), set()
     memory = ModelMemory(lambda: fake, answering=busy.__contains__)
@@ -484,7 +510,9 @@ def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
     fake, room = FakeOllama(), threading.Event()
     fake.gate.clear()
     fake.files = [{"name": "big:latest", "size": 24}, {"name": "next", "size": 5}]
-    memory = ModelMemory(lambda: fake, make_room=lambda hold: room.wait(5) and None)
+    memory = ModelMemory(
+        lambda: fake, make_room=lambda hold: hold("room") and room.wait(5) and None
+    )
     memory.load("big")
     _until(lambda: memory.status()["models"][0]["waits_for"] == "room")
     room.set()

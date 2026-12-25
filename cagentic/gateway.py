@@ -3176,9 +3176,9 @@ class Gateway:
         """
         other: Any = self.model_memory if engine == "magnitude" else self.big_memory
         asked: set[str] = set()
-        answering = False
+        why = ""  # nothing yet: only looking whether there is anything to free
         patience = time.monotonic() + model_memory.UNLOAD_GRACE
-        while hold("reply" if answering else "room"):
+        while hold(why):
             inside = answering = False
             for row in other.rows():
                 needed = self._at_work(row["name"])
@@ -3198,6 +3198,7 @@ class Gateway:
                 patience = time.monotonic() + model_memory.UNLOAD_GRACE
             if not inside or time.monotonic() > patience:
                 return
+            why = "reply" if answering else "room"
             time.sleep(0.1)
 
     def delete_local_model(self, model: str) -> tuple[dict, int]:

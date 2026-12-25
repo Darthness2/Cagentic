@@ -187,7 +187,7 @@ class ModelMemory:
             return not op["call"].ended
 
         try:
-            if self._make_room is not None and hold("room"):
+            if self._make_room is not None:
                 self._make_room(hold)
             self._bring_in(op)
             if not op["call"].ended:
@@ -297,6 +297,7 @@ class ModelMemory:
                 continue
             try:
                 agreed = self._client().unload(model, timeout=60)
+                op["agreed"] = time.monotonic()
             except (OllamaError, RuntimeError, OSError):
                 agreed = False
             # What it lists afterwards counts, not what it answered. On a busy computer its yes
@@ -403,8 +404,8 @@ class ModelMemory:
                 if op.get("asked") and op["asked"] > min(loading):
                     row["waits_for"] = "load"  # Ollama brings in one model at a time
                 if op["state"] == "unloading" and inside:
-                    # It is all Ollama waits for too, when another program uses the model.
-                    if age > 3 or self._answering(op["model"]):
+                    # It is all Ollama waits for once it has said yes, another program's too.
+                    if self._answering(op["model"]) or now - op.get("agreed", now) > 3:
                         row["waits_for"] = "reply"
         if not available and _is_starting(host):
             off, ollama = False, "starting"
