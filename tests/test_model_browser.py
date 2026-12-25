@@ -7,6 +7,7 @@ under test.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import threading
@@ -2681,7 +2682,7 @@ def test_an_idle_selected_model_can_be_deleted(gateway, installed):
 def test_a_model_writing_a_reply_is_not_deleted(gateway, installed):
     with gateway._turn_lock:
         result, status = gateway.delete_local_model("ollama:llama3.2:3b")
-        assert status == 409 and "writing a reply" in result["error"]
+        assert status == 409 and "answering a message" in result["error"]
         # Another model has nothing to do with that reply.
         result, status = gateway.delete_local_model("qwen3:8b")
     assert status == 200 and "switched" not in result
@@ -2695,6 +2696,55 @@ def test_a_failed_delete_changes_nothing(gateway, installed, monkeypatch):
     monkeypatch.setattr(OllamaClient, "delete_model", refuse)
     assert gateway.delete_local_model("llama3.2:3b") == ({"error": "no"}, 502)
     assert gateway._model_spec == "llama3.2:3b" and not gateway._turn_lock.locked()
+
+
+def test_a_delete_asks_no_cloud_provider_anything(gateway, installed, monkeypatch):
+    # Every provider was asked for its models after each delete, also after one that was refused,
+    # and the click waited for the slowest of them.
+    from cagentic import providers
+
+    monkeypatch.setattr(providers, "check_cloud", lambda *_a, **_k: pytest.fail("asked a cloud"))
+    gateway.config["providers"] = {"openai": {"api_key": "sk-x"}}
+    listed, status = gateway.delete_local_model("qwen3:8b")
+    assert status == 200 and [m["name"] for m in listed["models"]] == ["llama3.2:3b"]
+    assert listed["settings"]["models"] == ["llama3.2:3b"]
+
+
+def test_a_frozen_ollama_is_not_left_with_a_delete(gateway, monkeypatch):
+    # The page heard "failed" after 40 seconds, and the model was gone when Ollama came to.
+    import socket
+
+    monkeypatch.setattr(OllamaClient, "ANSWERS_WITHIN", 0.2)
+    with socket.create_server(("127.0.0.1", 0)) as frozen:
+        gateway.config["host"] = f"http://127.0.0.1:{frozen.getsockname()[1]}"
+        began = time.monotonic()
+        said, status = gateway.delete_local_model("qwen3:8b")
+        assert time.monotonic() - began < 2
+        assert status == 502
+        assert said["error"] == (
+            "Ollama isn't answering, so nothing was deleted. Try again in a moment."
+        )
+        frozen.settimeout(0.5)
+        asked = []
+        with contextlib.suppress(TimeoutError):
+            while True:
+                asked.append(frozen.accept()[0].recv(4096).split(b" HTTP")[0])
+        assert not [a for a in asked if a.startswith((b"DELETE", b"POST"))]
+
+
+def test_the_installed_list_does_not_wait_long_for_a_frozen_ollama(gateway, installed, monkeypatch):
+    before = gateway.installed_models()["models"]
+    comes_to = threading.Event()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: comes_to.wait(20) or [])
+    monkeypatch.setattr(type(gateway), "LIST_PATIENCE", 0.2)
+    began = time.monotonic()
+    try:
+        said = gateway.installed_models()
+        assert time.monotonic() - began < 1  # 16 seconds, one wait after the other
+    finally:
+        comes_to.set()
+    assert said["available"] and said["models"] == before
+    assert said["reason"] == "Ollama is taking long to answer."
 
 
 def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, installed):

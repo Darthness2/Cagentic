@@ -1138,6 +1138,20 @@ class OllamaClient:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
         return "" if r.status_code == 200 else _error_text(r.text)
 
+    # How long an Ollama has to say something before what is asked of it is left to later.
+    ANSWERS_WITHIN = 5.0
+
+    def is_frozen(self) -> bool:
+        """Is something there that says nothing at all? Its version it tells at once, whatever it
+        is busy with. Nobody being there isn't frozen: that is known at once as well."""
+        try:
+            requests.get(f"{self.host}/api/version", timeout=self.ANSWERS_WITHIN)
+        except requests.Timeout:
+            return True
+        except requests.RequestException:
+            pass
+        return False
+
     def delete_model(self, model: str) -> None:
         """Remove *model* from Ollama's store. Raises OllamaError when it couldn't.
 

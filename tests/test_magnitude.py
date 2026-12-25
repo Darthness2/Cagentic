@@ -828,7 +828,7 @@ def test_only_a_reply_in_progress_stops_a_model_from_being_deleted(gateway, cli,
     gateway._activate_model(f"magnitude:{MODEL}")
     with gateway._turn_lock:
         result, status = gateway.delete_local_model(f"magnitude:{MODEL}")
-    assert status == 409 and "writing a reply" in result["error"]
+    assert status == 409 and "answering a message" in result["error"]
     assert not any(call[1] == "rm" for call in cli.calls)
 
     real = magnitude.subprocess.run

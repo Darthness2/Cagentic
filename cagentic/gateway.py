@@ -2875,18 +2875,22 @@ class Gateway:
         """Re-ask every provider for its models, so a fresh download shows up."""
         _all_models(self.config, max_age=0)
 
-    def installed_models(self) -> dict:
+    # How long the Installed tab waits for Ollama's list before it shows the one it had. It asks
+    # again every few seconds while it is open. After a delete it has to be the new one.
+    LIST_PATIENCE = 4.0
+
+    def installed_models(self, patience: float | None = None) -> dict:
         """The models on this computer with size and quantization, for the browser.
 
         `available` and `reason` are about Ollama; Magnitude's models are listed either way. An
         Ollama that is only slow is available, with the models it had and `reason` to say so.
         """
-        found = _on_this_computer(self.config)
-        if found.running:
+        found = _on_this_computer(self.config, patience=patience or self.LIST_PATIENCE)
+        if not found.running:
+            found = found._replace(ollama=[])
+        elif not found.problem:
             self._what_runs.look(self.ASK_WHAT_RUNS)
             found = _on_this_computer(self.config, hurry=True)
-        else:
-            found = found._replace(ollama=[])
         # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
         models = self._listed_models(found)
         models.sort(key=lambda m: (local_models.is_big(m["name"]), m["modified"]), reverse=True)
@@ -3335,6 +3339,12 @@ class Gateway:
                 magnitude.engine.delete(local_models.bare(model))
                 return
             client = _build_client(self.config, "ollama")
+            if client.is_frozen():
+                # It keeps the request and carries it out when it comes to. The page was told that
+                # it had failed, after 40 seconds, and later the model was gone (Dec 2026).
+                raise OllamaError(
+                    "Ollama isn't answering, so nothing was deleted. Try again in a moment."
+                )
             # Ollama deletes the files without freeing the model first, and Windows won't
             # remove a file a running model still has open.
             self.model_memory.free(model)
@@ -3346,7 +3356,8 @@ class Gateway:
             return {"error": str(exc)}, 502
         if status != 200:
             return changed, status
-        return {**self.installed_models(), "settings": self.get_settings(), **changed}, 200
+        listed = self.installed_models(patience=12.0)
+        return {**listed, "settings": self.get_settings(), **changed}, 200
 
     def _as_listed(self, spec: str) -> str:
         """*spec* as the lists have that model: "qwen3", from a settings file written by hand or an
@@ -3373,7 +3384,10 @@ class Gateway:
         lock is held throughout, so no message can start on a model that is going away.
         """
         key = self._model_id(spec)
-        busy = {"error": "This model is writing a reply. Stop it or let it finish, then delete."}
+        # Also while it is only being loaded for one.
+        busy = {
+            "error": "This model is answering a message. Stop it or let it finish, then delete."
+        }
         selected = key == self._model_id(self._model_spec)
         if selected and not self._turn_lock.acquire(blocking=False):
             return busy, 409
@@ -3402,7 +3416,6 @@ class Gateway:
         finally:
             if selected:
                 self._turn_lock.release()
-            self._refresh_model_list()
 
     def _model_after(self, deleted: str, models: list[dict], named: str = "") -> str:
         """The one of *models* that answers once *deleted* is gone, "" when no other can.
