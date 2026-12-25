@@ -161,6 +161,7 @@ def files(monkeypatch):
     info |= {"recommended": f"hf.co/{REPO}:UD-Q4_K_M", "vision": False}
     monkeypatch.setattr(model_hub, "hf_files", lambda _repo: info)
     monkeypatch.setattr(model_hub, "architecture", lambda _repo: "qwen4exp")
+    monkeypatch.setattr(model_hub, "_described", lambda _repo: {})
 
 
 def test_one_file_list_sends_each_size_where_it_runs(gateway, monkeypatch):
@@ -195,6 +196,50 @@ def test_a_model_completed_with_a_shared_part_stays_with_ollama(gateway, monkeyp
         quant.update({"shared": True, "files": [quant["files"][1], "ngram/Qwen4-ngram-Q8_0.gguf"]})
     quants = gateway.hub_files(REPO)["quants"]
     assert [q["model"] for q in quants] == [q["model"] for q in info["quants"]]
+
+
+def on_the_hub(monkeypatch, about, *files):
+    """One repository on Hugging Face: what it says about it, and its files."""
+
+    def get(path, params=None):
+        if path.endswith("/tree/main"):
+            return [{"type": "file", "path": p, "size": int(s * GB)} for p, s in files]
+        return {**about, "siblings": [{"rfilename": p} for p, _ in files]}
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+
+
+def test_a_repository_that_cannot_chat_says_so_when_it_is_opened(gateway, monkeypatch):
+    # Found by its full name. Its files used to have a green "Runs well" and a "Recommended".
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    about = {"pipeline_tag": "text-to-speech", "gguf": {"architecture": "llama"}}
+    on_the_hub(monkeypatch, about, ("orpheus-3b-Q4_K_M.gguf", 2), ("orpheus-3b-Q8_0.gguf", 4))
+    info = gateway.hub_files("canopylabs/orpheus-3b-GGUF")
+    assert "for speech or sound" in info["cannot_chat"]
+    assert info["unsupported"] == info["cannot_chat"]  # a warning, and "Download anyway"
+    assert info["recommended"] == "" and len(info["quants"]) == 2
+
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "llama"}}
+    on_the_hub(monkeypatch, about, ("Llama-3b-Q4_K_M.gguf", 2), ("Llama-3b-Q8_0.gguf", 4))
+    info = gateway.hub_files("canopylabs/orpheus-3b-GGUF")
+    assert (info["cannot_chat"], info["unsupported"]) == ("", "")
+    assert info["recommended"] == "hf.co/canopylabs/orpheus-3b-GGUF:Q4_K_M"
+    model_hub.clear_cache()
+
+
+def test_the_files_are_shown_when_nothing_else_is_known(gateway, monkeypatch):
+    def get(path, params=None):
+        if path.endswith("/tree/main"):
+            return [{"type": "file", "path": "Llama-3b-Q4_K_M.gguf", "size": GB}]
+        raise model_hub.HubError("Hugging Face returned an error (500).")
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", get)
+    info = gateway.hub_files("a/Llama-3b-GGUF")
+    assert [q["label"] for q in info["quants"]] == ["Q4_K_M"]
+    assert "error" not in info and not info["cannot_chat"]
+    model_hub.clear_cache()
 
 
 @pytest.fixture()

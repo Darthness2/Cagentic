@@ -134,6 +134,7 @@ def _rows(monkeypatch, repo, *entries):
     """What the page lists for a repository with these files, by label."""
     tree = _tree(*entries)
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+    monkeypatch.setattr(model_hub, "_file_head", lambda repo, path: b"")
     model_hub.clear_cache()
     info = model_hub.hf_files(repo)
     rows = {q["label"]: q for q in info["quants"]}

@@ -2264,7 +2264,7 @@ class Gateway:
         tokens of context they are loaded with."""
         from .desktop import _is_local_host
 
-        context = int(tuning.read(self.config, "num_ctx"))
+        context = int(tuning.read(self.config, "num_ctx") or hardware.DEFAULT_CONTEXT)
         # With Ollama on another computer, this one's memory says nothing about what fits.
         if not _is_local_host(str(_build_client(self.config, "ollama").host)):
             return hardware.Hardware(elsewhere=True), context
@@ -2315,17 +2315,18 @@ class Gateway:
     def hub_files(self, repo: str) -> dict:
         try:
             hw, context = self._computer()
-            architecture = model_hub.architecture(repo)
+            info = model_hub.repository(repo)
+            architecture = info["architecture"]
             info = local_models.route_quants(
-                model_hub.fit_quants(
-                    model_hub.hf_files(repo), hw, architecture=architecture, context=context
-                ),
+                model_hub.fit_quants(info, hw, architecture=architecture, context=context),
                 architecture,
                 hw,
                 {m["name"] for m in self.installed_models()["models"]},
                 self.big_pulls.refused,
                 context=context,
             )
+            if info["cannot_chat"]:
+                return {**info, "unsupported": info["cannot_chat"], "recommended": ""}
             # What Ollama can't run says nothing about the files Magnitude would.
             ours = [q for q in info["quants"] if not local_models.is_big(q["model"])]
             return {**info, "unsupported": self._unsupported(architecture) if ours else ""}

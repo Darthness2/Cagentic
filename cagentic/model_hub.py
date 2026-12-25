@@ -721,6 +721,13 @@ _HELPER_ARCHITECTURES = frozenset(
 )
 
 
+def _described(repo: str) -> dict:
+    """What Hugging Face says about a repository, as in a search result."""
+    expand = [("expand[]", field) for field in _EXPAND]
+    found = _cached(f"about\0{repo}", lambda: _hf_get(f"/models/{repo}", expand))
+    return found if isinstance(found, dict) else {}
+
+
 def architecture(model: str) -> str:
     """The architecture of a Hugging Face model, by its Ollama name or repository; "" if unknown."""
     match = re.match(r"^(?:(?:hf\.co|huggingface\.co)/)?([^/:]+/[^/:]+)(?::.*)?$", model, re.I)
@@ -729,8 +736,7 @@ def architecture(model: str) -> str:
     repo = match[1]
 
     def fetch() -> str:
-        info = _hf_get(f"/models/{repo}", [("expand[]", "gguf")])
-        gguf = info.get("gguf") if isinstance(info, dict) else None
+        gguf = _described(repo).get("gguf")
         reported = str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
         if reported and reported not in _HELPER_ARCHITECTURES:
             return reported
@@ -985,6 +991,21 @@ def hf_files(repo: str) -> dict:
         }
 
     return _cached(f"files\0{repo}", fetch)
+
+
+def repository(repo: str) -> dict:
+    """`hf_files` with the model's `architecture` and why one `cannot_chat` with it, "" if unknown."""
+    info = hf_files(repo)
+    try:
+        about = {**_described(repo), "id": repo}
+    except HubError as exc:
+        _log.info("could not read about %s: %s", repo, exc)
+        about = {"id": repo}
+    return {
+        **info,
+        "architecture": architecture(repo),
+        "cannot_chat": cannot_chat(about, _gguf_names(about.get("siblings"), "rfilename")),
+    }
 
 
 # ------------------------------------------------------- Ollama library --
