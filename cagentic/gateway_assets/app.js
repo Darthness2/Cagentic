@@ -5812,11 +5812,16 @@ async function tnLoadStatus(){
   if(ask!==_tuneAsk) return;  // a newer question is on its way
   _tuneStatus=got; tnFill();
 }
+// What an empty box means for this model. It was read as 0: "0K tokens", the slider at the far left,
+// and a warning that so little leaves no room for the chat, on every new installation.
+function tnAuto(){ return (_tuneStatus&&_tuneStatus.auto_context)||32768; }
 function tnCtxHint(value){
   const el=$('#tnCtxHint'), max=_tuneStatus&&_tuneStatus.limits&&_tuneStatus.limits.context;
-  let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(max?' This model supports up to '+tnK(max)+'.':''), warn=false;
-  if(max&&value>max){ text='This model only supports up to '+tnK(max)+'. Anything past that is lost.'; warn=true; }
-  else if(value<16384){ text='Cagentic\u2019s own instructions and tools can take around 10K, so this leaves little room for the chat.'; warn=true; }
+  let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(value?'':' Automatic is '+tnK(tnAuto())+'.')+(max?' This model supports up to '+tnK(max)+'.':''), warn=true;
+  if(max&&value>max) text='This model only supports up to '+tnK(max)+'. Anything past that is lost.';
+  else if(max&&max<16384&&!(value&&value<max)) text='This model supports no more than '+tnK(max)+'. Cagentic\u2019s own instructions and tools take much of that, so long chats don\u2019t fit.';
+  else if((value||tnAuto())<16384) text='Cagentic\u2019s own instructions and tools can take around 10K, so this leaves little room for the chat.';
+  else warn=false;
   el.textContent=text; el.classList.toggle('pending',warn);
 }
 function tnFill(){
@@ -5839,9 +5844,10 @@ function tnFill(){
     stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
   });
   $('#tnCompactVal').textContent=t.compact_at+'%';
-  const stops=tnStops(), range=$('#tnCtxRange'); range.max=stops.length-1;
-  if(range!==active){ let at=stops.findIndex(n=>n>=t.num_ctx); range.value=at<0?stops.length-1:at; }
-  range.setAttribute('aria-valuetext',tnK(t.num_ctx)+' tokens');
+  const stops=tnStops(), range=$('#tnCtxRange'), tokens=t.num_ctx||tnAuto(); range.max=stops.length-1;
+  if(range!==active){ let at=stops.findIndex(n=>n>=tokens); range.value=at<0?stops.length-1:at; }
+  range.setAttribute('aria-valuetext',(t.num_ctx?'':'Automatic, ')+tnK(tokens)+' tokens');
+  $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
   tnCtxHint(t.num_ctx);
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
   $('#tnModel').textContent=st&&st.model?modelTitle(state.settings.model||st.model):'Local model';

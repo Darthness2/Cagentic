@@ -3760,11 +3760,14 @@ class Gateway:
         from .ollama_client import _is_apple_silicon
 
         client = _build_client(self.config, "ollama")
+        limits = client.model_limits(name)
         return {
             "local": True,
             "unified": _is_apple_silicon(),
             "model": name,
-            "limits": client.model_limits(name),
+            "limits": limits,
+            # What an empty box for the context length gives this model.
+            "auto_context": min(tuning.AUTO_CONTEXT, limits.get("context") or tuning.AUTO_CONTEXT),
             "loaded": client.model_vram_status(name),
         }
 

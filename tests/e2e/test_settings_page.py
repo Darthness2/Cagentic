@@ -237,3 +237,67 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
         pg.click("#confirmOk")
         until(lambda n=left: pg.locator("#stDevices button").count() == n)
         until(lambda: pg.evaluate(inside))
+
+
+class Local:
+    """The chosen model as one that runs with Ollama, and what the page is told about it."""
+
+    def __init__(self, pg):
+        self.pg, self.asked = pg, []
+        self.tuning = {
+            "local": True,
+            "model": "test-model",
+            "auto_context": 32768,
+            "limits": {"context": 40960, "layers": 28, "parameters": {}},
+        }
+        self.rows: list[dict] = []
+        self.ollama = "running"
+        self.remote = False
+        pg.route("**/api/tuning", lambda r: r.fulfill(json=self.tuning))
+        pg.route("**/api/models/loaded", lambda r: r.fulfill(json=self.memory()))
+        pg.route("**/api/models/catalog", lambda r: r.fulfill(json=self.catalog()))
+        pg.route("**/api/models/load", self.press)
+        pg.route("**/api/models/unload", self.press)
+        self.look()
+
+    def look(self):
+        self.pg.evaluate("Promise.all([memPoll(), loadModelCatalog()]).then(()=>true)")
+
+    def memory(self):
+        up = self.ollama in ("running", "slow")
+        return {"available": up, "ollama": self.ollama, "problem": "", "models": self.rows}
+
+    def catalog(self):
+        model = {"spec": "test-model", "name": "Test Model", "remote": self.remote, "size": 10**9}
+        groups = [{"id": "local", "label": "On this computer", "models": [model]}]
+        return {"active": "test-model", "groups": groups}
+
+    def loaded(self, **more):
+        row = {"name": "test-model", "state": "loaded", "size": 2 * 10**9, "context": 8192}
+        self.rows = [{**row, "cpu_percent": 0, "expires_in": 900, **more}]
+        self.look()
+
+    def press(self, route):
+        self.asked.append((route.request.url.rsplit("/", 1)[-1], route.request.post_data_json))
+        route.fulfill(json=self.memory())
+
+    def says(self):
+        return self.pg.inner_text("#tnLoaded")
+
+
+def test_an_automatic_context_length_says_what_it_is(gw, pg):
+    # Nothing chosen counted as nothing at all: "0K tokens", the slider at the far left, and an
+    # orange warning that it leaves little room for the chat. That was every new installation.
+    local = Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: "up to 40K" in pg.inner_text("#tnCtxHint"))
+    assert "Automatic is 32K" in pg.inner_text("#tnCtxHint")
+    assert "pending" not in (pg.get_attribute("#tnCtxHint", "class") or "")
+    assert pg.get_attribute("#tnCtxRange", "aria-valuetext") == "Automatic, 32K tokens"
+    assert pg.evaluate("tnStops()[+$('#tnCtxRange').value]") == 32768
+    assert pg.get_attribute("#tn-num_ctx", "placeholder") == "Auto (32K)"
+    # A model made for less gets less, and that is worth saying.
+    local.tuning |= {"auto_context": 8192, "limits": {"context": 8192, "parameters": {}}}
+    pg.evaluate("tnLoadStatus()")
+    until(lambda: "no more than 8K" in pg.inner_text("#tnCtxHint"))
+    assert pg.get_attribute("#tnCtxRange", "aria-valuetext") == "Automatic, 8K tokens"
