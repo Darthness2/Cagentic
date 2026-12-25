@@ -1806,52 +1806,6 @@ class Gateway:
             return False
         return not any(m.get("role") == "user" for m in messages)
 
-    def _generate_chat_title(
-        self,
-        engine,
-        session: dict,
-        *,
-        messages: list[dict] | None = None,
-        client=None,
-        model: str | None = None,
-    ) -> str:
-        """Generate and persist a short title with the chat's active model."""
-        msgs = [
-            m
-            for m in (messages if messages is not None else engine.messages)
-            if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()
-        ]
-        if not msgs:
-            return session.get("title") or "New chat"
-        fallback_title = sessions.derive_title(
-            messages or session.get("messages") or engine.messages
-        )
-
-        title = self._ask_title(
-            local_models.for_one_request(client or engine.client), model or engine.model, msgs
-        )
-        if not title:
-            # Model unavailable — fall back to the first user message
-            title = fallback_title
-        # Title generation runs after the conversation lock is released so it
-        # can never block New chat. Merge only the title into the newest saved
-        # copy: a fast chat switch or second turn must not be overwritten by
-        # the snapshot used to generate this title.
-        latest = sessions.load(str(session.get("id") or ""))
-        if latest is not None:
-            latest_title = latest.get("title")
-            if latest_title not in (None, "", "untitled", "New chat", fallback_title):
-                session["title"] = latest_title
-                return latest_title
-            latest["title"] = title
-            sessions.save(latest)
-        else:
-            sessions.save({**session, "title": title})
-        session["title"] = title
-        if self.session.get("id") == session.get("id"):
-            self.session["title"] = title
-        return title
-
     @staticmethod
     def _ask_title(client, model: str, msgs: list[dict]) -> str:
         """Ask *model* for a 3-6 word title; "" when it can't give one."""
@@ -1916,11 +1870,6 @@ class Gateway:
         sessions.save({**session, "messages": list(session.get("messages") or []) or first})
         emit("chat_titled", {"id": session.get("id"), "title": title})
         return True
-
-    def autotitle_chat(self) -> dict:
-        """Ask the active model for a short title for the current chat."""
-        title = self._generate_chat_title(self.engine, self.session)
-        return {"title": title, "chats": self.list_chats()}
 
     def rename_chat(self, chat_id: str, title: str) -> dict:
         title = (title or "").strip()
@@ -5127,9 +5076,6 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/chats/rename":
             b = self._body()
             self._json(gw.rename_chat(str(b.get("id", "")), str(b.get("title", ""))))
-            return
-        if path == "/api/chats/autotitle":
-            self._json(gw.autotitle_chat())
             return
         if path == "/api/settings":
             result = gw.update_settings(self._body())
