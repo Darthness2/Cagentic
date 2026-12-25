@@ -51,6 +51,34 @@ class _Ollama:
         yield self.end
 
 
+class _Finishing(_Ollama):
+    """All bytes have arrived. Ollama 0.40 now checks and registers the model whoever hangs up."""
+
+    def __init__(self, blobs, installed=()):
+        super().__init__(blobs)
+        self.installed = list(installed)
+        self.go_on = threading.Event()
+
+    def list_models_detailed(self):
+        return [{"name": name} for name in self.installed]
+
+    def delete_model(self, model):
+        self.installed.remove(f"{model}:latest" if ":" not in model else model)
+        (self.blobs / f"sha256-{NEW}").unlink()
+
+    def pull_stream(self, model):
+        yield {"status": "pulling", "digest": f"sha256:{NEW}", "total": 9, "completed": 9}
+        (self.blobs / f"sha256-{NEW}").write_bytes(b"weights")
+        try:
+            yield {"status": "verifying sha256 digest"}
+            self.started.set()
+            self.go_on.wait(5)
+            yield {"status": "writing manifest"}
+        finally:
+            self.installed.append(f"{model}:latest" if ":" not in model else model)
+        yield {"status": "success"}
+
+
 def _half(blobs, digest):
     (blobs / f"sha256-{digest}-partial").write_bytes(b"half")
     (blobs / f"sha256-{digest}-partial-0").write_text("{}")
@@ -88,6 +116,32 @@ def test_cancelling_removes_the_half_model_and_says_so(blobs):
     _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
     assert _names(blobs) == ["b"]  # what was there before stays
     assert storage.list_values("unfinished_downloads") == []
+
+
+def test_cancelling_while_ollama_checks_the_files_removes_the_model_it_goes_on_to_install(blobs):
+    # Seen with a real Ollama: "Cancelled. Nothing was kept.", and the model was installed.
+    ollama = _Finishing(blobs)
+    manager = _manager(ollama)
+    manager.start("xbig")
+    assert ollama.started.wait(5)
+    manager.cancel("xbig")
+    assert manager.list()[0]["state"] == "cancelled"
+    ollama.go_on.set()
+    _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
+    assert ollama.installed == [] and _names(blobs) == ["b"]
+    assert storage.list_values("unfinished_downloads") == []
+
+
+def test_cancelling_an_update_too_late_keeps_the_model_and_says_it_is_there(blobs):
+    ollama = _Finishing(blobs, installed=["xbig:latest"])
+    manager = _manager(ollama)
+    manager.start("xbig")
+    assert ollama.started.wait(5)
+    manager.cancel("xbig")
+    ollama.go_on.set()
+    _until(lambda: manager.list()[0]["state"] == "done")
+    assert "already finished" in manager.list()[0]["status"]
+    assert "xbig:latest" in ollama.installed and "a" in _names(blobs)
 
 
 def test_a_download_that_fails_for_good_is_removed(blobs):
