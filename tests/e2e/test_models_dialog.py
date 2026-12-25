@@ -272,3 +272,31 @@ def test_suggestions_stay_when_a_later_request_for_them_fails(dialog: Dialog) ->
     dialog.wait_for_request(RECOMMENDED, 2)
     dialog.page.wait_for_timeout(100)
     assert dialog.page.locator(".mb-pick").count() == 1
+
+
+def test_the_installed_list_never_guesses_before_it_has_an_answer(dialog: Dialog) -> None:
+    """Until the first answer came, Installed said "No local models yet" and an installed model was
+    offered for download; when none came at all it said "Ollama isn't running"."""
+    dialog.page.evaluate("() => { state.settings.models = ['qwen3:8b']; }")  # what the menu lists
+    dialog.hold(INSTALLED)
+    dialog.open()
+    card = dialog.page.locator(".mb-pick")
+    card.wait_for()
+    assert card.get_by_role("button", name="Use").count() == 1
+    dialog.page.click("#mbTabInstalled")
+    assert dialog.page.locator("#mbList .mb-skel").count() > 0
+    assert dialog.page.locator("#mbList .mb-empty").count() == 0
+
+    empty = dialog.page.locator("#mbList .mb-empty")
+    dialog.let_go(INSTALLED, *[None] * 9)
+    empty.wait_for()
+    assert "Your models couldn’t be listed" in empty.inner_text()
+    assert "Ollama" not in empty.inner_text()
+    empty.get_by_role("button", name="Try again").click()
+    dialog.until(lambda: dialog.rows() == ["llama3.2:3b"], "the installed models")
+
+    dialog.says[INSTALLED] = None
+    dialog.page.click("#mbTabRec")
+    dialog.page.click("#mbTabInstalled")
+    dialog.page.wait_for_timeout(150)
+    assert dialog.rows() == ["llama3.2:3b"]  # what was known a moment ago still is

@@ -4936,7 +4936,7 @@ $('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.sla
 // and downloads on its own threads, so this page only polls progress — closing the dialog, or the tab, doesn't stop a download.
 const mb={
   tab:'recommended', rec:null, group:null, query:{hf:'',library:''}, sort:'trending', results:[], selected:null,
-  files:{}, installed:[], ollamaUp:true, ollamaReason:'', pulls:[], pollTimer:null,
+  files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', pulls:[], pollTimer:null,
   searchTimer:null, seq:0, shape:null, loading:false, error:'', narrowDetail:false, lastDone:new Set(),
 };
 function mbBytes(n){
@@ -4971,7 +4971,9 @@ function mbAvatar(name){
   return '<span class="mb-avatar" style="--h:'+mbHue(name)+'" aria-hidden="true">'+letter+'</span>';
 }
 function mbKey(name){ return (name||'').toLowerCase().replace(/:latest$/,''); }
-function mbInstalledSet(){ return new Set(mb.installed.map(m=>mbKey(m.name))); }
+// Until the list of installed models has been answered once, the menu's names stand in for it:
+// guessing "nothing" offered an installed model for download.
+function mbInstalledSet(){ return new Set((mb.known?mb.installed.map(m=>m.name):state.settings.models||[]).map(mbKey)); }
 function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
 function mbCaps(caps){
   const label={vision:'Vision',tools:'Tools',thinking:'Reasoning',embedding:'Embedding',gated:'Gated'};
@@ -5008,7 +5010,7 @@ function mbSelectTab(tab,{focus=true}={}){
   if(tab==='recommended') mbLoadRecommended();
   else if(tab==='hf') mbSearchHf();
   else if(tab==='library'){ $('#mbList').innerHTML=mbSkeleton(7); mbSearchLibrary(); }
-  else { mbRenderInstalled(); memPoll(); }
+  else { mbShowInstalled(); memPoll(); }
   if(focus&&tab!=='recommended') search.focus();
 }
 function mbSkeleton(n){
@@ -5301,9 +5303,16 @@ async function mbRefreshInstalled(){
   try{
     const r=await api('/api/models/installed');
     mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
-  }catch(e){ mb.ollamaUp=false; mb.ollamaReason=e.message||''; }
+    mb.known=true; mb.listError='';
+  }catch(e){ mb.listError=mbWhy(e); } // no news about Ollama or the models: what was known stands
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
   mbRerender();
+}
+function mbShowInstalled(){
+  if(mb.known){ mbRenderInstalled(); return; }
+  $('#mbDetail').innerHTML='';
+  if(mb.listError) mbFail($('#mbList'),'Your models couldn’t be listed',mb.listError,()=>{ mb.listError=''; mbShowInstalled(); mbRefreshInstalled(); });
+  else $('#mbList').innerHTML=mbSkeleton(4);
 }
 function mbTitle(m){ return m.title||m.name.replace(/^(hf\.co|huggingface\.co)\//,''); }
 // What a model is called on screen. A bigger model's own name is a path to a file.
@@ -5345,7 +5354,7 @@ function mbRenderInstalled(){
 }
 function mbRerender(){
   if($('#modelsModal').classList.contains('hidden')) return;
-  if(mb.tab==='installed'){ mbRenderInstalled(); return; }
+  if(mb.tab==='installed'){ mbShowInstalled(); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
   if(mb.tab==='hf'&&mb.selected){ if(mb.files[mb.selected]) mbRenderQuants(mb.selected); else mbLoadFiles(mb.selected); }
   if(mb.tab==='library'&&!mb.loading){ mbShowLibrary(); if(mb.selected) mbRenderFamily(); }
@@ -5504,7 +5513,7 @@ $('.mb-tabs').addEventListener('keydown',e=>{
 });
 $('#mbSearch').addEventListener('input',e=>{
   const v=e.target.value;
-  if(mb.tab==='installed'){ mbRenderInstalled(); return; }
+  if(mb.tab==='installed'){ mbShowInstalled(); return; }
   mb.query[mb.tab]=v; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   clearTimeout(mb.searchTimer);
   mb.searchTimer=setTimeout(()=>mb.tab==='hf'?mbSearchHf():mbSearchLibrary(), mb.tab==='hf'?350:80);
