@@ -31,6 +31,8 @@ from . import reminders as _reminders
 from . import routines as _routines
 from . import search as _search
 from . import text_files, ui
+from . import web as _web
+from .web import describe_request_error
 
 logger = logging.getLogger(__name__)
 
@@ -2149,6 +2151,13 @@ def _browser(ctx: ToolContext):
     return state.browser
 
 
+def _browser_ready(ctx: ToolContext) -> bool:
+    """Whether the model has the browser tools and a browser is there for them."""
+    bridge = getattr(ctx.state, "browser", None)
+    groups = getattr(ctx.state, "tool_groups", None)
+    return "browser" in active_groups(groups) and bridge is not None and bridge.is_connected()
+
+
 def _browser_setup_hint(bridge) -> str:
     return (
         f"the Cagentic Chrome extension isn't connected (bridge listening on "
@@ -2527,221 +2536,38 @@ def t_browser_click_at(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _ip_is_blocked(ip: str) -> bool:
-    """True if `ip` is loopback/link-local/private/reserved/multicast.
-
-    Reusable SSRF guard: refuses 127/8, 10/8, 172.16/12, 192.168/16,
-    169.254/16, ::1, fc00::/7, etc. so a URL (or a redirect hop) can't be
-    used to reach internal services.
-    """
-    import ipaddress
-
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        # Not a literal IP — treat as unsafe; we only ever pass resolved IPs.
-        return True
-    # ipaddress flags cover loopback, link-local, private, reserved,
-    # multicast and the unspecified address (0.0.0.0 / ::).
-    return (
-        addr.is_loopback
-        or addr.is_link_local
-        or addr.is_private
-        or addr.is_reserved
-        or addr.is_multicast
-        or addr.is_unspecified
+def t_web_fetch(args: dict, ctx: ToolContext) -> str:
+    return _web.fetch(
+        args["url"],
+        view=str(args.get("view") or "article").strip().lower(),
+        part=_whole(args.get("part"), 1),
+        room=_page_room(ctx),
+        verify=not ctx.insecure_ssl,
+        browser=_browser_ready(ctx),
     )
 
 
-def _host_is_blocked(host: str) -> tuple[bool, str]:
-    """Resolve `host` and report whether any resolved IP is in a blocked range.
-
-    Returns (blocked, detail). Blocks when resolution fails or any address
-    falls in a private/loopback/link-local/reserved range. We block if *any*
-    resolved address is unsafe (DNS rebinding / multi-record defence).
-    """
-    import socket
-
-    if not host:
-        return True, "missing host"
+def _whole(value: Any, default: int) -> int:
     try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError as exc:
-        logger.warning("web_fetch: DNS resolution failed for %r", host, exc_info=True)
-        return True, f"could not resolve host {host!r}: {exc}"
-    for info in infos:
-        ip = str(info[4][0])
-        if _ip_is_blocked(ip):
-            return True, f"host {host!r} resolves to blocked address {ip}"
-    return False, ""
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
-def describe_request_error(exc: Exception, url: str) -> str:
-    """One actionable line for a failed HTTP request.
-
-    The raw `requests` exception string is a nested wall of urllib3 detail —
-    useless to the user and, worse, useless to the *model*, which then retries
-    the same doomed call. Name the actual cause and the actual fix.
-    """
-    import requests
-
-    text = str(exc)
-    host = ""
-    try:
-        from urllib.parse import urlparse
-
-        host = urlparse(url).hostname or ""
-    except ValueError:
-        host = ""
-
-    if isinstance(exc, requests.exceptions.SSLError):
-        # Overwhelmingly a corporate/school TLS-inspecting proxy, not a real
-        # attack — and there is a supported switch for it, so say so.
-        return (
-            f"ERROR: TLS certificate verification failed for {host or url}. "
-            "This usually means a network appliance (corporate/school proxy, or "
-            "some antivirus) is intercepting HTTPS with its own certificate. "
-            "Do NOT retry this URL as-is — either install that proxy's root "
-            "certificate, or the user can run `/set insecure_ssl true` to skip "
-            "verification for this session (which weakens transport security)."
-        )
-    if isinstance(exc, requests.exceptions.ConnectTimeout):
-        return f"ERROR: timed out connecting to {host or url}. The host may be down or blocked."
-    if isinstance(exc, requests.exceptions.ReadTimeout):
-        return f"ERROR: {host or url} accepted the connection but sent no response in time."
-    if isinstance(exc, requests.exceptions.TooManyRedirects):
-        return f"ERROR: too many redirects from {host or url}."
-    if isinstance(exc, requests.exceptions.ProxyError):
-        return f"ERROR: the configured HTTP proxy refused the request to {host or url}."
-    if isinstance(exc, requests.exceptions.ConnectionError):
-        lowered = text.lower()
-        if "name or service not known" in lowered or "nodename nor servname" in lowered:
-            return f"ERROR: could not resolve {host or url} — check the address or your DNS."
-        if "connection refused" in lowered:
-            return f"ERROR: {host or url} refused the connection."
-        return f"ERROR: could not reach {host or url} — no network route, or the host is offline."
-    # Anything else: one line of the underlying message, never the traceback.
-    first = text.splitlines()[0] if text else exc.__class__.__name__
-    return f"ERROR: fetch failed for {host or url}: {_truncate_line(first)}"
-
-
-def _truncate_line(text: str, limit: int = 200) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def t_web_fetch(args: dict, ctx: ToolContext) -> str:
-    from urllib.parse import urljoin, urlparse
-
-    import requests
-
-    url = args["url"]
-    if not url.startswith(("http://", "https://")):
-        return "ERROR: url must be http:// or https://"
-    timeout = int(args.get("timeout", 20))
-    max_bytes = int(args.get("max_bytes", 200_000))
-    headers = {"User-Agent": "cagentic/0.1"}
-    max_redirects = 5
-
-    # Disable automatic redirect following so we can re-validate every hop
-    # against the SSRF guard (a public URL can 30x to a private one).
-    current = url
-    r = None
-    for _ in range(max_redirects + 1):
-        parsed = urlparse(current)
-        if parsed.scheme not in ("http", "https"):
-            return f"ERROR: refusing non-http(s) redirect target: {current}"
-        blocked, detail = _host_is_blocked(parsed.hostname or "")
-        if blocked:
-            return f"ERROR: refusing to fetch internal/blocked address ({detail})"
-        try:
-            r = requests.get(
-                current,
-                timeout=timeout,
-                headers=headers,
-                verify=not ctx.insecure_ssl,
-                stream=True,
-                allow_redirects=False,
-            )
-        except requests.RequestException as e:
-            # The traceback goes to the log file (see cagentic/logs.py); the
-            # model and the user get one sentence they can act on.
-            logger.warning("web_fetch: request to %r failed", current, exc_info=True)
-            return describe_request_error(e, current)
-        if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
-            location = r.headers.get("Location")
-            try:
-                r.close()
-            except Exception:
-                logger.warning("web_fetch: failed closing redirect response", exc_info=True)
-            if not location:
-                return f"ERROR: redirect with no Location header from {current}"
-            current = urljoin(current, location)
-            continue
-        break
-    else:
-        return f"ERROR: too many redirects (>{max_redirects})"
-
-    if r is None:
-        return "ERROR: fetch failed: no response"
-
-    chunks: list[bytes] = []
-    seen = 0
-    try:
-        for chunk in r.iter_content(8192):
-            if not chunk:
-                continue
-            # Hard total ceiling: never keep more than max_bytes overall.
-            remaining = max_bytes - seen
-            if remaining <= 0:
-                break
-            if len(chunk) > remaining:
-                chunk = chunk[:remaining]
-            chunks.append(chunk)
-            seen += len(chunk)
-            if seen >= max_bytes:
-                break
-    finally:
-        # Close in finally so a connection drop mid-stream (iter_content
-        # raising) still releases the socket instead of leaking it.
-        try:
-            r.close()
-        except Exception:
-            logger.warning("web_fetch: failed closing response", exc_info=True)
-    raw = b"".join(chunks)
-    try:
-        body = raw.decode(r.encoding or "utf-8", errors="replace")
-    except Exception:
-        logger.warning("web_fetch: decode with declared encoding failed", exc_info=True)
-        body = raw.decode("utf-8", errors="replace")
-    # Optional: strip HTML tags for readability.
-    if args.get("text_only") and ("<html" in body.lower() or "<body" in body.lower()):
-        body = _strip_html(body)
-    return _truncate(f"HTTP {r.status_code}  {current}\n{body}")
+def _page_room(ctx: ToolContext) -> int:
+    """How many characters of a page go into one answer: a quarter of what the model can read at
+    once, so that the question and the next step still fit. More was cut out of the middle later."""
+    window_of = getattr(ctx.engine, "context_window", None)
+    window = int(window_of(ask=False)) if window_of else MAX_OUTPUT_CHARS
+    return max(3000, min(window, MAX_OUTPUT_CHARS - 1000))
 
 
 _HTML_TAG_RX = re.compile(r"<[^>]+>")
-_HTML_SCRIPT_RX = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.DOTALL | re.IGNORECASE)
-_HTML_WS_RX = re.compile(r"\n[ \t]*\n[ \t]*\n+")
 
 # Cap the input handed to backtracking regexes. Adversarial/huge HTML can make
 # the DOTALL script/style pattern backtrack pathologically; only scan a bounded
 # prefix so a hostile page can't hang the process.
 _HTML_SCAN_CAP = 512 * 1024  # 512 KB
-
-
-def _strip_html(html: str) -> str:
-    if len(html) > _HTML_SCAN_CAP:
-        html = html[:_HTML_SCAN_CAP]
-    text = _HTML_SCRIPT_RX.sub("", html)
-    text = _HTML_TAG_RX.sub("", text)
-    text = re.sub(r"&nbsp;", " ", text)
-    text = re.sub(r"&amp;", "&", text)
-    text = re.sub(r"&lt;", "<", text)
-    text = re.sub(r"&gt;", ">", text)
-    text = re.sub(r"&quot;", '"', text)
-    text = _HTML_WS_RX.sub("\n\n", text)
-    return text.strip()
 
 
 # DuckDuckGo answers a *GET* on duckduckgo.com/html/ with HTTP 202 and an
@@ -5043,14 +4869,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_fetch",
-            "description": "Fetch a URL and return the body. Pass text_only=true to strip HTML for readability.",
+            "description": "Read a web page, PDF or other file on the web by its address. Gives the text of the article, a long one in parts.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "timeout": {"type": "integer"},
-                    "max_bytes": {"type": "integer"},
-                    "text_only": {"type": "boolean"},
+                    "part": {
+                        "type": "integer",
+                        "description": "Which part of a long page to read, from 1.",
+                    },
+                    "view": {
+                        "type": "string",
+                        "enum": ["article", "everything", "source"],
+                        "description": "everything: also menus, comments and the addresses of all links. source: the HTML.",
+                    },
                 },
                 "required": ["url"],
             },
@@ -5060,7 +4892,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Search the web with automatic provider fallback. Returns titles, URLs, and snippets.",
+            "description": "Search the web. Returns titles, addresses and short extracts; open the best ones with web_fetch.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5659,7 +5491,14 @@ TOOL_ALIASES: dict[str, str] = {
     "fetch": "web_fetch",
     "curl": "web_fetch",
     "wget": "web_fetch",
+    "fetch_url": "web_fetch",
+    "open_url": "web_fetch",
+    "read_url": "web_fetch",
+    "fetch_webpage": "web_fetch",
     "search_web": "web_search",
+    "google": "web_search",
+    "google_search": "web_search",
+    "internet_search": "web_search",
     "todo": "todo_write",
     "todos": "todo_write",
     # personal-assistant friendly aliases
@@ -5702,6 +5541,9 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "end_line": ("end", "line_end"),
     "pattern": ("query", "regex", "name", "glob"),
     "command": ("cmd",),
+    "url": ("address", "link", "uri", "href", "page_url", "website"),
+    "query": ("q", "search_query", "search_term", "search", "keywords", "question"),
+    "part": ("page", "part_number"),
 }
 
 

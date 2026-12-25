@@ -574,7 +574,10 @@ def _summarize_args(name: str, args: dict) -> str:
     if name == "mcp_call":
         return f"{args.get('server', '?')}/{args.get('tool', '?')}"
     if name in ("web_fetch", "web_search"):
-        return str(args.get("url") or args.get("query") or "")
+        part = args.get("part")
+        return str(args.get("url") or args.get("query") or "") + (
+            f", part {part}" if part not in (None, 1) else ""
+        )
     if name in ("browser_open", "browser_navigate"):
         return str(args.get("url", ""))
     if name == "browser_click":
@@ -731,7 +734,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Web
     (
         "web",
-        "- **Web** (web_search, web_fetch): for anything current. Search first, fetch\n  the most promising result. Pass text_only=true to web_fetch when reading\n  articles to strip noise.",
+        "- **Web** (web_search, web_fetch): for anything current, and for every link the\n  user gives you: open it before you answer. Search first, then read the most\n  promising results; their extracts alone are not enough to answer from. Name the\n  pages you used as Markdown links with their address. If the web can't be\n  reached, say so rather than answer as if you had looked.",
     ),
     # MCP
     (

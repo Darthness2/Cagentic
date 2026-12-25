@@ -95,7 +95,7 @@ def _request(method: str, path: str, ctx: ToolContext, **kw) -> tuple[int, Any]:
     except requests.RequestException as e:
         # Same treatment as web_fetch: one actionable line, traceback to the
         # log file, never the raw urllib3 chain.
-        from .tools import describe_request_error
+        from .web import describe_request_error
 
         logger.warning("github: %s %s failed", method, url, exc_info=True)
         return 0, {"error": describe_request_error(e, url).removeprefix("ERROR: ")}
