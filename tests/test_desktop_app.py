@@ -794,6 +794,24 @@ def test_a_launch_while_an_update_goes_in_leaves_it_alone(tmp_path):
         app.instance.release()
 
 
+def test_the_uninstaller_has_the_running_app_quit(tmp_path):
+    assert desktop.SingleInstance().end_the_other(1), "nobody is there"
+    asked = threading.Event()
+    app = desktop.SingleInstance(on_quit=asked.set)
+    assert app.stays()
+    try:
+        assert not desktop.SingleInstance().end_the_other(0.5), "it was asked, and is still there"
+        assert asked.wait(2)
+        ending = threading.Timer(0.5, app.release)
+        ending.start()
+        before = time.monotonic()
+        assert desktop.SingleInstance().end_the_other(10)
+        assert time.monotonic() - before > 0.3, "not before it has ended"
+    finally:
+        app.release()
+    assert desktop.SingleInstance().alone(), "and nothing is left behind"
+
+
 def test_window_preferences_round_trip():
     desktop.save_prefs({"width": 1400, "height": 900, "theme": "light"})
     prefs = desktop.load_prefs()

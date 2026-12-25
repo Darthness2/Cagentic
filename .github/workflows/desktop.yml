@@ -115,6 +115,10 @@ jobs:
           # 1 is "something to fix" (no model on a CI runner); only a crash fails the step.
           if ($LASTEXITCODE -gt 1) { throw "cagentic.com --doctor exited $LASTEXITCODE" }
           exit 0
+      # In, updated from within the app, and out again while it runs. Nothing else runs the
+      # installer before people do.
+      - name: Install, update and uninstall
+        run: python packaging/windows/try_installer.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cagentic-windows

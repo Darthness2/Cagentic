@@ -455,6 +455,8 @@ def windows_is_ending() -> bool:
 
 
 RUNNING_MUTEX = "CagenticDesktopRunning"
+# Has the Cagentic that is running quit, without a question: uninstalling was the answer to it.
+QUIT_FLAG = "--quit"
 # Seconds a quit waits for the runtime's clean-up before the process ends regardless. The clean-up
 # has a limit of its own (`cli.SHUTDOWN_PATIENCE`), so this is for one that never came to it.
 SHUTDOWN_GRACE = 12.0
@@ -492,8 +494,14 @@ class SingleInstance:
     beside it had its model taken away and its usual port in use.
     """
 
-    def __init__(self, on_show: Callable[[], None], ending: Callable[[], str] = lambda: "") -> None:
+    def __init__(
+        self,
+        on_show: Callable[[], None] = lambda: None,
+        ending: Callable[[], str] = lambda: "",
+        on_quit: Callable[[], None] = lambda: None,
+    ) -> None:
         self._on_show = on_show
+        self._on_quit = on_quit
         self._ending = ending  # why this one doesn't come forward any more, or ""
         self._path = _desktop_dir() / "instance.json"
         self._server: socket.socket | None = None
@@ -521,6 +529,20 @@ class SingleInstance:
     def alone(self) -> bool:
         """Whether no other Cagentic is left, not even one that is quitting."""
         return self._lock()
+
+    def end_the_other(self, patience: float) -> bool:
+        """Have the running Cagentic quit, and wait until it has. The uninstaller asks for this.
+
+        On Windows that is when its mutex is gone: its files are in use until the very end.
+        """
+        deadline = time.monotonic() + patience
+        self._ask("quit")
+        while not self.alone() or updater._mutex_exists(RUNNING_MUTEX):
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.1)
+        self.release()
+        return True
 
     def _ask(self, verb: str) -> str:
         """What a running Cagentic says: "ok", "quitting", "updating"; "" when there is none."""
@@ -588,14 +610,16 @@ class SingleInstance:
                 try:
                     conn.settimeout(2.0)
                     line = conn.recv(128).decode("utf-8", "replace").strip()
-                    if line not in (f"{self._key} ping", f"{self._key} show"):
+                    key, _, verb = line.partition(" ")
+                    if key != self._key or verb not in ("ping", "show", "quit"):
                         continue
                     ending = self._ending()
                     conn.sendall(f"{ending or 'ok'}\n".encode())
-                    if line.endswith("show") and not ending:
+                    if verb != "ping" and not ending:
                         # On a thread of its own: a window that is only just coming up holds it for
                         # seconds, and the next launch would take that silence for nobody.
-                        threading.Thread(target=self._on_show, daemon=True).start()
+                        then = self._on_show if verb == "show" else self._on_quit
+                        threading.Thread(target=then, daemon=True).start()
                 except OSError:
                     pass
 
@@ -1545,6 +1569,8 @@ def main(argv: list[str] | None = None) -> int:
     desktop_windows.be_dpi_aware()
     if "--self-test" in args:
         return self_test()
+    if QUIT_FLAG in args:
+        return 0 if SingleInstance().end_the_other(SHUTDOWN_GRACE + 3) else 1
     debug = "--debug" in args
     background = desktop_background.BACKGROUND_FLAG in args
 
@@ -1569,7 +1595,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app = DesktopApp(log_path)
     app._window_hidden = background and desktop_background.tray_supported()
-    app.instance = instance = SingleInstance(on_show=app.bring_forward, ending=app.ending)
+    app.instance = instance = SingleInstance(app.bring_forward, app.ending, app._quit_now)
     if not instance.stays(quietly=background):
         _log.info("Cagentic is already running; this launch ends")
         return 0

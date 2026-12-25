@@ -349,10 +349,67 @@ def test_the_update_card_ships():
     assert 'id="settingsModal"' in page and 'class="modal-body"' in page
 
 
+def installer_script() -> str:
+    return (ROOT / "packaging" / "windows" / "installer.iss").read_text(encoding="utf-8")
+
+
 def test_the_installer_waits_for_the_app_and_reopens_it():
-    iss = (ROOT / "packaging" / "windows" / "installer.iss").read_text(encoding="utf-8")
+    iss = installer_script()
     assert "{param:RELAUNCH|0}" in iss and "Check: ShouldRelaunch" in iss
     assert f"CheckForMutexes('{desktop.RUNNING_MUTEX}')" in iss
+
+
+def test_an_update_leaves_what_was_changed_since_the_first_installation():
+    """Inno Setup goes by what was ticked then: "Start when I sign in" came back on with every
+    update, and so did a desktop icon that had been deleted."""
+    lines = installer_script().splitlines()
+    (entry,) = [line for line in lines if line.startswith("Root: HKCU") and "Run" in line]
+    (icon,) = [line for line in lines if line.startswith('Name: "{autodesktop}')]
+    assert entry.endswith("Tasks: autostart; Check: WantsAutostart")
+    assert icon.endswith("Tasks: desktopicon; Check: WantsDesktopIcon")
+
+
+def test_uninstalling_has_the_running_app_quit():
+    # Closing the window leaves it in the tray, so it nearly always runs then.
+    before = installer_script().split("function InitializeUninstall")[1].split("\nend;")[0]
+    assert f"'{desktop.QUIT_FLAG}'" in before and desktop.RUNNING_MUTEX in before
+
+
+def test_an_installer_that_is_stopped_at_once_does_not_close_the_app(monkeypatch, tmp_path):
+    """A virus scanner that takes it away: Cagentic quit for it, and nothing opened again."""
+    monkeypatch.setattr(updater, "INSTALLER_LOOK", 20.0)
+    monkeypatch.setattr(
+        updater, "installer_command", lambda path: [sys.executable, "-c", "raise SystemExit(1)"]
+    )
+    monkeypatch.setattr(updater, "download", lambda *a, **k: tmp_path / "setup.exe")
+    monkeypatch.setattr(updater, "platform_key", lambda: "windows")
+    update = updater.parse_manifest(signed(), KEY)
+    mgr, states, restarted = manager(lambda: update)
+    mgr.check_now()
+    mgr.install()
+    for _ in range(500):
+        if states[-1]["step"] == "error":
+            break
+        threading.Event().wait(0.02)
+    assert states[-1]["step"] == "error" and not restarted.is_set()
+    # One that goes on is left to itself.
+    monkeypatch.setattr(updater, "INSTALLER_LOOK", 0.1)
+    monkeypatch.setattr(
+        updater,
+        "installer_command",
+        lambda path: [sys.executable, "-c", "import time; time.sleep(3)"],
+    )
+    updater.launch_installer(tmp_path / "setup.exe")
+
+
+def test_the_portable_folder_is_not_updated_by_the_installer(monkeypatch, tmp_path):
+    monkeypatch.undo()  # the real can_install
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "Cagentic.exe"))
+    assert not updater.can_install()
+    (tmp_path / "unins000.exe").write_bytes(b"")
+    assert updater.can_install()
 
 
 # ---------------------------------------------------------- the bundled terminal CLI -------
@@ -497,7 +554,7 @@ def test_the_cli_ships_in_the_app_folder_on_path():
     assert "COLLECT(exe, cli_exe," in spec
     build = (ROOT / "packaging" / "windows" / "build.py").read_text(encoding="utf-8")
     assert '"cagentic.com"' in build
-    iss = (ROOT / "packaging" / "windows" / "installer.iss").read_text(encoding="utf-8")
+    iss = installer_script()
     assert f"CheckForMutexes('{updater.CLI_MUTEX}')" in iss
     assert f"SetupMutex={updater.SETUP_MUTEX}" in iss
     assert 'Name: "addtopath"' in iss and "ChangesEnvironment=yes" in iss

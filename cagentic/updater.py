@@ -159,12 +159,21 @@ def parse_manifest(data: dict, key: bytes | None, platform: str = "windows") -> 
 # ------------------------------------------------------------------------------ checking ----
 
 
+def installed_by_setup(executable: str | Path) -> bool:
+    """Whether the Windows installer put this app where it is: its uninstaller is beside it.
+
+    The portable folder has none. "Update and restart" there ran the installer all the same, which
+    installed a second Cagentic, had it start at sign-in, and left the folder as old as it was.
+    """
+    return any(Path(executable).parent.glob("unins*.exe"))
+
+
 def can_install() -> bool:
     """Only an installed build replaces itself; a checkout updates with git."""
     if not getattr(sys, "frozen", False):
         return False
     if sys.platform == "win32":
-        return True
+        return installed_by_setup(sys.executable)
     if sys.platform == "darwin":
         return mac_bundle_replaceable()
     return False
@@ -267,24 +276,42 @@ def download(
     return target
 
 
-def launch_installer(installer: Path) -> None:
-    """Start the installer detached, showing only its progress, and have it reopen Cagentic.
+def installer_command(installer: Path) -> list[str]:
+    """The installer showing only its progress, and reopening Cagentic when it is done.
 
     /RELAUNCH=1 is ours (installer.iss reads it): a silent install normally skips the "launch
-    Cagentic" step, and an update that leaves the app closed would feel like a crash.
+    Cagentic" step, and an update that leaves the app closed would feel like a crash. /NOCANCEL
+    because the old version is half gone by the time its Cancel button could be pressed.
     """
-    args = [
+    return [
         str(installer),
         "/SILENT",
         "/SUPPRESSMSGBOXES",
         "/NORESTART",
         "/CLOSEAPPLICATIONS",
+        "/NOCANCEL",
         "/RELAUNCH=1",
     ]
+
+
+# It waits for Cagentic to quit before it does anything, so one that is gone after so many seconds
+# was stopped, by a virus scanner for one.
+INSTALLER_LOOK = 1.5
+
+
+def launch_installer(installer: Path) -> None:
+    """Start the installer detached, and see that it stays: the app quits for it next."""
     flags = 0
     for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP"):
         flags |= getattr(subprocess, name, 0)
-    subprocess.Popen(args, close_fds=True, creationflags=flags)  # noqa: S603 - verified above
+    started = subprocess.Popen(  # noqa: S603 - verified above
+        installer_command(installer), close_fds=True, creationflags=flags
+    )
+    try:
+        code = started.wait(INSTALLER_LOOK)
+    except subprocess.TimeoutExpired:
+        return
+    raise UpdateError(f"the installer ended right after it started (code {code})")
 
 
 def launch_install(downloaded: Path, update: Update) -> None:
