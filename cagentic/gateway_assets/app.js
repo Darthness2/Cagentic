@@ -3230,7 +3230,12 @@ async function api(path,body){
   }
   let data;
   try{ data=await r.json(); }catch(e){
-    const error=new Error('The gateway returned an unreadable response.'); error.status=r.status; throw error;
+    // Every start of the app hands out a new key, so a browser tab from before a restart (an update,
+    // say) is refused from then on. "Unreadable response" gave no hint that a reload is all it takes.
+    const error=new Error(r.status===403
+      ?'This page isn\'t connected to Cagentic any more, most likely because the app was restarted. Reload the page.'
+      :'The gateway returned an unreadable response.');
+    error.status=r.status; throw error;
   }
   if(!r.ok||(data&&data.error)){
     const error=new Error((data&&data.error)||('Request failed ('+r.status+').'));

@@ -135,6 +135,20 @@ def test_instructions_that_are_too_long_say_they_were_cut(pg):
     assert "cut off" in pg.inner_text("#sysPromptCount")
 
 
+def test_a_tab_from_before_a_restart_says_to_reload(gw, pg):
+    pg.evaluate("openSettings('personalization')")
+    pg.wait_for_selector('[data-setting="response_style"] [data-value="concise"]')
+    # What a restart of the app does to a tab that stays open: a new key.
+    gw.token = "a-new-key"
+    pg.click('[data-setting="response_style"] [data-value="concise"]')
+    until(lambda: "Reload the page" in pg.inner_text("#settingsStatus"))
+    pg.reload()
+    until(lambda: pg.evaluate("state.bootReady"))
+    pg.evaluate("openSettings('personalization')")
+    pg.click('[data-setting="response_style"] [data-value="concise"]')
+    until(lambda: gw.get_settings()["response_style"] == "concise")
+
+
 def test_after_erasing_everything_settings_lists_nothing(gw, pg):
     memory.remember("Sam has a cat named Miso")
     send(pg, "hi there")
