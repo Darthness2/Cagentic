@@ -133,23 +133,26 @@ class ModelMemory:
     before each load, to free what the other local engine holds; it says what that waits for, and
     hears whether the load is still wanted. *answering* tells whether
     a reply of ours is being written by a model. *start_ollama* brings an Ollama back that
-    isn't running, and says whether it did."""
+    isn't running; it returns "" once that answers, else why it doesn't, as a sentence."""
 
     def __init__(
         self,
         client: Callable[[], Any],
         make_room: Callable[[Callable[[str], bool]], None] | None = None,
         answering: Callable[[str], bool] = lambda model: False,
-        start_ollama: Callable[[], bool] = lambda: False,
+        start_ollama: Callable[[], str] | None = None,
     ):
         self._client = client
         self._make_room = make_room
         self._answering = answering
-        self._start_ollama = start_ollama
+        self._start_ollama = start_ollama or (lambda: _not_running(self._host()))
         self._lock = threading.Lock()
         self._ops: dict[str, dict] = {}
         self._ollama = Latest(self._ask)
         self.still_asking = self._ollama.still_asking
+
+    def _host(self) -> str:
+        return getattr(self._client(), "host", "")
 
     def _ask(self) -> tuple[str, list[dict] | None]:
         """What is loaded, and where that was asked; None when Ollama isn't running."""
@@ -186,11 +189,9 @@ class ModelMemory:
             self._bring_in(op)
             if not op["call"].ended:
                 self._ollama.look(10, after=self._ollama.mark())
-        except OllamaUnreachableError:
-            error = _not_running(getattr(self._client(), "host", ""))
-            op["until_running"] = True
         except (OllamaError, RuntimeError, OSError) as exc:
             error = str(exc)
+            op["until_running"] = isinstance(exc, OllamaUnreachableError)
         except Exception:
             _log.exception("loading a model failed")
             error = "The model could not be loaded."
@@ -237,8 +238,9 @@ class ModelMemory:
                         ) from exc
                     continue
                 op.update(waits_for="engine", asked=None)
-                if again or not self._start_ollama():
-                    raise
+                problem = _not_running(self._host()) if again else self._start_ollama()
+                if problem:
+                    raise OllamaUnreachableError(problem) from exc
 
     def _size_on_disk(self, model: str) -> int:
         """How much there is to load; 0 when Ollama doesn't say."""
@@ -260,7 +262,7 @@ class ModelMemory:
     def reply_over(self) -> None:
         """Call this when a reply has ended, or is about to: with "Unload right away" its models
         go as soon as nothing uses them any more. Never waits."""
-        for model in used_briefly(getattr(self._client(), "host", "")):
+        for model in used_briefly(self._host()):
             if self._ops.get(model_key(model), {}).get("state") != "loading":
                 self._begin_unload(model)
 
@@ -363,20 +365,24 @@ class ModelMemory:
     def _listed(self, answer: Answer) -> dict[str, dict]:
         """What Ollama said about each model; nothing for an answer from another address."""
         host, listed = answer.value or ("", None)
-        if listed is None or host != getattr(self._client(), "host", ""):
+        if listed is None or host != self._host():
             return {}
         return {model_key(str(m.get("name") or m.get("model") or "")): m for m in listed}
 
     def status(self) -> dict:
         """Every model in memory or on its way in or out. Never raises, and never waits long:
-        with `ollama` "slow", the rows are what it answered last."""
+        with `ollama` "slow", the rows are what it answered last, and without `available` it
+        hasn't answered yet."""
         late = self._ollama.look(PATIENCE).late
         with self._lock:
             # Taken under the lock: a load that ended just now left its row to this answer.
             answer = self._ollama.last()
-            host, listed = answer.value or ("", None)
-            available = listed is not None and host == getattr(self._client(), "host", "")
-            slow = late or answer.error is not None
+            asked, listed = answer.value or ("", None)
+            host = self._host()
+            available = listed is not None and asked == host
+            # Also when this look is late: Windows needs two seconds to say that nobody is there.
+            off = listed is None and asked == host and answer.error is None
+            slow = not off and (late or answer.error is not None or not available)
             rows = {key: _loaded_row(m) for key, m in self._listed(answer).items()}
             now = time.monotonic()
             loading = [op["asked"] for op in self._ops.values() if op.get("asked")]
@@ -404,14 +410,36 @@ class ModelMemory:
                     # It is all Ollama waits for too, when another program uses the model.
                     if age > 3 or self._answering(op["model"]):
                         row["waits_for"] = "reply"
+        if not available and _is_starting(host):
+            off, ollama = False, "starting"
+        else:
+            ollama = "stopped" if off else "slow" if slow else "running"
         return {
             "available": available,
-            "ollama": "slow" if slow else "running" if available else "stopped",
+            "ollama": ollama,
+            # Why starting it from here is no way out, while it is off; "" when it may be one.
+            "problem": _cannot_start(host) if off else "",
             # Apple silicon has one memory for everything, so a "processor share" means nothing.
             "unified": _is_apple_silicon(),
             "total": sum(r["size"] for r in rows.values()),
             "models": list(rows.values()),
         }
+
+
+def _is_starting(host: str) -> bool:
+    from .desktop import ollama_is_starting
+
+    return ollama_is_starting(host)
+
+
+def _cannot_start(host: str) -> str:
+    from .desktop import _can_start, _is_local_host, ollama_launch_command
+
+    if _can_start(host):
+        return ""
+    if _is_local_host(host) and ollama_launch_command() is None:
+        return "Ollama isn't installed on this computer."
+    return _not_running(host)
 
 
 def _not_running(host: str) -> str:

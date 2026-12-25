@@ -377,6 +377,55 @@ def test_the_page_says_what_a_message_waits_for(app, page, monkeypatch) -> None:
     assert errors == []
 
 
+def test_the_page_says_when_ollama_is_off_and_when_it_is_starting(app, page, monkeypatch) -> None:
+    """The button beside "Ollama isn't running" had no route, a starting Ollama was called off,
+    and one that can't be started from here was offered to be started."""
+    from cagentic import desktop
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    gw, _ = app
+    pg, errors = page
+    up, began, installed = threading.Event(), threading.Event(), ["ollama", "serve"]
+
+    class Ollama:
+        host = "http://localhost:11434"
+
+        def loaded_models(self, strict=False, timeout=5):
+            if not up.is_set():
+                raise OllamaUnreachableError("nothing is listening")
+            return []
+
+    def wake(client) -> str:
+        began.set()
+        up.wait(10)
+        began.clear()
+        return ""
+
+    monkeypatch.setattr(gw.model_memory, "_client", Ollama)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: installed)
+    monkeypatch.setattr(desktop, "ollama_is_starting", lambda host: began.is_set())
+    monkeypatch.setattr(desktop, "wake_ollama", wake)
+    header, strip = pg.locator("#msState"), pg.locator("#modelMenu [data-ollama-off]")
+    pg.click("#modelSwitch")
+    sync_api.expect(strip).to_contain_text("Ollama isn’t running")
+    sync_api.expect(header).to_have_text("Ollama is off")
+    strip.locator("button").click()
+    sync_api.expect(strip).to_contain_text("Ollama is starting…")
+    sync_api.expect(strip.locator("button")).to_be_hidden()
+    sync_api.expect(header).to_have_text("Starting Ollama…")
+    up.set()
+    sync_api.expect(strip).to_be_hidden()
+    sync_api.expect(header).to_be_hidden()
+
+    up.clear()
+    installed = None
+    pg.evaluate("memPoll()")
+    sync_api.expect(strip).to_have_text("Ollama isn't installed on this computer.Start Ollama")
+    sync_api.expect(strip.locator("button")).to_be_hidden()
+    sync_api.expect(header).to_have_text("Ollama is off")
+    assert errors == []
+
+
 def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) -> None:
     """The Load button and its in-between state, against a pretend Ollama."""
     gw, _ = app

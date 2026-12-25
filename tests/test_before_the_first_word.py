@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from cagentic import desktop
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -872,12 +873,12 @@ def test_ollama_is_started_for_a_message(gw, ollama, monkeypatch) -> None:
     running = ollama.url
     gw.engine.client.host = "http://127.0.0.1:1"
 
-    def start() -> bool:
+    def wake(client) -> str:
         time.sleep(0.3)
         gw.engine.client.host = running
-        return True
+        return ""
 
-    monkeypatch.setattr(gw.model_memory, "_start_ollama", start)
+    monkeypatch.setattr(desktop, "wake_ollama", wake)
     turn = Turn(gw)
     assert turn.ends_within(10)
     told = [d for k, d in turn.events if k == "model"]
@@ -910,3 +911,12 @@ def test_the_request_after_stop_is_answered(gw, path, body, token) -> None:
     finally:
         page.close()
         gw.stop()
+
+
+def test_a_message_says_why_ollama_cannot_be_started(gw, monkeypatch) -> None:
+    monkeypatch.setattr(desktop, "_starts", {})
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    gw.engine.client.host = "http://127.0.0.1:1"
+    turn = Turn(gw)
+    assert turn.ends_within(10)
+    assert "Ollama isn't installed on this computer." in turn.text("error")
