@@ -1146,6 +1146,42 @@ def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -
     dialog.page.wait_for_selector("#mbDownloads .mb-dl")
 
 
+def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Dialog) -> None:
+    """Somebody lets it run over night, and Windows restarts for an update. The only word about it
+    was in the Models window, which nobody opens to look for one."""
+    page = dialog.page
+    why = "It didn't finish, because Cagentic was closed. What had arrived was removed."
+    row = pull("gemma3:4b", "error", error=why, interrupted=True, can_retry=True)
+    dialog.says[PULLS] = {"pulls": [row]}
+    page.reload()
+    note = page.locator("#appToast.show")
+    sync_api.expect(note).to_contain_text(
+        "Gemma 3 4B didn’t finish downloading, because Cagentic was closed."
+    )
+    # It is still to be seen when the message has gone, until it is dismissed or tried again.
+    assert page.inner_text("#sidebarPullBadge") == "Failed"
+    assert "Gemma 3 4B" in page.get_attribute("#sidebarModelsBtn", "title")
+    dialog.says[PULL] = {"pulls": [pull("gemma3:4b")]}
+    note.get_by_role("button", name="Try again").click()
+    dialog.wait_for_request(PULL)
+    assert next(asked for path, asked in dialog.asked if path == PULL)["model"] == "gemma3:4b"
+    # Once for each start of the app: a page that is loaded again doesn't begin with it again.
+    page.reload()
+    page.wait_for_selector("#sidebarPullBadge:has-text('Failed')")
+    page.wait_for_timeout(300)
+    assert note.count() == 0
+
+    # More than one: to the window, where each has its button.
+    dialog.says[PULLS] = {"pulls": [row, {**row, "model": "qwen3:8b"}]}
+    page.evaluate("localStorage.removeItem('cagentic_told_interrupted')")
+    page.reload()
+    sync_api.expect(note).to_contain_text("2 downloads didn’t finish, because Cagentic was closed.")
+    note.get_by_role("button", name="Show").click()
+    sync_api.expect(
+        page.locator("#mbDownloads").get_by_role("button", name="Try again")
+    ).to_have_count(2)
+
+
 def test_the_keyboard_stays_where_it_was_when_a_list_is_drawn_again(dialog: Dialog) -> None:
     """Any news about any download redraws the open tab, and whoever used it by keyboard was sent
     back to the top of the page."""

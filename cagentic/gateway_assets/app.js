@@ -4056,7 +4056,7 @@ async function boot(){
     stNoteFileProblem(b.settings.file_problem);
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.
-    memPoll(); loadModelCatalog();
+    memPoll(); loadModelCatalog(); mbTellInterrupted();
     // Ready to type on launch, like every chat app; the skip link stays first in
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
@@ -7021,7 +7021,7 @@ function mbTakePulls(pulls,asked=''){
     const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?[!!p.stopping,!!p.waiting].join():p.status,p.error,p.warning].join('\u0000')).join('\u0001');
     if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); mbRecheckFiles(); }
     else { mbUpdateProgress(); mbPaintPulls(); }
-    mbLookAgain();
+    mbTellInterrupted(); mbLookAgain();
   }finally{
     if(running||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
   }
@@ -7084,14 +7084,27 @@ function mbUpdateProgress(){
 // Outside the window, downloads show on the sidebar's Models button and in the model menu. The badge
 // was a bare "1", which said that something was going on and not how far it was.
 function mbPaintPulls(){
-  const running=mb.pulls.filter(p=>p.state==='running'), ready=mb.pulls.find(p=>p.state==='done'&&!p.warning);
+  const running=mb.pulls.filter(p=>p.state==='running'), ready=mb.pulls.find(p=>p.state==='done'&&!p.warning), failed=mb.pulls.find(p=>p.state==='error'||p.warning);
   const total=running.reduce((a,p)=>a+p.total,0), pct=total?Math.floor(running.reduce((a,p)=>a+p.completed,0)/total*100)+'%':'';
-  const one=running.length===1?(running[0].waiting?modelTitle(running[0].model)+' waits to go on':'Downloading '+modelTitle(running[0].model)):running.length?'Downloading '+running.length+' models':ready?modelTitle(ready.model)+' is ready to use':'';
+  const is=p=>modelTitle(p.model);
+  const one=running.length===1?(running[0].waiting?is(running[0])+' waits to go on':'Downloading '+is(running[0])):running.length?'Downloading '+running.length+' models'
+    :failed?is(failed)+(failed.warning?' can’t run here':' wasn’t downloaded'):ready?is(ready)+' is ready to use':'';
   const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
-  const short=running.length?pct||'\u2026':ready?'Ready':'';
+  const short=running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):ready?'Ready':'';
   badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
   $('#sidebarModelsBtn').title=text;
   strip.classList.toggle('hidden',!text); if(strip.textContent!==text) strip.textContent=text;
+}
+// Somebody lets a download run over night and finds that Windows restarted. The only word about it was
+// in the Models window. It is said once for each start of the app; the button in the sidebar keeps
+// saying "Failed" until it is dismissed there or tried again.
+function mbTellInterrupted(){
+  const rows=mb.pulls.filter(p=>p.interrupted&&p.state==='error');
+  if(!rows.length||!state.bootReady||mbIsOpen()||$('#firstModel')) return; // the first screen shows it
+  const start=String([..._gatewayToken].reduce((sum,c)=>(sum*31+c.charCodeAt(0))|0,7)); // a new key each start; not the key itself
+  try{ if(localStorage.getItem('cagentic_told_interrupted')===start) return; localStorage.setItem('cagentic_told_interrupted',start); }catch(e){}
+  if(rows.length>1) toast(rows.length+' downloads didn’t finish, because Cagentic was closed.',true,{label:'Show',run:()=>openModels()});
+  else toast(modelTitle(rows[0].model)+' didn’t finish downloading, because Cagentic was closed.',true,{label:'Try again',run:()=>mbStartPull(rows[0].model,rows[0].label)});
 }
 function mbRenderDownloads(){
   const box=$('#mbDownloads'); if(!box) return;
