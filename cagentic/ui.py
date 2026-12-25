@@ -1269,6 +1269,7 @@ _HERE: list[tuple[str, str]] = [
     ),
     ("the address" + _MODELS, "the address: /host"),
     ("Download it under Models, or in a terminal with: ollama pull", "Download it with: /pull"),
+    ("Download it under Models, or pick another one", "/pull downloads it, /model picks another"),
     ("Open its page under Models and pick a size from the list", "Try another size of it"),
 ]
 
