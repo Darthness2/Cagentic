@@ -156,7 +156,11 @@ def test_model_selector_refuses_to_guess_when_fragment_is_ambiguous():
 
 def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    agent = Agent(_ModelClient(), "llama3.2:3b", tmp_path, stream=True)
+    there = _ModelClient()
+    monkeypatch.setattr(
+        cli.OllamaClient, "list_models_detailed", lambda _self: there.list_models_detailed()
+    )
+    agent = Agent(there, "llama3.2:3b", tmp_path, stream=True)
     activated: list[str] = []
 
     def activate(target, _cfg, model):
@@ -234,7 +238,7 @@ def test_every_command_supports_short_help(path, capsys):
 
 def test_root_without_a_mode_starts_the_interactive_repl(monkeypatch):
     seen: list[cli.RuntimeOptions] = []
-    monkeypatch.setattr(cli, "_run_runtime", lambda options: seen.append(options) or 0)
+    monkeypatch.setattr(cli, "_run_terminal", lambda options: seen.append(options) or 0)
     assert cli.main([]) == 0
     assert seen[0].mode == "chat"
     assert seen[0].prompt is None
@@ -268,7 +272,7 @@ def test_runtime_failures_remain_machine_readable(monkeypatch, capsys):
         cli.ui.error("provider unavailable; start it and retry")
         return 1
 
-    monkeypatch.setattr(cli, "_run_runtime", fail)
+    monkeypatch.setattr(cli, "_run_terminal", fail)
     assert cli.main(["-p", "hello", "--json"]) == 1
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
@@ -1146,7 +1150,7 @@ def test_source_runner_install_only_does_not_launch(monkeypatch):
 )
 def test_cli_yolo_has_an_explicit_safe_override(flag, expected, monkeypatch):
     seen: list[cli.RuntimeOptions] = []
-    monkeypatch.setattr(cli, "_run_runtime", lambda options: seen.append(options) or 0)
+    monkeypatch.setattr(cli, "_run_terminal", lambda options: seen.append(options) or 0)
     assert cli.main(flag) == 0
     assert seen[0].yolo is expected
 
@@ -1382,6 +1386,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/whoami": "/whoami",
         "/model": "/model",
         "/models": "/models",
+        "/pull": "/pull ../nothing",
         "/host": "/host",
         "/stream": "/stream on",
         "/config": "/config",

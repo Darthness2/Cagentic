@@ -458,8 +458,10 @@ def _cannot_start(host: str) -> str:
 
 
 def _not_running(host: str) -> str:
-    from .desktop import _is_local_host
+    from .desktop import _is_a_service, _is_local_host
 
+    if _is_a_service(host):
+        return "Ollama isn't running. Start its service with: sudo systemctl start ollama"
     if _is_local_host(host):
         return "Ollama isn't running. Start it, then try again."
     return f"Ollama can't be reached at {host}. Check that it is running there, then try again."

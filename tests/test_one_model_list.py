@@ -594,8 +594,8 @@ def test_a_download_waits_out_a_night_without_internet(gateway, engine):
         (failing("SourceUnavailable"), "Hugging Face doesn't have this file any more.", False),
         (
             failing("InsufficientDiskSpace", requiredBytes=36e9, availableBytes=12e9),
-            "This download needs 36.0 GB of disk space, and the drive Magnitude saves models on "
-            "has 12.0 GB free.",
+            "This download needs 36 GB of disk space, and the drive Magnitude saves models on "
+            "has 12 GB free.",
             True,
         ),
         (failing("HuggingFaceAccessRequired"), "Hugging Face won't hand over this model", True),

@@ -9,13 +9,28 @@ showed what the app shows. These hold them to the one list in `model_choice`.
 from __future__ import annotations
 
 import pytest
+import requests
 
-from cagentic import cli, config, local_models, magnitude, model_choice, ollama_support
+from cagentic import (
+    cli,
+    config,
+    desktop,
+    hardware,
+    local_models,
+    magnitude,
+    model_choice,
+    model_hub,
+    ollama_support,
+    providers,
+    terminal_models,
+    ui,
+)
 from cagentic.agent import Agent
-from cagentic.ollama_client import OllamaClient, OllamaError
+from cagentic.ollama_client import CANT_RUN, OllamaClient, OllamaError, OllamaUnreachableError
 
 GB = 10**9
 QWEN = "hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M"
+HUB = "hf.co/unsloth/Qwen3-8B-GGUF"
 EMBED = "hf.co/nomic-ai/nomic-embed-text-v1.5-GGUF:Q4_K_M"
 BIG = (
     "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
@@ -38,12 +53,26 @@ class Ollama:
 
     def __init__(self) -> None:
         self.models: list[dict] = []
+        self.inside: list[str] = []  # the names of those in memory
         self.down: Exception | None = None
+        self.asked = 0  # how often its list was asked for
+        # What the cloud providers list; nothing for a key they refuse.
+        self.cloud = {"openai": ["gpt-5.6"], "anthropic": ["claude-opus-5-6"]}
+
+    def cloud_models(self, cfg: dict, provider: str) -> list[str]:
+        providers.build_client(cfg, provider)  # which raises without a key
+        return [f"{provider}:{name}" for name in self.cloud[provider]]
 
     def rows(self) -> list[dict]:
+        self.asked += 1
         if self.down:
             raise self.down
         return [dict(m) for m in self.models]
+
+    def loaded(self) -> list[dict]:
+        if self.down:
+            raise self.down
+        return [{"name": name, "size": GB, "size_vram": GB} for name in self.inside]
 
 
 @pytest.fixture()
@@ -54,9 +83,18 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     fake = Ollama()
     monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: fake.rows())
     monkeypatch.setattr(OllamaClient, "list_models", lambda _self: [m["name"] for m in fake.rows()])
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_kw: fake.loaded())
     monkeypatch.setattr(OllamaClient, "unload", lambda _self, _model: True)
     monkeypatch.setattr(ollama_support, "installed_problem", lambda *_a: "")
     monkeypatch.setattr(magnitude, "executable", lambda: None)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    monkeypatch.setattr(desktop, "_starts", {})
+    machine = hardware.Hardware(ram=32 * 2**30, vram=16 * 2**30)
+    monkeypatch.setattr(hardware, "detect", lambda *_a: machine)
+    monkeypatch.setattr(model_choice, "_cloud_models", fake.cloud_models)
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(terminal_models, "_engines", None)
     return fake
 
 
@@ -77,9 +115,15 @@ class Lines:
 def chat(ollama, monkeypatch, tmp_path, capsys):
     """Runs lines through the REPL. Answers what was on the screen, and the agent as it was left."""
 
-    def run(*lines: str, cfg: dict | None = None, model: str = "qwen3:8b", client=None):
+    def run(
+        *lines: str,
+        cfg: dict | None = None,
+        model: str = "qwen3:8b",
+        client=None,
+        tools: bool = True,
+    ):
         monkeypatch.setattr(cli, "Prompt", lambda: Lines(*lines, "/quit"))
-        agent = Agent(client or OllamaClient(), model, tmp_path, stream=True)
+        agent = Agent(client or OllamaClient(), model, tmp_path, tools_enabled=tools, stream=True)
         agent.state.update(active_model_spec=model)
         capsys.readouterr()
         assert cli.repl(agent, cfg if cfg is not None else {"model": model}) == 0
@@ -115,10 +159,64 @@ def test_the_terminal_lists_both_local_engines_and_the_cloud(ollama, monkeypatch
 
 def test_a_model_reads_as_it_does_in_the_app(ollama) -> None:
     ollama.models = [tag(QWEN, 0.397, "0.6B"), tag("qwen3:8b")]
-    models, problem = model_choice.local({})
-    assert problem == ""
+    models, trouble = model_choice.local({})
+    assert trouble is None
     assert (models[0].name, models[0].facts) == ("Qwen3-0.6B", "unsloth · 0.6B · Q4_K_M · 397 MB")
     assert (models[1].name, models[1].facts) == ("qwen3:8b", "8.2B · Q4_K_M · 5.2 GB")
+
+
+@pytest.mark.parametrize(
+    ("size", "text"),
+    [
+        (35.96e9, "36 GB"),
+        (5.2e9, "5.2 GB"),
+        (119.6e9, "120 GB"),
+        (999.7e6, "1 GB"),
+        (397e6, "397 MB"),
+    ],
+)
+def test_a_size_is_written_as_in_the_app(size: float, text: str) -> None:
+    """One model had 36 GB in the menu, and 36.0 GB in the terminal and in every sentence."""
+    assert terminal_models.size_text(size) == text
+
+
+def test_the_list_says_what_fits_and_what_is_in_memory(chat, ollama) -> None:
+    """The app says so in its menu and its Models window. Here a 42 GB model looked like any
+    other, and nothing told which one answers at once."""
+    ollama.models = [tag("qwen3:8b"), tag("qwen3:32b", 20), tag("llama3.3:70b", 42)]
+    ollama.inside = ["qwen3:8b"]
+    said, _ = chat("/models")
+    assert "● 1 qwen3:8b 8.2B · Q4_K_M · 5.2 GB · in memory · current" in said
+    assert "Q4_K_M · 20 GB · runs slowly" in said
+    assert "Q4_K_M · 42 GB · too big for this computer" in said
+
+    said, _ = chat("/host 10.0.0.2", "/models")  # which says nothing about that one's memory
+    assert "runs slowly" not in said and "too big" not in said
+
+
+def test_a_model_has_one_name_in_every_place(chat, ollama) -> None:
+    """The first line, the bar below the prompt and the switch all said
+    "hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M", cut off after "hf.co/unsloth/SmolLM2-1…"."""
+    ollama.models = [tag(QWEN, 0.397, "0.6B"), tag("qwen3:8b")]
+    said, _ = chat("/model qwen3:8b", "/model 0.6", "/model", model=QWEN)
+    assert "model: Qwen3-0.6B" in said
+    assert "switched to Qwen3-0.6B, and saved" in said
+    assert "hf.co" not in said
+    assert config.load()["model"] == QWEN
+
+
+def test_two_builds_of_one_model_are_told_apart(chat, ollama) -> None:
+    ollama.models = [tag(QWEN), tag(QWEN.replace("Q4_K_M", "Q8_0"), quant="Q8_0"), tag("qwen3:8b")]
+    said, _ = chat("/model qwen3-0.6b", "/model 2")
+    assert "1 Qwen3-0.6B (Q4_K_M)" in said and "2 Qwen3-0.6B (Q8_0)" in said
+    assert "switched to Qwen3-0.6B (Q8_0), and saved" in said
+
+
+def test_the_whole_name_that_is_shown_wins_over_parts_of_others(ollama) -> None:
+    """With gemma-3-4b and gemma-3-4b-it here, the first one's name "fits more than one model"."""
+    short, longer = "hf.co/a/gemma-3-4b-GGUF:Q4_K_M", "hf.co/a/gemma-3-4b-it-GGUF:Q4_K_M"
+    ollama.models = [tag(longer), tag(short)]
+    assert model_choice.resolve("gemma-3-4b", {}).spec == short
 
 
 def test_the_model_in_use_is_marked_however_it_is_spelled(chat, ollama) -> None:
@@ -213,9 +311,9 @@ def test_a_cloud_model_without_a_key_says_how_to_add_one(chat, ollama) -> None:
 
 
 def test_ollama_being_down_is_said_in_words(chat, ollama) -> None:
-    ollama.down = OllamaError("nothing is listening at http://localhost:11434 …")
+    ollama.down = OllamaUnreachableError("nothing is listening at http://localhost:11434 …")
     said, _ = chat("/models")
-    assert "Ollama isn't running" in said
+    assert "Ollama isn't installed on this computer. · get it at https://ollama.com" in said
     assert "unexpected" not in said
 
 
@@ -232,6 +330,419 @@ def test_a_current_model_that_is_gone_is_pointed_out(chat, ollama) -> None:
     ollama.models = [tag("qwen3:8b")]
     said, _ = chat("/models", model="llama3.2:3b")
     assert "llama3.2:3b, the current model, isn't installed" in said
+
+
+def test_a_cloud_model_in_use_is_listed_even_when_its_provider_does_not(chat, ollama) -> None:
+    """With a preview, or one that came out today, `/models` said that "the current model isn't
+    installed"."""
+    ollama.models = [tag("qwen3:8b")]
+    cfg = {"providers": {"openai": {"api_key": "sk"}}}
+    said, _ = chat("/models", model="openai:gpt-6-preview", cfg=cfg)
+    assert "OpenAI ● 2 gpt-6-preview current 3 gpt-5.6" in said
+    assert "installed" not in said
+
+
+def test_a_key_that_is_refused_is_said(chat, ollama) -> None:
+    ollama.cloud["openai"] = []
+    said, _ = chat("/models", cfg={"providers": {"openai": {"api_key": "sk-old"}}})
+    assert "OpenAI doesn't accept the saved key. · put in a new one with /login openai" in said
+
+
+def test_a_start_does_not_ask_for_the_models_twice(ollama, monkeypatch, capsys, tmp_path) -> None:
+    """After the model was settled, the start listed everything once more. With a cloud model it
+    then said "model 'gpt-6-preview' not found in provider list. Available: … whisper-1"."""
+    config.save({**config.load(), "model": "openai:gpt-6-preview"})
+    config.save(config.load() | {"providers": {"openai": {"api_key": "sk"}}})
+    monkeypatch.setattr(
+        OllamaClient, "list_models_detailed", lambda _self: pytest.fail("it isn't one of Ollama's")
+    )
+    monkeypatch.setattr(cli, "repl", lambda agent, _cfg, **_kw: print(agent.model) or 0)
+    options = cli.RuntimeOptions(mode="chat", cwd=tmp_path)
+    assert cli._run_terminal(options) == 0
+    assert capsys.readouterr().out.split() == ["gpt-6-preview"]
+
+
+def test_tools_that_are_described_in_words_are_not_off(chat, ollama) -> None:
+    """A model that can't use tools by itself gets them in words, and does use them. The first
+    line and the bar below the prompt said "tools off", and the start "running tool-less"."""
+    said, _ = chat("/tools", tools=False)
+    assert "tools on" in said and "tools off" not in said
+    assert "described in words" in said
+
+
+# -- where Ollama is -------------------------------------------------------------------------
+
+
+def test_a_new_address_counts_though_a_variable_names_another(chat, ollama, monkeypatch) -> None:
+    """`/host` said "host set to …", and the next `/model` asked the old address again: the
+    variable is read before the settings."""
+    monkeypatch.setenv("OLLAMA_HOST", "http://10.0.0.1:11434")
+    monkeypatch.setattr(cli, "_OLLAMA_HOST", "http://10.0.0.1:11434")
+    ollama.models = [tag("qwen3:8b")]
+    said, agent = chat("/host", "/host 10.0.0.2", "/model qwen3")
+    assert "http://10.0.0.1:11434 · it comes from OLLAMA_HOST" in said
+    assert "OLLAMA_HOST is set, too, and counts again at the next start" in said
+    assert agent.client.host == config.load()["host"] == "http://10.0.0.2:11434"
+
+
+def test_a_wrong_address_can_be_corrected_from_a_cloud_model(chat, ollama) -> None:
+    """ "/host applies to Ollama only — currently on openai. Switch back with /model
+    <ollama-model> first." With a wrong address there was no Ollama model to switch to."""
+    ollama.models = [tag("qwen3:8b")]
+    said, _ = chat("/host http://10.0.0.2:11434/api/tags", model="openai:gpt-5.6")
+    assert "Ollama's address is http://10.0.0.2:11434 now, and saved" in said
+    assert config.load()["host"] == "http://10.0.0.2:11434"
+
+
+def test_what_a_new_address_has_is_said_at_once(chat, ollama) -> None:
+    ollama.models = [tag("llama3.2:3b")]
+    said, _ = chat("/host 10.0.0.2")
+    assert "qwen3:8b, the current model, isn't there. · /models shows what is" in said
+    ollama.down = OllamaUnreachableError("connection refused")
+    said, _ = chat("/host 10.0.0.3")
+    assert "Ollama can't be reached at http://10.0.0.3:11434." in said
+
+
+@pytest.mark.parametrize("typed", ["localhost:not-a-port", "localhost:99999", "ftp://x"])
+def test_what_cannot_be_an_address_is_not_taken(chat, ollama, typed) -> None:
+    said, _ = chat(f"/host {typed}")
+    assert "That address can't be used. It should look like http://localhost:11434" in said
+    assert config.load()["host"] == "http://localhost:11434"
+
+
+# -- the first question ------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def answers(monkeypatch):
+    """Types these lines at the questions outside a chat. Answers what was asked, with the value
+    Enter would have taken."""
+
+    def give(*lines: str) -> list[tuple[str, str]]:
+        asked: list[tuple[str, str]] = []
+        typed = iter(lines)
+
+        def ask(label: str, default: str = "") -> str:
+            asked.append((label, default))
+            return next(typed)
+
+        monkeypatch.setattr(ui, "input_prompt", ask)
+        return asked
+
+    return give
+
+
+def test_a_first_start_with_several_models_suggests_the_best_one(ollama, answers) -> None:
+    """It listed the models and ended with "unexpected AttributeError: 'str' object has no
+    attribute 'get'", so nobody with two models could start the terminal for the first time."""
+    ollama.models = [tag("smollm2:135m", 0.1), tag("qwen3:8b"), tag("llama3.2:3b", 2.0)]
+    asked = answers("")
+    assert model_choice.prepare({}, ask=True) == ("qwen3:8b", True)
+    assert asked == [("Number or name", "2")]
+
+
+def silent() -> OllamaError:
+    """What a client says of an Ollama that takes the question and never answers."""
+    exc = OllamaError("Ollama at http://localhost:11434 is taking too long to answer.")
+    exc.__cause__ = requests.ReadTimeout()
+    return exc
+
+
+def test_an_ollama_that_does_not_answer_is_asked_once(ollama, capsys) -> None:
+    """The start stood still for 20 seconds and then said "Ollama didn't answer in time" twice:
+    once for the saved model, and once for the list to choose another from."""
+    ollama.down = silent()
+    with pytest.raises(model_choice.Unusable, match="taking too long to answer") as caught:
+        model_choice.prepare({"model": "qwen3:8b"}, ask=True)
+    assert "restart it" in caught.value.outside
+    assert ollama.asked == 1
+    assert capsys.readouterr().out == ""  # the caller says it
+
+
+def test_a_cloud_model_can_be_taken_while_ollama_is_silent(ollama, answers, capsys) -> None:
+    ollama.down = silent()
+    answers("1")
+    cfg = {"model": "qwen3:8b", "providers": {"anthropic": {"api_key": "sk-ant"}}}
+    assert model_choice.prepare(cfg, ask=True)[0].startswith("anthropic:claude")
+    assert "taking too long to answer" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("host", "hint"),
+    [
+        ("http://localhost:11434", "https://ollama.com/download"),
+        ("http://192.168.1.20:11434", "Is that address right"),
+        ("http://localhost:9999/ollama", "Is that address right"),
+    ],
+)
+def test_a_start_without_ollama_says_what_to_do(ollama, monkeypatch, capsys, host, hint) -> None:
+    if "ollama" in host:  # a proxy on this computer: Ollama is installed, and not started for it
+        monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
+    ollama.down = OllamaUnreachableError("connection refused")
+    config.save({**config.load(), "model": "qwen3:8b", "host": host})
+    assert cli._run_terminal(cli.RuntimeOptions(mode="print", prompt="hello")) == 1
+    said = " ".join("".join(capsys.readouterr()).split())
+    assert hint in said and "ollama serve" not in said
+
+
+def test_an_ollama_that_is_asleep_is_started_for_the_saved_model(ollama, monkeypatch) -> None:
+    ollama.models = [tag("qwen3:8b")]
+    ollama.down = OllamaUnreachableError("connection refused")
+
+    def start(_command, _host="") -> bool:
+        ollama.down = None
+        return True
+
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
+    monkeypatch.setattr(desktop, "start_ollama", start)
+    monkeypatch.setattr(desktop, "OLLAMA_LOOK", 0.001)
+    assert model_choice.prepare({"model": "qwen3:8b"}) == ("qwen3:8b", False)
+
+
+# -- downloading -----------------------------------------------------------------------------
+
+
+class Registry:
+    """What the fake Ollama says while it downloads: `(bytes so far, bytes in all)`, or a failure
+    to raise. When it is through, the model is installed."""
+
+    def __init__(self, ollama: Ollama) -> None:
+        self.steps: list = [(1 * GB, 5 * GB), (5 * GB, 5 * GB)]
+        self._ollama = ollama
+
+    def pull_stream(self, name: str):
+        while self.steps:
+            step = self.steps.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            yield {
+                "status": "pulling",
+                "digest": "sha256:a",
+                "completed": step[0],
+                "total": step[1],
+            }
+        self._ollama.models.append(tag(name))
+        yield {"status": "success"}
+
+    def list_models_detailed(self) -> list[dict]:
+        return self._ollama.rows()
+
+
+@pytest.fixture()
+def registry(ollama, monkeypatch):
+    """The terminal's downloads, by the app's downloader, from a registry that a test fills."""
+    fake = Registry(ollama)
+    monkeypatch.setattr(
+        model_hub,
+        "ollama_downloads",
+        lambda _client, **_kw: model_hub.PullManager(lambda: fake, retry_delays=(0.05,)),
+    )
+    monkeypatch.setattr(terminal_models._Line, "EVERY", 0.001)
+    yield fake
+    terminal_models.close()
+
+
+def test_a_model_that_is_not_here_can_be_downloaded_from_the_chat(
+    chat, ollama, registry, answers
+) -> None:
+    """The yes to "Download qwen3:8b now?" ended the program: "unexpected TypeError:
+    PullManager.__init__() got an unexpected keyword argument 'prepare'". The terminal built a
+    downloader of its own, for one that has changed since."""
+    ollama.models = [tag("llama3.2:3b")]
+    asked = answers("y")
+    said, agent = chat("/model qwen3:8b", model="llama3.2:3b")
+    assert asked == [("Download qwen3:8b (5.2 GB) now?", "y/N")]
+    assert "qwen3:8b is ready" in said
+    assert agent.model == config.load()["model"] == "qwen3:8b"
+
+
+def test_ctrl_c_stops_a_download_and_says_what_is_left_of_it(
+    chat, ollama, registry, answers, monkeypatch
+) -> None:
+    ollama.models = [tag("llama3.2:3b")]
+    registry.steps = [(1 * GB, 5 * GB)] * 100_000
+    answers("y")
+
+    def interrupted(*_a) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(terminal_models._Line, "show", interrupted)
+    said, agent = chat("/model qwen3:8b", model="llama3.2:3b")
+    assert "Stopped downloading qwen3:8b." in said
+    assert agent.model == "llama3.2:3b"
+    assert terminal_models._engines is not None
+    assert not terminal_models._engines.pulls.active()
+
+
+def test_a_download_that_waits_says_what_for_and_goes_on(registry, capsys) -> None:
+    """The line itself has room for "waiting for the connection" and no more."""
+    offline = OllamaError("dial tcp: lookup registry.ollama.ai: no such host")
+    registry.steps = [(1 * GB, 5 * GB), offline, offline, offline, (5 * GB, 5 * GB)]
+    assert terminal_models.engines({}).download("qwen3:8b")
+    said = " ".join(capsys.readouterr().out.split())
+    assert said.count("What has arrived is kept, and the download goes on") == 1
+    assert said.endswith("qwen3:8b is ready.")
+
+
+@pytest.mark.parametrize(
+    ("row", "text"),
+    [
+        ({"status": "Starting download…"}, "Starting download"),
+        ({"rate": 38e6, "eta": 79}, "42% · 2.2 of 5.2 GB · 38 MB/s · about 1 min left"),
+        ({"rate": 38e6, "eta": 12}, "42% · 2.2 of 5.2 GB · 38 MB/s · less than a minute left"),
+        ({"rate": 1e6, "eta": 8000}, "42% · 2.2 of 5.2 GB · 1 MB/s · about 2 h 10 min left"),
+        ({}, "42% · 2.2 of 5.2 GB"),
+        ({"completed": 440e6}, "8% · 440 MB of 5.2 GB"),
+        ({"stalled": 4}, "42% · 2.2 of 5.2 GB · waiting for the connection"),
+        (
+            {"status": "No internet. Trying again in 5s…", "waiting": True, "rate": 38e6},
+            "42% · 2.2 of 5.2 GB · waiting for the connection",
+        ),
+        (
+            {"status": "No internet. Trying again…", "waiting": True, "total": 0},
+            "waiting for the connection",
+        ),
+        (
+            {"completed": 5.2e9, "status": "Downloaded. Checking the files…"},
+            "Downloaded. Checking the files",
+        ),
+    ],
+)
+def test_the_line_of_a_download(row: dict, text: str) -> None:
+    """It had neither the speed nor a word about a line that is gone."""
+    whole = {"status": "Downloading…", "completed": 2.2e9, "total": 5.2e9, "waiting": False}
+    assert (
+        terminal_models.progress({**whole, "rate": None, "eta": None, "stalled": 0, **row}) == text
+    )
+
+
+def repository(repo: str, *files: tuple[str, float], architecture: str = "qwen3") -> dict:
+    """What `model_hub.repository` says of one with these `(quantization, GB)`."""
+    return {
+        "repo": repo,
+        "quants": [
+            {
+                "quant": quant,
+                "label": quant,
+                "size": int(size * GB),
+                "files": [f"{repo.rpartition('/')[2]}-{quant}.gguf"],
+                "shared": False,
+                "downloadable": True,
+                "model": f"hf.co/{repo}:{quant}",
+            }
+            for quant, size in files
+        ],
+        "architecture": architecture,
+        "context_length": 32768,
+        "cannot_chat": "",
+    }
+
+
+@pytest.fixture()
+def hub(registry, monkeypatch) -> dict[str, dict]:
+    """The repositories on Hugging Face, by name."""
+    repos: dict[str, dict] = {}
+
+    def look(repo: str) -> dict:
+        if repo not in repos:
+            raise model_hub.HubError("That repository was not found on Hugging Face.")
+        return repos[repo]
+
+    monkeypatch.setattr(model_hub, "repository", look)
+    monkeypatch.setattr(ollama_support, "unreadable", lambda *_a: "")
+    return repos
+
+
+@pytest.mark.parametrize(
+    ("typed", "question", "model"),
+    [
+        # The one that suits this computer best, and what for, instead of "latest".
+        ("gemma4", "Download gemma4:26b (18 GB)?", "gemma4:26b"),
+        ("hf.co/unsloth/Qwen3-8B-GGUF", "Download Qwen3-8B (5 GB)?", f"{HUB}:Q4_K_M"),
+        (
+            "https://huggingface.co/unsloth/Qwen3-8B-GGUF",
+            "Download Qwen3-8B (5 GB)?",
+            f"{HUB}:Q4_K_M",
+        ),
+        # A size that was named is what is meant.
+        ("hf.co/unsloth/Qwen3-8B-GGUF:q8_0", None, f"{HUB}:Q8_0"),
+        ("qwen3:8b", None, "qwen3:8b"),
+        ("somebody/their-model", None, "somebody/their-model"),
+        # Too big: said before the hours it takes, not after.
+        ("qwen3:32b", "Download it anyway?", "qwen3:32b"),
+    ],
+)
+def test_pull_finds_out_what_a_name_means(
+    chat, hub, ollama, answers, monkeypatch, typed, question, model
+) -> None:
+    monkeypatch.setattr(
+        hardware, "detect", lambda *_a: hardware.Hardware(ram=16 * GB, vram=16 * GB)
+    )
+    hub["unsloth/Qwen3-8B-GGUF"] = repository(
+        "unsloth/Qwen3-8B-GGUF", ("Q2_K", 3), ("Q4_K_M", 5), ("Q8_0", 9)
+    )
+    asked = answers("y")
+    said, _ = chat(f"/pull {typed}")
+    assert [label for label, _default in asked] == ([question] if question else [])
+    assert ollama.models[-1]["name"] == model
+    assert "is ready" in said and "switches to it" in said
+
+
+@pytest.mark.parametrize(
+    ("typed", "why"),
+    [
+        (
+            "hf.co/unsloth/Qwen3-8B-GGUF:Q9",
+            "Qwen3-8B doesn't come as Q9. It comes as: Q2_K, Q4_K_M",
+        ),
+        ("hf.co/unsloth/nothing-GGUF", "not found on Hugging Face"),
+        ("hf.co/nomic-ai/embed-GGUF", "you can't chat with it"),
+        ("hf.co/unsloth/huge-GGUF", "No size of huge runs on this computer. Needs"),
+    ],
+)
+def test_pull_says_what_cannot_be_downloaded(chat, hub, ollama, typed, why) -> None:
+    hub["unsloth/Qwen3-8B-GGUF"] = repository("unsloth/Qwen3-8B-GGUF", ("Q2_K", 3), ("Q4_K_M", 5))
+    hub["unsloth/huge-GGUF"] = repository("unsloth/huge-GGUF", ("Q2_K", 300))
+    hub["nomic-ai/embed-GGUF"] = {
+        **repository("nomic-ai/embed-GGUF", ("Q8_0", 1)),
+        "cannot_chat": "This model searches text, so you can't chat with it.",
+    }
+    said, _ = chat(f"/pull {typed}")
+    assert why in said
+    assert ollama.models == []
+
+
+def test_pull_asks_before_it_installs_another_program(chat, hub, ollama, answers) -> None:
+    """A mixture of experts larger than this computer: Magnitude runs those, and isn't here."""
+    hub["unsloth/Big-120B-A5B-GGUF"] = repository(
+        "unsloth/Big-120B-A5B-GGUF", ("Q4_K_M", 70), architecture="qwen4exp"
+    )
+    asked = answers("")
+    said, _ = chat("/pull hf.co/unsloth/Big-120B-A5B-GGUF:Q4_K_M")
+    assert "one more free program: Magnitude" in said
+    assert asked == [("Install it and download Big-120B-A5B (70 GB)?", "y/N")]
+    assert "Starting download" not in said
+
+
+def test_pull_with_words_searches(chat, hub, ollama, answers, monkeypatch) -> None:
+    """ "gemma 4" isn't a name, but it is what somebody types who looks for one."""
+    row = {"id": "a/gemma-4-12b-it-GGUF", "author": "a", "downloads": 1234, "variants": []}
+    monkeypatch.setattr(model_hub, "search_hf", lambda *_a, **_kw: [row])
+    monkeypatch.setattr(model_hub, "group_repos", lambda rows: rows)
+    asked = answers("", "9")
+    said, _ = chat("/pull gemma 4", "/pull gemma 4")
+    assert "Ollama's library 1 gemma4:" in said
+    assert "gemma-4-12b-it a · 1,234 downloads" in said
+    assert "There is no number 9 in the list" in said
+    assert asked == [("Number or name to download", "")] * 2
+
+
+def test_pull_alone_suggests_what_suits_this_computer(chat, hub, ollama, answers) -> None:
+    answers("1")
+    said, _ = chat("/pull")
+    assert "Suggested for this computer (32 GB memory, 16 GB graphics memory)" in said
+    assert "The most capable model that runs well on this computer" in said
+    assert len(ollama.models) == 1 and "is ready" in said
 
 
 # -- models that can't chat --------------------------------------------------------------------
@@ -258,15 +769,16 @@ def test_an_embedding_model_is_not_offered(chat, ollama, row) -> None:
 
 
 def test_a_model_this_ollama_cannot_run_is_not_offered(chat, ollama, monkeypatch) -> None:
-    ollama.models = [tag("hf.co/nvidia/Dory-GGUF:Q4_K_M"), tag(QWEN)]
+    ollama.models = [tag("hf.co/nvidia/Dory-GGUF:Q4_K_M", digest="dory"), tag(QWEN)]
     monkeypatch.setattr(
         ollama_support,
         "installed_problem",
-        lambda _client, name, _family: "Ollama can't run this model yet." if "Dory" in name else "",
+        # The digest tells a newer file under the same name from the one that failed.
+        lambda _client, _name, _family, digest: CANT_RUN if digest == "dory" else "",
     )
     said, agent = chat("/models", "/model dory", model=QWEN)
     assert "● 1 Qwen3-0.6B" in said
-    assert said.count("Ollama can't run this model yet") == 2
+    assert said.count(CANT_RUN) == 2
     assert agent.model == QWEN
 
 

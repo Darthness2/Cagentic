@@ -6,29 +6,52 @@ first start each had their own idea of what was installed. They all come here no
 show is what the app shows: Ollama's and Magnitude's models as one list, under the same names,
 and after them a cloud provider's once there is a key for it.
 
+`prepare` is what every start goes through: it finds the model, gets its engine going, and asks
+when that doesn't work. A chat used to open on whatever name it was given, and then every message
+failed.
+
 The trades made here:
 
   * **Nothing is remembered.** The list is asked for whenever it is looked at, because the app
     beside this terminal may have downloaded or deleted a model a second ago, and Ollama answers
     in milliseconds. Only a cloud provider's list travels over the internet, so it is left alone
     until a name isn't found on this computer.
-  * **Looking starts nothing.** Magnitude is started when one of its models is chosen. Until then
-    the list has what it had when it last ran.
+  * **Looking starts nothing, choosing does.** An installed Ollama or Magnitude that isn't running
+    is started when a model of theirs is wanted. Until then Magnitude's list is what it had when
+    it last ran.
   * **What can't chat is explained, not offered.** An embedding model, or a file this Ollama can't
     run, gets no number, and naming it gets a sentence. It used to be a choice like any other
     whose every message failed.
+  * **A model that isn't here is a download away**, which is `terminal_models`' part.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import difflib
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from . import local_models, ollama_support, ui
+from . import (
+    hardware,
+    local_models,
+    magnitude,
+    model_hub,
+    ollama_support,
+    terminal_models,
+    ui,
+)
 from .model_hub import clean_model_name
 from .model_memory import model_key
-from .ollama_client import OllamaError, can_chat
-from .providers import build_client, parse_model
+from .ollama_client import can_chat
+from .providers import (
+    _cloud_models,
+    build_client,
+    on_this_computer,
+    parse_model,
+)
+from .terminal_models import display_name, size_text
 
 _LIST = "/models shows what there is"
 LOCAL = "On this computer"
@@ -42,13 +65,18 @@ class Model:
     facts: str = ""  # "unsloth · 0.6B · Q4_K_M · 397 MB"
     group: str = LOCAL
     cant: str = ""  # why it can't be talked to, "" when it can
+    # What sets it apart: "in memory", "runs slowly", "too big for this computer".
+    notes: tuple[str, ...] = field(default=(), compare=False)
+    row: dict = field(default_factory=dict, compare=False)  # what Ollama's own list says of it
 
 
 class Unusable(Exception):
     """Why a name didn't lead to a model, as a sentence for a person.
 
-    `choices` holds the models it could have meant. `in_chat` and `outside` say what to do next,
-    because a slash command can't be typed at the shell's prompt, nor an option in the chat.
+    `choices` holds the models it could have meant, and `missing` the name of one that isn't here
+    but may be downloadable. `in_chat` and `outside` say what to do next, because a slash command
+    can't be typed at the shell's prompt, nor an option in the chat. `asked` is for what an engine
+    that was asked just now had to say: asking it again would only take as long again.
     """
 
     def __init__(
@@ -56,27 +84,17 @@ class Unusable(Exception):
         message: str,
         *,
         choices: list[Model] | None = None,
+        missing: str = "",
         in_chat: str = "",
         outside: str = "",
+        asked: bool = False,
     ) -> None:
         super().__init__(message)
         self.choices = choices or []
+        self.missing = missing
         self.in_chat = in_chat
         self.outside = outside or in_chat
-
-
-def display_name(spec: str) -> str:
-    """What the app calls a model: "Qwen3-0.6B" for `hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M`."""
-    from .gateway import model_display_name
-
-    return model_display_name(spec)[0]
-
-
-def size_text(size: int) -> str:
-    """A download's size the way the app's model menu writes it (`mmSize` in app.js)."""
-    if size >= 1e9:
-        return f"{size / 1e9:.1f} GB"
-    return f"{size / 1e6:.0f} MB" if size >= 1e6 else ""
+        self.asked = asked
 
 
 def same(spec: str, other: str) -> bool:
@@ -88,37 +106,133 @@ def same(spec: str, other: str) -> bool:
 # ------------------------------------------------------------------------- the list ----
 
 
+class _Here:
+    """What the list says of a model beside its size, asked once for the whole list."""
+
+    MEMORY = {
+        "loaded": "in memory",
+        "loading": "loading",
+        "unloading": "being unloaded",
+        "error": "couldn't be loaded",
+    }
+    FIT = {"slow": "runs slowly", "no": "too big for this computer"}
+
+    def __init__(self, cfg: dict) -> None:
+        self._inside = terminal_models.engines(cfg).in_memory()
+        self._machine, self._context = terminal_models.this_computer(cfg)
+
+    def notes(self, spec: str, family: str = "", size: int = 0) -> tuple[str, ...]:
+        """*size* 0 is for one this computer doesn't size: a cloud model, or Magnitude's."""
+        fit = hardware.verdict(
+            self._machine, size, name=spec, architecture=family, context=self._context
+        )["fit"]
+        said = (self.FIT.get(fit), self.MEMORY.get(self._inside.get(model_key(spec), "")))
+        return tuple(filter(None, said))
+
+
 def _model(
-    spec: str, params: str, quant: str, size: int, *, where: str = "", cant: str = ""
+    spec: str,
+    params: str,
+    quant: str,
+    size: int,
+    *,
+    where: str = "",
+    cant: str = "",
+    notes: tuple[str, ...] = (),
+    row: dict | None = None,
 ) -> Model:
     from .gateway import model_display_name
 
     name, owner = model_display_name(spec)
-    facts = [owner, params, quant, size_text(size), where]
-    return Model(spec, name, " · ".join(fact for fact in facts if fact), cant=cant)
+    facts = " · ".join(filter(None, [owner, params, quant, size_text(size), where]))
+    return Model(spec, name, facts, cant=cant, notes=notes, row=row or {})
 
 
-def local(cfg: dict, client: Any = None) -> tuple[list[Model], str]:
-    """What is on this computer, in the app's order, and "" or why Ollama didn't answer."""
-    client = client or build_client(cfg, "ollama")
-    problem = ""
-    try:
-        rows = client.list_models_detailed()
-    except (OllamaError, AttributeError) as exc:  # AttributeError: JSON that isn't Ollama's
-        rows, problem = [], ollama_problem(str(getattr(client, "host", "")), exc)
-    models = [
-        _model(m["name"], m["params"], m["quant"], m["size"], cant=m["unsupported"])
-        for m in local_models.installed({str(row["name"]) for row in rows})
+def _magnitudes(ollama_names: set[str], here: _Here) -> list[Model]:
+    return [
+        _model(
+            m["name"],
+            m["params"],
+            m["quant"],
+            m["size"],
+            cant=m["unsupported"],
+            notes=here.notes(m["name"]),
+        )
+        for m in local_models.installed(ollama_names)
     ]
+
+
+def local(cfg: dict, *, wake: bool = False) -> tuple[list[Model], Unusable | None]:
+    """What is on this computer, in the app's order, and why Ollama didn't answer if it didn't.
+
+    Without an answer, what it had earlier in this run stands in. With *wake*, an installed Ollama
+    that isn't running is started first.
+    """
+    from . import desktop
+
+    client = build_client(cfg, "ollama")
+    with ui.Spinner("looking for models") as spinner:
+        here = on_this_computer(cfg)
+        problem = here.problem
+        stopped = bool(problem) and desktop.ollama_state(client) == "stopped"
+        if wake and stopped:
+            if desktop._can_start(client.host):
+                spinner.set_label("starting Ollama")
+            problem = desktop.wake_ollama(client)
+            if not problem:
+                here = on_this_computer(cfg)
+                problem, stopped = here.problem, False
+        about = _Here(cfg)
+        models = [
+            *_magnitudes({str(row["name"]) for row in here.ollama}, about),
+            *_ollamas(client, here.ollama, about),
+        ]
+        specs = [m.spec for m in models]
+        models = [replace(m, name=display_name(m.spec, specs)) for m in models]
+    return models, _trouble(client.host, problem, stopped) if problem else None
+
+
+def _trouble(host: str, problem: str, stopped: bool) -> Unusable:
+    """Why Ollama's list didn't come, with what to do about it in a terminal."""
+    from . import desktop
+
+    here = desktop._is_local_host(host)
+    if stopped and here and not (desktop.ollama_launch_command() or desktop._is_a_service(host)):
+        page = desktop.OLLAMA_DOWNLOAD_URL
+        return Unusable(
+            problem,
+            in_chat=f"get it at {page}, then try again",
+            outside=f"get it at {page}, then run this again. For a cloud model instead: "
+            "cagentic --login openai (or anthropic)",
+            asked=True,
+        )
+    if "long to answer" in problem:
+        return Unusable(
+            problem, in_chat="it may be busy; try again in a minute, or restart it", asked=True
+        )
+    if here and urlparse(host).port == 11434:
+        return Unusable(problem, asked=True)  # it says what to do
+    return Unusable(
+        problem,
+        in_chat="is that address right? /host changes it",
+        outside="is that address right? It comes from --host, OLLAMA_HOST or your settings",
+        asked=True,
+    )
+
+
+def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
+    models = []
     for row in rows:
         raw = row.get("details")
         details: dict = raw if isinstance(raw, dict) else {}
-        name = str(row["name"])
+        name, size = str(row["name"]), int(row.get("size") or 0)
+        family, away = str(details.get("family") or ""), bool(row.get("remote_host"))
         if not can_chat(row):
             cant = "It only makes embeddings, which are for searching, so it can't chat."
         elif name.startswith(("hf.co/", "huggingface.co/")):
             # Ollama's own library only has what Ollama runs, so that isn't asked.
-            cant = ollama_support.installed_problem(client, name, str(details.get("family") or ""))
+            digest = str(row.get("digest") or "")
+            cant = ollama_support.installed_problem(client, name, family, digest)
         else:
             cant = ""
         models.append(
@@ -126,39 +240,42 @@ def local(cfg: dict, client: Any = None) -> tuple[list[Model], str]:
                 name,
                 str(details.get("parameter_size") or ""),
                 str(details.get("quantization_level") or ""),
-                int(row.get("size") or 0),
-                where="runs on Ollama's servers" if row.get("remote_host") else "",
+                size,
+                where="runs on Ollama's servers" if away else "",
                 cant=cant,
+                notes=() if away else here.notes(name, family, size),
+                row=row,
             )
         )
-    return models, problem
-
-
-def cloud(cfg: dict) -> list[Model]:
-    """The models of every provider there is a key for."""
-    models = []
-    for provider, label in CLOUD.items():
-        try:
-            listed = build_client(cfg, provider).list_models()
-        except RuntimeError:  # no key
-            continue
-        models += [Model(spec, parse_model(spec)[1], group=label) for spec in listed]
     return models
 
 
-def ollama_problem(host: str, exc: Exception) -> str:
-    """Why Ollama's list didn't come, without the exception's own words."""
-    import requests
+def cloud(cfg: dict) -> tuple[list[Model], list[Unusable]]:
+    """The chat models of every provider there is a key for, and each key that isn't accepted."""
+    models, refused = [], []
+    with ui.Spinner("looking at your cloud providers"):
+        for provider, label in CLOUD.items():
+            try:
+                listed = _cloud_models(cfg, provider)
+            except RuntimeError:  # no key
+                continue
+            models += [Model(spec, parse_model(spec)[1], group=label) for spec in listed]
+            if not listed:
+                refused.append(
+                    Unusable(
+                        f"{label} doesn't accept the saved key.",
+                        in_chat=f"put in a new one with /login {provider}",
+                        outside=f"put in a new one with: cagentic --login {provider}",
+                    )
+                )
+    return models, refused
 
-    cause = exc.__cause__
-    if isinstance(cause, requests.Timeout):
-        return f"Ollama didn't answer in time at {host}."
-    if isinstance(cause, requests.HTTPError):
-        status = getattr(cause.response, "status_code", 0)
-        return f"Ollama answered with an error ({status}) at {host}."
-    if isinstance(cause, ValueError) or isinstance(exc, AttributeError):
-        return f"Something other than Ollama answers at {host}."
-    return f"Ollama isn't running at {host}."
+
+def everything(cfg: dict, *, wake: bool = False) -> tuple[list[Model], list[Unusable]]:
+    """The whole list, and what is missing from it and why."""
+    models, trouble = local(cfg, wake=wake)
+    clouds, refused = cloud(cfg)
+    return models + clouds, [trouble, *refused] if trouble else refused
 
 
 def show(models: list[Model], current: str = "") -> list[str]:
@@ -166,35 +283,57 @@ def show(models: list[Model], current: str = "") -> list[str]:
 
     Answers the specs in the order shown, so that a number keeps meaning the row it stood beside.
     """
+    label = CLOUD.get(parse_model(current)[0], "")
+    if label and not any(same(m.spec, current) for m in models):
+        # A provider's newest models aren't always in its list, and this one is being used.
+        ours = Model(current, parse_model(current)[1], group=label)
+        others = [m.group for m in models]
+        models = list(models)
+        models.insert(others.index(label) if label in others else len(models), ours)
     columns = ui.width()
     unfit = [m for m in models if m.cant]
     models = [m for m in models if not m.cant]
+    used = [bool(current) and same(m.spec, current) for m in models]
+    facts = [
+        " · ".join(filter(None, [m.facts, *m.notes, "current" if mine else ""]))
+        for m, mine in zip(models, used, strict=True)
+    ]
     # Facts sit beside the names while the longest name leaves them room, else below.
     longest = max((ui._vlen(m.name) for m in models), default=0)
-    room = max((ui._vlen(m.facts) for m in models), default=0) + 12
-    beside = longest + room + 9 <= columns
+    beside = longest + max(map(ui._vlen, facts), default=0) + 9 <= columns
     group = ""
     for number, model in enumerate(models, 1):
         if model.group != group:
             group = model.group
             print()
-            print("  " + ui.color(group, ui.MUTED))
-        used = bool(current) and same(model.spec, current)
-        facts = " · ".join(filter(None, [model.facts, "current" if used else ""]))
-        lead = ui.color("●" if used else " ", ui.GLOW) + ui.color(f" {number:>2}  ", ui.DUSK)
+            for line in ui._wrap_visible(group, max(1, columns - 2)):
+                print("  " + ui.color(line, ui.MUTED))
+        lead = ui.color("●" if used[number - 1] else " ", ui.GLOW)
+        lead += ui.color(f" {number:>2}  ", ui.DUSK)
         name = ui.truncate(ui.single_line(model.name), max(1, columns - 9))
-        if beside and facts:
+        said = facts[number - 1]
+        if beside and said:
             name = ui._pad(name, longest)
-            print(f"  {lead}{ui.color(name, ui.SURFACE)}  {ui.color(facts, ui.MUTED)}")
+            print(f"  {lead}{ui.color(name, ui.SURFACE)}  {ui.color(said, ui.MUTED)}")
             continue
         print(f"  {lead}{ui.color(name, ui.SURFACE)}")
-        for line in ui._wrap_visible(facts, max(1, columns - 10)) if facts else []:
+        for line in ui._wrap_visible(said, max(1, columns - 10)) if said else []:
             print("        " + ui.color(line, ui.MUTED))
     if unfit:
         print()
     for model in unfit:
         ui.meta(f"not in the list: {model.name}. {model.cant}")
     return [m.spec for m in models]
+
+
+def _wake_magnitude(model: Model) -> None:
+    with ui.Spinner("starting Magnitude, which runs this model"):
+        running = magnitude.engine.ensure()
+    if not running:
+        raise Unusable(
+            f"Magnitude, which runs {model.name}, didn't start.",
+            in_chat="try again in a minute, or pick another model",
+        )
 
 
 # --------------------------------------------------------------------- naming one ----
@@ -212,48 +351,114 @@ def find(typed: str, models: list[Model]) -> list[Model]:
     if name != text:  # it said which provider
         models = [m for m in models if parse_model(m.spec)[0] == provider]
     whole = [m for m in models if model_key(parse_model(m.spec)[1]) == model_key(name)]
+    whole = whole or [m for m in models if m.name.casefold() == name.casefold()]
     if whole:
         return whole[:1]
     words = name.casefold().split()
     return [m for m in models if words and all(w in f"{m.spec} {m.name}".casefold() for w in words)]
 
 
-def resolve(typed: str, cfg: dict, *, client: Any = None, shown: list[str] | None = None) -> Model:
-    """The one model *typed* means. Raises `Unusable` when it means none, or several.
+def _number(typed: str) -> int | None:
+    text = typed.strip().removeprefix("#")
+    return int(text) if text.isdecimal() else None
 
-    *client* is an Ollama client that is already set up, and *shown* the specs of the list a number
-    refers to; without one it is the list `/models` would show now.
+
+def resolve(
+    typed: str,
+    cfg: dict,
+    *,
+    shown: list[str] | None = None,
+    exact: bool = False,
+    wake: bool = True,
+) -> Model:
+    """The one model *typed* means, with its engine running unless *wake* is off.
+
+    Raises `Unusable` when it means none, or several. *shown* are the specs of the list a number
+    refers to; without one it is the list `/models` would show now. A name out of the settings is
+    *exact*: with `qwen3:8b` gone, answering with `qwen3:8b-q8_0` instead would be another model
+    than the one that was chosen.
     """
     typed = typed.strip()
     provider, name = parse_model(typed)
     if provider in CLOUD:
-        return _cloud_model(provider, name, cfg)
-    models, problem = local(cfg, client)
-    number = typed.removeprefix("#")
-    if number.isdecimal():
-        specs = shown
-        if specs is None:
-            specs = [m.spec for m in [*models, *cloud(cfg)] if not m.cant]
-        if not 1 <= int(number) <= len(specs):
-            count = f"it has {len(specs)}" if specs else "it's empty"
-            raise Unusable(f"There is no number {number} in the list: {count}.", in_chat=_LIST)
-        spec = specs[int(number) - 1]
-        if parse_model(spec)[0] in CLOUD:
-            return _cloud_model(*parse_model(spec), cfg)
-        typed = spec
-    found = find(typed, models) or find(typed, cloud(cfg))
+        return _cloud_model(provider, name, cfg, look=not exact)
+    number = None if exact else _number(typed)
+    if number is not None and shown is not None:
+        return resolve(_row(number, shown), cfg, wake=wake)
+    if provider == "magnitude":
+        if magnitude.executable() is None:
+            raise Unusable(
+                f"{display_name(typed)} runs with Magnitude, which isn't installed here.",
+                in_chat="the Cagentic app sets it up when you download a model that needs it",
+            )
+        # Ollama isn't asked: on Windows a refused connection to it takes seconds.
+        with ui.Spinner("looking for the model"):
+            models, trouble = _magnitudes(set(), _Here(cfg)), None
+    else:
+        models, trouble = local(cfg, wake=wake)
+    if number is not None:
+        listed = [m.spec for m in [*models, *cloud(cfg)[0]] if not m.cant]
+        if not listed and trouble:
+            raise trouble
+        return resolve(_row(number, listed), cfg, wake=wake)
+    found = [m for m in find(typed, models) if not exact or same(m.spec, typed)]
+    if not found and not exact:
+        found = find(typed, cloud(cfg)[0])
     if len(found) > 1:
         found = [m for m in found if not m.cant] or found[:1]
     if len(found) > 1:
-        raise Unusable(f"'{typed}' fits more than one model.", choices=found)
+        raise Unusable(
+            f"'{typed}' fits more than one model.",
+            choices=found,
+            outside=_names(found, "it could be"),
+        )
     if not found:
-        raise Unusable(problem or f"'{typed}' isn't installed.", in_chat=_LIST)
+        raise trouble or _not_installed(typed, models)
     if found[0].cant:
         raise Unusable(f"{found[0].name} can't be used here. {found[0].cant}", in_chat=_LIST)
+    if wake and parse_model(found[0].spec)[0] == "ollama" and trouble:
+        raise trouble  # the list is an earlier one, and nothing runs the model
+    if wake and local_models.is_big(found[0].spec):
+        _wake_magnitude(found[0])
     return found[0]
 
 
-def _cloud_model(provider: str, name: str, cfg: dict) -> Model:
+def _row(number: int, shown: list[str]) -> str:
+    if 1 <= number <= len(shown):
+        return shown[number - 1]
+    count = f"it has {len(shown)}" if shown else "it's empty"
+    raise Unusable(f"There is no number {number} in the list: {count}.", in_chat=_LIST)
+
+
+def _names(models: list[Model], lead: str, limit: int = 6) -> str:
+    names = [m.name for m in models if not m.cant]
+    more = f" and {len(names) - limit} more" if len(names) > limit else ""
+    return f"{lead}: {', '.join(names[:limit])}{more}" if names else "no model is installed"
+
+
+def _not_installed(typed: str, models: list[Model]) -> Unusable:
+    provider, name = parse_model(clean_model_name(typed))
+    message = f"{name if provider == 'ollama' else display_name(typed)} isn't installed."
+    # Wide enough for a slip of the finger, and too narrow to offer 8b for 14b.
+    names = {m.name.casefold(): m.name for m in models if not m.cant}
+    near = difflib.get_close_matches(name.casefold(), names, n=1, cutoff=0.85)
+    if near:
+        message += f" Did you mean {names[near[0]]}?"
+    # A single word is somebody looking for an installed model, unless it names one of Ollama's.
+    known = any(name.casefold() == entry["name"] for entry in model_hub.OLLAMA_LIBRARY)
+    full = known or ":" in name or "/" in name
+    missing = name if provider == "ollama" and full and model_hub.valid_model_name(name) else ""
+    return Unusable(
+        message,
+        missing=missing,
+        in_chat=_LIST,
+        outside=f"download it with: ollama pull {missing}"
+        if missing
+        else _names(models, "installed"),
+    )
+
+
+def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> Model:
     label = CLOUD[provider]
     try:
         client = build_client(cfg, provider)
@@ -263,7 +468,224 @@ def _cloud_model(provider: str, name: str, cfg: dict) -> Model:
             in_chat=f"add one with /login {provider}",
             outside=f"add one with: cagentic --login {provider}",
         ) from None
-    listed = {spec.casefold(): spec for spec in client.list_models()}
-    # A provider's newest models aren't always in its list, so an unknown name is taken as typed.
-    spec = listed.get(f"{provider}:{name}".casefold(), f"{provider}:{name}")
+    spec = f"{provider}:{name}"
+    if look:
+        with ui.Spinner(f"asking {label}"):
+            listed = {known.casefold(): known for known in client.list_models()}
+        # A provider's newest models aren't always in its list, so an unknown name stays as typed.
+        spec = listed.get(spec.casefold(), spec)
     return Model(spec, parse_model(spec)[1], group=label)
+
+
+# ------------------------------------------------------------------------ choosing ----
+
+
+def _suggested(cfg: dict) -> list[Model]:
+    """What the app's "For this PC" page suggests: `Gateway.model_recommendations`."""
+    with ui.Spinner("looking at this computer"):
+        machine, context = terminal_models.this_computer(cfg)
+        here = on_this_computer(cfg)
+        found = model_hub.recommend(machine, context, [*here.ollama, *here.magnitude])
+        picks = [p for p in found if not p["have"]]
+        limit = 2 - sum(p["role"] == "big" for p in picks)
+        known = [str(m["name"]) for m in (*here.ollama, *here.magnitude)]
+        known += [p["model"] for p in found]
+        picks += local_models.big_picks(machine, limit, context, known)
+    facts = hardware.describe(machine, context)["facts"]
+    title = f"Suggested for this computer ({', '.join(facts)})" if facts else "Suggested"
+    return [
+        Model(
+            p["model"],
+            p.get("title") or p["model"],
+            f"about {size_text(p['size'])} · {p['why']}",
+            group=title,
+        )
+        for p in picks
+    ]
+
+
+def _found(words: str, cfg: dict) -> list[Model]:
+    """Models to download that several words fit: the top of what the app's search shows."""
+    trouble, repos = "", []
+    with ui.Spinner(f"looking for {words}"):
+        families = model_hub.search_library(words, *terminal_models.this_computer(cfg))[:4]
+        try:
+            repos = model_hub.group_repos(model_hub.search_hf(words, limit=100))[:6]
+        except model_hub.HubError as exc:
+            trouble = str(exc)
+    if trouble:
+        ui.warn(trouble)
+    found = []
+    for row in families:
+        size = row["best"] or next(iter(row["about"]))
+        spec = f"{row['name']}:{size}" if size else row["name"]
+        facts = f"about {size_text(row['about'][size])} · {row['desc']}"
+        found.append(Model(spec, spec, facts, group="Ollama's library"))
+    for repo in repos:
+        spec, by = f"hf.co/{repo['id']}", repo["author"]
+        facts = f"{by} · {repo['downloads']:,} downloads"
+        found.append(Model(spec, display_name(spec, ()), facts, group="Hugging Face"))
+    return found
+
+
+def pull(typed: str, cfg: dict) -> str:
+    """Download what *typed* means. Without a name it is one of the models that suit this computer,
+    and with words that are no name one of those they fit.
+
+    Answers the name it can be used by, or "". Ctrl+C and Ctrl+D go through to the caller.
+    """
+    if not typed or " " in clean_model_name(typed):
+        offers = _found(typed, cfg) if typed else _suggested(cfg)
+        if not offers:
+            ui.warn(f"Nothing was found for {typed}." if typed else "There is nothing to suggest.")
+            return ""
+        print()
+        ui.heading("Download a model")
+        shown = show(offers)
+        print()
+        ui.meta("or any other name from ollama.com/library or huggingface.co")
+        typed = ui.input_prompt("Number or name to download").strip()
+        number = _number(typed)
+        if number is not None:
+            try:
+                typed = _row(number, shown)
+            except Unusable as exc:
+                ui.warn(str(exc))
+                return ""
+    return terminal_models.engines(cfg).fetch(typed, ask=False) if typed else ""
+
+
+def choose(
+    cfg: dict,
+    *,
+    current: str = "",
+    among: list[Model] | None = None,
+    trouble: Unusable | None = None,
+    first: bool = False,
+) -> Model:
+    """Ask which model to use until the answer is one that can be talked to.
+
+    *current* is the one marked in the list and taken on Enter, *among* the few to list when the
+    name already given fits those, and *trouble* why Ollama has none to add. On a *first* start
+    with just one model there is nothing to ask. Raises `Unusable` when there is nothing to choose
+    from; Ctrl+C and Ctrl+D go through to the caller.
+    """
+    from . import desktop
+
+    models = among or []
+    refused: list[Unusable] = []
+    if not among:
+        if trouble:
+            models = _magnitudes(set(), _Here(cfg))
+        else:
+            models, trouble = local(cfg, wake=True)
+        clouds, refused = cloud(cfg)
+        models += clouds
+    usable = [m for m in models if not m.cant]
+    if not usable and trouble:
+        raise trouble
+    if first and len(usable) == 1:
+        if local_models.is_big(usable[0].spec):
+            _wake_magnitude(usable[0])
+        ui.info(f"Using {usable[0].name}, the only model here.")
+        return usable[0]
+    print()
+    ui.heading("Choose a model")
+    for exc in [trouble, *refused] if trouble else refused:
+        ui.warn(str(exc))
+    offers = [] if usable else _suggested(cfg)
+    if not usable:
+        ui.info("There is no model here to chat with yet, so the first step is a download.")
+    shown = show([*models, *offers], current)
+    print()
+    default = ""
+    if usable:
+        start = next((s for s in shown if current and same(s, current)), "")
+        start = start or desktop.pick_installed_model([m.row for m in usable if m.row]) or shown[0]
+        default = str(shown.index(start) + 1)
+        ui.meta("or type another model's name, like qwen3:8b, to download it")
+    else:
+        ui.meta("or any other name from ollama.com/library or huggingface.co")
+    label = "Number or name" if usable else "Number or name to download"
+    while True:
+        answer = ui.input_prompt(label, default).strip() or default
+        if not answer:
+            ui.meta("type one of the numbers, or Ctrl+C to leave")
+            continue
+        try:
+            return resolve(answer, cfg, shown=shown)
+        except Unusable as exc:
+            missing = exc.missing
+            if not (offers and missing):
+                ui.warn(str(exc))
+            if exc.choices:
+                shown, default = show(exc.choices, current), ""
+                print()
+            elif not missing and exc.outside:
+                ui.meta(exc.outside)
+        # Asked for a download, a name is an answer. Asked for a model, it may be a slip.
+        fetched = missing and terminal_models.engines(cfg).fetch(missing, ask=not offers)
+        if fetched:
+            return resolve(fetched, cfg)
+
+
+def project_model(workspace: Path) -> str:
+    """The model a project's own settings name, or "".
+
+    Its `settings.json` is committed and arrives with `git clone`, so it may not send a chat that
+    runs on this computer to a cloud provider. Only the person's own `settings.local.json` may.
+    """
+    from .permissions import project_settings
+
+    named = ""
+    for filename, data in project_settings(workspace):
+        model = data.get("model")
+        if not isinstance(model, str) or not model.strip():
+            continue
+        if parse_model(model.strip())[0] in CLOUD and not filename.endswith(".local.json"):
+            continue
+        named = model.strip()
+    return named
+
+
+def prepare(
+    cfg: dict, *, named: str = "", project: str = "", ask: bool = False
+) -> tuple[str, bool]:
+    """The model a run starts with, its engine running, and whether it was chosen just now.
+
+    *named* is what this run asked for (`-m`, CAGENTIC_MODEL) and *project* what the project's
+    settings name; otherwise it is the saved one. When it can't be used, *ask* leads to the
+    question which one to use instead, and without it `Unusable` says what is wrong.
+    """
+    raw = cfg.get("model")
+    saved = raw.strip() if isinstance(raw, str) else ""
+    if project and not named:
+        try:
+            model = resolve(project, cfg, exact=True)
+            if ask and not (saved and same(model.spec, saved)):
+                ui.meta(f"this project uses {model.name}")
+            return model.spec, False
+        except Unusable as exc:
+            if ask or not saved:
+                ui.warn(f"This project is set to {project}. {exc}")
+    among, trouble = None, None
+    if named or saved:
+        try:
+            return resolve(named or saved, cfg, exact=not named).spec, False
+        except Unusable as exc:
+            if not named and exc.missing:
+                exc.args = (f"{exc} It's the one in your settings.",)
+            if not ask:
+                raise
+            if exc.asked:
+                trouble = exc  # said beside what there is to choose from without that engine
+            else:
+                ui.warn(str(exc))
+            among = exc.choices
+    elif not ask:
+        raise Unusable(
+            "No model is chosen yet.",
+            outside="choose one with: cagentic --setup, or name one with -m",
+        )
+    first = not (named or saved)
+    return choose(cfg, among=among, trouble=trouble, first=first).spec, not named

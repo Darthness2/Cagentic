@@ -29,6 +29,7 @@ from . import (
     config,
     model_choice,
     sessions,
+    terminal_models,
     ui,
 )
 from . import diff as _diff
@@ -40,10 +41,13 @@ from . import (
     reminders as _reminders,
 )
 from .agent import Agent
-from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon, _normalize_host
+from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon
 from .prompt import ALL_COMMANDS, Prompt
 from .providers import (
     build_client as _build_client,
+)
+from .providers import (
+    ollama_host as _ollama_host,
 )
 from .providers import (
     parse_model as _parse_model_provider,
@@ -78,24 +82,21 @@ def _model_value(ctx: click.Context, param: click.Parameter, value: str | None) 
     return value
 
 
+# What the person's environment says, which `--host` and `/host` overrule for one run.
+_OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "")
+_NOT_AN_ADDRESS = "That address can't be used. It should look like http://localhost:11434"
+
+
 def _host_value(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
     value = _nonempty(ctx, param, value)
     if value is None:
         return None
-    try:
-        from urllib.parse import urlparse
+    from .gateway import ollama_address
 
-        normalized = _normalize_host(value)
-        parsed = urlparse(normalized)
-        _ = parsed.port
-    except ValueError as exc:
-        raise click.BadParameter(f"must be a valid HTTP(S) host: {exc}", param=param) from None
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or any(char.isspace() for char in normalized)
-    ):
-        raise click.BadParameter("must be a valid HTTP(S) host", param=param)
+    try:
+        ollama_address(value)
+    except ValueError:
+        raise click.BadParameter(_NOT_AN_ADDRESS, param=param) from None
     return value
 
 
@@ -271,47 +272,6 @@ def _print_context(
     return 0
 
 
-def _pick_model_interactive(client: OllamaClient) -> str | None:
-    try:
-        with ui.Spinner("connecting to Ollama"):
-            models = _list_models_with_retry(client)
-    except OllamaError as e:
-        ui.error(str(e))
-        ui.warn("Is `ollama serve` running?")
-        return None
-
-    print()
-    ui.heading("Choose a model")
-    ui.info("Select the Ollama model Cagentic should use.")
-    if models:
-        print()
-        for i, m in enumerate(models, 1):
-            prefix = f"  {i:>2}  "
-            print(
-                ui.color(prefix, ui.DUSK)
-                + ui.color(ui.truncate(ui.single_line(m), ui.width() - 6), ui.SURFACE)
-            )
-        print()
-        prompt = "Model number or name"
-    else:
-        ui.warn("No models installed locally.")
-        ui.warn("Suggested: qwen3-coder:30b (~18 GB) · qwen3:14b (~9 GB) · qwen3:8b (~5 GB)")
-        prompt = "Model name"
-
-    try:
-        ans = ui.input_prompt(prompt).strip()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return None
-    if not ans:
-        return None
-    if ans.isdigit() and models:
-        idx = int(ans) - 1
-        if 0 <= idx < len(models):
-            return models[idx]
-    return ans
-
-
 def print_help(workspace: Path | None = None) -> None:
     """Render the shared command catalog as a responsive reference.
 
@@ -414,9 +374,9 @@ def print_tools(agent: Agent) -> None:
         for line in textwrap.wrap(body, max(1, ui.width() - 6)):
             print("      " + ui.color(line, ui.MUTED if on else ui.SOFT))
     print()
-    mode = "native" if agent.tools_enabled else "text-protocol fallback"
+    how = "" if agent.tools_enabled else ", described in words because it can't use them by itself"
     sent = len({n for g in active for n in TOOL_GROUPS.get(g, ()) if n in known})
-    ui.info(f"{sent} of {len(known)} tools sent to the model · mode: {mode}")
+    ui.info(f"{sent} of {len(known)} tools sent to the model{how}")
 
 
 def _reminder_miss(rid: str) -> str:
@@ -437,14 +397,6 @@ def _client_provider(client) -> str:
         if name.startswith(provider):
             return provider.lower()
     return "ollama"
-
-
-def _ollama_client(agent: Agent) -> Any:
-    """The client of the model in use when that is Ollama's, else None.
-
-    It knows the address `/host` or `--host` gave for this session, which a new one would not.
-    """
-    return agent.client if _client_provider(agent.client) == "ollama" else None
 
 
 def _set_live_provider_key(agent: Agent, service: str, secret: str | None) -> bool:
@@ -725,7 +677,8 @@ def _print_sessions(active_id: str | None = None) -> list[dict]:
         turns = int(s.get("turns") or 0)
         metadata = ui.sanitize(
             f"{s.get('id', '')} · {sessions.fmt_time(s.get('updated_at') or 0)} · "
-            f"{turns} {'turn' if turns == 1 else 'turns'} · {s.get('model', '?')}"
+            f"{turns} {'turn' if turns == 1 else 'turns'} · "
+            f"{terminal_models.display_name(str(s.get('model') or '?'))}"
         )
         for line in textwrap.wrap(
             metadata,
@@ -855,6 +808,9 @@ def repl(
     cfg: dict,
     resumed: dict | None = None,
 ) -> int:
+    # The models in the order `/models` last showed them, which is what a number refers to.
+    shown_models: list[str] | None = None
+
     def _refresh_live_prompts() -> None:
         agent.engine.refresh_system_prompt()
 
@@ -866,6 +822,57 @@ def repl(
 
     def _active_spec() -> str:
         return agent.state.active_model_spec or agent.model
+
+    def _active_name() -> str:
+        return terminal_models.display_name(_active_spec())
+
+    def _has_tools() -> bool:
+        """Not `agent.tools_enabled`: without that the model has them too, described in words."""
+        from .tools import active_groups
+
+        return bool(active_groups(agent.state.tool_groups))
+
+    def _pick_model(typed: str) -> model_choice.Model | None:
+        """The model `/model` asks for, its engine running. None after saying why there is none."""
+        nonlocal shown_models
+        try:
+            return model_choice.resolve(typed, cfg, shown=shown_models)
+        except model_choice.Unusable as exc:
+            ui.warn(str(exc))
+            if exc.choices:
+                shown_models = model_choice.show(exc.choices, _active_spec())
+                print()
+                ui.meta("pick one with /model <number>, or add another word")
+            elif exc.missing:
+                return _download_for(exc.missing)
+            elif exc.in_chat:
+                ui.meta(exc.in_chat)
+        except KeyboardInterrupt:
+            print()
+        return None
+
+    def _download_for(name: str) -> model_choice.Model | None:
+        try:
+            fetched = terminal_models.engines(cfg).fetch(name)
+            if fetched:
+                return model_choice.resolve(fetched, cfg)
+        except model_choice.Unusable as exc:
+            ui.warn(str(exc))
+        except (EOFError, KeyboardInterrupt):
+            print()
+        return None
+
+    def _say_what_is_there() -> None:
+        """Whether Ollama answers at its new address, and has the model that is in use."""
+        models, trouble = model_choice.local(cfg)
+        spec = _active_spec()
+        if trouble:
+            ui.warn(str(trouble))
+        elif _parse_model_provider(spec)[0] == "ollama" and not any(
+            model_choice.same(m.spec, spec) for m in models
+        ):
+            ui.warn(f"{_active_name()}, the current model, isn't there.")
+            ui.meta("/models shows what is")
 
     def _persist_config(*keys: str) -> bool:
         if agent.state.dry_run:
@@ -893,9 +900,9 @@ def repl(
             return False
 
     ui.banner(
-        agent.model,
+        _active_name(),
         str(agent.state.workspace),
-        tools_enabled=agent.tools_enabled,
+        tools_enabled=_has_tools(),
         user_name=agent.state.user_name,
         version=__version__,
         plan_mode=agent.state.plan_mode,
@@ -925,7 +932,7 @@ def repl(
     if callable(set_context_provider):
         set_context_provider(
             lambda: {
-                "model": agent.state.active_model_spec or agent.model,
+                "model": _active_name(),
                 "workspace": agent.state.workspace,
                 "mode": (
                     "dry run" if agent.state.dry_run else "plan" if agent.state.plan_mode else "act"
@@ -937,7 +944,7 @@ def repl(
                     if agent.state.approval_mode == "accept_edits"
                     else "ask changes"
                 ),
-                "tools": "tools on" if agent.tools_enabled else "tools off",
+                "tools": "tools on" if _has_tools() else "tools off",
                 # Cached for a few seconds inside branch_label — the toolbar
                 # repaints per keystroke and must not shell out to git that often.
                 "branch": _branch_label(agent.state.workspace),
@@ -952,8 +959,6 @@ def repl(
 
     last_user_input = ""
     retry_messages: list[dict] | None = None
-    # The models in the order `/models` last showed them, which is what a number refers to.
-    shown_models: list[str] | None = None
     # Type-ahead: lets the user compose while the model streams. Constructed
     # once and reused; a no-op when the terminal can't support it.
     from .typeahead import TypeAhead
@@ -1067,7 +1072,7 @@ def repl(
                 "delete": "/delete <id|number>",
                 "diff": "/diff [N]",
                 "effort": "/effort [low|medium|high]",
-                "host": "/host [url]",
+                "host": "/host [address]",
                 "logout": "/logout github|openai|anthropic",
                 "plan": "/plan [on|off]",
                 "resume": "/resume [id|number]",
@@ -1088,6 +1093,7 @@ def repl(
                     "login",
                     "logout",
                     "new",
+                    "pull",
                     "rename",
                     "save",
                     "set",
@@ -1709,7 +1715,7 @@ def repl(
                 _row("name", agent.state.user_name or "(not set — /name <your name>)")
                 _row("workspace", str(agent.state.workspace))
                 _row("home", str(Path.home()))
-                _row("tools", "native" if agent.tools_enabled else "text-protocol fallback")
+                _row("tools", "on" if agent.tools_enabled else "described to the model in words")
                 _row("groups", ", ".join(sorted(groups)))
                 _row("stream", "on" if agent.engine.stream else "off")
                 if isinstance(agent.client, OllamaClient):
@@ -1776,24 +1782,14 @@ def repl(
                 continue
             if cmd == "model":
                 if not full_arg:
-                    ui.info(f"current model: {_active_spec()}")
+                    ui.info(f"current model: {_active_name()}")
                     ui.meta("use /models, then /model <number|unique words>")
                     continue
-                try:
-                    with ui.Spinner("looking for the model"):
-                        picked = model_choice.resolve(
-                            full_arg, cfg, client=_ollama_client(agent), shown=shown_models
-                        )
-                    _activate_live_model(picked.spec)
-                except model_choice.Unusable as exc:
-                    ui.warn(str(exc))
-                    if exc.choices:
-                        shown_models = model_choice.show(exc.choices, _active_spec())
-                        print()
-                        ui.meta("pick one with /model <number>, or add another word")
-                    elif exc.in_chat:
-                        ui.meta(exc.in_chat)
+                picked = _pick_model(full_arg)
+                if picked is None:
                     continue
+                try:
+                    _activate_live_model(picked.spec)
                 except RuntimeError as exc:
                     ui.error(str(exc))
                     continue
@@ -1802,54 +1798,62 @@ def repl(
                     continue
                 agent.tools_enabled = bool(_tools_supported(cfg, _active_spec()))
                 _refresh_live_prompts()
-                suffix = f" · matched '{full_arg}'" if picked.spec != full_arg else ""
-                ui.info(f"switched to {picked.spec} (saved){suffix}")
+                ui.info(f"switched to {picked.name}, and saved")
                 continue
             if cmd == "models":
-                with ui.Spinner("looking for models"):
-                    models, problem = model_choice.local(cfg, _ollama_client(agent))
-                    models += model_choice.cloud(cfg)
+                provider, _name = _parse_model_provider(_active_spec())
+                try:
+                    # Somebody who talks to one of Ollama's models needs it running anyway.
+                    models, troubles = model_choice.everything(cfg, wake=provider == "ollama")
+                except KeyboardInterrupt:
+                    print()
+                    continue
                 print()
                 ui.heading("Models")
                 shown_models = model_choice.show(models, _active_spec())
                 print()
-                if problem:
-                    ui.warn(problem)
-                elif not any(model_choice.same(m.spec, _active_spec()) for m in models):
-                    ui.warn(f"{_active_spec()}, the current model, isn't installed.")
+                for trouble in troubles:
+                    ui.warn(str(trouble))
+                    if trouble.in_chat:
+                        ui.meta(trouble.in_chat)
+                here = provider in ("ollama", "magnitude") and not troubles
+                if here and not any(model_choice.same(m.spec, _active_spec()) for m in models):
+                    ui.warn(f"{_active_name()}, the current model, isn't installed.")
                 if models:
                     ui.meta("switch with /model <number or name>")
                 continue
+            if cmd == "pull":
+                try:
+                    fetched = model_choice.pull(full_arg, cfg)
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    continue
+                if fetched:
+                    ui.meta(f"/model {terminal_models.display_name(fetched)} switches to it")
+                continue
             if cmd == "host":
-                # Only the Ollama client has a host; the cloud clients don't,
-                # so reading/setting .host on them raised AttributeError (bare
-                # /host) or silently set a dead attribute.
-                if not isinstance(agent.client, OllamaClient):
-                    ui.warn(
-                        f"/host applies to Ollama only — currently on "
-                        f"{_client_provider(agent.client)}. "
-                        f"Switch back with /model <ollama-model> first."
-                    )
-                elif not arg1:
-                    ui.info(f"current host: {agent.client.host}")
-                else:
-                    # The client's host setter normalizes (adds scheme/port,
-                    # rewrites bind-all 0.0.0.0 to a routable loopback).
-                    try:
-                        agent.client.host = arg1
-                    except (TypeError, ValueError) as exc:
-                        ui.error(f"invalid Ollama host: {exc}")
-                        continue
-                    cfg["host"] = agent.client.host
-                    if not _persist_config("host"):
-                        continue
-                    if "0.0.0.0" in arg1 or arg1.strip() in ("::", "[::]", "0"):
-                        ui.info(
-                            f"{arg1!r} is a bind-all address — "
-                            f"using {agent.client.host} (a client can't dial 0.0.0.0)."
-                        )
-                    else:
-                        ui.info(f"host set to {agent.client.host}")
+                if not arg1:
+                    ui.info(f"Ollama's address is {_ollama_host(cfg)}")
+                    if _OLLAMA_HOST and _OLLAMA_HOST == os.environ.get("OLLAMA_HOST"):
+                        ui.meta("it comes from OLLAMA_HOST, not from your settings")
+                    continue
+                try:
+                    host = terminal_models.move_ollama(cfg, arg1)
+                except ValueError:
+                    ui.warn(_NOT_AN_ADDRESS)
+                    continue
+                # Also with a cloud model in use: a wrong address is what keeps somebody there.
+                if isinstance(agent.client, OllamaClient):
+                    agent.client.host = host
+                shown_models = None
+                saved = _persist_config("host")
+                ui.info(f"Ollama's address is {host} now" + (", and saved" if saved else ""))
+                if saved and _OLLAMA_HOST:
+                    ui.meta("OLLAMA_HOST is set, too, and counts again at the next start")
+                try:
+                    _say_what_is_there()
+                except KeyboardInterrupt:
+                    print()
                 continue
             if cmd == "config":
                 import json as _json
@@ -2591,35 +2595,6 @@ def _resume_session(agent: Agent, args: RuntimeOptions) -> dict | None:
     return loaded
 
 
-def _list_models_with_retry(client, attempts: int = 5, delay: float = 2.0):
-    """List models, retrying briefly on *connection* failures only.
-
-    The Ollama desktop app (tray/service) takes a few seconds to bind
-    11434 after login. Launching cagentic in that window used to hard-fail
-    instantly with "Is `ollama serve` running?" even though Ollama was
-    seconds away from being ready. Retry connection-refused / connect-
-    timeout a handful of times so a startup race doesn't look like a
-    missing install. HTTP errors (404/500) are NOT retried — reconnecting
-    won't fix a broken server.
-    """
-    import requests
-
-    last_err: OllamaError | None = None
-    for i in range(attempts):
-        try:
-            return client.list_models()
-        except OllamaError as e:
-            last_err = e
-            # Only the connection-level failures are worth retrying.
-            cause = e.__cause__
-            if not isinstance(cause, requests.ConnectionError):
-                raise
-            if i < attempts - 1:
-                time.sleep(delay)
-    assert last_err is not None
-    raise last_err
-
-
 def _settings_put_right(cfg: dict, *, damaged: bool) -> list[str]:
     """Replace what the app can't use in its settings, and say what that was, in sentences.
 
@@ -2790,64 +2765,16 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         model_raw, provider = None, "ollama"
         client = _build_client(cfg, provider)
 
-    # Normalize the Ollama host so /config shows the routable address. The app leaves it as it is
-    # saved: Settings has to show what there is to correct.
+    # /config shows the address as it is used. The app leaves it as it is saved: Settings has to
+    # show what there is to correct.
     if isinstance(client, OllamaClient) and not desktop_mode:
-        raw_host = (
-            args.host or os.environ.get("OLLAMA_HOST") or cfg.get("host", "http://localhost:11434")
-        )
-        if not isinstance(raw_host, str):
-            raw_host = client.host
         config.set_for_this_run(cfg, "host", client.host)
-        if "0.0.0.0" in raw_host or raw_host.strip() in ("::", "[::]", "0"):
-            ui.info(
-                f"Ollama host {raw_host!r} is a bind-all address — "
-                f"connecting to {client.host} instead."
-            )
 
     # The app opens without a model, too: the first one is chosen in there.
     model = model_raw or ""
     if not model and not desktop_mode:
-        if args.mode != "chat":
-            ui.error("no model configured; pass --model MODEL or run `cagentic --setup`")
-            return 1
-        chosen = _pick_model_interactive(client)
-        if not chosen:
-            ui.error("No model selected. Exiting.")
-            return 1
-        model = chosen
-        cfg["model"] = model
-        if args.dry_run:
-            ui.info(f"dry run: would save model '{model}' · no settings changed")
-        else:
-            try:
-                config.save(cfg)
-            except (OSError, TypeError, ValueError) as exc:
-                ui.error(f"could not save selected model: {exc}; no settings were changed")
-                return 1
-            ui.info(f"saved model '{model}' to {config.config_path()}")
-
-    models: list[str] = []
-    try:
-        # Not in the app, which asks for its lists once the page is there. An Ollama that is
-        # still coming up, or a Magnitude that isn't running yet, held its window back for 8 s.
-        if not desktop_mode:
-            with ui.Spinner("checking available models"):
-                models = _list_models_with_retry(client)
-    except OllamaError as e:
-        ui.error(str(e))
-        if isinstance(client, OllamaClient):
-            ui.warn("Is `ollama serve` running?")
+        ui.error("No model is chosen yet. Choose one with: cagentic --setup, or name one with -m")
         return 1
-    available_names = {_parse_model_provider(item)[1] for item in models}
-    if model not in available_names and models:
-        if isinstance(client, OllamaClient):
-            ui.warn(f"model '{model}' not installed locally. Available: {', '.join(models[:8])}")
-            ui.warn(f"Pull it with:  ollama pull {model}")
-        else:
-            ui.warn(
-                f"model '{model}' not found in provider list. Available: {', '.join(m.split(':', 1)[-1] for m in models[:8])}"
-            )
 
     if args.temperature is not None:
         temperature = args.temperature
@@ -2871,7 +2798,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     active_model_spec = f"{provider}:{model}" if provider != "ollama" else model
     tools_supported = _tools_supported(cfg, active_model_spec)
     if tools_supported is False:
-        ui.warn(f"note: '{model}' is known not to support tool calls — running tool-less.")
+        name = terminal_models.display_name(active_model_spec)
+        ui.meta(f"{name} can't use tools by itself, so Cagentic describes them to it in words")
 
     def _remember_no_tools(_a):
         # Persist under the agent's CURRENT model, not the startup `model` this
@@ -2993,6 +2921,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
             "models": None if args.dry_run else _free_used_models,
             "replies": getattr(gateway, "end_replies", None),
             "gateway": getattr(gateway, "stop", None),  # it ends our Magnitude, too
+            "downloads": terminal_models.close,
             "Magnitude": None if gateway else magnitude.engine.stop,
             "MCP servers": getattr(agent.state.mcp, "shutdown", None),
             "browser bridge": getattr(agent.state.browser, "stop", None),
@@ -3208,6 +3137,60 @@ def _capture_operation(operation: Callable[[], int]) -> tuple[int, list[str], li
     return code, stdout.getvalue().splitlines(), stderr.getvalue().splitlines()
 
 
+def _run_terminal(options: RuntimeOptions) -> int:
+    """Settle which model this run talks to and get its engine going, then run it.
+
+    A chat used to open on any name at all, installed or not, and then every message failed. When
+    nothing was running the program waited ten seconds, said "Is `ollama serve` running?" and quit.
+    """
+    try:
+        return _choose_and_run(options)
+    finally:
+        terminal_models.close()
+
+
+def _choose_and_run(options: RuntimeOptions) -> int:
+    if options.host:
+        # Everything that talks to Ollama reads the variable before the settings, so on a computer
+        # that has one, --host did nothing.
+        os.environ["OLLAMA_HOST"] = options.host
+    cfg = config.load()
+    variable = os.environ.get("CAGENTIC_MODEL", "").strip()
+    ask = options.prompt is None and sys.stdin.isatty()
+    workspace = (options.cwd or Path(".")).expanduser()
+    try:
+        spec, chosen = model_choice.prepare(
+            cfg,
+            named=options.model or variable,
+            project=model_choice.project_model(workspace),
+            ask=ask,
+        )
+    except model_choice.Unusable as exc:
+        message = str(exc)
+        if variable and not options.model:
+            message += " CAGENTIC_MODEL names it."
+        if exc.outside:
+            message += f" {exc.outside[0].upper()}{exc.outside[1:]}"
+        ui.error(message)
+        if options.result is not None:
+            options.result["error"] = message
+        if options.stream_json:
+            print(json.dumps({"kind": "error", "text": message}), file=options.stream_sink)
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print()
+        ui.info("No model chosen.")
+        return 1
+    if chosen and not options.dry_run:
+        cfg["model"] = spec
+        try:
+            _save_settings(cfg, "model")
+        except (OSError, TypeError, ValueError) as exc:
+            ui.warn(f"The choice couldn't be saved: {exc}")
+    options.model = spec
+    return _run_runtime(options)
+
+
 def _run_stream_json(options: RuntimeOptions) -> int:
     """Run one prompt with stdout reserved for newline-delimited JSON events.
 
@@ -3219,13 +3202,13 @@ def _run_stream_json(options: RuntimeOptions) -> int:
     options.stream_json = True
     options.stream_sink = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
-        return _run_runtime(options)
+        return _run_terminal(options)
 
 
 def _run_json(options: RuntimeOptions) -> int:
     result: dict[str, Any] = {}
     options.result = result
-    code, events, errors = _capture_operation(lambda: _run_runtime(options))
+    code, events, errors = _capture_operation(lambda: _run_terminal(options))
     result.setdefault("ok", code == 0)
     result["exit_code"] = code
     if events:
@@ -3525,7 +3508,7 @@ def chat_command(
     dry_run: bool,
 ) -> int:
     """Start an explicitly interactive terminal session."""
-    return _run_runtime(
+    return _run_terminal(
         RuntimeOptions(
             mode="chat",
             model=model,
@@ -3587,7 +3570,7 @@ def run_command(
     )
     if output_format == "stream-json":
         return _run_stream_json(options)
-    return _run_json(options) if output_format == "json" else _run_runtime(options)
+    return _run_json(options) if output_format == "json" else _run_terminal(options)
 
 
 @cli.command("doctor")
@@ -4134,7 +4117,7 @@ def _run_classic_cli(
         return _run_json(options)
     if prompt is None and selected_format == "json":
         raise click.UsageError("interactive mode cannot emit JSON; use -p PROMPT")
-    return _run_runtime(options)
+    return _run_terminal(options)
 
 
 def _json_requested(argv: list[str] | None) -> bool:

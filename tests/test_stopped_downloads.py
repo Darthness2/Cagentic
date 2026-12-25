@@ -286,7 +286,7 @@ def test_a_model_that_cannot_fit_is_refused_before_it_fills_the_disk(blobs, monk
     manager.start(MODEL)
     _until(lambda: manager.list()[0]["state"] == "error")
     error = manager.list()[0]["error"]
-    assert "36.0 GB" in error and "12.3 GB" in error  # one file of it is here already
+    assert "36 GB" in error and "12.3 GB" in error  # one file of it is here already
     assert not ollama.started.is_set() and _names(blobs) == ["b"]
 
 
@@ -315,8 +315,8 @@ def test_what_is_free_for_a_download_is_what_the_running_ones_leave(blobs, monke
         _until(lambda: manager._pulls["qwen3:8b"]["state"] == "error")
         drive = f"drive {blobs.drive}" if blobs.drive else "the drive Ollama saves models on"
         assert manager._pulls["qwen3:8b"]["error"] == (
-            f"This download needs 20.0 GB of disk space, and {drive} has "
-            "50.0 GB free, but 36.0 GB of that is for downloads already running. Free some space "
+            f"This download needs 20 GB of disk space, and {drive} has "
+            "50 GB free, but 36 GB of that is for downloads already running. Free some space "
             "or delete a model you no longer use, then try again."
         )
     else:
@@ -341,7 +341,7 @@ def test_a_disk_that_something_else_filled_names_what_is_missing(blobs, monkeypa
     manager.start(MODEL)
     _until(lambda: "a retry starts over" in manager.list()[0]["error"])
     row = manager.list()[0]
-    assert "needs 36.0 GB" in row["error"] and "has 21.0 GB free." in row["error"]
+    assert "needs 36 GB" in row["error"] and "has 21 GB free." in row["error"]
     assert row["completed"] == 0 and _names(blobs) == ["b"]
 
 

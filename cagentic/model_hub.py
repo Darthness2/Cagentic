@@ -2704,6 +2704,12 @@ class PullManager:
         self._records.end(key)
         return True
 
+    def over(self, model: str) -> bool:
+        """Whether nothing is done for it any more; after a cancel, with its files removed, too."""
+        with self._lock:
+            run = self._runs.get(pull_key(clean_model_name(model)))
+            return run is None or run.over
+
     def dismiss(self, model: str) -> None:
         key = pull_key(clean_model_name(model))
         with self._lock:

@@ -445,6 +445,20 @@ def test_the_reason_why_ollama_cannot_be_started_is_a_sentence(monkeypatch):
     assert not desktop.ollama_is_starting(hangs.host)
 
 
+def test_ollama_set_up_as_a_linux_service_is_not_started_as_another_user(monkeypatch, tmp_path):
+    """The service keeps the models in the folder of a user of its own. `ollama serve`, started by
+    Cagentic, answered with an empty list, as if every model had been deleted."""
+    (tmp_path / "ollama.service").touch()
+    monkeypatch.setattr(desktop, "_SERVICE_FOLDERS", (str(tmp_path),))
+    monkeypatch.setattr(desktop, "OLLAMA_SERVICE_PATIENCE", 0.01)
+    down = Ollama(monkeypatch, comes_up=False)
+    assert "sudo systemctl start ollama" in desktop.wake_ollama(down)
+    assert not down.starts and not desktop._can_start(down.host)
+
+    down.host = "http://localhost:11500"  # another one than the service's
+    assert desktop._can_start(down.host)
+
+
 def test_a_start_that_fails_at_once_is_not_waited_for(monkeypatch):
     class Ended:
         def poll(self):
@@ -835,7 +849,6 @@ def test_desktop_mode_hands_the_window_its_gateway(tmp_path, monkeypatch):
     )
     (tmp_path / "work").mkdir()
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "work"))
-    monkeypatch.setattr(cli, "_list_models_with_retry", lambda client: ["llama3.2"])
 
     stop = threading.Event()
     got = {}
@@ -983,7 +996,7 @@ def test_quit_from_the_tray_really_closes(tmp_path):
     assert app.on_closing() is True, "the close that destroy() triggers must go through"
 
 
-LOST = "Qwen3 8B is still downloading: 43%, 15.5 of 36.0 GB. What has arrived is deleted."
+LOST = "Qwen3 8B is still downloading: 43%, 15.5 of 36 GB. What has arrived is deleted."
 
 
 class AskingWindow(HideableWindow):
