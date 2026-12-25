@@ -277,6 +277,27 @@ function _tex(s){
   swap(new RegExp('([\\^_])(?:'+arg+'|(&\\w+;|[^\\s{}<]))','g'),(m,k,a,b)=>{ const t=k==='^'?'sup':'sub'; return '<'+t+'>'+(a!==undefined?a:b)+'</'+t+'>'; });
   return s.replace(/[{}]/g,'').replace(/\x02/g,'{').replace(/\x03/g,'}').replace(/^(?:\s|<br>)+|(?:\s|<br>)+$/g,'');
 }
+// The full stop, quote or bracket after an address is the sentence's, not the address's: [address, rest].
+function _urlEnd(u){
+  let end=''; for(let t;(t=/(?:[.,;:!?*_~'"\]]|&quot;|&#39;|&gt;|&lt;.*|\))$/.exec(u))&&!(t[0]===')'&&u.split('(').length>=u.split(')').length);){ end=t[0]+end; u=u.slice(0,-t[0].length); }
+  return [u,end];
+}
+// What a number in an answer stands for: "a storm is coming [1]", and below it "[1]: https://…",
+// "[1] Lake News, https://…" or "1. [Lake News](https://…)". Such numbers led nowhere.
+let _refs=new Map();
+function _refsIn(lines){
+  const said=new Map(), listed=new Map();
+  for(let i=0;i<lines.length;i++){
+    if(_FENCE.test(lines[i])){ i=_fenceEnd(lines,i); continue; }
+    const m=/^[\s>]*(?:[-*+•]\s+)?(?:\*\*)?(?:\[\^?([^\[\]\s]{1,20})\](?:\*\*)?:?|(\d{1,3})[.)])\s+(\S.*)$/.exec(lines[i]); if(!m) continue;
+    const at=/\]\(\s*<?(https?:\/\/(?:[^()\s<>]|\([^()\s]*\))+)|<?(https?:\/\/[^\s<>]+)/i.exec(m[3]); if(!at) continue;
+    const url=at[1]||_urlEnd(at[2])[0];
+    // A step of a recipe that holds a link is no source: that is a link, or a title and one.
+    if(m[1]){ if(!said.has(m[1].toLowerCase())) said.set(m[1].toLowerCase(),url); }
+    else if(/^(?:\*\*|["\u201c])?(?:\[|<?https?:)/i.test(m[3])||/^[)>\s.*]*$/.test(m[3].slice(at.index+at[0].length))) listed.set(m[2],url);
+  }
+  return new Map([...listed,...said]);
+}
 // Inline formatting only. Takes escaped text. What must not be read as markup again (code, maths,
 // addresses) is set aside first: `a*b*c` used to lose its stars and go italic inside the code.
 function _inline(s){
@@ -293,18 +314,22 @@ function _inline(s){
   s=s.replace(/&amp;(nbsp|lt|gt|amp|quot|#\d{1,6}|#x[\da-f]{1,6});/gi,'&$1;').replace(/&lt;br\s*\/?&gt;/gi,'<br>');
   // An address may hold a pair of brackets: …/wiki/Lira_(currency)
   const to='\\(\\s*((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+(?:&quot;|&#39;)[\\s\\S]*?(?:&quot;|&#39;))?\\s*\\)';
-  const link=(u,t)=>hold('<a href="'+esc(safeUrl(plainly(u).replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">')+t.replace(/https?:\/\/[^\s<\x01]+/g,m=>hold(m))+hold('</a>');
+  // Where it leads is said on it when its words don't: the app's window has no line at the bottom for that.
+  const link=(u,t)=>{ const to=esc(safeUrl(plainly(u).replace(/&amp;/g,'&'))); return hold('<a href="'+to+'"'+(plainly(t)===to?'':' title="'+to+'"')+' target="_blank" rel="noopener noreferrer">')+t.replace(/https?:\/\/[^\s<\x01]+|[\[\]]/g,m=>hold(m))+hold('</a>'); };
   // Images before links — otherwise the link rule eats the ](…) and leaves a
   // stray "!". safeImgUrl drops anything that isn't http(s) or a data:image.
   s=s.replace(new RegExp('!\\[([^\\]]*)\\]'+to,'g'),(m,alt,u)=>hold(gatedImgHTML(plainly(u).replace(/&amp;/g,'&'),plainly(alt),'md-img')));
   // A link to a file on this computer can't be opened from the page, so its name and place are shown.
   s=s.replace(new RegExp('\\[((?:[^\\[\\]]|\\[[^\\[\\]]*\\])+)\\]'+to,'g'),(m,t,u)=>/^https?:/i.test(u)?link(u,t):(t===u||held[+t.slice(1,-1)]==='<code>'+u+'</code>'?t:t+' ('+hold(u.replace(/^mailto:/i,''))+')'));
   s=s.replace(/&lt;(https?:\/\/[^\s<]+?)&gt;/g,(m,u)=>link(u,hold(u)));
-  // The full stop, quote or bracket after an address is the sentence's, not the address's.
-  s=s.replace(/(^|[^\w\/"=])(https?:\/\/[^\s<\x01]+)/g,(m,p,u)=>{
-    let end=''; for(let t;(t=/(?:[.,;:!?*_~'\]]|&quot;|&#39;|&gt;|&lt;.*|\))$/.exec(u))&&!(t[0]===')'&&u.split('(').length>=u.split(')').length);){ end=t[0]+end; u=u.slice(0,-t[0].length); }
-    return p+link(u,hold(u))+end;
-  });
+  if(_refs.size){
+    const to=n=>_refs.get(n.toLowerCase()), num=n=>to(n)?link(to(n),n):n;
+    // [Lake News][1]. But [1][2] are two numbers, and [1][1] is one said twice.
+    s=s.replace(/\[([^\[\]]+)\]\[\^?([^\[\]\s\x01]+)\]/g,(m,t,n)=>!to(n)||(t!==n&&to(t))?m:t===n?link(to(n),'['+n+']'):link(to(n),t));
+    s=s.replace(/\[(\d+(?:\s*[,;\u2013-]\s*\d+)+)\]/g,(m,all)=>all.match(/\d+/g).every(to)?hold('[')+all.replace(/\d+/g,num)+hold(']'):m);
+    s=s.replace(/(?:\[\^?([^\[\]\s\x01]+)\]|\u3010(\d+)(?:\u2020[^\u3010\u3011]*)?\u3011)(?!:)/g,(m,a,b)=>to(a||b)?link(to(a||b),'['+(a||b)+']'):m);
+  }
+  s=s.replace(/(^|[^\w\/"=])(https?:\/\/[^\s<\x01]+)/g,(m,p,u)=>{ const [at,end]=_urlEnd(u); return p+link(at,hold(at))+end; });
   // A marker opens before a letter and closes after one, so 5 * 3 * 2 keeps its stars, and any
   // script may follow it directly: **kelime**si, **重要**です.
   s=s.replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g,'<strong><em>$1</em></strong>');
@@ -317,8 +342,12 @@ function _inline(s){
   return s;
 }
 // Each block is one element, so a reply that grows is repainted from the block that changed.
-function mdBlocks(src){ return _mdBlocks(_lines(src)); }
-function md(src){ return mdBlocks(src).join(''); }
+// `live`: the last line is still being written, and with it an address on it.
+function mdBlocks(src,live){
+  const lines=_lines(src); _refs=_refsIn(live?lines.slice(0,-1):lines);
+  try{ return _mdBlocks(lines); } finally{ _refs=new Map(); }
+}
+function md(src,live){ return mdBlocks(src,live).join(''); }
 const _FENCE=/^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/, _ITEM=/^(\s*)([-*+•]|\d{1,9}[.)])(?:\s+(.*)|)$/;
 const _RULE=/^([-*_])(?:\s*\1){2,}$/;
 // Where the code opened on line i ends: at its closing fence, or with the text. A Markdown file
@@ -2956,7 +2985,7 @@ function paintLiveBody(final){
   const text=shownText(live.raw,final!==true);
   // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
   if(text.trim()) live.row.classList.remove('tool-only');
-  paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true)));
+  paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true),final!==true));
   live.body.classList.add('cursor'); scrollDown();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
