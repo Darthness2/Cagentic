@@ -1150,6 +1150,9 @@ def test_the_last_byte_is_a_hundred_percent_and_what_follows_has_a_name():
         "Downloaded. Making sure it runs…",
     }
     assert {(r["completed"], r["total"], r["stalled"]) for r in after} == {(100, 100, 0)}
+    # It is installed before it is tried out, so nobody has to wait for that to choose it.
+    assert [r["usable"] for r in after] == ["runs" in r["status"] for r in after]
+    assert manager.list()[0]["usable"]
 
 
 def test_a_stream_that_ends_without_success_is_not_called_ready():
@@ -1260,7 +1263,7 @@ def test_cancel_during_the_check_skips_the_check_because_the_model_is_there():
     assert refreshed.is_set()  # installed is installed: the model list doesn't wait for the check
     assert manager.cancel("phi4")
     entry = manager.list()[0]
-    assert (entry["state"], entry["status"]) == ("done", "Ready to use")
+    assert (entry["state"], entry["status"], entry["usable"]) == ("done", "Ready to use", True)
     assert stopped.wait(5)  # and Ollama doesn't go on loading it for nobody
     assert manager.list()[0]["warning"] == ""
 
@@ -1287,7 +1290,7 @@ def test_load_check_really_loads_the_model_but_lightly(monkeypatch):
     # An empty prompt with keep_alive 0 tells Ollama to unload: 200 in 29 ms, nothing checked.
     # A chat's own options took ten times the memory, and Ollama unloaded another model for it.
     said, asked = _check(monkeypatch, (200, ""))
-    assert said is None and len(asked) == 1
+    assert said == "" and len(asked) == 1
     assert asked[0]["prompt"] == "" and asked[0]["keep_alive"] == "1s"
     assert asked[0]["options"]["num_gpu"] == 0 and asked[0]["options"]["num_ctx"] <= 2048
 
@@ -1300,8 +1303,9 @@ def test_load_check_reports_only_load_failures(monkeypatch):
     assert "can't run this model yet" in said
     # Asked again the way a chat would: only what a chat runs into counts.
     assert asked[1]["options"]["num_gpu"] == 99 and asked[1]["options"]["num_ctx"] == 32768
-    assert _check(monkeypatch, (500, body), (200, ""))[0] is None
-    assert _check(monkeypatch, (503, "busy"))[0] is None  # Ollama busy isn't the model's fault
+    assert _check(monkeypatch, (500, body), (200, ""))[0] == ""
+    # Ollama busy isn't the model's fault, and no reason to say that it runs either.
+    assert _check(monkeypatch, (503, "busy"))[0] is None
     no_room = '{"error":"model requires more system memory (21.3 GiB) than is available (9 GiB)"}'
     assert _check(monkeypatch, (500, no_room))[0] is None
 
@@ -1348,6 +1352,8 @@ def test_load_check_stops_the_load_when_nobody_waits_for_it(monkeypatch):
     "message, words, retryable",
     [
         ("pull model manifest: file does not exist", "wasn't found", False),
+        # Its small files answer 404 at Hugging Face; "check the name" was no help at all.
+        ("file does not exist", "one of its files is missing", False),
         (
             "HTTP 400: The specified repository contains sharded GGUF. Ollama does not support this yet.",
             "several files",
@@ -1993,8 +1999,12 @@ class _Downloaded:
     def architecture(self, _model):
         return self.kind
 
+    def version(self):
+        return (0, 40, 25)
+
     def load_check(self, _model, _cancel=None):
         self.loads += 1
+        return ""
 
 
 @pytest.mark.parametrize(
@@ -2002,8 +2012,8 @@ class _Downloaded:
     [
         ("hf.co/a/b:Q4_K_M", [], False, 1),
         ("qwen3:8b", [], False, 0),  # Ollama's own library: only its kind is looked at
-        ("hf.co/a/b:Q4_K_M", [36], False, 0),  # wouldn't fit beside the one in use
-        ("hf.co/a/b:Q4_K_M", [4], False, 1),
+        # A small one may fit beside it. Whether Ollama then keeps both, only Ollama knows.
+        ("hf.co/a/b:Q4_K_M", [4], False, 0),
         ("hf.co/a/b:Q4_K_M", [], True, 0),
     ],
 )
@@ -2018,14 +2028,62 @@ def test_the_check_after_a_download_never_pushes_a_model_out_of_memory(
     monkeypatch.setattr(gateway_module.ollama_support, "why_not", lambda *_a: "")
     monkeypatch.setattr(gateway, "memory_status", lambda: {"models": rows})
     monkeypatch.setattr(gateway, "_answering", lambda: answering)
-    monkeypatch.setattr(
-        gateway_module.hardware,
-        "detect",
-        lambda: gateway_module.hardware.Hardware(ram=63 * 1024**3),
-    )
-    monkeypatch.setattr(gateway_module.ollama_support, "remember_failure", lambda *_a: None)
     assert gateway.pulls._load_check(name, threading.Event()) is None
     assert client.loads == loads
+
+
+@pytest.mark.parametrize("who", ["a message", "Use, on this very model", "Load, on another one"])
+def test_the_check_after_a_download_makes_way_for_whoever_needs_a_model(gateway, monkeypatch, who):
+    # The file is loaded without its graphics layers. Whoever wanted a model in that minute
+    # waited until it had been read to its end, and then for their own.
+    from cagentic import gateway as gateway_module
+
+    name = "hf.co/a/b:Q4_K_M"
+    client, rows, busy, stopped = _Downloaded(name), [], [], []
+    monkeypatch.setattr(model_hub._UntilNeeded, "LOOK_EVERY", 0.0)
+    monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
+    monkeypatch.setattr(gateway_module.ollama_support, "why_not", lambda *_a: "")
+    monkeypatch.setattr(gateway, "memory_status", lambda: {"models": rows})
+    monkeypatch.setattr(gateway, "_answering", lambda: bool(busy))
+
+    def load_check(_model, cancel):
+        rows.append({"name": name, "state": "loaded"})  # as Ollama lists what is being tried
+        assert not cancel.is_set()
+        if who == "a message":
+            busy.append(True)
+        else:
+            rows.append({"name": name if "this" in who else "x", "state": "loading"})
+        stopped.append(cancel.is_set())
+        return None
+
+    client.load_check = load_check
+    assert gateway.pulls._load_check(name, threading.Event()) is None
+    assert stopped == [True]
+
+
+def test_a_download_ollama_could_not_run_before_is_asked_about_first(gateway, monkeypatch):
+    # Hours of downloading, "Ollama can't run it", Delete, and a week later the same again.
+    from cagentic import gateway as gateway_module
+    from cagentic.ollama_client import CANT_RUN
+
+    name = "hf.co/a/b:Q4_K_M"
+    client = _Downloaded(name)
+    monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
+    monkeypatch.setattr(gateway_module.ollama_support, "can_run", lambda *_a: True)
+    monkeypatch.setattr(model_hub, "architecture", lambda _name: "llama")
+    monkeypatch.setattr(gateway, "memory_status", lambda: {"models": []})
+    client.load_check = lambda *_a: f"{CANT_RUN}: it can't read this file."
+    assert "can't read" in gateway.pulls._load_check(name, threading.Event())
+
+    gateway.start_pull(name)
+    _until(lambda: gateway.list_pulls()[0]["state"] == "done")
+    row = gateway.list_pulls()[0]
+    assert row["status"] == "Already on this computer" and "can't read" in row["warning"]
+    client.row["name"] = "another:1b"  # it was deleted since
+    gateway.start_pull(name)
+    _until(lambda: gateway.list_pulls()[0]["state"] == "error")
+    row = gateway.list_pulls()[0]
+    assert row["blocked"] and row["error"].startswith("Not downloaded. Ollama can't run this")
 
 
 def test_a_library_model_ollama_does_not_know_says_so_without_being_loaded(gateway, monkeypatch):

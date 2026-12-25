@@ -10,8 +10,10 @@ name. llama.cpp reads the name first, so it says either that it doesn't know it,
 does, that the rest is missing. That takes about a third of a second, on the processor, and
 leaves models in memory alone. The answer is remembered until Ollama's version changes.
 
-What this can't see is a vision part of a new type, or a file with unexpected contents. The
-load after a download still catches those, and `remember_failure` keeps what it found.
+What this can't see is a vision part of a new type, or a file with unexpected contents. Only a
+load shows those: the one after a download, if nothing is in memory that it would push out, or
+the one when the model is chosen. `remember_failure` keeps what either found, for that very file
+and version of Ollama, and `installed_problem` is the question for every list of models.
 """
 
 from __future__ import annotations
@@ -24,7 +26,13 @@ import threading
 from typing import Any
 
 from . import storage
-from .ollama_client import CANT_RUN, PROBE_MODEL, OllamaError, explain_unknown_architecture
+from .ollama_client import (
+    CANT_RUN,
+    PROBE_MODEL,
+    OllamaError,
+    explain_unknown_architecture,
+    model_key,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -100,11 +108,22 @@ def why_not(client: Any, architecture: str) -> str:
     return explain_unknown_architecture(architecture)
 
 
+def _digest(client: Any, model: str) -> str:
+    """Which file *model* is, as Ollama lists it; "" if it doesn't say."""
+    try:
+        rows = client.list_models_detailed()
+    except Exception:
+        return ""
+    key = model_key(model)
+    return next((str(m.get("digest") or "") for m in rows if model_key(str(m["name"])) == key), "")
+
+
 def remember_failure(client: Any, model: str, reason: str | None) -> None:
-    """Keep (or, with no reason, forget) that *model* didn't start after its download."""
+    """Keep (or, with no reason, forget) that loading *model* failed because of its file."""
     try:
         if reason and reason.startswith(CANT_RUN):
-            storage.put(_MODEL_NAMESPACE, model, {"version": _version(client), "reason": reason})
+            failure = {"version": _version(client), "reason": reason}
+            storage.put(_MODEL_NAMESPACE, model, {**failure, "digest": _digest(client, model)})
         else:
             # Anything else, too little free memory above all, can be different tomorrow.
             storage.delete(_MODEL_NAMESPACE, model)
@@ -112,10 +131,17 @@ def remember_failure(client: Any, model: str, reason: str | None) -> None:
         _log.debug("could not record the load check of %s", model, exc_info=True)
 
 
-def installed_problem(client: Any, model: str, architecture: str) -> str:
-    """Why an installed model can't be used with this Ollama; "" when nothing is known."""
+def installed_problem(client: Any, model: str, architecture: str, digest: str = "") -> str:
+    """Why a model can't be used with this Ollama; "" when nothing is known against it.
+
+    *digest* is the model's in Ollama's list (`/api/tags`). With it a newer file under the same
+    name doesn't pay for the old one, and the same file is known under another name.
+    """
     try:
         failure = storage.get(_MODEL_NAMESPACE, model)
+        if digest and not (isinstance(failure, dict) and failure.get("digest") in ("", None)):
+            kept = [f for f in storage.list_values(_MODEL_NAMESPACE) if isinstance(f, dict)]
+            failure = next((f for f in kept if f.get("digest") == digest), None)
         if isinstance(failure, dict) and failure.get("version") == _version(client):
             return str(failure.get("reason") or "")
     except Exception:

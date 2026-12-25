@@ -685,7 +685,7 @@ class Gateway:
             on_change=self._refresh_model_list,
             on_ready=self._choose_if_first,
             ensure_ollama=self._ensure_ollama_running,
-            may_load=self._can_load_beside,
+            unused=self._memory_unused,
             closes="Cagentic",
         )
         self.pulls.recall()
@@ -2320,29 +2320,15 @@ class Gateway:
             return ""
         return ollama_support.why_not(_build_client(self.config, "ollama"), architecture)
 
-    def _can_load_beside(self, client: Any, model: str) -> bool:
-        """Whether loading a model for a moment leaves the ones in memory where they are.
-
-        Ollama makes room by unloading another model, so a finished download could cost the
-        person the one they were chatting with, and the next message minutes of waiting.
-        """
-        if self._answering():
-            return False
-        loaded = [m for m in self.memory_status()["models"] if m["state"] != "error"]
-        if not loaded:
-            return True
-        if any(m["state"] != "loaded" for m in loaded):
-            return False
-        if os.environ.get("OLLAMA_MAX_LOADED_MODELS", "").strip() == "1":
-            return False
-        key = model_hub.pull_key(model)
-        size = sum(
-            int(m.get("size") or 0)
-            for m in client.list_models_detailed()
-            if model_hub.pull_key(m["name"]) == key
+    def _memory_unused(self, besides: str = "") -> bool:
+        """Whether nothing but *besides* is in memory or on its way there, in either engine, and
+        nobody waits for a reply."""
+        key = model_hub.pull_key(besides)
+        return not self._answering() and all(
+            m["state"] == "error"
+            or (m["state"] == "loaded" and model_hub.pull_key(m["name"]) == key)
+            for m in self.memory_status()["models"]
         )
-        used = sum(m["size"] for m in loaded) + 8 * hardware.GB  # and the system's share
-        return size > 0 and used + 2 * size < hardware.detect().ram
 
     def start_pull(
         self, model: str, label: str = "", anyway: bool = False, setup: bool = False
