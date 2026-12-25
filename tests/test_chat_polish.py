@@ -69,8 +69,8 @@ def test_the_slash_menu_takes_enter_before_the_composer_sends() -> None:
 
 
 def test_a_local_reply_does_not_claim_to_have_cost_nothing() -> None:
-    assert "d.cost.spent!=null&&d.cost.spent>0" in _JS
-    assert "' tok/s'" in _JS
+    # tests/test_using_a_model.py runs the line itself.
+    assert "if(s.cost&&s.cost.spent>0)" in _JS
 
 
 def test_titles_lose_their_markdown() -> None:

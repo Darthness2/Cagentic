@@ -954,6 +954,8 @@ class OllamaClient:
                 'eval_count': int,
                 'prompt_eval_count': int,
                 'total_duration_ns': int,
+                'load_duration_ns': int,   # putting the model into memory first
+                'eval_duration_ns': int,   # writing, which is what "tokens per second" is about
             }
         """
         full = thinking = ""
@@ -1000,6 +1002,8 @@ class OllamaClient:
                         "eval_count": int(chunk.get("eval_count") or 0),
                         "prompt_eval_count": int(chunk.get("prompt_eval_count") or 0),
                         "total_duration_ns": int(chunk.get("total_duration") or 0),
+                        "load_duration_ns": int(chunk.get("load_duration") or 0),
+                        "eval_duration_ns": int(chunk.get("eval_duration") or 0),
                     },
                 )
                 return
