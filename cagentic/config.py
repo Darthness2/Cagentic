@@ -122,7 +122,9 @@ _DEFAULTS: dict[str, Any] = {
 
 
 def _merge(base: dict, override: dict) -> dict:
-    out = dict(base)
+    # A copy all the way down. Sections the file doesn't have were the defaults' own dicts, so a
+    # key saved in Settings was a default from then on, and there again after it was removed.
+    out = copy.deepcopy(base)
     for k, v in override.items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _merge(out[k], v)

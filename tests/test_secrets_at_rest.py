@@ -51,6 +51,19 @@ def test_a_plain_value_from_an_older_version_still_loads(tmp_path, monkeypatch, 
     assert config.load()["github"]["token"] == "ghp_old"
 
 
+def test_a_removed_key_is_gone_for_the_whole_run(tmp_path, monkeypatch):
+    # The settings of a file without a "providers" section held the defaults' own dict, so the
+    # key was written into the defaults, and every later load of the same run had it again.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    config.config_dir().mkdir(parents=True, exist_ok=True)
+    config.config_path().write_text(json.dumps({"yolo": False}), encoding="utf-8")
+    cfg = config.load()
+    config.set_value(cfg, "providers.openai.api_key", "sk-live-123")
+    assert config.load()["providers"]["openai"]["api_key"] is None
+    config.config_path().unlink()
+    assert config.load()["providers"]["openai"]["api_key"] is None
+
+
 def test_a_value_sealed_elsewhere_comes_back_empty_not_as_base64(monkeypatch):
     monkeypatch.setattr(secret_store, "_open", lambda data: (_ for _ in ()).throw(OSError("x")))
     sealed = "dpapi:" + base64.b64encode(b"opaque").decode()
