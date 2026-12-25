@@ -637,6 +637,29 @@ def test_a_pasted_link_to_the_original_weights_finds_their_gguf_versions(dialog:
     assert "No GGUF files in maker/Tiny" in dialog.page.inner_text("#mbList")
 
 
+def test_the_library_search_finds_the_family_of_a_name_with_a_size(dialog: Dialog) -> None:
+    """The library's own advice, "type it in the search box, like qwen3:8b", led to "Not in the
+    curated list. If you know the name, download it above", with or without anything above."""
+    direct = dialog.page.locator("#mbList .mb-direct code")
+    dialog.open("Lib")
+    dialog.page.fill("#mbSearch", "qwen3:8b")
+    dialog.until(lambda: dialog.rows() == ["qwen3"], "its family")
+    assert direct.inner_text() == "qwen3:8b"
+
+    dialog.paste("https://ollama.com/library/gemma3")
+    dialog.page.wait_for_selector("#mbDetail h3:has-text('gemma3')")
+
+    # A page of ollama.com or Hugging Face that isn't a model's is nothing to download.
+    dialog.page.fill("#mbSearch", "https://ollama.com/search?q=gemma")
+    dialog.until(lambda: direct.count() == 0, "no download on offer")
+    assert dialog.rows() == ["gemma3"]
+    dialog.page.fill("#mbSearch", "no such thing")
+    empty = dialog.page.locator("#mbList .mb-empty")
+    empty.wait_for()
+    assert direct.count() == 0
+    assert "above" not in empty.inner_text()
+
+
 # -- one model, written two ways ----------------------------------------------------
 
 

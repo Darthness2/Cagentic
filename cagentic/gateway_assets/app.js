@@ -5268,11 +5268,12 @@ function mbRenderQuants(repo){
 
 // -- Ollama library --
 async function mbSearchLibrary(){
-  const seq=++mb.seq; mb.loading=true;
+  // The size is no part of a family's name: "qwen3:8b" is in the list as "qwen3".
+  const seq=++mb.seq, at=mbRead(mb.query.library), q=at.name?at.name.split(':')[0]:at.hub||at.words; mb.loading=true;
   if(mb.error){ mb.error=''; $('#mbList').innerHTML=mbSkeleton(7); }
   if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
   try{
-    const r=await api('/api/models/library?q='+encodeURIComponent(mb.query.library||''));
+    const r=await api('/api/models/library?q='+encodeURIComponent(q));
     if(seq!==mb.seq) return;
     mb.results=r.results||[];
   }catch(e){
@@ -5280,6 +5281,11 @@ async function mbSearchLibrary(){
     mb.results=[]; mb.error=mbWhy(e);
   }
   mb.loading=false; mbShowLibrary();
+  if(!mb.goTo||mb.error) return;
+  const family=mb.results.find(m=>m.name.toLowerCase()===q.toLowerCase());
+  if(family) mbOpenFamily(family);
+  else if(mb.goTo==='enter') $('#mbList .mb-direct button')?.focus();
+  mb.goTo='';
 }
 function mbShowLibrary(){
   if(mb.error) mbFail($('#mbList'),'The library couldn’t be loaded',mb.error,mbSearchLibrary);
@@ -5334,7 +5340,7 @@ function mbRenderLibraryList(){
     html+='<div class="mb-direct"><span class="mb-direct-text"><span>Download by name</span><code>'+esc(q)+'</code></span>'+mbActionButton(q,q,{primary:true})+'</div>';
   }
   if(!mb.results.length){
-    list.innerHTML=html+mbEmpty('i-search','Not in the curated list','Ollama has hundreds more models. If you know the name, download it above.');
+    list.innerHTML=html+mbEmpty('i-search','Not in the curated list','Ollama has hundreds more models. If you know the '+(html?'name, download it above.':'exact name, type it, like <code>qwen3:8b</code>.'));
     mbBindActions(list); return;
   }
   html+=mb.results.map((m,i)=>'<button class="mb-row'+(mb.selected===m.name?' active':'')+'" type="button" role="option" aria-selected="'+(mb.selected===m.name)+'" data-i="'+i+'">'+
