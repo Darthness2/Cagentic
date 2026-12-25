@@ -34,6 +34,8 @@ class EchoClient:
 
     def __init__(self) -> None:
         self.requests: list[list[dict]] = []
+        self.down = False
+        self.wait = 0.0
 
     def list_models(self):
         return [{"name": "test-model"}]
@@ -42,7 +44,8 @@ class EchoClient:
         self.requests.append(list(messages))
         users = [str(m["content"]) for m in messages if m["role"] == "user"]
         asked = users[-1].strip().splitlines()[-1]
-        if "fail" in asked:
+        time.sleep(self.wait)
+        if self.down or "fail" in asked:
             raise OllamaError("model runner has unexpectedly stopped")
         return f"re: {asked}"
 
@@ -390,3 +393,63 @@ def test_a_double_click_on_send_does_not_stop_the_reply(page):
     double_click(page, "#send")
     assert until(lambda: rows(page)[-1:] == ["re: quiet"])
     assert not page.query_selector(".note-row:has-text('Stopped')")
+
+
+# -- the version that was replaced ------------------------------------------------
+
+
+def test_the_replaced_version_is_one_click_away(page, app):
+    # Regenerate threw the old reply away, and the new one is not always better.
+    gw, _workspace = app
+    say(page, "one")
+    act(page, 0, "edit")
+    page.fill(".edit-area", "one, better")
+    page.press(".edit-area", "Enter")
+    new, old = ["one, better", "re: one, better"], ["one", "re: one"]
+    assert until(lambda: rows(page) == new and not busy(page))
+    page.click('[data-act="swap"]')
+    assert until(lambda: rows(page) == old)
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    page.click('[data-act="swap"]')
+    assert until(lambda: rows(page) == new)
+    say(page, "two")
+    assert not page.query_selector('[data-act="swap"]')
+    assert until(lambda: saved(gw) == [*new, "two", "re: two"])
+
+
+def test_regenerate_without_a_new_reply_keeps_the_old_one(page, app):
+    # The reply was gone at once. Stop, or a model that fails, left the question alone there.
+    gw, _workspace = app
+    say(page, "one")
+    client = gw.engine.client
+    client.down = True
+    act(page, 1, "regen")
+    assert until(lambda: page.query_selector(".note-row.err:has-text('the old one is back')"))
+    assert rows(page) == ["one", "re: one"]
+    assert until(lambda: saved(gw) == ["one", "re: one"])
+    client.down, client.wait = False, 1.5
+    act(page, 1, "regen")
+    assert until(lambda: busy(page) and rows(page) == ["one"])
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page) and rows(page) == ["one", "re: one"])
+    # At once again, while the stopped one is still winding down.
+    client.wait, asked = 0.0, len(client.requests)
+    act(page, 1, "regen")
+    assert until(lambda: len(client.requests) > asked and not busy(page))
+    assert rows(page) == ["one", "re: one"]
+    assert until(lambda: saved(gw) == ["one", "re: one"])
+
+
+def test_an_edit_that_fails_can_be_sent_again(page, app):
+    gw, _workspace = app
+    say(page, "one")
+    gw.engine.client.down = True
+    act(page, 0, "edit")
+    page.fill(".edit-area", "one, better")
+    page.press(".edit-area", "Enter")
+    assert until(lambda: page.query_selector(".note-row.err") and not busy(page))
+    assert page.input_value(".edit-area") == "one, better"
+    gw.engine.client.down = False
+    page.press(".edit-area", "Enter")
+    assert until(lambda: rows(page) == ["one, better", "re: one, better"] and not busy(page))

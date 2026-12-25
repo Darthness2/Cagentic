@@ -490,6 +490,52 @@ class TestEditNamesOneMessage(_GatewayCase):
         self.assertEqual(self.client.users()[0].count("FILE BODY"), 1)
         self.assertEqual(self._shown()[0], "sum up @notes.txt")
 
+    def test_what_an_edit_replaced_can_be_put_back(self) -> None:
+        # Regenerate threw the old reply away, and Edit everything after the message too.
+        self._say("one", "two", "three")
+        self._edit("two", "two again")
+        after = ["one", "re: one", "two again", "re: two again"]
+        self.assertEqual(self._shown(), after)
+        before = ["one", "re: one", "two", "re: two", "three", "re: three"]
+        for _ in range(2):
+            shown = self.gw.swap_version(self._id("two again"))
+            self.assertEqual([m["content"] for m in shown["messages"]], before)
+            self.assertTrue(shown["messages"][2]["replaced"])
+            self.gw.swap_version(self._id("two"))
+            self.assertEqual(self._shown(), after)
+        # Never sent to the model, and gone once the chat goes on from this version.
+        self._say("four")
+        self.assertEqual(self.client.users(), ["one", "two again", "four"])
+        self.assertFalse(any(m.get("_replaced") for m in self.gw.engine.messages))
+        self.assertIn("error", self.gw.swap_version(self._id("two again")))
+
+    def test_an_edit_that_comes_to_nothing_leaves_the_chat_as_it_was(self) -> None:
+        self._say("one", "two")
+        before = self._shown()
+        self._edit("one", "one, and fail")
+        self.assertIn("error", [kind for kind, _data in self.events])
+        self.assertEqual(self._shown(), before)
+
+    def test_a_page_that_leaves_while_it_waits_gives_the_turn_back(self) -> None:
+        # The turn was claimed and never released: every later message got "still working on the
+        # previous message" until the app restarted.
+        from cagentic.gateway import _Handler
+
+        handler = _Handler.__new__(_Handler)
+        handler._gw = lambda: self.gw  # type: ignore[method-assign]
+
+        def gone():
+            raise BrokenPipeError()
+
+        handler._begin_sse = gone  # type: ignore[method-assign]
+        for leave in (
+            lambda: handler._stream_chat("hello", prelocked=True),
+            lambda: handler._stream_chat_edit(0, "hello"),
+        ):
+            self.assertTrue(self.gw._turn_lock.acquire(blocking=False))
+            leave()
+            self.assertFalse(self.gw._turn_lock.locked())
+
     def test_a_message_whose_page_is_gone_stays_in_the_chat(self) -> None:
         # Stop, or a closed window, before the first event: the page had shown the message, and
         # it was in no saved chat.

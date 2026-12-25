@@ -1348,9 +1348,11 @@ class Gateway:
             content = (m.get("content") or "").strip()
             if role == "user":
                 if i in visible_users:
-                    shown = {"role": "user", "content": _display_user_content(m)}
+                    shown: dict[str, Any] = {"role": "user", "content": _display_user_content(m)}
                     if m.get("_id"):
                         shown["id"] = m["_id"]
+                    if m.get("_replaced"):
+                        shown["replaced"] = True
                     out.append(shown)
             elif role == "assistant":
                 tool_calls = m.get("tool_calls") or []
@@ -3649,14 +3651,16 @@ class Gateway:
 
     # -- a chat turn --------------------------------------------------------
 
-    def edit_and_resend(self, index: int, message: str, emit, message_id: str = "") -> None:
+    def edit_and_resend(
+        self, index: int, message: str, emit, message_id: str = "", prelocked: bool = False
+    ) -> None:
         """Truncate history after the user message named by *message_id* (or, for a client
         without ids, the *index*-th one), replace its text with *message*, and re-run the turn
         from that point."""
         # Like delete_message and the other history-mutators, interrupt any
         # in-flight turn first so it can't keep appending into the history we
         # are about to rewrite.
-        if not self._interrupt_turn():
+        if not prelocked and not self._interrupt_turn():
             emit("error", {"text": "Cagentic is still working on the previous message."})
             return
         target = _find_user_message(self.engine.messages, index, message_id)
@@ -3667,7 +3671,8 @@ class Gateway:
         # The web page it was sent with belongs to the question, not to one answer.
         page = str(self.engine.messages[target].get("_page_context") or "")
         # Truncate to before the target user message so submit_message adds it fresh
-        self.engine.messages = self.engine.messages[:target]
+        before = self.engine.messages
+        self.engine.messages = before[:target]
         self._active_emit = emit
         self._thread_context.emit = emit
         self.engine.model = self.agent.model
@@ -3694,10 +3699,55 @@ class Gateway:
             self._thread_context.emit = None
             if not completed:
                 partial.keep(self.engine.messages)
+            self._settle_edit(before, target)
             try:
                 self._save_current()
             except Exception:
                 _log.warning("failed to save chat after edit_and_resend", exc_info=True)
+            self._turn_lock.release()
+
+    def _settle_edit(self, before: list[dict], target: int) -> None:
+        """What becomes of the messages that an edit or a regenerate took out of the chat.
+
+        With a new answer there, they stay with the message that took their place, one click away
+        (swap_version) until the next message is sent. Stopped or failed before a word was
+        written, the edit is undone: a good reply was gone, with nothing in its place.
+        """
+        messages, removed = self.engine.messages, before[target:]
+        known = {m.get("_id") for m in before}
+        at = next(
+            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
+        )
+        answer = messages[at + 1 :] if at is not None else []
+        if at is not None and any(
+            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
+        ):
+            messages[at]["_replaced"] = [
+                {k: v for k, v in m.items() if k != "_replaced"} for m in removed
+            ]
+        else:
+            self.engine.messages = messages[:at] + removed
+
+    def swap_version(self, message_id: str) -> dict:
+        """Show what the last Edit or Regenerate replaced, and keep what replaced it instead."""
+        if not self._interrupt_turn():
+            return {"error": "Cagentic is still working on the previous message."}
+        try:
+            messages = self.engine.messages
+            target = _find_user_message(messages, -1, message_id) if message_id else None
+            other = messages[target].get("_replaced") if target is not None else None
+            if target is None or not other:
+                return {"error": "The other version is no longer in the saved chat."}
+            shown = [dict(m) for m in messages[target:]]
+            shown[0].pop("_replaced", None)
+            self.engine.messages = [
+                *messages[:target],
+                {**other[0], "_replaced": shown},
+                *other[1:],
+            ]
+            self._save_current()
+            return self.current_chat()
+        finally:
             self._turn_lock.release()
 
     def delete_message(self, index: int, message_id: str = "") -> dict:
@@ -3734,6 +3784,9 @@ class Gateway:
         try:
             # Refresh the user's live goals/calendar context before every turn.
             self._rebuild_suffix()
+            # Going on from this version is the choice between the two (see _settle_edit).
+            for earlier in self.engine.messages:
+                earlier.pop("_replaced", None)
             display_message = message
             page = self._consume_pending_context(message).removesuffix(message).strip()
             extra = {"page_context": page} if page else {}
@@ -4707,13 +4760,23 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/chat/edit":
             b = self._body()
             message_id = str(b.get("id") or "")
+            # The turn first: an edit that was stopped puts the old message back as it ends.
+            if not gw._interrupt_turn():
+                self._json(
+                    {"error": "Cagentic is still working on the previous message."}, status=409
+                )
+                return
             if message_id and _find_user_message(gw.engine.messages, -1, message_id) is None:
                 # Answered before the stream begins, so the page can leave the chat as it is.
+                gw._turn_lock.release()
                 self._json({"error": NOT_IN_CHAT}, status=409)
                 return
             self._stream_chat_edit(
                 int(b.get("index") or 0), str(b.get("message", "")).strip(), message_id
             )
+            return
+        if path == "/api/chat/swap":
+            self._json(gw.swap_version(str(self._body().get("id") or "")))
             return
         if path == "/api/chat/delete-msg":
             b = self._body()
@@ -4985,7 +5048,14 @@ class _Handler(BaseHTTPRequestHandler):
         session_id: str | None = None,
         panels: bool | None = None,
     ) -> None:
-        emit = self._begin_sse()
+        try:
+            emit = self._begin_sse()
+        except OSError:
+            # Gone while it waited for its turn. Without this the turn was never given back, and
+            # every later message was refused until the app restarted.
+            if prelocked:
+                self._gw()._turn_lock.release()
+            return
         if not message:
             try:
                 emit("error", {"text": "empty message"})
@@ -5004,21 +5074,24 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
     def _stream_chat_edit(self, index: int, message: str, message_id: str = "") -> None:
-        emit = self._begin_sse()
-        if not message:
-            try:
-                emit("error", {"text": "empty message"})
-            except _ClientGone:
-                pass
-            return
+        """Run an edit whose turn is already claimed; the turn is given back in every case."""
+        gw, held = self._gw(), True
         try:
-            if not self._gw()._model_spec:
+            emit = self._begin_sse()
+            if not message:
+                emit("error", {"text": "empty message"})
+                return
+            if not gw._model_spec:
                 emit("error", {"text": NO_MODEL})
                 return
-            self._gw().edit_and_resend(index, message, emit, message_id)
+            held = False  # edit_and_resend gives it back
+            gw.edit_and_resend(index, message, emit, message_id, prelocked=True)
             emit("end", {})
-        except _ClientGone:
+        except (_ClientGone, OSError):
             return
+        finally:
+            if held:
+                gw._turn_lock.release()
 
 
 # ---------------------------------------------------------------- the page --

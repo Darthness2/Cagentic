@@ -1760,6 +1760,10 @@ const _ICO={
 const REPLY_ACTIONS_HTML=
   '<button class="msg-act-btn" type="button" data-act="copy" title="Copy reply" aria-label="Copy reply">'+_ICO.copy+'<span>Copy</span></button>'+
   '<button class="msg-act-btn" type="button" data-act="regen" title="Regenerate this reply" aria-label="Regenerate this reply">'+_ICO.redo+'<span>Regenerate</span></button>';
+// Beside Regenerate, while there is another version to go back to (see offerOtherVersion).
+const OTHER_VERSION_HTML=
+  '<button class="msg-act-btn" type="button" data-act="swap" title="Show the other version" aria-label="Show the other version">'+
+  '<svg class="ico sm" aria-hidden="true"><use href="#i-back"/></svg><span>Other version</span></button>';
 function _wireCopy(btn, getText){
   btn.onclick=()=>{
     const label=btn.querySelector('span'), icon=btn.querySelector('use');
@@ -1889,6 +1893,7 @@ function truncateAfter(row, includeSelf){
   // current zero-based position. Keep the next locally assigned index aligned
   // after truncating an earlier branch of the conversation.
   _userMsgIdx=thread.querySelectorAll('.msg-row.user').length;
+  return toRemove;
 }
 
 // reconcileCurrent() re-renders the chat from the saved session, which wipes the
@@ -1911,8 +1916,31 @@ async function reconcileCurrent(message){
     return false;
   }
 }
-// Resolves to false when the gateway refused and nothing was changed.
-async function streamEdit(idx,text){
+// Regenerate used to throw the old reply away, and the new one is not always better. What Edit or
+// Regenerate replaced stays with the saved chat until the next message is sent; pressing this
+// again switches back.
+function offerOtherVersion(row){
+  getThread().querySelectorAll('[data-act="swap"]').forEach(b=>b.remove());
+  const replies=row&&row._replaced?[...getThread().querySelectorAll('.msg-row.assistant .msg-actions.reply')]:[];
+  const regen=replies.length&&replies[replies.length-1].querySelector('[data-act="regen"]');
+  if(!regen) return;
+  regen.insertAdjacentHTML('afterend',OTHER_VERSION_HTML);
+  regen.nextElementSibling.onclick=async()=>{
+    if(waitForReply()) return;
+    try{ setCurrent(await api('/api/chat/swap',{id:row._id})); getThread().querySelector('[data-act="swap"]')?.focus({preventScroll:true}); }
+    catch(e){ toast(e.status?e.message:'The other version could not be opened. Try again.',true); }
+  };
+}
+// Stopped or failed before a word was written, an edit is undone here as it is in the gateway.
+// Gives what is left to do once the turn is over, or null when the new reply stays.
+function undoEmptyEdit(){
+  const undo=live.undoEdit, thread=getThread(), kids=[...thread.children]; live.undoEdit=null;
+  if(!undo||kids.slice(kids.indexOf(live.userRow)+1).some(el=>el.querySelector('.tool-row')||[...el.querySelectorAll('.msg-body')].some(b=>b.textContent.trim()))) return null;
+  return undo();
+}
+// Resolves to false when the gateway refused and nothing was changed. `edit` is the editor the new
+// text came from: `cancel` puts the old text back, `reopen` offers the new one again.
+async function streamEdit(idx,text,edit){
   const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
   resetLive(); live.userRow=target;
   showThinking(); setBusy(true); compactOrb(true); input.focus({preventScroll:true});
@@ -1929,15 +1957,22 @@ async function streamEdit(idx,text){
       // The indicator was appended after the turn being regenerated, so the
       // history truncation removes it along with the stale reply. Reattach the
       // same live node (and its running timer) before consuming the new stream.
-      const thinking=live.thinking;
-      truncateAfter(target,false);
+      const thinking=live.thinking, was={id:target._id,replaced:target._replaced}, gone=truncateAfter(target,false).filter(el=>el!==thinking);
       if(thinking&&!thinking.isConnected){ getThread().appendChild(thinking); scrollDown(); }
+      live.undoEdit=()=>{
+        truncateAfter(target,false); getThread().append(...gone); _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
+        target._id=was.id; target._replaced=was.replaced; if(edit) edit.cancel();
+        return edit?edit.reopen:()=>{};
+      };
     }
     setConnectionState('online');
     const outcome=await readSSE(response,handle);
     clearThinking();
+    const undone=outcome.hadError?undoEmptyEdit():null;
     if(state.busy) finishTurn(!outcome.hadError,!outcome.hadError);
+    if(undone){ addNote('There is no new reply, so the old one is back. '+(outcome.errorText||''),true); undone(); return; }
     if(outcome.hadError) await reconcileCurrent(withReason('The edited turn could not be completed.',outcome.errorText));
+    else if(target){ target._replaced=true; offerOtherVersion(target); }
   }catch(e){
     if(e&&e.name==='AbortError') return;
     setConnectionState('offline'); clearThinking();
@@ -1974,13 +2009,17 @@ function editMsg(idx,row,origText){
     row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=originalAttachments;
     bubble.innerHTML='<div class="user-message-text">'+esc(newText)+'</div>'+_userAttachmentsHTML(originalAttachments);
     actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText); showPictures(row);
+    const reopen=()=>{
+      row.querySelector('[data-act="edit"]').click();
+      const again=row.querySelector('.edit-area'); if(again){ again.value=newText; again.dispatchEvent(new Event('input')); }
+    };
     // Refused: the message keeps its old text, and the new text is not lost.
-    if(await streamEdit(idx,newRaw)===false){ cancel(); restoreComposerDraft(newRaw,{displayText:newText,attachments:originalAttachments}); input.focus(); }
+    if(await streamEdit(idx,newRaw,{cancel,reopen})===false){ cancel(); restoreComposerDraft(newRaw,{displayText:newText,attachments:originalAttachments}); input.focus(); }
   };
   const cancel=()=>{
     row.classList.remove('editing');
     bubble.innerHTML=originalBubble;
-    row._rawMessage=originalRaw; row._attachments=originalAttachments;
+    row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments;
     actions.innerHTML=MSG_ACTIONS_HTML;
     wireMsgActions(row,idx,originalRaw,origText);
     actions.querySelector('[data-act="edit"]').focus();
@@ -3217,7 +3256,7 @@ function setCurrent(cur){
     let row;
     if(m.role==='user'){
       if(pendingTools.length||pendingThinks.length){ const toolsRow=withThinks(addAssistant('',pendingTools)); toolsRow.style.setProperty('--i',Math.min(idx++,5)); pendingTools=[]; }
-      row=addUser(m.content,{id:m.id}); idx++;
+      row=addUser(m.content,{id:m.id}); row._replaced=m.replaced; idx++;
     }
     else {
       pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim())); pendingMs+=m.thinking_ms||0;
@@ -3237,6 +3276,7 @@ function setCurrent(cur){
     if(row) row.style.setProperty('--i',Math.min(idx-1,5));
   });
   if(pendingTools.length||pendingThinks.length){ const row=withThinks(addAssistant('',pendingTools)); row.style.setProperty('--i',Math.min(idx,5)); }
+  offerOtherVersion([...getThread().querySelectorAll('.msg-row.user')].pop());
   scrollDown(true);
   refreshContextMeter();
 }
@@ -3933,8 +3973,10 @@ async function abortGeneration({announce=true,refresh=true}={}){
   try{ await fetch('/api/abort',{method:'POST'}); }catch(e){}
   _stopping=false;
   if(_abortCtrl!==own) return;   // another chat was opened while the gateway answered
-  if(announce) addNote('Stopped.');
-  finishTurn(false,refresh);
+  const undone=undoEmptyEdit();
+  if(announce&&!undone) addNote('Stopped.');
+  finishTurn(false,refresh&&!undone);
+  if(announce&&undone){ undone(); toast('Stopped. The old reply is still here.'); }
 }
 function restoreComposerDraft(text,presentation={}){
   unqueue(true);
@@ -3985,6 +4027,7 @@ async function send(text,presentation={}){
     return;
   }
   if(log.querySelector('.j-empty')) clearLog();
+  offerOtherVersion(null);
   const optimistic=addUser(text,presentation);
   // The first message gives a chat its id. What is typed from here on is filed under it: under
   // "new" it came back in the next new chat.
