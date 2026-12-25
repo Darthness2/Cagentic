@@ -513,6 +513,20 @@ def test_a_load_cancelled_in_the_menu_is_not_begun_again(gw, ollama) -> None:
     assert ollama.chats() == []
 
 
+def test_cancel_pressed_twice_during_the_load_ends_the_wait(gw, ollama) -> None:
+    # The second press was an Unload of a model that wasn't there. It waited for the reply to end,
+    # and the reply for that to be over: for ever, with "Unloading" in the menu.
+    ollama.can_load.clear()
+    turn = Turn(gw)
+    _until(lambda: "/api/generate" in [path for path, _ in ollama.asked])
+    gw.unload_model("big")
+    gw.unload_model("big")
+    assert turn.ends_within(3)
+    assert "cancelled" in turn.text("error")
+    _until(lambda: gw.memory_status()["models"] == [])
+    assert ollama.chats() == [] and ollama.loads == []
+
+
 def _as_soon_as_it_is_in(gw, monkeypatch, act) -> None:
     """Do *act* between the end of a load and the moment the message that waits for it looks."""
     look, done = gw._in_memory, []

@@ -314,7 +314,10 @@ class ModelMemory:
 
     def _unload(self, key: str, op: dict, asked_for: bool) -> None:
         model, error = op["model"], ""
-        while self._ops.get(key) is op:
+        # Cancel pressed twice asks to free a model that isn't there. That waited for the reply that
+        # was itself waiting for the model, and so for ever (Dec 2026).
+        gone = self._answering(model) and not self._inside(key)
+        while self._ops.get(key) is op and not gone:
             if self._answering(model):
                 # One reply is several requests: the chat's name, each step with a tool. Freed
                 # between two of them, the model would be loaded all over again for the next one,
@@ -341,6 +344,11 @@ class ModelMemory:
                 op.update(state="kept", error=error, since=time.monotonic())
             else:
                 del self._ops[key]
+
+    def _inside(self, key: str) -> bool:
+        """Is the model in memory right now? Yes, as long as Ollama doesn't say that it isn't."""
+        now = self._ollama.look(10, after=self._ollama.mark())
+        return now.late or now.error is not None or key in self._listed(now)
 
     def _left(self, key: str, op: dict) -> bool:
         """Wait until the model Ollama was asked to free is gone. False when it isn't going:
