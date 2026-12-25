@@ -136,8 +136,10 @@ def snip_compact(messages: list[dict]) -> int:
         content = (m.get("content") or "").strip()
         tool_calls = m.get("tool_calls") or []
         # Empty assistant messages with no tool_calls are zombies. One with reasoning is a reply
-        # the user stopped, or a model that thought and then said nothing.
-        if role == "assistant" and not content and not tool_calls and not m.get("thinking"):
+        # the user stopped, or a model that thought and then said nothing. One with an `ending`
+        # says why nothing came, and keeps the messages on either side of it apart.
+        kept_for = m.get("thinking") or m.get("ending")
+        if role == "assistant" and not content and not tool_calls and not kept_for:
             removed += 1
             continue
         # Drop exact-duplicate consecutive user/system frames.

@@ -524,7 +524,8 @@ class TestModelCrashMidReply(unittest.TestCase):
                 raise _http_error(500, CUDA_CRASH_BODY, 8192)
 
         errors = [t for k, t in self._run(Client()) if k == "error"]
-        self.assertTrue(errors[0].startswith("the retry failed too: the model crashed"))
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("The model crashed on your graphics card"))
 
 
 class _Reply:

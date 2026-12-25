@@ -184,7 +184,11 @@ def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
 
     assert len(seen) == 3
     assert closed == [True]
-    assert gw.engine.messages[-1] == {"role": "assistant", "content": "word0 word1 word2"}
+    assert gw.engine.messages[-1] == {
+        "role": "assistant",
+        "content": "word0 word1 word2",
+        "ending": {"how": "stopped", "text": "This reply was stopped."},
+    }
 
 
 def test_a_stop_between_a_tool_call_and_its_result_is_left_alone(gw) -> None:

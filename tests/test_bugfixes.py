@@ -105,7 +105,7 @@ class TestDroppedToolCallsStayAnswered(_PrivateConfigDir):
             events = list(eng._execute_and_record([("task_list", {}, "tool")]))
 
         self.assertTrue(
-            any(e.kind == "warn" and "loop detected" in e.data.get("text", "") for e in events),
+            any(e.kind == "warn" and "repeating the same step" in e.data["text"] for e in events),
             "expected the last repeat to be steered",
         )
         tool_msgs = [m for m in eng.messages if m.get("role") == "tool"]

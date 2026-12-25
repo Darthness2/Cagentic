@@ -269,7 +269,7 @@ class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
 
-from .engine import _PLAN_RX, _extract_plan, normalize_messages_for_api
+from .engine import _calls_of, _extract_plan, normalize_messages_for_api, without_plans
 
 _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 
@@ -338,7 +338,7 @@ def _exported(message: dict) -> str:
     if message.get("role") == "user":
         return str(message.get("content") or "")
     if message.get("role") == "assistant":
-        return reasoning.answer_of(str(message.get("content") or ""))
+        return reasoning.answer_of(str(message.get("_shown", message.get("content")) or ""))
     return ""
 
 
@@ -384,7 +384,7 @@ class _PartialReply:
 
 
 def _clean(text: str) -> str:
-    text = _PLAN_RX.sub("", reasoning.answer_of(text))
+    text = without_plans(reasoning.answer_of(text))
     text = _STEP_RX.sub("", text)
     return text.strip()
 
@@ -1287,12 +1287,12 @@ class Gateway:
                 if i in visible_users:
                     out.append({"role": "user", "content": _display_user_content(m)})
             elif role == "assistant":
-                tool_calls = m.get("tool_calls") or []
+                tool_calls = _calls_of(m)
                 tools = [(tc.get("function") or {}).get("name", "?") for tc in tool_calls]
                 thinking, content = reasoning.split(content, m.get("thinking") or "")
                 plan, _without_plan = _extract_plan(content)
-                cleaned = _clean(content)
-                if cleaned or tools or thinking or plan:
+                cleaned = _clean(str(m.get("_shown", content)))
+                if cleaned or tools or thinking or plan or m.get("ending"):
                     msg = {
                         "role": "assistant",
                         "content": cleaned,
@@ -1306,6 +1306,9 @@ class Gateway:
                         msg["plan"] = plan
                     if m.get("stats"):
                         msg["stats"] = m["stats"]
+                    if m.get("ending"):
+                        # Why it ends there: stopped, failed or cut off (see `engine.STOPPED`).
+                        msg["ending"] = m["ending"]
                     if tool_calls:
                         # Rich per-call info (args summary + outcome) so
                         # clients can re-render tool chips after a reload.
@@ -3644,6 +3647,7 @@ class Gateway:
                 if should_autotitle and not self._title_before_reply(
                     self.engine, self.session, display_message, emit
                 ):
+                    self.engine.stopped_unanswered(model_message, display_message)
                     return
                 for ev in self.engine.submit_message(
                     model_message,
@@ -3775,6 +3779,7 @@ class Gateway:
             # apply here without touching the primary engine at all.
             with self._chat_settings_applied(data, engine, engine.state, panels=panels):
                 if should_autotitle and not self._title_before_reply(engine, data, message, emit):
+                    engine.stopped_unanswered(message)
                     return
                 for event in engine.submit_message(message):
                     completed = completed or event.kind == "done"

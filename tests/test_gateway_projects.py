@@ -368,8 +368,10 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     turn.join(2)
     assert not turn.is_alive()
     assert replies == []
-    # A turn stopped before its reply leaves no empty chat behind.
-    assert sessions.load(old_id) is None
+    # A turn stopped before its reply keeps the message, and says that it was stopped. It was
+    # lost: this one was in no list, in no file and no longer in the box.
+    kept = sessions.load(old_id)["messages"]
+    assert (kept[0]["content"], kept[-1]["ending"]["how"]) == ("First message", "stopped")
     release_title.set()
 
     # And the stop does not carry over into the next turn.
