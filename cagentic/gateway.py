@@ -222,6 +222,31 @@ def model_display_name(spec: str) -> tuple[str, str]:
     return name, ""
 
 
+def ollama_address(typed: str) -> str:
+    """The address an Ollama is reached at, from what somebody typed or pasted.
+
+    Raises ValueError for one nothing can connect to, such as a port above 65535. Ollama's own
+    pages (".../api/tags", ".../v1") stand for the server they are on. Any other path stays,
+    because a proxy may serve Ollama under one.
+    """
+    from .ollama_client import OllamaClient
+
+    text = typed.strip().strip("\"'").strip()
+    if not text:
+        return "http://localhost:11434"
+    parts = urlparse(text if "://" in text else f"http://{text}")
+    if parts.scheme not in ("http", "https") or not parts.hostname or re.search(r"\s", text):
+        raise ValueError(text)
+    netloc = parts.netloc.rstrip(":")
+    path = re.sub(r"/(?:api|v1)(?:/.*)?$", "", parts.path).rstrip("/")
+    if parts.scheme == "https" and parts.port is None and not path:
+        netloc += ":443"  # The client would add Ollama's 11434, where no https is served.
+    return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
+
+
+_CHAT_BUSY = (
+    "It is still being answered in another window. Stop it there, or wait until it is done."
+)
 RESPONSE_STYLES = ("default", "concise", "detailed")
 _RESPONSE_STYLE_PROMPTS = {
     "concise": (
@@ -1209,7 +1234,8 @@ class Gateway:
             return None
         except (OSError, TypeError, ValueError) as exc:
             _log.warning("gateway command could not save config", exc_info=True)
-            return f"could not save config: {exc}; any live change lasts only until restart"
+            reason = getattr(exc, "strerror", None) or exc
+            return f"This works now, but it couldn't be saved ({reason}), so it is gone once Cagentic is closed."
 
     # -- chats --------------------------------------------------------------
 
@@ -1616,10 +1642,10 @@ class Gateway:
         with self._actors_lock:
             actor = self._actors.get(chat_id)
             if actor is not None and actor["lock"].locked():
-                return {"error": "chat is busy in another request"}
+                return {"error": _CHAT_BUSY}
         data = sessions.load(chat_id)
         if not data:
-            return {"error": f"chat {chat_id} not found"}
+            return {"error": "It isn't there any more. Was it deleted in another window?"}
         if data.get("project") is not None:
             try:
                 data["project"] = self.validate_project(data["project"])
@@ -1656,7 +1682,7 @@ class Gateway:
             with self._actors_lock:
                 actor = self._actors.get(chat_id)
                 if actor is not None and actor["lock"].locked():
-                    return {"error": "chat is busy in another request"}
+                    return {"error": _CHAT_BUSY}
                 self._actors.pop(chat_id, None)
             sessions.delete(chat_id)
             # Remove from any project
@@ -2742,10 +2768,10 @@ class Gateway:
             return None
 
         if data.get("model"):
-            error = self._activate_model(str(data["model"]))
-            if error:
-                return {**self.get_settings(), "error": error}
-            cfg["model"] = self._model_spec
+            # The menu's own switch: it also frees what the other local engine still holds.
+            switched = self.set_model(str(data["model"]))
+            if switched.get("error"):
+                return {**self.get_settings(), "error": switched["error"]}
         if "temperature" in data:
             try:
                 raw_temperature = data["temperature"]
@@ -2901,13 +2927,12 @@ class Gateway:
             # the time this request returns rather than a minute later.
             self._refresh_model_list()
             self._use_new_key()
-        try:
-            _config.save(cfg)
-        except Exception:
-            _log.warning("failed to save config after settings update", exc_info=True)
+        save_error = self._persist_command_config()
+        if save_error:
+            errors.append(save_error)
         result = self.get_settings()
         if errors:
-            result["error"] = "; ".join(errors)
+            result["error"] = "; ".join(dict.fromkeys(errors))
         return result
 
     def _update_tuning(self, changes: object) -> list[str]:
@@ -3065,22 +3090,18 @@ class Gateway:
         """Point Cagentic at another Ollama. Applies to the running client when one is in use."""
         from .ollama_client import OllamaClient
 
-        host = str(raw or "").strip() or "http://localhost:11434"
-        if "://" not in host:
-            host = "http://" + host
-        parsed = urlparse(host)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return "The Ollama address must look like http://localhost:11434"
         if os.environ.get("OLLAMA_HOST"):
             return "OLLAMA_HOST is set in the environment and overrides this setting."
-        self.config["host"] = host.rstrip("/")
+        try:
+            host = ollama_address(str(raw or ""))
+        except ValueError:
+            # Found out before it is kept: no client can be built from a config.json with such
+            # an address in it, and then the app doesn't start any more.
+            return "That address can't be used. It should look like http://localhost:11434"
+        self.config["host"] = host
         for client in {id(c): c for c in (self.agent.client, self.engine.client)}.values():
             if isinstance(client, OllamaClient):
-                try:
-                    client.host = host
-                    self.config["host"] = client.host
-                except Exception as exc:
-                    return f"That address couldn't be used: {exc}"
+                client.host = host
         return None
 
     def delete_all_chats(self) -> dict:
@@ -4224,24 +4245,16 @@ class Gateway:
             return {"ok": True, "text": f"name set to: {full_arg}"}
 
         if cmd == "host":
-            from .ollama_client import OllamaClient
-
-            if not isinstance(agent.client, OllamaClient):
-                return {
-                    "ok": False,
-                    "text": "/host applies to Ollama only; switch to a local model first",
-                }
             if not full_arg:
-                return {"ok": True, "text": f"ollama host: {agent.client.host}"}
-            try:
-                agent.client.host = full_arg
-                cfg["host"] = agent.client.host
-                save_error = self._persist_command_config()
-                if save_error:
-                    return {"ok": False, "text": save_error}
-                return {"ok": True, "text": f"host → {agent.client.host}"}
-            except Exception as e:
-                return {"ok": False, "text": f"error: {e}"}
+                host = getattr(_build_client(cfg, "ollama"), "host", "")
+                return {"ok": True, "text": f"ollama host: {host}"}
+            problem = self._update_ollama_host(full_arg)
+            if problem:
+                return {"ok": False, "text": problem}
+            save_error = self._persist_command_config()
+            if save_error:
+                return {"ok": False, "text": save_error}
+            return {"ok": True, "text": f"host → {cfg['host']}"}
 
         if cmd == "token":
             if arg1.lower() in ("off", "cancel", "stop"):
