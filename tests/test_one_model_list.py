@@ -441,13 +441,8 @@ def test_a_download_goes_on_when_magnitude_was_gone_in_the_middle(gateway, engin
     gateway.start_pull(BIG)
     until(lambda: pull(gateway, "running")["completed"] == 3)
     answer = engine.rows
-
-    def gone():
-        if not engine.alive:
-            raise magnitude.MagnitudeError("Magnitude closed or restarted.")
-        return answer()
-
-    engine.rows, engine.alive = gone, False
+    engine.rows = lambda: answer() if engine.alive else []
+    engine.alive = False
     until(lambda: engine.started)  # and is asked again
     until(lambda: engine.asked == [("pull", BIG_ID)] * 2)
     engine.shown = [row()]

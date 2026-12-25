@@ -348,7 +348,7 @@ class Downloads(model_hub.PullManager):
             except magnitude.MagnitudeError as exc:
                 row, trouble = None, exc
             if row is None or row["state"] == "available":
-                if trouble is not None and not magnitude.alive(magnitude.base_url()):
+                if not magnitude.alive(magnitude.base_url()):
                     raise magnitude.MagnitudeError("Magnitude closed or restarted.")
                 # One slow answer isn't the end of a download, nor is a list that is behind.
                 if time.monotonic() - seen < self.MISSING:
