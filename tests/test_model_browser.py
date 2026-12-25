@@ -662,6 +662,7 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
         {
             "id": "bartowski/Qwen-GGUF",
             "base": "",
+            "changed": False,
             "author": "bartowski",
             "name": "Qwen-GGUF",
             "downloads": 12,
@@ -678,15 +679,47 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
     ]
 
 
-def _found(repo, *files, purpose="", tags=(), context=0, **gguf):
+def _found(repo, *files, purpose="", tags=(), context=0, downloads=0, **gguf):
     """A search result as Hugging Face sends it."""
     return {
         "id": repo,
+        "downloads": downloads,
         "pipeline_tag": purpose or None,
         "tags": ["gguf", *tags],
         "gguf": {**gguf, "context_length": context},
         "siblings": [{"rfilename": name} for name in ("README.md", *files)],
     }
+
+
+def _hub(monkeypatch, *repos, asked=None):
+    """Hugging Face with these repositories, which answers as it did in December 2026.
+
+    Every word that is asked for has to be somewhere in the name, whatever stands between them; a
+    colon finds nothing. *asked* collects the questions.
+    """
+
+    def answer(path, params=None):
+        ask = dict(params or [])
+        if asked is not None:
+            asked.append(ask.get("search", path))
+        if path != "/models":
+            for repo in repos:
+                if path.lower() == f"/models/{repo['id']}".lower():
+                    return repo
+            raise model_hub.HubError("This repository is private or gated on Hugging Face.")
+        needs = [value for key, value in params if key == "filter"]
+        words = re.split(r"[ _/-]+", ask.get("search", "").lower())
+        found = [
+            repo
+            for repo in repos
+            if all(need in repo["tags"] for need in needs)
+            and all(word in repo["id"].lower() for word in words)
+        ]
+        by = ask["sort"] if ask["sort"] != "trendingScore" else "trend"
+        return sorted(found, key=lambda repo: repo.get(by) or 0, reverse=True)
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", answer)
 
 
 CHATS = [
@@ -736,17 +769,19 @@ def test_only_models_to_chat_with_are_found(monkeypatch):
     # them apart. They download fine, and then can't answer.
     everything = [*CHATS, *(repo for repo, _ in CANNOT_CHAT)]
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: everything)
-    found = model_hub.search_hf("")
-    assert [r["id"] for r in found] == [repo["id"] for repo in CHATS]
-    assert not any(r["cannot_chat"] for r in found)
+    found = model_hub.find("")
+    assert [r["id"] for r in found["results"]] == [repo["id"] for repo in CHATS]
+    assert not any(r["cannot_chat"] for r in found["results"])
+    assert found["left_out"] == len(CANNOT_CHAT)
 
 
 @pytest.mark.parametrize(("repo", "why"), CANNOT_CHAT)
 def test_a_model_that_cannot_chat_is_found_by_its_full_name_and_says_so(monkeypatch, repo, why):
-    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [repo])
-    (found,) = model_hub.search_hf(repo["id"].upper())
+    _hub(monkeypatch, repo)
+    (found,) = model_hub.find(repo["id"].upper())["results"]
     assert why in found["cannot_chat"]
-    assert model_hub.search_hf(repo["id"].partition("/")[2]) == []
+    by_name = model_hub.find(repo["id"].partition("/")[2])
+    assert by_name == {"results": [], "left_out": 1}
 
 
 def test_search_results_are_cached_briefly(monkeypatch):
@@ -2550,7 +2585,10 @@ def test_model_routes_need_the_token_and_validate_input(gateway, monkeypatch):
         for path in ("/api/models/installed", "/api/models/pulls", "/api/models/hf/search"):
             assert call(path, token=False)[0] == 403
         assert call("/api/models/pull", {"model": "x"}, token=False)[0] == 403
-        assert call("/api/models/hf/search?q=qwen&sort=likes") == (200, {"results": []})
+        assert call("/api/models/hf/search?q=qwen&sort=likes") == (
+            200,
+            {"results": [], "left_out": 0},
+        )
         assert call("/api/models/pull", {"model": "../../etc"})[0] == 400
         status, payload = call("/api/models/library?q=gemma")
         assert status == 200 and {"gemma3", "gemma4"} <= {m["name"] for m in payload["results"]}

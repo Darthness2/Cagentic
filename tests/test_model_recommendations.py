@@ -670,6 +670,76 @@ def test_different_models_are_never_folded_together() -> None:
     assert len(grouped) == 4 and all(g["variants"] == [] for g in grouped)
 
 
+def test_a_changed_model_is_not_the_same_model_from_somebody_else() -> None:
+    # "Other versions: the same model, packaged by someone else" listed uncensored and merged ones,
+    # because those declare the original as what they were quantized from (Dec 2026).
+    qwen = "Qwen/Qwen4-35B-A3B"
+    grouped = model_hub.group_repos(
+        [
+            _repo("unsloth/Qwen4-35B-A3B-GGUF", 900, qwen),
+            _repo("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", 800, qwen),
+            _repo("SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", 700, "unsloth/Qwen4-35B-A3B-GGUF"),
+            _repo("synthetic0x/Qwen4-35B-A3B-Heretic-GGUF", 600, qwen),
+            _repo("nokeepai/Qwen4-35B-A3B-Unbound-GGUF", 500, qwen),
+            _repo("LoyalAI/Underdog-Saluki-35B-1.0", 400, qwen),
+            _repo("TernaryNet/T-Qwen4-35B-A3B-GGUF", 300, qwen),
+            # These are the same: only the way they are packed is in the name.
+            _repo("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", 90, qwen),
+            _repo("bartowski/Qwen_Qwen4-35B-A3B-GGUF", 80, qwen),
+            _repo("mudler/Qwen4-35B-A3B-APEX-MTP-GGUF", 70, "unsloth/Qwen4-35B-A3B-GGUF"),
+            _repo("mradermacher/Qwen4-35B-A3B-i1-GGUF", 60, qwen),
+            _repo("anybody/qwen4-35b-a3b-v2-iMatrix-NVFP4-24GB-gguf", 50, qwen),
+        ]
+    )
+    assert [g["downloads"] for g in grouped] == [900, 800, 700, 600, 500, 400, 300]
+    assert [v["downloads"] for v in grouped[0]["variants"]] == [90, 80, 70, 60, 50]
+
+
+def test_two_changed_models_are_the_same_only_when_one_was_made_from_the_other() -> None:
+    grouped = model_hub.group_repos(
+        [
+            _repo("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", 9, "Qwen/Qwen4-35B-A3B"),
+            _repo("OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF", 8, "Qwen/Qwen4-35B-A3B"),
+            _repo(
+                "mradermacher/Qwen4-35B-A3B-Uncensored-i1-GGUF",
+                7,
+                "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+            ),
+        ]
+    )
+    assert [(g["downloads"], len(g["variants"])) for g in grouped] == [(9, 0), (8, 1)]
+
+
+def test_one_model_under_two_names_is_one_row() -> None:
+    # Meta's older name for it, and two that only say it by their own name.
+    grouped = model_hub.group_repos(
+        [
+            _repo(
+                "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+                9,
+                "meta-llama/Meta-Llama-3.1-8B-Instruct",
+            ),
+            _repo("unsloth/Llama-3.1-8B-Instruct-GGUF", 8, "meta-llama/Llama-3.1-8B-Instruct"),
+            _repo("a/Llama-3.1-8B-Instruct-bnb-4bit-GGUF", 7),
+            _repo("b/llama3.1-8b-instruct.Q4_K_M-GGUF", 6),
+            # The one it was made from only goes on with a text, and can't answer.
+            _repo("c/Llama-3.1-8B-GGUF", 5, "meta-llama/Llama-3.1-8B"),
+        ]
+    )
+    assert [(g["downloads"], len(g["variants"])) for g in grouped] == [(9, 3), (5, 0)]
+
+
+def test_a_build_nobody_can_download_does_not_stand_for_the_others() -> None:
+    # A gated repository is refused to Ollama, which has no account there.
+    grouped = model_hub.group_repos(
+        [
+            _repo("google/gemma-3-4b-it-GGUF", 9, "google/gemma-3-4b-it", gated=True),
+            _repo("unsloth/gemma-3-4b-it-GGUF", 8, "google/gemma-3-4b-it"),
+        ]
+    )
+    assert [g["id"] for g in grouped] == ["unsloth/gemma-3-4b-it-GGUF"]
+
+
 def test_the_order_of_the_search_is_kept() -> None:
     grouped = model_hub.group_repos(
         [_repo("x/Zeta-GGUF", 1), _repo("x/Alpha-GGUF", 99), _repo("y/Zeta-GGUF", 2)]
@@ -721,7 +791,7 @@ def test_search_results_arrive_grouped(gw, monkeypatch) -> None:
     monkeypatch.setattr(
         model_hub,
         "search_hf",
-        lambda query, sort, limit=30: [
+        lambda query, sort, limit=100: [
             _repo("a/Phi-4-GGUF", 9, "microsoft/phi-4"),
             _repo("b/phi-4-GGUF", 3, "microsoft/phi-4"),
         ],
