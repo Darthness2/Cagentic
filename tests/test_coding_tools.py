@@ -40,6 +40,12 @@ from cagentic.tools import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path_factory, monkeypatch):
+    """These open the state database, which is the user's own one unless told otherwise."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("config")))
+
+
 @pytest.fixture()
 def ctx(tmp_path):
     state = AppState(workspace=tmp_path, home=tmp_path)

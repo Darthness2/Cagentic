@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from cagentic.cli import (
     _revert_edits,
     _truncate_to_turn,
@@ -32,6 +34,12 @@ from cagentic.tools import (
     t_edit_file,
     t_write_file,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path_factory, monkeypatch):
+    """These open the state database, which is the user's own one unless told otherwise."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("config")))
 
 
 class _FakeAgent:
