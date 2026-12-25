@@ -949,9 +949,9 @@ class StreamingToolExecutor:
                         # Submit in order; collect results in submission order so
                         # output ordering within the group is deterministic
                         # rather than completion-order.
-                        futures = [pool.submit(list, run) for run in runs]
-                        for fut in futures:
-                            yield from fut.result()
+                        done: Iterator[list[Message]] = pool.map(list, runs)
+                        for events in done:
+                            yield from events
                 else:
                     yield from self._run_one(group[0])
                 i = j

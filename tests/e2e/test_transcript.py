@@ -67,8 +67,8 @@ CASES: dict[str, list[tuple]] = {
         ("", "Good choice.", []),
     ],
     "plan": [
-        ("", "<plan>\n1. Look\n2. Report\n</plan>\nStarting.", [call("list_dir", path=".")]),
-        ("", "<plan>\n1. Look\n2. Report\n</plan>\nFinished.", []),
+        ("", "<plan>\n1. Look <img src=x>\n2. Report\n</plan>\nStarting.", [READ]),
+        ("", "<plan>\n1. Look <img src=x>\n2. Report\n</plan>\nFinished.", []),
     ],
     "written-call": [
         ("", 'Listing.\n<tool>{"name": "list_dir", "arguments": {"path": "."}}</tool>', []),
@@ -220,6 +220,7 @@ def test_a_chat_opened_again_looks_as_it_did(page, case) -> None:
     live = page.evaluate(DUMP)
     assert live.count("div.assistant.msg-row") == 1  # one reply, whatever it took
     assert "<plan>" not in live and "<tool>" not in live and '"name"' not in live
+    assert "  img" not in live  # what a model writes is text, in a plan's steps too
     assert reloaded(page) == live
 
 
@@ -329,3 +330,27 @@ def test_a_command_answers_in_lines_below_the_reply(page) -> None:
     page.wait_for_selector(".j-thread > .note-row")  # its own row, not part of the last reply
     lines = page.inner_text(".j-thread > .note-row").splitlines()
     assert any(line.startswith("Commands") for line in lines) and len(lines) > 20
+
+
+def test_a_call_that_was_refused_says_why_in_words(page) -> None:
+    said = {
+        "ERROR: permission denied (user denied)": "You said no",
+        "ERROR: denied by the user": "You said no",
+        "ERROR: denied by the user, who said never": "Not run: you said never for this tool",
+        "ERROR: not approved, because nobody answered": "Not run: nobody answered in time",
+        "ERROR: plan mode is on, so nothing can be changed yet": "Not run: plan mode is on",
+        "ERROR: tool 'x' is not in an enabled tool group": (
+            "Not run: this tool is turned off in Settings"
+        ),
+        "ERROR: no such file: denied by the user.txt": "",
+    }
+    assert {line: page.evaluate("line => unrunReason(line)", line) for line in said} == said
+
+
+def test_a_long_chat_opens_whole(page) -> None:
+    """Past 320 messages the top was cut off as it opened, under a note to open the chat again."""
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(200) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); }", many)
+    assert page.evaluate("getThread().children.length") == 400
+    assert page.query_selector(".thread-trimmed") is None
+    assert view(page)["below"] <= 1

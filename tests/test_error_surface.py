@@ -243,7 +243,9 @@ class TestOllamaLoadFailure(unittest.TestCase):
         js = (
             Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets" / "app.js"
         ).read_text(encoding="utf-8")
-        self.assertIn("withReason('The response could not be completed.',outcome.errorText)", js)
+        # The reason is saved with the chat (test_ui_review_fixes.py) and drawn with it, so a
+        # failed reply no longer has to be drawn again with the reason beside it.
+        self.assertIn("(m.notes||[]).forEach(n=>showNote(n.kind,n));", js)
 
 
 GLIMMER_BODY = (

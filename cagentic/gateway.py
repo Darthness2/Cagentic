@@ -1419,7 +1419,7 @@ class Gateway:
             if role == "user":
                 if i in visible_users:
                     text = _display_user_content(m)
-                    shown = {"role": "user", "content": text}
+                    shown: dict = {"role": "user", "content": text}
                     attachments = _attachments(text, uploads)
                     if attachments:
                         shown["attachments"] = attachments

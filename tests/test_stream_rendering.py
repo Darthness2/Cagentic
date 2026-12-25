@@ -256,3 +256,16 @@ class TestWhatModelsWrite(unittest.TestCase):
             for frame in got["frames"]:
                 with self.subTest(text, frame=frame):
                     self.assertNotRegex(frame, r"[*`|\[\]\\]|---|http")
+
+    def test_what_has_arrived_is_never_taken_back(self) -> None:
+        """Each frame is the beginning of the finished text: nothing is added to close a marker
+        that is only code."""
+        texts = [
+            "Run `echo $$` for the pid, `\\[` too, and a * b.",
+            "```py\nre.match(r'\\[x', s)  # $$\n```\nThat is all.",
+            "Set **a_b** to `x`, see [it](https://a.b/c), then *go*.",
+        ]
+        for text, got in zip(texts, render(*texts)):
+            for frame in got["frames"]:
+                with self.subTest(text, frame=frame):
+                    self.assertTrue(got["frames"][-1].startswith(frame.strip()))

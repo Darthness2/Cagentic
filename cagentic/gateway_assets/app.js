@@ -430,8 +430,10 @@ function syncJump(){
   const text=card?(card.classList.contains('ask-box')?'Question for you':'Approval needed'):'Latest', label=btn.querySelector('span');
   if(label&&label.textContent!==text){ label.textContent=text; btn.setAttribute('aria-label',card?text+', jump to it':'Jump to latest message'); }
 }
+let _drawing=false;      // a saved chat is being put together: measured once, at its end
 function scrollDown(force){
   if(force===true) _stick=true;
+  if(_drawing) return;
   // Noted here, or the event this causes would read as the person moving down.
   if(_stick){ log.scrollTop=log.scrollHeight; _lastTop=log.scrollTop; }
   syncJump();
@@ -448,7 +450,8 @@ const MAX_THREAD_NODES=320;
 const TRIM_TO=240;
 function trimThread(){
   const thread=log.querySelector('.j-thread');
-  if(!thread||thread.children.length<=MAX_THREAD_NODES) return;
+  // Never while a saved chat is drawn: the note below sends people there to see it whole.
+  if(_drawing||!thread||thread.children.length<=MAX_THREAD_NODES) return;
   const before=log.scrollHeight;
   let drop=thread.children.length-TRIM_TO;
   while(drop-- > 0 && thread.firstElementChild){
@@ -665,7 +668,7 @@ function labelThinkBox(box){
 }
 function addThinking(row,text,ms){
   const box=text?rowThinkBox(row):null; if(!box) return null;
-  const body=box.lastElementChild, follow=body.scrollHeight-body.scrollTop-body.clientHeight<24;
+  const body=box.lastElementChild, follow=!_drawing&&body.scrollHeight-body.scrollTop-body.clientHeight<24;
   // A text node: what a model thinks is never read as markup.
   box._text.appendData(text);
   box._ms+=ms||0; labelThinkBox(box);
@@ -2143,10 +2146,11 @@ function toolRowFor(d){
 }
 // Why a call never ran, as words for a person, or '' when it did run.
 function unrunReason(line){
-  const m=/^ERROR:\s*(?:permission denied|blocked by hook) \((.*)\)\s*$/i.exec(String(line||'')); if(!m) return '';
-  const why=m[1];
-  if(/^user denied/i.test(why)) return 'You said no';
-  if(/^nobody answered/i.test(why)) return 'Not run: nobody answered in time';
+  const m=/^ERROR:\s*(?:(?:permission denied|blocked by hook) \((.*)\)|((?:denied by|the user did not approve|not approved|plan mode is|dry run is|tool '\S+' is not in).*?)\.?)\s*$/i.exec(String(line||'')); if(!m) return '';
+  const why=m[1]||m[2];
+  if(/^denied by the user, who said never/i.test(why)) return 'Not run: you said never for this tool';
+  if(/^(?:user denied|denied by the user|the user did not approve)/i.test(why)) return 'You said no';
+  if(/nobody answered/i.test(why)) return 'Not run: nobody answered in time';
   if(/^the reply was stopped/i.test(why)) return 'Stopped';
   if(/^permission cache: never/i.test(why)) return 'Not run: you said never for this tool';
   if(/^plan mode/i.test(why)) return 'Not run: plan mode is on';
@@ -2514,8 +2518,10 @@ function completeStreamingMarkdown(src,final){
     if((last.match(/\*\*/g)||[]).length%2) last=/\*\*\s*$/.test(last)?last.replace(/\*\*\s*$/,''):last.trimEnd()+'**';
     else if(/(?:^|[\s(])\*[^\s*][^*]*$/.test(last)) last=last.trimEnd()+'*';
   }
-  // Maths can take several lines.
-  const all=lines.concat(last).join('\n'), from=all.lastIndexOf('\n\n')+1, tail=all.slice(from);
+  // Maths can take several lines. A $$ or \[ inside code is none.
+  const all=lines.concat(last).join('\n');
+  let from=lines.length; while(from&&lines[from-1].trim()&&!_FENCE.test(lines[from-1])) from--;
+  const tail=lines.slice(from).concat(last).join('\n').replace(/`[^`]*`/g,'');
   const open=[['\\[','\\]'],['\\(','\\)']].find(([a,b])=>tail.lastIndexOf(a)>tail.lastIndexOf(b));
   if(open) return all.trimEnd()+open[1];
   return tail.split('$$').length%2?all:all.trimEnd()+'$$';
@@ -3319,10 +3325,13 @@ function drawSaved(messages){
   let i=0;
   const endReply=()=>{ if(live.row) live.row.classList.remove('live'); resetLive(); };
   endReply();
-  messages.forEach(m=>{
+  // Every message scrolled to the end as it was added, and each time the browser laid out all of
+  // the chat so far: 300 messages took two seconds to open.
+  _drawing=true;
+  try{ messages.forEach(m=>{
     if(m.role==='user'){
       endReply();
-      addUser(m.content,{attachments:m.attachments}).style.setProperty('--i',Math.min(i++,5));
+      addUser(m.content,{id:m.id,attachments:m.attachments}).style.setProperty('--i',Math.min(i++,5));
     } else {
       liveThinking({text:(m.thinking||[]).join('\n\n'),ms:m.thinking_ms});
       addPlanBlock(m.plan,true);
@@ -3338,8 +3347,8 @@ function drawSaved(messages){
     }
     (m.notes||[]).forEach(n=>showNote(n.kind,n));
     const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(live.row,stats);
-  });
-  endReply();
+  }); } finally { _drawing=false; }
+  endReply(); scrollDown();
 }
 function setCurrent(cur){
   switchDraft(cur);
