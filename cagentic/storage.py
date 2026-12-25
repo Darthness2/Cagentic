@@ -69,7 +69,11 @@ def _open_file(path: Path) -> Iterator[sqlite3.Connection]:
         # SQLite would take an emptied or missing file for a new one, and every memory, goal and
         # event was gone without a word.
         raise _Damaged("the database is empty")
-    db = sqlite3.connect(path, timeout=_WAIT)
+    if stuck == "read only":
+        # SQLite wants to lock it first, and even that fails there. Nobody else can write either.
+        db = sqlite3.connect(f"{path.as_uri()}?immutable=1", uri=True)
+    else:
+        db = sqlite3.connect(path, timeout=_WAIT)
     # Closed by hand: a connection is part of a reference cycle, so without it each one stayed
     # open until the garbage collector came by. The app held a hundred, and Windows neither
     # replaces nor deletes a file that is open.
@@ -78,7 +82,7 @@ def _open_file(path: Path) -> Iterator[sqlite3.Connection]:
         with contextlib.suppress(OSError):
             if os.name != "nt" and path.stat().st_mode & 0o077:
                 os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-        if stuck:
+        if stuck == "no room":
             db.execute("PRAGMA locking_mode=EXCLUSIVE")  # needs no second file
         # Deleted means gone, not "free space" in which a chat could still be read.
         db.execute("PRAGMA secure_delete=ON")
@@ -109,27 +113,29 @@ def _create_table(db: sqlite3.Connection) -> None:
     )
 
 
-def _leave_wal(path: Path) -> bool:
+def _leave_wal(path: Path) -> str:
     """Keep the database in one file, without the write-ahead log of older versions.
 
     That log is for connections that stay open, and here each lasts one operation. Its two files
     beside the database had to be created for every read, so with a full disk not even a chat
     could be read and the app didn't open; and a copy of the database alone missed what was still
-    in them. Returns whether there is no room even for this change.
+    in them. Returns what stands in the way of this change: "read only", "no room" or "".
     """
     try:
         with open(path, "rb") as f:
             if f.read(20)[18:] != b"\x02\x02":
-                return False
+                return ""
+        if not os.access(path, os.W_OK):
+            return "read only"
         with contextlib.closing(sqlite3.connect(path, timeout=0)) as db:
             db.execute("PRAGMA locking_mode=EXCLUSIVE")
             db.execute("PRAGMA journal_mode=DELETE")
     except sqlite3.OperationalError as exc:
         # Open in another Cagentic: it works as it is, and the next one to come by tries again.
-        return "locked" not in str(exc)
+        return "" if "locked" in str(exc) else "no room"
     except (OSError, sqlite3.Error):
         pass
-    return False
+    return ""
 
 
 class _Damaged(sqlite3.DatabaseError):

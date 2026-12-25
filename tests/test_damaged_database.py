@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -218,6 +219,30 @@ def test_everything_can_be_read_on_a_full_disk(tmp_path, older_version):
     assert stored is not None and stored["messages"] == chat["messages"]
     assert "nothing new is saved" in said or "can't save anything new" in said
     assert storage.problem() == ""
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can always write")
+@pytest.mark.parametrize("older_version", [False, True])
+def test_everything_can_be_read_where_nothing_can_be_written(tmp_path, older_version):
+    chat = _chat("hello")
+    path = storage.database_path()
+    if older_version:  # SQLite wants to lock a database with a write-ahead log even for reading
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+    os.chmod(path, 0o400)
+    os.chmod(path.parent, 0o500)
+    try:
+        assert _titles() == {"a chat"}
+        assert sessions.load(chat["id"])["messages"] == chat["messages"]
+        with pytest.raises((sqlite3.Error, OSError)):
+            storage.put("notes", "n", {"text": "new"})
+        if sys.platform != "win32":  # a folder on Windows has no such switch
+            assert "nothing new is saved" in storage.problem()
+    finally:
+        os.chmod(path.parent, 0o700)
+        os.chmod(path, 0o600)
+    storage.put("notes", "n", {"text": "new"})
+    assert storage.get("notes", "n") == {"text": "new"}
 
 
 def test_no_connection_stays_open(tmp_path):
