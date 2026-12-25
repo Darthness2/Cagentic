@@ -24,6 +24,7 @@ from . import (
     __version__,
     command_utils,
     config,
+    model_choice,
     sessions,
     ui,
 )
@@ -44,7 +45,6 @@ from .providers import (
 from .providers import (
     parse_model as _parse_model_provider,
 )
-from .providers import resolve_model_selector as _resolve_model_selector
 from .services.compact import SUMMARY_MARKER
 
 OUTPUT_FORMAT = click.Choice(("text", "json", "stream-json"), case_sensitive=False)
@@ -427,11 +427,18 @@ def _reminder_miss(rid: str) -> str:
 def _client_provider(client) -> str:
     """Which provider an already-built client speaks to."""
     name = type(client).__name__
-    if name.startswith("OpenAI"):
-        return "openai"
-    if name.startswith("Anthropic"):
-        return "anthropic"
+    for provider in ("OpenAI", "Anthropic", "Magnitude"):
+        if name.startswith(provider):
+            return provider.lower()
     return "ollama"
+
+
+def _ollama_client(agent: Agent) -> Any:
+    """The client of the model in use when that is Ollama's, else None.
+
+    It knows the address `/host` or `--host` gave for this session, which a new one would not.
+    """
+    return agent.client if _client_provider(agent.client) == "ollama" else None
 
 
 def _set_live_provider_key(agent: Agent, service: str, secret: str | None) -> bool:
@@ -825,6 +832,9 @@ def repl(
     def _activate_live_model(model_spec: str) -> None:
         _activate_model(agent, cfg, model_spec)
 
+    def _active_spec() -> str:
+        return agent.state.active_model_spec or agent.model
+
     def _persist_config() -> bool:
         if agent.state.dry_run:
             ui.warn("dry run: configuration was not saved")
@@ -910,6 +920,8 @@ def repl(
 
     last_user_input = ""
     retry_messages: list[dict] | None = None
+    # The models in the order `/models` last showed them, which is what a number refers to.
+    shown_models: list[str] | None = None
     # Type-ahead: lets the user compose while the model streams. Constructed
     # once and reused; a no-op when the terminal can't support it.
     from .typeahead import TypeAhead
@@ -1730,65 +1742,49 @@ def repl(
                 continue
             if cmd == "model":
                 if not full_arg:
-                    ui.info(f"current model: {agent.state.active_model_spec or agent.model}")
+                    ui.info(f"current model: {_active_spec()}")
                     ui.meta("use /models, then /model <number|unique words>")
-                else:
-                    try:
-                        available_models = agent.client.list_models()
-                    except Exception as exc:
-                        logger.warning(
-                            "could not list models while resolving /model", exc_info=True
+                    continue
+                try:
+                    with ui.Spinner("looking for the model"):
+                        picked = model_choice.resolve(
+                            full_arg, cfg, client=_ollama_client(agent), shown=shown_models
                         )
-                        available_models = []
-                        ui.warn(f"could not look up short model names: {exc}")
-
-                    resolved, matches = _resolve_model_selector(full_arg, available_models)
-                    if resolved is None and matches:
-                        ui.warn(f"'{full_arg}' matches more than one model:")
-                        for index, model_name in enumerate(available_models, 1):
-                            if model_name in matches:
-                                ui.list_item(f"{index}. {model_name}")
-                        ui.meta("add another word, or use /model <number>")
-                        continue
-                    if resolved is None and available_models:
-                        provider, _ = _parse_model_provider(full_arg)
-                        if provider == "ollama":
-                            ui.warn(f"no installed model matches '{full_arg}' — use /models")
-                            continue
-                    selected_model = resolved or full_arg
-                    try:
-                        _activate_live_model(selected_model)
-                    except RuntimeError as _e:
-                        ui.error(str(_e))
-                        continue
-                    cfg["model"] = selected_model  # save the canonical provider:model
-                    if not _persist_config():
-                        continue
-                    supported = _tools_supported(cfg, agent.state.active_model_spec or agent.model)
-                    agent.tools_enabled = bool(supported)
-                    _refresh_live_prompts()
-                    suffix = f" · matched '{full_arg}'" if selected_model != full_arg else ""
-                    ui.info(f"switched to {selected_model} (saved){suffix}")
+                    _activate_live_model(picked.spec)
+                except model_choice.Unusable as exc:
+                    ui.warn(str(exc))
+                    if exc.choices:
+                        shown_models = model_choice.show(exc.choices, _active_spec())
+                        print()
+                        ui.meta("pick one with /model <number>, or add another word")
+                    elif exc.in_chat:
+                        ui.meta(exc.in_chat)
+                    continue
+                except RuntimeError as exc:
+                    ui.error(str(exc))
+                    continue
+                cfg["model"] = picked.spec
+                if not _persist_config():
+                    continue
+                agent.tools_enabled = bool(_tools_supported(cfg, _active_spec()))
+                _refresh_live_prompts()
+                suffix = f" · matched '{full_arg}'" if picked.spec != full_arg else ""
+                ui.info(f"switched to {picked.spec} (saved){suffix}")
                 continue
             if cmd == "models":
-                try:
-                    models = agent.client.list_models()
-                    if not models:
-                        ui.info("no models reported by the current provider")
-                    else:
-                        print()
-                        ui.heading("Models")
-                        print()
-                        for index, m in enumerate(models, 1):
-                            _, listed_name = _parse_model_provider(m)
-                            current = listed_name == agent.model
-                            ui.list_item(
-                                f"{index}. {m}",
-                                detail="current" if current else None,
-                                marker="●" if current else "•",
-                            )
-                except OllamaError as e:
-                    ui.error(str(e))
+                with ui.Spinner("looking for models"):
+                    models, problem = model_choice.local(cfg, _ollama_client(agent))
+                    models += model_choice.cloud(cfg)
+                print()
+                ui.heading("Models")
+                shown_models = model_choice.show(models, _active_spec())
+                print()
+                if problem:
+                    ui.warn(problem)
+                elif not any(model_choice.same(m.spec, _active_spec()) for m in models):
+                    ui.warn(f"{_active_spec()}, the current model, isn't installed.")
+                if models:
+                    ui.meta("switch with /model <number or name>")
                 continue
             if cmd == "host":
                 # Only the Ollama client has a host; the cloud clients don't,

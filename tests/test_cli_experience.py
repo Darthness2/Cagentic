@@ -46,8 +46,11 @@ class _CommandClient:
     def list_models(self) -> list[str]:
         return ["test-model"]
 
+    def list_models_detailed(self) -> list[dict]:
+        return [{"name": name} for name in self.list_models()]
 
-class _ModelClient:
+
+class _ModelClient(_CommandClient):
     def list_models(self) -> list[str]:
         return ["llama3.2:3b", "qwen3.8:8b", "qwen3.8:27b"]
 
