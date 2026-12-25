@@ -740,6 +740,113 @@ def test_starting_the_same_pull_twice_does_not_spawn_a_second_download():
     assert starts["n"] == 1
 
 
+@pytest.mark.parametrize(
+    "first, second, called",
+    [
+        ("qwen3", "Qwen3:latest", "qwen3"),
+        ("Qwen3:8B", "library/qwen3:8b", "qwen3:8b"),
+        ("registry.ollama.ai/library/phi4", "phi4", "phi4"),
+        ("huggingface.co/a/B-GGUF:Q4_K_M", "hf.co/a/b-gguf:q4_k_m", "hf.co/a/B-GGUF:Q4_K_M"),
+        (
+            "llama3.1:8b-instruct-q4_K_M",
+            "llama3.1:8b-instruct-q4_K_M",
+            "llama3.1:8b-instruct-q4_K_M",
+        ),
+    ],
+)
+def test_two_spellings_of_one_model_are_one_download(first, second, called):
+    gate = threading.Event()
+    asked = []
+
+    class _Client(_FakeClient):
+        def pull_stream(self, model):
+            asked.append(model)
+            yield from super().pull_stream(model)
+
+    manager = model_hub.PullManager(lambda: _Client([_some(1), {"status": "success"}], gate))
+    manager.start(first)
+    manager.start(second)
+    _until(lambda: asked)
+    assert [row["model"] for row in manager.list()] == [called] == asked
+    assert manager.cancel(second)  # and it can be stopped under either
+    manager.dismiss(second)
+    assert manager.list() == []
+    gate.set()
+
+
+def test_running_downloads_come_first_then_failed_then_ready_newest_on_top():
+    gate = threading.Event()
+    scripts = {
+        "ready1": [{"status": "success"}],
+        "failed": [{"error": "pull model manifest: file does not exist"}],
+        "ready2": [{"status": "success"}],
+        "going1": [_some(1), {"status": "success"}],
+        "going2": [_some(1), {"status": "success"}],
+    }
+
+    class _Client:
+        def pull_stream(self, model):
+            yield from _FakeClient(scripts[model], gate).pull_stream(model)
+
+    manager = model_hub.PullManager(_Client)
+    for name in scripts:
+        manager.start(name)
+        time.sleep(0.01)
+    _until(lambda: sum(row["state"] == "running" for row in manager.list()) == 2)
+    order = [row["model"] for row in manager.list()]
+    assert order == ["going2", "going1", "failed", "ready2", "ready1"]
+    gate.set()
+
+
+def test_a_download_of_an_installed_model_is_answered_at_once():
+    # Both files are here, so there is nothing to fetch. It used to ask Ollama to go through the
+    # whole list again, and offline it waited for an internet it didn't need.
+    files = {"sha256:" + c * 64: 50 for c in "ab"}
+    here = set(files)
+
+    class _Client(_FakeClient):
+        def list_models_detailed(self):
+            return [{"name": "phi4:latest"}]
+
+        def has_blob(self, digest):
+            return digest in here
+
+    def run(plan):
+        client = _Client([_some(100), {"status": "success"}])
+        manager = model_hub.PullManager(lambda: client, plan=lambda _name: plan, load_check=None)
+        manager.start("phi4")
+        return _wait(manager, "phi4", "done"), client
+
+    row, client = run(pull_repair.Plan("https://registry/v2/a", files))
+    assert row["status"] == "Already on this computer" and not client.closed
+    row, client = run(None)  # no internet
+    assert row["status"] == "Already on this computer" and not client.closed
+    here.pop()
+    row, client = run(pull_repair.Plan("https://registry/v2/a", files))
+    assert row["status"] == "Ready to use" and client.closed  # there is a newer one: an update
+
+
+def test_ready_to_use_goes_when_the_model_is_deleted_elsewhere(monkeypatch):
+    monkeypatch.setattr(model_hub.PullManager, "LOOK_EVERY", 0.0)
+    here = []
+
+    class _Client(_FakeClient):
+        def list_models_detailed(self):
+            return [{"name": f"{n}:latest"} for n in here]
+
+    manager = model_hub.PullManager(lambda: _Client([{"status": "success"}]))
+    here += ["phi4", "qwen3"]
+    manager.start("phi4")
+    manager.start("qwen3")
+    _until(lambda: [r["state"] for r in manager.list()] == ["done", "done"])
+    for row in manager._pulls.values():
+        row["finished"] -= 60
+    time.sleep(0.05)
+    assert len(manager.list()) == 2
+    here.remove("phi4")  # in a terminal
+    _until(lambda: [r["model"] for r in manager.list()] == ["qwen3"])
+
+
 @pytest.mark.parametrize("name", ["", "../x", "a b", "-rf", "x;rm"])
 def test_invalid_model_names_are_refused(name):
     manager = model_hub.PullManager(lambda: _FakeClient([]))

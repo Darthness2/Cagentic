@@ -403,7 +403,7 @@ def test_a_file_another_download_needs_stays(blobs):
     manager.start("qwen3:8b")
     assert two.started.wait(5)
     manager.cancel(MODEL)
-    _until(lambda: MODEL not in manager._tracked)
+    _until(lambda: model_hub.pull_key(MODEL) not in manager._tracked)
     assert f"sha256-{NEW}-partial" in {p.name for p in blobs.iterdir()}
     manager.cancel("qwen3:8b")
     _until(lambda: _names(blobs) == ["b"])

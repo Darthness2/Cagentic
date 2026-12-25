@@ -2349,7 +2349,7 @@ class Gateway:
         return {"pull": entry, "pulls": self.list_pulls()}, 200
 
     def list_pulls(self) -> list[dict]:
-        return sorted([*self.pulls.list(), *self.big_pulls.list()], key=lambda p: p["started"])
+        return model_hub.in_order([*self.pulls.list(), *self.big_pulls.list()])
 
     def cancel_pull(self, model: str) -> dict:
         (self.big_pulls if local_models.is_big(model) else self.pulls).cancel(model)
