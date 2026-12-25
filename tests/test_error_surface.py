@@ -247,9 +247,10 @@ class TestOllamaLoadFailure(unittest.TestCase):
         js = (
             Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets" / "app.js"
         ).read_text(encoding="utf-8")
-        # Saved with the reply and drawn when the chat is; said beside it only if it wasn't saved.
+        # Saved with the reply and drawn when the chat is, notes and ending both: a failed reply is
+        # no longer drawn again with the reason beside it.
         self.assertIn("addEnding(m.ending);", js)
-        self.assertIn(":outcome.errorText);", js)
+        self.assertIn("(m.notes||[]).forEach(n=>addNote(n.text,{once:true}));", js)
 
 
 GLIMMER_BODY = (

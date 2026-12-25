@@ -9,7 +9,7 @@ import pytest
 from cagentic import sessions, ui
 from cagentic.agent import _RenderState, render_event
 from cagentic.cli import _print_sessions, print_help
-from cagentic.engine import Message
+from cagentic.engine import Message, StreamingToolExecutor
 from cagentic.permissions import terminal_resolver
 from cagentic.state import AppState
 
@@ -296,6 +296,32 @@ def test_repeated_tool_calls_do_not_leak_cursor_escapes_to_logs(monkeypatch, cap
     output = capsys.readouterr().out
     assert output.count("read_file") == 2
     assert "\x1b" not in output
+
+
+def test_calls_that_run_side_by_side_each_keep_their_own_line(tmp_path, monkeypatch, capsys):
+    """Three slow page fetches showed nothing until the first was back, because each call was
+    announced together with its result. Now all are announced first, so a result has to find its
+    own call."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    (tmp_path / "one.txt").write_text("1")
+    (tmp_path / "two.txt").write_text("2")
+    executor = StreamingToolExecutor(
+        AppState(workspace=tmp_path, home=tmp_path), terminal_resolver, engine=None
+    )
+    calls = [
+        ("read_file", {"path": "one.txt"}, "tool"),
+        ("list_dir", {"path": "."}, "tool"),
+        ("read_file", {"path": "two.txt"}, "tool"),
+    ]
+    events = list(executor.execute(calls))
+    assert [e.kind for e in events] == ["tool_call"] * 3 + ["tool_result"] * 3
+    assert [e.data["id"] for e in events[:3]] == [e.data["id"] for e in events[3:]]
+
+    state = _RenderState()
+    for event in events:
+        render_event(event, state)
+    output = capsys.readouterr().out
+    assert "one.txt" in output and "two.txt" in output
 
 
 def test_untrusted_terminal_controls_are_removed(monkeypatch, capsys):

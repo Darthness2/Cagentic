@@ -606,6 +606,9 @@ body {
 }
 .note-row { font-size: var(--fs-xs); color: var(--text-dim); padding: 3px 0; }
 .note-row.err { color: var(--hot); }
+.note-text { overflow-wrap: anywhere; }
+.note-text.lines { display: grid; grid-template-columns: fit-content(50%) 1fr; gap: 3px var(--s-4); color: var(--text-2); white-space: pre-wrap; }
+.note-text.lines > .whole { grid-column: 1 / -1; }
 .note-acts { display: flex; flex-wrap: wrap; gap: var(--s-2); margin: var(--s-2) 0 var(--s-1); }
 .note-act {
   min-height: 32px; padding: 0 var(--s-3); background: none; border: 1px solid var(--border-h);
@@ -690,6 +693,13 @@ body {
   border-left: 2px solid var(--border-h); color: var(--text-2);
 }
 .msg-body blockquote p:last-child { margin-bottom: 0; }
+/* Maths as text. It scrolls by itself: a wide formula must not widen the chat. */
+.msg-body div.tex { margin: 10px 0; overflow-x: auto; text-align: center; font-size: 1.05em; line-height: 1.8; }
+.msg-body span.tex { white-space: nowrap; }
+.msg-body sup, .msg-body sub { font-size: .75em; line-height: 0; }
+.msg-body li.task { list-style: none; }
+.msg-body li.task > input { margin: 0 6px 0 -20px; vertical-align: -1px; }
+.msg-body li > p:last-child { margin-bottom: 0; }
 .msg-body hr { border: 0; border-top: 1px solid var(--border); margin: 14px 0; }
 .msg-body ol { margin: 6px 0 6px 18px; }
 .msg-body ol ol, .msg-body ul ul, .msg-body ol ul, .msg-body ul ol { margin: 3px 0 3px 16px; }
@@ -3395,6 +3405,9 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 
 /* -- Reply actions wait until the reply is finished. */
 .msg-row.assistant.live .msg-actions.reply { display: none; }
+/* A reply that used a tool halfway is several stretches of text in one row, with cards and notes
+   between them. Each starts a new paragraph. */
+.assistant-content > :is(.msg-body, .plan-box, .perm-box, .note-row, .ix-panel) + :is(.msg-body, .plan-box, .perm-box, .note-row, .ix-panel) { margin-top: var(--s-3); }
 .msg-row.assistant:not(.live) .msg-actions.reply { animation: revealIn var(--t-slow) var(--ease-out); }
 
 /* -- Notes that do belong to the turn ("Stopped.", an error) line up with the
@@ -3531,7 +3544,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .think-box[open] > summary { margin-bottom: 0; }
 /* The arrow follows the words, so "Loading…", "Thinking" and "Thought for 9s" all start where the
    answer does. In front, it pushed the label 21px to the right the moment reasoning began. */
-.think-box > summary .think-disclosure, .tool-activity summary .think-disclosure { order: 1; }
+.think-box > summary .think-disclosure, .tool-activity summary .tool-disclosure { order: 1; }
 .think-disclosure { transition: transform var(--t-fast) var(--ease-out); }
 .think-box[open] .think-disclosure { transform: rotate(90deg); }
 .think-box .think-body,

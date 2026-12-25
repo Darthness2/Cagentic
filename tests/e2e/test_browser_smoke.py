@@ -209,8 +209,8 @@ def test_stop_closes_an_open_approval_card(page):
     send(pg, "please write the file")
     pg.wait_for_selector(".perm-box .perm-btns", timeout=15000)
     pg.click("#stopBtn")
-    pg.wait_for_selector(".perm-box.decided", timeout=5000)
-    assert pg.query_selector(".perm-box .perm-btns") is None
+    # The card goes; its tool row says the call never ran.
+    pg.wait_for_selector(".perm-box", state="detached", timeout=5000)
     assert pg.query_selector(".tool-row.pending") is None
     assert errors == []
 

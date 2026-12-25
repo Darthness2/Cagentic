@@ -305,12 +305,36 @@ _ASKS: dict[str, str] = {
     "agent_call_async": "Start a helper agent",
 }
 
+# "Deleted a goal" is asked as "Delete a goal". It used to be "Use goal delete".
+_PRESENT = {past: verb.capitalize() for verb, past in _PAST_TENSE.items()} | {
+    "Asked": "Ask",
+    "Changed": "Change",
+    "Clicked": "Click",
+    "Committed": "Commit",
+    "Completed": "Complete",
+    "Downloaded": "Download",
+    "Filled": "Fill",
+    "Finished": "Finish",
+    "Loaded": "Load",
+    "Looked": "Look",
+    "Prepared": "Prepare",
+    "Replaced": "Replace",
+    "Restarted": "Restart",
+    "Returned": "Return",
+    "Reviewed": "Review",
+    "Scrolled": "Scroll",
+    "Showed": "Show",
+    "Switched": "Switch",
+    "Took": "Take",
+    "Used": "Use",
+    "Waited": "Wait",
+}
+
 
 def permission_label(name: str) -> str:
     """The heading of an approval prompt for one tool: "Run a command"."""
     key = str(name or "").strip()
     if key in _ASKS:
         return _ASKS[key]
-    words = key.replace("__", "_").replace("-", "_").split("_")
-    readable = " ".join(w for w in words if w)
-    return ("Use " + readable) if readable else "Use a tool"
+    verb, space, rest = label_pair(key)[0].partition(" ")
+    return _PRESENT.get(verb, verb) + space + rest
