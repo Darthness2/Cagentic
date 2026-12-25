@@ -6403,10 +6403,10 @@ async function mbLoadRecommended(){
 function mbRenderRecommended(){
   const box=$('#mbDetail'), r=mb.rec; if(!r||mb.tab!=='recommended') return;
   const hw=r.hardware||{}, picks=r.picks||[], facts=hw.facts||[];
-  const lead=!hw.known?'This computer’s memory couldn’t be read, so these are models that run almost anywhere.'
-    :hw.comfortable>=1e9?'Models up to about '+Math.round(hw.comfortable/1e9)+' GB run well here'+(hw.dedicated?'':', on the processor')+'. Bigger ones may still load, slowly.'
-    :'This computer is short on memory for models. The smallest ones are your best bet.';
-  const role={best:'Best for this computer',alt:'From another maker',fast:'Faster',code:'For writing code',vision:'For images',big:'Bigger and more capable'}, had=new Set();
+  // The server’s own sentence, by the rule the labels go by. Put together here from one number, it
+  // said "up to about 9 GB run well here" right above a mixture of experts of 36 GB that does.
+  const lead=(hw.summary||'').replace(/'/g,'’')+'.'+(hw.known?'':' These run on almost any computer.');
+  const role={best:hw.known?'Best for this computer':'A safe start',alt:'From another maker',fast:'Faster',code:'For writing code',vision:'For images',big:'Bigger and more capable'}, had=new Set();
   const cards=picks.map((p,i)=>{
     // Two cards under one heading left it open what tells them apart.
     const says=!had.has(p.role)?role[p.role]||'':p.role==='big'?'Another big one':'Another choice'; had.add(p.role);
@@ -6417,7 +6417,7 @@ function mbRenderRecommended(){
       '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([p.size?'About '+fmtSize(p.size):'',...mbCaps((p.caps||[]).filter(c=>c==='vision'))])+'</span>'+
       mbActionButton(p.model,{primary:!i,fit:p.fit})+'</div></div>';
   }).join('');
-  mbDraw(box,'<div class="mb-rec-page"><div class="mb-hw"><h3>Recommended for this computer</h3><p>'+esc(lead)+'</p>'+
+  mbDraw(box,'<div class="mb-rec-page"><div class="mb-hw"><h3>'+(hw.known?'Recommended for this computer':'Models to start with')+'</h3><p>'+esc(lead)+'</p>'+
     (facts.length?'<p class="mb-line">'+mbLine(facts)+'</p>':'')+'</div>'+
     (cards?'<div class="mb-picks">'+cards+'</div>':mbEmpty('No suggestions right now','Look in the Ollama library or on Hugging Face instead.'))+
     '<p class="mb-footnote">Looking for something else? <button type="button" class="mb-linkbtn" data-goto="library">Browse the Ollama library</button> or <button type="button" class="mb-linkbtn" data-goto="hf">search Hugging Face</button>.'+

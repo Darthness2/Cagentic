@@ -102,7 +102,7 @@ class Dialog:
             INSTALLED: {"available": True, "reason": "", "models": [model("llama3.2:3b")]},
             LOADED: {"available": True, "big": False, "models": []},
             RECOMMENDED: {
-                "hardware": {"known": True, "comfortable": 14 * GB, "dedicated": True},
+                "hardware": {"known": True, "summary": "Models up to about 14 GB run well here"},
                 "picks": [{"model": "qwen3:8b", "title": "Qwen 3 8B", "role": "best", "caps": []}],
             },
             LIBRARY: lambda q: {
@@ -339,6 +339,50 @@ def test_suggestions_stay_when_a_later_request_for_them_fails(dialog: Dialog) ->
     dialog.wait_for_request(RECOMMENDED, 2)
     dialog.page.wait_for_timeout(100)
     assert dialog.page.locator(".mb-pick").count() == 1
+
+
+@pytest.mark.parametrize(
+    ("hardware", "heading", "lead", "eyebrow"),
+    [
+        (
+            {"known": True, "comfortable": 9 * GB, "dedicated": True}
+            | {
+                "summary": "Models up to about 9 GB run well here, and mixtures of experts to 55 GB"
+            },
+            "Recommended for this computer",
+            "Models up to about 9 GB run well here, and mixtures of experts to 55 GB.",
+            "Best for this computer",
+        ),
+        (
+            {"known": False, "summary": "This computer's memory couldn't be read"},
+            "Models to start with",
+            "This computer’s memory couldn’t be read. These run on almost any computer.",
+            "A safe start",
+        ),
+        (
+            {"known": False}
+            | {
+                "summary": "Your models run on another computer, so what fits there isn't known",
+            },
+            "Models to start with",
+            "Your models run on another computer, so what fits there isn’t known."
+            " These run on almost any computer.",
+            "A safe start",
+        ),
+    ],
+)
+def test_the_sentence_above_the_suggestions_is_the_servers(
+    dialog: Dialog, hardware: dict, heading: str, lead: str, eyebrow: str
+) -> None:
+    """The page made its own from one number: "Models up to about 9 GB run well here. Bigger ones may
+    still load, slowly", right above a 36 GB one that "Runs well". With Ollama on another computer it
+    said that this one's memory couldn't be read, and still called one the best for this computer."""
+    dialog.says[RECOMMENDED] = {**dialog.says[RECOMMENDED], "hardware": hardware}
+    dialog.open()
+    dialog.page.wait_for_selector(".mb-pick")
+    assert dialog.page.inner_text(".mb-hw h3") == heading
+    assert dialog.page.inner_text(".mb-hw p") == lead
+    assert dialog.page.inner_text(".mb-pick .mb-eyebrow") == eyebrow
 
 
 def test_the_installed_list_never_guesses_before_it_has_an_answer(dialog: Dialog) -> None:
