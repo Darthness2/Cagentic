@@ -27,6 +27,8 @@ def isolated_config(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.delenv("CAGENTIC_MODEL", raising=False)
     monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    # Twenty seconds after a start it asks GitHub, from a thread that outlives the test.
+    monkeypatch.setattr("cagentic.updater.UpdateManager.start", lambda self: None)
     return tmp_path
 
 

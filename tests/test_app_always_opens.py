@@ -56,8 +56,7 @@ def a_computer_of_its_own(tmp_path, monkeypatch):
     def off(*a, **k):
         raise requests.ConnectionError("nothing is listening")
 
-    for question in ("get", "post", "head", "delete"):
-        monkeypatch.setattr(requests, question, off)
+    monkeypatch.setattr(requests.Session, "send", off)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr("cagentic.openai_client.OpenAIClient.list_models", lambda self: ["gpt-5.2"])
     return tmp_path
