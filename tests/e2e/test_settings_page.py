@@ -1,0 +1,142 @@
+"""Settings, driven in a real browser: what the controls do between a click and "Saved".
+
+The gateway's side of a setting is covered by tests/test_settings_system.py. These are the
+faults only the page can have: a slow answer undoing a newer change, focus lost after a
+save, text thrown away because saving failed.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic import memory  # noqa: E402
+from cagentic.agent import Agent  # noqa: E402
+from cagentic.gateway import Gateway  # noqa: E402
+
+from .test_browser_smoke import ScriptedClient, send  # noqa: E402
+
+PORT = 18985
+
+
+@pytest.fixture()
+def gw(tmp_path, monkeypatch):
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))
+    agent = Agent(ScriptedClient(), "test-model", workspace, stream=True)
+    gateway = Gateway(agent, {"gateway": {"port": PORT}}, port=PORT)
+    assert gateway.start()
+    try:
+        yield gateway
+    finally:
+        gateway.stop()
+
+
+@pytest.fixture()
+def pg(gw):
+    exe = os.environ.get("CAGENTIC_E2E_CHROMIUM") or None
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=exe)
+        page = browser.new_page()
+        page.goto(f"http://127.0.0.1:{gw.port}/")
+        page.wait_for_selector("#input")
+        until(lambda: page.evaluate("state.bootReady"))
+        yield page
+        browser.close()
+
+
+def until(check, seconds: float = 5.0):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return
+        time.sleep(0.05)
+    raise AssertionError("it never happened")
+
+
+def test_a_slow_answer_does_not_undo_a_newer_change(gw, pg, monkeypatch):
+    # Two switches flipped in a row: the first save's answer came last, was from before the
+    # second change, and flipped that switch back on screen although it was saved.
+    real, calls = gw.update_settings, []
+
+    def slow_first(data):
+        calls.append(data)
+        first, answer = len(calls) == 1, real(data)
+        if first:
+            time.sleep(0.8)
+        return answer
+
+    monkeypatch.setattr(gw, "update_settings", slow_first)
+    pg.evaluate("openSettings('tools')")
+    time.sleep(0.3)
+    before = pg.is_checked("#tg-git"), pg.is_checked("#tg-shell")
+    pg.eval_on_selector("#tg-git", "e=>e.click()")
+    time.sleep(0.15)
+    pg.eval_on_selector("#tg-shell", "e=>e.click()")
+    time.sleep(1.6)
+    assert (pg.is_checked("#tg-git"), pg.is_checked("#tg-shell")) == (not before[0], not before[1])
+
+
+def test_the_keyboard_stays_on_the_switch_it_just_used(pg):
+    # The list was drawn again after every save, so focus fell to the page behind the dialog.
+    pg.evaluate("openSettings('tools')")
+    pg.focus("#tg-web")
+    pg.keyboard.press("Space")
+    pg.wait_for_selector("#settingsStatus:has-text('Saved')", timeout=5000)
+    assert pg.evaluate("document.activeElement.id") == "tg-web"
+    # Shift+Tab from the first control wraps to the last one instead of leaving the dialog.
+    pg.focus("#stTab-tools")
+    pg.keyboard.press("Shift+Tab")
+    assert pg.evaluate("$('#settingsModal').contains(document.activeElement)")
+
+
+def test_selecting_text_and_letting_go_outside_keeps_settings_open(pg):
+    pg.evaluate("openSettings('general')")
+    box = pg.locator("#setName").bounding_box()
+    pg.mouse.move(box["x"] + box["width"] - 6, box["y"] + box["height"] / 2)
+    pg.mouse.down()
+    pg.mouse.move(8, 300)
+    pg.mouse.up()
+    assert pg.is_visible("#settingsModal")
+    pg.mouse.click(8, 300)
+    until(lambda: pg.is_hidden("#settingsModal"))
+
+
+def test_instructions_that_could_not_be_saved_are_kept(gw, pg):
+    pg.evaluate("openSettings('personalization')")
+    time.sleep(0.3)
+    pg.route(
+        "**/api/settings", lambda r: r.abort() if r.request.method == "POST" else r.continue_()
+    )
+    pg.fill("#setSysPrompt", "Answer in Dutch.")
+    pg.keyboard.press("Escape")
+    # The dialog is closed by the time it fails, so the page says it.
+    pg.wait_for_selector("#appToast.show:has-text('not saved')", timeout=5000)
+    pg.unroute("**/api/settings")
+    pg.evaluate("openSettings('personalization')")
+    assert pg.input_value("#setSysPrompt") == "Answer in Dutch."
+    pg.keyboard.press("Escape")
+    until(lambda: gw.get_settings()["system_prompt"] == "Answer in Dutch.")
+
+
+def test_after_erasing_everything_settings_lists_nothing(gw, pg):
+    memory.remember("Sam has a cat named Miso")
+    send(pg, "hi there")
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=15000)
+    pg.evaluate("openSettings('personalization')")
+    pg.wait_for_selector("#stMemList:has-text('Miso')", timeout=5000)
+    pg.click("#stTab-data")
+    pg.click("#stEraseAll")
+    pg.click("#confirmOk")
+    pg.wait_for_selector("#settingsStatus:has-text('All data erased')", timeout=5000)
+    pg.click("#stTab-personalization")
+    pg.wait_for_selector("#stMemList:has-text('Nothing yet')", timeout=5000)
+    assert "Miso" not in pg.inner_text("#stMemList")

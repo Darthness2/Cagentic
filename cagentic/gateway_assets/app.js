@@ -464,8 +464,10 @@ const _dialogReturnFocus=new WeakMap();
 // The last open dialog is the top one: the confirm can stack over the model browser.
 function _visibleDialog(){ const open=document.querySelectorAll('.modal:not(.hidden)'); return open[open.length-1]||null; }
 function _focusableIn(el){
-  return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-    .filter(node=>!node.hidden&&node.getClientRects().length);
+  // tabIndex: the tabs and radio buttons that are not chosen are reached with the arrow keys.
+  // Counting them as "first" and "last" let Shift+Tab walk out of the dialog.
+  return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]')]
+    .filter(node=>node.tabIndex>=0&&!node.hidden&&node.getClientRects().length);
 }
 function openDialog(target, initialSelector, returnFocus){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
@@ -501,10 +503,18 @@ document.addEventListener('keydown',e=>{
   if(e.key!=='Tab') return;
   const modal=_visibleDialog(); if(!modal) return;
   const items=_focusableIn(modal); if(!items.length){ e.preventDefault(); modal.focus(); return; }
-  const first=items[0], last=items[items.length-1];
-  if(e.shiftKey&&document.activeElement===first){ e.preventDefault(); last.focus(); }
-  else if(!e.shiftKey&&document.activeElement===last){ e.preventDefault(); first.focus(); }
+  const first=items[0], last=items[items.length-1], outside=!modal.contains(document.activeElement);
+  if(e.shiftKey&&(outside||document.activeElement===first)){ e.preventDefault(); last.focus(); }
+  else if(!e.shiftKey&&(outside||document.activeElement===last)){ e.preventDefault(); first.focus(); }
 });
+// A click on the dimmed page closes a dialog. Selecting text in a field and letting go outside
+// the card also ends as a "click" there, and closed the dialog in the middle of an edit, so only
+// a press that began on the dimmed page counts.
+let _pressedOn=null;
+document.addEventListener('pointerdown',e=>{ _pressedOn=e.target; },true);
+document.addEventListener('click',e=>{
+  if(e.detail&&e.target!==_pressedOn&&e.target.matches&&e.target.matches('.modal')) e.stopPropagation();
+},true);
 
 // ---- HUD --------------------------------------------------------------------
 const HUD_RX = /```hud\s*\n?([\s\S]*?)```/g;
@@ -3208,7 +3218,9 @@ async function api(path,body){
   let r;
   try{
     r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
-  }catch(error){
+  }catch(_){
+    // The browser's own words are "Failed to fetch", and most callers show the message.
+    const error=new Error('Cagentic isn\'t answering. Check that it is still running, then try again.');
     error.isNetworkError=true;
     throw error;
   }
@@ -4314,6 +4326,8 @@ const ST_PANES={general:'General',appearance:'Appearance',personalization:'Perso
 let _stPane='general', _stStatusTimer=null, _stPairTimer=null;
 function stStatus(text,isErr){
   const el=$('#settingsStatus'); if(!el) return;
+  // Custom instructions are saved on closing too, when nobody can see this line any more.
+  if(isErr&&text&&$('#settingsModal').classList.contains('hidden')){ toast((/^Not saved/.test(text)?'':'Your last change is not saved. ')+text,true); return; }
   clearTimeout(_stStatusTimer);
   el.textContent=text||''; el.classList.toggle('error',!!isErr);
   if(text&&!isErr) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
@@ -4354,10 +4368,24 @@ function stNoteFileProblem(text){
 }
 // One request per change. On failure the control goes back to what the gateway
 // last confirmed, so the page never shows a value that was not saved.
+let _stNewest=0, _stSaving=0, _stPromptUnsaved=null;
 async function saveSetting(patch){
+  const mine=++_stNewest; _stSaving++;
+  // Instructions someone wrote stay in the box until they are really saved, also when the
+  // dialog was closed in between: a failed save used to throw the text away.
+  if('system_prompt' in patch) _stPromptUnsaved=patch.system_prompt;
   stStatus('Saving…');
   try{
-    state.settings=await api('/api/settings',patch);
+    let saved;
+    try{ saved=await api('/api/settings',patch); }finally{ _stSaving--; }
+    if(_stPromptUnsaved===patch.system_prompt) _stPromptUnsaved=null;
+    if(mine!==_stNewest){
+      // Something else was changed meanwhile. This answer may be older than that change, and
+      // filling the page from it put the control back; the last one to arrive settles it.
+      if(_stSaving) return true;
+      saved=await api('/api/settings');
+    }
+    state.settings=saved;
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
@@ -4403,7 +4431,7 @@ function stFill(){
   check('setDesktopNotifications',s.desktop_notifications!==false);
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
-  set('setSysPrompt',s.system_prompt||''); stPromptCount();
+  set('setSysPrompt',_stPromptUnsaved===null?s.system_prompt||'':_stPromptUnsaved); stPromptCount();
   check('setLan',s.lan);
   document.querySelectorAll('#settingsModal [role="radiogroup"][data-setting]').forEach(g=>stSetRadio(g,s[g.dataset.setting]||'default'));
   document.querySelectorAll('#settingsModal [role="radiogroup"][data-pref]').forEach(g=>{
@@ -4470,7 +4498,14 @@ function stRenderProviders(){
 }
 function stRenderToolGroups(){
   const host=$('#stToolGroups'); if(!host) return;
-  const groups=(state.settings&&state.settings.tool_groups)||[];
+  const groups=(state.settings&&state.settings.tool_groups)||[], names=groups.map(g=>g.name).join(' ');
+  // Built once, then only updated: redrawing the rows after every save dropped the keyboard
+  // focus from the switch that had just been used.
+  if(host.dataset.names===names){
+    groups.forEach(g=>{ const c=document.getElementById('tg-'+g.name); if(c) c.checked=!!g.enabled; });
+    return;
+  }
+  host.dataset.names=names;
   host.innerHTML=groups.map(g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+
     '<span class="st-tag">'+g.tools+' tool'+(g.tools===1?'':'s')+'</span></label>'+(g.hint?'<small>'+esc(g.hint)+'</small>':'')+'</div>'+
     '<label class="toggle"><input id="tg-'+esc(g.name)+'" type="checkbox" data-group="'+esc(g.name)+'"'+(g.enabled?' checked':'')+' /><span></span></label></div>').join('');
@@ -4510,6 +4545,7 @@ function openSettings(pane,opts={}){
   closeSessions(false,false);
   let remembered='general';
   try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
+  stFieldError($('#setGwPort'),'');  // the field shows the saved port again, so its complaint goes too
   stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
   stSelectPane(typeof pane==='string'?pane:remembered);
   openDialog('#settingsModal','.st-tab.active',returnFocus);
@@ -4519,11 +4555,13 @@ function openSettings(pane,opts={}){
   if(target) requestAnimationFrame(()=>target.scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'}));
   // Providers and model counts change outside this page (a download finishing,
   // Ollama starting), so ask again rather than showing what boot saw.
-  api('/api/settings').then(s=>{ state.settings=s; stFill(); }).catch(()=>{});
+  const at=_stNewest;
+  api('/api/settings').then(s=>{ if(at===_stNewest){ state.settings=s; stFill(); } }).catch(()=>{});
 }
 function closeSettings(){
-  // A prompt still inside its typing pause is saved rather than dropped.
-  if(_stPromptTimer){ clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:$('#setSysPrompt').value}); }
+  // Instructions still inside their typing pause are saved rather than dropped, and ones that
+  // could not be saved are tried again.
+  if(_stPromptTimer||(_stPromptUnsaved!==null&&!_stSaving)){ clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:$('#setSysPrompt').value}); }
   closeDialog('#settingsModal');
 }
 function stDesktopFill(){
@@ -4683,11 +4721,11 @@ $('#stExportAll').onclick=async()=>{
   btn.disabled=false;
 };
 $('#stEraseAll').onclick=()=>{
-  showConfirm('Every chat, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
+  showConfirm('Every chat with its attachments, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
     try{
       const r=await api('/api/data/erase',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||[];
-      _memData=null; _devices=[];
+      stLoadMemory(); stLoadDevices();  // or this dialog goes on listing what was just erased
       clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
       stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
     }catch(e){ stStatus(e.message||'The data could not be erased.',true); }
@@ -4695,7 +4733,7 @@ $('#stEraseAll').onclick=()=>{
 };
 $('#stDeleteAll').onclick=()=>{
   const n=state.chats.length;
-  showConfirm('Projects are kept, but every conversation is removed from this computer. This can\u2019t be undone.',async()=>{
+  showConfirm('Projects are kept, but every conversation and its attachments are removed from this computer. This can\u2019t be undone.',async()=>{
     try{
       const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;
