@@ -2465,6 +2465,14 @@ def _apply_automation_options(agent: Agent, args: RuntimeOptions) -> None:
     nobody to answer a y/n prompt — which is why `--permission-mode` has to be
     able to reach the same states the slash commands set interactively.
     """
+    from .engine import EFFORT_LEVELS
+
+    # What `/effort` saved. The gateway reads it back for the app; here nothing did.
+    effort = str((agent.engine.config or {}).get("effort") or "").strip().lower()
+    if effort in EFFORT_LEVELS:
+        agent.state.update(effort=effort)
+        agent.engine.refresh_system_prompt()
+
     mode = (args.permission_mode or "").lower()
     if mode == "yolo":
         agent.state.update(yolo=True)

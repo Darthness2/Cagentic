@@ -302,3 +302,12 @@ def test_a_second_window_keeps_what_the_first_one_saved(chat, ollama) -> None:
     chat("/name Ada", cfg=cfg)
     saved = config.load()
     assert (saved["user_name"], saved["model"], saved["yolo"]) == ("Ada", "llama3.2:3b", True)
+
+
+def test_the_saved_effort_is_used_the_next_time(ollama, tmp_path) -> None:
+    """`/effort high` said it was saved, and every new terminal started at medium again. Only the
+    app read it back."""
+    agent = Agent(OllamaClient(), "qwen3:8b", tmp_path, config={"effort": "high"})
+    cli._apply_automation_options(agent, cli.RuntimeOptions(mode="chat"))
+    assert agent.state.effort == "high"
+    assert "EFFORT LEVEL: HIGH" in agent.messages[0]["content"]
