@@ -2722,6 +2722,7 @@ def _free_used_models(patience: float = 4.0) -> None:
     free = {
         f"{name} on {host}": partial(OllamaClient(host).unload, name, patience / 2)
         for host, name in models_asked_for()
+        if terminal_models.may_free(name)
     }
     _side_by_side(free, patience)
 

@@ -118,6 +118,7 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
     monkeypatch.setattr(terminal_models, "_engines", None)
+    monkeypatch.setattr(terminal_models, "_ours", {})
     return fake
 
 
@@ -1304,3 +1305,20 @@ def test_a_message_without_an_ollama_says_what_to_do(ollama, monkeypatch, addres
     ollama.down = OllamaUnreachableError("connection refused")
     said = terminal_models.Engines({"host": address})._wake_ollama()
     assert said.startswith("Ollama isn't") and said.endswith(step)
+
+
+def test_closing_a_terminal_leaves_the_model_that_the_app_loaded(ollama, monkeypatch) -> None:
+    """One message to the model that was in memory already, and /quit took it away from the app
+    beside, whose next message loaded all of it again."""
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b")]
+    ollama.load("qwen3:8b", None)
+    engines, freed = terminal_models.engines({}), []
+    for _ in range(2):  # from the second message on, both are there
+        engines.bring_in("qwen3:8b")
+        engines.bring_in("llama3.2:3b")
+    host = OllamaClient().host
+    asked = [(host, "qwen3:8b"), (host, "llama3.2:3b")]
+    monkeypatch.setattr("cagentic.ollama_client.models_asked_for", lambda: asked)
+    monkeypatch.setattr(OllamaClient, "unload", lambda _self, name, *_a: freed.append(name))
+    cli._free_used_models()
+    assert freed == ["llama3.2:3b"]
