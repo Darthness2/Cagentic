@@ -728,7 +728,7 @@ class Gateway:
         )
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
-            make_room=lambda: self._make_room("ollama"),
+            make_room=lambda hold: self._make_room("ollama", hold),
             answering=self._answering_with,
             start_ollama=self._ensure_ollama_running,
         )
@@ -736,7 +736,9 @@ class Gateway:
         self.big_pulls = local_models.Downloads(
             on_change=self._refresh_model_list, fallback=self._pull_with_ollama
         )
-        self.big_memory = local_models.Memory(make_room=lambda: self._make_room("magnitude"))
+        self.big_memory = local_models.Memory(
+            make_room=lambda *hold: self._make_room("magnitude", *hold)
+        )
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
         # must echo that id back when answering, so a stale/duplicate answer
@@ -2516,41 +2518,40 @@ class Gateway:
             return {"error": str(exc)}, 502
         return self.memory_status(), 200
 
-    def _make_room(self, engine: str) -> None:
-        """Before a load by *engine*: free what the other one holds, as Ollama does among its own
-        models. Never while something is being answered, by whichever model."""
-        if self._answering() and not self._waiting:
-            return
-        try:
-            (self.model_memory if engine == "magnitude" else self.big_memory).unload_all()
-        except Exception:
-            _log.debug("could not make room for a model", exc_info=True)
+    def _make_room(self, engine: str, hold: Callable[[str], bool] = lambda why: True) -> None:
+        """Before a load by *engine*: have the other one free what it holds, as Ollama does among
+        its own models, and wait until it has.
 
-    def _hand_over_memory(self, before: str) -> None:
-        """Free the model just switched away from when the new one runs on the other engine.
-
-        Each engine sizes its models against the memory that is free, and neither can ask the
-        other to move over: 12 GB left loaded in Ollama would push most of a big model to the
-        SSD. Best-effort and in the background; a switch must not wait for it, or fail with it.
+        Each engine sizes a model against the memory that is free, and neither can ask the other
+        to move over: 12 GB still in Ollama would push most of a big model to the SSD for as long
+        as it stays loaded. A model that is answering somebody finishes first, as in Ollama. *hold*
+        is told what the load waits for, and says whether it is still wanted.
         """
-        old, name = _parse_model(before or "")
-        new = _parse_model(self._model_spec)[0]
-        if {old, new} != {"ollama", "magnitude"} or self._answering():
-            return
-
-        def free() -> None:
-            try:
-                if old == "ollama":
-                    self.model_memory.unload(name)
-                elif magnitude.alive(magnitude.base_url()):
-                    magnitude.engine.act("stop", name)
-            except Exception:
-                _log.debug("could not free %s", before, exc_info=True)
-            if new == "magnitude":
-                # Starting it takes a while the first time, so begin before the first message.
-                magnitude.engine.ensure()
-
-        threading.Thread(target=free, name="cagentic-free-model", daemon=True).start()
+        other: Any = self.model_memory if engine == "magnitude" else self.big_memory
+        asked: set[str] = set()
+        answering = False
+        patience = time.monotonic() + model_memory.UNLOAD_GRACE
+        while hold("reply" if answering else "room"):
+            inside = answering = False
+            for row in other.rows():
+                needed = bool(self._at_work(row["name"]))
+                if row["state"] not in ("loaded", "loading", "unloading"):
+                    continue
+                if needed and row["state"] == "loading":
+                    continue  # for somebody else's message; waiting for each other would never end
+                inside, answering = True, answering or needed
+                if needed or row["name"] in asked:
+                    continue
+                asked.add(row["name"])
+                try:
+                    other.unload(row["name"])
+                except Exception:
+                    _log.debug("could not free %s", row["name"], exc_info=True)
+            if answering:
+                patience = time.monotonic() + model_memory.UNLOAD_GRACE
+            if not inside or time.monotonic() > patience:
+                return
+            time.sleep(0.1)
 
     def delete_local_model(self, model: str) -> tuple[dict, int]:
         from .ollama_client import OllamaError
@@ -3394,11 +3395,9 @@ class Gateway:
         model = (model or "").strip()
         if not model:
             return {"model": self._model_spec}
-        before = self._model_spec
         error = self._activate_model(model)
         if error:
             return {"error": error, "model": self._model_spec}
-        self._hand_over_memory(before)
         self.config["model"] = self._model_spec
         save_error = self._persist_command_config()
         if save_error:
@@ -3445,8 +3444,8 @@ class Gateway:
         if not following or self.set_model(following).get("error"):
             self._select_no_model()
 
-    def _use_chosen_model(self) -> str:
-        """Give the chat's engine the chosen model. Returns the one it had, or "" if that is it.
+    def _use_chosen_model(self) -> None:
+        """Give the chat's engine the chosen model.
 
         Only between replies (`_begin_reply`, `_end_reply`). A choice used to go through at once:
         a reply that was using tools carried on with the new model after its next one, and what
@@ -3455,7 +3454,7 @@ class Gateway:
         before = str(self.agent.state.active_model_spec or "")
         if self.engine.client is self.agent.client and before == self._model_spec:
             self.engine.model = self.agent.model
-            return ""
+            return
         if _sent_to(self._model_spec) not in ("", _sent_to(before)):
             # The pass that looks for something to remember reads what was said since the last
             # one. Left to the new model, a private chat with a local one went to a company
@@ -3467,7 +3466,6 @@ class Gateway:
         self.agent.state.update(active_model_spec=self._model_spec)
         self._fit_to_model(self.engine, ask=False)
         self._refresh_shared_prompts()
-        return before if before != self._model_spec else ""
 
     @staticmethod
     def _spec_of(engine) -> str:
@@ -3499,12 +3497,11 @@ class Gateway:
             self._use_chosen_model()
         self._thread_context.emit = emit
 
-    def _end_reply(self) -> str:
-        """Returns the model that wrote it if another one has been chosen meanwhile."""
+    def _end_reply(self) -> None:
         with self._model_lock:
             self._active_emit = None
             self._thread_context.emit = None
-            return self._use_chosen_model()
+            self._use_chosen_model()  # another one may have been chosen meanwhile
 
     def presence(self) -> dict:
         """The one answer an allowed website may read: that Cagentic is here.
@@ -3880,20 +3877,17 @@ class Gateway:
     def _run_on_main(self, message: str, shown: str, emit, panels: bool | None = None) -> None:
         """A turn of the chat that is open, for a caller that holds the turn lock; it is released
         here."""
-        wrote_it = ""
         try:
             self._begin_reply(emit)
             self._answer(self.engine, self.session, message, shown, emit, panels)
         finally:
             try:
-                wrote_it = self._end_reply()
+                self._end_reply()
                 self._save_current()
             except Exception:
                 _log.warning("failed to finish a turn", exc_info=True)
             self._turn_lock.release()
             self.model_memory.reply_over()
-            if wrote_it:
-                self._hand_over_memory(wrote_it)
 
     def _in_memory(self, spec: str) -> tuple[dict, bool | None]:
         """What the model menu says about a local model ({} when it isn't in memory), and whether

@@ -124,14 +124,15 @@ class Latest:
 class ModelMemory:
     """Loads, unloads and reports on Ollama's models. *client* is asked for on every
     use, so a changed address or context length applies to the next load. *make_room* runs
-    before each load, to free what the other local engine holds. *answering* tells whether
+    before each load, to free what the other local engine holds; it says what that waits for, and
+    hears whether the load is still wanted. *answering* tells whether
     a reply of ours is being written by a model. *start_ollama* brings an Ollama back that
     isn't running, and says whether it did."""
 
     def __init__(
         self,
         client: Callable[[], Any],
-        make_room: Callable[[], None] | None = None,
+        make_room: Callable[[Callable[[str], bool]], None] | None = None,
         answering: Callable[[str], bool] = lambda model: False,
         start_ollama: Callable[[], bool] = lambda: False,
     ):
@@ -168,10 +169,14 @@ class ModelMemory:
 
     def _load(self, key: str, op: dict) -> None:
         error = ""
+
+        def hold(reason: str) -> bool:
+            op["waits_for"] = reason
+            return not op["call"].ended
+
         try:
-            if self._make_room is not None:
-                op["waits_for"] = "room"
-                self._make_room()
+            if self._make_room is not None and hold("room"):
+                self._make_room(hold)
             self._bring_in(op)
             if not op["call"].ended:
                 self._ollama.look(10, after=self._ollama.mark())
@@ -345,6 +350,9 @@ class ModelMemory:
                 failed = exc
         if failed:
             raise failed
+
+    def rows(self) -> list[dict]:
+        return self.status()["models"]
 
     def _listed(self, answer: Answer) -> dict[str, dict]:
         """What Ollama said about each model; nothing for an answer from another address."""

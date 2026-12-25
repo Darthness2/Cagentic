@@ -2438,6 +2438,7 @@ function waitLabel(){
   if(wait.phase==='loading') return wait.waitsFor==='engine'?'Starting '+(isBig(wait.spec)?'Magnitude':'Ollama')
     :wait.waitsFor==='room'?'Making room in memory'
     :wait.waitsFor==='load'?'Waiting for another model to finish loading'
+    :wait.waitsFor==='reply'?'Waiting for an answer in another chat to finish'
     :'Loading '+modelParts(wait.spec).title+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
   if(wait.phase==='reading') return wait.again?'Reading the result':'Reading your message';
   return 'Thinking';
