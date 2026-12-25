@@ -104,6 +104,10 @@ class AppState:
     # (permissions.tool_is_enabled), not just in the schemas offered.
     tool_allowlist: frozenset[str] | None = None
 
+    # Nobody reads along or can answer: a routine, or a helper of another agent. Its prompt then
+    # doesn't speak of a chat, and doesn't send the user to Settings for what only it lacks.
+    unattended: bool = False
+
     # Edit history for /undo, /diff and /rewind: list of
     #   {"ts", "path", "before", "after", "op", "turn"}
     # `turn` groups edits by the user turn that caused them, which is what

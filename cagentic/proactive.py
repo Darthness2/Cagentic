@@ -1,4 +1,12 @@
-"""Background proactive monitoring and a persistent notification inbox."""
+"""What Cagentic says by itself: a reminder that is due, an event that starts, a routine's result.
+
+Every notice is about one thing, under its own name, and comes once. They used to be made from the
+day's overview, so two reminders were "2 overdue deadlines" with the text of the first one, the
+minutes in "starts in 14 min" made a new one every minute, and all of them came again at midnight.
+
+A notice stays in the list until it is dealt with. One about a reminder goes away by itself when
+that reminder is done, deleted or set to another time.
+"""
 
 from __future__ import annotations
 
@@ -6,18 +14,23 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Callable
+from datetime import datetime
+from typing import Callable, Iterator
 
-from . import inbox, integrations, personal_os, routines, storage
+from . import inbox, integrations, personal_os, reminders, routines, storage, when
 
 _log = logging.getLogger(__name__)
 _NS = "os_notifications"
+EVENT_LEAD = 15 * 60  # an event is announced this long before it starts
+LATE = 10 * 60  # past this a reminder says when it was due
+KEEP_DAYS = 30
 
 
 @dataclass
@@ -33,13 +46,12 @@ class Notification:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     expires_at: float | None = None
+    kind: str = ""  # reminder | event | conflict | goal | routine
+    ref: str = ""  # the id of what it is about
+    at: float | None = None  # the moment it is about
 
     def to_dict(self) -> dict:
         return asdict(self)
-
-
-def _new_id() -> str:
-    return "n" + secrets.token_hex(4)
 
 
 def _match(notification_id: str) -> dict | None:
@@ -65,19 +77,16 @@ def create_notification(
     fingerprint: str = "",
     expires_at: float | None = None,
     now: float | None = None,
+    kind: str = "",
+    ref: str = "",
+    at: float | None = None,
 ) -> dict | None:
     """Persist one notification, returning None when its fingerprint exists."""
     now = float(now or time.time())
-    if fingerprint:
-        known = {
-            str(item.get("fingerprint"))
-            for item in storage.list_values(_NS)
-            if isinstance(item, dict) and item.get("fingerprint")
-        }
-        if fingerprint in known:
-            return None
+    # The fingerprint is the key, so that two programs can't both be the first.
+    name = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest() if fingerprint else ""
     item = Notification(
-        id=_new_id(),
+        id="n" + (name[:12] or secrets.token_hex(4)),
         title=str(title or "Cagentic noticed something")[:160],
         body=str(body or "")[:12000],
         severity=str(severity or "attention"),
@@ -86,23 +95,85 @@ def create_notification(
         created_at=now,
         updated_at=now,
         expires_at=expires_at,
+        kind=kind,
+        ref=ref,
+        at=at,
     ).to_dict()
-    storage.put(_NS, str(item["id"]), item, now)
-    return item
+    is_new: list[bool] = []
+
+    def first(stored: str | None) -> list[tuple[str, str, float]]:
+        is_new.append(stored is None)
+        return [(item["id"], json.dumps(item, ensure_ascii=False), now)] if is_new[0] else []
+
+    storage.edit(_NS, item["id"], first)
+    return item if is_new[0] else None
+
+
+def _clash_text(first: dict, second: dict, now: float) -> str:
+    start = when.say(float(second["start_at"]), now)
+    return f"{first['title']} and {second['title']} overlap {start}."
+
+
+def _goal_text(goal: dict, now: float) -> str:
+    due = when.say(float(goal["target_at"]), now, timed=False)
+    return f"This goal is at {goal.get('progress', 0)}% and due {due}."
+
+
+def _event_text(event: dict, now: float) -> str:
+    said = personal_os.say_span(event, now)
+    place = f" · {event['location']}" if event.get("location") else ""
+    return f"{said[0].upper()}{said[1:]}{place}"
+
+
+def _still_true(item: dict, now: float) -> str | None:
+    """What the notice says today, or None when it has been dealt with.
+
+    "Tomorrow at 15:30" is wrong the next morning, and a clash is none any more once one of the two
+    events was moved.
+    """
+    expires = item.get("expires_at")
+    if item.get("dismissed") or (expires is not None and float(expires) < now):
+        return None
+    kind, ref, at = item.get("kind"), str(item.get("ref") or ""), item.get("at")
+    if kind == "reminder":
+        r = reminders.get(ref)
+        if r is None or r.status not in reminders.OPEN or r.due_at != at:
+            return None
+        rhythm = r.rhythm()
+        often = f" · {when.say_repeat(rhythm.days, rhythm.clock)}" if rhythm else ""
+        return f"Due {when.say(r.due_at or now, now)}{often}"
+    if kind in ("event", "conflict"):
+        events = [personal_os.get_event(part) for part in ref.split("+")]
+        real = [e for e in events if e and e.get("status") != "cancelled"]
+        if len(real) < len(events) or float(real[-1]["start_at"]) != at:
+            return None
+        if kind == "event":
+            return _event_text(real[0], now)
+        first, second = real
+        return _clash_text(first, second, now) if float(first.get("end_at") or 0) > at else None
+    if kind == "goal":
+        goal = personal_os.get_goal(ref)
+        open_ = goal and goal.get("status") == "active" and int(goal.get("progress") or 0) < 80
+        return _goal_text(goal, now) if goal and open_ and goal.get("target_at") == at else None
+    if kind == "routine":
+        # This morning's plan takes the place of yesterday's.
+        routine = routines.get_routine(ref)
+        if routine is None or routine.get("last_run_at") != at:
+            return None
+    return str(item.get("body") or "")
 
 
 def list_notifications(*, include_dismissed: bool = False, limit: int = 50) -> list[dict]:
     now = time.time()
     items = [item for item in storage.list_values(_NS) if isinstance(item, dict)]
-    if not include_dismissed:
-        items = [item for item in items if not item.get("dismissed")]
-    items = [
-        item
-        for item in items
-        if item.get("expires_at") is None or float(item.get("expires_at") or 0) >= now
-    ]
     items.sort(key=lambda item: float(item.get("created_at") or 0), reverse=True)
-    return items[: max(1, min(200, int(limit)))]
+    if include_dismissed:
+        return items[: max(1, min(200, int(limit)))]
+    current: list[dict] = []
+    for item in items:
+        if len(current) < limit and (said := _still_true(item, now)) is not None:
+            current.append({**item, "body": said})
+    return current
 
 
 def unread_count() -> int:
@@ -117,6 +188,88 @@ def mark_read(notification_id: str, *, read: bool = True) -> dict | None:
     item["updated_at"] = time.time()
     storage.put(_NS, str(item["id"]), item, float(item["updated_at"]))
     return item
+
+
+def answer(notification_id: str, action: str, until: str = "") -> str:
+    """What the buttons of a notice do, and what to say about it. ValueError when it can't be."""
+    item = _match(notification_id)
+    if item is None:
+        raise ValueError("That notice is gone.")
+    if action == "dismiss":
+        dismiss(notification_id)
+        return ""
+    ref = str(item.get("ref") or "")
+    if item.get("kind") == "routine" and action == "again":
+        if routines.run_now(ref) is None:
+            raise ValueError("That routine is gone.")
+        dismiss(notification_id)
+        return "It runs now. The result shows up here."
+    if item.get("kind") != "reminder" or action not in ("done", "later"):
+        raise ValueError("That can't be done with this notice.")
+    if action == "done":
+        found = reminders.done(ref)
+        back = found.due_at if found and found.repeat else None
+        said = f"Done. It comes back {when.say(back)}." if back else "Done."
+    else:
+        moment = when.parse(until or "in 1 hour")
+        if moment is None or moment.at <= time.time():
+            raise ValueError("That time isn't clear, or it is over.")
+        found = reminders.snooze(ref, moment.at)
+        said = f"It rings again {when.say(moment.at)}."
+    dismiss(notification_id)
+    if found is None:
+        raise ValueError("That reminder is gone.")
+    return said
+
+
+_FORMATTING = (
+    (re.compile(r"```.*?(?:```|\Z)", re.S), " "),
+    (re.compile(r"!?\[([^\]]*)\]\([^)]*\)"), r"\1"),
+    (re.compile(r"^[ \t]{0,3}(?:#{1,6}|>)[ \t]*", re.M), ""),
+    (re.compile(r"^[ \t]*[-*+][ \t]+", re.M), "• "),
+    (re.compile(r"\*\*|__|~~|`"), ""),
+    (re.compile(r"(?<!\w)[*_](?=\S)|(?<=\S)[*_](?!\w)"), ""),
+    (re.compile(r"\n\s*\n+"), "\n"),
+)
+
+
+def plain(markdown: str) -> str:
+    """The words of a model's answer, for a message of the system, which shows no formatting."""
+    for pattern, instead in _FORMATTING:
+        markdown = pattern.sub(instead, markdown)
+    return markdown.strip()
+
+
+def _beginning(text: str, room: int = 220) -> str:
+    if len(text) <= room:
+        return text
+    return text[:room].rsplit(maxsplit=1)[0].rstrip(" ,;:") + "…"
+
+
+def _for_the_bell(item: dict) -> dict:
+    shown = {
+        "id": item["id"],
+        "kind": item.get("kind") or "",
+        "title": item["title"],
+        "detail": _beginning(plain(item["body"])),
+        "unread": not item.get("read"),
+    }
+    if item.get("kind") == "routine":
+        routine = routines.get_routine(str(item.get("ref") or "")) or {}
+        failed = bool(routine.get("last_error"))
+        shown |= {"failed": failed, "chat": "" if failed else str(routine.get("chat") or "")}
+    return shown
+
+
+def board() -> dict:
+    """What the bell in the app shows, and in how many seconds that may change."""
+    now = time.time()
+    items = [_for_the_bell(item) for item in list_notifications()]
+    return {
+        "items": items,
+        "unread": sum(item["unread"] for item in items),
+        "next": round(next_moment(now) - now, 1),
+    }
 
 
 def mark_all_read() -> int:
@@ -138,19 +291,90 @@ def dismiss(notification_id: str) -> bool:
     return True
 
 
-def _fingerprint(insight: dict, now: float) -> str:
-    # A daily bucket allows persistent conditions to resurface tomorrow while
-    # preventing a one-minute monitor loop from spamming the same alert.
-    day = time.strftime("%Y-%m-%d", time.localtime(now))
-    payload = "|".join(
-        (
-            day,
-            str(insight.get("id") or ""),
-            str(insight.get("title") or ""),
-            str(insight.get("body") or ""),
-        )
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+def prune(now: float) -> int:
+    """Forget old notices, except where a reminder is still open: without it, it would ring again."""
+    waiting = {r.id for r in reminders.list_all()}
+    old = [
+        str(item["id"])
+        for item in storage.list_values(_NS)
+        if isinstance(item, dict)
+        and float(item.get("created_at") or 0) < now - KEEP_DAYS * 86400
+        and item.get("ref") not in waiting
+    ]
+    return sum(storage.delete(_NS, key) for key in old)
+
+
+def _due_reminders(now: float) -> Iterator[dict]:
+    for r in reminders.due(now):
+        at = r.due_at or now
+        yield {
+            "kind": "reminder",
+            "ref": r.id,
+            "at": at,
+            "title": r.text,
+            "body": f"This was due {when.say(at, now)}."
+            if now - at > LATE
+            else f"Reminder for {datetime.fromtimestamp(at):%H:%M}.",
+            "severity": "urgent",
+        }
+
+
+def _starting_events(events: list[dict], now: float) -> Iterator[dict]:
+    for event in events:
+        start, end = float(event["start_at"]), float(event.get("end_at") or 0)
+        if event.get("all_day"):
+            # In the morning of its first day. It "started" at midnight, and was announced at eleven
+            # in the evening before.
+            told = datetime.fromtimestamp(start).replace(hour=when.MORNING).timestamp()
+            over = start + 86400
+        else:
+            told, over = start - EVENT_LEAD, max(start + 60, min(end, start + 1800))
+        if told <= now < over:
+            yield {
+                "kind": "event",
+                "ref": event["id"],
+                "at": start,
+                "title": event["title"],
+                "body": _event_text(event, now),
+                "expires_at": max(end, over),
+            }
+
+
+def _clashes(events: list[dict], now: float) -> Iterator[dict]:
+    """Two events at the same time, a day before. A birthday that lasts all day is in nobody's way."""
+    timed = [e for e in events if not e.get("all_day") and e.get("status") == "confirmed"]
+    for i, first in enumerate(timed):
+        for second in timed[i + 1 :]:
+            start = float(second["start_at"])
+            same = (first["title"], first["start_at"]) == (second["title"], second["start_at"])
+            if start < float(first.get("end_at") or 0) and start > now and not same:
+                yield {
+                    "kind": "conflict",
+                    "ref": f"{first['id']}+{second['id']}",
+                    "at": start,
+                    "title": "Two events at the same time",
+                    "body": _clash_text(first, second, now),
+                    "expires_at": start,
+                    "action_prompt": "Help me sort out two events that overlap.",
+                }
+
+
+def _goals_at_risk(now: float) -> Iterator[dict]:
+    for goal in personal_os.list_goals(include_completed=False):
+        target, progress = float(goal.get("target_at") or 0), int(goal.get("progress") or 0)
+        # Not the moment it is made: whoever just wrote down a goal for Friday knows about it.
+        fresh = float(goal.get("created_at") or 0) > now - 86400
+        if goal.get("status") == "active" and progress < 80 and not fresh:
+            if target - 7 * 86400 <= now <= target:
+                yield {
+                    "kind": "goal",
+                    "ref": goal["id"],
+                    "at": target,
+                    "title": goal["title"],
+                    "body": _goal_text(goal, now),
+                    "expires_at": target + 86400,
+                    "action_prompt": f"Make a practical plan for my goal: {goal['title']}.",
+                }
 
 
 def scan(
@@ -159,35 +383,39 @@ def scan(
     now: float | None = None,
     browser_connected: bool = False,
 ) -> list[dict]:
-    """Turn actionable briefing insights into durable, deduplicated alerts."""
+    """The notices that are new at this moment, each stored so that it never comes twice."""
     now = float(now or time.time())
-    briefing = personal_os.briefing(config or {}, now=now, browser_connected=browser_connected)
-    known = {
-        str(item.get("fingerprint"))
-        for item in storage.list_values(_NS)
-        if isinstance(item, dict) and item.get("fingerprint")
-    }
+    events = personal_os.list_events(start_at=now - 3600, end_at=now + 86400)
     created: list[dict] = []
-    for insight in briefing.get("insights") or []:
-        if insight.get("severity") not in ("urgent", "attention"):
-            continue
-        fingerprint = _fingerprint(insight, now)
-        if fingerprint in known:
-            continue
-        item = create_notification(
-            str(insight.get("title") or "Cagentic noticed something"),
-            str(insight.get("body") or ""),
-            severity=str(insight.get("severity") or "attention"),
-            action_prompt=str(insight.get("action_prompt") or ""),
-            fingerprint=fingerprint,
-            expires_at=now + 2 * 86400,
-            now=now,
-        )
-        if item is None:
-            continue
-        created.append(item)
-        known.add(fingerprint)
+    for notices in (
+        _due_reminders(now),
+        _starting_events(events, now),
+        _clashes(events, now),
+        _goals_at_risk(now),
+    ):
+        for notice in notices:
+            fingerprint = f"{notice['kind']}:{notice['ref']}:{int(notice['at'])}"
+            item = create_notification(
+                notice.pop("title"), notice.pop("body"), fingerprint=fingerprint, now=now, **notice
+            )
+            if item is not None:
+                created.append(item)
     return created
+
+
+def next_moment(now: float) -> float:
+    """When there is something to say again: a reminder for 9:00 came up to a minute later."""
+    moments = [r.due_at for r in reminders.list_all() if r.due_at and r.due_at > now]
+    events = personal_os.list_events(start_at=now, end_at=now + 3600)
+    moments += [float(event["start_at"]) - EVENT_LEAD for event in events]
+    return min((at for at in moments if at > now), default=now + 3600)
+
+
+def _together(created: list[dict]) -> dict:
+    """One message for many: after a week away nobody wants twelve of them in a row."""
+    names = [str(item["title"]) for item in created]
+    rest = f" and {len(names) - 3} more" if len(names) > 3 else ""
+    return {"title": f"{len(names)} things are waiting", "body": ", ".join(names[:3]) + rest}
 
 
 # Windows toast through PowerShell's WinRT bridge — no dependency, nothing to
@@ -234,10 +462,14 @@ def _windows_toast_command() -> list[str]:
 
 def _desktop_notify(item: dict) -> None:
     title = str(item.get("title") or "Cagentic")[:120]
-    body = str(item.get("body") or "")[:500]
+    body = plain(str(item.get("body") or ""))[:500]
     try:
         if sys.platform == "darwin":
-            script = f"display notification {json.dumps(body)} with title {json.dumps(title)}"
+            # It comes from "Script Editor", so the name of the app has to be in the text.
+            script = (
+                f"display notification {json.dumps(body, ensure_ascii=False)} "
+                f'with title "Cagentic" subtitle {json.dumps(title, ensure_ascii=False)}'
+            )
             subprocess.run(
                 ["osascript", "-e", script],
                 check=False,
@@ -264,7 +496,7 @@ def _desktop_notify(item: dict) -> None:
             )
         elif sys.platform.startswith("linux"):
             subprocess.run(
-                ["notify-send", title, body],
+                ["notify-send", "-a", "Cagentic", "--", title, body],
                 check=False,
                 timeout=5,
                 stdout=subprocess.DEVNULL,
@@ -274,8 +506,15 @@ def _desktop_notify(item: dict) -> None:
         _log.debug("desktop notification delivery failed", exc_info=True)
 
 
+# A routine that fails is tried again for so long before anyone is told: Ollama may still be
+# starting, or a game may have the memory. A model that was deleted doesn't come back by itself.
+PATIENCE = 20 * 60
+TRY_AGAIN = 5 * 60  # not more often: some fail only after minutes of loading
+_LASTING = ("not_installed", "cant_run", "stopped")
+
+
 class ProactiveMonitor:
-    """Runs low-cost local checks and due calendar sync in one daemon thread."""
+    """Says what is due on time, and does the slower work beside it."""
 
     def __init__(
         self,
@@ -283,8 +522,8 @@ class ProactiveMonitor:
         *,
         browser_connected: Callable[[], bool] | None = None,
         on_notification: Callable[[dict], None] | None = None,
-        # Returns the routine's output, or None to defer it to a later tick
-        # (the gateway does that while a chat turn is running).
+        # Returns what the routine has to say, or None to be asked again later
+        # (the gateway does that while the person is chatting).
         on_routine: Callable[[dict], str | None] | None = None,
     ) -> None:
         raw_proactive_cfg = config.get("proactive")
@@ -305,93 +544,160 @@ class ProactiveMonitor:
         self.browser_connected = browser_connected or (lambda: False)
         self.on_notification = on_notification
         self.on_routine = on_routine
+        # Routines that are being tried again: since when, when last, and what is in the way.
+        self.failing: dict[str, tuple[float, float, str]] = {}
         self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._threads: list[threading.Thread] = []
 
     @property
     def running(self) -> bool:
-        return bool(self._thread and self._thread.is_alive())
+        return any(thread.is_alive() for thread in self._threads)
 
     def start(self) -> None:
-        if not self.enabled or self.running:
+        if not self.enabled or (self.running and not self._stop.is_set()):
             return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="cagentic-proactive", daemon=True)
-        self._thread.start()
+        # An event of their own: one that is still finishing a routine must not go on beside them.
+        self._stop = stop = threading.Event()
+        self._threads = [
+            threading.Thread(target=run, args=(stop,), name=name, daemon=True)
+            for run, name in (
+                (self._run, "cagentic-proactive"),
+                (self._run_sync, "cagentic-sync"),
+                (self._run_routines, "cagentic-routines"),
+            )
+        ]
+        for thread in self._threads:
+            thread.start()
 
     def stop(self) -> None:
         self._stop.set()
-        thread = self._thread
-        if thread and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=2)
-        self._thread = None
+        reminders.changed.set()
+        routines.changed.set()
+        patience = time.monotonic() + 2
+        for thread in self._threads:
+            if thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=max(0, patience - time.monotonic()))
+        self._threads = []
 
     def tick(self) -> dict:
-        created = scan(
-            self.config,
-            browser_connected=bool(self.browser_connected()),
-        )
-        for item in created:
-            if self.desktop_notifications:
-                _desktop_notify(item)
-            if self.on_notification:
-                try:
-                    self.on_notification(item)
-                except Exception:
-                    _log.warning("proactive notification callback failed", exc_info=True)
-        sync_results = integrations.sync_due()
-        email_results = inbox.sync_due_email()
-        routine_results: list[dict] = []
-        for routine in routines.due_routines():
-            output: str | None = ""
-            error = ""
-            try:
-                output = (
-                    self.on_routine(routine)
-                    if self.on_routine
-                    else routines.fallback_output(routine)
-                )
-                if output is None:
-                    # Deferred, not run: leave last_run_key alone so the next
-                    # tick picks it up again.
-                    continue
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-                output = routines.fallback_output(routine)
-                _log.warning("proactive routine failed", exc_info=True)
-            completed = routines.mark_run(str(routine["id"]), output=output, error=error)
-            notice = create_notification(
-                str(routine.get("name") or "Proactive routine"),
-                output,
-                severity="attention" if error else "info",
-                action_prompt="Help me act on this proactive briefing.",
-                fingerprint=f"routine:{routine['id']}:{completed.get('last_run_key') if completed else ''}",
-                expires_at=time.time() + 7 * 86400,
-            )
-            if notice:
-                created.append(notice)
-                if self.desktop_notifications:
-                    _desktop_notify(notice)
-                if self.on_notification:
-                    try:
-                        self.on_notification(notice)
-                    except Exception:
-                        _log.warning("proactive notification callback failed", exc_info=True)
-            routine_results.append(
-                {"id": routine["id"], "ok": not bool(error), "error": error or None}
-            )
+        """Everything once, in one go."""
         return {
-            "notifications": created,
-            "sync_results": sync_results,
-            "email_results": email_results,
-            "routine_results": routine_results,
+            "notifications": self.look(),
+            **self.sync(),
+            "routine_results": self.run_routines(),
         }
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
+    def look(self) -> list[dict]:
+        """Say what is due now."""
+        created = scan(self.config)
+        if self.desktop_notifications and created:
+            for item in created if len(created) <= 3 else [_together(created)]:
+                _desktop_notify(item)
+        for item in created:
+            self._tell(item)
+        return created
+
+    def _tell(self, item: dict) -> None:
+        if self.on_notification:
             try:
-                self.tick()
+                self.on_notification(item)
+            except Exception:
+                _log.warning("proactive notification callback failed", exc_info=True)
+
+    def sync(self) -> dict:
+        return {
+            "sync_results": integrations.sync_due(),
+            "email_results": inbox.sync_due_email(),
+        }
+
+    def run_routines(self) -> list[dict]:
+        """Run what is due. One that is put off, or fails for now, is still due at the next look."""
+        results = (self._run_routine(routine) for routine in routines.due_routines())
+        return [result for result in results if result]
+
+    def _run_routine(self, routine: dict) -> dict | None:
+        if self.on_routine is None:
+            return None
+        rid, error, code = str(routine["id"]), "", ""
+        since, last, _ = self.failing.get(rid, (time.time(), 0.0, ""))
+        if time.time() - last < TRY_AGAIN and not routine.get("asked"):
+            return None
+        output: str | None = None
+        try:
+            output = self.on_routine(routine)
+            if output is None:
+                return None
+        except Exception as exc:
+            code = str(getattr(exc, "code", ""))
+            error = str(exc) if code else f"Something went wrong in Cagentic: {exc}"
+            _log.warning("routine %s didn't run: %s", rid, exc, exc_info=not code)
+            waits = code not in _LASTING and not routine.get("asked")
+            if waits and time.time() - since < PATIENCE:
+                self.failing[rid] = (since, time.time(), error)
+                return None
+        self.failing.pop(rid, None)
+        done = routines.mark_run(rid, output=output or "", error=error)
+        if done is None:
+            return None  # deleted while it ran
+        # The canned "Your day is on track" used to stand here when nothing had run at all.
+        body = f"This didn't run. {error}" if error else output or ""
+        if code != "stopped":
+            self._show(
+                create_notification(
+                    str(routine.get("name") or "Routine"),
+                    "\n".join(part for part in (routines.late(routine), body) if part),
+                    severity="attention" if error else "info",
+                    fingerprint=f"routine:{rid}:{done['last_run_at']}",
+                    expires_at=time.time() + 7 * 86400,
+                    kind="routine",
+                    ref=rid,
+                    at=done["last_run_at"],
+                )
+            )
+        return {"id": rid, "ok": not error, "error": error or None}
+
+    def _show(self, notice: dict | None) -> None:
+        if notice:
+            if self.desktop_notifications:
+                _desktop_notify(notice)
+            self._tell(notice)
+
+    def _run(self, stop: threading.Event) -> None:
+        while True:
+            reminders.changed.clear()
+            if stop.is_set():
+                return
+            pause, seen = 60.0, time.time()
+            try:
+                self.look()
+                # From before that: one that fell due while the last was being shown would wait.
+                pause = max(0.2, min(60.0, self.interval, next_moment(seen) - time.time()))
+            except Exception:
+                _log.warning("looking for what is due failed", exc_info=True)
+            reminders.changed.wait(pause)
+
+    def _run_sync(self, stop: threading.Event) -> None:
+        # Apart from the rest: a calendar that doesn't answer held up every reminder.
+        while not stop.is_set():
+            try:
+                self.sync()
+                prune(time.time())
             except Exception:
                 _log.warning("proactive monitor tick failed", exc_info=True)
-            if self._stop.wait(self.interval):
-                break
+            stop.wait(self.interval)
+
+    def _run_routines(self, stop: threading.Event) -> None:
+        # Apart as well: one takes minutes on a local model, and waits while the person is chatting.
+        while True:
+            routines.changed.clear()
+            if stop.is_set():
+                return
+            pause = 60.0
+            try:
+                self.run_routines()
+                now = time.time()
+                coming = (r["next_run_at"] for r in routines.list_routines(include_disabled=False))
+                pause = max(0.2, min(60.0, self.interval, *(at - now for at in coming)))
+            except Exception:
+                _log.warning("running the routines failed", exc_info=True)
+            routines.changed.wait(pause)

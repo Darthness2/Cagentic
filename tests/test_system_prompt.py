@@ -41,7 +41,7 @@ BULLETS = {
 }
 
 
-@pytest.mark.parametrize("group", sorted(ASSISTANT_GROUPS & set(BULLETS)))
+@pytest.mark.parametrize("group", sorted((ASSISTANT_GROUPS - DEFAULT_GROUPS) & set(BULLETS)))
 def test_disabled_assistant_groups_are_not_described(group):
     assert BULLETS[group] not in prompt_for(DEFAULT_GROUPS)
 
@@ -166,8 +166,10 @@ def test_only_a_local_model_is_told_that_nothing_leaves_the_computer(tmp_path, m
 
 def test_what_is_switched_off_is_said_instead_of_promised():
     text = prompt_for(DEFAULT_GROUPS)
-    assert "Switched off right now: keeping notes, setting reminders" in text
+    assert "Switched off right now: keeping notes, keeping goals and a calendar, running a" in text
     assert "Settings > Tools" in text and "Never say you did it" in text
+    without = prompt_for(set(DEFAULT_GROUPS) - {"reminders"})
+    assert "Switched off right now: keeping notes, setting reminders" in without
     everything = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
     assert "Switched off right now" not in everything
     assert "setting reminders" in everything

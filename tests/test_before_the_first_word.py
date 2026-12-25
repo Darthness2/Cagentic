@@ -646,7 +646,8 @@ class Routine:
 
     def _run(self, gw: Gateway) -> None:
         try:
-            routine = {"id": "u1", "name": "Morning", "prompt": "ERRAND: plan my day"}
+            # Asked for by hand, so it doesn't wait for minutes of silence after a message.
+            routine = {"id": "u1", "name": "Morning", "prompt": "ERRAND: plan my day", "asked": 1.0}
             self.said = gw._run_proactive_routine(routine)
         except Exception as exc:
             self.error = str(exc)

@@ -49,7 +49,6 @@ from . import (
     documents,
     hang_up,
     hardware,
-    inbox,
     local_models,
     magnitude,
     model_hub,
@@ -57,14 +56,16 @@ from . import (
     ollama_support,
     paired_devices,
     permissions,
-    personal_os,
+    plans,
     proactive,
     projects,
     reasoning,
+    reminders,
     routines,
     sessions,
     storage,
     tuning,
+    when,
 )
 from . import config as _config
 from . import learn as _learn
@@ -128,6 +129,8 @@ LAN_PAUSED = (
 # The events that show that a reply has begun: from then on others get their turn, too.
 _FIRST_WORDS = {"delta", "thinking", "tool_call", "assistant", "done", "error"}
 STILL_WORKING = "Cagentic is still working on the previous message."
+# A routine leaves a model on this computer alone until nothing was said for so many seconds.
+ROUTINE_QUIET = 180.0
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
 # How many seconds a new chat's first reply waits for the chat's name.
@@ -399,6 +402,10 @@ class _Stream:
             return True
         except ValueError:  # select() takes no more than so many connections
             return False
+
+
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:]
 
 
 class _ClientGone(Exception):
@@ -902,6 +909,9 @@ class Gateway:
         # _run_proactive_routine), but still visible to is_busy.
         self._routine_lock = threading.Lock()
         self._routine_waits: dict[str, float] = {}  # since when, by id: see _routine_may_load
+        self._routine_id = ""  # which one is running
+        self._routine_stop = threading.Event()  # set to end it, and its call hung up
+        self._routine_call = hang_up.Call()
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
         # The app-wide approval switches, kept here while a chat with its own mode runs.
@@ -1398,6 +1408,10 @@ class Gateway:
         turns run concurrently under their own locks — a shared field would let one chat's persona
         leak into another's.
         """
+        engine = engine or self.engine
+        if engine.plans is None:
+            # Not a part of this text: it is kept for as long as a chat is open (plans.py).
+            engine.plans = plans.Plans()
         parts: list[str] = []
         prompt = self._user_system_prompt if system_prompt is None else system_prompt
         if prompt:
@@ -1406,12 +1420,9 @@ class Gateway:
         if style:
             parts.append(style)
         # A thousand tokens about panels are more than a small model has to spare for looks.
-        window = (engine or self.engine).context_window(ask=False)
+        window = engine.context_window(ask=False)
         if (self.panels_enabled if panels is None else panels) and not 0 < window < SMALL_WINDOW:
             parts.append(_HUD_INSTRUCTIONS)
-        parts.append(personal_os.system_context())
-        parts.append(inbox.system_context())
-        parts.append(routines.system_context())
         return "\n\n".join(part for part in parts if part)
 
     @staticmethod
@@ -2622,25 +2633,48 @@ class Gateway:
 
     # -- personal OS --------------------------------------------------------
 
+    def _model_in_use(self, quiet: float = 0.0) -> bool:
+        """Is the person waiting for a reply, or was the last one less than *quiet* seconds ago?"""
+        if self._turn_lock.locked():
+            return True
+        with self._actors_lock:
+            actors = list(self._actors.values())
+        if any(actor["lock"].locked() for actor in actors):
+            return True
+        chats = [s for s in (self.session, *(a["session"] for a in actors)) if s.get("messages")]
+        return any(time.time() - float(s.get("updated_at") or 0) < quiet for s in chats)
+
     def _run_proactive_routine(self, routine: dict) -> str | None:
         """Run one due routine as an unattended agent turn (routine_agent.py).
 
-        Returns None to defer: while a chat turn is running the routine waits
-        for the next monitor tick instead of competing with it for the model.
-        It used to take the turn lock and, when that was busy, record the
-        canned fallback as the day's run — so chatting at 8:00 silently cost
-        you the morning plan. It no longer holds the turn lock either: a
-        routine that can call tools takes long enough that the user's next
-        message would have bounced off "still working" for the whole run. Such a
-        message goes first, and the routine carries on after the reply.
+        Returns None to be asked again later: the person and the routine share one model. While
+        a reply is written, and for a few minutes after it, the routine waits: starting in between
+        two messages makes a local model read the whole chat again for the next one. A message
+        that comes while it runs goes first, and the routine goes on afterwards. It doesn't hold
+        the turn lock: the message would have bounced off "still working" for the whole run.
         """
-        if self._replying() or not self._model_spec:
+        from . import routine_agent, subagent
+
+        # Pressed "Run now": then only a reply that is being written comes first.
+        quiet = 0.0 if routine.get("asked") else ROUTINE_QUIET
+        shared = _parse_model(self._model_spec)[0] not in ("openai", "anthropic")
+        if shared and self._model_spec and self._model_in_use(quiet):
             return None
+        if not self._model_spec:
+            raise routine_agent.RoutineFailed(
+                "No model is chosen yet. Choose one at the top of the window, then run it again.",
+                "cant_run",
+            )
+        web = bool(routine.get("web"))
+        if web and not permissions.tool_is_enabled("web_search", self.agent.state):
+            raise routine_agent.RoutineFailed(
+                "It needs the web, and that is switched off in Settings > Tools.", "cant_run"
+            )
         if not self._routine_lock.acquire(blocking=False):
             return None
         try:
-            from . import routine_agent, subagent
-
+            self._routine_stop.clear()
+            self._routine_id = str(routine.get("id") or "")
             with self._model_lock:  # one model, whatever is being chosen at this moment
                 spec = self._spec_of(self.engine)
                 # Its own client where the shared one is not thread-safe (the
@@ -2652,10 +2686,11 @@ class Gateway:
                     state=SimpleNamespace(active_model_spec=spec),
                 )
             run = None
-            with self._errand(worker, self._replying) as call:
+            with self._errand(worker, lambda: self._model_in_use(quiet)) as call:
+                self._routine_call = call
                 try:
                     if self._runs_here(worker):
-                        if not self._routine_may_load(str(routine.get("id") or ""), spec):
+                        if not self._routine_may_load(self._routine_id, spec):
                             return None
                         self._bring_in_model(worker, lambda *_: None, call)
                     if not call.ended:
@@ -2669,17 +2704,26 @@ class Gateway:
                             home=self.engine.state.home,
                             tools_enabled=takes_tools(spec, self.config),
                             permission_rules=self.engine.state.permission_rules,
+                            web=web,
+                            stop_asked=self._routine_stop.is_set,
                         )
-                except Exception as e:
+                except Exception:
                     if not call.ended:
-                        raise RuntimeError(str(e)) from e
+                        raise
             if run is None or (call.ended and not run.actions):
+                if self._routine_stop.is_set():
+                    raise routine_agent.RoutineFailed("You stopped it.", "stopped")
                 if call.why:
-                    raise RuntimeError(call.why)
+                    raise routine_agent.RoutineFailed(call.why)
                 return None  # a chat needed the memory, or the app is quitting
             run.text = _clean(run.text)
-            return run.render()
+            said = run.render()
+            if routines.get_routine(self._routine_id):  # or it was deleted meanwhile
+                chat = routine_agent.keep(routine, said, spec or self._model_spec)
+                routines.keep_chat(self._routine_id, chat)
+            return said
         finally:
+            self._routine_id = ""
             self._routine_lock.release()
 
     def _routine_may_load(self, routine: str, spec: str) -> bool:
@@ -2688,6 +2732,8 @@ class Gateway:
         Loading it unseen would push out a model somebody is using, here or in another program.
         That one leaves by itself some time after its last use, so the routine waits for that.
         """
+        from . import routine_agent
+
         key = self._model_id(spec)
         inside = [row for row in self.memory_status()["models"] if row["state"] != "error"]
         if not inside or any(self._model_id(row["name"]) == key for row in inside):
@@ -2697,7 +2743,101 @@ class Gateway:
             return False
         del self._routine_waits[routine]
         there, wanted = (model_display_name(m)[0] for m in (inside[0]["name"], spec))
-        raise RuntimeError(f"{there} stayed in memory, so {wanted} wasn't loaded for it.")
+        raise routine_agent.RoutineFailed(
+            f"{there} stayed in memory, so {wanted} wasn't loaded for it."
+        )
+
+    def notices(self) -> dict:
+        """What waits for the person: a reminder that is due, an event, a routine's result."""
+        monitor = self.proactive_monitor
+        return {
+            **proactive.board(),
+            # Whether the system showed them too. If not, the page says it when one comes.
+            "announced": monitor.enabled and monitor.desktop_notifications,
+        }
+
+    def answer_notice(self, data: dict) -> dict:
+        action = str(data.get("action") or "")
+        try:
+            if action == "read_all":
+                proactive.mark_all_read()
+                return self.notices()
+            said = proactive.answer(str(data.get("id") or ""), action, str(data.get("until") or ""))
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return {**self.notices(), "said": said}
+
+    def planned(self) -> dict:
+        """What Settings > Notifications lists: all that Cagentic will say or do by itself."""
+        return {
+            "reminders": [
+                {"id": r.id, "text": r.text, "when": _sentence(r.due()) or "Without a time"}
+                for r in reminders.list_all()
+            ],
+            "routines": [self._planned_routine(r) for r in routines.list_routines()],
+        }
+
+    def _planned_routine(self, routine: dict) -> dict:
+        rid, ran = routine["id"], when.say(float(routine.get("last_run_at") or 0))
+        failing = self.proactive_monitor.failing.get(rid)
+        running = self._routine_lock.locked() and self._routine_id == rid
+        if running:
+            state = "Running now…"
+        elif routines.is_asked(rid):
+            state = "Starting…"
+        elif failing:
+            state = f"It couldn't run yet, and is tried again in a few minutes. {failing[2]}"
+        elif routines.is_due(routine):
+            state = "It is due, and starts when nothing was said for a few minutes."
+        elif routine.get("last_error"):
+            state = f"It didn't run {ran}. {routine['last_error']}"
+        else:
+            state = f"Last run {ran}" if routine.get("last_run_at") else "Not run yet"
+        coming = routine.get("next_run_at")
+        times = [_sentence(routines.say_times(routine))]
+        times += [f"next {when.say(coming)}"] if coming else ["off"]
+        times += ["uses the web"] if routine.get("web") else []
+        return {
+            "id": rid,
+            "name": routine["name"],
+            "task": routine.get("prompt") or "",
+            "when": " · ".join(times),
+            "enabled": bool(coming),
+            "running": running or routines.is_asked(rid),
+            "state": state,
+            "failed": bool(failing or routine.get("last_error")) and not running,
+            "chat": routine.get("chat") or "",
+        }
+
+    def change_planned(self, data: dict) -> dict:
+        """The buttons in those lists."""
+        item, action, said = str(data.get("id") or ""), str(data.get("action") or ""), ""
+        found: Any = None
+        if data.get("kind") == "reminder":
+            if action == "done":
+                found = reminders.done(item)
+                back = found.due_at if found and found.repeat else None
+                said = f"Done. It comes back {when.say(back)}." if back else "Done."
+            elif action == "delete":
+                found, said = reminders.delete(item), "Reminder deleted."
+        elif action == "run":
+            if not self.proactive_monitor.running:
+                return {"error": 'Turn on "Watch my schedule and deadlines" first.'}
+            found = routines.run_now(item)
+        elif action in ("on", "off"):
+            found = routines.update_routine(item, enabled=action == "on")
+        elif action in ("stop", "delete"):
+            if self._routine_id == item:
+                self._routine_stop.set()
+                self._routine_call.hang_up()
+            found = routines.get_routine(item)
+            if action == "delete":
+                found, said = routines.delete_routine(item), "Routine deleted."
+        if not found:
+            return {"error": "That is gone. It was deleted somewhere else."}
+        return {**self.planned(), "said": said}
+
+    # -- settings -----------------------------------------------------------
 
     def get_settings(self) -> dict:
         # Collect models from all configured providers, flattened to one list.
@@ -2785,7 +2925,7 @@ class Gateway:
         "memory": ("Memory", "Remember things about you between chats"),
         "notes": ("Notes", "Save and search notes and past chats"),
         "reminders": ("Reminders", "Set and manage reminders"),
-        "life": ("Goals and calendar", "Goals, deadlines and calendar events"),
+        "life": ("Goals and calendar", "Goals, events, scheduled routines and your inbox"),
         "browser": ("Browser", "See and act in Chrome through the extension"),
         "mcp": ("MCP servers", "Tools from the MCP servers you configured"),
         "interaction": ("Questions", "Ask you a question when a choice is yours"),
@@ -5843,6 +5983,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().list_devices())
         elif path == "/api/memory":
             self._json(self._gw().memory_overview())
+        elif path == "/api/notices":
+            self._json(self._gw().notices())
+        elif path == "/api/planned":
+            self._json(self._gw().planned())
         elif path == "/api/export/everything":
             self._json(self._gw().export_everything())
         elif path == "/api/chats/export":
@@ -6159,12 +6303,16 @@ class _Handler(BaseHTTPRequestHandler):
             "/api/memory/restore",
             "/api/memory/update",
             "/api/skills/delete",
+            "/api/notices",
+            "/api/planned",
         ):
             handler = {
                 "/api/memory/forget": gw.memory_forget,
                 "/api/memory/restore": gw.memory_restore,
                 "/api/memory/update": gw.memory_update,
                 "/api/skills/delete": gw.skill_delete,
+                "/api/notices": gw.answer_notice,
+                "/api/planned": gw.change_planned,
             }[path]
             result = handler(self._body())
             self._json(result, status=400 if result.get("error") else 200)

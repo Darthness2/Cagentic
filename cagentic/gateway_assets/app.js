@@ -4094,7 +4094,7 @@ async function boot(){
     stNoteFileProblem([b.settings.data_problem,b.settings.file_problem].filter(Boolean).join(' '));
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.
-    memPoll(); loadModelCatalog();
+    memPoll(); loadModelCatalog(); lookAtNotices();
     // Ready to type on launch, like every chat app; the skip link stays first in
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
@@ -4670,6 +4670,74 @@ $('#headerMenu').addEventListener('keydown',e=>{
 document.addEventListener('click',e=>{
   if(!e.target.closest('.header-actions')) closeHeaderMenu();
 });
+
+// ---- NOTICES ----------------------------------------------------------------
+// A reminder that is due, an event about to start, a routine's result. They were a message of the
+// system and nothing else: gone after five seconds, with nothing to press and nowhere to find them.
+const notices={timer:0,seq:0,seen:null};
+async function lookAtNotices(){
+  clearTimeout(notices.timer); const seq=++notices.seq; let next=30;
+  try{ const r=await api('/api/notices'); if(seq!==notices.seq) return; paintNotices(r); next=r.next+1; }
+  catch(e){ if(seq!==notices.seq) return; }  // no answer: the bell stays as it is
+  notices.timer=setTimeout(lookAtNotices,1000*Math.max(1,Math.min(next,document.hidden?300:30)));
+}
+function noticeRow(n){
+  const act=(name,label,until)=>'<button class="st-btn'+(name==='later'?' quiet':'')+'" type="button" data-act="'+name+'"'+(until?' data-until="'+until+'"':'')+'>'+label+'</button>';
+  return '<li class="notice" data-id="'+esc(n.id)+'"><div class="notice-text"><strong>'+esc(n.title)+'</strong>'+(n.detail?'<small>'+esc(n.detail)+'</small>':'')+'</div>'+
+    '<button class="icon-btn sm" type="button" data-act="dismiss" title="Hide" aria-label="Hide: '+esc(n.title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>'+
+    (n.kind==='reminder'?'<div class="notice-acts">'+act('done','Done')+act('later','In 1 hour','in 1 hour')+act('later','Tomorrow','tomorrow at 9:00')+'</div>':'')+
+    (n.failed?'<div class="notice-acts">'+act('again','Try again')+'</div>':n.chat?'<div class="notice-acts">'+act('open','Open')+'</div>':'')+'</li>';
+}
+function paintNotices(r){
+  const list=$('#noticeList'), html=r.items.map(noticeRow).join('');
+  const inside=$('#noticePanel').contains(document.activeElement);
+  const fresh=notices.seen?r.items.filter(n=>n.unread&&!notices.seen.has(n.id)):[];
+  notices.seen=new Set(r.items.map(n=>n.id)); notices.items=r.items;
+  if(!r.items.length) closeNotices();
+  $('#noticeWrap').hidden=!r.items.length;
+  $('#noticeCount').textContent=r.unread>9?'9+':r.unread||'';
+  $('#noticeBtn').setAttribute('aria-label',r.unread?'Notifications, '+r.unread+' new':'Notifications');
+  if(notices.html!==html){
+    // Not on every look: the button under the pointer would be a new one each time.
+    notices.html=list.innerHTML=html;
+    if(inside) (r.items.length?$('#noticePanel'):input).focus();
+  }
+  if(!$('#noticePanel').classList.contains('hidden')&&r.unread) noticeAct({action:'read_all'});
+  if(!fresh.length) return;
+  const what=fresh.length>1?fresh.length+' new notifications':fresh[0].title;
+  // The system has shown it already, unless that is switched off.
+  if(r.announced) $('#noticeStatus').textContent=what;
+  else toast(what,false,{label:'Show',run:openNotices});
+}
+async function noticeAct(body){
+  const seq=++notices.seq;
+  try{ const r=await api('/api/notices',body); if(seq===notices.seq) paintNotices(r); if(r.said) toast(r.said); }
+  catch(e){ toast(e.message||'That didn\u2019t work. Try again.',true); }
+  if(seq===notices.seq) lookAtNotices();
+}
+function openNotices(){
+  if($('#noticeWrap').hidden) return;
+  closeModelMenu(); closeHeaderMenu();
+  $('#noticePanel').classList.remove('hidden'); $('#noticeBtn').setAttribute('aria-expanded','true');
+  $('#noticePanel').focus();
+  noticeAct({action:'read_all'});
+}
+function closeNotices(restoreFocus=false){
+  const panel=$('#noticePanel'); if(panel.classList.contains('hidden')) return;
+  const inside=panel.contains(document.activeElement);
+  panel.classList.add('hidden'); $('#noticeBtn').setAttribute('aria-expanded','false');
+  if(inside&&restoreFocus) $('#noticeBtn').focus();
+}
+$('#noticeBtn').addEventListener('click',()=>{ $('#noticePanel').classList.contains('hidden')?openNotices():closeNotices(true); });
+$('#noticeList').addEventListener('click',e=>{
+  // The second half of a double click lands on the notice that moved up.
+  const b=e.target.closest('[data-act]'); if(!b||e.detail===2) return;
+  const id=b.closest('.notice').dataset.id, open=b.dataset.act==='open';
+  if(open){ closeNotices(); loadChat(notices.items.find(n=>n.id===id).chat); }
+  noticeAct({id,action:open?'dismiss':b.dataset.act,until:b.dataset.until||''});
+});
+document.addEventListener('click',e=>{ if(!e.target.closest('#noticeWrap,#appToast')) closeNotices(); });
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bootReady) lookAtNotices(); });
 
 // ---- DRAWER / MODAL ---------------------------------------------------------
 const SIDEBAR_MEDIA=window.matchMedia('(min-width: 901px)');
@@ -5334,6 +5402,7 @@ document.addEventListener('keydown',e=>{
     else if(!$('#settingsModal').classList.contains('hidden')) closeSettings();
     else if(!$('#modelsModal').classList.contains('hidden')) mbEsc();
     else if(!$('#headerMenu').classList.contains('hidden')) closeHeaderMenu(true);
+    else if(!$('#noticePanel').classList.contains('hidden')) closeNotices(true);
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
@@ -5373,6 +5442,7 @@ function stSelectPane(name,{focus=false}={}){
   // In the strip on a phone the chosen section could be out of sight.
   requestAnimationFrame(()=>$('.st-tab.active').scrollIntoView({block:'nearest',inline:'center'}));
   if(name==='tuning') tnLoadStatus();
+  if(name==='notifications') stLoadPlanned();
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
 }
 function stFieldError(field,message){
@@ -5472,7 +5542,6 @@ function stFill(){
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
   $('#setDesktopNotifications').disabled=s.proactive_enabled===false;  // nothing looks, so nothing is sent
-  $('#stNotifyNote').hidden=(s.tool_groups||[]).some(g=>g.enabled&&(g.name==='reminders'||g.name==='life'));
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
   const portNow=s.gateway_port_active, portMoved=portNow&&portNow!==(s.gateway_port||8700);
@@ -5505,7 +5574,7 @@ function stFill(){
   if(!_stPairTimer) $('#stPairHint').textContent=s.lan_active
     ? 'Shows a one-time code to enter on the device.'
     : 'Turn on network access above and restart Cagentic first.';
-  stLoadDevices();
+  stLoadDevices(); stRenderPlanned();
   stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill();
 }
 function stFillModels(){
@@ -5958,6 +6027,65 @@ $('#stDevicesRemoveAll').onclick=()=>{
     ($('#stDevices button')||$('#setGwPort')).focus();
   },{title:'Remove all '+n+' devices?',ok:'Remove all'});
 };
+
+// ---- REMINDERS AND ROUTINES (Settings > Notifications) ---------------------------
+// Both are made in a chat, and could only be seen or stopped by asking for that in a chat too.
+const planned={data:null,timer:0,seq:0};
+async function stLoadPlanned(body){
+  clearTimeout(planned.timer); const seq=++planned.seq;
+  try{
+    const r=await api('/api/planned',body);
+    if(seq===planned.seq){ planned.data=r; stRenderPlanned(); }
+    if(r.said) toast(r.said);
+  }catch(e){ if(body) toast(e.message||'That didn\u2019t work. Try again.',true); }
+  if(seq!==planned.seq) return;
+  const busy=planned.data&&planned.data.routines.some(r=>r.running);
+  planned.timer=setTimeout(()=>{ if(!$('#settingsModal').classList.contains('hidden')&&_stPane==='notifications') stLoadPlanned(); },busy?2000:20000);
+}
+function stToolsOn(name){ return ((state.settings||{}).tool_groups||[]).some(g=>g.name===name&&g.enabled); }
+function stRenderPlanned(){
+  const lists={reminder:$('#stReminders'),routine:$('#stRoutines')}, d=planned.data;
+  const button=(act,label)=>'<button class="st-btn" type="button" data-act="'+act+'">'+label+'</button>';
+  const icon=(act,name,label)=>'<button class="icon-btn" type="button" data-act="'+act+'" aria-label="'+esc(label)+'" title="'+act[0].toUpperCase()+act.slice(1)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-'+name+'"/></svg></button>';
+  const row=(x,text,acts)=>'<div class="st-mem-row" data-id="'+esc(x.id)+'"><div class="st-mem-text">'+text+'</div><div class="st-mem-acts">'+acts+'</div></div>';
+  const rows={
+    reminder:x=>row(x,'<span>'+esc(x.text)+'</span><small>'+esc(x.when)+'</small>',icon('done','check','Done: '+x.text)+icon('delete','trash','Delete: '+x.text)),
+    routine:x=>row(x,'<span title="'+esc(x.task)+'">'+esc(x.name)+'</span><small>'+esc(x.when)+'</small><small'+(x.failed?' class="pending"':'')+'>'+esc(x.state)+'</small>'+
+        '<span class="st-btn-row">'+(x.running?button('stop','Stop'):button('run','Run now'))+(x.chat?button('open','Open results'):'')+'</span>',
+      '<label class="toggle"><input type="checkbox" data-act="toggle" aria-label="Run '+esc(x.name)+' by itself"'+(x.enabled?' checked':'')+' /><span></span></label>'+icon('delete','trash','Delete: '+x.name)),
+  };
+  const none={
+    reminder:stToolsOn('reminders')?'No reminders. Ask for one in a chat, like \u201cremind me tomorrow at 9 to call the dentist\u201d.'
+      :'No reminders. To let Cagentic set them, turn on \u201cReminders\u201d under Tools.',
+    routine:stToolsOn('life')?'No routines. Ask for one in a chat, like \u201cevery weekday at 8, give me the news about space\u201d.'
+      :'No routines. To let Cagentic make them, turn on \u201cGoals and calendar\u201d under Tools.',
+  };
+  for(const kind in lists){
+    const items=d&&d[kind+'s'], list=lists[kind];
+    const html=!items?'<div class="st-mem-empty">Loading\u2026</div>':items.map(rows[kind]).join('')||'<div class="st-mem-empty">'+none[kind]+'</div>';
+    if(list._html===html) continue;  // the button under the pointer stays the same one
+    const at=list.contains(document.activeElement)&&document.activeElement.dataset.act, id=at&&document.activeElement.closest('.st-mem-row').dataset.id;
+    list._html=list.innerHTML=html;
+    if(!at) continue;
+    const same=[...list.querySelectorAll('.st-mem-row')].find(r=>r.dataset.id===id);
+    ((same&&(same.querySelector('[data-act="'+at+'"]')||same.querySelector('button')))||list.querySelector('button')||$('#setProactive')).focus();
+  }
+}
+for(const [box,kind] of [['#stReminders','reminder'],['#stRoutines','routine']]){
+  $(box).addEventListener('change',e=>{
+    const t=e.target.closest('[data-act="toggle"]'); if(!t) return;
+    $(box)._html='';  // it stands where it was put, whatever comes back
+    stLoadPlanned({kind,id:t.closest('.st-mem-row').dataset.id,action:t.checked?'on':'off'});
+  });
+  $(box).addEventListener('click',e=>{
+    const b=e.target.closest('button[data-act]'); if(!b) return;
+    const id=b.closest('.st-mem-row').dataset.id, act=b.dataset.act, x=planned.data[kind+'s'].find(i=>i.id===id);
+    if(act==='open'){ closeSettings(); loadChat(x.chat); return; }
+    const go=()=>stLoadPlanned({kind,id,action:act});
+    if(act!=='delete') return go();
+    showConfirm(kind==='reminder'?'It won\u2019t ring any more.':'It won\u2019t run any more. The chat with its results stays.',go,{title:'Delete \u201c'+(x.text||x.name)+'\u201d?'});
+  });
+}
 
 // ---- MEMORY (Settings > Personalization) ---------------------------------------
 // What Cagentic has learned about you, and the skills it wrote for itself. Each

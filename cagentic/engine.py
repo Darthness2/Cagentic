@@ -38,6 +38,7 @@ from .permissions import (
     can_use_tool,
     fetch_is_novel,
 )
+from .plans import Plans
 from .services.compact import (
     BOUNDARY_MARKER,
     SUMMARY_MARKER,
@@ -61,6 +62,7 @@ from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import activity_pair, label_pair, permission_label, running_label
 from .tools import (
+    TOOL_GROUPS,
     ToolContext,
     _all_tools,
     active_groups,
@@ -608,6 +610,11 @@ def _summarize_args(name: str, args: dict) -> str:
     if name == "browser_download":
         url = str(args.get("url", ""))
         return url if len(url) < 80 else url[:77] + "…"
+    if name in ("calendar_event_add", "goal_create", "routine_create"):
+        # "Added an event" said nothing about which one, or when.
+        title = str(args.get("title") or args.get("name") or args.get("prompt") or "")
+        at = args.get("start") or args.get("target") or args.get("when")
+        return title[:60] + (f"  @ {at}" if at else "")
     # Every other tool says what it is about in one of these. "Replaced lines" without the
     # file, and "Used a skill" without its name, left the reader to guess.
     about = next((str(args[key]) for key in _ABOUT if args.get(key)), "")
@@ -735,12 +742,12 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Reminders
     (
         "reminders",
-        '- **Reminders** (reminder_add, reminder_list, reminder_done, reminder_delete,\n  reminder_update): persistent to-dos. Always use reminder_add when the user\n  says "remind me to X" — never let it live only in chat history.',
+        '- **Reminders** (reminder_add, reminder_list, reminder_done, reminder_delete,\n  reminder_update): always use reminder_add when the user says "remind me to\n  X", with the time in their words. It rings while the Cagentic app is running,\n  also in the tray, once or on days of the week. Tell them the time it is set for.',
     ),
     # Personal OS
     (
         "life",
-        "- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user's goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency. Calendar\n  connections support iCalendar feeds and CalDAV; never expose stored\n  credentials, and get approval before adding or syncing a connection. The\n  unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. Proactive routines run on user-defined local\n  schedules and surface durable notifications.",
+        '- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user\'s goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency. Calendar\n  connections support iCalendar feeds and CalDAV; never expose stored\n  credentials, and get approval before adding or syncing a connection. The\n  unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. For something the user wants done every day or\n  week by itself ("every weekday at 8 give me the news"), use routine_create.',
     ),
     # Web
     (
@@ -890,7 +897,7 @@ _ABILITIES: tuple[tuple[str, str], ...] = (
     ("web", "looking things up on the web"),
     ("notes", "keeping notes"),
     ("reminders", "setting reminders"),
-    ("life", "keeping goals and a calendar"),
+    ("life", "keeping goals and a calendar, running a task every morning or week"),
     ("files", "working with files"),
     ("shell", "opening apps and running commands"),
     ("browser", "using their Chrome browser"),
@@ -979,6 +986,14 @@ def fetch_system_prompt_parts(
     # Ollama can also pass a request on to its own servers ("gpt-oss:120b-cloud").
     local = provider in ("ollama", "magnitude") and not model_name.endswith("cloud")
     privacy = f" Nothing leaves it unless {user_name} asks you to reach out." if local else ""
+    chatting = here = ask_back = ""
+    if not state.unattended:
+        chatting = f"- {user_name} is chatting with you. Be conversational but concise.\n"
+        here = _not_available(groups, chosen, window, user_name)
+        ask_back = (
+            "- For ambiguous requests, ask ONE specific clarifying question rather than\n"
+            "  guessing.\n"
+        )
     can = [what for group, what in _ABILITIES if group in groups]
     can.append("drafting messages, planning the day and answering questions")
     abilities = ", ".join(can[:-1]) + (", and " if can[1:] else "") + can[-1]
@@ -1001,9 +1016,8 @@ Environment:
 - Computer:       {shell_description(config, "shell" in groups)}
 - User home dir:  {home}
 - Working dir:    {workspace}
-{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}- {user_name} is chatting with you. Be conversational but concise.
-- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
-  the way a person would — not in every sentence.{_not_available(groups, chosen, window, user_name)}
+{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}{chatting}- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
+  the way a person would — not in every sentence.{here}
 
 Tone & style:
 - Friendly, calm, helpful. Plain language. No corporate hedging.
@@ -1026,9 +1040,7 @@ Working principles:
 
 If tools fail or you genuinely can't help:
 - Say so clearly, one sentence. Suggest a workaround if you have one.
-- For ambiguous requests, ask ONE specific clarifying question rather than
-  guessing.
-"""
+{ask_back}"""
     if groups and not tools_enabled:
         base += """
 === TEXT TOOL PROTOCOL (your runtime does NOT support native tool calls) ===
@@ -1682,6 +1694,8 @@ class QueryEngine:
         # Optional extra instructions appended to the system prompt (e.g. the
         # gateway teaches the model to drive its HUD). Empty for the REPL.
         self.system_suffix: str = ""
+        # What is coming up for the person, for a chat in the app; see plans.py.
+        self.plans: Plans | None = None
         # Project-specific system prompt and context, set when loading a chat
         # that belongs to a project.
         self.project_system_prompt: str = ""
@@ -1983,7 +1997,7 @@ class QueryEngine:
         if report.summary_added:
             # Nearly everything is read anew now anyway, and a memory saved from what was just
             # summed up is no longer in front of the model.
-            self._sections.clear()
+            self._write_sections_anew()
             self.refresh_system_prompt()
         if after != before:
             yield Message(
@@ -2084,7 +2098,17 @@ class QueryEngine:
             prompt += "\n\n=== PROJECT CONTEXT ===\n" + self.project_context
         if self.system_suffix:
             prompt += "\n\n" + self.system_suffix
+        if self.plans:
+            if not any(message.get("role") == "user" for message in self.messages):
+                self.plans.forget()  # the app may have been open for hours before the first word
+            if planned := self.plans.section(self.tool_groups()):
+                prompt += "\n\n" + planned
         return prompt
+
+    def _write_sections_anew(self) -> None:
+        self._sections.clear()
+        if self.plans:
+            self.plans.forget()
 
     def _learning_allowed(self) -> bool:
         state = self.state
@@ -2117,7 +2141,7 @@ class QueryEngine:
 
     def reset(self) -> None:
         self.maybe_learn(ending=True)
-        self._sections.clear()
+        self._write_sections_anew()
         self.messages = [{"role": "system", "content": self._system_content()}]
         self._warned_window = 0
         self.learner.restart(self.messages)
@@ -2128,7 +2152,7 @@ class QueryEngine:
             record_transcript(self.session_id or "", role, content, **extra)
 
     def load_messages(self, messages: list[dict]) -> None:
-        self._sections.clear()
+        self._write_sections_anew()
         first_content = str(messages[0].get("content") or "") if messages else ""
         if (
             not messages
@@ -2386,7 +2410,7 @@ class QueryEngine:
         # stays open for weeks) changes what the prompt has to say.
         self.context_window()
         if self._prompt_facts() != self._prompt_made_for:
-            self._sections.clear()
+            self._write_sections_anew()
             self.refresh_system_prompt()
         yield from self._warn_if_hopeless()
         self._refusals = 0
@@ -3014,6 +3038,8 @@ class QueryEngine:
                     new_root = Path(d.get("ctx_root") or self.state.workspace)
                     self.state.update(workspace=new_root)
                     self.refresh_system_prompt()
+                if self.plans and tool in _ABOUT_PLANS:
+                    self.plans.told()
 
                 images = d.get("images") or []
                 if role == "tool":
@@ -3069,6 +3095,9 @@ class QueryEngine:
         # After the last result: a provider refuses a step whose results aren't together.
         if not self.stopping():
             self.messages.extend(self._steering)
+
+
+_ABOUT_PLANS = frozenset(TOOL_GROUPS["life"] + TOOL_GROUPS["reminders"])
 
 
 def _calls_of(message: dict) -> list[dict]:

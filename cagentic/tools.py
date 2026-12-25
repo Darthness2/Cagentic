@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from dataclasses import dataclass, field
@@ -33,7 +34,7 @@ from . import proactive as _proactive
 from . import reminders as _reminders
 from . import routines as _routines
 from . import search as _search
-from . import text_files, ui, web_text
+from . import text_files, ui, web_text, when
 from . import web as _web
 from .config import config_dir
 from .fmt import fmt_bytes
@@ -1490,18 +1491,129 @@ def t_chat_get(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _no_reminder(rid: str) -> str:
-    """Message for an id that matched nothing — or matched too much.
+def _which(kind: str, args: dict) -> tuple[str, str]:
+    """The id of the one thing a call is about, or "" and what to tell the model instead.
 
-    A short prefix can be ambiguous (every id starts with "r"), and reminders
-    refuses to act on an ambiguous one, so say that rather than claiming the
-    reminder doesn't exist.
+    A small model passes on what the person said, "the dentist one", where an id belongs, and "no
+    such reminder" was all it got to work with. What is open comes before what is done or over.
     """
-    matches = [r for r in _reminders.list_all(include_done=True) if r.id.startswith(rid)]
-    if len(matches) > 1:
-        ids = ", ".join(r.id for r in matches[:5])
-        return f"ERROR: '{rid}' matches {len(matches)} reminders ({ids}) — use the full id"
-    return f"ERROR: no reminder {rid}"
+    asked = str(args.get("id") or args.get("text") or args.get("title") or args.get("name") or "")
+    asked = asked.strip().casefold()
+    if not asked:
+        return "", f"ERROR: give the 'id' of the {kind}"
+    items = _KINDS[kind]()
+    if any(i == asked for i, *_ in items):
+        return asked, ""
+    # A prefix, or words, can mean several, and acting on the first of them changed the wrong one.
+    hits = [i for i, *_ in items if i.startswith(asked)]
+    hits = hits or [i for i, name, _, current in items if current and name.casefold() == asked]
+    hits = hits or [i for i, name, _, current in items if current and asked in name.casefold()]
+    hits = hits or [i for i, name, *_ in items if asked in name.casefold()]
+    if len(hits) == 1:
+        return hits[0], ""
+    lines = [f"{i}  {line}" for i, _, line, current in items if (i in hits if hits else current)]
+    listed = "\n".join(lines[:15]) or "(there is none)"
+    if hits:
+        return "", f"ERROR: '{asked}' matches {len(hits)}, use the full id:\n{listed}"
+    return "", f"ERROR: no {kind} '{asked}'. There is:\n{listed}"
+
+
+# (id, name, the line that shows it, whether it can still be meant by its name)
+_Items = list[tuple[str, str, str, bool]]
+
+
+def _reminder_items() -> _Items:
+    return [
+        (
+            r.id,
+            r.text,
+            f"{r.text}{f'  ({r.due()})' if r.due() else ''}",
+            r.status in _reminders.OPEN,
+        )
+        for r in _reminders.list_all(include_done=True)
+    ]
+
+
+def _goal_items() -> _Items:
+    goals = _personal_os.list_goals()
+    return [(g["id"], g["title"], _goal_line(g), g.get("status") == "active") for g in goals]
+
+
+def _event_items() -> _Items:
+    since = time.time() - 7 * 86400
+    return [
+        (e["id"], e["title"], _event_line(e), float(e.get("end_at") or 0) > since)
+        for e in _personal_os.list_events(include_cancelled=True)
+    ]
+
+
+def _routine_items() -> _Items:
+    return [(r["id"], r["name"], _routine_line(r), True) for r in _routines.list_routines()]
+
+
+_KINDS: dict[str, Callable[[], _Items]] = {
+    "reminder": _reminder_items,
+    "goal": _goal_items,
+    "event": _event_items,
+    "routine": _routine_items,
+}
+
+
+def times_and_names(tool: str, args: dict) -> dict:
+    """The arguments of a call about a reminder, goal, event or routine, as a person can check them.
+
+    The card before "Delete a reminder" said "id: rc3e8f7b5", and the one before adding an event
+    "start: friday", without the day that was going to be.
+    """
+    kind = tool.removeprefix("calendar_").split("_")[0]
+    if kind not in _KINDS or tool.startswith("calendar_connection") or tool.endswith("_list"):
+        return args
+    shown, found = dict(args), ""
+    if not tool.endswith(("_add", "_create")):
+        found, _ = _which(kind, args)
+        line = next((line for i, _, line, _ in _KINDS[kind]() if i == found), "")
+        if line:
+            if not shown.pop("id", None):
+                shown = {k: v for k, v in shown.items() if k not in ("text", "title", "name")}
+            shown = {kind: line, **shown}
+    try:
+        if kind == "reminder" and tool.endswith(("_add", "_update")):
+            text, said = _reminders.apart(
+                str(shown.get("text") or ""), str(shown.get("when") or "")
+            )
+            shown.pop("when", None)
+            if text:
+                shown["text"] = text
+            moment, rhythm = when.parse(said), when.parse_repeat(said)
+            if rhythm:
+                said = when.say_repeat(rhythm.days, rhythm.clock)
+            elif moment and moment.kind != "offset":  # "in 20 minutes" counts from the yes
+                said = when.say(moment.at)
+            if said:
+                shown["when"] = said
+        if kind == "event" and (times := _event_times(shown)):
+            event = _personal_os.get_event(found)
+            span = (
+                _personal_os.moved_span(event, times) if event else _personal_os.event_span(**times)
+            )
+            for key in ("start", "end", "all_day", "duration", "duration_minutes"):
+                shown.pop(key, None)
+            shown["when"] = _personal_os.say_span(
+                dict(zip(("start_at", "end_at", "all_day"), span))
+            )
+        if kind == "routine":
+            if times := _routine_times(shown, _routines.get_routine(found)):
+                shown["when"] = when.say_repeat(times["days"], times["schedule_time"])
+            if shown.pop("web", None):
+                shown["web"] = (
+                    "it searches the web by itself, and doesn't see your calendar or notes"
+                )
+        if shown.get("target"):
+            target = _personal_os.parse_timestamp(shown["target"], "target")
+            shown["target"] = when.say(target or 0, timed=False)
+    except ValueError:
+        pass  # shown as it came; the tool says what is wrong with it
+    return shown
 
 
 def _as_tag_list(raw) -> list[str]:
@@ -1520,68 +1632,109 @@ def _as_tag_list(raw) -> list[str]:
     return [str(raw)]
 
 
+def _unclear(problem: Exception | str) -> str:
+    """An error about a time. The model isn't told the hour, so it can't count from it."""
+    return f"ERROR: nothing was saved: {problem}. It is now {when.say_now()}."
+
+
 def t_reminder_add(args: dict, ctx: ToolContext) -> str:
-    text = args.get("text")
+    text = str(args.get("text") or "").strip()
     if not text:
-        return "ERROR: reminder_add requires 'text'"
-    when_raw = args.get("when")
-    due_at = _reminders.parse_when(when_raw) if when_raw else None
-    if when_raw and due_at is None:
-        # Not fatal — keep the reminder, just without a due time, and note it.
-        note = f"  (couldn't parse 'when' = {when_raw!r}; saved without due time)"
-    else:
-        note = ""
-    tags = _as_tag_list(args.get("tags"))
-    if not ctx.confirm("add reminder", text[:80] + (f" @ {when_raw}" if when_raw else "")):
-        return "ERROR: user denied"
-    r = _reminders.add(text, due_at=due_at, tags=tags)
-    return f"OK: {r.short().strip()}{note}"
+        return "ERROR: reminder_add requires 'text': what to remind the user of"
+    try:
+        r = _reminders.add_said(
+            text, str(args.get("when") or "").strip(), tags=_as_tag_list(args.get("tags"))
+        )
+    except ValueError as e:
+        return _unclear(e)
+    if not r.due_at:
+        return f"OK: saved without a time, so it will not ring: {r.text} [{r.id}]"
+    return f"OK: the reminder is set: {r.text} ({r.due()}) [{r.id}]{_kept_silent(ctx)}"
+
+
+def _kept_silent(ctx: ToolContext) -> str:
+    """What keeps a reminder from being heard, so that nobody counts on one that stays silent."""
+    from .config import get_value
+
+    cfg = getattr(getattr(ctx, "engine", None), "config", None) or {}
+    if get_value(cfg, "proactive.enabled", True) is False:
+        return (
+            '\nIt will NOT ring: "Watch my schedule and deadlines" is off in Settings > '
+            "Notifications. Tell the user."
+        )
+    if get_value(cfg, "proactive.desktop_notifications", True) is False:
+        return (
+            "\nIt only shows inside Cagentic: desktop notifications are off in Settings > "
+            "Notifications. Tell the user."
+        )
+    return ""
+
+
+def _reminder_status(raw: Any) -> str | None:
+    return _reminders.STATUSES.get(str(raw or "").strip().lower())
 
 
 def t_reminder_list(args: dict, ctx: ToolContext) -> str:
-    include_done = bool(args.get("include_done", False))
-    status = args.get("status")
-    rems = _reminders.list_all(status=status, include_done=include_done)
+    status = _reminder_status(args.get("status"))
+    every = bool(args.get("include_done")) or args.get("status") == "all"
+    rems = _reminders.list_all(status=status, include_done=every)
     if not rems:
         return "(no reminders)"
-    return "\n".join(r.short() for r in rems[:80])
+    more = f"\n  … {len(rems) - 80} more" if len(rems) > 80 else ""
+    return "\n".join(r.short() for r in rems[:80]) + more
 
 
 def t_reminder_done(args: dict, ctx: ToolContext) -> str:
-    rid = args.get("id")
-    if not rid:
-        return "ERROR: reminder_done requires 'id'"
-    r = _reminders.update(rid, status="done")
-    return f"OK: marked done — {r.short().strip()}" if r else _no_reminder(rid)
+    rid, problem = _which("reminder", args)
+    r = _reminders.done(rid)
+    if r is None:
+        return problem or f"ERROR: no reminder {rid}"
+    if r.status == "done":
+        return f"OK: done: {r.text}"
+    return f"OK: done for this time: {r.text} ({r.due()}). reminder_delete ends it for good."
 
 
 def t_reminder_delete(args: dict, ctx: ToolContext) -> str:
-    rid = args.get("id")
-    if not rid:
-        return "ERROR: reminder_delete requires 'id'"
-    if not ctx.confirm("delete reminder", rid):
-        return "ERROR: user denied"
-    return "OK: deleted" if _reminders.delete(rid) else _no_reminder(rid)
+    rid, problem = _which("reminder", args)
+    r = _reminders.get(rid)
+    if r is None or not _reminders.delete(rid):
+        return problem or f"ERROR: no reminder {rid}"
+    return f"OK: deleted: {r.text}"
 
 
 def t_reminder_update(args: dict, ctx: ToolContext) -> str:
-    rid = args.get("id")
-    if not rid:
-        return "ERROR: reminder_update requires 'id'"
+    rid, problem = _which("reminder", args)
+    if problem:
+        return problem
     changes: dict = {}
-    if "text" in args:
-        changes["text"] = args["text"]
-    if "status" in args:
-        changes["status"] = args["status"]
+    if args.get("id") and str(args.get("text") or "").strip():
+        changes["text"] = str(args["text"]).strip()
     if "when" in args:
-        due = _reminders.parse_when(args["when"]) if args["when"] else None
-        changes["due_at"] = due
+        said = str(args["when"] or "").strip()
+        if said.lower() in ("", "none", "null", "never", "no time"):
+            changes.update(due_at=None, repeat=None)
+        else:
+            try:
+                changes["due_at"], repeat = _reminders.time_of(said)
+            except ValueError as e:
+                # It went on without its time, and never rang again.
+                return _unclear(e)
+            if repeat:
+                changes["repeat"] = repeat
+            changes["status"] = "pending"  # a new time is asked for so that it rings
+    if args.get("status"):
+        status = _reminder_status(args["status"])
+        if status is None:
+            return f"ERROR: status is one of {', '.join(sorted(set(_reminders.STATUSES.values())))}"
+        if status == "snoozed" and not changes.get("due_at"):
+            return "ERROR: to snooze it, give the new time in 'when', like 'in 1 hour'"
+        changes["status"] = status
     if "tags" in args:
         changes["tags"] = _as_tag_list(args["tags"])
     if not changes:
-        return "ERROR: nothing to update"
+        return "ERROR: nothing to update: give 'text', 'when', 'status' or 'tags'"
     r = _reminders.update(rid, **changes)
-    return f"OK: {r.short().strip()}" if r else _no_reminder(rid)
+    return f"OK: {r.short().strip()}" if r else f"ERROR: no reminder {rid}"
 
 
 # ============================================================================
@@ -1589,127 +1742,161 @@ def t_reminder_update(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
+def _goal_line(goal: dict) -> str:
+    target = goal.get("target_at")
+    until = f", by {when.say(target, timed=False).removeprefix('on ')}" if target else ""
+    status = goal.get("status", "active")
+    return f"{goal['title']}  {goal.get('progress', 0)}%{until}" + (
+        f"  [{status}]" if status != "active" else ""
+    )
+
+
 def t_goal_create(args: dict, ctx: ToolContext) -> str:
     if not args.get("title"):
         return "ERROR: goal_create requires 'title'"
-    goal = _personal_os.create_goal(
-        args["title"],
-        description=args.get("description", ""),
-        target_at=args.get("target"),
-        category=args.get("category", "personal"),
-        progress=args.get("progress", 0),
-    )
-    return f"OK: {goal['id']} — {goal['title']} ({goal['progress']}%)"
+    try:
+        target = _personal_os.parse_timestamp(args.get("target"), "target")
+        if target and target < time.time() - 86400:
+            raise ValueError(f"the target '{args['target']}' is over")
+        goal = _personal_os.create_goal(
+            args["title"],
+            description=args.get("description", ""),
+            target_at=target,
+            category=args.get("category", "personal"),
+            progress=args.get("progress", 0),
+        )
+    except ValueError as e:
+        return _unclear(e)
+    return f"OK: {_goal_line(goal)}  [{goal['id']}]"
 
 
 def t_goal_list(args: dict, ctx: ToolContext) -> str:
     goals = _personal_os.list_goals(include_completed=bool(args.get("include_completed", True)))
     if not goals:
         return "(no goals)"
-    return "\n".join(
-        f"{g['id']}  [{g.get('status', 'active')}]  {g['title']}  {g.get('progress', 0)}%"
-        for g in goals[:80]
-    )
+    return "\n".join(f"{g['id']}  {_goal_line(g)}" for g in goals[:80])
 
 
 def t_goal_update(args: dict, ctx: ToolContext) -> str:
-    goal_id = str(args.get("id", ""))
-    if not goal_id:
-        return "ERROR: goal_update requires 'id'"
+    goal_id, problem = _which("goal", args)
+    if problem:
+        return problem
     changes = {
-        key: args[key]
-        for key in ("title", "description", "category", "progress", "status")
-        if key in args
+        key: args[key] for key in ("description", "category", "progress", "status") if key in args
     }
+    if args.get("id") and args.get("title"):  # without an id, the title says which one
+        changes["title"] = args["title"]
     if "target" in args:
         changes["target_at"] = args["target"]
-    goal = _personal_os.update_goal(goal_id, **changes)
-    return (
-        f"OK: {goal['id']} — {goal['title']} ({goal.get('progress', 0)}%)"
-        if goal
-        else f"ERROR: no goal {goal_id}"
-    )
+    try:
+        goal = _personal_os.update_goal(goal_id, **changes)
+    except ValueError as e:
+        return _unclear(e)
+    return f"OK: {_goal_line(goal)}  [{goal_id}]" if goal else f"ERROR: no goal {goal_id}"
 
 
 def t_goal_delete(args: dict, ctx: ToolContext) -> str:
-    goal_id = str(args.get("id", ""))
-    if not goal_id:
-        return "ERROR: goal_delete requires 'id'"
+    goal_id, problem = _which("goal", args)
+    if problem:
+        return problem
     return "OK: deleted" if _personal_os.delete_goal(goal_id) else f"ERROR: no goal {goal_id}"
+
+
+def _event_line(event: dict) -> str:
+    place = f" @ {event['location']}" if event.get("location") else ""
+    status = str(event.get("status") or "confirmed")
+    return f"{event['title']}{place}  ({_personal_os.say_span(event)})" + (
+        f"  [{status}]" if status != "confirmed" else ""
+    )
+
+
+def _saved_event(event: dict) -> str:
+    # A model writes the year it was trained in. Yesterday is a slip as well, more often than not.
+    over = float(event.get("end_at") or 0) < time.time()
+    return f"OK: {_event_line(event)}  [{event['id']}]" + (
+        f"\nThat is in the past, it is now {when.say_now()}. Unless the user meant that, "
+        "correct it with calendar_event_update."
+        if over
+        else ""
+    )
+
+
+def _event_times(args: dict) -> dict:
+    names = {
+        "start": "start_at",
+        "end": "end_at",
+        "duration": "length",
+        "duration_minutes": "length",
+        "all_day": "all_day",
+    }
+    return {name: args[key] for key, name in names.items() if args.get(key) not in (None, "")}
 
 
 def t_calendar_event_add(args: dict, ctx: ToolContext) -> str:
     if not args.get("title") or not args.get("start"):
         return "ERROR: calendar_event_add requires 'title' and 'start'"
-    event = _personal_os.create_event(
-        args["title"],
-        start_at=args["start"],
-        end_at=args.get("end"),
-        description=args.get("description", ""),
-        location=args.get("location", ""),
-        all_day=bool(args.get("all_day", False)),
-        source=args.get("source", "cagentic"),
-        external_id=args.get("external_id", ""),
-    )
-    return f"OK: {event['id']} — {event['title']}"
+    try:
+        event = _personal_os.create_event(
+            args["title"],
+            description=args.get("description", ""),
+            location=args.get("location", ""),
+            **_event_times(args),
+        )
+    except ValueError as e:
+        return _unclear(e)
+    return _saved_event(event)
 
 
 def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
-    start = args.get("start", time.time() - 86400)
-    end = args.get("end", time.time() + 30 * 86400)
-    events = _personal_os.list_events(start_at=start, end_at=end)
+    try:
+        # Whole days: "today" to "today" was no time at all, and never had anything in it.
+        start, end, _ = _personal_os.event_span(
+            args.get("start") or "today",
+            args.get("end") or (None if args.get("start") else "in 30 days"),
+            all_day=True,
+            ahead=False,  # last January can be asked for
+        )
+    except ValueError:  # "this week": showing more than was asked beats an error
+        start, end, _ = _personal_os.event_span("today", "in 30 days", all_day=True)
+    events = _personal_os.list_events(start_at=start + 1, end_at=end - 1)
     if not events:
-        return "(no calendar events)"
-    return "\n".join(
-        f"{e['id']}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(e['start_at']))}  "
-        f"{e['title']}" + (f" @ {e['location']}" if e.get("location") else "")
-        for e in events[:100]
-    )
+        span = {"start_at": start, "end_at": end, "all_day": True}
+        return f"(no calendar events {_personal_os.say_span(span).removesuffix(', all day')})"
+    more = f"\n… {len(events) - 100} more" if len(events) > 100 else ""
+    return "\n".join(f"{e['id']}  {_event_line(e)}" for e in events[:100]) + more
 
 
 def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
-    event_id = str(args.get("id", ""))
-    if not event_id:
-        return "ERROR: calendar_event_update requires 'id'"
-    changes = {
-        key: args[key]
-        for key in ("title", "description", "location", "all_day", "status")
-        if key in args
-    }
-    if "start" in args:
-        changes["start_at"] = args["start"]
-    if "end" in args:
-        changes["end_at"] = args["end"]
-    event = _personal_os.update_event(event_id, **changes)
-    return f"OK: {event['id']} — {event['title']}" if event else f"ERROR: no event {event_id}"
+    event_id, problem = _which("event", args)
+    if problem:
+        return problem
+    changes = {key: args[key] for key in ("description", "location", "status") if key in args}
+    if args.get("id") and args.get("title"):
+        changes["title"] = args["title"]
+    changes |= _event_times(args)
+    try:
+        event = _personal_os.update_event(event_id, **changes)
+    except ValueError as e:
+        return _unclear(e)
+    return _saved_event(event) if event else f"ERROR: no event {event_id}"
 
 
 def t_calendar_event_delete(args: dict, ctx: ToolContext) -> str:
-    event_id = str(args.get("id", ""))
-    if not event_id:
-        return "ERROR: calendar_event_delete requires 'id'"
-    return (
-        "OK: deleted"
-        if _personal_os.delete_event(event_id)
-        else f"ERROR: no calendar event {event_id}"
-    )
+    event_id, problem = _which("event", args)
+    if problem:
+        return problem
+    gone = _personal_os.delete_event(event_id)
+    return "OK: deleted" if gone else f"ERROR: no calendar event {event_id}"
 
 
 def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
-    data = _personal_os.briefing()
-    lines = [
-        f"{data['greeting']} — {data['date_label']}",
-        f"Today: {data['stats']['events_today']} events, "
-        f"{data['stats']['open_deadlines']} open deadlines, "
-        f"{data['stats']['active_goals']} active goals",
-    ]
-    lines.extend(f"- {item['title']}: {item['body']}" for item in data["insights"])
-    if data["agenda"]:
-        lines.append("Upcoming:")
-        lines.extend(
-            f"- {time.strftime('%a %H:%M', time.localtime(item['start_at']))} {item['title']}"
-            for item in data["agenda"][:12]
-        )
+    from . import plans  # it lists the routines, which build on more than tools do
+
+    found = [i for i in _personal_os.briefing()["insights"] if i["id"] != "overdue"]
+    lines = [f"It is {when.say_now()}.", *(f"{i['title']}: {i['body']}" for i in found)]
+    lines.append(plans.overview() or "Nothing is planned and there are no active goals.")
+    if new := _inbox.unread_count():
+        lines.append(f"New in the inbox: {new} (inbox_list shows them)")
     return "\n".join(lines)
 
 
@@ -1884,53 +2071,105 @@ def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
     return "OK: deleted" if deleted else f"ERROR: no email connection {connection_id}"
 
 
-def t_routine_create(args: dict, ctx: ToolContext) -> str:
-    if not args.get("name"):
-        return "ERROR: routine_create requires 'name'"
-    routine = _routines.create_routine(
-        args["name"],
-        kind=args.get("kind", "daily_plan"),
-        schedule_time=args.get("schedule_time", "08:00"),
-        days=args.get("days"),
-        prompt=args.get("prompt", ""),
-        enabled=bool(args.get("enabled", True)),
+def _routine_line(routine: dict) -> str:
+    on = "" if routine.get("enabled", True) else "  [off]"
+    return f"{routine['name']}  ({_routines.say_times(routine)})" + on
+
+
+def _routine_times(args: dict, known: dict | None = None) -> dict:
+    """The days and the time a call names, for a new routine or for the *known* one it changes."""
+    said = str(args.get("when") or "").strip()
+    if not said:
+        return {}
+    days, clock = _routines.times_of(said, known)
+    return {"days": days, "schedule_time": clock}
+
+
+def _saved_routine(routine: dict, ctx: ToolContext) -> str:
+    """What is set now, and what the user has to know about it: how it runs, and what it can't."""
+    from .config import get_value
+
+    cfg = getattr(getattr(ctx, "engine", None), "config", None) or {}
+    said = f"OK: {_routine_line(routine)}  [{routine['id']}]"
+    if not routine.get("enabled", True):
+        return said + "\nIt doesn't run while it is off."
+    if get_value(cfg, "proactive.enabled", True) is False:
+        return (
+            f'{said}\nIt will NOT run: "Watch my schedule and deadlines" is off in Settings > '
+            "Notifications. Tell the user."
+        )
+    said += (
+        f"\nIt runs next {when.say(routine['next_run_at'])}, while the Cagentic app is open or in the "
+        "tray. The result comes as a notification and is kept in a chat of that name."
     )
-    return f"OK: {routine['id']} — {routine['name']} at {routine['schedule_time']}"
+    if routine.get("web"):
+        return said + " It can use the web, and doesn't see the calendar, notes or chats."
+    return (
+        said + " It can't use the web: if the task needs that, call routine_update with web=true."
+    )
+
+
+def t_routine_create(args: dict, ctx: ToolContext) -> str:
+    kind = str(args.get("kind") or "").strip().lower()
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt and kind not in ("daily_plan", "inbox_digest", "weekly_review"):
+        return "ERROR: routine_create requires 'prompt': what to do each time"
+    try:
+        times = _routine_times(args)
+        if not times:
+            return "ERROR: routine_create requires 'when', like 'every weekday at 8:00'"
+        routine = _routines.create_routine(
+            args.get("name") or textwrap.shorten(prompt or kind.replace("_", " "), 48),
+            kind=kind if kind in _routines.KINDS else "custom",
+            prompt=prompt,
+            web=bool(args.get("web")),
+            **times,
+        )
+    except ValueError as e:
+        return _unclear(e)
+    return _saved_routine(routine, ctx)
 
 
 def t_routine_list(args: dict, ctx: ToolContext) -> str:
     items = _routines.list_routines(include_disabled=bool(args.get("include_disabled", True)))
     if not items:
-        return "(no proactive routines)"
-    return "\n".join(
-        f"{item['id']}  [{'on' if item.get('enabled') else 'off'}]  "
-        f"{item['schedule_time']}  {item['name']} ({item['kind']})"
-        for item in items
-    )
+        return "(no routines)"
+    lines = []
+    for item in items:
+        parts = [f"{item['id']}  {_routine_line(item)}"]
+        if item["next_run_at"]:
+            parts.append(f"next {when.say(item['next_run_at'])}")
+        if item.get("last_error"):
+            parts.append(f"last time it didn't run: {item['last_error']}")
+        elif item.get("last_run_at"):
+            parts.append(f"last run {when.say(item['last_run_at'])}")
+        lines.append("; ".join(parts))
+    return "\n".join(lines)
 
 
 def t_routine_update(args: dict, ctx: ToolContext) -> str:
-    routine_id = str(args.get("id", ""))
-    if not routine_id:
-        return "ERROR: routine_update requires 'id'"
-    changes = {
-        key: args[key]
-        for key in ("name", "kind", "schedule_time", "days", "prompt", "enabled")
-        if key in args
-    }
-    routine = _routines.update_routine(routine_id, **changes)
-    return (
-        f"OK: {routine['id']} — {routine['name']}" if routine else f"ERROR: no routine {routine_id}"
-    )
+    routine_id, problem = _which("routine", args)
+    if problem:
+        return problem
+    changes = {key: args[key] for key in ("prompt", "enabled", "web") if args.get(key) is not None}
+    if args.get("id") and args.get("name"):  # without an id, the name says which one
+        changes["name"] = args["name"]
+    try:
+        changes |= _routine_times(args, _routines.get_routine(routine_id))
+        if not changes:
+            return "ERROR: nothing to change: give 'when', 'prompt', 'name', 'web' or 'enabled'"
+        routine = _routines.update_routine(routine_id, **changes)
+    except ValueError as e:
+        return _unclear(e)
+    return _saved_routine(routine, ctx) if routine else f"ERROR: no routine {routine_id}"
 
 
 def t_routine_delete(args: dict, ctx: ToolContext) -> str:
-    routine_id = str(args.get("id", ""))
-    if not routine_id:
-        return "ERROR: routine_delete requires 'id'"
-    return (
-        "OK: deleted" if _routines.delete_routine(routine_id) else f"ERROR: no routine {routine_id}"
-    )
+    routine_id, problem = _which("routine", args)
+    routine = _routines.get_routine(routine_id)
+    if routine is None or not _routines.delete_routine(routine_id):
+        return problem or f"ERROR: no routine {routine_id}"
+    return f"OK: deleted: {routine['name']}"
 
 
 # ============================================================================
@@ -3872,7 +4111,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_add",
-            "description": "Add a persistent reminder. 'when' accepts 'in 10m', 'in 2h', 'tomorrow', 'tonight', or YYYY-MM-DD[ HH:MM].",
+            "description": "Remind the user later. when: what they said, like 'tomorrow 9:00', 'in 20 minutes' or 'every monday 8:00', or YYYY-MM-DD HH:MM",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3888,7 +4127,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_list",
-            "description": "List active reminders (use include_done=true for all).",
+            "description": "List open reminders (include_done=true for all).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3902,7 +4141,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_done",
-            "description": "Mark a reminder done by id.",
+            "description": "Tick off a reminder by id.",
             "parameters": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}},
@@ -3926,13 +4165,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_update",
-            "description": "Update a reminder's text, status, when, or tags by id.",
+            "description": "Change a reminder's text, when (also to snooze it), status or tags by id.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
                     "text": {"type": "string"},
-                    "status": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "done", "cancelled"]},
                     "when": {"type": "string"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                 },
@@ -4009,7 +4248,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_event_add",
-            "description": "Add an event to the local personal calendar. start/end accept ISO date-times or natural reminder dates.",
+            "description": "Add an event to the user's calendar. start/end: like 'friday 15:00' or YYYY-MM-DD HH:MM. Only a day: it lasts all day",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4019,8 +4258,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "description": {"type": "string"},
                     "location": {"type": "string"},
                     "all_day": {"type": "boolean"},
-                    "source": {"type": "string"},
-                    "external_id": {"type": "string"},
                 },
                 "required": ["title", "start"],
             },
@@ -4030,7 +4267,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_event_list",
-            "description": "List calendar events in an optional start/end window.",
+            "description": "List calendar events, by default the next 30 days. start/end: a day, like 'today' or YYYY-MM-DD",
             "parameters": {
                 "type": "object",
                 "properties": {"start": {"type": "string"}, "end": {"type": "string"}},
@@ -4041,7 +4278,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_event_update",
-            "description": "Update a calendar event.",
+            "description": "Change or move a calendar event by id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4052,7 +4289,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "description": {"type": "string"},
                     "location": {"type": "string"},
                     "all_day": {"type": "boolean"},
-                    "status": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["confirmed", "tentative", "cancelled"],
+                    },
                 },
                 "required": ["id"],
             },
@@ -4286,24 +4526,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_create",
-            "description": "Create a scheduled proactive personal-OS routine.",
+            "description": (
+                "Do a task by itself at set times ('every weekday at 8:00', 'every monday at 9'). "
+                "web=true if it needs the internet."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "kind": {
-                        "type": "string",
-                        "enum": ["daily_plan", "inbox_digest", "weekly_review", "custom"],
+                    "prompt": {"type": "string", "description": "What to do each time"},
+                    "when": {"type": "string"},
+                    "web": {
+                        "type": "boolean",
+                        "description": "It can then search the web, and sees no calendar or notes",
                     },
-                    "schedule_time": {"type": "string", "description": "Local 24-hour HH:MM"},
-                    "days": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 0, "maximum": 6},
-                    },
-                    "prompt": {"type": "string"},
-                    "enabled": {"type": "boolean"},
                 },
-                "required": ["name"],
+                "required": ["prompt", "when"],
             },
         },
     },
@@ -4311,7 +4549,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_list",
-            "description": "List configured proactive routines and schedules.",
+            "description": "List the routines, when they run and whether the last run worked.",
             "parameters": {
                 "type": "object",
                 "properties": {"include_disabled": {"type": "boolean"}},
@@ -4322,22 +4560,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_update",
-            "description": "Update a proactive routine's schedule, prompt, type, or enabled state.",
+            "description": "Change a routine: when it runs, what it does, or switch it on or off.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
                     "name": {"type": "string"},
-                    "kind": {
-                        "type": "string",
-                        "enum": ["daily_plan", "inbox_digest", "weekly_review", "custom"],
-                    },
-                    "schedule_time": {"type": "string"},
-                    "days": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 0, "maximum": 6},
-                    },
                     "prompt": {"type": "string"},
+                    "when": {"type": "string"},
+                    "web": {"type": "boolean"},
                     "enabled": {"type": "boolean"},
                 },
                 "required": ["id"],
@@ -4348,7 +4579,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_delete",
-            "description": "Delete a proactive routine.",
+            "description": "Delete a routine.",
             "parameters": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}},
@@ -5230,11 +5461,14 @@ TOOL_GROUPS: dict[str, list[str]] = {
 # it put the uncompactable floor at ~10k tokens, more than the whole context of
 # the model the README told people to install.
 #
-# The big absentees (`life`, `browser`, `notes`, `reminders`, `widgets`) are the
+# The big absentees (`life`, `browser`, `notes`) are the
 # assistant surface, and they are worth roughly three quarters of that cost
 # while being irrelevant to most turns. They are not gone: `tool_search` lets
 # the model find and ask for tools outside its schema set, and `/groups enable
 # life browser` turns them back on wholesale for anyone who came for them.
+#
+# `reminders` is the exception, about 400 tokens of the 5,000: "remind me tomorrow at nine" is
+# among the first things asked of an assistant, and a fresh install answered with a settings page.
 DEFAULT_GROUPS: set[str] = {
     "files",
     "web",
@@ -5249,13 +5483,14 @@ DEFAULT_GROUPS: set[str] = {
     "git",
     "subagent",
     "memory",
+    "reminders",
     # Stays enabled, but costs nothing here: `show_widget` is withheld unless
     # something is actually able to draw the result (see AppState.panels_enabled
     # and QueryEngine._tool_schemas), which in practice means the web UI.
     "widgets",
 }
 
-# The assistant surface, off by default and switched back on wholesale with
+# The assistant surface, switched on wholesale with
 # `/groups enable life browser notes reminders`. Named rather than re-listed so
 # `/groups` and the docs have one thing to point at.
 ASSISTANT_GROUPS: frozenset[str] = frozenset({"life", "browser", "notes", "reminders"})
@@ -5419,6 +5654,28 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "url": ("address", "link", "uri", "href", "page_url", "website"),
     "query": ("q", "search_query", "search_term", "search", "keywords", "question"),
     "part": ("page", "part_number"),
+    "text": ("reminder", "title", "message", "task", "content", "what"),
+    "title": ("name", "event", "event_name", "goal", "summary", "subject", "text"),
+    "id": ("reminder_id", "event_id", "goal_id", "routine_id"),
+    "name": ("title", "routine"),
+    "prompt": ("task", "instructions", "instruction", "description", "text", "content", "what"),
+    "web": ("internet", "web_access", "use_web", "needs_web"),
+}
+# One moment, as models spread it over fields of their own: the day apart from the hour.
+_TIME_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "when": (
+        (
+            *("due_at", "due", "due_date", "remind_at", "reminder_time", "datetime", "date", "day"),
+            *("schedule", "days", "repeat", "frequency", "recurrence"),
+        ),
+        ("time", "at", "due_time", "schedule_time"),
+    ),
+    "start": (
+        ("start_at", "start_date", "datetime", "date", "day", "when", "from", "begin"),
+        ("start_time", "time", "at"),
+    ),
+    "end": (("end_at", "end_date", "until", "to"), ("end_time",)),
+    "target": (("target_at", "target_date", "deadline", "due_date", "due", "by", "date"), ()),
 }
 
 
@@ -5441,9 +5698,43 @@ def tidy_arguments(name: str, args: dict) -> dict:
     return _tidy(args, schema) if args and isinstance(args, dict) else args
 
 
+def _join_times(tidy: dict, takes: dict) -> None:
+    """The day and the hour in one argument: "date" and "time" were both ignored."""
+    for right, names in _TIME_ALIASES.items():
+        if right not in takes:
+            continue
+        sent = {}
+        for name in (right, *names[0], *names[1]):
+            if tidy.get(name) not in (None, "", []) and (name == right or name not in takes):
+                value = tidy.pop(name)
+                said = " ".join(map(str, value)) if isinstance(value, list) else str(value)
+                sent[name] = _each_of(said) if name == "days" else said
+        if sent:
+            first, clock = next(iter(sent)), next((n for n in names[1] if n in sent), "")
+            # "9:00" and "every day" belong together. The hour a second time, or one that doesn't
+            # fit, is no reason to lose the day.
+            tries = (" ".join(sent.values()), f"{sent[first]} {sent.get(clock, '')}".strip())
+            fitting = (said for said in tries if when.parse(said) or when.parse_repeat(said))
+            tidy[right] = next(fitting, sent[first])
+
+
+def _each_of(days: str) -> str:
+    """ "every monday friday" for the days in a list, which are never one Monday.
+
+    As numbers they are clear only for the working days and the whole week: some models count from
+    0 and some from 1, some from Monday and some from Sunday.
+    """
+    if (numbers := "".join(re.findall(r"\d", days))) in ("01234", "12345"):
+        return "every weekday"
+    if numbers in ("0123456", "1234567"):
+        return "every day"
+    return next((said for said in (days, f"every {days}") if when.parse_repeat(said)), days)
+
+
 def _tidy(args: dict, schema: dict) -> dict:
     takes = schema.get("properties") or {}
     tidy = dict(args)
+    _join_times(tidy, takes)
     for right, wrong in _ARGUMENT_ALIASES.items():
         if right in takes and tidy.get(right) is None:
             sent = next((w for w in wrong if w not in takes and tidy.get(w) is not None), None)

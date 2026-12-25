@@ -810,7 +810,8 @@ def _settle_in(agent: Agent) -> None:
         rems, notes_n = [], 0
     import time as _t
 
-    overdue = [r for r in rems if r.due_at and r.due_at < _t.time() and r.status == "pending"]
+    # Not one that comes back every day: nobody ticks off each time it rang.
+    overdue = [r for r in rems if r.due_at and r.due_at < _t.time() and not r.repeat]
 
     if trouble := storage.problem():  # damaged and repaired, or nothing can be saved
         ui.warn(trouble)
@@ -822,14 +823,14 @@ def _settle_in(agent: Agent) -> None:
         bits.append(f"{notes_n} note{'s' if notes_n != 1 else ''} I remember")
     if bits:
         ui.info("I've got " + " and ".join(bits) + ".")
-        # The assistant tool groups are off by default because their schemas cost
-        # roughly three quarters of the context floor. Someone who already has
-        # notes and reminders saved came here for them, so say plainly that the
-        # data is still there but the model cannot reach it yet — otherwise this
-        # line reads as a promise the next turn quietly fails to keep.
-        from .tools import ASSISTANT_GROUPS, active_groups
+        # The tools for them can be switched off, and those for notes are at first. Someone who
+        # has some saved came here for them, so say plainly that the model can't reach them yet:
+        # otherwise this line reads as a promise the next turn quietly fails to keep.
+        from .tools import active_groups
 
-        missing = sorted(ASSISTANT_GROUPS - active_groups(agent.state.tool_groups))
+        saved = {"reminders"} if rems else set()
+        saved |= {"notes"} if notes_n else set()
+        missing = sorted(saved - active_groups(agent.state.tool_groups))
         if missing:
             ui.meta(f"ask me to use them with /groups enable {' '.join(missing)}")
     else:
@@ -1325,32 +1326,27 @@ def repl(
                 reminder_action = arg1.lower()
                 if reminder_action == "add":
                     if not arg2:
-                        ui.warn(
-                            "usage: /remind add <text>  (or include time: 'call mom @ tomorrow')"
-                        )
+                        ui.warn("usage: /remind add <text>  (like: call mom tomorrow at 9)")
                         continue
-                    # Crude '@ when' splitter
-                    text, when = arg2, None
-                    if " @ " in arg2:
-                        text, when = arg2.rsplit(" @ ", 1)
+                    # "@" still works, for a time that isn't at the end of the sentence.
+                    text, _, said = arg2.rpartition(" @ ") if " @ " in arg2 else (arg2, "", "")
                     if not text.strip():
                         ui.warn("reminder text cannot be empty")
                         continue
-                    due = _reminders.parse_when(when) if when else None
-                    if when and due is None:
-                        ui.warn(
-                            f"couldn't understand due time {when!r}; "
-                            "nothing was saved — try 'tomorrow', 'in 2h', or YYYY-MM-DD"
-                        )
+                    try:
+                        added_reminder = _reminders.add_said(text.strip(), said.strip())
+                    except ValueError as e:
+                        ui.warn(f"{e}. Nothing was saved.")
                         continue
-                    added_reminder = _reminders.add(text.strip(), due_at=due)
                     ui.info(f"added: {added_reminder.short().strip()}")
+                    if not added_reminder.due_at:
+                        ui.meta("no time given, so it will not ring")
                     continue
                 if reminder_action == "done":
                     if not arg2:
                         ui.warn("usage: /remind done <id>")
                         continue
-                    updated_reminder = _reminders.update(arg2, status="done")
+                    updated_reminder = _reminders.done(arg2)
                     if updated_reminder:
                         ui.info(f"marked done: {updated_reminder.short().strip()}")
                     else:
