@@ -734,23 +734,26 @@ class OllamaClient:
             raise ModelLoadError(_explain_http_error(500, body))
         raise OllamaError(f"Ollama couldn't load this model ({_reason(body)}).")
 
-    def loaded_models(self, strict: bool = False) -> list[dict]:
+    def loaded_models(self, strict: bool = False, timeout: float = 5) -> list[dict]:
         """List currently-resident models (calls Ollama's /api/ps).
 
         Each entry has at least: name, size (total bytes), size_vram (bytes
         actually in GPU memory). When size_vram < size, the difference is
         being held in CPU/system RAM and the model is partially offloaded.
         Best-effort: returns [] if the endpoint is unreachable, unless *strict*,
-        for a caller that has to tell "nothing loaded" from "Ollama isn't running".
+        for a caller that has to tell "nothing loaded" from "Ollama isn't running"
+        (OllamaUnreachableError) and from "it is there but doesn't answer".
         """
         try:
-            r = requests.get(f"{self.host}/api/ps", timeout=5)
+            r = requests.get(f"{self.host}/api/ps", timeout=timeout)
             r.raise_for_status()
             return r.json().get("models", []) or []
-        except (requests.RequestException, ValueError) as e:
-            if strict:
-                raise OllamaError(_explain_connection_error(self.host, e)) from e
-            return []
+        except (requests.RequestException, ValueError, AttributeError) as e:
+            if not strict:
+                return []
+            gone = isinstance(e, requests.ConnectionError) and not isinstance(e, requests.Timeout)
+            error = OllamaUnreachableError if gone else OllamaError
+            raise error(_explain_connection_error(self.host, e)) from e
 
     def model_limits(self, model: str) -> dict:
         """What the model itself allows: `{context, layers, parameters}` from /api/show.
@@ -805,19 +808,20 @@ class OllamaClient:
                 }
         return None
 
-    def unload(self, model: str) -> bool:
+    def unload(self, model: str, timeout: float = 5) -> bool:
         """Tell Ollama to evict `model` from VRAM immediately.
 
         Ollama unloads a model when a request specifies keep_alive=0. We POST
         a no-op generate request with that flag. Best-effort: returns True on
         success, False otherwise. Used on shutdown so closing the
-        window doesn't leave a 14B model resident in your GPU.
+        window doesn't leave a 14B model resident in your GPU, hence the short
+        *timeout*.
         """
         try:
             r = requests.post(
                 f"{self.host}/api/generate",
                 json={"model": model, "keep_alive": 0},
-                timeout=5,
+                timeout=timeout,
             )
             return r.status_code == 200
         except requests.RequestException:

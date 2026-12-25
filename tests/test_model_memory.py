@@ -16,10 +16,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import requests
 
+from cagentic import model_memory
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hang_up import Call
-from cagentic.model_memory import ModelMemory
+from cagentic.model_memory import Latest, ModelMemory
 from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 
@@ -30,6 +31,8 @@ class FakeOllama:
         self.gate.set()
         self.load_error: Exception | None = None
         self.up = True
+        self.awake = threading.Event()  # cleared: the program is there, but answers nothing
+        self.awake.set()
         self.asked: list[str] = []
         self.unloads: list[str] = []
 
@@ -42,14 +45,16 @@ class FakeOllama:
             raise self.load_error
         self.inside[model] = {"name": model, "size": 100, "size_vram": 75}
 
-    def unload(self, model: str) -> bool:
+    def unload(self, model: str, timeout: float = 5) -> bool:
         self.unloads.append(model)
+        assert self.awake.wait(5)
         self.inside.pop(model, None)
         return self.up
 
-    def loaded_models(self, strict: bool = False) -> list[dict]:
+    def loaded_models(self, strict: bool = False, timeout: float = 5) -> list[dict]:
+        assert self.awake.wait(5)
         if not self.up:
-            raise OllamaError("down")
+            raise OllamaUnreachableError("nothing is listening")
         return list(self.inside.values())
 
 
@@ -80,7 +85,7 @@ def test_a_load_is_reported_while_it_runs_and_when_it_is_in() -> None:
     row = memory.status()["models"][0]
     assert (row["size"], row["vram"], row["cpu_percent"]) == (100, 75, 25)
     memory.unload("qwen3:8b")
-    assert _states(memory) == {}
+    _until(lambda: _states(memory) == {})
 
 
 def test_cancel_ends_a_load_at_once() -> None:
@@ -164,6 +169,73 @@ def test_a_failed_load_says_why_and_can_be_retried() -> None:
     _until(lambda: _states(memory) == {"m": "loaded"})
 
 
+def test_a_slow_ollama_neither_holds_up_the_page_nor_empties_it(monkeypatch) -> None:
+    # Every look used to take 5 seconds then, and said that nothing was in memory.
+    monkeypatch.setattr(model_memory, "PATIENCE", 0.05)
+    fake = FakeOllama()
+    fake.inside["big"] = {"name": "big", "size": 36}
+    memory = ModelMemory(lambda: fake)
+    assert memory.status()["ollama"] == "running"
+    fake.awake.clear()
+    began = time.monotonic()
+    status = memory.status()
+    assert status["ollama"] == "slow" and status["available"]
+    assert [m["name"] for m in status["models"]] == ["big"]
+    memory.unload("big")
+    memory.load("other")
+    assert _states(memory) == {"big": "unloading", "other": "loading"}
+    assert time.monotonic() - began < 2, "a click or a look waited for Ollama"
+    fake.awake.set()
+    _until(lambda: _states(memory) == {"other": "loaded"})
+    assert memory.status()["ollama"] == "running"
+
+
+def test_ollama_gone_is_not_ollama_slow() -> None:
+    fake = FakeOllama()
+    fake.inside["big"] = {"name": "big", "size": 36}
+    memory = ModelMemory(lambda: fake)
+    assert memory.status()["available"]
+    fake.up = False
+    status = memory.status()
+    assert (status["ollama"], status["available"], status["models"]) == ("stopped", False, [])
+
+
+def test_a_loaded_model_is_never_missing_for_a_moment() -> None:
+    # The list asked for just before a load ended doesn't have it yet. A page that got that one
+    # saw "loading", nothing, "loaded", and never said that the model was ready.
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake)
+    seen: set[str] = set()
+    for n in range(20):
+        memory.load(f"m{n}")
+        while (state := _states(memory).get(f"m{n}")) != "loaded":
+            seen.add(str(state))
+    assert seen <= {"loading"}
+
+
+def test_one_question_at_a_time_however_many_ask() -> None:
+    gate, asked = threading.Event(), []
+
+    def ask() -> int:
+        asked.append(1)
+        gate.wait(5)
+        return len(asked)
+
+    latest = Latest(ask)
+    lookers = [threading.Thread(target=latest.look, args=(5,)) for _ in range(5)]
+    for looker in lookers:
+        looker.start()
+    _until(lambda: bool(asked))
+    before = latest.mark()
+    assert latest.look(0.05).late
+    gate.set()
+    for looker in lookers:
+        looker.join()
+    assert len(asked) <= 2
+    # What was asked before something happened doesn't know about it.
+    assert latest.look(5, after=before).number > before
+
+
 def test_latest_is_the_same_model() -> None:
     fake = FakeOllama()
     fake.gate.clear()
@@ -180,6 +252,7 @@ def test_unload_all_and_ollama_being_down() -> None:
     fake.inside = {n: {"name": n, "size": 1} for n in ("a", "b")}
     memory.unload_all()
     assert sorted(fake.unloads) == ["a", "b"]
+    _until(lambda: _states(memory) == {})
     fake.up = False
     assert memory.status()["available"] is False
     with pytest.raises(OllamaError):
@@ -247,6 +320,7 @@ def test_the_routes_need_the_token_and_refuse_cloud_models(tmp_path, monkeypatch
         assert r.status_code == 200
         _until(lambda: _states(gw.model_memory) == {"m": "loaded"})
         r = requests.post(f"{base}/unload", json={"all": True}, headers=headers, timeout=5)
-        assert r.json()["models"] == []
+        assert r.status_code == 200
+        _until(lambda: _states(gw.model_memory) == {})
     finally:
         gw.stop()
