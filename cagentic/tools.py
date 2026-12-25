@@ -3502,7 +3502,14 @@ _WIDGET_SHAPES = (
     "progress: {items:[{label,pct}]} · "
     "metric: {value,unit,trend:up|down|flat,sub} · "
     "alert: {level:info|warn|error,title,text} · "
-    "image: {url,caption}"
+    "image: {url,caption} · "
+    "web: {results:[{title,url,snippet}]} · "
+    "weather: {location,current:{temp,condition,humidity,wind},"
+    "forecast:[{day,high,low,condition}]} · "
+    "stocks/crypto: {symbol,name,price,change,change_pct,chart:{values:[num]}} · "
+    "sports: {league,games:[{home,away,home_score,away_score,status}]} · "
+    "calendar: {date,events:[{title,start:HH:MM,end:HH:MM,location}]} · "
+    "map: {label,lat,lon}"
 )
 
 
@@ -4722,7 +4729,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_bash",
-            "description": "Run a shell command in the workspace. Requires user approval. Runs in a sandbox: it can read the system but can only write inside the workspace, and has NO network access unless you pass network=true. Commands share one persistent shell, so `cd` and exported variables persist between calls. Nobody can type into it: pass -y and the like.",
+            "description": "Run a shell command in the workspace. It has no network unless you pass network=true, and writes only inside the workspace. The user approves each call. Nobody can type into it: pass -y and the like. Commands share one persistent shell, so `cd` and exported variables persist between calls.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4745,7 +4752,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "bash_async",
-            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id; task_status shows what it printed so far, task_wait waits for it. It ends when Cagentic closes. Sandboxed exactly like run_bash — workspace-only writes, no network unless network=true.",
+            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4886,10 +4893,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "show_widget",
             "description": (
-                "Draw structured data as a rich visual panel in the user's Cagentic tab "
-                "— bar/line/pie charts, tables, stat blocks, progress bars and more. "
-                "Prefer this over an ASCII table whenever the user should compare or "
-                "scan numbers. Data shapes — " + _WIDGET_SHAPES
+                # One sentence, so that the shapes are in the short form as well.
+                "Show the user a chart, a table or figures, instead of drawing them in text; "
+                "`data` by type — " + _WIDGET_SHAPES
             ),
             "parameters": {
                 "type": "object",
@@ -5219,18 +5225,37 @@ DEFAULT_GROUPS: set[str] = {
 ASSISTANT_GROUPS: frozenset[str] = frozenset({"life", "browser", "notes", "reminders"})
 
 
+# About how long the short form of a description may be, and of what is said about one argument.
+_SHORT = 220
+_SHORT_ARGUMENT = 90
+_SENTENCE_END_RX = re.compile(r"(?<=[.!?)])(?<!e\.g\.)(?<!i\.e\.)\s+(?=[A-Z`])")
+
+
+def _in_short(description: str) -> str:
+    """The first sentences of a tool's description: always the first one, and more while there is
+    room. So the first has to say what matters most.
+
+    It was cut at 140 characters, wherever that fell. run_bash lost that it has no network unless
+    asked, show_widget every shape of its data, and small models then called them wrong.
+    """
+    sentences = _SENTENCE_END_RX.split(" ".join(description.split()))
+    short = sentences[0]
+    for sentence in sentences[1:]:
+        if len(short) + 1 + len(sentence) > _SHORT:
+            break
+        short += " " + sentence
+    return short
+
+
 def _compact_schema(schema: dict) -> dict:
+    """The same tool in fewer tokens: a small model's window has to hold fifty of them."""
     fn = schema.get("function", {}) or {}
-    desc = (fn.get("description") or "").strip()
-    short_desc = desc.splitlines()[0].strip() if desc else ""
-    if len(short_desc) > 140:
-        short_desc = short_desc[:137] + "…"
-    new_fn = {**fn, "description": short_desc}
+    new_fn = {**fn, "description": _in_short(fn.get("description") or "")}
     params = new_fn.get("parameters") or {}
     if isinstance(params, dict) and isinstance(params.get("properties"), dict):
         new_props = {}
         for pname, pspec in params["properties"].items():
-            if isinstance(pspec, dict):
+            if isinstance(pspec, dict) and len(str(pspec.get("description"))) > _SHORT_ARGUMENT:
                 new_props[pname] = {k: v for k, v in pspec.items() if k != "description"}
             else:
                 new_props[pname] = pspec
