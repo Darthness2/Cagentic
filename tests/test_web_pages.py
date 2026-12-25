@@ -45,7 +45,7 @@ def _page(body: str, title: str = "The lion of Lindau - Lake News", head: str = 
 @pytest.fixture
 def site(monkeypatch):
     """A web of one server. `site.pages[address without the scheme]` is a page: text, bytes, or a
-    function that is given the request."""
+    function that is given the request. Without a network, `site.online` is False."""
     pages: dict[str, object] = {}
     asked: list[str] = []
 
@@ -81,11 +81,12 @@ def site(monkeypatch):
     server.handle_error = lambda *args: None  # type: ignore[method-assign]
     threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
     real = socket.getaddrinfo
+    web_of_one = SimpleNamespace(pages=pages, asked=asked, online=True)
 
     def lookup(host, port, *args, **kwargs):
-        if not str(host).endswith(".test"):
+        if not str(host).endswith((".test", ".com")):
             return real(host, port, *args, **kwargs)
-        if host == "nowhere.test":
+        if host == "nowhere.test" or not web_of_one.online:
             raise socket.gaierror(-2, "Name or service not known")
         public = "192.168.1.10" if host == "inside.test" else "93.184.216.34"
         to = (public, 0) if port is None else ("127.0.0.1", server.server_port)
@@ -95,7 +96,7 @@ def site(monkeypatch):
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.setenv(name, "*")
     web._LATELY.clear()
-    yield SimpleNamespace(pages=pages, asked=asked)
+    yield web_of_one
     server.shutdown()
     server.server_close()
 
@@ -293,10 +294,10 @@ def test_a_page_made_by_javascript_says_so(site, ctx):
         head='<meta name="description" content="Bread from all over the world.">',
     )
     out = t_web_fetch({"url": "http://app.test/"}, ctx)
-    assert out.startswith("ERROR: Recipes only shows its text once JavaScript has run")
+    assert out.startswith("ERROR: Recipes only shows its text in a browser")
     assert "Bread from all over the world." in out and "web_search" in out
     ctx.state = SimpleNamespace(
-        browser=SimpleNamespace(is_connected=lambda: True), tool_groups={"web", "browser"}
+        browser=SimpleNamespace(at_hand=lambda: True), tool_groups={"web", "browser"}
     )
     assert "browser_open" in t_web_fetch({"url": "http://app.test/"}, ctx)
 
@@ -370,7 +371,7 @@ def test_an_address_is_understood_the_way_people_write_it(site, ctx, typed):
         ("C:\\Users\\me\\page.html", "read_file"),
         ("mailto:someone@news.test", "web pages only"),
         ("the lion of Lindau", "web_search"),
-        ("http://nowhere.test/", "could not find nowhere.test"),
+        ("http://nowhere.test/", "there is no site called nowhere.test.\nweb_search"),
         ("http://inside.test/", "run_bash"),
         ("localhost:3000", "run_bash"),
         ("http://127.0.0.1/", "run_bash"),
@@ -381,6 +382,50 @@ def test_what_is_not_on_the_web_is_refused_with_a_way_on(site, ctx, url, says):
     out = t_web_fetch({"url": url}, ctx)
     assert out.startswith("ERROR: ") and says in out
     assert not site.asked
+
+
+def test_without_internet_the_person_is_asked_about_it(site, ctx):
+    """ "refusing to fetch internal/blocked address (could not resolve host…)" was the answer, and
+    later one that left it open whether there is no such site or no internet."""
+    site.online = False
+    said = "can't reach news.test. Is this computer online?"
+    for typed in ("http://news.test/lion", "news.test"):  # the second is tried with http as well
+        first, rest = t_web_fetch({"url": typed}, ctx).split("\n", 1)
+        assert first == f"ERROR: {said}"
+        assert "tell the person" in rest
+
+
+def test_stop_does_not_wait_until_the_system_has_looked_a_name_up(monkeypatch):
+    """Without internet Windows takes ten seconds and more over a name, and nothing interrupts it:
+    a page went on for 11 seconds after Stop, and a search, which asks two engines, for 23."""
+    asked, over = [], threading.Event()
+
+    def lookup(host, *args, **kwargs):
+        asked.append(host)
+        over.wait(30)
+        raise socket.gaierror(-3, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(web, "_ddg_rests_until", 0.0)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "*")
+    try:
+        for work, name in (
+            (lambda: web.fetch("https://news.test/"), "news.test"),
+            (lambda: web.search("the lion of Lindau"), "html.duckduckgo.com"),
+        ):
+            asked.clear()
+            call = hang_up.Call()
+            threading.Timer(0.3, call.hang_up).start()
+            began = time.monotonic()
+            with hang_up.on(call):
+                out = work()
+            assert time.monotonic() - began < 2
+            # Not that the computer is offline, which the next message would then go by.
+            assert "stopped" in out and "online" not in out and "offline" not in out
+            assert asked == [name]  # and nothing else is begun
+    finally:
+        over.set()
 
 
 def test_a_page_cannot_lead_to_this_computer(site, ctx):
