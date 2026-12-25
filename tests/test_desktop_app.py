@@ -699,6 +699,23 @@ def test_a_second_launch_brings_the_first_window_forward():
     third.release()
 
 
+def test_the_window_a_second_launch_brings_up_gets_the_keyboard(monkeypatch):
+    # Windows gives that right to the launch, which has to pass it on before it asks: the window
+    # came up, and what was typed went on into the program used before.
+    order: list[str] = []
+    monkeypatch.setattr(desktop.desktop_windows, "hand_over_focus", lambda: order.append("focus"))
+    first = desktop.SingleInstance(on_show=lambda: None)
+    assert first.stays(quietly=True) and not order
+    try:
+        second = desktop.SingleInstance(on_show=lambda: None)
+        ask = second._ask
+        monkeypatch.setattr(second, "_ask", lambda verb: order.append(verb) or ask(verb))
+        assert not second.stays()
+    finally:
+        first.release()
+    assert order == ["focus", "show"]
+
+
 def test_of_two_launches_in_the_same_moment_one_stays():
     """Both found nobody and stayed: two windows, two tray icons, two gateways."""
     launches = [desktop.SingleInstance(on_show=lambda: None) for _ in range(8)]
@@ -816,6 +833,148 @@ def test_the_window_opens_where_it_was_unless_it_was_minimised(tmp_path):
     app._remember_geometry()
     where = {"width": 1500, "height": 900, "x": 200, "y": 120}
     assert desktop.window_box(desktop.load_prefs()) == where
+
+
+SCREEN = (0, 0, 1920, 1040)  # what the taskbar leaves of a full-HD monitor
+LEFT_ONE = (-1600, 60, 0, 900)
+
+
+@pytest.mark.parametrize(
+    ("area", "saved", "opens"),
+    [
+        # As it was, also when Windows put it beside another window (its frame is over the edge).
+        (SCREEN, (1200, 800, 300, 100), (1200, 800, 300, 100)),
+        (SCREEN, (974, 1047, -7, 0), (974, 1040, -7, 0)),
+        # On a monitor to the left of the main one. It was forgotten at every start.
+        (LEFT_ONE, (1000, 700, -1500, 100), (1000, 700, -1500, 100)),
+        # The monitor it was on is gone: Windows then names the main one.
+        (SCREEN, (1200, 800, 2100, 100), (1200, 800, None, None)),
+        (SCREEN, (1200, 800, -1500, 100), (1200, 800, None, None)),
+        (SCREEN, (1200, 800, 300, -900), (1200, 800, None, None)),
+        # Half of it was on the one that is gone.
+        (SCREEN, (1200, 800, 1500, 700), (1200, 800, 730, 250)),
+        # A laptop at 150 %: the first window was taller than the screen, and the message box was
+        # below its edge.
+        ((0, 0, 1280, 672), None, (1280, 672, None, None)),
+        ((0, 0, 1280, 672), (1800, 1000, 40, 30), (1280, 672, 10, 10)),
+        # A screen too small for the page still gets the whole page.
+        ((0, 0, 700, 400), None, (760, 520, None, None)),
+    ],
+)
+def test_the_window_opens_in_full_view_on_a_screen_that_is_there(monkeypatch, area, saved, opens):
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    monkeypatch.setattr(desktop.desktop_windows, "work_area", lambda x, y, width: area)
+    names = ("width", "height", "x", "y")
+    assert desktop.window_box(dict(zip(names, saved or ()))) == dict(zip(names, opens))
+
+
+class NativeWindow(FakeWindow):
+    """A window as Qt has it; on Windows the app asks Windows for the same."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.native = self
+        self.state = "normal"
+        self.asked: list[str] = []
+        self.on_top = False
+
+    def isMinimized(self) -> bool:
+        return self.state == "minimized"
+
+    def isMaximized(self) -> bool:
+        return self.state == "maximized"
+
+    def show(self) -> None:
+        self.asked.append("show")
+
+    def restore(self) -> None:
+        self.asked.append("restore")
+        self.state = "normal"
+
+    def destroy(self) -> None:
+        self.state = "gone"
+        del self.native
+
+
+def on_windows(monkeypatch, window: NativeWindow) -> None:
+    """The same window with Windows' own words for its state."""
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    monkeypatch.setattr(desktop.desktop_windows, "shape", lambda hwnd: window.state if hwnd else "")
+    monkeypatch.setattr(
+        desktop.DesktopApp, "_hwnd", lambda self: 7 if hasattr(window, "native") else 0
+    )
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_a_window_that_filled_the_screen_does_so_again(tmp_path, monkeypatch, windows):
+    """It came back as a normal window as large as the screen, and "restore" did nothing."""
+    desktop.save_prefs({"theme": "dark"})  # or Windows' registry is asked for one
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = window = NativeWindow()
+    if windows:
+        on_windows(monkeypatch, window)
+    app.on_resized(1100, 700)
+    app.on_moved(200, 120)
+    window.state = "maximized"
+    app.on_resized(1936, 1056)
+    app.on_moved(-8, -8)
+    app._quit_now()
+    prefs = desktop.load_prefs()
+    assert prefs["maximized"] is True
+    assert [prefs[name] for name in ("width", "height", "x", "y")] == [1100, 700, 200, 120]
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = window = NativeWindow()
+    if windows:
+        on_windows(monkeypatch, window)
+    app.on_closing()  # there is no tray: the window goes
+    assert desktop.load_prefs()["maximized"] is False
+
+
+def test_opening_from_the_tray_leaves_the_size_alone(tmp_path, monkeypatch):
+    """Each click on the tray icon, and each second launch, gave a window that filled the screen
+    its small size back."""
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = window = NativeWindow()
+    on_windows(monkeypatch, window)
+    back = []
+    monkeypatch.setattr(desktop.desktop_windows, "unminimise", back.append)
+    for state in ("normal", "maximized"):
+        window.state = state
+        app.bring_forward()
+        assert window.state == state and not back
+    window.state = "minimized"
+    app.bring_forward()
+    assert back == [7] and "restore" not in window.asked
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows itself")
+def test_windows_says_how_a_window_is_and_gives_it_back():
+    import ctypes
+
+    from cagentic import desktop_windows
+
+    user32 = ctypes.WinDLL("user32")
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    hwnd = user32.CreateWindowExW(
+        0, "Static", "Cagentic test", 0x00CF0000, 50, 50, 500, 400, None, None, None, None
+    )
+    handle = ctypes.c_void_p(hwnd)
+    assert hwnd
+    try:
+        assert desktop_windows.shape(hwnd) == "normal"
+        user32.ShowWindow(handle, 3)  # SW_SHOWMAXIMIZED
+        user32.ShowWindow(handle, 0)  # hidden, as in the tray
+        assert desktop_windows.shape(hwnd) == "maximized"
+        user32.ShowWindow(handle, 6)  # SW_MINIMIZE
+        assert desktop_windows.shape(hwnd) == "minimized"
+        desktop_windows.unminimise(hwnd)
+        assert desktop_windows.shape(hwnd) == "maximized"
+    finally:
+        user32.DestroyWindow(handle)
+    main = desktop_windows.work_area(None, None, 1280)
+    assert main and main[2] > main[0] and main[3] > main[1]
+    assert desktop_windows.work_area(-15_000, 100, 1280) == main, "there is no screen that far out"
 
 
 # ---------------------------------------------------------------- the cli hook -------------

@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode, urlparse
 
-from . import __version__, config, desktop_background, processes, updater
+from . import __version__, config, desktop_background, desktop_windows, processes, updater
 
 _log = logging.getLogger("cagentic.desktop")
 
@@ -329,24 +329,52 @@ def save_prefs(prefs: dict) -> None:
 MIN_SIZE = (760, 520)
 
 
+# How far a window's frame may reach over the edge of the screen. A window that Windows itself put
+# beside another one does so by the invisible part of its frame, and it would open a bit further
+# in every time.
+FRAME = 10
+
+
 def window_box(prefs: dict) -> dict[str, int | None]:
     """Where the window opens: where it was last, as far as the file still makes sense.
 
-    A saved position is only reused when it names somewhere on a screen; a monitor that was
-    unplugged would otherwise open the window out of reach. And nothing that got into the file may
-    keep the app from opening.
+    On Windows it is asked which screens there are. Without that, the window was out of reach once
+    the monitor it had been on was unplugged, a place on a monitor to the left of the main one was
+    forgotten at every start, and on a laptop at 150 % the first window was taller than the
+    screen, with the message box below its edge. Elsewhere the system sees to it. And nothing that
+    got into the file may keep the app from opening.
     """
 
     def number(name: str, above: int, below: int) -> int | None:
         value: Any = prefs.get(name)
         return int(value) if type(value) in (int, float) and above < value < below else None
 
-    x, y = number("x", -50, 10_000), number("y", -50, 10_000)
+    # A monitor to the left of the main one, or above it, has negative places.
+    lowest = -20_000 if sys.platform == "win32" else -50
+    x, y = number("x", lowest, 20_000), number("y", lowest, 20_000)
+    if x is None or y is None:
+        x = y = None
+    width = max(number("width", 0, 20_000) or 1280, MIN_SIZE[0])
+    height = max(number("height", 0, 20_000) or 840, MIN_SIZE[1])
+    if area := desktop_windows.work_area(x, y, width):
+        return _in_full_view(area, width, height, x, y)
+    return {"width": width, "height": height, "x": x, "y": y}
+
+
+def _in_full_view(
+    area: tuple[int, int, int, int], width: int, height: int, x: int | None, y: int | None
+) -> dict[str, int | None]:
+    """A window as it fits *area*, the screen it was on or, when that is gone, the main one."""
+    left, top, right, bottom = area
+    width = max(min(width, right - left), MIN_SIZE[0])
+    height = max(min(height, bottom - top), MIN_SIZE[1])
+    if x is None or y is None or not (left - width < x < right and top - FRAME <= y < bottom):
+        return {"width": width, "height": height, "x": None, "y": None}  # in the middle
     return {
-        "width": max(number("width", 0, 20_000) or 1280, MIN_SIZE[0]),
-        "height": max(number("height", 0, 20_000) or 840, MIN_SIZE[1]),
-        "x": None if y is None else x,
-        "y": None if x is None else y,
+        "width": width,
+        "height": height,
+        "x": max(min(x, right + FRAME - width), left - FRAME),
+        "y": max(min(y, bottom + FRAME - height), top),
     }
 
 
@@ -478,6 +506,8 @@ class SingleInstance:
         *quietly* is for a launch at sign-in, which nobody asked to see a window of.
         """
         deadline = time.monotonic() + 5
+        if not quietly:
+            desktop_windows.hand_over_focus()
         while True:
             answer = self._ask("ping" if quietly else "show")
             if answer in ("ok", "updating"):  # an update opens the new version by itself
@@ -941,14 +971,28 @@ class DesktopApp:
         if self._agrees("Restart Cagentic?", "Restart anyway"):
             self.updates.do_not_wait()
 
+    # -- its place on the screen -------------------------------------------
+
+    def _shape(self) -> str:
+        """Whether the window is "normal", "maximized" or "minimized"; "" where nobody can say."""
+        if sys.platform == "win32":
+            return desktop_windows.shape(self._hwnd())
+        native: Any = getattr(self.window, "native", None)
+        if sys.platform == "darwin" or not hasattr(native, "isMinimized"):
+            return ""  # only Qt's window has these two
+        if native.isMinimized():
+            return "minimized"
+        return "maximized" if native.isMaximized() else "normal"
+
     # Windows reports a minimised window as well: 160 by 28 pixels, 32000 to the left of the screen.
-    # Quit from the tray in that state, and the next start had forgotten the window's size.
+    # Quit from the tray in that state, and the next start had forgotten the window's size. A
+    # maximised one is reported as large as the screen, and came back as a normal window that big.
     def on_resized(self, width: int, height: int) -> None:
-        if width >= MIN_SIZE[0] and height >= MIN_SIZE[1]:
+        if width >= MIN_SIZE[0] and height >= MIN_SIZE[1] and self._shape() in ("normal", ""):
             self._geometry.update(width=int(width), height=int(height))
 
     def on_moved(self, x: int, y: int) -> None:
-        if x > -10_000 and y > -10_000:
+        if x > -10_000 and y > -10_000 and self._shape() in ("normal", ""):
             self._geometry.update(x=int(x), y=int(y))
 
     def on_closing(self) -> bool:
@@ -957,6 +1001,7 @@ class DesktopApp:
         Returning False cancels the close. The hide itself runs on another thread because
         this handler runs inside WinForms' own closing event.
         """
+        self._remember_geometry()
         if self._quitting or windows_is_ending():
             return True
         if self.tray is None or not self.tray.running:
@@ -965,7 +1010,6 @@ class DesktopApp:
             # Asked on another thread too, for as long as the person takes to answer.
             threading.Thread(target=self.quit, name="cagentic-quit", daemon=True).start()
             return False
-        self._remember_geometry()
         threading.Thread(
             target=self._hide, args=(self._asking.locked(),), name="cagentic-hide", daemon=True
         ).start()
@@ -1063,6 +1107,7 @@ class DesktopApp:
 
     def _quit_now(self) -> None:
         self._quitting = True
+        self._remember_geometry()
         # Before the window goes, which can take a while when it is only just opening.
         self._end()
         self.updates.stop()
@@ -1084,12 +1129,14 @@ class DesktopApp:
             self._runtime.join(5)  # a logout waits for this
 
     def _remember_geometry(self) -> None:
-        if self._geometry:
-            self.prefs.update(self._geometry)
+        """While there still is a window: once it is gone, nobody knows whether it filled the
+        screen."""
+        self.prefs.update(self._geometry)
+        if (shape := self._shape()) in ("normal", "maximized"):
+            self.prefs["maximized"] = shape == "maximized"
         save_prefs(self.prefs)
 
     def on_closed(self) -> None:
-        self._remember_geometry()
         if self.tray is not None:
             self.tray.stop()
         self._end()
@@ -1117,7 +1164,12 @@ class DesktopApp:
             desktop_macos.set_dock_visible(True)
         try:
             window.show()
-            window.restore()
+            # Only from the taskbar: "restore" also gives a window that fills the screen its small
+            # size back, and that is what each click on the tray icon did.
+            if (shape := self._shape()) == "minimized" and sys.platform == "win32":
+                desktop_windows.unminimise(self._hwnd())
+            elif shape in ("minimized", ""):
+                window.restore()
             # Toggling on-top is the portable way to take focus from the window that has it.
             window.on_top = True
             window.on_top = False
@@ -1486,6 +1538,7 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     log_path = setup_logging()
     processes.hide_consoles()
+    desktop_windows.be_dpi_aware()
     if "--self-test" in args:
         return self_test()
     debug = "--debug" in args
@@ -1529,6 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
         js_api=DesktopApi(app),
         **window_box(app.prefs),
         min_size=MIN_SIZE,
+        maximized=app.prefs.get("maximized") is True,
         background_color=BACKGROUND[app.theme],
         text_select=True,
         # A sign-in launch starts the gateway with no window; the tray or a second launch
