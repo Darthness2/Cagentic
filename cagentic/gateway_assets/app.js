@@ -6407,23 +6407,32 @@ function mbRenderRecommended(){
   // said "up to about 9 GB run well here" right above a mixture of experts of 36 GB that does.
   const lead=(hw.summary||'').replace(/'/g,'’')+'.'+(hw.known?'':' These run on almost any computer.');
   const role={best:hw.known?'Best for this computer':'A safe start',alt:'From another maker',fast:'Faster',code:'For writing code',vision:'For images',big:'Bigger and more capable'}, had=new Set();
-  const cards=picks.map((p,i)=>{
+  // The best one may be here already. It is no suggestion then, and without a word about it the
+  // second best headed the page.
+  const best=mbInstalledSet().has(mbKey(r.best_installed))?r.best_installed:'', mine=best&&mbInstalledRow(best);
+  const cards=(best?'<div class="mb-pick lead" data-row="'+esc(best)+'"><div class="mb-pick-head"><span class="mb-eyebrow">'+role.best+'</span></div>'+
+      '<h4 title="'+esc(best)+'">'+esc(modelTitle(best))+'</h4><p>You already have the model that suits this computer best.</p>'+
+      '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):''])+'</span>'+mbUseButton(best,'Use',true)+'</div></div>':'')+picks.map((p,i)=>{
     // Two cards under one heading left it open what tells them apart.
     const says=!had.has(p.role)?role[p.role]||'':p.role==='big'?'Another big one':'Another choice'; had.add(p.role);
-    return '<div class="mb-pick'+(i?'':' lead')+'" data-row="'+esc(p.model)+'">'+
+    return '<div class="mb-pick'+(i||best?'':' lead')+'" data-row="'+esc(p.model)+'">'+
       '<div class="mb-pick-head"><span class="mb-eyebrow">'+esc(says)+'</span>'+mbFit(p.fit,p.fit_note)+'</div>'+
       '<h4 title="'+esc(p.model)+'">'+esc(modelTitle(p.model))+'</h4>'+
       '<p>'+esc([p.why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
       '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([p.size?'About '+fmtSize(p.size):'',...mbCaps((p.caps||[]).filter(c=>c==='vision'))])+'</span>'+
-      mbActionButton(p.model,{primary:!i,fit:p.fit})+'</div></div>';
+      mbActionButton(p.model,{primary:!i&&!best,fit:p.fit})+'</div></div>';
   }).join('');
   mbDraw(box,'<div class="mb-rec-page"><div class="mb-hw"><h3>'+(hw.known?'Recommended for this computer':'Models to start with')+'</h3><p>'+esc(lead)+'</p>'+
     (facts.length?'<p class="mb-line">'+mbLine(facts)+'</p>':'')+'</div>'+
-    (cards?'<div class="mb-picks">'+cards+'</div>':mbEmpty('No suggestions right now','Look in the Ollama library or on Hugging Face instead.'))+
+    (cards?'<div class="mb-picks">'+cards+'</div>':hw.known
+      ?mbEmpty('No model runs well here','ChatGPT and Claude run on their makers’ computers. You need a key of your own for them.','<button class="btn-primary" type="button" data-cloud>Use ChatGPT or Claude</button>')
+      :mbEmpty('No suggestions right now','Look in the Ollama library or on Hugging Face instead.'))+
     '<p class="mb-footnote">Looking for something else? <button type="button" class="mb-linkbtn" data-goto="library">Browse the Ollama library</button> or <button type="button" class="mb-linkbtn" data-goto="hf">search Hugging Face</button>.'+
     (picks.some(p=>isBig(p.model))?' The bigger models run with <a class="mb-linkbtn" href="https://magnitude.dev" target="_blank" rel="noopener noreferrer">Magnitude</a>, which is free and open source.':'')+'</p></div>');
   mbBindActions(box);
   box.querySelectorAll('[data-goto]').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.goto));
+  const cloud=box.querySelector('[data-cloud]');
+  if(cloud) cloud.onclick=()=>{ closeModels(); openSettings('models',{focus:'#setOpenaiKey'}); };
 }
 
 // -- Hugging Face --
@@ -6755,6 +6764,8 @@ function mbTakeInstalled(r){
   if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])===before) return;
   mb.pulls=mb.pulls.filter(mbPullStands);
   mbRenderDownloads(); mbRerender(); mbRecheckFiles();
+  // The one that suits this computer best was deleted: it is a suggestion again.
+  if(mb.rec&&mb.rec.best_installed&&!mbInstalledSet().has(mbKey(mb.rec.best_installed))) mbFetchRecommended().then(mbRenderRecommended,()=>{});
   loadModelCatalog(); // or the header goes on saying "Not installed" of a model that just arrived
 }
 function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }

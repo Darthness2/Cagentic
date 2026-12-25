@@ -385,6 +385,60 @@ def test_the_sentence_above_the_suggestions_is_the_servers(
     assert dialog.page.inner_text(".mb-pick .mb-eyebrow") == eyebrow
 
 
+def test_the_best_model_for_this_computer_is_shown_when_it_is_here_already(dialog: Dialog) -> None:
+    """It was left out without a word, and the second best headed the page."""
+    dialog.says[INSTALLED]["models"] = [model("qwen3:8b"), model("llama3.2:3b")]
+    dialog.says[RECOMMENDED] = {
+        **dialog.says[RECOMMENDED],
+        "best_installed": "qwen3:8b",
+        "picks": [{"model": "gemma3:4b", "role": "alt", "caps": []}],
+    }
+    dialog.open()
+    cards = dialog.page.locator(".mb-pick")
+    sync_api.expect(cards).to_have_count(2)
+    says = [line for line in cards.first.inner_text().splitlines() if line]
+    assert says[:2] == ["Best for this computer", "Qwen3 8B"]
+    assert says[2:] == ["You already have the model that suits this computer best.", "5 GB", "Use"]
+    assert "lead" in cards.first.get_attribute("class")
+    assert "lead" not in cards.last.get_attribute("class")
+    dialog.says[USE] = lambda asked: {"model": asked["model"], "models": ["qwen3:8b"]}
+    cards.first.get_by_role("button", name="Use Qwen3 8B").click()
+    dialog.until(lambda: (USE, {"model": "qwen3:8b"}) in dialog.asked, "it was chosen")
+
+
+def test_a_best_model_that_is_deleted_is_a_suggestion_again(dialog: Dialog) -> None:
+    has = {"available": True, "reason": "", "models": [model("qwen3:8b"), model("llama3.2:3b")]}
+    dialog.says[INSTALLED] = has
+    alone = {**dialog.says[RECOMMENDED], "best_installed": "qwen3:8b", "picks": []}
+    again = dialog.says[RECOMMENDED]
+    dialog.says[RECOMMENDED] = alone
+    dialog.open()
+    dialog.page.wait_for_selector(".mb-pick [data-use]")
+    assert dialog.page.locator(".mb-empty").count() == 0  # one is shown, so there is no "nothing"
+    dialog.says[INSTALLED] = {**has, "models": [model("llama3.2:3b")]}
+    dialog.says[RECOMMENDED] = again
+    dialog.page.evaluate("mbRefreshInstalled()")
+    dialog.page.wait_for_selector(".mb-pick [data-pull='qwen3:8b']")
+
+
+def test_a_computer_too_small_for_any_model_is_shown_another_way(dialog: Dialog) -> None:
+    """The page sent people to the library and to Hugging Face, where nothing runs well either."""
+    dialog.says[RECOMMENDED] = {
+        "hardware": {
+            "known": True,
+            "summary": "This computer has too little memory for local models",
+        },
+        "picks": [],
+        "best_installed": "",
+    }
+    dialog.open()
+    empty = dialog.page.locator(".mb-empty")
+    assert "ChatGPT or Claude" in empty.inner_text()
+    empty.get_by_role("button", name="Use ChatGPT or Claude").click()
+    dialog.page.wait_for_selector("#settingsModal:not(.hidden) #setOpenaiKey")
+    assert dialog.page.locator("#modelsModal").get_attribute("class").find("hidden") > 0
+
+
 def test_the_installed_list_never_guesses_before_it_has_an_answer(dialog: Dialog) -> None:
     """Until the first answer came, Installed said "No local models yet" and an installed model was
     offered for download; when none came at all it said "Ollama isn't running"."""
