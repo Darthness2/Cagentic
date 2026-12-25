@@ -756,6 +756,15 @@ def _spec_for(client: Any, model: str) -> str:
     return f"{local_models.PREFIX}{model}" if isinstance(client, MagnitudeClient) else model
 
 
+def _model_on_file() -> str | None:
+    """The chosen model as config.json has it now, "" for none, None when that can't be read."""
+    try:
+        stored = json.loads(_config.config_path().read_bytes())
+    except (OSError, ValueError):
+        return None
+    return str(stored.get("model") or "").strip() if isinstance(stored, dict) else None
+
+
 def client_problem(provider: str, exc: Exception) -> str:
     """Why no model of *provider* can be used, as a sentence for the page."""
     if isinstance(exc, MissingKeyError):
@@ -787,6 +796,7 @@ class Gateway:
         )
         if self._model_spec and not configured_model:
             _config.set_for_this_run(config, "model", self._model_spec)
+        self._model_seen_on_file = _model_on_file()
         _warm_model_cache(config)
 
         # Per-process secret required on every /api/* request. Bound to
@@ -3311,8 +3321,7 @@ class Gateway:
             self._model_spec = self.agent.model = ""
             if self._active_emit is None:
                 self._use_chosen_model()
-        self.config["model"] = ""
-        self._persist_command_config()
+            self._set_default("")
 
     @property
     def model(self) -> str:
@@ -3326,7 +3335,24 @@ class Gateway:
         An opened chat brings its own model along. Until Dec 2026 that one was then used for
         every new chat as well.
         """
+        on_file = _model_on_file()
+        if on_file is not None and on_file != self._model_seen_on_file:
+            # Chosen in a terminal since. Both share config.json, and the last choice counts.
+            self._model_seen_on_file = on_file
+            _config.set_for_this_run(self.config, "model", on_file)
         return str(self.config.get("model") or "").strip()
+
+    def _set_default(self, model: str) -> str | None:
+        """Keep *model* as the person's own choice. Returns what to tell them if it isn't saved."""
+        self.config["model"] = model
+        if isinstance(self.config, _config.Config):
+            # Written even when this run has had it all along: the file may say another one,
+            # chosen in a terminal since or passed over by CAGENTIC_MODEL.
+            self.config.base.pop("model", None)
+        error = self._persist_command_config()
+        if not error:
+            self._model_seen_on_file = model
+        return error
 
     def choose_first_model(self, spec: str) -> bool:
         """Choose *spec* if there is no model yet. Whoever asked for one meanwhile was first."""
@@ -4170,8 +4196,8 @@ class Gateway:
             error = self._activate_model(model)
             if error:
                 return {"error": error, "model": self._model_spec}
-            self.session["model"] = self.config["model"] = self._model_spec
-        save_error = self._persist_command_config()
+            self.session["model"] = self._model_spec
+            save_error = self._set_default(self._model_spec)
         if save_error:
             return {"error": save_error, "model": self._model_spec}
         if self._active_emit is not None and not self._waiting:
@@ -4185,8 +4211,7 @@ class Gateway:
         """
         if not self._stored_messages(self.engine):
             return self.set_model(model).get("error")
-        self.config["model"] = model.strip()
-        return None
+        return self._set_default(model.strip())
 
     def _activate_model(self, model_spec: str) -> str | None:
         """Have the open chat answered by this model, from the next message on."""

@@ -44,7 +44,9 @@ _LOCAL = [
 ]
 
 
-def _gateway(tmp_path, monkeypatch, *, model="qwen3:8b", cloud=None, local=_LOCAL) -> Gateway:
+def _gateway(
+    tmp_path, monkeypatch, *, model="qwen3:8b", cloud=None, local=_LOCAL, config=None
+) -> Gateway:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "root"))
     listed = {"ollama": [m["name"] for m in (local or [])], **(cloud or {})}
@@ -61,7 +63,7 @@ def _gateway(tmp_path, monkeypatch, *, model="qwen3:8b", cloud=None, local=_LOCA
         monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda self: list(local))
     (tmp_path / "root").mkdir(exist_ok=True)
     agent = Agent(OllamaClient("http://127.0.0.1:1"), model, tmp_path / "root")
-    return Gateway(agent, {"gateway": {"port": 19515}}, port=19515)
+    return Gateway(agent, config or {"gateway": {"port": 19515}}, port=19515)
 
 
 def _group(catalog: dict, group_id: str) -> dict:
@@ -357,6 +359,43 @@ def test_a_new_chat_has_the_model_the_person_chose_last(tmp_path, monkeypatch) -
     gw.set_model(_HUB)
     assert gw.new_chat()["model"] == gw.get_settings()["default_model"] == _HUB
     assert _config.load()["model"] == _HUB  # and after a restart
+
+
+def test_a_model_chosen_in_a_terminal_is_the_choice_here_too(tmp_path, monkeypatch) -> None:
+    # Both keep the choice in one file, but the open app went on with what it had read at its
+    # start: Settings said one model, and after a restart it was the other.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _config.save({"model": "qwen3:8b"})
+    gw = _gateway(tmp_path, monkeypatch, config=_config.load())
+    terminal = _config.load()
+    terminal["model"] = _HUB
+    _config.save(terminal)
+
+    assert gw.get_settings()["default_model"] == _HUB
+    assert gw.get_settings()["model"] == "qwen3:8b"  # nobody touched the open chat
+    assert gw.new_chat()["model"] == _HUB
+    # Saving something else keeps it, and a later choice in here is the last one again, also
+    # when it is the one this app has had all along.
+    gw.update_settings({"user_name": "Ada"})
+    assert _config.load()["model"] == _HUB
+    gw.set_model("qwen3:8b")
+    _config.save({**_config.load(), "model": _HUB})
+    gw.set_model("qwen3:8b")
+    assert gw.default_model == _config.load()["model"] == "qwen3:8b"
+
+
+def test_a_model_for_one_run_stays_the_default_of_that_run(tmp_path, monkeypatch) -> None:
+    # CAGENTIC_MODEL, or `cagentic -m`: the file says another one, but nobody chose that since.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _config.save({"model": _HUB})
+    settings = _config.load()
+    _config.set_for_this_run(settings, "model", "qwen3:8b")
+    gw = _gateway(tmp_path, monkeypatch, config=settings)
+    assert gw.default_model == gw.new_chat()["model"] == "qwen3:8b"
+    gw.update_settings({"user_name": "Ada"})
+    assert _config.load()["model"] == _HUB
+    gw.set_model("qwen3:8b")  # now somebody did choose it
+    assert _config.load()["model"] == "qwen3:8b"
 
 
 def test_looking_at_an_old_chat_leaves_its_model_alone(tmp_path, monkeypatch) -> None:
