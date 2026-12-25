@@ -27,13 +27,14 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable
 from functools import cache
 from itertools import islice
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, unquote
 
 import requests
 
@@ -93,6 +94,7 @@ _HF_SCHEMES = _HF_TAG_QUANTS | {
     "Q6_K_S", "Q6_K_M", "Q6_K_L", "Q6_K_XL", "Q8_0_L", "Q8_K_XL",
 }  # fmt: skip
 # Ollama's own rule for the part after ":".
+_LONGEST_TAG = 80
 _OLLAMA_TAG_RX = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,79}$")
 _SHARD_RX = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.IGNORECASE)
 
@@ -109,26 +111,119 @@ def valid_model_name(name: str) -> bool:
     return bool(_MODEL_RX.match(name or "")) and ".." not in name
 
 
-def clean_model_name(text: str) -> str:
-    """The model name in what a person pasted: a command, a web address, or the name.
+# What is around a name in a chat, a post or a terminal.
+_AROUND_RX = re.compile(r"""^[`"'“”‘’(<\[]+|[`"'“”‘’)>\],;.!?]+$""")
+_HUB_PAGE_RX = re.compile(
+    r"(?:hf://|(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)(?=[/?#]|$)/?)([^?#]*)\??([^#]*)",
+    re.IGNORECASE,
+)
+_OLLAMA_PAGE_RX = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:registry\.)?ollama\.(?:com|ai)(?=[/?#]|$)/?([^?#]*)\??([^#]*)",
+    re.IGNORECASE,
+)
+# Pages of the two sites, where the name of a model's maker would be.
+_HUB_PAGES = frozenset(
+    {"api", "blog", "chat", "collections", "datasets", "docs", "enterprise", "join", "learn"}
+    | {"login", "models", "new", "organizations", "papers", "posts", "pricing", "search"}
+    | {"settings", "spaces", "tasks"}
+)
+_OLLAMA_PAGES = frozenset(
+    {"about", "blog", "cloud", "connect", "contact", "docs", "download", "library", "models"}
+    | {"pricing", "privacy", "public", "search", "settings", "signin", "signup", "terms", "turbo"}
+)
+# What `ollama run` takes a value for: "--keepalive 5m qwen3:8b".
+_WITH_A_VALUE = frozenset({"--keepalive", "--format", "--dimensions"})
 
-    Model pages show `ollama run hf.co/…` to copy and have an address of their own. Both
-    used to be refused as "not a valid model name", or sent to the wrong registry.
+
+def _plain_words(text: str) -> list[str]:
+    # A Chinese keyboard types "ｑｗｅｎ３：８ｂ", phones make dashes long, and what is copied from
+    # a web page can have characters in it that nobody sees.
+    text = unicodedata.normalize("NFKC", text or "")
+    text = re.sub(r"[\u2010-\u2015\u2212]", "-", re.sub(r"[\u200b-\u200d\u2060\ufeff]", "", text))
+    words = text.replace("](", " ").split()  # "[Qwen 3](https://…)", from a post
+    return [word for word in (_AROUND_RX.sub("", w) for w in words) if word]
+
+
+def _address(page: re.Match[str], pages: frozenset[str]) -> tuple[list[str], str, dict[str, str]]:
+    """The parts of an address's path, whose page it is ("" for one of *pages*), what it asks."""
+    path = [part for part in unquote(page[1]).split("/") if part]
+    owner = path[0] if path and path[0].lower() not in pages else ""
+    return path, owner, dict(parse_qsl(page[2]))
+
+
+def read_pasted(text: str) -> dict[str, str]:
+    """What a text names: people paste a command or a page's address more often than a name.
+
+    `{"hub": "owner/repo", "file": …}` for a repository on Hugging Face, with the file or its
+    quantization if the text says one; `{"name": …}` for a model by Ollama's name for it; and
+    `{"words": …}`, what there is to search for, when it names neither. The page has the same
+    rules (`mbRead` in app.js), because it opens what was pasted before anything is asked.
     """
-    name = re.sub(r"^\s*(?:ollama\s+(?:pull|run)\s+)?", "", text or "", flags=re.IGNORECASE)
-    name = name.strip().strip("\"'`").strip()
-    name = re.sub(r"^https?://(?:www\.)?", "", name, flags=re.IGNORECASE)
-    name = re.split(r"[?#]", name, maxsplit=1)[0].rstrip("/")
-    hub = re.match(r"(?:huggingface\.co|hf\.co)/([^/:]+/[^/:]+)(/.*)?$", name, re.IGNORECASE)
-    if hub:
-        file = re.search(r"/(?:blob|resolve)/[^/]+/([^/]+\.gguf)$", hub[2] or "", re.IGNORECASE)
-        return f"hf.co/{hub[1]}:{file[1]}" if file else f"hf.co/{hub[1]}"
-    name = re.sub(r"^ollama\.com/(?:library/)?", "", name, flags=re.IGNORECASE)
-    # "unsloth/Qwen3-8B-GGUF" is how Hugging Face names a repository; Ollama would look
-    # for it on ollama.com and not find it.
-    if re.match(r"^[^/:]+/[^/:]+-gguf(?::[^/]+)?$", name, re.IGNORECASE):
-        name = f"hf.co/{name}"
-    return name
+    words = _plain_words(text)
+
+    def file(names: Iterable[str]) -> str:
+        return next((n for n in names if n.lower().endswith(".gguf") and "*" not in n), "")
+
+    for i, word in enumerate(words):
+        repo = re.fullmatch(r"([^/:]+/[^/:]+?(-gguf)?)(?::([^/:]+))?", word, re.IGNORECASE)
+        # This is how llama.cpp and Hugging Face's own tool name a repository.
+        told = i and re.fullmatch(r"-hfr?|--hf-repo|download", words[i - 1])
+        if repo and (repo[2] or told):
+            return {"hub": repo[1], "file": repo[3] or file(words[i + 1 :])}
+        page = _HUB_PAGE_RX.match(word)
+        if page:
+            path, owner, asks = _address(page, _HUB_PAGES)
+            if not owner or len(path) < 2:
+                return {"words": asks.get("search") or owner}
+            name, _, tag = path[1].partition(":")
+            inside = path[4:] if path[2:3] in (["blob"], ["resolve"], ["raw"]) else path[2:]
+            named = file(["/".join(inside), asks.get("show_file_info", "")])
+            return {"hub": f"{owner}/{name}", "file": tag or named}
+
+    name = words[0] if len(words) == 1 else ""
+    # "C:\\Users\\me>ollama run qwen3:8b", as it stands in a terminal.
+    program = re.compile(r"(?:.*[\\/>])?ollama(?:\.exe)?", re.IGNORECASE)
+    for i, word in enumerate(words[1:], 1):
+        if word.lower() in ("run", "pull", "show", "launch") and program.fullmatch(words[i - 1]):
+            after = list(zip(words[i:], words[i + 1 :]))
+            if word.lower() == "launch":  # another program, with a model of Ollama's
+                given = [w for before, w in after if before == "--model"]
+            else:
+                given = [w for b, w in after if not w.startswith("-") and b not in _WITH_A_VALUE]
+            if not given:
+                return {"words": ""}
+            name = given[0]
+            break
+    page = _OLLAMA_PAGE_RX.match(name)
+    if page:
+        path, owner, asks = _address(page, _OLLAMA_PAGES)
+        if len(path) > 1 and path[0].lower() == "library":
+            name = path[1]
+        elif len(path) > 1 and owner:
+            name = f"{owner}/{path[1]}"
+        else:
+            return {"words": asks.get("q") or owner}
+    if re.match(r"https?:/", name, re.IGNORECASE):  # a page of some other site
+        return {"words": ""}
+    name = re.sub(r"^library/", "", name, flags=re.IGNORECASE)
+    return {"name": name} if name else {"words": " ".join(words)}
+
+
+def clean_model_name(text: str) -> str:
+    """The name to download a model by in what a person pasted; "" for a page that is no model's.
+
+    Several words name none, but come back for who looks for them among the installed models.
+    """
+    words = " ".join(_plain_words(text))
+    # Ollama keeps a model under the host that it was pulled from.
+    if re.fullmatch(r"huggingface\.co/[^/: ]+/[^/: ]+:[^/: ]+", words, re.IGNORECASE):
+        return words
+    at = read_pasted(words)
+    if "hub" in at:
+        file = at["file"].rpartition("/")[2]
+        tag = _as_tag(file if len(file) <= _LONGEST_TAG else _stem(file))
+        return f"hf.co/{at['hub']}" + (f":{tag}" if tag else "")
+    return at.get("name") or (words if at["words"] == words else "")
 
 
 # ---------------------------------------------------------------- caching --
@@ -727,17 +822,28 @@ def _hf_tag(model: dict, target: Callable[[str], str]) -> str:
     return ""
 
 
+def _as_tag(text: str) -> str:
+    """*text* with nothing in it that Ollama refuses in a tag; "" when nothing is left."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", text).strip("-.")
+    while len(tag) > _LONGEST_TAG:  # the end is where the quantization is
+        tag = tag.partition("-")[2] or tag[-_LONGEST_TAG:]
+    return tag.lstrip("-.")
+
+
 def _own_tag(model: dict, taken: set[str]) -> str:
     """A tag for a model Ollama can't fetch by itself, so any that isn't *taken* will do."""
     path = re.sub(r"\.gguf$", "", model["files"][0], flags=re.IGNORECASE)
     for text in (model["label"], path, *(f"{path}-{n}" for n in range(2, len(taken) + 3))):
-        tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", text).strip("-.")
-        while len(tag) > 80:  # Ollama's limit; the end is where the quantization is
-            tag = tag.partition("-")[2] or tag[-80:]
-        tag = tag.lstrip("-.")
+        tag = _as_tag(text)
         if tag and tag.lower() not in taken:
             return tag
     return ""
+
+
+def _is_named(path: str, tag: str) -> bool:
+    """Whether *tag* is the name of a file, as `clean_model_name` takes it from an address."""
+    name = path.rpartition("/")[2]
+    return tag.lower() in (_as_tag(name).lower(), _as_tag(_stem(name)).lower())
 
 
 def _file_head(repo: str, path: str) -> bytes:
@@ -938,12 +1044,18 @@ def split_files(model: str) -> dict | None:
     match = re.match(r"^(?:hf\.co|huggingface\.co)/([^/:]+/[^/:]+):([^/:]+)$", model, re.I)
     if not match:
         return None
-    repo = match[1]
-    wanted = f"hf.co/{repo}:{match[2]}".lower()
-    for group in hf_files(repo)["quants"]:
-        if group["model"].lower() == wanted and not group["direct"] and group["downloadable"]:
-            break
-    else:
+    repo, tag = match[1], match[2].lower()
+    offered = [q for q in hf_files(repo)["quants"] if q["downloadable"]]
+    group = next((q for q in offered if q["model"].lower() == f"hf.co/{repo}:{tag}".lower()), None)
+    direct = bool(group and group["direct"])
+    if group is None:
+        # The address of a file names it in full, and Hugging Face takes that for a tag only where
+        # the file is a whole model and lies in no folder.
+        named = [q for q in offered if any(_is_named(path, tag) for path in q["files"])]
+        if len(named) == 1:
+            group = named[0]
+            direct = group["files"][0].lower() == tag and not _SHARD_RX.search(tag)
+    if group is None or direct:
         return None
     # Asked again rather than cached: these sizes and checksums decide what is accepted.
     files: dict[str, dict] = {}

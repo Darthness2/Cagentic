@@ -766,6 +766,7 @@ def test_a_shorter_context_lets_more_models_run_well(gw) -> None:
 def test_an_ollama_on_another_computer_is_not_judged_by_this_one(gw, monkeypatch) -> None:
     monkeypatch.delenv("OLLAMA_HOST", raising=False)
     gw.config["host"] = "http://192.168.1.20:11434"
+    monkeypatch.setattr(gw, "_models_here", lambda: [])
     family = next(r for r in gw.library_search("llama3.1")["results"] if r["name"] == "llama3.1")
     assert set(family["fits"].values()) == {"unknown"} and family["best"] == ""
     told = gw.model_recommendations()

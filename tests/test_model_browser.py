@@ -11,6 +11,7 @@ import json
 import threading
 import time
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 
@@ -443,6 +444,33 @@ def test_what_ollama_cannot_fetch_by_itself_cagentic_does(monkeypatch):
     assert parts("Q4_0") is None  # Hugging Face hands out the first one
 
 
+def test_a_pasted_address_of_a_file_downloads_that_file(monkeypatch):
+    # "….gguf" is a tag for Hugging Face only where the file isn't in a folder and is a whole
+    # model. For any other the address failed with "not a valid quantization scheme".
+    tree = _tree(
+        ("Tiny-7B-Q4_K_M.gguf", 4),
+        ("UD-Q8_0/Tiny-7B-UD-Q8_0-00001-of-00002.gguf", 5),
+        ("UD-Q8_0/Tiny-7B-UD-Q8_0-00002-of-00002.gguf", 3),
+        ("more/Tiny 7B (long)-Q6_K.gguf", 6),
+        ("en/Same-7B-Q5_K_M.gguf", 5),
+        ("fr/Same-7B-Q5_K_M.gguf", 5.1),
+        unit=GB,
+    )
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+
+    def parts(path):
+        name = model_hub.clean_model_name(f"https://huggingface.co/a/b/blob/main/{quote(path)}")
+        assert model_hub.valid_model_name(name)
+        found = model_hub.split_files(name)
+        return found and [part["path"] for part in found["parts"]]
+
+    whole, first, second, odd, *same = (f["path"] for f in tree)
+    assert parts(whole) is None  # Ollama can
+    assert parts(first) == parts(second) == [first, second]
+    assert parts(odd) == [odd]
+    assert parts(same[0]) is None  # which of the two, the name doesn't say
+
+
 def test_no_download_name_is_longer_than_ollama_takes(monkeypatch):
     # Ollama refuses a tag of more than 80 characters as an "invalid model name".
     long = "Qwen3.8-27B-" + "Heretic-Uncensored-" * 4
@@ -732,6 +760,131 @@ def test_search_results_are_cached_briefly(monkeypatch):
     model_hub.search_hf("llama")
     model_hub.search_hf("LLAMA")
     assert count["n"] == 1
+
+
+# The page reads what is pasted by the same rules: `PASTED` in e2e/test_models_dialog.py.
+TINY = "acme/Tiny-GGUF"
+FOLDER = "UD-Q8_0/Tiny-UD-Q8_0-00001-of-00002.gguf"
+PASTED: dict[str, dict] = {
+    # A Hugging Face page, as it is copied from a browser, a chat or a post.
+    "https://huggingface.co/acme/Tiny-GGUF": {"hub": TINY, "file": ""},
+    "https://huggingface.co/acme/Tiny-GGUF/tree/main": {"hub": TINY, "file": ""},
+    "HTTPS://www.HuggingFace.co/acme/Tiny-GGUF/?library=ollama": {"hub": TINY, "file": ""},
+    "<https://hf.co/acme/Tiny-GGUF>,": {"hub": TINY, "file": ""},
+    "Try https://huggingface.co/acme/Tiny-GGUF.": {"hub": TINY, "file": ""},
+    "[Tiny, 4 bits](https://huggingface.co/acme/Tiny-GGUF)": {"hub": TINY, "file": ""},
+    "huggingface.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "hf://acme/Tiny-GGUF/Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
+    "https://huggingface.co/acme/Tiny-GGUF/resolve/main/Tiny-Q8_0.gguf?download=true": {
+        "hub": TINY,
+        "file": "Tiny-Q8_0.gguf",
+    },
+    f"https://huggingface.co/acme/Tiny-GGUF/blob/main/{FOLDER}": {"hub": TINY, "file": FOLDER},
+    "https://huggingface.co/acme/Tiny-GGUF?show_file_info=Tiny-Q8_0.gguf": {
+        "hub": TINY,
+        "file": "Tiny-Q8_0.gguf",
+    },
+    f"huggingface.co/acme/Tiny-GGUF?show_file_info={FOLDER.replace('/', '%2F')}": {
+        "hub": TINY,
+        "file": FOLDER,
+    },
+    # The commands its pages offer to copy, with or without the prompt in front.
+    "ollama run hf.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "$ docker model run hf.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "llama-server -hf acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
+    "llama-cli --hf-repo acme/Tiny --hf-file Tiny-Q8_0.gguf -c 2048": {
+        "hub": "acme/Tiny",
+        "file": "Tiny-Q8_0.gguf",
+    },
+    "hf download acme/Tiny-GGUF Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
+    'hf download acme/Tiny --include "*Q4_K_M*.gguf"': {"hub": "acme/Tiny", "file": ""},
+    "lms get acme/Tiny-GGUF": {"hub": TINY, "file": ""},
+    "acme/Tiny-GGUF": {"hub": TINY, "file": ""},
+    # Addresses there that aren't a model's.
+    "https://huggingface.co": {"words": ""},
+    "https://huggingface.co/unsloth": {"words": "unsloth"},
+    "https://huggingface.co/models?library=gguf&search=qwen3": {"words": "qwen3"},
+    "https://huggingface.co/datasets/acme/chats": {"words": ""},
+    # Ollama's library.
+    "ollama run qwen3:8b": {"name": "qwen3:8b"},
+    "  C:\\Users\\me> ollama.exe  run  qwen3:8b --verbose": {"name": "qwen3:8b"},
+    "C:\\Users\\me>ollama run qwen3:8b": {"name": "qwen3:8b"},
+    "`$ ollama pull --insecure qwen3:8b`": {"name": "qwen3:8b"},
+    'ollama run --keepalive 5m qwen3:8b "Why is the sky blue?"': {"name": "qwen3:8b"},
+    "ollama launch claude --model qwen4:35b-a3b": {"name": "qwen4:35b-a3b"},
+    "ollama launch claude": {"words": ""},
+    "https://ollama.com/library/qwen3": {"name": "qwen3"},
+    "https://ollama.com/library/qwen3/tags": {"name": "qwen3"},
+    "https://ollama.com/library/qwen3%3A8b": {"name": "qwen3:8b"},
+    "https://ollama.com/library/qwen3:8b/blobs/a3de86cd1c13": {"name": "qwen3:8b"},
+    "https://registry.ollama.ai/library/qwen3:8b": {"name": "qwen3:8b"},
+    "library/qwen3:8b": {"name": "qwen3:8b"},
+    "ollama.com/someone/tuned-qwen:8b": {"name": "someone/tuned-qwen:8b"},
+    "https://ollama.com/search?q=gemma": {"words": "gemma"},
+    "https://ollama.com/search?c=vision&q=gemma%204": {"words": "gemma 4"},
+    "https://ollama.com/library?sort=newest": {"words": ""},
+    "https://ollama.com/download": {"words": ""},
+    # Any other page. Without its scheme it could be a registry of somebody's own.
+    "https://github.com/ggml-org/llama.cpp": {"words": ""},
+    "registry.example.com/team/model:8b": {"name": "registry.example.com/team/model:8b"},
+    # Names and words.
+    "“qwen3:8b”": {"name": "qwen3:8b"},
+    "someone/tuned-qwen:8b": {"name": "someone/tuned-qwen:8b"},
+    "../../etc": {"name": "../../etc"},
+    "magnitude:hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf": {
+        "name": "magnitude:hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf"
+    },
+    "gpt oss": {"words": "gpt oss"},
+    # Typed on a Chinese keyboard, and with the dashes and gaps that web pages and phones make.
+    "ｑｗｅｎ３：８ｂ": {"name": "qwen3:8b"},
+    "qwen3.5\u201135b\u200b": {"name": "qwen3.5-35b"},
+    "": {"words": ""},
+}
+
+
+@pytest.mark.parametrize("text", PASTED)
+def test_what_a_pasted_text_names(text):
+    assert model_hub.read_pasted(text) == PASTED[text]
+
+
+@pytest.mark.parametrize(
+    "pasted, name",
+    [
+        (
+            f"https://huggingface.co/acme/Tiny-GGUF/blob/main/{FOLDER}",
+            "Tiny-UD-Q8_0-00001-of-00002.gguf",
+        ),
+        ("hf download acme/Tiny-GGUF Tiny-Q8_0.gguf", "Tiny-Q8_0.gguf"),
+        ("https://huggingface.co/acme/Tiny-GGUF:Q4_K_M", "Q4_K_M"),
+        # Ollama takes no tag of more than 80 characters. Hugging Face goes by the end of it.
+        (
+            f"hf.co/acme/Tiny-GGUF/blob/main/Tiny-{'Heretic-Uncensored-' * 5}NEO-Q4_K_M.gguf",
+            f"Uncensored-{'Heretic-Uncensored-' * 3}NEO-Q4_K_M",
+        ),
+    ],
+)
+def test_a_pasted_file_is_the_tag_to_download_it_by(pasted, name):
+    assert model_hub.clean_model_name(pasted) == f"hf.co/acme/Tiny-GGUF:{name}"
+
+
+@pytest.mark.parametrize(
+    "text, name",
+    [
+        # What no model is called: these were sent to Ollama, which looked for a model "unsloth".
+        ("https://huggingface.co/unsloth", ""),
+        ("https://huggingface.co/models?search=qwen3", ""),
+        ("https://hf.co/datasets/acme/chats", ""),
+        ("https://ollama.com/search?q=gemma", ""),
+        ("https://ollama.com/download", ""),
+        # Words are looked for among the installed models (`model_choice.find`).
+        ("gpt oss", "gpt oss"),
+        ("“qwen4 uncensored”", "qwen4 uncensored"),
+        # Ollama keeps a model under the host it was pulled from.
+        ("huggingface.co/acme/Tiny-GGUF:Q4_K_M", "huggingface.co/acme/Tiny-GGUF:Q4_K_M"),
+    ],
+)
+def test_only_a_name_is_taken_for_a_model(text, name):
+    assert model_hub.clean_model_name(text) == name
 
 
 def test_library_search_matches_name_and_description():
