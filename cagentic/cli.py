@@ -29,6 +29,7 @@ from . import (
     config,
     model_choice,
     sessions,
+    storage,
     ui,
 )
 from . import diff as _diff
@@ -810,6 +811,9 @@ def _settle_in(agent: Agent) -> None:
     import time as _t
 
     overdue = [r for r in rems if r.due_at and r.due_at < _t.time() and r.status == "pending"]
+
+    if trouble := storage.problem():  # damaged and repaired, or nothing can be saved
+        ui.warn(trouble)
 
     bits = []
     if rems:
@@ -1691,6 +1695,7 @@ def repl(
                     ui.meta("exit 0 allow · 1 allow with a note · 2 block")
                 continue
             if cmd == "diag":
+                from .diagnostics import about
                 from .tools import DEFAULT_GROUPS
 
                 groups = (
@@ -1705,6 +1710,7 @@ def repl(
                 print()
                 ui.heading("Diagnostics")
                 print()
+                _row("version", about())
                 _row("model", agent.model)
                 _row("name", agent.state.user_name or "(not set — /name <your name>)")
                 _row("workspace", str(agent.state.workspace))
@@ -4207,6 +4213,12 @@ def main(argv: list[str] | None = None) -> int:
             _json_error("interrupted", 1)
             return 1
         ui.error("interrupted")
+        return 1
+    except storage.InUse as exc:  # says what to do, and there is nothing in it to debug
+        if json_output:
+            _json_error(str(exc), 1)
+            return 1
+        ui.error(str(exc))
         return 1
     except Exception as exc:
         if _DEBUG_ACTIVE:

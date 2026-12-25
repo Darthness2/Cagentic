@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 
 import pytest
@@ -96,13 +97,25 @@ def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypa
     gw.config.setdefault("providers", {}).setdefault("openai", {})["api_key"] = "sk-live-9876543210"
     # Whoever has a calendar's private address can read it, and an MCP server's keys go by any name.
     private = "https://calendar.google.com/calendar/ical/me/private-5f3a9c/basic.ics"
-    storage.put("os_integrations", "g1", {"id": "g1", "name": "Home", "url": private})
+    # What a failed update leaves behind: requests quotes the whole address.
+    failed = f"HTTPError: 404 Client Error: Not Found for url: {private}"
+    storage.put(
+        "os_integrations", "g1", {"id": "g1", "name": "Home", "url": private, "last_error": failed}
+    )
     gw.config["mcp"] = {
         "servers": {
             "db": {"command": "pg-mcp", "env": {"DATABASE_URL": "postgres://me:hunter3@db/x"}},
             "web": {"url": "https://mcp.example.com", "headers": {"X-Pass": "hunter4"}},
+            # Many servers are set up with the key in the command line or in the address itself.
+            "list": {"command": ["npx", "-y", "maps-mcp", "--key", "hunter5"], "enabled": True},
+            "args": {"command": "uvx", "args": ["pg", "postgres://me:hunter6@db/x"]},
+            "hosted": {"url": "https://mcp.example.org/s/hunter7/mcp?key=hunter8"},
         }
     }
+    gw.config["hooks"] = {"Stop": [{"command": "curl -d done https://chat.example/T0/hunter9"}]}
+    gw.config["providers"]["openai"]["base_url"] = "https://me:hunter10@models.example.net/v1"
+    rule = "run_bash(curl -H 'Authorization: Bearer ghp_0123456789abcdefghijABCDEFGHIJ' x.example)"
+    gw.config["permissions"] = {"allow": [rule, "run_bash(git status)"], "deny": []}
 
     out = gw.export_everything()
     text = json.dumps(out)
@@ -111,9 +124,11 @@ def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypa
     assert out["notes"]["groceries"].strip() == "oat milk"
     assert "ship 0.6" in text
     # Not even a masked piece of a key: the page says they are left out.
-    for secret in ("hunter2", "hunter3", "hunter4", "5f3a9c", "sk-l", "3210"):
+    for secret in ("hunter", "5f3a9c", "sk-l", "3210", "ghp_"):
         assert secret not in text, secret
-    assert "pg-mcp" in text and "calendar.google.com" in text
+    for kept in ("pg-mcp", "calendar.google.com", "npx", "mcp.example.org", "run_bash(git status)"):
+        assert kept in text, kept
+    assert out["settings"]["providers"]["openai"]["base_url"] == "https://models.example.net/v1"
     assert paired_devices.NAMESPACE not in out["store"]
 
 
@@ -245,6 +260,21 @@ def test_a_wipe_takes_the_attachments_of_every_chat(tmp_path, monkeypatch, wipe)
     assert not (tmp_path / ".cagentic" / "uploads").exists()
     assert not (folder / ".cagentic" / "uploads").exists()
     assert (tmp_path / ".cagentic" / "settings.json").exists(), "the folder's own settings stay"
+
+
+@pytest.mark.parametrize("wipe", ["erase_all_data", "delete_all_chats"])
+def test_a_wipe_that_has_to_wait_says_what_for(tmp_path, monkeypatch, wipe):
+    # It said "a chat is busy in another request", and nothing about what to do.
+    gw = _gateway(tmp_path, monkeypatch)
+    chat = sessions.make("test")
+    chat["messages"] = [{"role": "user", "content": "hello"}]
+    sessions.save(chat)
+    answering = threading.Lock()
+    gw._actors[chat["id"]] = {"lock": answering}
+    with answering:
+        said = getattr(gw, wipe)()["error"]
+    assert "another window" in said and "Stop it there" in said
+    assert sessions.load(chat["id"]), "nothing is deleted halfway"
 
 
 def test_a_deleted_chat_takes_only_its_own_attachments(tmp_path, monkeypatch):

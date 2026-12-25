@@ -325,6 +325,19 @@ def test_the_tuning_page_names_the_model_and_who_runs_it(page):
     assert errors == []
 
 
+def test_a_notice_uses_the_width_of_a_narrow_window(page):
+    # It got half of the window at most, so a sentence became a tall column over the composer.
+    pg, errors = page
+    pg.set_viewport_size({"width": 390, "height": 740})
+    pg.evaluate(
+        "toast('This page lost its connection. Reload it to go on, what you typed is kept.')"
+    )
+    box = pg.locator(".app-toast").bounding_box()
+    assert box["width"] > 300
+    assert box["x"] >= 0 and box["x"] + box["width"] <= 390
+    assert errors == []
+
+
 def test_every_settings_section_is_in_reach_in_a_small_window(page):
     # At the app's smallest window the sections became one row that was cut off after "Tools".
     pg, errors = page

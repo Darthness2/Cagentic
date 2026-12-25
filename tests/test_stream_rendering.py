@@ -59,7 +59,7 @@ function grab(name){
   }
   throw new Error('unbalanced '+name);
 }
-const NAMES=['esc','escText','safeUrl','safeImgUrl','gatedImgHTML','completeStreamingMarkdown'];
+const NAMES=['asText','esc','escText','safeUrl','safeImgUrl','gatedImgHTML','completeStreamingMarkdown'];
 const from=src.indexOf('// ---- MARKDOWN ---'), to=src.indexOf('// strip plain text of markdown');
 if(from<0||to<from) throw new Error('app.js no longer has its markdown section');
 const api={};

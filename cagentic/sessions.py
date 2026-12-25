@@ -123,6 +123,8 @@ def save(session: dict, *, touch: bool = True) -> Path:
     rows: list[tuple[str, str, float]] = []
 
     def change(stored: str | None) -> list[tuple[str, str, float]]:
+        written.clear()  # it is asked twice when the database had to be repaired first
+        rows.clear()
         base = session.get(_BASE)
         if stored is not None and base is not None and stored != base:
             theirs, before = _read(session["id"], stored), _read(session["id"], base)
@@ -336,6 +338,7 @@ def list_all() -> list[dict]:
                 "model": data.get("model", "?"),
                 "project_id": data.get("project_id", ""),
                 "project": data.get("project"),
+                "workspace": str(data.get("workspace") or ""),
                 "updated_at": data["updated_at"],
                 "turns": sum(1 for m in data["messages"] if m.get("role") == "user"),
             }

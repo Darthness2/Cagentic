@@ -53,7 +53,7 @@ def test_gateway_and_extension_share_the_product_palette() -> None:
         assert dark in extension and light in extension
 
     page = (EXTENSION / "page.js").read_text(encoding="utf-8").lower()
-    assert "#ededed" in page  # the glow round a page the assistant is working in
+    assert "237,237,237" in page.replace(" ", "")  # the glow round a page it works in
 
 
 def test_extension_shells_use_one_flat_brand_system() -> None:

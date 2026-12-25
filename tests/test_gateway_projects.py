@@ -13,11 +13,13 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import gateway as gateway_module
 from cagentic import sessions
 from cagentic.agent import Agent
 from cagentic.engine import Message
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
+from cagentic.workspaces import WorkspaceError
 
 
 def make_gateway(tmp_path: Path, monkeypatch, port: int) -> Gateway:
@@ -253,18 +255,67 @@ def test_project_change_returns_http_409(tmp_path, monkeypatch):
         gw.stop()
 
 
-def test_missing_folder_project_load_does_not_switch_session(tmp_path, monkeypatch):
+def _said(gw: Gateway) -> None:
+    gw.engine.messages.extend(
+        [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    )
+
+
+def test_a_chat_whose_folder_is_gone_opens_and_says_so(tmp_path, monkeypatch):
+    # It was refused: nothing in that chat could be read until the folder was back.
     gw = make_gateway(tmp_path, monkeypatch, 18999)
-    folder = tmp_path / "root" / "temporary"
+    root = (tmp_path / "root").resolve()
+    folder = root / "temporary"
     folder.mkdir()
-    folder_id = gw.new_chat(gw.validate_project({"kind": "gatewayFolder", "value": str(folder)}))[
-        "id"
-    ]
-    current_id = gw.new_chat()["id"]
+    project = {"kind": "gatewayFolder", "value": str(folder)}
+    chat = gw.new_chat(gw.validate_project(project))["id"]
+    _said(gw)
+    gw.new_chat()
     folder.rmdir()
-    result = gw.load_chat(folder_id)
-    assert "folder" in result["error"] and str(folder) in result["error"]
-    assert gw.session["id"] == current_id
+
+    opened = gw.load_chat(chat)
+    assert opened["id"] == gw.session["id"] == chat
+    (note,) = opened["messages"][-1]["notes"]
+    assert str(folder) in note["text"] and str(root) in note["text"]
+    assert (gw.agent.state.workspace, gw.agent.state.workspace_boundary) == (root, None)
+    assert "working directory" not in gw.engine.project_context
+    # A client that names the folder doesn't get another one in its place.
+    with pytest.raises(WorkspaceError):
+        gw.begin_collama_turn(None)
+    # Nothing was given up: with the folder back, the chat is where it belongs.
+    folder.mkdir()
+    gw.new_chat()
+    assert "notes" not in gw.load_chat(chat)["messages"][-1]
+    assert gw.agent.state.workspace == gw.agent.state.workspace_boundary == folder
+
+
+def test_a_chat_comes_back_in_the_folder_it_was_moved_to(tmp_path, monkeypatch):
+    # "Use my site folder" held until another chat was opened. Back in the first one, "make the
+    # header blue" looked for the file in the usual folder.
+    gw = make_gateway(tmp_path, monkeypatch, 18999)
+    root, site = (tmp_path / "root").resolve(), (tmp_path / "site").resolve()
+    site.mkdir()
+    chat = gw.session["id"]
+    picture, _ = gw.save_upload("a.png", "aGk=")
+    _said(gw)
+    gw.agent.state.update(workspace=site)  # what set_workspace does
+    _said(gw)
+
+    gw.new_chat()
+    assert gw.agent.state.workspace == root
+    assert "notes" not in gw.load_chat(chat)["messages"][-1]
+    assert (gw.agent.state.workspace, gw.agent.state.workspace_boundary) == (site, None)
+    assert gw.read_picture(picture["path"]) == (b"hi", "image/png")  # sent before the move
+    assert site / gateway_module.UPLOAD_DIR in gw._upload_folders()
+
+    gw.new_chat()
+    site.rename(tmp_path / "elsewhere")
+    assert str(site) in gw.load_chat(chat)["messages"][-1]["notes"][0]["text"]
+    assert gw.agent.state.workspace == root
+    # Looking at it is not a move: the folder may be on a drive that isn't plugged in.
+    _said(gw)
+    gw.new_chat()
+    assert sessions.load(chat)["workspace"] == str(site)
 
 
 def test_gateway_model_switch_changes_provider_and_persists_full_spec(tmp_path, monkeypatch):
@@ -514,9 +565,9 @@ def test_context_compact_http_contract(tmp_path, monkeypatch):
         gw.stop()
 
 
-def test_a_body_that_is_not_a_json_object_is_treated_as_empty(tmp_path, monkeypatch):
-    # Handlers read fields with .get(); a JSON list, or bytes that aren't UTF-8, raised
-    # inside the handler instead of being answered like any other malformed request.
+def test_a_body_that_is_not_a_json_object_makes_no_project(tmp_path, monkeypatch):
+    # Handlers read fields with .get(). A JSON list, or bytes that aren't UTF-8, counted as a
+    # request without any fields, which made an "Untitled Project".
     gw = make_gateway(tmp_path, monkeypatch, 19008)
     assert gw.start()
     try:
@@ -526,8 +577,9 @@ def test_a_body_that_is_not_a_json_object_is_treated_as_empty(tmp_path, monkeypa
                 data=raw,
                 headers={"X-Cagentic-Token": gw.token, "Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(req) as response:
-                assert response.status == 200
-                assert json.loads(response.read())["project"]["name"] == "Untitled Project"
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(req)
+            assert refused.value.code == 400
+        assert request(gw, "/api/projects") == (200, [])
     finally:
         gw.stop()

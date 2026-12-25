@@ -2955,6 +2955,7 @@ body {
    clicks only then, and its timer bar runs for the longer wait. */
 .mb-toast.app-toast.has-action { display: flex; align-items: center; gap: var(--s-3); pointer-events: auto; text-align: left; }
 .mb-toast.app-toast.has-action.show::after { animation-duration: 6.4s; }
+.mb-toast.app-toast.stays::after { display: none; }
 .toast-act {
   flex-shrink: 0; padding: 2px var(--s-2); background: none; border: 1px solid var(--border-h);
   border-radius: var(--r-control); color: var(--text); font: 600 var(--fs-xs) var(--ui); cursor: pointer;
@@ -3359,7 +3360,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* -- The app-wide toast. Same component as the Models dialog's, pinned to the
    window instead of a card. Above dialogs, because "Copied" can come from one. */
 /* Under the header, not at the bottom: down there it sat on the composer's edge. */
-.mb-toast.app-toast { position: fixed; top: calc(60px + var(--s-2)); bottom: auto; z-index: 1200; max-width: min(420px, calc(100vw - var(--s-6))); transform: translate(-50%, -8px); }
+.mb-toast.app-toast { position: fixed; top: calc(60px + var(--s-2)); bottom: auto; z-index: 1200; width: max-content; max-width: min(420px, calc(100vw - var(--s-6))); transform: translate(-50%, -8px); }
 .mb-toast.app-toast.show { transform: translate(-50%, 0); }
 
 /* -- Reply actions wait until the reply is finished. */

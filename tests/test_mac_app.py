@@ -348,6 +348,7 @@ def test_only_the_mac_window_lets_pywebview_eval(tmp_path, monkeypatch, platform
     monkeypatch.setattr(desktop.sys, "platform", platform)
     monkeypatch.setattr(desktop.time, "sleep", lambda _s: None)
     app.window = _WindowStub()
+    app._loaded.set()  # the splash is there; it is waited for
     monkeypatch.setattr(app.updates, "start", lambda *a, **k: None)
     gateway = _GatewayStub()
     app._on_gateway(gateway)

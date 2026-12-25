@@ -149,6 +149,26 @@ def test_a_tab_from_before_a_restart_says_to_reload(gw, pg):
     until(lambda: gw.get_settings()["response_style"] == "concise")
 
 
+def test_a_page_that_can_not_open_says_why_and_how_to_go_on(gw, pg, monkeypatch):
+    # "Could not open the workspace. Check that the local gateway is running" was all of it, and
+    # after a restart of the app "Try again" went on failing for as long as it was pressed.
+    def full():
+        raise gateway_module._Refused(500, "Your disk is full.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gw, "bootstrap", full)
+        pg.evaluate("boot()")
+        pg.wait_for_selector(".boot-state.error:has-text('Your disk is full.')", timeout=5000)
+    pg.click(".boot-retry:has-text('Try again')")
+    until(lambda: pg.evaluate("state.bootReady"))
+
+    gw.token = "a-new-key"  # what a restart does to a tab that stays open
+    pg.evaluate("boot()")
+    pg.click(".boot-retry:has-text('Reload')")
+    until(lambda: pg.evaluate("typeof state==='object'&&state.bootReady"))
+    assert pg.query_selector(".boot-state") is None
+
+
 def test_after_erasing_everything_settings_lists_nothing(gw, pg):
     memory.remember("Sam has a cat named Miso")
     send(pg, "hi there")
@@ -237,3 +257,27 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
         pg.click("#confirmOk")
         until(lambda n=left: pg.locator("#stDevices button").count() == n)
         until(lambda: pg.evaluate(inside))
+
+
+def test_the_look_stays_when_the_app_comes_up_on_another_port(gw, pg):
+    # A browser keeps localStorage per port: after "Port" was changed, or when another program had
+    # it, theme, text size and voice were back to how they came.
+    pg.evaluate("openSettings('appearance')")
+    pg.click('.theme-tiles [data-value="light"]')
+    pg.click('[data-pref="textSize"] [data-value="large"]')
+    look = "[document.documentElement.dataset.theme, document.documentElement.dataset.text]"
+    assert pg.evaluate(look) == ["light", "large"]
+
+    def come_up_on(port):
+        gw.stop()
+        gw.requested_port = port
+        assert gw.start() and gw.port == port
+        pg.goto(f"http://127.0.0.1:{port}/")
+        until(lambda: pg.evaluate("state.bootReady"))
+
+    come_up_on(PORT + 1)
+    assert pg.evaluate(look) == ["light", "large"]
+    # What was chosen last counts, not what the first port still remembers.
+    pg.evaluate("setPref('textSize','small')")
+    come_up_on(PORT)
+    assert pg.evaluate(look) == ["light", "small"]
