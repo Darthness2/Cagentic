@@ -162,12 +162,12 @@ def clear_cache() -> None:
         _cache.clear()
 
 
-def _hf_get(path: str, params: Any = None) -> Any:
+def _hf_ask(url: str, params: Any = None) -> requests.Response:
     from . import __version__
 
     try:
         r = requests.get(
-            f"{HF_API}{path}",
+            url,
             params=params,
             timeout=_HF_TIMEOUT,
             headers={"User-Agent": f"cagentic/{__version__}", "Accept": "application/json"},
@@ -184,8 +184,24 @@ def _hf_get(path: str, params: Any = None) -> Any:
         raise HubError("That repository is private or gated on Hugging Face.")
     if r.status_code != 200:
         raise HubError(f"Hugging Face returned an error ({r.status_code}).")
+    return r
+
+
+def _hf_get(path: str, params: Any = None) -> Any:
     try:
-        return r.json()
+        r = _hf_ask(f"{HF_API}{path}", params)
+        data = r.json()
+        # Files are listed 1,000 at a time, each page naming the next. The limit is for a
+        # repository somebody writes to all day; the longest of 3,210 had 23 pages.
+        pages = 1
+        while "/tree/" in path and isinstance(data, list) and pages < 30:
+            following = str(r.links.get("next", {}).get("url") or "")
+            if not following.startswith(f"{HF_API}/"):
+                break
+            r = _hf_ask(following)
+            data += r.json()
+            pages += 1
+        return data
     except ValueError as exc:
         raise HubError("Hugging Face returned an unreadable response.") from exc
 

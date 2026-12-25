@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -486,6 +487,43 @@ def test_a_table_that_is_not_the_last_part_completes_nothing(monkeypatch):
 
     rows, _, _ = _shared_table_repo(monkeypatch, {large: (2, 2)})
     assert rows["IQ2_S"]["files"][1:] == [large]
+
+
+def _pages(monkeypatch, pages):
+    """Hugging Face answering a file list in *pages*, each naming the address of the next."""
+    asked = []
+
+    def get(url, params=None, **_kw):
+        asked.append(url)
+        at = int(url.partition("cursor=")[2] or 0)
+        more = at + 1 < len(pages)
+        links = {"next": {"url": f"{url.partition('?')[0]}?cursor={at + 1}"}} if more else {}
+        body = pages[at]
+        return SimpleNamespace(status_code=200, links=links, json=lambda: body, headers={})
+
+    monkeypatch.setattr(model_hub.requests, "get", get)
+    model_hub.clear_cache()
+    return asked
+
+
+def test_a_long_file_list_is_read_to_its_end(monkeypatch):
+    # Hugging Face lists 1,000 files at a time. In tracinginsights/tif1-lfm3-runs (22,856 of
+    # them) 78 of the 81 models lay behind the first page.
+    listing = [_tree((f"run{n}/model-{n}-Q4_0.gguf", n + 1)) for n in range(3)]
+    asked = _pages(monkeypatch, listing)
+    assert [q["size"] for q in model_hub.hf_files("a/runs")["quants"]] == [1, 2, 3]
+    assert len(asked) == 3
+
+    # A repository that never ends is still answered.
+    asked = _pages(monkeypatch, [_tree((f"model-{n}-Q4_0.gguf", n)) for n in range(200)])
+    assert model_hub.hf_files("a/endless")["quants"]
+    assert len(asked) <= 40
+
+
+def test_only_the_first_page_of_a_search_is_read(monkeypatch):
+    asked = _pages(monkeypatch, [[{"id": "a/b-GGUF"}], [{"id": "a/c-GGUF"}]])
+    assert [r["id"] for r in model_hub.search_hf("b")] == ["a/b-GGUF"]
+    assert len(asked) == 1
 
 
 def test_only_a_set_with_a_missing_part_cannot_be_downloaded(monkeypatch):
