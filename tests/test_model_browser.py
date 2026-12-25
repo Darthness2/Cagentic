@@ -16,7 +16,8 @@ from urllib.parse import quote
 
 import pytest
 
-from cagentic import model_hub, pull_progress, pull_repair
+from cagentic import hardware, model_hub, pull_progress, pull_repair
+from cagentic.hardware import Hardware
 from cagentic.ollama_client import OllamaClient, OllamaError
 
 
@@ -659,27 +660,25 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
     assert len(calls) == 2  # expanded request refused, plain one served
     assert ("search", "qwen") in calls[1] and ("filter", "gguf") in calls[1]
     assert ("sort", "downloads") in calls[1]
-    assert results == [
-        {
-            "id": "bartowski/Qwen-GGUF",
-            "base": "",
-            "changed": False,
-            "author": "bartowski",
-            "name": "Qwen-GGUF",
-            "downloads": 12,
-            "likes": 3,
-            "created": "",
-            "updated": "",
-            "pipeline": "image-text-to-text",
-            "gated": False,
-            "params": 7_600_000_000,
-            "architecture": "",
-            "context_length": 32768,
-            "completes": False,
-            "vision": True,
-            "cannot_chat": "",
-        }
-    ]
+    assert len(results) == 1 and results[0].pop("weight")() == (0, 0)
+    assert results[0] == {
+        "id": "bartowski/Qwen-GGUF",
+        "base": "",
+        "changed": False,
+        "author": "bartowski",
+        "name": "Qwen-GGUF",
+        "downloads": 12,
+        "likes": 3,
+        "created": "",
+        "updated": "",
+        "pipeline": "image-text-to-text",
+        "gated": False,
+        "architecture": "",
+        "context_length": 32768,
+        "completes": False,
+        "vision": True,
+        "cannot_chat": "",
+    }
 
 
 def _found(repo, *files, purpose="", tags=(), context=0, downloads=0, **gguf):
@@ -974,6 +973,157 @@ def test_a_model_that_is_no_gguf_brings_its_builds(monkeypatch):
     found = model_hub.find("https://huggingface.co/Qwen/Qwen3-8B")["results"]
     assert found[0]["id"] == "Qwen/Qwen3-8B-GGUF"
     assert "Qwen/Qwen3-8B" not in [row["id"] for row in found]
+
+
+def _split(name, count):
+    return [f"{name}-{part:05}-of-{count:05}.gguf" for part in range(1, count + 1)]
+
+
+FLASH = "UD-{0}/DeepSeek-V4.1-Flash-1214-UD-{0}"
+# Real repositories of December 2026 with some of their files: what a search says of the one that
+# Hugging Face read (its numbers, size and architecture), what the smallest one really takes in GB,
+# and what that allows to say.
+WEIGHTS = [
+    # Split, without a size in its name, and "1 bit" is 2.5 of them all in all.
+    (
+        *("DeepSeek-V4.1-Flash-1214-GGUF", 748.5, 698.8, "deepseek41"),
+        [*_split(FLASH.format("IQ1_S"), 5), *_split(FLASH.format("Q4_K_XL"), 9), "MTP/x-Q8_0.gguf"],
+        *(233.0, 140.3),
+    ),
+    # Its table of n-grams is no part of the "35B".
+    (
+        *("Qwen4-35B-A3B-GGUF", 56.4, 112.8, "qwen4exp"),
+        ["Qwen4-35B-A3B-UD-IQ1_S.gguf", "Qwen4-35B-A3B-BF16.gguf", "mmproj-F16.gguf"],
+        *(21.3, 10.5),
+    ),
+    # Made in four bits, so no file of it has more.
+    (
+        *("gpt-oss-20b-GGUF", 20.9, 13.8, "gpt-oss"),
+        ["gpt-oss-20b-Q8_0.gguf", "gpt-oss-20b-F16.gguf"],
+        *(12.1, 9.9),
+    ),
+    # Hugging Face read the file that guesses ahead, or a small one beside a split model.
+    (
+        *("Qwen4-35B-A3B-GGUF", 0.4, 0.8, "dflash"),
+        ["DFlash/d.gguf", *_split("NVFP4/Qwen4-35B-A3B-NVFP4", 2)],
+        *(43.9, 16.6),
+    ),
+    (
+        *("Qwen4-35B-A3B-abliterated-UD-GGUF", 0.03, 0.07, "qwen4exp"),
+        _split("UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS", 2),
+        *(24.5, 8.3),
+    ),
+    # 17B is what works at a time.
+    (
+        *("Llama-4-Scout-17B-16E-GGUF", 107.8, 215.6, "llama4"),
+        ["Llama-4-Scout-17B-16E-IQ1_S.gguf", "Llama-4-Scout-17B-16E-F16.gguf"],
+        *(33.8, 20.2),
+    ),
+    # The only file, so it is known.
+    ("loyal-6gb", 26.9, 6.2, "qwen35", ["loyal-6gb.gguf", "mmproj-loyal.gguf"], 6.2, 6.2),
+    # Nothing tells: files of several models, and no architecture (it read a table of n-grams).
+    ("assets-01", 56.4, 29.2, "qwen4exp", ["a/proj.gguf", "b/Dong-35B-Q3_K_M.gguf"], 0.9, 0),
+    (
+        *("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", 196.6, 110.6, ""),
+        _split("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S", 5),
+        *(103.8, 0),
+    ),
+    # A small model that is named after the one it learned from.
+    ("Qwen3-235B-Distill-GGUF", 8.2, 16.4, "qwen3", ["q-Q4_K_M.gguf", "q-BF16.gguf"], 5.0, 3.9),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "numbers", "size", "kind", "files", "smallest", "least"),
+    WEIGHTS,
+    ids=[f"{case[0]} {case[3]}" for case in WEIGHTS],
+)
+def test_a_search_knows_what_the_smallest_file_takes_at_least(
+    name, numbers, size, kind, files, smallest, least
+):
+    read = {"total": numbers * 1e9, "totalFileSize": size * 1e9, "architecture": kind}
+    got, decent = model_hub._weight(name, read, files)
+    assert got / 1e9 == pytest.approx(least, abs=0.1)
+    assert got <= smallest * 1e9  # a "Too big" that is wrong is worse than none
+    assert decent >= got
+
+
+LAPTOP = model_hub.Here(Hardware(ram=16 * hardware.GB, gpu="Intel(R) UHD Graphics"))
+BIG_PC = model_hub.Here(Hardware(ram=64 * hardware.GB, gpu="RTX 5080", vram=16 * hardware.GB))
+
+
+def _deepseek(monkeypatch):
+    def build(author, model, thousands, billions, bits, *files):
+        read = {"total": billions * 1e9, "totalFileSize": billions * 1e9 * bits / 8}
+        found = _build(f"{author}/{model}-GGUF", thousands, f"deepseek-ai/{model}", **read)
+        return {**found, "siblings": [{"rfilename": name} for name in files]}
+
+    _hugging_face(
+        monkeypatch,
+        build("unsloth", "DeepSeek-R1", 900, 671, 16, "R1-IQ1_S.gguf", "R1-BF16.gguf"),
+        # Its smallest file could load on the big one, but none that is still worth having.
+        build("unsloth", "DeepSeek-V4", 500, 284, 16, "V4-IQ1_S.gguf", "V4-BF16.gguf"),
+        build("unsloth", "DeepSeek-Q-14B", 90, 14.8, 5, "Q-Q2_K.gguf", "Q-Q8_0.gguf"),
+        build("deepseek-ai", "DeepSeek-7B", 9, 7.6, 16, "7B.gguf"),
+        build("bartowski", "DeepSeek-7B", 8, 7.6, 5, "7B-Q4_0.gguf"),
+    )
+
+
+def test_a_search_says_what_is_too_big_before_it_is_opened(monkeypatch):
+    _deepseek(monkeypatch)
+    rows = {row["name"]: row for row in model_hub.find("", here=lambda: BIG_PC)["results"]}
+    giant = rows["DeepSeek-R1-GGUF"]
+    assert giant["fit"] == "no" and giant["unsupported"] == ""
+    assert giant["fit_note"] == (
+        "Needs at least 132 GB; this computer has 64 GB of memory and 16 GB on the graphics card"
+    )
+    # What fits takes a look at the files, so nothing is said of it yet.
+    assert {row["fit"] for name, row in rows.items() if row is not giant} == {"unknown"}
+    assert all(row["fit_note"] == "" for row in rows.values() if row is not giant)
+    # With the models on another computer nothing is known.
+    away = model_hub.Here(Hardware(elsewhere=True))
+    assert {row["fit"] for row in model_hub.find("", here=lambda: away)["results"]} == {"unknown"}
+
+
+def test_what_runs_here_comes_before_what_is_more_popular(monkeypatch):
+    _deepseek(monkeypatch)
+
+    def order(typed, sort="trending", here=BIG_PC):
+        found = model_hub.find(typed, sort, lambda: here)["results"]
+        return [row["name"].split("-")[1] for row in found]
+
+    assert order("deepseek") == ["Q", "7B", "R1", "V4"]
+    assert order("deepseek", here=LAPTOP) == ["Q", "7B", "R1", "V4"]
+    # Whoever writes the whole name wants that one, and whoever chooses an order gets it.
+    assert order("DeepSeek-R1-GGUF")[0] == "R1"
+    assert order("deepseek", "downloads") == ["R1", "V4", "Q", "7B"]
+
+
+def test_a_build_that_fits_stands_for_one_that_does_not(monkeypatch):
+    _deepseek(monkeypatch)
+
+    def leader(here):
+        rows = model_hub.find("deepseek 7b", here=lambda: here)["results"]
+        return rows[0]["author"], rows[0]["fit"], [row["fit"] for row in rows[0]["variants"]]
+
+    # The maker's has 16 bits: 15 GB.
+    assert leader(BIG_PC) == ("deepseek-ai", "unknown", ["unknown"])
+    assert leader(LAPTOP) == ("bartowski", "unknown", ["no"])
+
+
+def test_what_cannot_run_is_marked_and_comes_last(monkeypatch):
+    _deepseek(monkeypatch)
+
+    def cannot_run(architecture, repo):
+        assert architecture == "llama"
+        return "Ollama can't run this model yet: why" if "Q-14B" in repo else ""
+
+    found = model_hub.find("deepseek", here=lambda: BIG_PC._replace(cannot_run=cannot_run))
+    names = {row["name"]: row for row in found["results"]}
+    assert list(names)[0] == "DeepSeek-7B-GGUF"
+    marked = names["DeepSeek-Q-14B-GGUF"]
+    assert marked["unsupported"] == marked["fit_note"] == "Ollama can't run this model yet: why"
+    assert marked["fit"] == "unknown"  # "Too big" beside "Can't run" would be one too many
 
 
 def test_search_results_are_cached_briefly(monkeypatch):

@@ -12,17 +12,19 @@ from __future__ import annotations
 
 import itertools
 import re
+import threading
+import time
 from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
 
 from cagentic import gateway as gateway_module
-from cagentic import hardware, model_hub, tuning
+from cagentic import hardware, model_hub, ollama_support, storage, tuning
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hardware import Hardware
-from cagentic.ollama_client import OllamaClient
+from cagentic.ollama_client import OllamaClient, OllamaError
 
 _ROOT = Path(__file__).resolve().parents[1]
 _ASSETS = _ROOT / "cagentic" / "gateway_assets"
@@ -822,6 +824,66 @@ def test_search_results_arrive_grouped(gw, monkeypatch) -> None:
     )
     results = gw.hub_search("phi", "trending")["results"]
     assert len(results) == 1 and [v["id"] for v in results[0]["variants"]] == ["b/phi-4-GGUF"]
+
+
+def _dory(monkeypatch) -> None:
+    """A search that finds two models of a new kind, one of them a mixture of experts."""
+    read = {"total": 4e9, "totalFileSize": 8e9}
+    found = [
+        {
+            "id": f"nvidia/{name}-GGUF",
+            "downloads": 9,
+            "gguf": {**read, "architecture": kind, "context_length": 4096, "bos_token": "<s>"},
+            "siblings": [{"rfilename": f"{name}-BF16.gguf"}],
+            "pipeline_tag": "text-generation",
+        }
+        for name, kind in (("Dory2.0-4B", "dory2"), ("Qwen4-4B-A1B", "qwen4exp"))
+    ]
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: found)
+    monkeypatch.setattr(ollama_support, "_probe", lambda client, kind: kind == "llama")
+
+
+def _said(gw) -> dict[str, str]:
+    results = gw.hub_search("", "trending")["results"]
+    return {row["name"]: row["unsupported"] for row in results}
+
+
+def test_a_search_marks_the_kinds_of_model_this_ollama_has_refused(gw, monkeypatch) -> None:
+    # NVIDIA's Dory2.0 was fourth in Trending, and looked like any other until it was opened.
+    _dory(monkeypatch)
+    version = [0, 40, 25]
+    monkeypatch.setattr(OllamaClient, "version", lambda self: tuple(version))
+    assert set(_said(gw).values()) == {""}  # nobody has asked yet, and a search doesn't
+    for kind in ("dory2", "qwen4exp", "llama"):
+        ollama_support.can_run(gateway_module._build_client(gw.config, "ollama"), kind)
+    marked = _said(gw)
+    assert "can't run this model yet" in marked["Dory2.0-4B-GGUF"]
+    assert marked["Qwen4-4B-A1B-GGUF"] == ""  # Magnitude may
+    # After an update nothing is known any more.
+    version[1] = 41
+    assert set(_said(gw).values()) == {""}
+
+
+@pytest.mark.parametrize("fault", ["silent", "off"])
+def test_a_search_does_not_wait_for_ollama(gw, monkeypatch, fault) -> None:
+    _dory(monkeypatch)
+    host = gateway_module._build_client(gw.config, "ollama").host
+    storage.put("ollama_architectures", f"{host} 0.40.25 dory2", {"runs": False})
+    awake = threading.Event()
+
+    def version(self):
+        if fault == "off":
+            raise OllamaError("nothing is listening")
+        awake.wait(20)
+        return 0, 40, 25
+
+    monkeypatch.setattr(OllamaClient, "version", version)
+    began = time.monotonic()
+    try:
+        assert set(_said(gw).values()) == {""}
+        assert time.monotonic() - began < 5
+    finally:
+        awake.set()
 
 
 def test_library_sizes_say_whether_they_fit(gw) -> None:

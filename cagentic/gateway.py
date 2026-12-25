@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import logging
@@ -886,6 +887,10 @@ class Gateway:
             start_ollama=self.start_ollama,
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
+        # The kinds of model that Ollama has refused, for lists that must not wait for it.
+        self._refused = model_memory.Latest(
+            lambda: ollama_support.refused(_build_client(self.config, "ollama"))
+        )
         self.big_pulls = local_models.Downloads(
             on_change=self._refresh_model_list,
             on_ready=self._choose_if_first,
@@ -2941,7 +2946,7 @@ class Gateway:
         tokens of context they are loaded with."""
         from .desktop import _is_local_host
 
-        context = int(tuning.read(self.config, "num_ctx") or hardware.DEFAULT_CONTEXT)
+        context = tuning.context_length(self.config)
         # With Ollama on another computer, this one's memory says nothing about what fits.
         if not _is_local_host(str(_build_client(self.config, "ollama").host)):
             return hardware.Hardware(elsewhere=True), context
@@ -2981,8 +2986,25 @@ class Gateway:
         return list(found)
 
     def hub_search(self, query: str, sort: str) -> dict:
+        # Ollama is asked for its version while Hugging Face searches, so that a slow one keeps
+        # nobody waiting. Without an answer in time nothing is said against a model.
+        before = self._refused.mark()
+        self._refused.look(0)
+
+        @functools.cache
+        def here() -> model_hub.Here:
+            answer = self._refused.look(0.5, after=before)
+            refused = {} if answer.late or answer.error else answer.value
+
+            def cannot_run(architecture: str, repo: str) -> str:
+                # What Ollama can't run says nothing about the files Magnitude would.
+                either = magnitude.suits(architecture, repo)
+                return "" if either else refused.get(architecture, "")
+
+            return model_hub.Here(*self._computer(), cannot_run)
+
         try:
-            return model_hub.find(query, sort)
+            return model_hub.find(query, sort, here)
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}
 

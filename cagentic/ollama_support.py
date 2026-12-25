@@ -22,6 +22,7 @@ and version of Ollama, and `installed_problem` is the question for every list of
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import struct
@@ -150,6 +151,21 @@ def can_run(client: Any, architecture: str) -> bool | None:
     if not re.fullmatch(r"[A-Za-z0-9][\w.\-]{0,63}", architecture or "") or architecture == "clip":
         return None
     return _answer(client, _ARCH_NAMESPACE, architecture, _probe)
+
+
+def refused(client: Any) -> dict[str, str]:
+    """The kinds of model this Ollama has said it doesn't know, each with the reason for the person.
+
+    For a list of a hundred models, where it isn't asked about the others. Raises when Ollama
+    can't be asked for its version, because another one may know them.
+    """
+    asked = f"{getattr(client, 'host', '')} {_version(client)} "
+    kinds = [
+        key.removeprefix(asked)
+        for key, answer in storage.texts(_ARCH_NAMESPACE)
+        if key.startswith(asked) and json.loads(answer).get("runs") is False
+    ]
+    return {kind: explain_unknown_architecture(kind) for kind in kinds}
 
 
 def why_not(client: Any, architecture: str) -> str:
