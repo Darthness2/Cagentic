@@ -15,7 +15,9 @@ import re
 import threading
 import time
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -144,6 +146,39 @@ def test_detection_never_raises(monkeypatch) -> None:
     monkeypatch.setattr(hardware, "_read_gpu", boom)
     hw = hardware.detect(refresh=True)
     assert hw.ram == 0 and hw.vram == 0
+    hardware.detect(refresh=True)  # leave the cache honest for other tests
+
+
+def test_a_graphics_card_that_takes_its_time_is_found_all_the_same(monkeypatch) -> None:
+    # nvidia-smi took 9 s. "Without a graphics card, models up to about 4.5 GB run well here", said
+    # a computer with an RTX 5080 until the app was restarted.
+    answers = threading.Event()
+
+    def run(command, patience=4.0):
+        if patience < 10:
+            return None
+        assert answers.wait(20)
+        return "NVIDIA GeForce RTX 5080, 16303\n"
+
+    monkeypatch.setattr(hardware, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(hardware.shutil, "which", lambda name: name)
+    monkeypatch.setattr(hardware, "_linux_cards", lambda: [])
+    monkeypatch.setattr(hardware, "_run", run)
+    hw = hardware.detect(refresh=True)
+    assert hw.unread and "graphics memory unknown" in hardware.describe(hw)["facts"]
+    assert hardware.verdict(replace(hw, ram=64 * GB), 12 * GB)["fit"] == "unknown"
+    answers.set()
+    deadline = time.monotonic() + 20
+    while hardware.detect().unread:
+        assert time.monotonic() < deadline, "it was never asked again"
+        time.sleep(0.01)
+    found = hardware.detect()
+    assert (found.gpu, found.vram, found.ram) == (
+        "NVIDIA GeForce RTX 5080",
+        16303 * 1024**2,
+        hw.ram,
+    )
+    monkeypatch.undo()
     hardware.detect(refresh=True)  # leave the cache honest for other tests
 
 

@@ -181,18 +181,21 @@ def _read_ram() -> int:
     return int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
 
 
-def _run(command: list[str]) -> str:
-    """A short command's stdout, '' on any failure. Never shows a console window."""
+def _run(command: list[str], patience: float = 4) -> str | None:
+    """A short command's stdout, '' on any failure and None if it takes longer than *patience*.
+    Never shows a console window."""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     try:
         done = subprocess.run(
             command,
             capture_output=True,
             text=True,
-            timeout=4,
+            timeout=patience,
             creationflags=flags,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        return None
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
     return done.stdout if done.returncode == 0 else ""
@@ -258,21 +261,25 @@ def _linux_cards() -> list[tuple[str, int]]:
     return found
 
 
-def _read_gpu() -> Hardware:
+def _read_gpu(patience: float = 4) -> tuple[Hardware, bool]:
+    """The graphics, and whether that is all: a card can take longer than *patience* to answer."""
     if sys.platform == "darwin":
         if platform.machine() == "arm64":
-            chip = _run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
-            return Hardware(gpu=chip or "Apple silicon", unified=True)
-        return Hardware()
+            chip = (_run(["sysctl", "-n", "machdep.cpu.brand_string"]) or "").strip()
+            return Hardware(gpu=chip or "Apple silicon", unified=True), True
+        return Hardware(), True
     smi = shutil.which("nvidia-smi")
+    told: str | None = ""
     if smi:
         command = [smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]
-        cards = parse_nvidia_smi(_run(command))
+        told = _run(command, patience)
+        cards = parse_nvidia_smi(told or "")
         if cards:
-            return pool(cards)
-    if sys.platform == "win32":
-        return adapters(_windows_adapters())
-    return pool(_linux_cards())
+            return pool(cards), True
+    found = adapters(_windows_adapters()) if sys.platform == "win32" else pool(_linux_cards())
+    if told is None and not found.gpu:
+        found = Hardware(gpu="NVIDIA card", unread=True)
+    return found, told is not None
 
 
 _lock = threading.Lock()
@@ -290,11 +297,29 @@ def detect(refresh: bool = False) -> Hardware:
         except Exception:
             ram = 0
         try:
-            graphics = _read_gpu()
+            graphics, complete = _read_gpu()
         except Exception:
-            graphics = Hardware()
+            graphics, complete = Hardware(), True
         _cached = replace(graphics, ram=ram)
+        if not complete:
+            threading.Thread(target=_wait_for_the_card, daemon=True).start()
         return _cached
+
+
+def _wait_for_the_card() -> None:
+    """Ask again, with the time that no page can wait.
+
+    Without its persistence mode NVIDIA's driver on Linux starts each card anew for every question,
+    1 to 3 s apiece. Four seconds were waited, once, and until the app was restarted it said
+    "Without a graphics card, models up to about 4.5 GB run well here".
+    """
+    global _cached
+    try:
+        graphics, _ = _read_gpu(patience=60)
+    except Exception:
+        return
+    with _lock:
+        _cached = replace(graphics, ram=_cached.ram if _cached else 0)
 
 
 # -------------------------------------------------------------------- fit --
