@@ -2150,11 +2150,40 @@ class Gateway:
             return ""
         return ollama_support.why_not(_build_client(self.config, "ollama"), architecture)
 
-    def _check_download(self, model: str) -> str | None:
+    def _check_download(self, model: str, cancel: threading.Event | None = None) -> str | None:
+        """Why Ollama can't run what it has just downloaded; None when it can, or may."""
         client = _build_client(self.config, "ollama")
-        problem = client.load_check(model)
+        problem = self._unsupported(client.architecture(model)) or None
+        # Ollama's own library holds what Ollama runs. A file from Hugging Face can hold anything.
+        hub = model.lower().startswith(("hf.co/", "huggingface.co/"))
+        if problem is None and hub and self._can_load_beside(client, model):
+            problem = client.load_check(model, cancel)
         ollama_support.remember_failure(client, model, problem)
         return problem
+
+    def _can_load_beside(self, client: Any, model: str) -> bool:
+        """Whether loading a model for a moment leaves the ones in memory where they are.
+
+        Ollama makes room by unloading another model, so a finished download could cost the
+        person the one they were chatting with, and the next message minutes of waiting.
+        """
+        if self._answering():
+            return False
+        loaded = [m for m in self.memory_status()["models"] if m["state"] != "error"]
+        if not loaded:
+            return True
+        if any(m["state"] != "loaded" for m in loaded):
+            return False
+        if os.environ.get("OLLAMA_MAX_LOADED_MODELS", "").strip() == "1":
+            return False
+        key = model_hub.pull_key(model)
+        size = sum(
+            int(m.get("size") or 0)
+            for m in client.list_models_detailed()
+            if model_hub.pull_key(m["name"]) == key
+        )
+        used = sum(m["size"] for m in loaded) + 8 * hardware.GB  # and the system's share
+        return size > 0 and used + 2 * size < hardware.detect().ram
 
     def start_pull(
         self, model: str, label: str = "", anyway: bool = False, setup: bool = False

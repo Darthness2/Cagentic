@@ -908,7 +908,7 @@ class PullManager:
         *,
         ensure_ollama: Callable[[], bool] | None = None,
         retry_delays: tuple[float, ...] | None = None,
-        load_check: Callable[[str], str | None] | None = None,
+        load_check: Callable[[str, threading.Event], str | None] | None = None,
         prepare: Callable[[str, threading.Event], Any] | None = None,
         repair: Callable[[], Any] | None = None,
         split: Callable[[str, threading.Event], Any] | None = None,
@@ -918,7 +918,8 @@ class PullManager:
         self._client_factory = client_factory
         self._on_change = on_change
         self._ensure_ollama = ensure_ollama
-        # After a download: can Ollama actually start it? (None = yes, else why not.)
+        # After a download: can Ollama actually start it? (None = yes, else why not.) It is
+        # given the cancel event, because loading a big model can take longer than anyone waits.
         self._load_check = load_check
         self._prepare = prepare
         self._repair = repair
@@ -1116,9 +1117,9 @@ class PullManager:
             # Mete, Dec 2026: a Hugging Face model downloaded fine, then every chat
             # failed with "unknown projector type". Better to say so here, where
             # deleting it is one click, than in the first reply.
-            self._update(run, status="Checking it runs…")
+            self._update(run, status="Downloaded. Making sure it runs…")
             try:
-                warning = self._load_check(model) or ""
+                warning = self._load_check(model, run.cancel) or ""
             except Exception:
                 _log.debug("load check after pull failed", exc_info=True)
         left = False

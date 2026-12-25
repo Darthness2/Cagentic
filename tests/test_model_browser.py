@@ -439,7 +439,7 @@ def test_a_download_ollama_cannot_run_says_so_before_the_first_chat():
     # "unknown projector type". The download row now says so and offers Delete.
     checked = []
 
-    def load_check(name):
+    def load_check(name, _cancel):
         checked.append(name)
         return "Ollama can't run this model yet: its vision part is newer than your Ollama."
 
@@ -455,7 +455,7 @@ def test_a_download_ollama_cannot_run_says_so_before_the_first_chat():
 
 def test_a_model_that_loads_is_ready_with_no_warning():
     manager = model_hub.PullManager(
-        lambda: _FakeClient([{"status": "success"}]), load_check=lambda name: None
+        lambda: _FakeClient([{"status": "success"}]), load_check=lambda name, cancel: None
     )
     manager.start("phi4")
     entry = _wait(manager, "phi4", "done")
@@ -464,11 +464,12 @@ def test_a_model_that_loads_is_ready_with_no_warning():
 
 def test_cancel_during_the_check_skips_the_check_because_the_model_is_there():
     # It used to say "Cancelled" about a model that was installed and stayed.
-    checking, go_on, refreshed = threading.Event(), threading.Event(), threading.Event()
+    checking, stopped, refreshed = threading.Event(), threading.Event(), threading.Event()
 
-    def load_check(_name):
+    def load_check(_name, cancel):
         checking.set()
-        go_on.wait(5)
+        if cancel.wait(5):
+            stopped.set()
         return "Ollama can't run this model yet."
 
     manager = model_hub.PullManager(
@@ -482,37 +483,87 @@ def test_cancel_during_the_check_skips_the_check_because_the_model_is_there():
     assert manager.cancel("phi4")
     entry = manager.list()[0]
     assert (entry["state"], entry["status"]) == ("done", "Ready to use")
-    go_on.set()
+    assert stopped.wait(5)  # and Ollama doesn't go on loading it for nobody
+    assert manager.list()[0]["warning"] == ""
 
 
-def test_load_check_really_loads_the_model(monkeypatch):
+def _check(monkeypatch, *answers):
+    """What the check after a download says, and what it asked Ollama, for these answers."""
+    asked, left = [], list(answers)
+
+    class _Call:
+        def post(self, _url, json=None, timeout=None):
+            asked.append(json)
+            status, text = left.pop(0)
+            return _Resp(status=status, text=text)
+
+        def hang_up(self):
+            pass
+
+    monkeypatch.setattr("cagentic.ollama_client.Call", _Call)
+    client = OllamaClient(keep_alive="30m", num_ctx=32768, load_options={"num_gpu": 99})
+    return client.load_check("m"), asked
+
+
+def test_load_check_really_loads_the_model_but_lightly(monkeypatch):
     # An empty prompt with keep_alive 0 tells Ollama to unload: 200 in 29 ms, nothing checked.
-    sent = {}
-    monkeypatch.setattr(
-        "cagentic.ollama_client.requests.post", lambda *a, **k: sent.update(k["json"]) or _Resp()
-    )
-    client = OllamaClient()
-    client.keep_alive, client.num_ctx = "30m", 32768
-    client.load_check("m")
-    assert sent["prompt"] == "" and sent["keep_alive"] == "1s"
-    # The context a chat uses, not Ollama's own default, which a large model may not fit.
-    assert sent["options"]["num_ctx"] == 32768
+    # A chat's own options took ten times the memory, and Ollama unloaded another model for it.
+    said, asked = _check(monkeypatch, (200, ""))
+    assert said is None and len(asked) == 1
+    assert asked[0]["prompt"] == "" and asked[0]["keep_alive"] == "1s"
+    assert asked[0]["options"]["num_gpu"] == 0 and asked[0]["options"]["num_ctx"] <= 2048
 
 
 def test_load_check_reports_only_load_failures(monkeypatch):
     body = (
         '{"error":"llama-server process has terminated: exit status 1: unknown projector type: x"}'
     )
-    monkeypatch.setattr(
-        "cagentic.ollama_client.requests.post", lambda *a, **k: _Resp(status=500, text=body)
+    said, asked = _check(monkeypatch, (500, body), (500, body))
+    assert "can't run this model yet" in said
+    # Asked again the way a chat would: only what a chat runs into counts.
+    assert asked[1]["options"]["num_gpu"] == 99 and asked[1]["options"]["num_ctx"] == 32768
+    assert _check(monkeypatch, (500, body), (200, ""))[0] is None
+    assert _check(monkeypatch, (503, "busy"))[0] is None  # Ollama busy isn't the model's fault
+    no_room = '{"error":"model requires more system memory (21.3 GiB) than is available (9 GiB)"}'
+    assert _check(monkeypatch, (500, no_room))[0] is None
+
+
+def test_load_check_knows_a_file_ollama_cannot_read(monkeypatch):
+    # Ollama 0.40.25's own words for a Q4_0_4_4 file; the row used to say "Ready to use".
+    body = (
+        '{"error":"read GGUF metadata \\"/m/blobs/sha256-1f2e\\": unsupported tensor '
+        '\\"blk.0.ffn_down.weight\\" size overflows"}'
     )
-    assert "can't run this model yet" in OllamaClient().load_check("m")
-    monkeypatch.setattr(
-        "cagentic.ollama_client.requests.post", lambda *a, **k: _Resp(status=503, text="busy")
-    )
-    assert OllamaClient().load_check("m") is None  # Ollama busy isn't the model's fault
-    monkeypatch.setattr("cagentic.ollama_client.requests.post", lambda *a, **k: _Resp())
-    assert OllamaClient().load_check("m") is None
+    said, _ = _check(monkeypatch, (500, body), (500, body))
+    assert said.startswith("Ollama can't run this model yet")
+    assert "unsupported tensor" in said and "sha256" not in said and "{" not in said
+
+
+def test_load_check_stops_the_load_when_nobody_waits_for_it(monkeypatch):
+    import socket
+
+    from cagentic import ollama_client
+
+    server = socket.create_server(("127.0.0.1", 0))
+    client = OllamaClient(f"http://127.0.0.1:{server.getsockname()[1]}")
+    for limit in (60.0, 0.3):  # cancelled, and taking too long
+        monkeypatch.setattr(ollama_client, "LOAD_CHECK_LIMIT", limit)
+        cancel, said = threading.Event(), []
+        thread = threading.Thread(
+            target=lambda c=cancel, s=said: s.append(client.load_check("big", c)), daemon=True
+        )
+        thread.start()
+        conn, _ = server.accept()
+        conn.settimeout(5)
+        assert conn.recv(4096).startswith(b"POST /api/generate")
+        if limit > 1:
+            cancel.set()
+        thread.join(5)
+        assert said == [None]
+        while conn.recv(4096):  # b"": the connection is closed, which is what stops Ollama
+            pass
+        conn.close()
+    server.close()
 
 
 @pytest.mark.parametrize(
@@ -982,6 +1033,64 @@ def test_a_chat_whose_model_was_deleted_opens_with_the_selected_one(gateway, ins
         sessions.save(chat)
         opened = gateway.load_chat(chat["id"])
         assert opened["model"] == ("llama3.2:3b" if name == "gone:1b" else name)
+
+
+class _Downloaded:
+    """An Ollama with one model just downloaded; what the check afterwards does to it."""
+
+    def __init__(self, name, architecture="llama", size=20 * 1024**3):
+        self.row, self.kind = {"name": name, "size": size}, architecture
+        self.loads = 0
+
+    def list_models_detailed(self):
+        return [self.row]
+
+    def architecture(self, _model):
+        return self.kind
+
+    def load_check(self, _model, _cancel=None):
+        self.loads += 1
+
+
+@pytest.mark.parametrize(
+    "name, in_memory, answering, loads",
+    [
+        ("hf.co/a/b:Q4_K_M", [], False, 1),
+        ("qwen3:8b", [], False, 0),  # Ollama's own library: only its kind is looked at
+        ("hf.co/a/b:Q4_K_M", [36], False, 0),  # wouldn't fit beside the one in use
+        ("hf.co/a/b:Q4_K_M", [4], False, 1),
+        ("hf.co/a/b:Q4_K_M", [], True, 0),
+    ],
+)
+def test_the_check_after_a_download_never_pushes_a_model_out_of_memory(
+    gateway, monkeypatch, name, in_memory, answering, loads
+):
+    from cagentic import gateway as gateway_module
+
+    client = _Downloaded(name)
+    rows = [{"name": "x", "state": "loaded", "size": n * 1024**3} for n in in_memory]
+    monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
+    monkeypatch.setattr(gateway, "_unsupported", lambda _kind: "")
+    monkeypatch.setattr(gateway, "memory_status", lambda: {"models": rows})
+    monkeypatch.setattr(gateway, "_answering", lambda: answering)
+    monkeypatch.setattr(
+        gateway_module.hardware,
+        "detect",
+        lambda: gateway_module.hardware.Hardware(ram=63 * 1024**3),
+    )
+    monkeypatch.setattr(gateway_module.ollama_support, "remember_failure", lambda *_a: None)
+    assert gateway._check_download(name) is None
+    assert client.loads == loads
+
+
+def test_a_library_model_ollama_does_not_know_says_so_without_being_loaded(gateway, monkeypatch):
+    from cagentic import gateway as gateway_module
+
+    client = _Downloaded("dory9:7b", architecture="dory")
+    monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
+    monkeypatch.setattr(gateway, "_unsupported", lambda kind: f"can't run {kind}")
+    monkeypatch.setattr(gateway_module.ollama_support, "remember_failure", lambda *_a: None)
+    assert gateway._check_download("dory9:7b") == "can't run dory" and client.loads == 0
 
 
 def test_a_running_download_holds_off_the_auto_reloader(gateway):
