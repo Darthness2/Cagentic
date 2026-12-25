@@ -3175,6 +3175,7 @@ async function boot(){
     renderModelMenu();
     setBootReady(true);
     setCurrent(b.current); renderSessions(); setConnectionState('online');
+    stNoteFileProblem(b.settings.file_problem);
     // Ready to type on launch, like every chat app; the skip link stays first in
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
@@ -4122,6 +4123,16 @@ function stFieldError(field,message){
   }
   note.textContent=message; field.setAttribute('aria-invalid','true'); field.setAttribute('aria-describedby',note.id);
 }
+// config.json could not be read (a hand edit, a power cut), so what is on screen may not be
+// what the person set. Said once per window; Settings > Data keeps the whole text.
+function stNoteFileProblem(text){
+  if(!text) return;
+  try{
+    if(sessionStorage.getItem('cagentic_file_problem')===text) return;
+    sessionStorage.setItem('cagentic_file_problem',text);
+  }catch(e){}
+  toast(text.replace(/^(.+?\.) .*$/s,'$1'),true,{label:'Details',run:()=>openSettings('data')});
+}
 // One request per change. On failure the control goes back to what the gateway
 // last confirmed, so the page never shows a value that was not saved.
 async function saveSetting(patch){
@@ -4184,6 +4195,7 @@ function stFill(){
   $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
   $('#stWorkspaceCopy').hidden=!s.workspace;
   $('#stVersion').textContent=s.version||'--';
+  $('#stFileProblem').hidden=!s.file_problem; $('#stFileProblemText').textContent=s.file_problem||'';
   // Network access is read once, when the app starts listening. The app no
   // longer offers to turn it on (it isn't encrypted), so the group shows only
   // while it is on or still listening, which is someone's hand-set config.

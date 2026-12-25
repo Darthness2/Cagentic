@@ -32,6 +32,8 @@ def run(cfg: dict) -> dict:
         add("config", True, str(cfg_dir))
     except OSError as exc:
         add("config", False, str(exc))
+    if config.file_problem():
+        add("settings file", False, config.file_problem())
 
     model_spec = str(cfg.get("model") or "")
     if model_spec:

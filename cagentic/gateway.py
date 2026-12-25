@@ -1967,6 +1967,7 @@ class Gateway:
             "lan_url": self.lan_url() if self.lan else "",
             "workspace": str(self.agent.state.workspace),
             "version": __import__("cagentic").__version__,
+            "file_problem": _config.file_problem(),
         }
 
     # The settings page shows the tool groups by what they let the assistant do,

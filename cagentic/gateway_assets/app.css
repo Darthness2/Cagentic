@@ -2905,7 +2905,7 @@ div.mb-row { cursor: default; }
 .st-label { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .st-label > label, .st-label > span { color: var(--text); font-size: var(--fs-sm); font-weight: 500; }
 .st-label > small { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; max-width: 46ch; }
-.st-label > small.pending { color: var(--warn); }
+.st-label > small.pending { color: var(--warn); overflow-wrap: anywhere; }
 .st-tag { margin-left: var(--s-2); color: var(--text-dim); font: 400 var(--fs-xs) var(--code); }
 .st-row.st-risk .st-label > small { color: var(--warn); }
 .st-value { font: var(--fs-xs) var(--code); color: var(--text-2); max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
