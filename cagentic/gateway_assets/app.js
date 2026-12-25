@@ -4601,7 +4601,8 @@ function refreshModelMenu(){
   const at=mm.rows[mm.at], kept=at&&at.getAttribute('aria-selected')!=='true'?at.dataset.m:'', top=$('#mmList').scrollTop;
   renderModelMenu();
   const row=kept?mm.rows.findIndex(it=>it.dataset.m===kept):-1;
-  if(row>=0){ modelMenuMark(row,false); $('#mmList').scrollTop=top; }
+  if(row>=0) modelMenuMark(row,false);
+  $('#mmList').scrollTop=top; // also for whoever scrolled by touch or with the bar, which moves no mark
 }
 // Asks the gateway for another model and answers with what went wrong, if anything did. The
 // header shows the choice at once. One made while another is on its way is sent after it, never

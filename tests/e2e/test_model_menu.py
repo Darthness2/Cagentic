@@ -458,6 +458,21 @@ def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw
     assert gw._model_spec == GEMMA
 
 
+def test_the_open_menu_stays_where_it_was_scrolled_to(gw, pg, ollama) -> None:
+    """The list is asked for again whenever the menu opens, and its answer threw whoever had scrolled
+    by touch or with the scrollbar back to the top."""
+    ollama.names += [f"family{i}:1b" for i in range(40)]
+    pg.evaluate("loadModelCatalog()")
+    pg.click("#modelSwitch")
+    expect(pg.locator("#mmList .mm-item")).to_have_count(43)
+    pg.mouse.move(5, 5)
+    pg.evaluate("$('#mmList').scrollTop=600")
+    ollama.names.append("family40:1b")
+    pg.evaluate("loadModelCatalog()")
+    expect(pg.locator("#mmList .mm-item")).to_have_count(44)
+    assert pg.evaluate("$('#mmList').scrollTop") == 600
+
+
 def test_a_model_that_cant_run_here_says_so_in_the_menu(gw, pg) -> None:
     """The Installed tab said "Can't run" and the menu "Runs well". Choosing it there was refused
     after the menu had closed, and the header showed its name for a moment."""
