@@ -410,6 +410,66 @@ def test_quitting_while_waiting_for_a_terminal_never_installs(monkeypatch, tmp_p
     assert not restarted.is_set()
 
 
+def until(condition) -> None:
+    for _ in range(500):
+        if condition():
+            return
+        threading.Event().wait(0.01)
+    raise AssertionError("it never happened")
+
+
+def test_the_update_waits_for_a_download_and_a_reply(monkeypatch, tmp_path):
+    """The restart threw away the half of a 36 GB model minutes after the click on "Update"."""
+    update = updater.parse_manifest(signed(), KEY)
+    monkeypatch.setattr(updater, "WAIT_FOR_CLI_SECONDS", 0.01)
+    monkeypatch.setattr(updater, "download", lambda u, progress, cancelled=None: tmp_path / "s.exe")
+    launched: list[Path] = []
+    monkeypatch.setattr(updater, "launch_installer", launched.append)
+    states: list[dict] = []
+    restarted = threading.Event()
+    busy_with = ["download"]
+    mgr = updater.UpdateManager(
+        states.append,
+        restarted.set,
+        checker=lambda: update,
+        cli_running=lambda: False,
+        at_work=lambda: busy_with[0],
+    )
+    mgr.check_now()
+    mgr.install()
+    until(lambda: states[-1].get("reason") == "download")
+    busy_with[0] = "reply"
+    until(lambda: states[-1].get("reason") == "reply")
+    assert not launched and not restarted.is_set()
+    busy_with[0] = ""
+    assert restarted.wait(5) and launched
+
+
+def test_restart_now_asks_and_then_does_not_wait_for_the_download(monkeypatch, tmp_path):
+    from test_desktop_app import LOST, downloading_app
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    app = downloading_app(tmp_path, monkeypatch, answers=[False, True])
+    app.gateway.is_busy = lambda: True
+    update = updater.parse_manifest(signed(), KEY)
+    monkeypatch.setattr(updater, "WAIT_FOR_CLI_SECONDS", 60)  # so only the click can end the wait
+    monkeypatch.setattr(updater, "download", lambda u, progress, cancelled=None: tmp_path / "s.exe")
+    launched: list[Path] = []
+    monkeypatch.setattr(updater, "launch_installer", launched.append)
+    app.updates._checker = lambda: update
+    app.updates._cli_running = lambda: False
+    app.updates.check_now()
+    app.updates.install()
+    until(lambda: app.updates.state.get("reason") == "download")
+    app.restart_now()
+    assert app.window.questions[0]["message"] == LOST
+    assert app.window.questions[0]["yes"] == "Restart anyway"
+    assert not launched, "they would rather keep it"
+    app.restart_now()
+    until(lambda: app.window.destroyed)
+    assert launched and len(app.window.questions) == 2, "the restart itself doesn't ask again"
+
+
 def test_a_terminal_started_mid_install_waits_for_it(monkeypatch, capsys):
     held = iter([True, True, False])
     created: list[str] = []

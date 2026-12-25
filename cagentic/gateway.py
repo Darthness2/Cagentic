@@ -31,6 +31,7 @@ import re
 import secrets
 import select
 import socket
+import socketserver
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -262,6 +263,7 @@ def ollama_address(typed: str) -> str:
     return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
 
 
+_CHAT_GONE = "This chat isn't there any more. Was it deleted in another window?"
 _CHAT_BUSY = (
     "It is still being answered in another window. Stop it there, or wait until it is done."
 )
@@ -316,8 +318,18 @@ def _visible_user_indices(messages: list[dict]) -> list[int]:
 
 
 class _GatewayHTTPServer(ThreadingHTTPServer):
-    # Makes a quick stop/start reliable when the old listener is in TIME_WAIT.
-    allow_reuse_address = True
+    # Makes a quick stop/start reliable when the old listener is in TIME_WAIT. Windows doesn't need
+    # that, and the option means something else there: two programs may listen on the same port,
+    # and which of them answers the window is left to chance.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if (exclusive := getattr(socket, "SO_EXCLUSIVEADDRUSE", None)) is not None:  # Windows
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        # Not HTTPServer's, which looks this computer up by name first. Where the network's name
+        # server is slow that takes seconds, with the window waiting, for a name nobody uses.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), self.server_address[1]
 
 
 class _Stream:
@@ -630,6 +642,13 @@ def _spec_for(client: Any, model: str) -> str:
     return f"{local_models.PREFIX}{model}" if isinstance(client, MagnitudeClient) else model
 
 
+def client_problem(provider: str, exc: Exception) -> str:
+    """Why no model of *provider* can be used, as a sentence for the page."""
+    if isinstance(exc, MissingKeyError):
+        return f"{_PROVIDER_NAMES[provider]} needs an API key. Add it in Settings > Models."
+    return str(exc)
+
+
 class Gateway:
     def __init__(self, agent, config: dict, port: int = 8700) -> None:
         self.agent = agent
@@ -638,6 +657,8 @@ class Gateway:
         self.requested_port = port
         self.port_fallback = False
         self.start_notice: str | None = None
+        # What is wrong with the settings this run started with, as a sentence. The window shows it.
+        self.start_problem = ""
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.error: str | None = None
@@ -645,7 +666,7 @@ class Gateway:
         _, configured_name = _parse_model(configured_model)
         self._model_spec = (
             agent.state.active_model_spec
-            or (configured_model if configured_model and configured_name == agent.model else None)
+            or (configured_model if configured_name and configured_name == agent.model else None)
             or agent.model
         )
         _warm_model_cache(config)
@@ -822,7 +843,10 @@ class Gateway:
             or not isinstance(self.requested_port, int)
             or not 1 <= self.requested_port <= 65535
         ):
-            self.error = f"invalid gateway port {self.requested_port!r}; expected 1-65535"
+            self.error = (
+                f"The port in Cagentic's settings, {self.requested_port!r}, isn't one: "
+                "it has to be a number from 1 to 65535."
+            )
             return False
         # Loopback by default — the gateway exposes the full assistant
         # (shell, files, browser, MCP). LAN binding is an explicit opt-in
@@ -835,27 +859,34 @@ class Gateway:
         ports = [self.requested_port]
         if auto_port:
             ports.extend(range(self.requested_port + 1, min(65535, self.requested_port + 20) + 1))
+            # Windows keeps whole blocks of a hundred for itself (Hyper-V, WSL) and refuses all of
+            # them, so in the end whichever one is free.
+            ports.append(0)
         server = None
-        last_error: OSError | None = None
+        taken = False
         for candidate in ports:
             try:
                 server = _GatewayHTTPServer((bind, candidate), _Handler)
                 self.port = int(server.server_address[1])
                 break
             except OSError as e:
-                last_error = e
-                if e.errno not in (errno.EADDRINUSE, 48, 98, 10048):
-                    break
+                _log.info("port %s can't be used: %s", candidate, e)
+                if candidate == self.requested_port:
+                    taken = e.errno in (errno.EADDRINUSE, 48, 98, 10048)
         if server is None:
-            detail = last_error or "no available port"
-            self.error = f"could not bind {bind}:{self.requested_port} ({detail})"
+            self.error = (
+                f"Another program on this computer uses port {self.requested_port}, the only one "
+                "Cagentic may take by its settings. Close that program, then try again."
+                if taken
+                else "Cagentic couldn't open a connection to its own window. A security program "
+                "on this computer may be blocking it. The log file has the details."
+            )
             return False
         self.error = None
         self.port_fallback = self.port != self.requested_port
         if self.port_fallback:
-            self.start_notice = (
-                f"port {self.requested_port} was already in use; started on {self.port} instead"
-            )
+            why = "was already in use" if taken else "can't be used on this computer"
+            self.start_notice = f"port {self.requested_port} {why}; started on {self.port} instead"
         else:
             self.start_notice = None
         server.gateway = self  # type: ignore[attr-defined]
@@ -898,6 +929,7 @@ class Gateway:
             _log.warning("could not advertise the gateway over mDNS", exc_info=True)
 
     def stop(self) -> None:
+        self._stop_learning()
         for errand in list(self._errands):  # a routine that isn't done is due at the next start
             errand.hang_up()
         self.proactive_monitor.stop()
@@ -1348,6 +1380,22 @@ class Gateway:
             # don't pretend we interrupted it.
             self.engine._abort_turn = False
         return got
+
+    def end_replies(self, timeout: float = 3.0) -> None:
+        """Quitting: stop every reply, and wait until what there is of it is in its chat.
+
+        A process that just ended took along a message whose model was still loading. The locks
+        are kept, because nothing may begin any more: a reply's next step would have the model
+        loaded again for nobody.
+        """
+        deadline = time.monotonic() + timeout
+        with self._actors_lock:
+            actors = list(self._actors.values())
+        for actor in actors:
+            self._stop(actor["engine"])
+        self._interrupt_turn(timeout)
+        for actor in actors:
+            actor["lock"].acquire(timeout=max(0.0, deadline - time.monotonic()))
 
     def _stop(self, engine) -> None:
         """End *engine*'s turn now, also while the model hasn't said anything yet.
@@ -1811,7 +1859,7 @@ class Gateway:
                 return {"error": _CHAT_BUSY}
         data = sessions.load(chat_id)
         if not data:
-            return {"error": "It isn't there any more. Was it deleted in another window?"}
+            return {"error": _CHAT_GONE}
         if data.get("project") is not None:
             try:
                 data["project"] = self.validate_project(data["project"])
@@ -2124,7 +2172,7 @@ class Gateway:
         # Current model shown with provider prefix if cloud.
         current = self._model_spec
         models = list(dict.fromkeys(models))
-        if current not in models:
+        if current and current not in models:
             models.insert(0, current)
         raw_gw_cfg = self.config.get("gateway")
         gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}
@@ -2263,29 +2311,12 @@ class Gateway:
     def _ensure_ollama_running(self) -> bool:
         """Start a local, installed Ollama that isn't answering, and wait for it.
 
-        A download is the one place where nothing answering has an obvious fix:
-        Ollama's tray app quits, or restarts to update itself, mid-download. The
-        desktop app already starts Ollama the same way at launch.
+        A download or a load is where nothing answering has an obvious fix: Ollama's tray app
+        quits, or restarts to update itself, in the middle of it.
         """
         from . import desktop
-        from .ollama_client import OllamaError
 
-        client = _build_client(self.config, "ollama")
-        host = str(getattr(client, "host", ""))
-        if not host or not desktop._is_local_host(host):
-            return False
-        command = desktop.ollama_launch_command()
-        if not command or not desktop.start_ollama(command):
-            return False
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            time.sleep(1.0)
-            try:
-                client.list_models()
-                return True
-            except OllamaError:
-                continue
-        return False
+        return desktop.wake_ollama(_build_client(self.config, "ollama")) == ""
 
     def _refresh_model_list(self) -> None:
         """Re-ask every provider for its models, so a fresh download shows up."""
@@ -2725,8 +2756,8 @@ class Gateway:
         return next((m for m in models if self._model_id(m) != deleted), "")
 
     def _select_no_model(self) -> None:
-        """The last model is gone. An empty choice also lets the app's first-run screen offer
-        a model at the next start, where the deleted one's name would only fail."""
+        """The last model is gone. An empty choice is one the app opens with, where the deleted
+        one's name would only fail."""
         with self._model_lock:
             self._model_spec = self.agent.model = ""
             if self._active_emit is None:
@@ -2734,12 +2765,32 @@ class Gateway:
         self.config["model"] = ""
         self._persist_command_config()
 
+    @property
+    def model(self) -> str:
+        """The chosen model's spec, "" while there is none."""
+        return self._model_spec
+
+    def choose_first_model(self, spec: str) -> bool:
+        """Choose *spec* if there is no model yet. Whoever asked for one meanwhile was first."""
+        with self._model_lock:
+            if self._model_spec or not spec:
+                return False
+            return not self.set_model(spec).get("error")
+
     def _model_for_chat(self, spec: str) -> str:
-        """A saved chat's own model, or the selected one if its model has been deleted."""
+        """A saved chat's own model, or the selected one if its model has been deleted.
+
+        The same without a key for it: the chat can still be read, and go on with another model.
+        """
         spec = str(spec or "").strip()
         if not spec or self._model_id(spec) == self._model_id(self._model_spec):
             return self._model_spec
         provider, name = _parse_model(spec)
+        if provider in _PROVIDER_NAMES:
+            try:
+                _build_client(self.config, provider)
+            except MissingKeyError:
+                return self._model_spec
         if provider == "magnitude":
             known = [m["id"] for m in magnitude.engine.known_models()]
             return spec if name in known else self._model_spec
@@ -3491,10 +3542,8 @@ class Gateway:
             return "model name is required"
         try:
             new_client = _build_client(self.config, provider)
-        except MissingKeyError:
-            return f"{_PROVIDER_NAMES[provider]} needs an API key. Add it in Settings > Models."
         except RuntimeError as exc:
-            return str(exc)
+            return client_problem(provider, exc)
         with self._model_lock:
             self.agent.client = self.agent.engine.client = new_client
             self.agent.model = model_name
@@ -3511,9 +3560,14 @@ class Gateway:
         """
         with self._actors_lock:  # these hold a client of their own
             self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
-        if _parse_model(self._model_spec)[0] not in _PROVIDER_NAMES:
+        # Without its key at the start the app runs without a model, and the choice is still there.
+        chosen = self._model_spec or str(self.config.get("model") or "")
+        if _parse_model(chosen)[0] not in _PROVIDER_NAMES:
             return
-        if self._activate_model(self._model_spec) is None:
+        if self._activate_model(chosen) is None:
+            self.start_problem = ""
+            return
+        if not self._model_spec:
             return
         # Without a key none of its models can answer, as if this one had been deleted.
         following = self._model_after(self._model_spec)
@@ -4253,8 +4307,12 @@ class Gateway:
         self, session_id: str, message: str, emit, panels: bool | None = None
     ) -> None:
         actor = self._session_actor(session_id)
-        if actor is None or not actor["lock"].acquire(blocking=False):
-            emit("error", {"text": "session is busy or unavailable"})
+        if actor is None:
+            missing = sessions.load(session_id) is None
+            emit("error", {"text": _CHAT_GONE if missing else NO_MODEL})
+            return
+        if not actor["lock"].acquire(blocking=False):
+            emit("error", {"text": _CHAT_BUSY})
             return
         engine = actor["engine"]
         data = actor["session"]
@@ -4342,7 +4400,7 @@ class Gateway:
                 return {
                     "ok": True,
                     "text": (
-                        f"current model: {self._model_spec}\n"
+                        f"current model: {self._model_spec or 'none'}\n"
                         "use /models, then /model <number|unique words>"
                     ),
                 }
@@ -4395,7 +4453,7 @@ class Gateway:
             groups = (
                 agent.state.tool_groups if agent.state.tool_groups is not None else DEFAULT_GROUPS
             )
-            lines = [f"model:     {self._model_spec}"]
+            lines = [f"model:     {self._model_spec or 'none'}"]
             lines.append(f"name:     {agent.state.user_name or '(not set)'}")
             lines.append(f"workspace: {agent.state.workspace}")
             lines.append(

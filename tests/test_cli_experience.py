@@ -886,7 +886,7 @@ def test_invalid_local_server_ports_return_clean_errors():
     gateway._server = None
     gateway.requested_port = 70000
     assert gateway.start() is False
-    assert gateway.error == "invalid gateway port 70000; expected 1-65535"
+    assert "70000" in gateway.error and "1 to 65535" in gateway.error
 
     browser = BrowserBridge(port=-1)
     assert browser.start() is False

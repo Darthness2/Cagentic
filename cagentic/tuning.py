@@ -27,7 +27,6 @@ A leaf module: it imports nothing from the package but config's dotted lookups.
 
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -115,10 +114,12 @@ def problem(dial: Dial, value: Any) -> str | None:
     if value is None and dial.default is None:
         return None
     if dial.type is object:  # keep_alive: "30m", or a number of seconds (-1 = forever)
-        if value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)):
-            return None
         # Ollama refuses the whole request over a duration it can't read, so a typo here
-        # would fail every message.
+        # would fail every message. So would infinity, which JSON has no word for.
+        if value is None:
+            return None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= 1e9:
+            return None
         if isinstance(value, str) and _DURATION.fullmatch(value.strip()):
             return None
         return f"{dial.key} must be a duration like 30m or 1h, a number of seconds, or null"
@@ -130,7 +131,7 @@ def problem(dial: Dial, value: Any) -> str | None:
         message = f"{dial.key} must be {wanted}, {dial.low:g} or more"
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return message
-    if not math.isfinite(value) or not dial.low <= value <= dial.high:
+    if not dial.low <= value <= dial.high:
         return message
     if dial.type is int and int(value) != value:
         return message

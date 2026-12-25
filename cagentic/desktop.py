@@ -13,9 +13,10 @@ keeps its four dependencies; the Windows and Mac builds bundle it.
 What the shell adds on top of the gateway:
 
 - a branded first screen the instant the window opens, while the runtime boots behind it;
-- first-run setup in that screen: start Ollama if it is installed but not running, point at the
-  download if it isn't, and fetch a starter model when there are none — so someone who has never
-  seen a terminal gets from double-click to a chat;
+- the start itself: Ollama is started if it is installed but not running, behind the page. The app
+  always opens, with the chosen model, an installed one or none (the first one is chosen and
+  downloaded in the app). Only a missing Ollama has something to say before that, and it can be
+  skipped;
 - one instance: launching it again brings the existing window forward instead of starting a
   second gateway;
 - native chrome that follows the app's theme (the Windows title bar goes dark with it), the
@@ -28,6 +29,9 @@ gateway, routines and the extension keep running; quitting stops the gateway wit
 
 from __future__ import annotations
 
+import atexit
+import errno
+import ipaddress
 import json
 import logging
 import os
@@ -39,10 +43,9 @@ import sys
 import threading
 import time
 import webbrowser
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from . import __version__, config, desktop_background, updater
 
@@ -57,77 +60,12 @@ WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2
 BACKGROUND = {"dark": "#000000", "light": "#ffffff"}
 
 
-# --------------------------------------------------------------------------- starter models --
+# What the start screen says about an error nobody foresaw. Its own words go to the log: "Port out
+# of range 0-65535" helps nobody who only opened an app.
+UNEXPECTED = "Something went wrong that Cagentic didn't expect. The log has the details."
 
 
-@dataclass(frozen=True)
-class StarterModel:
-    id: str
-    name: str
-    blurb: str
-    size: str
-    min_ram_gb: int
-
-
-# Two, because the choice that matters on first run is size against capability and more options
-# would only hide that. Both call tools natively, which the agent loop leans on; a model that
-# can't would fall back to the text protocol and feel worse than it is. Anything else is a
-# download away from the model menu once the app is open.
-STARTER_MODELS = (
-    StarterModel(
-        "qwen3:8b",
-        "Qwen 3 · 8B",
-        "Sharper reasoning and tool use. Best with 16 GB of memory.",
-        "5.2 GB",
-        16,
-    ),
-    StarterModel(
-        "llama3.2",
-        "Llama 3.2 · 3B",
-        "Quick and light. Runs well on almost any recent computer.",
-        "2.0 GB",
-        0,
-    ),
-)
-
-
-def total_memory_gb() -> float | None:
-    """Physical memory, to order the starter models. None when it can't be read."""
-    try:
-        if sys.platform == "win32":
-            import ctypes
-
-            class _MemoryStatus(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            status = _MemoryStatus()
-            status.dwLength = ctypes.sizeof(_MemoryStatus)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
-                return status.ullTotalPhys / 1024**3
-            return None
-        pages = os.sysconf("SC_PHYS_PAGES")
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        return pages * page_size / 1024**3
-    except (AttributeError, OSError, ValueError):
-        return None
-
-
-def starter_models(memory_gb: float | None) -> list[StarterModel]:
-    """The starter models, the one this machine can run comfortably first."""
-    models = list(STARTER_MODELS)
-    if memory_gb is None or memory_gb < STARTER_MODELS[0].min_ram_gb:
-        models.sort(key=lambda m: m.min_ram_gb)
-    return models
+# --------------------------------------------------------------------------- the first model --
 
 
 def pick_installed_model(
@@ -160,6 +98,12 @@ def pick_installed_model(
     return next((str(m["name"]) for m in sorted(here, key=rank) if not problem(m)), None)
 
 
+def first_model(client: Any) -> str:
+    """What the app uses while nobody has chosen a model: the best installed one, or ""."""
+    models = client.list_models_detailed()
+    return pick_installed_model(models, lambda model: _cant_run(client, model)) or ""
+
+
 def _cant_run(client: Any, model: dict) -> str:
     """Why this Ollama can't run one of its own models, or ""."""
     from . import ollama_support
@@ -177,13 +121,35 @@ def _cant_run(client: Any, model: dict) -> str:
 
 # Seconds between two looks for an Ollama that wasn't there.
 OLLAMA_POLL = 3.0
+# How long the start waits to hear whether Ollama is there, and which models it has.
+OLLAMA_GLANCE = 1.5
+# The same while it is being started.
+OLLAMA_LOOK = 0.25
+# How long Ollama may take to come up. A Windows computer that was just switched on needs 20 s and
+# more for it. Nobody waits in front of this: the app is open meanwhile.
+OLLAMA_PATIENCE = 90.0
 
 
 def _is_local_host(host: str) -> bool:
-    from urllib.parse import urlparse
+    name = (urlparse(host if "://" in host else f"http://{host}").hostname or "").lower()
+    if name in ("localhost", ""):
+        return True
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
 
-    hostname = (urlparse(host if "://" in host else f"http://{host}").hostname or "").lower()
-    return hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "")
+
+def _can_start(host: str) -> bool:
+    """Whether an Ollama started by Cagentic would answer at *host*.
+
+    Not one behind https or a path, even on this computer: Ollama serves neither itself, so that
+    is a proxy's address, and one started here would answer somewhere else.
+    """
+    at = urlparse(host)
+    ours = _is_local_host(host) and at.scheme == "http" and at.path in ("", "/")
+    return ours and ollama_launch_command() is not None
 
 
 def ollama_launch_command() -> list[str] | None:
@@ -191,27 +157,38 @@ def ollama_launch_command() -> list[str] | None:
 
     The desktop app is preferred over a bare `ollama serve` where there is one: it is what the
     person installed, it puts Ollama in the tray where they expect it, and it keeps running
-    after Cagentic closes the way it would have if they had started it themselves.
+    after Cagentic closes the way it would have if they had started it themselves. It is told to
+    stay hidden and to skip its own updates, as Ollama's own command line does when it starts it:
+    otherwise it opens a chat window of its own, on top of ours or out of nowhere at sign-in.
     """
     if sys.platform == "win32":
         local = os.environ.get("LOCALAPPDATA", "")
         app = Path(local) / "Programs" / "Ollama" / "ollama app.exe"
         if local and app.is_file():
-            return [str(app)]
+            return [str(app), "hidden", "--fast-startup"]
     elif sys.platform == "darwin":
         if Path("/Applications/Ollama.app").is_dir():
-            return ["open", "-g", "-a", "Ollama"]
+            return ["open", "-g", "-j", "-a", "Ollama", "--args", "--fast-startup"]
     binary = shutil.which("ollama")
     return [binary, "serve"] if binary else None
 
 
-def start_ollama(command: list[str]) -> bool:
-    """Start Ollama detached from this process, so closing Cagentic leaves it running."""
+def start_ollama(command: list[str], host: str = "") -> Any:
+    """Start Ollama detached from this process, so closing Cagentic leaves it running.
+
+    Returns its process, or None when there was nothing to start. *host* is where Cagentic looks
+    for it: on another port than its usual one it has to be told, or the wait would be in vain.
+    """
+    env = dict(os.environ)
+    at = urlparse(host)
+    if at.port not in (None, 11434) and not env.get("OLLAMA_HOST"):
+        env["OLLAMA_HOST"] = at.netloc
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
+        "env": env,
     }
     if sys.platform == "win32":
         flags = 0
@@ -221,137 +198,110 @@ def start_ollama(command: list[str]) -> bool:
     else:
         kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(command, **kwargs)  # noqa: S603 - a fixed, located binary
-        return True
+        return subprocess.Popen(command, **kwargs)  # noqa: S603 - a fixed, located binary
     except OSError:
         _log.warning("could not start Ollama with %s", command, exc_info=True)
-        return False
+        return None
 
 
-class PullCancelled(Exception):
-    pass
+class _Start:
+    """One start of an Ollama, for everybody who waits for it."""
+
+    def __init__(self) -> None:
+        self.over = threading.Event()
+        self.problem = ""
 
 
-PULL_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 15.0, 30.0)
+_starts: dict[str, _Start] = {}  # the newest of each address
+_starts_lock = threading.Lock()
 
 
-def pull_model(
-    host: str,
-    model: str,
-    on_progress: Callable[[dict], None],
-    cancelled: threading.Event,
-) -> None:
-    """Download a model through Ollama's /api/pull, reporting combined progress.
+def ollama_is_starting(host: str) -> bool:
+    """Whether Cagentic is starting the Ollama at *host* at this moment."""
+    with _starts_lock:
+        start = _starts.get(host)
+    return start is not None and not start.over.is_set()
 
-    Ollama streams one line per layer update; the totals here add the layers up, so the bar
-    describes the whole download rather than restarting at every layer. A first-run download
-    is the first thing a new person sees, so it retries what passes on its own (a dropped
-    connection, a damaged piece) the way the model browser does, and fails with
-    `model_hub.explain_pull_error`'s sentence rather than a requests traceback.
+
+def wake_ollama(client: Any, patience: float | None = None) -> str:
+    """Start an installed Ollama that isn't running, and wait until it answers.
+
+    Returns "" once it does, otherwise why it doesn't, as a sentence for a person. The start of
+    the app, a message, a download and a button on the page can all find it missing in the same
+    second. Each used to start one of its own; now the first does and the others wait with it.
     """
-    from . import pull_cleanup
-    from .ollama_client import OllamaClient
+    with _starts_lock:
+        start = _starts.get(client.host)
+        if start is None or start.over.is_set():
+            start = _starts[client.host] = _Start()
+            threading.Thread(
+                target=_wake, args=(client, start), name="cagentic-ollama-start", daemon=True
+            ).start()
+    # A little longer than the start itself, which says better what is wrong.
+    if not start.over.wait(OLLAMA_PATIENCE + 10 if patience is None else patience):
+        return "Ollama is taking long to start."
+    return start.problem
 
-    client = OllamaClient(host)
-    unfinished = pull_cleanup.Unfinished(client, model)
+
+def _wake(client: Any, start: _Start) -> None:
     try:
-        _pull_with_retries(client, host, model, on_progress, cancelled, unfinished.saw)
+        start.problem = _bring_up(client)
     except Exception:
-        # Whatever can't be deleted yet is cleared by the gateway once the app is up.
-        unfinished.discard()
-        raise
-    unfinished.finished()
-
-
-def _pull_with_retries(
-    client: Any,
-    host: str,
-    model: str,
-    on_progress: Callable[[dict], None],
-    cancelled: threading.Event,
-    saw: Callable[[str], None],
-) -> None:
-    from . import pull_repair
-    from .model_hub import explain_pull_error
-
-    layers: dict[str, tuple[int, int]] = {}
-    started = time.monotonic()
-    failures = 0
-    repaired = False
-    while True:
-        before = sum(done for done, _ in layers.values())
-        try:
-            _pull_once(client, model, layers, started, on_progress, cancelled, saw)
-            return
-        except PullCancelled:
-            raise
-        except Exception as exc:
-            if cancelled.is_set():
-                raise PullCancelled() from exc
-            raw = str(exc) or exc.__class__.__name__
-            friendly, retryable = explain_pull_error(raw, model)
-            _log.warning("pull of %s failed: %s", model, raw)
-            if not repaired and pull_repair.is_damaged_leftover(raw):
-                repaired = True
-                if pull_repair.clear_damaged_leftovers(host):
-                    continue
-            if sum(done for done, _ in layers.values()) > before:
-                failures = 0
-            failures += 1
-            if not retryable or failures > len(PULL_RETRY_DELAYS):
-                raise RuntimeError(friendly) from exc
-            delay = PULL_RETRY_DELAYS[failures - 1]
-            on_progress(
-                {
-                    "status": f"{friendly} Trying again in {delay:g}s…",
-                    "completed": sum(done for done, _ in layers.values()),
-                    "total": sum(size for _, size in layers.values()),
-                    "rate": 0,
-                    "retrying": True,
-                }
-            )
-            if cancelled.wait(delay):
-                raise PullCancelled() from exc
-
-
-def _pull_once(
-    client: Any,
-    model: str,
-    layers: dict[str, tuple[int, int]],
-    started: float,
-    on_progress: Callable[[dict], None],
-    cancelled: threading.Event,
-    saw: Callable[[str], None],
-) -> None:
-    stream = client.pull_stream(model)
-    try:
-        for event in stream:
-            if cancelled.is_set():
-                raise PullCancelled()
-            if event.get("error"):
-                raise RuntimeError(str(event["error"]))
-            digest = event.get("digest")
-            if digest and event.get("total"):
-                saw(str(digest))
-                layers[digest] = (int(event.get("completed") or 0), int(event["total"]))
-            completed = sum(done for done, _ in layers.values())
-            total = sum(size for _, size in layers.values())
-            elapsed = max(time.monotonic() - started, 0.001)
-            on_progress(
-                {
-                    "status": str(event.get("status") or ""),
-                    "completed": completed,
-                    "total": total,
-                    "rate": completed / elapsed if completed else 0,
-                }
-            )
-            if event.get("status") == "success":
-                return
+        _log.exception("starting Ollama failed")
+        start.problem = "Ollama couldn't be started. Open it yourself, then try again."
     finally:
-        close = getattr(stream, "close", None)
-        if close is not None:
-            close()  # closing the connection is how Ollama is told to stop
-    raise RuntimeError("Ollama closed the download before it finished")
+        start.over.set()
+
+
+def _bring_up(client: Any) -> str:
+    from .model_memory import _not_running
+
+    state = ollama_state(client)
+    if state == "running":
+        return ""
+    command = ollama_launch_command()
+    if state == "stopped" and _is_local_host(client.host) and command is None:
+        return "Ollama isn't installed on this computer."
+    process = None
+    if state == "stopped":
+        if command is None or not _can_start(client.host):
+            return _not_running(client.host)
+        process = start_ollama(command, client.host)
+        if process is None:
+            return "Ollama couldn't be started. Open it yourself, then try again."
+        _log.info("starting Ollama")
+    deadline = time.monotonic() + OLLAMA_PATIENCE
+    while time.monotonic() < deadline:
+        time.sleep(OLLAMA_LOOK)
+        # Asked before the look: one that lost its port to another Ollama has ended, too.
+        ended = getattr(process, "poll", lambda: None)()
+        state = ollama_state(client)
+        if state == "running":
+            return ""
+        if ended and state == "stopped":
+            return "Ollama was started but stopped again. Open it yourself to see what it says."
+    did = "was started, but it" if process else "is running, but it"
+    return f"Ollama {did} doesn't answer. Restart it, then try again."
+
+
+def ollama_state(client: Any, timeout: float | tuple[float, float] = 2.0) -> str:
+    """ "running", "slow" when it is there but doesn't answer in time, or "stopped".
+
+    *timeout* as `requests` takes it: one for both, or one to connect and one for the answer.
+    """
+    import requests
+
+    from .ollama_client import OllamaError, OllamaUnreachableError
+
+    try:
+        client.loaded_models(strict=True, timeout=timeout)
+        return "running"
+    except OllamaUnreachableError:
+        return "stopped"
+    except OllamaError as exc:
+        # Windows takes over two seconds to say that nobody listens at a port of this computer. A
+        # program that does listen is connected to at once, however busy it is.
+        return "stopped" if isinstance(exc.__cause__, requests.ConnectTimeout) else "slow"
 
 
 # ------------------------------------------------------------------- preferences & theme ----
@@ -441,7 +391,26 @@ def apply_windows_chrome(hwnd: int, dark: bool) -> None:
 # ---------------------------------------------------------------------- single instance -----
 
 
+# Seconds between two looks at a download while "Quit anyway?" is open, for its numbers.
+ASK_AGAIN = 2.0
+
+
+def windows_is_ending() -> bool:
+    """Whether Windows is shutting down, restarting or signing the person out right now."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.user32.GetSystemMetrics(0x2000))  # SM_SHUTTINGDOWN
+    except Exception:
+        return False
+
+
 RUNNING_MUTEX = "CagenticDesktopRunning"
+# Seconds a quit waits for the runtime's clean-up before the process ends regardless. The clean-up
+# has a limit of its own (`cli.SHUTDOWN_PATIENCE`), so this is for one that never came to it.
+SHUTDOWN_GRACE = 12.0
 _running_mutex: object = None
 
 
@@ -463,42 +432,89 @@ def _hold_running_mutex() -> None:
 
 
 class SingleInstance:
-    """One window per user. A second launch asks the first to come forward, then exits.
+    """One Cagentic per person. A second launch asks the first to come forward, then ends.
 
-    The running instance listens on an ephemeral loopback port and writes that port, with a
-    random key, to a file only this user can read. A fixed port would collide with whatever
-    else picked the same number; the key means nothing else on the machine can poke the window.
+    The running one listens on an ephemeral loopback port and writes that port, with a random key,
+    to a file only this user can read. A fixed port would collide with whatever else picked the
+    same number; the key means nothing else on the machine can poke the window.
+
+    It also holds a lock, which the system takes back when the process ends, however it ends. Of
+    two launches in the same moment only one gets it, where both used to find nobody and stay.
+    And a launch that comes while the last Cagentic is still quitting waits for it: that one stops
+    its downloads, frees its models, ends its Magnitude and writes the chat down, and a new one
+    beside it had its model taken away and its usual port in use.
     """
 
-    def __init__(self, on_show: Callable[[], None]) -> None:
+    def __init__(self, on_show: Callable[[], None], ending: Callable[[], str] = lambda: "") -> None:
         self._on_show = on_show
+        self._ending = ending  # why this one doesn't come forward any more, or ""
         self._path = _desktop_dir() / "instance.json"
         self._server: socket.socket | None = None
         self._key = secrets.token_hex(16)
+        self._lock_file: Any = None
 
-    def signal_existing_quietly(self) -> bool:
-        """True if another instance is running, without asking it to show its window."""
-        return self._send("ping")
+    def stays(self, quietly: bool = False) -> bool:
+        """Whether this launch is the one that goes on; else the running one has been told.
 
-    def signal_existing(self) -> bool:
-        """True if another instance answered and was asked to show itself."""
-        return self._send("show")
+        *quietly* is for a launch at sign-in, which nobody asked to see a window of.
+        """
+        deadline = time.monotonic() + 5
+        while True:
+            answer = self._ask("ping" if quietly else "show")
+            if answer in ("ok", "updating"):  # an update opens the new version by itself
+                return False
+            if answer == "quitting" or self._lock() or time.monotonic() > deadline:
+                self._claim()
+                return True
+            # Somebody has the lock and doesn't answer: it was launched in the same moment.
+            time.sleep(0.05)
 
-    def _send(self, verb: str) -> bool:
+    def alone(self) -> bool:
+        """Whether no other Cagentic is left, not even one that is quitting."""
+        return self._lock()
+
+    def _ask(self, verb: str) -> str:
+        """What a running Cagentic says: "ok", "quitting", "updating"; "" when there is none."""
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
             port, key = int(data["port"]), str(data["key"])
         except (OSError, ValueError, KeyError, TypeError):
-            return False
+            return ""
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1.0) as conn:
                 conn.sendall(f"{key} {verb}\n".encode())
                 conn.settimeout(2.0)
-                return conn.recv(16).strip() == b"ok"
-        except OSError:
-            return False  # stale file from a crash: this launch takes over
+                return conn.recv(16).decode("ascii", "replace").strip()
+        except (OSError, OverflowError):
+            return ""  # stale file from a crash: this launch takes over
 
-    def claim(self) -> None:
+    def _lock(self) -> bool:
+        """Get the lock, or see that it is ours already. True as well where nothing can be locked."""
+        if self._lock_file is not None:
+            return True
+        try:
+            file = open(self._path.with_suffix(".lock"), "a+b")  # noqa: SIM115 - held until the end
+        except OSError:
+            return True
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+                file.close()
+                return False
+            _log.debug("no lock for the running instance", exc_info=True)
+        self._lock_file = file
+        return True
+
+    def _claim(self) -> None:
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.bind(("127.0.0.1", 0))
         server.listen(4)
@@ -523,11 +539,14 @@ class SingleInstance:
                 try:
                     conn.settimeout(2.0)
                     line = conn.recv(128).decode("utf-8", "replace").strip()
-                    if line == f"{self._key} ping":
-                        conn.sendall(b"ok\n")
-                    elif line == f"{self._key} show":
-                        conn.sendall(b"ok\n")
-                        self._on_show()
+                    if line not in (f"{self._key} ping", f"{self._key} show"):
+                        continue
+                    ending = self._ending()
+                    conn.sendall(f"{ending or 'ok'}\n".encode())
+                    if line.endswith("show") and not ending:
+                        # On a thread of its own: a window that is only just coming up holds it for
+                        # seconds, and the next launch would take that silence for nobody.
+                        threading.Thread(target=self._on_show, daemon=True).start()
                 except OSError:
                     pass
 
@@ -542,8 +561,11 @@ class SingleInstance:
             data = json.loads(self._path.read_text(encoding="utf-8"))
             if data.get("key") == self._key:
                 self._path.unlink()
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             pass
+        if self._lock_file is not None:
+            self._lock_file.close()
+            self._lock_file = None
 
 
 # ------------------------------------------------------------------------------ logging -----
@@ -634,11 +656,8 @@ class DesktopApi:
     def get_ollama(self) -> None:
         webbrowser.open(OLLAMA_DOWNLOAD_URL)
 
-    def pull_model(self, model: str) -> None:
-        self._app.start_pull(str(model))
-
-    def cancel_pull(self) -> None:
-        self._app.cancel_pull()
+    def skip_setup(self) -> None:
+        self._app.skip_setup()
 
     def open_logs(self) -> None:
         open_folder(self._app.log_path.parent)
@@ -649,8 +668,18 @@ class DesktopApi:
     def install_update(self) -> None:
         self._app.updates.install()
 
+    def restart_now(self) -> None:
+        # On a thread of its own, as the page waits for this call to return.
+        threading.Thread(target=self._app.restart_now, daemon=True).start()
+
     def dismiss_update(self) -> None:
         self._app.updates.dismiss()
+
+    def answer_quit(self, yes: bool) -> None:
+        self._app.answer_quit(yes is True)
+
+    def dismiss_notice(self) -> None:
+        self._app.dismiss_notice()
 
     def open_release_notes(self) -> None:
         page = self._app.updates.state.get("release_page")
@@ -698,31 +727,74 @@ class DesktopApp:
         self._try_lock = threading.Lock()
         self._watch_over = threading.Event()
         self._loaded = threading.Event()
-        self._pull_cancel = threading.Event()
-        self._pulling = False
+        self._screen = ""  # what the start screen shows, or will once it is loaded
+        self._skipped = False  # open without Ollama: the person said so
         self._runtime: threading.Thread | None = None
         self._runtime_code: int | None = None
-        self._ollama_host = "http://localhost:11434"
         self._geometry: dict[str, int] = {}
         self.tray: desktop_background.Tray | None = None
-        self.background = False  # launched at sign-in: no window until something needs one
+        self.instance: SingleInstance | None = None
         self._quitting = False
+        self._updating = False  # quitting so that an update can replace the app
+        self._asking = threading.Lock()  # held while "Quit anyway?" is open
+        self._answered = threading.Event()
+        self._agreed = False
         self._window_hidden = False
         self.updates = updater.UpdateManager(
-            on_change=self._push_update_state, on_restart=self._restart_for_update
+            on_change=self._push_update_state,
+            on_restart=self._restart_for_update,
+            at_work=self._restart_cuts_off,
         )
 
-    # -- splash ------------------------------------------------------------
+    # -- the page ----------------------------------------------------------
+
+    def _wait(self, event: threading.Event, seconds: float) -> None:
+        """Wait for *event*, but not past the app's quit."""
+        deadline = time.monotonic() + seconds
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            if event.wait(0.05):
+                return
+
+    def _run_js(self, script: str, *, wait: float = 5.0, failed: str = "") -> Any:
+        """Run a script in the page, and give back what it comes to, or None without an answer.
+        *failed* is what the log says when that didn't work.
+
+        On a thread of its own, because pywebview waits for the page's answer without a limit, and
+        a page being replaced or a window being closed never gives one. The start of the app runs
+        on a thread the process waits for, so quitting during it left an invisible process behind.
+        """
+        done = threading.Event()
+        answer: list[Any] = [None]
+
+        def run() -> None:
+            try:
+                answer[0] = self.window.evaluate_js(script)
+            except Exception:
+                level = logging.WARNING if failed else logging.DEBUG
+                _log.log(level, failed or "the page didn't take a script", exc_info=True)
+            finally:
+                done.set()
+
+        threading.Thread(target=run, name="cagentic-page", daemon=True).start()
+        self._wait(done, wait)
+        return answer[0]
 
     def splash(self, view: str, **fields: Any) -> None:
+        """What the start screen shows from now on.
+
+        The start doesn't wait for the window, which on Windows takes a second or two to come up
+        cold: it draws the newest of these when it is there (`on_loaded`).
+        """
         if self.window is None or self.gateway is not None:
             return
-        self._loaded.wait(10)
-        payload = json.dumps({"view": view, **fields})
-        try:
-            self.window.evaluate_js(f"window.cagenticSplash && cagenticSplash.show({payload})")
-        except Exception:
-            _log.debug("splash update failed", exc_info=True)
+        self._screen = json.dumps({"view": view, **fields})
+        if self._loaded.is_set():
+            self._draw()
+
+    def _draw(self, wait: float = 5.0) -> None:
+        if self._screen:
+            script = f"window.cagenticSplash && cagenticSplash.show({self._screen})"
+            self._run_js(script, wait=wait)
 
     def status(self, text: str) -> None:
         self.splash("starting", status=text)
@@ -732,6 +804,11 @@ class DesktopApp:
     def retry(self) -> None:
         self._retry.set()
 
+    def skip_setup(self) -> None:
+        """Open the app as it is. Ollama can be installed or started later, from in there."""
+        self._skipped = True
+        self._retry.set()
+
     def set_theme(self, theme: str) -> None:
         if theme == self.theme and self.prefs.get("theme") == theme:
             return
@@ -739,44 +816,6 @@ class DesktopApp:
         self.prefs["theme"] = theme
         save_prefs(self.prefs)
         self._apply_chrome()
-
-    def start_pull(self, model: str) -> None:
-        if self._pulling:
-            return
-        allowed = {m.id: m for m in STARTER_MODELS}
-        if model not in allowed:
-            return
-        self._pulling = True
-        self._pull_cancel.clear()
-        threading.Thread(target=self._pull, args=(allowed[model],), daemon=True).start()
-
-    def cancel_pull(self) -> None:
-        self._pull_cancel.set()
-
-    def _pull(self, model: StarterModel) -> None:
-        last = [0.0]
-
-        def progress(p: dict) -> None:
-            now = time.monotonic()
-            # The page needs ~7 updates a second, not hundreds. A retry notice always goes
-            # through: it follows the last progress line within milliseconds, so the throttle
-            # dropped it, and the screen sat frozen through the whole wait with no reason given.
-            if p.get("retrying") or now - last[0] >= 0.15:
-                last[0] = now
-                self.splash("pulling", name=model.name, **p)
-
-        self.splash("pulling", name=model.name, completed=0, total=0, status="Connecting…")
-        try:
-            pull_model(self._ollama_host, model.id, progress, self._pull_cancel)
-        except PullCancelled:
-            _log.info("pull of %s cancelled", model.id)
-        except Exception as exc:
-            _log.warning("pull of %s failed", model.id, exc_info=True)
-            self.splash("error", title="The download didn't finish", detail=str(exc))
-            self._pulling = False
-            return
-        self._pulling = False
-        self._retry.set()  # back through preparation, which now finds the model
 
     # -- window chrome -----------------------------------------------------
 
@@ -794,32 +833,61 @@ class DesktopApp:
 
     def on_shown(self) -> None:
         self._apply_chrome()
+        if sys.platform == "win32":
+            self._let_windows_end()
+
+    def _let_windows_end(self) -> None:
+        """Don't hold up a shutdown, a restart or a sign-out of Windows, or a setup program.
+
+        Windows asks every window whether it may end, and pywebview passes that on as one more
+        click on the close button. "No, hidden instead" stopped the shutdown, with "This app is
+        preventing you from shutting down" on the screen. This runs after pywebview's own handler.
+        """
+
+        def on_form_closing(sender: Any, args: Any) -> None:
+            if str(args.CloseReason) == "WindowsShutDown":
+                self._quitting = True
+                args.Cancel = False
+
+        try:
+            self.window.native.FormClosing += on_form_closing
+        except Exception:
+            _log.warning("Cagentic may hold up a shutdown of Windows", exc_info=True)
 
     def on_loaded(self) -> None:
         self._loaded.set()
-        if self.gateway is not None:
+        if self.gateway is None:
+            self._draw(wait=0)
+        else:
             # Off the event thread: evaluate_js waits on the page, and the page is still settling.
-            threading.Thread(target=self._inject_update_card, daemon=True).start()
+            threading.Thread(target=self._inject_cards, daemon=True).start()
 
     # -- updates -----------------------------------------------------------
 
-    def _inject_update_card(self) -> None:
+    def _inject_cards(self) -> None:
         try:
             script = _asset_path("update.js").read_text(encoding="utf-8")
-            self.window.evaluate_js(script)
-            self._push_update_state(self.updates.state)
-        except Exception:
-            _log.warning("could not add the update card", exc_info=True)
+        except OSError:
+            _log.warning("the update card is missing", exc_info=True)
+            return
+        self._run_js(script, failed="could not add the update card")
+        self._push_update_state(self.updates.state)
+        if problem := self.gateway.start_problem:
+            self._run_js(
+                f"window.cagenticUpdate && cagenticUpdate.notice({json.dumps(problem)})",
+                failed="could not show what is wrong with the settings",
+            )
+
+    def dismiss_notice(self) -> None:
+        self.gateway.start_problem = ""
 
     def _push_update_state(self, state: dict) -> None:
         if self.window is None or self.gateway is None:
             return
-        try:
-            self.window.evaluate_js(
-                f"window.cagenticUpdate && cagenticUpdate.render({json.dumps(state)})"
-            )
-        except Exception:
-            _log.warning("could not update the update card", exc_info=True)
+        self._run_js(
+            f"window.cagenticUpdate && cagenticUpdate.render({json.dumps(state)})",
+            failed="could not update the update card",
+        )
         if state.get("step") == "available" and self._window_hidden and self.tray is not None:
             self.tray.notify(f"Cagentic {state.get('version')} is available. Open it to update.")
 
@@ -838,7 +906,21 @@ class DesktopApp:
 
     def _restart_for_update(self) -> None:
         """The installer is running: quit for real so it can replace the files, then it reopens us."""
-        self.quit()
+        self._updating = True
+        self._quit_now()
+
+    def _restart_cuts_off(self) -> str:
+        """What an update waits for, in `UpdateManager`'s words."""
+        if self.gateway is None:
+            return ""
+        if self._lost_by_quitting():
+            return "download"
+        return "reply" if self.gateway.is_busy() else ""
+
+    def restart_now(self) -> None:
+        """The update card's "Restart now", while a download holds the update off."""
+        if self._agrees("Restart Cagentic?", "Restart anyway"):
+            self.updates.do_not_wait()
 
     def on_resized(self, width: int, height: int) -> None:
         self._geometry.update(width=int(width), height=int(height))
@@ -852,8 +934,14 @@ class DesktopApp:
         Returning False cancels the close. The hide itself runs on another thread because
         this handler runs inside WinForms' own closing event.
         """
-        if self._quitting or self.tray is None or not self.tray.running:
+        if self._quitting or windows_is_ending():
             return True
+        if self.tray is None or not self.tray.running:
+            if not self._lost_by_quitting():
+                return True
+            # Asked on another thread too, for as long as the person takes to answer.
+            threading.Thread(target=self.quit, name="cagentic-quit", daemon=True).start()
+            return False
         self._remember_geometry()
         threading.Thread(target=self._hide, name="cagentic-hide", daemon=True).start()
         if not self.prefs.get("tray_hint_shown"):
@@ -879,9 +967,74 @@ class DesktopApp:
 
             desktop_macos.set_dock_visible(False)
 
+    # -- quitting ----------------------------------------------------------
+
     def quit(self) -> None:
-        """Quit for real: from the tray menu, which is the only Quit while the tray runs."""
+        """Quit for real, once the person knows what that throws away: from the tray, with Cmd+Q,
+        or with the close button where there is no tray.
+
+        It comes back when that is decided, so call it from a thread that nothing else needs.
+        """
+        if self._agrees("Quit Cagentic?", "Quit anyway"):
+            self._quit_now()
+
+    def _lost_by_quitting(self) -> str:
+        """The gateway's sentence about the downloads a quit would throw away, or "" for nothing."""
+        warning = getattr(self.gateway, "quit_warning", None)
+        try:
+            return str(warning() or "") if callable(warning) else ""
+        except Exception:
+            _log.warning("could not tell what a quit would throw away", exc_info=True)
+            return ""
+
+    def _agrees(self, title: str, yes: str) -> bool:
+        """Whether nothing is lost, or the person says that this is all right.
+
+        A download that ends while they think it over ends the question as well: they had asked for
+        the quit, and there is nothing left to say against it.
+        """
+        if not self._asking.acquire(blocking=False):
+            self.bring_forward()  # asked already, perhaps behind another window
+            return False
+        asked = False
+        self._answered.clear()
+        try:
+            while (lost := self._lost_by_quitting()) and not self._stop.is_set():
+                if not asked:
+                    self.bring_forward()
+                    asked = True
+                question = {"title": title, "message": lost, "yes": yes, "no": "Keep downloading"}
+                if not self._ask_page(question):
+                    return self._ask_in_a_box(title, f"{lost}\n\n{yes}?")
+                if self._answered.wait(ASK_AGAIN):
+                    return self._agreed
+            return True
+        finally:
+            if asked and not self._answered.is_set():
+                self._ask_page(None)
+            self._asking.release()
+
+    def _ask_page(self, question: dict | None) -> bool:
+        ask = f"window.cagenticUpdate ? cagenticUpdate.ask({json.dumps(question)}) : false"
+        return self._run_js(ask, wait=3.0) is True
+
+    def _ask_in_a_box(self, title: str, question: str) -> bool:
+        """The system's own message box, for a page that doesn't answer. With neither of them there
+        is nobody to ask, and the person did say "quit"."""
+        try:
+            return self.window.create_confirmation_dialog(title, question) is not False
+        except Exception:
+            _log.warning("could not ask before quitting", exc_info=True)
+            return True
+
+    def answer_quit(self, yes: bool) -> None:
+        self._agreed = yes
+        self._answered.set()
+
+    def _quit_now(self) -> None:
         self._quitting = True
+        # Before the window goes, which can take a while when it is only just opening.
+        self._end()
         self.updates.stop()
         if self.tray is not None:
             self.tray.stop()
@@ -890,6 +1043,15 @@ class DesktopApp:
         except Exception:
             _log.debug("window already gone", exc_info=True)
             self.on_closed()
+
+    def end_with_the_session(self) -> None:
+        """macOS ends the process as soon as this returns. Nobody can be asked any more, so what a
+        download had is removed at the next start, which says that it didn't finish."""
+        self._quitting = True
+        self._remember_geometry()
+        self._end()
+        if self._runtime is not None:
+            self._runtime.join(5)  # a logout waits for this
 
     def _remember_geometry(self) -> None:
         if self._geometry:
@@ -900,7 +1062,16 @@ class DesktopApp:
         self._remember_geometry()
         if self.tray is not None:
             self.tray.stop()
-        self._pull_cancel.set()
+        self._end()
+
+    def ending(self) -> str:
+        """What another launch is told: "" while this Cagentic is here to come forward."""
+        if self._updating:
+            return "updating"
+        return "quitting" if self._stop.is_set() else ""
+
+    def _end(self) -> None:
+        """Tell everything that is running or waiting to come to an end."""
         self._stop.set()
         self._watch_over.set()
         self._retry.set()
@@ -932,100 +1103,109 @@ class DesktopApp:
             # tray then failed to start there was no way to reach the app at all short of
             # launching it a second time, so it shows itself instead.
             self.bring_forward()
-        try:
-            while not self._stop.is_set():
+        self._let_the_last_one_finish()
+        while not self._stop.is_set():
+            try:
                 model = self._prepare()
-                if model is None and self.background:
-                    # A setup screen is up (Ollama missing, no model); in a sign-in launch
-                    # nobody would see it, so this is the moment the window has to appear.
-                    self.background = False
-                    self.bring_forward()
-                if model is not None:
+                if model is not None and not self._stop.is_set():
                     self._run(model)
-                    if self.gateway is not None or self._stop.is_set():
-                        return
-                self._retry.wait()
-                self._retry.clear()
-        except Exception as exc:  # never leave a frozen splash behind
-            _log.exception("desktop boot failed")
-            self.splash("error", detail=str(exc))
+            except Exception:  # never leave a frozen splash behind
+                _log.exception("desktop boot failed")
+                self.splash("error", detail=UNEXPECTED)
+            if self.gateway is not None or self._stop.is_set():
+                return  # it ran, and has come to its end; or the app is quitting
+            self._retry.wait()
+            self._retry.clear()
+
+    def _let_the_last_one_finish(self) -> None:
+        if self.instance is None or self.instance.alone():
+            return
+        self.status("Waiting for Cagentic to finish closing…")
+        deadline = time.monotonic() + SHUTDOWN_GRACE + 3
+        while not (self.instance.alone() or self._stop.is_set() or time.monotonic() > deadline):
+            self._stop.wait(0.1)
 
     def _prepare(self) -> str | None:
-        """The model to start with, or None after putting a setup screen up."""
-        from .ollama_client import OllamaClient, OllamaError
-        from .providers import parse_model
+        """The model to open with: the chosen one, else one that is installed, else "".
+
+        None means that the start screen has something to say first, which is only that Ollama
+        isn't on this computer (or not at its address). Whatever takes time is left for when the
+        page is there (`_catch_up`): the app doesn't need Ollama to open, only to answer.
+        """
+        from .providers import build_client, parse_model
 
         with self._try_lock:
             self._watch_over.set()
             self._retry.clear()
-        cfg = config.load()
+        cfg, damage = config.read()
         configured = os.environ.get("CAGENTIC_MODEL") or cfg.get("model")
         configured = configured.strip() if isinstance(configured, str) else ""
         if configured and parse_model(configured)[0] != "ollama":
-            return configured  # a cloud model: nothing local to check
-
-        host = os.environ.get("OLLAMA_HOST") or cfg.get("host") or self._ollama_host
-        client = OllamaClient(str(host))
-        self._ollama_host = client.host
-        self.status("Looking for Ollama…")
-        models: list[dict] | None
-        try:
-            models = client.list_models_detailed()
-        except OllamaError:
-            models = None
-            command = ollama_launch_command() if _is_local_host(client.host) else None
-            if command and start_ollama(command):
-                self.status("Starting Ollama…")
-                deadline = time.monotonic() + 25
-                while models is None and time.monotonic() < deadline and not self._stop.is_set():
-                    time.sleep(1.0)
-                    try:
-                        models = client.list_models_detailed()
-                    except OllamaError:
-                        models = None
-            if models is None:
-                self._show_ollama_missing(client.host, installed=command is not None)
-                self._watch_for_ollama(client)
-                return None
-
-        if configured:
+            return configured  # Ollama has no part in it
+        if self._skipped:
             return configured
-        chosen = pick_installed_model(models, lambda model: _cant_run(client, model))
-        if chosen is None:
-            starters = starter_models(total_memory_gb())
-            self.splash("models", models=[m.__dict__ for m in starters])
+        client = build_client(cfg, "ollama")
+        # At sign-in nobody is there to be asked. Ollama may not be up yet, or be on a computer
+        # that is still asleep: the window used to come up by itself to say so.
+        can_ask = not self._window_hidden and not _can_start(client.host)
+        if configured and not can_ask:
+            return configured
+
+        self.status("Looking for Ollama…")
+        chosen, state = self._glance(client, configured)
+        # Nothing known yet: Windows takes seconds to say that nobody listens. With no Ollama
+        # installed here either that is as good as certain, and the watcher finds one that is.
+        if can_ask and (state == "stopped" or (not state and _is_local_host(client.host))):
+            self._show_ollama_missing(client.host)
+            self._watch_for_ollama(client)
             return None
-        cfg["model"] = chosen
-        try:
-            config.save(cfg)
-        except (OSError, TypeError, ValueError):
-            _log.warning("could not save the chosen model", exc_info=True)
+        if not chosen or configured:
+            return configured  # not known yet, or none: `_catch_up` goes on from here
+        if not damage:  # `cli` saves then, once it has seen what has to be said about it
+            cfg["model"] = chosen
+            try:
+                config.save(cfg)
+            except (OSError, TypeError, ValueError):
+                _log.warning("could not save the chosen model", exc_info=True)
         _log.info("no model configured; using installed %s", chosen)
         return chosen
 
-    def _show_ollama_missing(self, host: str, *, installed: bool) -> None:
-        if not _is_local_host(host):
+    def _glance(self, client: Any, configured: str) -> tuple[str, str]:
+        """The model to open with and `ollama_state`, as far as a moment tells; "" for what it
+        doesn't. Whether an Ollama is there shows at once, however long it then takes to answer."""
+        answered = threading.Event()
+        said = [configured, ""]
+
+        def run() -> None:
+            try:
+                said[1] = ollama_state(client, timeout=(5.0, 0.3 if configured else 1.0))
+                if said[1] == "running" and not configured:
+                    said[0] = first_model(client)
+            except Exception:
+                _log.exception("couldn't look for a model")
+            finally:
+                answered.set()
+
+        threading.Thread(target=run, name="cagentic-ollama-glance", daemon=True).start()
+        self._wait(answered, OLLAMA_GLANCE)
+        return said[0], said[1]
+
+    def _show_ollama_missing(self, host: str) -> None:
+        if _is_local_host(host):
+            self.splash("ollama")
+        else:
             self.splash(
                 "ollama",
                 title="Can't reach Ollama",
                 detail=f"Cagentic is set to use Ollama at {host}, which isn't answering.",
+                remote=True,
             )
-        elif installed:
-            self.splash(
-                "ollama",
-                title="Ollama didn't start",
-                detail="Ollama is installed but isn't responding. Open it from the Start menu, "
-                "or reinstall it, and Cagentic will continue on its own.",
-            )
-        else:
-            self.splash("ollama")
 
     def _watch_for_ollama(self, client: Any) -> None:
         """Poll while the setup screen is up, so installing Ollama is all it takes to move on.
 
         Each watcher belongs to one screen and ends with it (`_prepare`). They used to run on: after
-        three presses of "Try again" four of them found Ollama, each moved the start on, and the
-        last ones did it over the list of models or a running download.
+        three presses of "Try again" four of them found Ollama, and each moved the start on.
         """
         from .ollama_client import OllamaError
 
@@ -1057,32 +1237,27 @@ class DesktopApp:
             cwd=Path.home(),
             on_gateway=self._on_gateway,
             stop_event=self._stop,
+            result={},
         )
         try:
             self._runtime_code = cli._run_runtime(options)
         except SystemExit as exc:
             self._runtime_code = exc.code if isinstance(exc.code, int) else 1
-        except Exception as exc:
+        except Exception:
             _log.exception("runtime crashed")
             self._runtime_code = 1
-            if self.gateway is None:
-                self.splash("error", detail=str(exc))
-            return
         if self.gateway is None and not self._stop.is_set():
-            self.splash(
-                "error",
-                detail="The assistant stopped before it was ready. The log has the details.",
-            )
+            self.splash("error", detail=(options.result or {}).get("error") or UNEXPECTED)
 
     def _on_gateway(self, gateway: Any) -> None:
         # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
         # ::1 first, and the gateway binds IPv4 — a second of nothing on every launch.
         url = f"http://127.0.0.1:{gateway.port}/?shell=desktop"
-        try:
-            self.window.evaluate_js("window.cagenticSplash && cagenticSplash.leave()")
-            time.sleep(0.28)  # the splash's fade-out
-        except Exception:
-            pass
+        # The webview may still be coming up. An address given to it before it has its first page
+        # would race with that one.
+        self._wait(self._loaded, 15.0)
+        self._run_js("window.cagenticSplash && cagenticSplash.leave()", wait=1.0)
+        time.sleep(0.28)  # the splash's fade-out
         # WKWebView holds the scripts pywebview runs to the page's Content-Security-Policy, and
         # pywebview needs eval: evaluate_js wraps every script in eval(), and window.pywebview.api
         # is built with new Function. Under the gateway's plain "script-src 'self'" the Mac app
@@ -1095,6 +1270,46 @@ class DesktopApp:
         _log.info("gateway ready on port %s", gateway.port)
         self.window.load_url(url)
         self.updates.start()
+        threading.Thread(
+            target=self._catch_up, args=(gateway,), name="cagentic-catch-up", daemon=True
+        ).start()
+
+    def _catch_up(self, gateway: Any) -> None:
+        """What the page didn't wait for: Ollama itself, and a first model from what it has.
+
+        While no model is chosen this goes on until Ollama answers, so that one installed or
+        started later is found like one that was there from the beginning.
+        """
+        from .ollama_client import OllamaError
+        from .providers import build_client, parse_model
+
+        if gateway.model and parse_model(gateway.model)[0] != "ollama":
+            return
+        problem = wake_ollama(build_client(gateway.config, "ollama"))
+        if problem:
+            _log.info("%s", problem)
+        else:
+            self._have_page_look()
+        # A cloud model that only lacks its key is still the one that was chosen.
+        while not (gateway.model or gateway.config.get("model") or self._stop.is_set()):
+            try:
+                chosen = first_model(build_client(gateway.config, "ollama"))
+            except OllamaError:
+                self._stop.wait(OLLAMA_POLL)
+                continue
+            if chosen and gateway.choose_first_model(chosen):
+                _log.info("no model chosen; using installed %s", chosen)
+                self._have_page_look()
+            return
+
+    def _have_page_look(self) -> None:
+        """Have the page ask again which models there are, and whether Ollama is on.
+
+        It does so by itself only now and then: for up to 20 seconds after Ollama had come up the
+        window went on saying "Ollama is off".
+        """
+        for ask in ("memPoll", "loadModelCatalog"):
+            self._run_js(f"typeof {ask} === 'function' && void {ask}()", wait=1.0)
 
 
 def _show_fatal(message: str) -> None:
@@ -1213,6 +1428,31 @@ def self_test() -> int:
     return 1 if failures else 0
 
 
+def _leave(app: DesktopApp) -> None:
+    """Let the app's own clean-up finish, then end the process even if pywebview won't.
+
+    pywebview hands every page its bridge, and answers every call from it, on threads that wait for
+    the page without a limit. A window closed at that moment leaves them waiting for ever, and
+    Python doesn't exit before them: an invisible Cagentic kept its memory and, on Windows, the
+    mutex an update waits for.
+    """
+    if app._runtime is not None and app._runtime is not threading.current_thread():
+        # Freeing the used models, saving the replies, stopping downloads, Magnitude and MCP servers.
+        app._runtime.join(SHUTDOWN_GRACE)
+    others = [t for t in threading.enumerate() if not t.daemon and t is not threading.main_thread()]
+    deadline = time.monotonic() + 2
+    for thread in others:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    stuck = [thread.name for thread in others if thread.is_alive()]
+    if app.instance is not None:
+        app.instance.release()  # not before: a launch that comes meanwhile waits for all of this
+    if stuck:
+        _log.info("ending the process; still waiting: %s", ", ".join(stuck))
+        atexit._run_exitfuncs()
+        logging.shutdown()
+        os._exit(0)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     log_path = setup_logging()
@@ -1241,15 +1481,11 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     app = DesktopApp(log_path)
-    app.background = background
     app._window_hidden = background and desktop_background.tray_supported()
-    instance = SingleInstance(on_show=app.bring_forward)
-    if background and instance.signal_existing_quietly():
-        return 0  # a sign-in launch while Cagentic is already running: nothing to do
-    if instance.signal_existing():
-        _log.info("another window is already open; brought it forward")
+    app.instance = instance = SingleInstance(on_show=app.bring_forward, ending=app.ending)
+    if not instance.stays(quietly=background):
+        _log.info("Cagentic is already running; this launch ends")
         return 0
-    instance.claim()
     _hold_running_mutex()
     # After the single-instance check, so only the copy that actually runs rewrites it.
     desktop_background.repair_autostart()
@@ -1310,7 +1546,9 @@ def main(argv: list[str] | None = None) -> int:
         from . import desktop_macos
 
         # Cmd+Q quits (rather than hiding like the close button) and a Dock click reopens.
-        desktop_macos.install_app_hooks(on_quit=app.quit, on_reopen=app.bring_forward)
+        desktop_macos.install_app_hooks(
+            on_quit=app.quit, on_reopen=app.bring_forward, on_session_end=app.end_with_the_session
+        )
         if app._window_hidden:
             desktop_macos.set_dock_visible(False)
 
@@ -1344,12 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         app.on_closed()
-        instance.release()
-
-    # Let the runtime finish its own shutdown (unload the model, stop MCP servers and the
-    # browser bridge) before the interpreter starts tearing modules down underneath it.
-    if app._runtime is not None and app._runtime is not threading.current_thread():
-        app._runtime.join(timeout=10)
+        _leave(app)
     return 0
 
 
