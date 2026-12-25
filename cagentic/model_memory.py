@@ -27,6 +27,7 @@ from typing import Any
 
 from .hang_up import Call
 from .ollama_client import (
+    ModelLoadError,
     OllamaError,
     OllamaUnreachableError,
     _is_apple_silicon,
@@ -181,6 +182,7 @@ class ModelMemory:
 
     def _load(self, key: str, op: dict) -> None:
         error = ""
+        file_is_bad: bool | None = None
 
         def hold(reason: str) -> bool:
             op["waits_for"] = reason
@@ -191,10 +193,13 @@ class ModelMemory:
                 self._make_room(hold)
             self._bring_in(op)
             if not op["call"].ended:
+                file_is_bad = False
                 self._ollama.look(10, after=self._ollama.mark())
         except (OllamaError, RuntimeError, OSError) as exc:
             error = str(exc)
             op["code"] = getattr(exc, "code", "other")
+            if isinstance(exc, ModelLoadError):
+                file_is_bad = True
         except Exception:
             _log.exception("loading a model failed")
             error = "The model could not be loaded."
@@ -206,7 +211,13 @@ class ModelMemory:
                     op["asked"] = None
                 else:
                     del self._ops[key]
-                return
+        if file_is_bad is not None:
+            from . import ollama_support
+
+            # The lists say "Can't run" then, or no longer.
+            ollama_support.remember_failure(
+                self._client(), op["model"], error if file_is_bad else None
+            )
         if current is None and not error:
             # Cancelled in the moment between Ollama being done and its answer reaching us.
             try:

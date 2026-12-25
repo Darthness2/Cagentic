@@ -204,6 +204,29 @@ def test_a_failed_load_says_why_and_can_be_retried() -> None:
     _until(lambda: _states(memory) == {"m": "loaded"})
 
 
+def test_a_load_that_shows_what_a_file_is_tells_the_lists(monkeypatch) -> None:
+    # The check after a download loads nothing while something is in memory, so a file this Ollama
+    # can't run is mostly found out here. The lists went on offering it.
+    from cagentic import ollama_support
+
+    fake = FakeOllama()
+    told: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(
+        ollama_support, "remember_failure", lambda _client, name, why: told.append((name, why))
+    )
+    memory = ModelMemory(lambda: fake)
+    fake.load_error = ollama_client.ModelLoadError("Ollama can't run this model yet: too new.")
+    memory.load("m")
+    _until(lambda: told == [("m", "Ollama can't run this model yet: too new.")])
+    fake.load_error = ollama_client.ModelMemoryError("This model ran out of memory.")
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"} and not _loading_threads())
+    assert len(told) == 1, "that says nothing about the file"
+    fake.load_error = None
+    memory.load("m")
+    _until(lambda: told[1:] == [("m", None)])
+
+
 def test_a_load_starts_an_ollama_that_went_away() -> None:
     # Its tray app quits, or restarts to update itself. Downloads already brought it back.
     fake, starts = FakeOllama(), []
@@ -772,6 +795,12 @@ class _Answer:
     def json(self) -> dict:
         return json.loads(self.text)
 
+    def __enter__(self) -> _Answer:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        pass
+
 
 def _kept(keep) -> tuple[object, list[str]]:
     client, payload = OllamaClient("http://h:1", keep_alive=keep), {"model": "m"}
@@ -867,11 +896,146 @@ def test_a_load_sends_the_options_a_message_sends(monkeypatch, keep, sent) -> No
     assert "prompt" not in calls[0]
 
 
-def test_too_big_says_how_much_is_missing(monkeypatch) -> None:
-    body = '{"error":"model requires more system memory (62.1 GiB) than is available (31.9 GiB)"}'
-    monkeypatch.setattr(Call, "post", lambda _, url, **kw: _Answer(500, body))
-    with pytest.raises(OllamaError, match="needs 62.1 GB and 31.9 GB is free"):
-        OllamaClient().load("m")
+def _refusal(text: str) -> str:
+    return json.dumps({"error": text})
+
+
+# Ollama's own words, as 0.40.25 sends them (the first ones are an older version's).
+_REFUSALS = [
+    (
+        500,
+        "model requires more system memory (62.1 GiB) than is available (31.9 GiB)",
+        "no_memory",
+        "This model ran out of memory: it needs 62.1 GB and 31.9 GB is free. ",
+    ),
+    (
+        500,
+        "llama-server process has terminated: exit status 1: ggml_aligned_malloc: insufficient "
+        "memory (attempted to allocate 4480.00 MB)\nllama_init_from_model: failed to initialize "
+        "the context: failed to allocate buffer for kv cache",
+        "no_memory",
+        "This model ran out of memory: its context length alone needs 4.4 GB, and that much "
+        "isn't free. ",
+    ),
+    (
+        500,
+        "llama-server process has terminated: exit status 1: ggml_aligned_malloc: insufficient "
+        "memory (attempted to allocate 121.96 MB)\nerror loading model: unable to allocate CPU "
+        "buffer",
+        "no_memory",
+        "This model ran out of memory. ",
+    ),
+    (404, "model 'm' not found", "not_installed", '"m" isn\'t installed. '),
+    (
+        400,
+        '"m" does not support generate',
+        "cant_run",
+        "This model isn't made for chatting, only for things like searching text. ",
+    ),
+    (
+        500,
+        'read GGUF metadata "C:\\\\Users\\\\M\\\\.ollama\\\\models\\\\blobs\\\\sha256-80605c2984a83c24596d48272'
+        '04109fbc922ca235afd7d35e5afb02b00419b65": unsupported tensor "blk.8.ffn_down.weight" '
+        "offset+size exceeds file size",
+        "cant_run",
+        "Ollama can't open this model, because its file isn't complete. ",
+    ),
+    (
+        500,
+        'read GGUF metadata "/x/oom/models/blobs/sha256-ad7facb2586fc6e966c004d7d1d16b024f5805ff7c'
+        'b47c7a85dabd8b48892ca7": unsupported file type [60 104 116 109]',
+        "cant_run",
+        "Ollama can't open this model, because its file isn't a model. ",
+    ),
+    (
+        500,
+        'read GGUF metadata "/x/blobs/sha256-d958beec6ae20cf1ff47024da2e3a01753584f090cea77158fee'
+        'b8c2cbfd1085": error reading GGUF item 24: string length 216193 exceeds maximum 16777216',
+        "cant_run",
+        "Ollama can't open this model, because its file is damaged. ",
+    ),
+    (  # a Q4_0_4_4 file
+        500,
+        'read GGUF metadata "/m/blobs/sha256-ad7facb2586fc6e966c004d7": unsupported tensor '
+        '"blk.0.ffn_down.weight" size overflows',
+        "cant_run",
+        "Ollama can't run this model yet: it can't read this file (unsupported tensor ",
+    ),
+    (500, "something odd", "other", "Ollama ran into a problem (something odd). "),
+]
+
+
+@pytest.mark.parametrize(("status", "said", "code", "words"), _REFUSALS)
+def test_a_load_ends_in_the_same_words_and_code_as_a_message(
+    monkeypatch, status, said, code, words
+) -> None:
+    # The button on the page goes by the code. A load by click had none for a missing model, one
+    # that didn't fit was called a broken file, and a broken file was named by path and checksum.
+    answer = _Answer(status, _refusal(said))
+    monkeypatch.setattr(Call, "post", lambda _, url, **kw: answer)
+    monkeypatch.setattr(requests, "post", lambda url, **kw: answer)
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **kw: [])
+    ways = {
+        "load": lambda c: c.load("m"),
+        "message": lambda c: list(c.chat_stream("m", [])),
+        "title": lambda c: c.short_answer("m", "name this"),
+        "whole": lambda c: c.chat("m", []),
+    }
+    errors = {}
+    for way, ask in ways.items():
+        with pytest.raises(OllamaError) as failed:
+            ask(OllamaClient("http://h:1"))
+        errors[way] = (str(failed.value), failed.value.code)
+    assert len(set(errors.values())) == 1, errors
+    text, found = errors["load"]
+    assert found == code and text.startswith(words)
+    assert "sha256" not in text and "\\" not in text
+
+
+@pytest.mark.parametrize(
+    ("inside", "advice"),
+    [
+        (["m:latest"], "Lower the context length in Settings > Tuning, or use a smaller model."),
+        (["m:latest", "n"], "Unload other models, lower the context length"),
+        (None, "Unload other models, lower the context length"),  # it doesn't say
+    ],
+)
+def test_unloading_others_is_only_advised_when_there_are_others(
+    monkeypatch, inside, advice
+) -> None:
+    def loaded(_self, strict=False, **kw):
+        if inside is None and strict:
+            raise OllamaError("no answer")
+        return [{"name": name} for name in inside or []]
+
+    monkeypatch.setattr(OllamaClient, "loaded_models", loaded)
+    answer = _Answer(500, _refusal(_REFUSALS[0][1]))
+    monkeypatch.setattr(Call, "post", lambda _, url, **kw: answer)
+    with pytest.raises(OllamaError) as failed:
+        OllamaClient("http://h:1").load("m")
+    assert f"31.9 GB is free. {advice}" in str(failed.value)
+
+
+def test_a_model_made_for_something_else_is_called_what_it_is(monkeypatch) -> None:
+    answer = _Answer(400, _refusal('"m" does not support chat'))
+    monkeypatch.setattr(requests, "post", lambda url, **kw: answer)
+    client = OllamaClient("http://h:1")
+    monkeypatch.setattr(client, "facts", lambda _model, **kw: {"can": ["embedding"], "context": 0})
+    with pytest.raises(OllamaError, match="only makes embeddings"):
+        client.chat("m", [])
+
+
+def test_a_load_without_an_end_is_not_called_a_request() -> None:
+    class Silent(Call):
+        def post(self, url, **kwargs):
+            raise requests.ReadTimeout("Read timed out")
+
+    with pytest.raises(OllamaError) as failed:
+        OllamaClient("http://h:1", nonstream_read_timeout=1800).load("m", Silent())
+    assert str(failed.value) == (
+        "Ollama was still loading this model after 30 minutes, so Cagentic stopped waiting. "
+        "Restart Ollama, then try again."
+    )
 
 
 def test_the_routes_need_the_token_and_refuse_cloud_models(tmp_path, monkeypatch) -> None:
