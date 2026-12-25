@@ -4937,7 +4937,7 @@ $('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.sla
 const mb={
   tab:'recommended', rec:null, group:null, query:{hf:'',library:''}, sort:'trending', results:[], selected:null,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
-  searchTimer:null, seq:0, shape:null, loading:false, error:'', narrowDetail:false, lastDone:new Set(),
+  searchTimer:null, seq:0, listSeq:0, pullSeq:0, shape:null, loading:false, error:'', narrowDetail:false, settling:new Set(),
 };
 function mbBytes(n){
   n=+n||0; if(!n) return '';
@@ -5177,7 +5177,7 @@ function mbBack(){
 function mbCantRun(why){ return '<span class="mb-state-pill" title="'+esc(why)+'">Can’t run</span>'; }
 function mbActionButton(model,label,opts={}){
   const pull=mbPull(model);
-  if(pull&&pull.state==='running'){
+  if(pull&&(pull.state==='running'||mb.settling.has(mbKey(model)))){
     const pct=pull.total?Math.floor(pull.completed/pull.total*100):0;
     return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(model)+'"><i style="width:'+pct+'%"></i><b>'+(pull.total?pct+'%':'Starting')+'</b></span>';
   }
@@ -5302,17 +5302,27 @@ function mbRenderFamily(){
 
 // -- Installed --
 async function mbRefreshInstalled(){
-  mb.askedAt=Date.now();
-  const before=JSON.stringify([mb.known,mb.listError,mb.ollamaUp,mb.installed]);
+  mb.askedAt=Date.now(); const seq=++mb.listSeq;
   try{
-    const r=await api('/api/models/installed'), had=mb.installed.filter(m=>!isBig(m.name)).map(m=>m.name);
-    mb.asleep=r.available?[]:mb.known?had.concat(mb.asleep):(state.settings.models||[]).filter(n=>!isBig(n));
-    mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
-    mb.known=true; mb.listError='';
-  }catch(e){ mb.listError=mbWhy(e); } // no news about Ollama or the models: what was known stands
+    const r=await api('/api/models/installed');
+    if(seq===mb.listSeq) mbTakeInstalled(r);
+  }catch(e){
+    // No news about Ollama or the models: what was known stands.
+    if(seq===mb.listSeq){ mb.listError=mbWhy(e); if(!mb.known) mbRerender(); }
+  }
+}
+// Every answer about what is installed comes in here: a look, or the list a delete sends back. It
+// makes a look that was already on its way worthless: that one brought the deleted model back.
+function mbTakeInstalled(r){
+  ++mb.listSeq;
+  const before=JSON.stringify([mb.known,mb.ollamaUp,mb.installed]);
+  const had=mb.installed.filter(m=>!isBig(m.name)).map(m=>m.name);
+  mb.asleep=r.available?[]:mb.known?had.concat(mb.asleep):(state.settings.models||[]).filter(n=>!isBig(n));
+  mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
+  mb.known=true; mb.listError='';
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
   // Asked again and again while the dialog is open, so only a change may redraw it.
-  if(JSON.stringify([mb.known,mb.listError,mb.ollamaUp,mb.installed])!==before) mbRerender();
+  if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])!==before) mbRerender();
 }
 function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }
 // A model can be removed in a terminal or another window, and Ollama can stop or start, while the
@@ -5379,7 +5389,6 @@ function mbRerender(){
 
 // -- actions --
 async function mbStartPull(model,label,anyway,setup){
-  mb.lastDone.delete(model);
   try{
     const r=await api('/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
     if(r.needs_setup){
@@ -5387,7 +5396,7 @@ async function mbStartPull(model,label,anyway,setup){
         ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelLabel(model))+'?',ok:'Install and download',danger:false});
       return;
     }
-    mb.pulls=r.pulls||mb.pulls; mb.shape=null; mbRenderDownloads(); mbRerender(); mbPoll();
+    mbTakePulls(r.pulls);
   }catch(e){ mbToast(e.message||'The download could not start.',true); }
 }
 async function mbUse(model){
@@ -5415,9 +5424,8 @@ function mbDelete(model){
     try{
       if(isBig(model)) mbToast('Deleting '+label+'…');
       const r=await api('/api/models/delete',{model});
-      mb.installed=r.models||[]; if(r.settings){ state.settings=r.settings; renderModelMenu(); }
-      $('#mbInstalledCount').textContent=mb.installed.length?String(mb.installed.length):'';
-      mbRerender(); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label);
+      if(r.settings){ state.settings=r.settings; renderModelMenu(); }
+      mbTakeInstalled(r); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label);
     }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
   },{title:'Delete '+label+'?',ok:'Delete model'});
 }
@@ -5441,35 +5449,47 @@ $('#mbSearchClear').onclick=()=>{
 
 // -- downloads --
 async function mbPoll(){
-  clearTimeout(mb.pollTimer);
+  clearTimeout(mb.pollTimer); const seq=++mb.pullSeq; let pulls=null;
+  try{ pulls=(await api('/api/models/pulls')).pulls; }catch(e){} // nothing new, so ask again later
+  if(seq===mb.pullSeq) mbTakePulls(pulls);
+}
+// Every answer about downloads comes in here: a poll's, and the list that starting, stopping or
+// dismissing one sends back. That list is newer than a poll already on its way, whose answer is
+// dropped: it said "no downloads" just after one was started, and the row vanished for a moment.
+function mbTakePulls(pulls){
+  clearTimeout(mb.pollTimer); ++mb.pullSeq;
+  const before=mb.pulls; mb.pulls=pulls||mb.pulls;
+  const running=mb.pulls.filter(p=>p.state==='running').length;
   try{
-    const r=await api('/api/models/pulls'); const before=mb.pulls; mb.pulls=r.pulls||[];
     for(const p of mb.pulls){
-      const was=before.find(b=>b.model===p.model);
-      if(p.state==='done'&&!mb.lastDone.has(p.model)&&was&&was.state==='running'){
-        mb.lastDone.add(p.model);
-        await mbRefreshInstalled(); await mbRefreshSettings();
-        if(p.warning) mbToast((p.label||p.model)+' downloaded, but Ollama can\u2019t run it.',true);
-        else mbToast((p.label||p.model)+' is ready to use');
-      } else if(p.state==='error'&&was&&was.state==='running'){
-        mbToast(p.error||'A download failed.',true);
-      }
+      const was=before.find(b=>mbKey(b.model)===mbKey(p.model));
+      if(was&&was.state==='running'&&p.state!=='running') mbEnded(p);
     }
-  }catch(e){}
-  // Re-render only when a download starts, ends or changes state; between those
-  // the bars are moved in place, so a 700ms poll never steals focus or hover.
-  const shape=mb.pulls.map(p=>p.model+'\u0000'+p.state).join('\u0001');
-  if(shape!==mb.shape){
-    // Which engine a file goes to can change with a download, so its list is asked for again.
-    if(mb.shape!==null) mb.files={};
-    mb.shape=shape; mbRenderDownloads(); mbRerender();
+    // Re-render only when a download starts, ends or changes state; between those
+    // the bars are moved in place, so a 700ms poll never steals focus or hover.
+    const shape=mb.pulls.map(p=>p.model+'\u0000'+p.state).join('\u0001');
+    if(shape!==mb.shape){
+      // Which engine a file goes to can change with a download, so its list is asked for again.
+      if(mb.shape!==null) mb.files={};
+      mb.shape=shape; mbRenderDownloads(); mbRerender();
+    }
+    else mbUpdateProgress();
+    const badge=$('#sidebarPullBadge');
+    if(badge){ badge.classList.toggle('hidden',!running); badge.textContent=running?String(running):''; }
+    mbLookAgain();
+  }finally{
+    if(running||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
   }
-  else mbUpdateProgress();
-  const running=mb.pulls.some(p=>p.state==='running');
-  const badge=$('#sidebarPullBadge');
-  if(badge){ badge.classList.toggle('hidden',!running); badge.textContent=running?String(mb.pulls.filter(p=>p.state==='running').length):''; }
-  mbLookAgain();
-  if(running||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
+}
+async function mbEnded(p){
+  if(p.state==='error'){ mbToast(p.error||'A download failed.',true); return; }
+  if(p.state!=='done') return;
+  // It isn't in the list of installed models yet, and its button would say Download again.
+  mb.settling.add(mbKey(p.model));
+  await mbRefreshInstalled(); await mbRefreshSettings();
+  mb.settling.delete(mbKey(p.model)); mbRerender();
+  if(p.warning) mbToast((p.label||p.model)+' downloaded, but Ollama can\u2019t run it.',true);
+  else mbToast((p.label||p.model)+' is ready to use');
 }
 function mbUpdateProgress(){
   for(const p of mb.pulls){
@@ -5512,8 +5532,8 @@ function mbRenderDownloads(){
       // The exact words, for searching or a bug report; the sentence above is for reading.
       (p.state==='error'&&p.detail?'<details class="mb-dl-raw"><summary>Technical details</summary><code>'+esc(p.detail)+'</code></details>':'')+'</div>';
   }).join('');
-  box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/cancel',{model:b.dataset.cancel}); mb.pulls=r.pulls||mb.pulls; mbRenderDownloads(); }catch(e){} });
-  box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/dismiss',{model:b.dataset.dismiss}); mb.pulls=r.pulls||[]; mbRenderDownloads(); mbRerender(); }catch(e){} });
+  box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/cancel',{model:b.dataset.cancel}); mbTakePulls(r.pulls); }catch(e){} });
+  box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/dismiss',{model:b.dataset.dismiss}); mbTakePulls(r.pulls); }catch(e){} });
   mbBindActions(box);
 }
 

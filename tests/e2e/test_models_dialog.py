@@ -139,10 +139,19 @@ class Dialog:
         """Keep the next answers on this path back until `let_go`."""
         self.held[path] = []
 
+    def wait_held(self, path: str, count: int = 1) -> None:
+        self.until(lambda: len(self.held[path]) >= count, f"{count} held request(s) to {path}")
+
     def let_go(self, path: str, *answers: Any) -> None:
-        """Send what was held back, oldest first, with these answers or the usual one."""
+        """Send everything held back, oldest first, with these answers or the usual one."""
         for i, (route, asked) in enumerate(self.held.pop(path)):
             self._send(route, answers[i] if i < len(answers) else self.says[path], asked)
+
+    def let_oldest_go(self, path: str, answer: Any) -> None:
+        """Send only the first one held back, and give the page time to take it in."""
+        route, asked = self.held[path].pop(0)
+        self._send(route, answer, asked)
+        self.page.wait_for_timeout(100)
 
     def until(self, test: Callable[[], Any], what: str, seconds: float = 5) -> None:
         """Wait for something only the test can see (the page forbids eval, so no JS waits)."""
@@ -325,7 +334,8 @@ def test_a_model_removed_or_added_elsewhere_is_noticed_while_the_dialog_is_open(
     dialog.until(lambda: dialog.rows() == ["qwen3:8b"], "the new list")
 
     dialog.page.click("#modelsClose")
-    dialog.page.clock.run_for(5_000)  # what was already on its way
+    dialog.page.clock.run_for(5_000)  # the two looks that were already due
+    dialog.page.wait_for_timeout(100)
     before = len(dialog.asked)
     dialog.page.clock.run_for(120_000)
     dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
@@ -355,3 +365,59 @@ def test_ollama_stopped_or_started_later_is_noticed_while_the_dialog_is_open(
     dialog.says[INSTALLED] = here
     dialog.page.clock.run_for(5_000)
     dialog.until(lambda: foot.inner_text() == "Use", "the model can be used again")
+
+
+# -- answers that arrive in the wrong order -----------------------------------------
+
+
+def test_a_late_poll_cannot_hide_a_download_that_just_started(dialog: Dialog) -> None:
+    """The poll that was already on its way when Download was pressed answered "no downloads", and
+    the new row vanished until the next one."""
+    dialog.open()
+    dialog.page.wait_for_selector(".mb-pick")
+    dialog.hold(PULLS)
+    dialog.wait_held(PULLS)
+    dialog.says[PULL] = {"pull": pull("qwen3:8b"), "pulls": [pull("qwen3:8b")]}
+    dialog.page.click(".mb-pick [data-pull]")
+    row = dialog.page.locator("#mbDownloads .mb-dl")
+    row.wait_for(state="attached")
+    dialog.let_oldest_go(PULLS, {"pulls": []})
+    assert row.count() == 1
+    assert dialog.page.locator(".mb-pick .mb-inline-progress").count() == 1
+
+
+def test_a_late_list_cannot_bring_a_deleted_model_back(dialog: Dialog) -> None:
+    dialog.open("Installed")
+    dialog.until(lambda: dialog.rows() == ["llama3.2:3b"], "the installed models")
+    dialog.hold(INSTALLED)
+    dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
+    dialog.wait_held(INSTALLED)
+    dialog.says["/api/models/delete"] = {"available": True, "models": []}
+    dialog.page.click("[data-delete]")
+    dialog.page.click("#confirmOk")
+    dialog.page.wait_for_selector("#mbList .mb-empty:has-text('No local models yet')")
+    dialog.let_oldest_go(INSTALLED, dialog.says[INSTALLED])  # the list from before the delete
+    assert dialog.page.inner_text("#mbInstalledCount") == ""
+    dialog.page.fill("#mbSearch", "llama")
+    assert dialog.rows() == []
+
+
+def test_the_same_model_downloaded_again_in_another_window_is_noticed(dialog: Dialog) -> None:
+    """A finished model was remembered by name, so its second download ended without a word and the
+    buttons kept offering it."""
+    name = "qwen3:8b"
+    dialog.page.clock.install()
+    dialog.open()
+    foot = dialog.page.locator(".mb-pick-foot")
+    for _ in range(2):
+        dialog.says[INSTALLED] = {"available": True, "models": []}
+        dialog.says[PULLS] = {"pulls": [pull(name)]}
+        dialog.page.clock.run_for(4_000)
+        dialog.page.wait_for_selector(".mb-pick .mb-inline-progress")
+        dialog.says[INSTALLED] = {"available": True, "models": [model(name)]}
+        dialog.says[PULLS] = {"pulls": [pull(name, "done")]}
+        dialog.page.clock.run_for(1_000)
+        dialog.until(lambda: foot.inner_text() == "Use", "the finished model")
+        dialog.page.wait_for_selector("#mbToast.show:has-text('is ready to use')")
+        dialog.says[PULLS] = {"pulls": []}
+        dialog.page.clock.run_for(5_000)
