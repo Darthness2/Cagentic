@@ -59,20 +59,9 @@ SORTS = {
     "updated": "lastModified",
 }
 
-# The first of these a repo has is what the browser recommends. Q4_K_M is the
-# quality/size point both Ollama and LM Studio default to.
-_PREFERRED_QUANTS = (
-    "Q4_K_M",
-    "UD-Q4_K_XL",
-    "UD-Q4_K_M",
-    "Q4_K_S",
-    "IQ4_XS",
-    "Q4_0",
-    "Q5_K_M",
-    "Q6_K",
-    "Q8_0",
-    "MXFP4",
-)
+# Of the files with four bits, the first of these a repo has is what the browser recommends.
+# Q4_K_M is the quality/size point both Ollama and LM Studio default to.
+_PREFERRED_QUANTS = ("Q4_K_M", "UD-Q4_K_XL", "UD-Q4_K_M", "Q4_K_S", "IQ4_XS", "Q4_0")
 
 _QUANT_TOKEN_RX = re.compile(
     r"^(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|FP16|F32|MXFP4(?:_MOE)?|TQ\d_\d)$", re.IGNORECASE
@@ -324,7 +313,7 @@ def group_repos(results: list[dict]) -> list[dict]:
 
 
 def fit_quants(info: dict, hw: hardware.Hardware, **model: Any) -> dict:
-    """`hf_files` output with a fit per file and the recommendation moved to one that fits.
+    """`hf_files` output with a fit per file, and the recommendation for this computer.
 
     *model* is what else is known for `hardware.verdict`: the architecture, the context asked for.
     Returns a copy: the listing it is given is cached and shared between requests.
@@ -333,24 +322,51 @@ def fit_quants(info: dict, hw: hardware.Hardware, **model: Any) -> dict:
     quants = [
         {**q, **hardware.verdict(hw, int(q.get("size") or 0), **model)} for q in info["quants"]
     ]
-    recommended = info.get("recommended") or ""
-    # What can't be downloaded is never the suggestion: on a 32 GB Mac (Dec 2026) the pick
-    # was a 35 GB two-file quant, which nothing could fetch then, and it failed on the click.
-    pullable = [q for q in quants if q.get("downloadable", True)]
-    for wanted in ("good", "slow"):
-        fitting = [q for q in pullable if q["fit"] == wanted]
-        if fitting:
-            best = min(fitting, key=lambda q: (_quant_rank(q["quant"]), -int(q["size"] or 0)))
-            recommended = best["model"]
-            break
-    else:
-        # Nothing is known to fit. If that is because nothing fits, the smallest file is the
-        # only honest suggestion; if the machine is unknown, the usual default stands.
-        if pullable and all(q["fit"] == "no" for q in pullable):
-            recommended = min(pullable, key=lambda q: int(q["size"] or 0))["model"]
-        elif not pullable:
-            recommended = ""
-    return {**info, "quants": quants, "recommended": recommended}
+    return {**info, "quants": quants, "recommended": _recommended(quants)}
+
+
+def _recommended(quants: list[dict]) -> str:
+    """The name of the file to suggest among a repository's, "" when there is none.
+
+    None that doesn't fit: "Recommended" stood on the smallest file of DeepSeek R1, 140 GB, on a
+    laptop. And none that can't be downloaded: on a 32 GB Mac (Dec 2026) the pick was a two-file
+    quant, which nothing could fetch then, and it failed on the click.
+    """
+
+    def worse(q: dict) -> tuple:
+        bits, well = _bits(q), q.get("fit") == "good"
+        if 3 <= bits <= 8:
+            step = 0 if well else 1
+        else:
+            # Two bits cost so much of a model that a slow better one goes first. Where there is
+            # nothing between them and 16, it was trained that way, and the 16-bit file is the
+            # same model unpacked.
+            step = 4 if not well else 3 if bits > 8 else 2
+        # Four bits, then as many more as it takes, then three.
+        rank = bits - 4 if bits >= 4 else 10 - bits
+        try:
+            known = _PREFERRED_QUANTS.index(q["quant"])
+        except ValueError:
+            known = len(_PREFERRED_QUANTS)
+        # The plain "Q4_K_M" before a build of it for one maker's cards.
+        return step, rank, known, q.get("label") != q["quant"], -int(q["size"] or 0)
+
+    choice = [
+        q
+        for q in quants
+        if q.get("downloadable", True)
+        and q.get("fit") != "no"
+        # A poor copy that is slow as well is nothing to recommend.
+        and not (q.get("fit") == "slow" and 0 < _bits(q) < 3)
+    ]
+    return str(min(choice, key=worse)["model"]) if choice else ""
+
+
+def _bits(q: dict) -> int:
+    """How many bits a file's label says each parameter has, roughly; 0 if it doesn't."""
+    label = str(q["quant"] or q.get("label") or "").upper()
+    found = re.search(r"(?:^|[^A-Z0-9])(?:I?Q|S?P?TQ|PQ|BF|FP?|MXFP|NVFP)(\d+)", label)
+    return int(found[1]) if found else 0
 
 
 def quant_of(filename: str) -> str:
@@ -371,13 +387,6 @@ def quant_of(filename: str) -> str:
                 quant = "UD-" + quant
             return quant
     return ""
-
-
-def _quant_rank(quant: str) -> int:
-    try:
-        return _PREFERRED_QUANTS.index(quant)
-    except ValueError:
-        return len(_PREFERRED_QUANTS)
 
 
 # Files a repo ships beside the model that are not a model to chat with: draft heads for
@@ -840,16 +849,11 @@ def hf_files(repo: str) -> dict:
                 taken.add(model["model"].lower())
             model["model"] = f"hf.co/{repo}:{model['model']}"
         quants = sorted(models, key=lambda m: (m["size"], m["label"]))
-        recommended = min(
-            (q for q in quants if q["downloadable"]),
-            key=lambda q: (_quant_rank(q["quant"]), len(q["label"]), q["size"]),
-            default=None,
-        )
         return {
             "repo": repo,
             "url": f"https://huggingface.co/{repo}",
             "quants": quants,
-            "recommended": recommended["model"] if recommended else "",
+            "recommended": _recommended(quants),
             "vision": projector,
         }
 

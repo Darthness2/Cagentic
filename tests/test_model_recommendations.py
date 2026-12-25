@@ -524,6 +524,56 @@ def test_the_quant_recommended_is_the_best_one_that_fits() -> None:
     assert "fit" not in quants[0] and info["recommended"] == "hf.co/a/b:Q4_K_M"
 
 
+def _recommended(hw: Hardware, sizes: dict[str, float], **model) -> str:
+    """The label of the file recommended among *sizes*, in GB."""
+    quants = [
+        {"quant": q, "label": q, "size": int(gb * 1e9), "model": f"hf.co/a/b:{q}"}
+        for q, gb in sizes.items()
+    ]
+    info = {"repo": "a/b", "quants": quants, "recommended": ""}
+    return model_hub.fit_quants(info, hw, **model)["recommended"].partition(":")[2]
+
+
+def test_nothing_is_recommended_when_nothing_fits() -> None:
+    # DeepSeek R1 on a laptop: the smallest file, 140 GB, had the "Recommended" on it.
+    sizes = {"UD-IQ1_S": 140, "Q4_K_M": 404}
+    for hw in (OWNER, OFFICE_LAPTOP, MACBOOK):
+        assert _recommended(hw, sizes, architecture="deepseek2") == ""
+    # Unknown stays unknown, and then the usual choice is as good as any.
+    assert _recommended(UNKNOWN, sizes, architecture="deepseek2") == "Q4_K_M"
+
+
+def test_two_bits_are_the_last_resort() -> None:
+    # Muse Glimmer 30B on the owner's 16 GB card: the 2-bit file led because it "runs well".
+    muse = {"UD-Q2_K_XL": 12.0, "UD-IQ3_XXS": 11.5, "UD-IQ3_S": 12.5, "UD-Q4_K_XL": 15.7}
+    assert _recommended(OWNER, muse, architecture="museglimmer") == "UD-IQ3_S"
+    # Nothing between: better a good answer that takes its time.
+    del muse["UD-IQ3_XXS"], muse["UD-IQ3_S"]
+    assert _recommended(OWNER, muse, architecture="museglimmer") == "UD-Q4_K_XL"
+    # And where only that fits, it is what this computer can do.
+    assert _recommended(OWNER, {"IQ2_XXS": 51, "Q4_K_M": 87}, architecture="moe") == "IQ2_XXS"
+    # Unless it is slow on top of it.
+    assert _recommended(OWNER, {"IQ2_XXS": 24, "Q4_K_M": 87}, architecture="llama") == ""
+
+
+@pytest.mark.parametrize(
+    ("sizes", "expected"),
+    [
+        # Four bits by any name before eight: twice the size, half the speed, hardly better.
+        ({"IQ4_NL": 5, "Q8_0": 9, "F16": 12}, "IQ4_NL"),
+        ({"MXFP4": 5, "Q8_0": 9}, "MXFP4"),
+        ({"Q8_0": 1, "F16": 2, "F32": 4}, "Q8_0"),
+        ({"Q3_K_M": 4, "Q5_K_M": 6}, "Q5_K_M"),
+        # Trained in one or two bits: the 16-bit file is the same model, unpacked.
+        ({"Q1_0": 1.2, "F16": 9}, "Q1_0"),
+        # The plain one, and not the build for one maker's cards, though that is larger.
+        ({"Q4_K_M-hip-optimized": 0.3, "Q4_K_M": 0.25}, "Q4_K_M"),
+    ],
+)
+def test_the_usual_file_is_the_recommended_one(sizes: dict[str, float], expected: str) -> None:
+    assert _recommended(TWO_CARDS, sizes, architecture="qwen35") == expected
+
+
 def test_a_quant_that_cannot_be_downloaded_is_never_the_recommendation() -> None:
     # Dec 2026, a 32 GB Mac: the pick for a 35B repo was a two-file quant that nothing could
     # download then, so it failed the moment it was clicked. Whole sets of parts work now
