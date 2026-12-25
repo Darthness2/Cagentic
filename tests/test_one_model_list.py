@@ -180,6 +180,18 @@ def test_one_file_list_sends_each_size_where_it_runs(gateway, monkeypatch):
     assert not any(local_models.is_big(q["model"]) for q in gateway.hub_files(REPO)["quants"])
 
 
+def test_a_model_completed_with_a_shared_part_stays_with_ollama(gateway, monkeypatch):
+    # Magnitude finds the parts of a model by the first one's name, and the last one has another
+    # (see `model_hub._add_shared_part`).
+    files(monkeypatch)
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    info = model_hub.hf_files(REPO)
+    for quant in info["quants"]:
+        quant.update({"shared": True, "files": [quant["files"][1], "ngram/Qwen4-ngram-Q8_0.gguf"]})
+    quants = gateway.hub_files(REPO)["quants"]
+    assert [q["model"] for q in quants] == [q["model"] for q in info["quants"]]
+
+
 def test_bigger_models_are_suggested_beside_the_rest(gateway, engine):
     picks = gateway.model_recommendations()["picks"]
     assert picks[0]["role"] == "best"
@@ -223,6 +235,30 @@ def test_both_engines_share_the_installed_list_and_the_menu(gateway, engine):
         "unsloth",
         "huggingface",
     )
+
+
+def test_a_chosen_big_model_is_called_gone_only_on_an_answer(gateway, engine, monkeypatch):
+    def missing():
+        return [
+            m["missing"]
+            for g in gateway.model_catalog()["groups"]
+            for m in g["models"]
+            if m["spec"] == BIG
+        ]
+
+    gateway._model_spec = BIG
+    engine.shown = [row()]
+    assert missing() == [False]
+    engine.shown = []  # it answers, and no longer has it
+    assert missing() == [True]
+    # Just started, it lists only part of its models; what it had before stands in.
+    monkeypatch.setattr(engine, "known_models", lambda: [row()])
+    assert missing() == [False]
+    monkeypatch.setattr(engine, "known_models", lambda: [])
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    assert missing() == [False]
+    monkeypatch.setattr(magnitude, "executable", lambda: None)  # uninstalled, models and all
+    assert missing() == [True]
 
 
 def test_the_size_of_a_model_comes_from_its_name_when_magnitude_does_not_say(engine):

@@ -23,14 +23,21 @@ it must find the progress where it was.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
+from bisect import bisect_left
+from collections import Counter
+from functools import cache
+from itertools import islice
 from typing import Any, Callable
+from urllib.parse import quote
 
 import requests
 
 from . import hardware, pull_cleanup, pull_repair
+from .fmt import fmt_bytes
 
 _log = logging.getLogger(__name__)
 
@@ -85,8 +92,14 @@ _HF_TAG_QUANTS = frozenset(
         "TQ1_0", "TQ2_0", "MXFP4", "MXFP4_MOE",
     }
 )  # fmt: skip
+# What it takes as the end of a longer tag ("NEO-Q6_K_L"), asked of it in Dec 2026: these too.
+_HF_SCHEMES = _HF_TAG_QUANTS | {
+    "NVFP4", "NVFP4_MOE", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0",
+    "Q2_K_M", "Q2_K_L", "Q2_K_XL", "Q3_K_XL", "Q4_K_XL", "Q5_K_XL",
+    "Q6_K_S", "Q6_K_M", "Q6_K_L", "Q6_K_XL", "Q8_0_L", "Q8_K_XL",
+}  # fmt: skip
 # Ollama's own rule for the part after ":".
-_OLLAMA_TAG_RX = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}$")
+_OLLAMA_TAG_RX = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,79}$")
 _SHARD_RX = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.IGNORECASE)
 
 
@@ -150,12 +163,12 @@ def clear_cache() -> None:
         _cache.clear()
 
 
-def _hf_get(path: str, params: Any = None) -> Any:
+def _hf_ask(url: str, params: Any = None) -> requests.Response:
     from . import __version__
 
     try:
         r = requests.get(
-            f"{HF_API}{path}",
+            url,
             params=params,
             timeout=_HF_TIMEOUT,
             headers={"User-Agent": f"cagentic/{__version__}", "Accept": "application/json"},
@@ -172,8 +185,24 @@ def _hf_get(path: str, params: Any = None) -> Any:
         raise HubError("That repository is private or gated on Hugging Face.")
     if r.status_code != 200:
         raise HubError(f"Hugging Face returned an error ({r.status_code}).")
+    return r
+
+
+def _hf_get(path: str, params: Any = None) -> Any:
     try:
-        return r.json()
+        r = _hf_ask(f"{HF_API}{path}", params)
+        data = r.json()
+        # Files are listed 1,000 at a time, each page naming the next. The limit is for a
+        # repository somebody writes to all day; the longest of 3,210 had 23 pages.
+        pages = 1
+        while "/tree/" in path and isinstance(data, list) and pages < 30:
+            following = str(r.links.get("next", {}).get("url") or "")
+            if not following.startswith(f"{HF_API}/"):
+                break
+            r = _hf_ask(following)
+            data += r.json()
+            pages += 1
+        return data
     except ValueError as exc:
         raise HubError("Hugging Face returned an unreadable response.") from exc
 
@@ -346,45 +375,207 @@ def _quant_rank(quant: str) -> int:
         return len(_PREFERRED_QUANTS)
 
 
-def _bits(quant: str) -> float:
-    """Rough bits per weight, only used to order the list small → large."""
-    q = quant.replace("UD-", "")
-    if q in ("F32",):
-        return 32
-    if q in ("F16", "BF16", "FP16"):
-        return 16
-    if q.startswith("MXFP4"):
-        return 4.25
-    m = re.match(r"I?Q(\d)", q) or re.match(r"TQ(\d)", q)
-    return float(m.group(1)) if m else 99
-
-
-# Files a repo ships beside the model that are not a model to chat with: draft heads
-# for speculative decoding (unsloth's MTP/ folder, `mtp-…`, `dflash-…`, `draft-…`).
+# Files a repo ships beside the model that are not a model to chat with: draft heads for
+# speculative decoding, adapters, partial files, the data a quantizer worked from.
 # unsloth/Qwen4-35B-A3B-GGUF (Dec 2026) had a 240 MB `MTP/dflash-…-Q4_K_M.gguf`
 # that became the "Q4_K_M" row and the recommendation, beside 35 GB split models.
-_HELPER_DIRS = {"mtp", "draft", "drafts"}
-_HELPER_PREFIXES = ("mtp-", "dflash-", "draft-")
+# These say so in their name:
+_HELPER_DIRS = frozenset(
+    {"mtp", "draft", "drafts", "dflash", "dflash2", "dspark", "lora", "loras", "adapters"}
+)
+_HELPER_PREFIXES = ("mtp-", "dflash-", "draft-", "dspark-", "eagle-", "eagle3-", "imatrix")
+_HELPER_WORDS = frozenset(
+    {"draft", "drafter", "dflash", "dflash2", "dspark", "lora", "loras", "adapter"}
+)
+# Tables of n-grams, as large as a model. After the quantization the same words say that a
+# model has its table inside: "…-PLE-Q4" is the table, "…-IQ2_XS-PLE" the model.
+_TABLE_WORDS = frozenset({"ngram", "engram", "ple"})
+# Words of a part ("tokenizer-LFM2.5-Audio-…") and of whole models ("LFM2.5-Audio-…"): only a
+# file much smaller than the repository's models is a part.
+_PART_WORDS = frozenset(
+    {"mtp", "fastmtp", "vision", "visual", "audio", "encoder", "decoder", "vocoder", "codec"}
+    | {"tokenizer", "vocab", "vae", "projector", "head", "support", "talker", "token2wav", "tts"}
+    | {"imatrix", "skeleton", "delta", "cvec", "direction", "directions", "steer", "steering"}
+    | {"activations", "probe"}
+)
+
+
+def _words(text: str) -> list[str]:
+    return [w for w in re.split(r"[^a-z0-9]+", text.lower()) if w]
+
+
+def _name_words(path: str) -> list[str]:
+    """The words of a file's name up to its quantization."""
+    words: list[str] = []
+    for token in re.split(r"[.\-]", _stem(path)):
+        if _QUANT_TOKEN_RX.match(token):
+            break
+        words += _words(token)
+    return words
+
+
+def _is_table_file(path: str) -> bool:
+    """Whether a file's name says that it holds only the table of n-grams of some model."""
+    *folders, name = path.lower().split("/")
+    if any(_words(folder)[:1] == [w] for folder in folders for w in _TABLE_WORDS):
+        return True
+    words = _name_words(name)
+    return any(w in _TABLE_WORDS and before != "no" for before, w in zip(["", *words], words))
 
 
 def _is_helper_file(path: str) -> bool:
-    parts = path.lower().split("/")
-    return any(d in _HELPER_DIRS for d in parts[:-1]) or parts[-1].startswith(_HELPER_PREFIXES)
+    """Whether a file's name says that it goes with a model and isn't one."""
+    *folders, name = path.lower().split("/")
+    return bool(
+        _HELPER_DIRS.intersection(folders)
+        or name.startswith(_HELPER_PREFIXES)
+        or any(folder.startswith("patch-") for folder in folders)
+        or _HELPER_WORDS.intersection(_words(_stem(name)))
+        or _is_table_file(path)
+    )
 
 
-def _hf_tag(repo: str, group: dict) -> str:
-    """The Ollama name that pulls this group's file ('' when none can)."""
-    quant = group["quant"]
-    if quant and (quant in _HF_TAG_QUANTS or quant.startswith("UD-")):
-        return f"hf.co/{repo}:{quant}"
-    path = group["files"][0]
-    # One file at the top of the repo: its filename is a tag Hugging Face resolves exactly.
-    if not group["split"] and "/" not in path and _OLLAMA_TAG_RX.match(path):
-        return f"hf.co/{repo}:{path}"
-    # Several files are registered by Cagentic itself, so any name Ollama accepts will do.
-    if group["split"] and not quant and _OLLAMA_TAG_RX.match(group["label"]):
-        return f"hf.co/{repo}:{group['label']}"
-    return f"hf.co/{repo}:{quant}" if quant else ""
+def _parameters(model: dict, unlabelled: float = 16) -> float:
+    """Roughly how many parameters a model's files hold, by their size and quantization."""
+    quant = model["quant"]
+    digit = re.search(r"\d", quant)
+    if quant.endswith(("16", "32")):
+        bits = float(quant[-2:])
+    else:
+        bits = float(digit[0]) + 0.7 if digit else unlabelled
+    return model["size"] * 8 / bits
+
+
+def _without_parts(models: list[dict]) -> list[dict]:
+    """*models* without the files that are a part of another one: a voice, an encoder, a head."""
+    largest = max(map(_parameters, models), default=0)
+    if not largest:
+        return models
+    # A name without a quantization could be any: take the one that makes it the largest.
+    shares = [_parameters(m, unlabelled=2) / largest for m in models]
+    words = [set(_name_words(m["files"][0])) for m in models]
+    title = set.intersection(*(w for w, share in zip(words, shares) if share >= 0.25))
+
+    def unknown_part(own: set[str], share: float) -> bool:
+        # Named after the model, with something added and a tenth of its size: a kind of part
+        # that this file hasn't heard of. "R1-Distill-7B" beside "R1" names a size of its own.
+        added = own - title
+        size = any(re.fullmatch(r"\d+[bm]", word) for word in added)
+        return bool(title and added) and title < own and share < 0.1 and not size
+
+    def named_part(path: str, share: float) -> bool:
+        return share < 0.25 and bool(_PART_WORDS.intersection(_words(path)))
+
+    whole: list[dict] = []
+    small: list[tuple[dict, set[str], float]] = []
+    names: set[str] = set()
+    for model, own, share in zip(models, words, shares):
+        if named_part(model["files"][0], share):
+            small.append((model, own, share))
+        elif not unknown_part(own, share):
+            whole.append(model)
+            names |= own
+    for model, own, share in small:
+        # In a collection of different models "granite-vision-4b" is one more of them.
+        folder = model["files"][0].rpartition("/")[0]
+        if own - _PART_WORDS - names and share > 0.02 and not named_part(folder, share):
+            whole.append(model)
+    return whole
+
+
+def _stem(path: str) -> str:
+    """A file's name without its folder, its part number and `.gguf`."""
+    name = _SHARD_RX.sub("", path.rsplit("/", 1)[-1])
+    return re.sub(r"\.gguf$", "", name, flags=re.IGNORECASE)
+
+
+def _is_mtp(path: str) -> bool:
+    return "mtp" in re.split(r"[^a-z0-9]+", _stem(path).lower())
+
+
+def _tag_targets(paths: list[str]) -> Callable[[str], str]:
+    """Which of a repository's *paths* Hugging Face hands to Ollama for a tag, as a function.
+
+    Asked of the real endpoint for every file of 124 repositories (Dec 2026): it takes the
+    first file, in path order, whose name *ends* in the tag, whatever its folder or case. So
+    "F16" gets a BF16 file where there are both. If the first one is a part of a split model it
+    refuses, though the same model may be there whole. Names with "mtp" in them are only
+    considered when there is nothing else.
+    """
+    paths = [p for p in paths if not _is_mtp(p)] or paths
+    # Names read backwards and sorted, so that all with one ending lie side by side: a
+    # repository can have thousands of files, and each may need several tries.
+    names = sorted((_stem(p).lower()[::-1], p) for p in paths)
+
+    @cache
+    def target(tag: str) -> str:
+        ending = tag.lower()[::-1]
+        found = []
+        for name, path in islice(names, bisect_left(names, (ending,)), None):
+            if not name.startswith(ending):
+                break
+            found.append(path)
+        first = min(found, default="")
+        return "" if _SHARD_RX.search(first) else first
+
+    return target
+
+
+def _hf_tag(model: dict, target: Callable[[str], str]) -> str:
+    """The tag that makes Ollama download a *model* of one file; "" if none does.
+
+    *target* is from `_tag_targets`.
+    """
+    path, quant = model["files"][0], model["quant"]
+    scheme = quant.removeprefix("UD-")
+    if (quant in _HF_TAG_QUANTS or quant != scheme in _HF_SCHEMES) and target(quant) == path:
+        return quant
+    # At the top of a repository the whole filename is a tag too, and always that file's.
+    if "/" not in path and _OLLAMA_TAG_RX.match(path):
+        return path
+    # For the rest the end of the name is one, if it ends in the quantization: the label, or
+    # as many words as it takes to have an ending no earlier file has.
+    stem = _stem(path)
+    if scheme in _HF_SCHEMES and stem.upper().endswith(quant):
+        words = [m.start() for m in re.finditer(r"[^-_.]+", stem)]
+        for tag in (model["label"], *(stem[at:] for at in reversed(words))):
+            if _OLLAMA_TAG_RX.match(tag) and target(tag) == path:
+                return tag
+    return ""
+
+
+def _own_tag(model: dict, taken: set[str]) -> str:
+    """A tag for a model Ollama can't fetch by itself, so any that isn't *taken* will do."""
+    path = re.sub(r"\.gguf$", "", model["files"][0], flags=re.IGNORECASE)
+    for text in (model["label"], path, *(f"{path}-{n}" for n in range(2, len(taken) + 3))):
+        tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", text).strip("-.")
+        while len(tag) > 80:  # Ollama's limit; the end is where the quantization is
+            tag = tag.partition("-")[2] or tag[-80:]
+        tag = tag.lstrip("-.")
+        if tag and tag.lower() not in taken:
+            return tag
+    return ""
+
+
+def _file_head(repo: str, path: str) -> bytes:
+    """The first 64 KB of a file on Hugging Face, where a GGUF describes itself."""
+    from . import __version__
+
+    url = f"{HF_API.removesuffix('/api')}/{repo}/resolve/main/{quote(path)}"
+    headers = {"User-Agent": f"cagentic/{__version__}", "Range": "bytes=0-65535"}
+    try:
+        with requests.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
+            return next(r.iter_content(65536), b"") if r.status_code == 206 else b""
+    except requests.RequestException as exc:
+        raise HubError(
+            "Hugging Face could not be reached. Check your internet connection."
+        ) from exc
+
+
+# What Hugging Face reports when the one file it looked at goes with a model and isn't one.
+_HELPER_ARCHITECTURES = frozenset(
+    {"clip", "mmproj", "controlvector", "dflash", "dflash2", "eagle3", "imatrix", "strata-ple"}
+)
 
 
 def architecture(model: str) -> str:
@@ -397,7 +588,19 @@ def architecture(model: str) -> str:
     def fetch() -> str:
         info = _hf_get(f"/models/{repo}", [("expand[]", "gguf")])
         gguf = info.get("gguf") if isinstance(info, dict) else None
-        return str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
+        reported = str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
+        if reported and reported not in _HELPER_ARCHITECTURES:
+            return reported
+        listing = hf_files(repo)
+        offered = [q for q in listing["quants"] if q["model"] == listing["recommended"]]
+        if not offered:
+            return reported
+        head = _file_head(repo, offered[0]["files"][0])
+        # A text (type 8) with its length before it.
+        found = re.search(rb"general\.architecture\x08\0\0\0(.{8})", head, re.DOTALL)
+        length = int.from_bytes(found[1], "little") if found else 0
+        name = head[found.end() : found.end() + length] if found and length < 64 else b""
+        return name.decode("utf-8", "replace")
 
     try:
         return _cached(f"architecture\0{repo}", fetch)
@@ -415,6 +618,113 @@ def _is_complete_set(paths: list[str]) -> bool:
         and {total for _, _, total in found} == {count}
         and sorted(number for _, number, _ in found) == list(range(1, count + 1))
     )
+
+
+def _models(files: list[dict]) -> list[dict]:
+    """One entry per model among a repository's *files*, the parts of a split one together.
+
+    The quantization alone doesn't say which files belong together: a repository can hold two
+    builds of one size, several models, or the same model both whole and in parts.
+    """
+    whole: dict[str, dict] = {}
+    split: dict[str, dict[str, dict]] = {}
+    for f in files:
+        shard = _SHARD_RX.search(f["path"])
+        name = _SHARD_RX.sub("", f["path"]).lower()
+        sets = split.setdefault(name, {}) if shard else whole
+        entry = sets.setdefault(
+            shard[2] if shard else name,
+            {"quant": quant_of(f["path"]), "size": 0, "files": [], "shared": False},
+        )
+        entry["size"] += f["size"]
+        entry["files"].append(f["path"])
+    for name, sets in split.items():
+        # The same model in one file is simpler to fetch. And of two sets with one name, the
+        # other is what a broken upload left behind ("…-00001-of-00006" beside seven parts).
+        if name not in whole:
+            whole[name] = max(
+                sets.values(), key=lambda s: (_is_complete_set(s["files"]), s["size"])
+            )
+    for model in whole.values():
+        model["files"].sort()
+    return list(whole.values())
+
+
+def _part_number(repo: str, path: str) -> tuple[int, int]:
+    """Which part of how many a GGUF file on Hugging Face says it is; (0, 0) if it doesn't."""
+    head = _file_head(repo, path)
+    # llama.cpp writes both as 16-bit numbers (type 2), and counts the parts from 0.
+    number = re.search(rb"split\.no\x02\0\0\0(..)", head, re.DOTALL)
+    count = re.search(rb"split\.count\x02\0\0\0(..)", head, re.DOTALL)
+    if not number or not count:
+        return 0, 0
+    return int.from_bytes(number[1], "little") + 1, int.from_bytes(count[1], "little")
+
+
+def _add_shared_part(repo: str, models: list[dict], tables: list[dict]) -> None:
+    """Complete the *models* whose last part is one file that serves all of them.
+
+    Models with a table of n-grams keep that in the last part, and it is the same for every
+    quantization. ISTA-DASLab's builds of Qwen4 35B, the most used GGUF repository of all in
+    Dec 2026, therefore have it once, in a folder, and tell people to rename a copy. The file
+    itself says which part it is. Where there are several, the smallest will do.
+    """
+    says = cache(lambda path: _part_number(repo, path))
+    for model in models:
+        parts = [m for path in model["files"] if (m := _SHARD_RX.search(path))]
+        total = int(parts[0][2]) if parts else 0
+        if [int(m[1]) for m in parts] != list(range(1, total)):
+            continue
+        for table in sorted(tables, key=lambda f: f["size"]):
+            if says(table["path"]) == (total, total):
+                model["files"].append(table["path"])
+                model["size"] += table["size"]
+                model["shared"] = True
+                break
+
+
+def _shared_start(names: list[str]) -> str:
+    """What all *names* begin with, up to the end of a word."""
+    start = os.path.commonprefix(names)
+    if all(n == start or n[len(start)] in "-_. " for n in names):
+        return start
+    return start[: max(start.rfind(c) for c in "-_ ") + 1]
+
+
+def _label(models: list[dict]) -> None:
+    """Give each of a repository's *models* a `label` that no other has.
+
+    Usually that is the quantization. Files that differ in more than that get the words that
+    tell them apart as well: "Q4_0" and "QAD-Q4_0", or "earth-Q4_K_M" and "fire-Q4_K_M".
+    """
+    names = []
+    for model in models:
+        stem, quant = _stem(model["files"][0]), model["quant"]
+        at = stem.upper().rfind(quant) if quant else -1
+        rest = stem if at < 0 else stem[:at].rstrip("-_. ") + stem[at + len(quant) :]
+        names.append((stem, at if at >= 0 else len(stem), rest.lower()))
+    rests = [rest for _, _, rest in names]
+    usual, count = Counter(rests).most_common(1)[0] if rests else ("", 0)
+    # One file with a name of its own doesn't make the others' labels longer.
+    if count * 4 < len(rests) * 3:
+        usual = _shared_start(rests)
+    for model, (stem, at, rest) in zip(models, names):
+        words = stem[min(at, len(_shared_start([rest, usual]))) :].lstrip("-_. ")
+        file = _SHARD_RX.sub("", model["files"][0].rsplit("/", 1)[-1])
+        model["label"] = (model["quant"] if rest == usual else words) or file
+    # The same words in two folders: the folder tells them apart, and if not, the whole path.
+    for widen in (_in_folder, lambda path, _: re.sub(r"\.gguf$", "", path, flags=re.IGNORECASE)):
+        taken = Counter(m["label"].lower() for m in models)
+        for model in models:
+            if taken[model["label"].lower()] > 1:
+                model["label"] = widen(_SHARD_RX.sub("", model["files"][0]), model["label"])
+
+
+def _in_folder(path: str, label: str) -> str:
+    folders = [f for f in path.split("/")[:-1] if f.lower() not in ("gguf", "ggufs", "models")]
+    if not folders or folders[-1].lower().endswith(label.lower()):
+        return folders[-1] if folders else label
+    return f"{folders[-1]}/{label}"
 
 
 def _pick_projector(files: list[dict]) -> dict | None:
@@ -442,7 +752,7 @@ def split_files(model: str) -> dict | None:
     repo = match[1]
     wanted = f"hf.co/{repo}:{match[2]}".lower()
     for group in hf_files(repo)["quants"]:
-        if group["model"].lower() == wanted and group["split"] and group["downloadable"]:
+        if group["model"].lower() == wanted and not group["direct"] and group["downloadable"]:
             break
     else:
         return None
@@ -462,7 +772,7 @@ def split_files(model: str) -> dict | None:
             }
     if any(path not in files for path in group["files"]):
         raise HubError("The files of this model changed on Hugging Face. Open its page again.")
-    parts = [files[path] for path in sorted(group["files"])]
+    parts = [files[path] for path in group["files"]]
     projector = _pick_projector(
         [f for path, f in files.items() if "mmproj" in path.lower().rsplit("/", 1)[-1]]
     )
@@ -480,7 +790,9 @@ def hf_files(repo: str) -> dict:
         tree = _hf_get(f"/models/{repo}/tree/main", {"recursive": "true"})
         if not isinstance(tree, list):
             raise HubError("Hugging Face returned an unexpected file list.")
-        groups: dict[str, dict] = {}
+        files: list[dict] = []
+        tables: list[dict] = []
+        paths: list[str] = []
         projector = False
         for entry in tree:
             if not isinstance(entry, dict) or entry.get("type") != "file":
@@ -493,34 +805,39 @@ def hf_files(repo: str) -> dict:
             if "mmproj" in path.lower().rsplit("/", 1)[-1]:
                 projector = True
                 continue
-            if _is_helper_file(path):
-                continue
+            # Hugging Face hands out the helpers too, if a tag happens to name one first.
+            paths.append(path)
             raw_lfs = entry.get("lfs")
             lfs: dict = raw_lfs if isinstance(raw_lfs, dict) else {}
-            size = int(entry.get("size") or lfs.get("size") or 0)
-            quant = quant_of(path)
-            key = quant or _SHARD_RX.sub("", path.rsplit("/", 1)[-1])
-            group = groups.setdefault(
-                key, {"quant": quant, "label": quant or key, "size": 0, "files": []}
-            )
-            group["size"] += size
-            group["files"].append(path)
-        quants = []
-        for group in groups.values():
-            group["split"] = len(group["files"]) > 1
-            # Two different models can share a label; only the parts of one belong together.
-            group["downloadable"] = not group["split"] or _is_complete_set(group["files"])
-            group["model"] = _hf_tag(repo, group)
-            quants.append(group)
-        # A file whose name can't be a tag can only be pulled untagged, which
-        # Ollama resolves itself — offer that only when it's unambiguous.
-        if len(quants) == 1 and not quants[0]["model"]:
-            quants[0]["model"] = f"hf.co/{repo}"
-        quants = [q for q in quants if q["model"]]
-        quants.sort(key=lambda q: (_bits(q["quant"]), q["size"]))
+            file = {"path": path, "size": int(entry.get("size") or lfs.get("size") or 0)}
+            if _is_table_file(path):
+                tables.append(file)
+            elif not _is_helper_file(path):
+                files.append(file)
+        models = _without_parts(_models(files))
+        _add_shared_part(repo, models, tables)
+        _label(models)
+        target = _tag_targets(paths)
+        for model in models:
+            parts = model["files"]
+            sharded = bool(_SHARD_RX.search(parts[0]))
+            tag = "" if sharded else _hf_tag(model, target)
+            model["split"] = len(parts) > 1
+            # Whether Ollama can fetch it by itself. What it can't, Cagentic does: models in
+            # parts, and files in folders that no tag reaches (`split_files`).
+            model["direct"] = bool(tag)
+            model["downloadable"] = not sharded or model["shared"] or _is_complete_set(parts)
+            model["model"] = tag
+        taken = {m["model"].lower() for m in models if m["model"]}
+        for model in models:
+            if not model["model"]:
+                model["model"] = _own_tag(model, taken)
+                taken.add(model["model"].lower())
+            model["model"] = f"hf.co/{repo}:{model['model']}"
+        quants = sorted(models, key=lambda m: (m["size"], m["label"]))
         recommended = min(
             (q for q in quants if q["downloadable"]),
-            key=lambda q: (_quant_rank(q["quant"]), q["size"]),
+            key=lambda q: (_quant_rank(q["quant"]), len(q["label"]), q["size"]),
             default=None,
         )
         return {
@@ -837,6 +1154,39 @@ class _Interrupted(Exception):
     """Ollama's stream ended without "success": it closed, crashed or restarted."""
 
 
+def pull_key(model: str) -> str:
+    """One key per model: Ollama lists `qwen3:latest` where a person types `qwen3`."""
+    return (model or "").strip().lower().removesuffix(":latest")
+
+
+class _Run:
+    """One download from the click to its end: what its worker knows and the page doesn't need.
+
+    A cancel and a quick new start are two runs of one model, and only the newer one may
+    touch the row the page sees.
+    """
+
+    def __init__(self, model: str, anyway: bool) -> None:
+        self.model = model
+        self.anyway = anyway
+        self.cancel = threading.Event()
+        # Ollama reports progress per layer (digest). Summing every layer it has
+        # mentioned gives one bar that only moves forward, instead of a bar that
+        # refills for each blob. It lives across retries for the same reason.
+        self.layers: dict[str, tuple[int, int]] = {}
+        self.plan: pull_repair.Plan | None = None  # every file and its size, if that is known
+        # Whether the model was installed before this download; None if Ollama can't say.
+        self.had: bool | None = None
+        # Every byte is here. From now on Ollama sees it through, whoever hangs up.
+        self.finishing = False
+        self.installed = False  # and now it has: only our own check is left
+        self.over = False
+
+    def progress(self) -> dict[str, int]:
+        done, sizes = zip(*self.layers.values()) if self.layers else ((), ())
+        return {"completed": sum(done), "total": sum(sizes)}
+
+
 class PullManager:
     """Ollama pulls running in the background, with progress the page can poll.
 
@@ -855,13 +1205,15 @@ class PullManager:
     by waiting (no such model, a gated repo, a full disk, an Ollama too old for
     the model) fails at once with a sentence saying what to do.
     `ensure_ollama`, when given, is asked to start Ollama when nothing answers.
-    `prepare` runs before every attempt and `repair` when Ollama trips over its own
-    damaged leftovers (it returns whether it fixed any): see `pull_repair`.
+    `plan` says what a model is made of before any of it is fetched, `prepare` runs before
+    every attempt, and `repair` when Ollama trips over its own damaged leftovers (it returns
+    whether it fixed any): see `pull_repair`.
     `split` returns the event stream for a model stored in several files, which Ollama
     can't pull by itself, and None for any other: see `split_models`.
     `check` says why a model can't run here ("" if it can), before gigabytes are spent on
     finding out; `start(anyway=True)` skips it.
     `track` returns the `pull_cleanup.Unfinished` that notes a download's files.
+    `ollama_downloads` puts all of these together for a real Ollama.
     """
 
     # Seconds a finished entry stays visible. A failed one stays until it is dismissed or
@@ -880,7 +1232,8 @@ class PullManager:
         *,
         ensure_ollama: Callable[[], bool] | None = None,
         retry_delays: tuple[float, ...] | None = None,
-        load_check: Callable[[str], str | None] | None = None,
+        load_check: Callable[[str, threading.Event], str | None] | None = None,
+        plan: Callable[[str], pull_repair.Plan | None] | None = None,
         prepare: Callable[[str, threading.Event], Any] | None = None,
         repair: Callable[[], Any] | None = None,
         split: Callable[[str, threading.Event], Any] | None = None,
@@ -890,8 +1243,10 @@ class PullManager:
         self._client_factory = client_factory
         self._on_change = on_change
         self._ensure_ollama = ensure_ollama
-        # After a download: can Ollama actually start it? (None = yes, else why not.)
+        # After a download: can Ollama actually start it? (None = yes, else why not.) It is
+        # given the cancel event, because loading a big model can take longer than anyone waits.
         self._load_check = load_check
+        self._plan = plan
         self._prepare = prepare
         self._repair = repair
         self._split = split
@@ -903,7 +1258,7 @@ class PullManager:
         self._delays = self.RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
         self._lock = threading.Lock()
         self._pulls: dict[str, dict] = {}
-        self._cancels: dict[str, threading.Event] = {}
+        self._runs: dict[str, _Run] = {}
 
     def start(self, model: str, label: str = "", anyway: bool = False) -> dict:
         model = clean_model_name(model)
@@ -932,12 +1287,14 @@ class PullManager:
                 "finished": 0.0,
             }
             self._pulls[model] = entry
-            cancel = threading.Event()
-            self._cancels[model] = cancel
-        thread = threading.Thread(
-            target=self._run, args=(model, cancel, anyway), name="cagentic-pull", daemon=True
-        )
-        thread.start()
+            run = _Run(model, anyway)
+            earlier = self._runs.get(model)
+            if earlier is not None and not earlier.over:
+                # Cancelled a moment ago and still winding down. If Ollama has installed the
+                # model meanwhile, that was this download's doing, not the person's.
+                run.had = earlier.had
+            self._runs[model] = run
+        threading.Thread(target=self._work, args=(run,), name="cagentic-pull", daemon=True).start()
         return dict(entry)
 
     def cancel(self, model: str) -> bool:
@@ -947,16 +1304,15 @@ class PullManager:
         # still closes the connection (which is what stops Ollama) when it wakes,
         # and it can't overwrite a newer entry, because each run owns its event.
         with self._lock:
-            event = self._cancels.get(model)
+            run = self._runs.get(model)
             entry = self._pulls.get(model)
-            if not event or not entry or entry["state"] != "running":
+            if not run or not entry or entry["state"] != "running":
                 return False
-            event.set()
-            entry.update(
-                state="cancelled",
-                status="Cancelled",
-                finished=time.time(),
-            )
+            run.cancel.set()
+            if run.installed:  # it is all here and stays: only the check afterwards is skipped
+                entry.update(state="done", status="Ready to use", finished=time.time())
+            else:
+                entry.update(state="cancelled", status="Cancelled", finished=time.time())
         return True
 
     def dismiss(self, model: str) -> None:
@@ -964,7 +1320,7 @@ class PullManager:
             entry = self._pulls.get(model)
             if entry and entry["state"] != "running":
                 self._pulls.pop(model, None)
-                self._cancels.pop(model, None)
+                self._runs.pop(model, None)
 
     def list(self) -> list[dict]:
         now = time.time()
@@ -975,36 +1331,35 @@ class PullManager:
                 if e["state"] in ("done", "cancelled") and now - e["finished"] > self._KEEP_FINISHED
             ]:
                 self._pulls.pop(name, None)
-                self._cancels.pop(name, None)
+                self._runs.pop(name, None)
             return sorted((dict(e) for e in self._pulls.values()), key=lambda e: e["started"])
 
     def active(self) -> bool:
         with self._lock:
             return any(e["state"] == "running" for e in self._pulls.values())
 
-    def _update(self, model: str, cancel: threading.Event, **changes: Any) -> None:
+    def _update(self, run: _Run, **changes: Any) -> None:
         with self._lock:
-            entry = self._pulls.get(model)
+            entry = self._pulls.get(run.model)
             # Only the run that owns this entry may change it: after a cancel and
             # a quick new start, the old worker is still winding down.
             # A cancelled entry is already final, so it stays as the person left it.
-            if entry is not None and self._cancels.get(model) is cancel:
+            if entry is not None and self._runs.get(run.model) is run:
                 if entry["state"] == "running":
                     entry.update(changes)
 
-    def _blocked(self, model: str, cancel: threading.Event) -> bool:
+    def _blocked(self, run: _Run) -> bool:
         if self._check is None:
             return False
-        self._update(model, cancel, status="Checking that Ollama can run it…")
+        self._update(run, status="Checking that Ollama can run it…")
         try:
-            reason = self._check(model)
+            reason = self._check(run.model)
         except Exception:
-            _log.warning("checking %s before its download failed", model, exc_info=True)
+            _log.warning("checking %s before its download failed", run.model, exc_info=True)
             return False
         if reason:
             self._update(
-                model,
-                cancel,
+                run,
                 state="error",
                 status="Not downloaded",
                 error=f"Not downloaded. {reason}",
@@ -1013,15 +1368,17 @@ class PullManager:
             )
         return bool(reason)
 
-    def _run(self, model: str, cancel: threading.Event, anyway: bool = False) -> None:
-        if not anyway and self._blocked(model, cancel):
-            return
-        # Ollama reports progress per layer (digest). Summing every layer it has
-        # mentioned gives one bar that only moves forward, instead of a bar that
-        # refills for each blob. It lives across retries for the same reason.
-        layers: dict[str, tuple[int, int]] = {}
-        self._begin_tracking(model, cancel)
-        state, error, detail = "done", "", ""
+    def _work(self, run: _Run) -> None:
+        try:
+            if run.anyway or not self._blocked(run):
+                self._end(run, *self._download(run))
+        finally:
+            run.over = True
+
+    def _download(self, run: _Run) -> tuple[str, str, str]:
+        """Every connection it takes: (state, the sentence for the person, Ollama's words)."""
+        self._begin_tracking(run)
+        model, cancel, layers = run.model, run.cancel, run.layers
         failures = 0
         attempt = 0
         repaired = False
@@ -1029,19 +1386,17 @@ class PullManager:
             attempt += 1
             before = sum(c for c, _ in layers.values())
             try:
-                state = self._attempt(model, cancel, layers)
-                break
+                return self._attempt(run), "", ""
             except Exception as exc:  # the worker must always land in a final state
                 if cancel.is_set():
-                    state = "cancelled"
-                    break
+                    return "cancelled", "", ""
                 raw = str(exc) or exc.__class__.__name__
                 friendly, retryable = explain_pull_error(raw, model)
                 _log.warning("pull of %s failed (attempt %d): %s", model, attempt, raw)
                 if self._repair is not None and not repaired:
                     if pull_repair.is_damaged_leftover(raw):
                         repaired = True  # once: if it didn't help, more of it won't
-                        self._update(model, cancel, status="Clearing a damaged leftover…")
+                        self._update(run, status="Clearing a damaged leftover…")
                         try:
                             if self._repair():
                                 continue
@@ -1052,43 +1407,51 @@ class PullManager:
                     failures = 0  # it was getting somewhere: a fresh budget
                 failures += 1
                 if not retryable or failures > len(self._delays) or attempt >= self.MAX_ATTEMPTS:
-                    state, error, detail = "error", friendly, raw[:600]
-                    break
+                    return "error", friendly, raw[:600]
                 if unreachable and self._ensure_ollama is not None:
-                    self._update(model, cancel, status="Starting Ollama…")
+                    self._update(run, status="Starting Ollama…")
                     try:
                         self._ensure_ollama()
                     except Exception:
                         _log.debug("starting Ollama for a download failed", exc_info=True)
                 delay = self._delays[failures - 1]
                 self._update(
-                    model,
-                    cancel,
+                    run,
                     attempt=attempt + 1,
                     status=f"{friendly} Trying again in {delay:g}s…",
                 )
                 if cancel.wait(delay):
-                    state = "cancelled"
-                    break
-                self._update(model, cancel, status="Reconnecting…")
-        if state == "done" and self._owns(model, cancel):
-            tracked = self._tracked.pop(model, None)
-            if tracked is not None:
-                tracked.finished()
+                    return "cancelled", "", ""
+                self._update(run, status="Reconnecting…")
+
+    def _end(self, run: _Run, state: str, error: str, detail: str) -> None:
+        """What is left to do once Ollama is done, or was stopped, and what the row says then."""
+        model = run.model
+        if state == "done":
+            with self._lock:
+                run.installed = not run.cancel.is_set()
+            if not run.installed:
+                self._cancelled_too_late(run)
+                return
+            if self._owns(run):
+                tracked = self._tracked.pop(model, None)
+                if tracked is not None:
+                    tracked.finished()
+            self._changed()
         warning = ""
         if state == "done" and self._load_check is not None:
             # Mete, Dec 2026: a Hugging Face model downloaded fine, then every chat
             # failed with "unknown projector type". Better to say so here, where
             # deleting it is one click, than in the first reply.
-            self._update(model, cancel, status="Checking it runs…")
+            self._update(run, status="Downloaded. Making sure it runs…")
             try:
-                warning = self._load_check(model) or ""
+                warning = self._load_check(model, run.cancel) or ""
             except Exception:
                 _log.debug("load check after pull failed", exc_info=True)
         left = False
-        if state == "error" and layers:
-            self._update(model, cancel, status="Removing the unfinished download…")
-            gone = self._discard(model, cancel)
+        if state == "error" and run.layers:
+            self._update(run, status="Removing the unfinished download…")
+            gone = self._discard(run)
             left = gone is False
             if gone is not None:
                 error += (
@@ -1102,8 +1465,7 @@ class PullManager:
             "error": "Download failed",
         }[state]
         self._update(
-            model,
-            cancel,
+            run,
             state=state,
             status=final_status,
             error=error,
@@ -1111,49 +1473,81 @@ class PullManager:
             warning=warning,
             finished=time.time(),
         )
-        if state == "cancelled" and self._owns(model, cancel):
-            self._say(model, cancel, "Cancelled. Removing what had arrived…")
-            gone = self._discard(model, cancel)
+        if state == "cancelled" and self._owns(run):
+            self._say(run, "Cancelled. Removing what had arrived…")
+            gone = self._discard(run)
             left = gone is False
-            self._say(model, cancel, "Cancelled. Nothing was kept." if gone else "Cancelled")
+            self._say(run, "Cancelled. Nothing was kept." if gone else "Cancelled")
         if left:
-            self._keep_discarding(model, cancel, state)
-        if state == "done" and self._on_change is not None:
+            self._keep_discarding(run, state)
+
+    def _changed(self) -> None:
+        if self._on_change is not None:
             try:
                 self._on_change()
             except Exception:
                 _log.debug("model list refresh after pull failed", exc_info=True)
 
+    def _cancelled_too_late(self, run: _Run) -> None:
+        """Ollama had every byte when Cancel was pressed, and installed the model regardless."""
+        for delay in (*self.CLEANUP_DELAYS, None):
+            with self._files:  # held, so that a new download of it waits and starts clean
+                if not self._owns(run):
+                    return  # wanted again
+                if run.had is not False:
+                    break  # an update of a model that was here: that one isn't half of anything
+                try:
+                    self._client_factory().delete_model(run.model)
+                except Exception:
+                    _log.warning("deleting the cancelled %s failed", run.model, exc_info=True)
+                else:
+                    tracked = self._tracked.pop(run.model, None)
+                    if tracked is not None:
+                        tracked.finished()
+                    self._say(run, "Cancelled. Nothing was kept.")
+                    return
+            if delay is None:
+                self._say(run, "Cancelled too late: it is installed. Delete it under Installed.")
+                self._changed()
+                return
+            time.sleep(delay)
+        tracked = self._tracked.pop(run.model, None)
+        if tracked is not None:
+            tracked.finished()
+        self._say(run, "Ready to use. It had already finished when you cancelled.", state="done")
+        self._changed()
+
     # -- leaving nothing behind --
 
-    def _owns(self, model: str, cancel: threading.Event) -> bool:
+    def _owns(self, run: _Run) -> bool:
         with self._lock:
-            return self._cancels.get(model, cancel) is cancel
+            return self._runs.get(run.model, run) is run
 
-    def _say(self, model: str, cancel: threading.Event, status: str) -> None:
+    def _say(self, run: _Run, status: str, **changes: Any) -> None:
         with self._lock:
-            entry = self._pulls.get(model)
-            if entry is not None and self._cancels.get(model) is cancel:
-                entry["status"] = status
+            entry = self._pulls.get(run.model)
+            if entry is not None and self._runs.get(run.model) is run:
+                entry.update(status=status, **changes)
 
-    def _begin_tracking(self, model: str, cancel: threading.Event) -> None:
+    def _begin_tracking(self, run: _Run) -> None:
         if self._track is None:
             return
         try:
             with self._files:
-                if self._owns(model, cancel):
-                    self._tracked[model] = self._track(model)
+                if self._owns(run):
+                    self._tracked[run.model] = self._track(run.model)
         except Exception:
-            _log.warning("can't note the files of %s", model, exc_info=True)
+            _log.warning("can't note the files of %s", run.model, exc_info=True)
 
-    def _discard(self, model: str, cancel: threading.Event) -> bool | None:
+    def _discard(self, run: _Run) -> bool | None:
         """Delete what a stopped download brought in; False if some of it is still there.
 
         None when there was nothing to delete, or no way to (an Ollama on another computer).
         """
+        model = run.model
         with self._files:
             tracked = self._tracked.get(model)
-            if tracked is None or not self._owns(model, cancel):
+            if tracked is None or not self._owns(run):
                 return None  # nothing noted, or a newer download of it took the files over
             others = [t for name, t in list(self._tracked.items()) if name != model]
             try:
@@ -1165,21 +1559,19 @@ class PullManager:
                 self._tracked.pop(model, None)
             return gone if tracked.touched or not gone else None
 
-    def _keep_discarding(self, model: str, cancel: threading.Event, state: str) -> None:
+    def _keep_discarding(self, run: _Run, state: str) -> None:
         for delay in self.CLEANUP_DELAYS:
             time.sleep(delay)
-            if self._discard(model, cancel) is not False:
+            if self._discard(run) is not False:
                 if state == "cancelled":
-                    self._say(model, cancel, "Cancelled. Nothing was kept.")
+                    self._say(run, "Cancelled. Nothing was kept.")
                 return
         with self._files:
-            if self._owns(model, cancel):
-                self._tracked.pop(model, None)
+            if self._owns(run):
+                self._tracked.pop(run.model, None)
         if state == "cancelled":
             self._say(
-                model,
-                cancel,
-                "Cancelled. Some files are still in use, so Cagentic removes them later.",
+                run, "Cancelled. Some files are still in use, so Cagentic removes them later."
             )
 
     def clear_interrupted(self) -> int:
@@ -1187,27 +1579,82 @@ class PullManager:
         with self._files:
             return pull_cleanup.clear_interrupted(lambda model: model in self._tracked)
 
-    def _attempt(
-        self, model: str, cancel: threading.Event, layers: dict[str, tuple[int, int]]
-    ) -> str:
+    def _look_ahead(self, run: _Run, client: Any) -> None:
+        """Learn every file of the download before it begins; raises when they can't fit."""
+        # Ollama has to be up: only it knows which files are here, and where.
+        if self._plan is None or run.plan is not None or run.had is None:
+            return
+        plan = self._plan(run.model)
+        if plan is None:
+            return
+        room = None
+        try:
+            have = {digest for digest in plan.files if client.has_blob(digest)}
+            tracked = self._tracked.get(run.model)
+            if tracked is not None:
+                tracked.saw(*plan.files)
+                room = tracked.room(plan.files)
+        except Exception:
+            _log.warning("could not look ahead at %s", run.model, exc_info=True)
+            return
+        run.plan = plan
+        for digest, size in plan.files.items():
+            run.layers[digest] = (size if digest in have else 0, size)
+        self._update(run, **run.progress())
+        if room is not None:
+            needed, free, folder = room
+            free = max(0, free - self._promised(run))
+            if needed > free:
+                raise RuntimeError(pull_repair.no_room(needed, free, folder))
+
+    def _promised(self, run: _Run) -> int:
+        """Bytes the other running downloads are still going to write."""
+        with self._lock:
+            return sum(
+                max(0, e["total"] - e["completed"])
+                for name, e in self._pulls.items()
+                if e["state"] == "running" and self._runs.get(name) is not run
+            )
+
+    def _was_installed(self, client: Any, model: str) -> bool | None:
+        try:
+            names = {pull_key(str(m.get("name"))) for m in client.list_models_detailed()}
+        except Exception:
+            _log.debug("couldn't ask whether %s is installed", model, exc_info=True)
+            return None
+        return pull_key(model) in names
+
+    def _attempt(self, run: _Run) -> str:
         """One connection to Ollama: "done" or "cancelled", or an exception."""
+        model, cancel, layers = run.model, run.cancel, run.layers
+        client = self._client_factory()
+        if run.had is None:
+            run.had = self._was_installed(client, model)
         stream = self._split(model, cancel) if self._split is not None else None
-        if stream is None and self._prepare is not None:
-            try:
-                self._prepare(model, cancel)
-            except Exception:
-                _log.warning("preparing the pull of %s failed", model, exc_info=True)
+        if stream is None:
+            self._look_ahead(run, client)
+            if self._prepare is not None and not cancel.is_set():
+                try:
+                    self._prepare(model, cancel)
+                except Exception:
+                    _log.warning("preparing the pull of %s failed", model, exc_info=True)
+        try:
             if cancel.is_set():
                 return "cancelled"
-        try:
             if stream is None:
-                stream = self._client_factory().pull_stream(model)
+                stream = client.pull_stream(model)
             for event in stream:
+                status = str(event.get("status") or "")
+                if status.startswith(("verifying", "writing", "removing")):
+                    run.finishing = True
                 if cancel.is_set():
-                    return "cancelled"
+                    if not run.finishing:
+                        return "cancelled"
+                    # Hanging up doesn't stop Ollama any more: it goes on to install the model.
+                    # So see it through, and delete the model then (`_cancelled_too_late`).
+                    self._say(run, "Cancelled. Removing it once Ollama has checked the files…")
                 if event.get("error"):
                     raise RuntimeError(str(event["error"]))
-                status = str(event.get("status") or "")
                 digest = event.get("digest")
                 tracked = self._tracked.get(model)
                 if tracked is not None:
@@ -1217,11 +1664,7 @@ class PullManager:
                         int(event.get("completed") or 0),
                         int(event.get("total") or 0),
                     )
-                completed = sum(c for c, _ in layers.values())
-                total = sum(t for _, t in layers.values())
-                self._update(
-                    model, cancel, status=_friendly_status(status), completed=completed, total=total
-                )
+                self._update(run, status=_friendly_status(status), **run.progress())
                 if status == "success":
                     return "done"
             if cancel.is_set():
@@ -1236,6 +1679,60 @@ class PullManager:
                     stream.close()
                 except Exception:
                     pass
+
+
+def ollama_downloads(
+    client: Callable[[], Any],
+    *,
+    on_change: Callable[[], None] | None = None,
+    ensure_ollama: Callable[[], bool] | None = None,
+    may_load: Callable[[Any, str], bool] | None = None,
+) -> PullManager:
+    """The downloads of the Ollama that *client* returns, with all the help they get.
+
+    In one place, because the app, its first-run screen and the terminal each put this
+    together for themselves, and each lacked something the others had learned.
+
+    `may_load(client, model)` says whether a model may be loaded for a moment to see that it
+    runs. Without it, only while nothing else is in memory.
+    """
+    from . import ollama_support, split_models  # both import this module
+
+    plans: dict[str, pull_repair.Plan | None] = {}
+
+    def plan(name: str) -> pull_repair.Plan | None:
+        plans[name] = found = pull_repair.plan(name)
+        return found
+
+    def repair() -> int:
+        ollama = client()
+        return pull_repair.clear_damaged_leftovers(ollama.host, folder=ollama.models_folder())
+
+    def runs(name: str, cancel: threading.Event) -> str | None:
+        """Why Ollama can't run what it has just downloaded; None when it can, or may."""
+        ollama = client()
+        problem = ollama_support.why_not(ollama, ollama.architecture(name)) or None
+        # Ollama's own library holds what Ollama runs. A file from Hugging Face can hold anything.
+        if problem is None and name.lower().startswith(("hf.co/", "huggingface.co/")):
+            if may_load(ollama, name) if may_load else not ollama.loaded_models():
+                problem = ollama.load_check(name, cancel)
+        ollama_support.remember_failure(ollama, name, problem)
+        return problem
+
+    return PullManager(
+        client,
+        on_change,
+        ensure_ollama=ensure_ollama,
+        load_check=runs,
+        check=lambda name: ollama_support.why_not(client(), architecture(name)),
+        plan=plan,
+        prepare=lambda name, cancel: pull_repair.hand_over_small_files(
+            client(), name, cancel, plans.get(name)
+        ),
+        repair=repair,
+        track=lambda name: pull_cleanup.Unfinished(client(), name),
+        split=lambda name, cancel: split_models.pull(client(), name, cancel),
+    )
 
 
 def _friendly_status(status: str) -> str:
@@ -1284,6 +1781,18 @@ def explain_pull_error(message: str, model: str = "") -> tuple[str, bool]:
     m = (message or "").lower()
     hub = _has(f"{model} {message}".lower(), "hf.co", "huggingface")
     # -- this computer --
+    room = re.search(
+        r"not enough space: (\d+) bytes needed in (.*), (\d+) bytes free", message or ""
+    )
+    if room:
+        drive = re.match(r"([A-Za-z]:)", room[2])
+        where = f"drive {drive[1].upper()}" if drive else "the drive Ollama saves models on"
+        return (
+            f"This download needs {fmt_bytes(int(room[1]))} of disk space, and {where} has "
+            f"{fmt_bytes(int(room[3]))} free. Free some space or delete a model you no longer "
+            "use, then try again.",
+            False,
+        )
     if _has(m, "no space left", "not enough space", "disk full", "disk quota", "insufficient"):
         return (
             "There isn't enough disk space for this model. Free some space or delete "

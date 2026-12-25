@@ -90,10 +90,6 @@ STARTER_MODELS = (
     ),
 )
 
-# When models are installed but none is configured, the first of these families present wins.
-# Ordered by how well they drive the agent loop, not by size.
-_PREFERRED_FAMILIES = ("qwen3", "qwen2.5", "llama3.3", "llama3.2", "llama3.1", "mistral", "gemma3")
-
 
 def total_memory_gb() -> float | None:
     """Physical memory, to order the starter models. None when it can't be read."""
@@ -134,18 +130,53 @@ def starter_models(memory_gb: float | None) -> list[StarterModel]:
     return models
 
 
-def pick_installed_model(names: list[str]) -> str | None:
-    """A sensible default from what Ollama already has, or None if nothing can chat."""
-    # Embedding models answer /api/tags like any other and can't hold a conversation.
-    chat = [n for n in names if "embed" not in n.lower()]
-    for family in _PREFERRED_FAMILIES:
-        for name in chat:
-            if name.lower().split("/")[-1].startswith(family):
-                return name
-    return chat[0] if chat else None
+def pick_installed_model(
+    models: list[dict], problem: Callable[[dict], str] = lambda model: ""
+) -> str | None:
+    """A sensible default from Ollama's own list, or None if nothing on this computer can chat.
+
+    Never one of Ollama's cloud models: that would send messages away because of a choice nobody
+    made. *problem* says why this Ollama can't run a model. It may have to ask Ollama, so it is
+    asked in the order of preference and only until one is fine.
+    """
+    from . import hardware, model_hub
+    from .ollama_client import can_chat
+
+    here = [m for m in models if can_chat(m) and not m.get("remote_host")]
+    # The library's own order: what drives the agent loop best comes first.
+    families = [entry["name"] for entry in model_hub.OLLAMA_LIBRARY]
+    computer = hardware.detect() if len(here) > 1 else hardware.Hardware()
+
+    def rank(model: dict) -> tuple[bool, bool, int]:
+        name = str(model["name"]).lower().rsplit("/", 1)[-1]
+        known = [f for f in families if name.startswith(f)]
+        able = model.get("capabilities") or []
+        return (
+            hardware.fit(computer, int(model.get("size") or 0)) == "no",
+            bool(able) and "tools" not in able,
+            families.index(max(known, key=len)) if known else len(families),
+        )
+
+    return next((str(m["name"]) for m in sorted(here, key=rank) if not problem(m)), None)
+
+
+def _cant_run(client: Any, model: dict) -> str:
+    """Why this Ollama can't run one of its own models, or ""."""
+    from . import ollama_support
+
+    name = str(model["name"])
+    details = model.get("details")
+    # Ollama's own library only has what Ollama runs, so for those only a failure seen before counts.
+    from_hub = name.startswith(("hf.co/", "huggingface.co/"))
+    family = str(details.get("family") or "") if from_hub and isinstance(details, dict) else ""
+    return ollama_support.installed_problem(client, name, family)
 
 
 # ------------------------------------------------------------------------------ ollama ------
+
+
+# Seconds between two looks for an Ollama that wasn't there.
+OLLAMA_POLL = 3.0
 
 
 def _is_local_host(host: str) -> bool:
@@ -663,6 +694,9 @@ class DesktopApp:
         self.gateway: Any = None
         self._stop = threading.Event()
         self._retry = threading.Event()
+        # Between a watcher finding Ollama and a new try that ends that watcher.
+        self._try_lock = threading.Lock()
+        self._watch_over = threading.Event()
         self._loaded = threading.Event()
         self._pull_cancel = threading.Event()
         self._pulling = False
@@ -868,6 +902,7 @@ class DesktopApp:
             self.tray.stop()
         self._pull_cancel.set()
         self._stop.set()
+        self._watch_over.set()
         self._retry.set()
 
     def bring_forward(self) -> None:
@@ -920,6 +955,9 @@ class DesktopApp:
         from .ollama_client import OllamaClient, OllamaError
         from .providers import parse_model
 
+        with self._try_lock:
+            self._watch_over.set()
+            self._retry.clear()
         cfg = config.load()
         configured = os.environ.get("CAGENTIC_MODEL") or cfg.get("model")
         configured = configured.strip() if isinstance(configured, str) else ""
@@ -930,31 +968,32 @@ class DesktopApp:
         client = OllamaClient(str(host))
         self._ollama_host = client.host
         self.status("Looking for Ollama…")
+        models: list[dict] | None
         try:
-            names = client.list_models()
+            models = client.list_models_detailed()
         except OllamaError:
-            names = None
+            models = None
             command = ollama_launch_command() if _is_local_host(client.host) else None
             if command and start_ollama(command):
                 self.status("Starting Ollama…")
                 deadline = time.monotonic() + 25
-                while names is None and time.monotonic() < deadline and not self._stop.is_set():
+                while models is None and time.monotonic() < deadline and not self._stop.is_set():
                     time.sleep(1.0)
                     try:
-                        names = client.list_models()
+                        models = client.list_models_detailed()
                     except OllamaError:
-                        names = None
-            if names is None:
+                        models = None
+            if models is None:
                 self._show_ollama_missing(client.host, installed=command is not None)
                 self._watch_for_ollama(client)
                 return None
 
         if configured:
             return configured
-        chosen = pick_installed_model(names or [])
+        chosen = pick_installed_model(models, lambda model: _cant_run(client, model))
         if chosen is None:
-            models = starter_models(total_memory_gb())
-            self.splash("models", models=[m.__dict__ for m in models])
+            starters = starter_models(total_memory_gb())
+            self.splash("models", models=[m.__dict__ for m in starters])
             return None
         cfg["model"] = chosen
         try:
@@ -982,19 +1021,25 @@ class DesktopApp:
             self.splash("ollama")
 
     def _watch_for_ollama(self, client: Any) -> None:
-        """Poll while the setup screen is up, so installing Ollama is all it takes to move on."""
+        """Poll while the setup screen is up, so installing Ollama is all it takes to move on.
+
+        Each watcher belongs to one screen and ends with it (`_prepare`). They used to run on: after
+        three presses of "Try again" four of them found Ollama, each moved the start on, and the
+        last ones did it over the list of models or a running download.
+        """
+        from .ollama_client import OllamaError
+
+        over = self._watch_over = threading.Event()
 
         def watch() -> None:
-            from .ollama_client import OllamaError
-
-            while not self._stop.is_set() and not self._retry.is_set():
-                time.sleep(3.0)
+            while not over.wait(OLLAMA_POLL):
                 try:
-                    client.list_models()
+                    client.list_models_detailed()
                 except OllamaError:
                     continue
-                self.status("Found Ollama")
-                self._retry.set()
+                with self._try_lock:
+                    if not over.is_set():
+                        self._retry.set()
                 return
 
         threading.Thread(target=watch, name="cagentic-ollama-watch", daemon=True).start()

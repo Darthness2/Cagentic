@@ -237,10 +237,7 @@ def _download(client: Any, model: str, found: dict, cancel: threading.Event) -> 
         needed = missing + max(int(parts[i]["size"]) for i in waiting)
         free = shutil.disk_usage(folder).free
         if needed > free:
-            raise SplitDownloadError(
-                f"not enough space: {needed / 1e9:.1f} GB needed in {folder.parent}, "
-                f"{free / 1e9:.1f} GB free"
-            )
+            raise SplitDownloadError(pull_repair.no_room(needed, free, folder.parent))
     yield from events()
 
     stop = threading.Event()

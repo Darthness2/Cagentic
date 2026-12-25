@@ -313,12 +313,12 @@ def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
 _CHOOSE = r"""
 const asked=[], said=[], input={value:TYPED,focus(){}};
 const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
-const mm={catalog:null}, wait={phase:'',spec:'',since:0};
+const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map()};
 let _warmed='';
 const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
-const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, renderModelMenu=()=>{},
+const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{},
   refreshContextMeter=()=>{}, setConnectionState=()=>{};
 """
 
@@ -330,7 +330,8 @@ def _choosing(expr: str, *, typed: str = "", busy: bool = False, rows=()) -> dic
         .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
     )
     wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
-    return page(wrapped, *_STATES, "loadModel", "warmModel", "switchModel", before=setup)
+    choosing = ("adoptModel", "chooseModel", "takeModel", "switchModel")
+    return page(wrapped, *_STATES, "loadModel", "warmModel", *choosing, before=setup)
 
 
 @needs_node
@@ -376,27 +377,22 @@ def test_the_model_loads_while_the_message_is_written() -> None:
 
 
 def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) -> None:
-    from cagentic import hardware
+    from cagentic import hardware, providers
+    from cagentic.agent import Agent
+    from cagentic.ollama_client import OllamaClient
 
     GB = 1024**3
-    monkeypatch.setattr(
-        hardware, "detect", lambda *a, **k: hardware.Hardware(32 * GB, "Card", 8 * GB, False)
-    )
-    engine_state = AppState(workspace=home, home=home)
-    rows = {"gemma3:12b": 8 * GB, "qwen4:35b": 21 * GB, "huge:200b": 120 * GB}
-
-    class _Client:
-        def list_models_detailed(self):
-            return [{"name": n, "size": s} for n, s in rows.items()]
-
-    monkeypatch.setattr("cagentic.gateway._build_client", lambda *_a, **_k: _Client())
-    monkeypatch.setattr("cagentic.gateway._all_models", lambda *_a, **_k: {"ollama": list(rows)})
-    monkeypatch.setattr("cagentic.gateway.local_models.installed", lambda *_a, **_k: [])
-    gateway = Gateway.__new__(Gateway)
-    gateway.config = {}
-    gateway._model_spec = "gemma3:12b"
-    gateway.agent = type("A", (), {"state": engine_state})()
-    local = Gateway.model_catalog(gateway)["groups"][0]["models"]
+    card = hardware.Hardware(32 * GB, "Card", 8 * GB, False)
+    monkeypatch.setattr(hardware, "detect", lambda *a, **k: card)
+    sizes = {"gemma3:12b": 8 * GB, "qwen4:35b": 21 * GB, "huge:200b": 120 * GB}
+    rows = [{"name": name, "size": size} for name, size in sizes.items()]
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(rows))
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    monkeypatch.setattr("cagentic.local_models.installed", lambda *_a, **_k: [])
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "gemma3:12b", home)
+    gateway = Gateway(agent, {"gateway": {"port": 19531}}, port=19531)
+    local = gateway.model_catalog()["groups"][0]["models"]
     assert {m["spec"]: m["fit"] for m in local} == {
         "gemma3:12b": "good",
         "qwen4:35b": "slow",

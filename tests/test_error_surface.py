@@ -21,6 +21,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+import requests
+
 
 class TestRequestErrorMessages(unittest.TestCase):
     """The model reads these strings and decides what to do next, so they have
@@ -522,3 +525,128 @@ class TestModelCrashMidReply(unittest.TestCase):
 
         errors = [t for k, t in self._run(Client()) if k == "error"]
         self.assertTrue(errors[0].startswith("the retry failed too: the model crashed"))
+
+
+# What each of these means to somebody who types it, or sets it as OLLAMA_HOST for `ollama serve`.
+ADDRESSES = [
+    ("", "http://localhost:11434"),
+    ("localhost", "http://localhost:11434"),
+    (' "http://localhost:11434/" ', "http://localhost:11434"),
+    ("0.0.0.0:11434", "http://127.0.0.1:11434"),
+    ("http://0.0.0.0:8080", "http://127.0.0.1:8080"),
+    (":11434", "http://localhost:11434"),
+    ("http://:8000", "http://localhost:8000"),
+    ("::", "http://[::1]:11434"),
+    ("::1", "http://[::1]:11434"),
+    ("[::]:11434", "http://[::1]:11434"),
+    ("fe80::1", "http://[fe80::1]:11434"),
+    ("192.168.1.20", "http://192.168.1.20:11434"),
+    ("http://192.168.1.20:8080/", "http://192.168.1.20:8080"),
+    ("http:/localhost:11434", "http://localhost:11434"),
+    ("http://", "http://localhost:11434"),
+    # Ollama serves no https of its own, so what does is a proxy, on https's own port.
+    ("https://ollama.example.com", "https://ollama.example.com"),
+    ("https://ollama.example.com:8443", "https://ollama.example.com:8443"),
+    ("https://example.com/ollama", "https://example.com/ollama"),
+    # Copied from a page about its API, or from another program's settings.
+    ("http://localhost:11434/api/tags", "http://localhost:11434"),
+    ("http://localhost:11434/v1/", "http://localhost:11434"),
+    ("https://example.com/ollama/api/", "https://example.com/ollama"),
+    ("HTTP://LocalHost:11434", "http://localhost:11434"),
+    ("http://me:secret@192.168.1.20", "http://me:secret@192.168.1.20:11434"),
+]
+
+
+@pytest.mark.parametrize(("typed", "address"), ADDRESSES)
+def test_an_address_means_what_the_person_meant(typed, address):
+    from cagentic.ollama_client import OllamaClient
+
+    assert OllamaClient(typed).host == address
+
+
+@pytest.mark.parametrize(
+    "typed", ["localhost:99999", "localhost:abc", "my computer", "tcp://localhost", "C:\\Ollama"]
+)
+def test_an_address_nobody_can_use_does_not_keep_the_app_from_starting(typed, monkeypatch):
+    # Saved by a version that checked too late, or set by hand: every client was refused, the
+    # app ended before its window opened, and nothing in it could repair the setting.
+    from cagentic.providers import build_client
+
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    assert build_client({"host": typed}).host == "http://localhost:11434"
+    monkeypatch.setenv("OLLAMA_HOST", typed)
+    assert build_client({}).host == "http://localhost:11434"
+
+
+class _Reply:
+    def __init__(self, status: int, body: str) -> None:
+        self.status_code, self.text = status, body
+
+    def json(self):
+        return json.loads(self.text)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "says"),
+    [
+        (200, "<html>Sign in</html>", "isn't Ollama"),
+        (200, "[]", "isn't Ollama"),
+        (200, '"hello"', "isn't Ollama"),
+        (404, "404 page not found", "isn't Ollama"),
+        (401, "", "isn't Ollama"),
+        (500, '{"error":"open manifests: permission denied"}', "manifests: permission denied"),
+        (502, "<html><h1>502 Bad Gateway</h1></html>", "isn't Ollama"),
+    ],
+)
+def test_an_answer_that_is_not_a_list_of_models(status, body, says, monkeypatch):
+    # Another program on Ollama's port, or a proxy's sign-in page. A list or a word instead of
+    # an object ended in an AttributeError nobody expected.
+    from cagentic.ollama_client import OllamaClient, OllamaError
+
+    monkeypatch.setattr("requests.get", lambda *_a, **_k: _Reply(status, body))
+    for ask in (OllamaClient().list_models, OllamaClient().list_models_detailed):
+        with pytest.raises(OllamaError) as caught:
+            ask()
+        text = str(caught.value)
+        assert says in text and "http://localhost:11434" in text
+        assert not any(raw in text for raw in ("<h", "{", "HTTP", "Error", "for url"))
+
+
+def test_no_models_and_nameless_ones_are_not_an_error(monkeypatch):
+    from cagentic.ollama_client import OllamaClient
+
+    for body, names in (
+        ('{"models":null}', []),
+        ('{"models":[]}', []),
+        ('{"models":[{"size":1},{"name":"qwen3:8b"},null]}', ["qwen3:8b"]),
+    ):
+        monkeypatch.setattr("requests.get", lambda *_a, body=body, **_k: _Reply(200, body))
+        assert OllamaClient().list_models() == names
+
+
+def test_an_ollama_that_is_slow_is_not_called_off(monkeypatch):
+    from cagentic.ollama_client import OllamaClient, OllamaError
+
+    def slow(*_a, **_k):
+        raise requests.ReadTimeout("read timed out")
+
+    monkeypatch.setattr("requests.get", slow)
+    with pytest.raises(OllamaError, match="taking too long to answer"):
+        OllamaClient().list_models()
+
+
+def test_a_delete_that_fails_is_not_told_as_a_failed_chat(monkeypatch):
+    from cagentic.ollama_client import OllamaClient, OllamaError
+
+    jammed = (
+        "remove C:\\\\Users\\\\me\\\\.ollama\\\\models\\\\blobs\\\\sha256-ab: The process cannot access "
+        "the file because it is being used by another process."
+    )
+    monkeypatch.setattr(
+        "requests.delete", lambda *_a, **_k: _Reply(500, '{"error":"' + jammed + '"}')
+    )
+    with pytest.raises(OllamaError) as caught:
+        OllamaClient().delete_model("qwen3:8b")
+    text = str(caught.value)
+    assert "qwen3:8b" in text and "still in use" in text
+    assert "HTTP" not in text and "sha256" not in text

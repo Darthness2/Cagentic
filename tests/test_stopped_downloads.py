@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from cagentic import model_hub, pull_cleanup, storage
+from cagentic import model_hub, pull_cleanup, pull_repair, storage
 
 NEW, OLD, OTHER = "a" * 64, "b" * 64, "c" * 64
 MODEL = "hf.co/a/b:Q4"
@@ -51,6 +51,55 @@ class _Ollama:
         yield self.end
 
 
+class _Finishing(_Ollama):
+    """All bytes have arrived. Ollama 0.40 now checks and registers the model whoever hangs up."""
+
+    def __init__(self, blobs, installed=()):
+        super().__init__(blobs)
+        self.installed = list(installed)
+        self.go_on = threading.Event()
+
+    def list_models_detailed(self):
+        return [{"name": name} for name in self.installed]
+
+    def delete_model(self, model):
+        self.installed.remove(f"{model}:latest" if ":" not in model else model)
+        (self.blobs / f"sha256-{NEW}").unlink()
+
+    def pull_stream(self, model):
+        yield {"status": "pulling", "digest": f"sha256:{NEW}", "total": 9, "completed": 9}
+        (self.blobs / f"sha256-{NEW}").write_bytes(b"weights")
+        try:
+            yield {"status": "verifying sha256 digest"}
+            self.started.set()
+            self.go_on.wait(5)
+            yield {"status": "writing manifest"}
+        finally:
+            self.installed.append(f"{model}:latest" if ":" not in model else model)
+        yield {"status": "success"}
+
+
+class _Silent(_Ollama):
+    """A small file is in and a big one has begun before a word is said about either."""
+
+    def has_blob(self, digest):
+        return (self.blobs / digest.replace(":", "-")).exists()
+
+    def list_models_detailed(self):
+        return []
+
+    def pull_stream(self, model):
+        (self.blobs / f"sha256-{OTHER}").write_bytes(b"{}")
+        _half(self.blobs, NEW)
+        self.started.set()
+        while True:
+            time.sleep(0.005)
+            yield {"status": "pulling manifest"}
+
+
+PLAN = pull_repair.Plan("https://registry/v2/a", {f"sha256:{d}": 9 for d in (NEW, OLD, OTHER)})
+
+
 def _half(blobs, digest):
     (blobs / f"sha256-{digest}-partial").write_bytes(b"half")
     (blobs / f"sha256-{digest}-partial-0").write_text("{}")
@@ -88,6 +137,59 @@ def test_cancelling_removes_the_half_model_and_says_so(blobs):
     _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
     assert _names(blobs) == ["b"]  # what was there before stays
     assert storage.list_values("unfinished_downloads") == []
+
+
+def test_cancelling_while_ollama_checks_the_files_removes_the_model_it_goes_on_to_install(blobs):
+    # Seen with a real Ollama: "Cancelled. Nothing was kept.", and the model was installed.
+    ollama = _Finishing(blobs)
+    manager = _manager(ollama)
+    manager.start("xbig")
+    assert ollama.started.wait(5)
+    manager.cancel("xbig")
+    assert manager.list()[0]["state"] == "cancelled"
+    ollama.go_on.set()
+    _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
+    assert ollama.installed == [] and _names(blobs) == ["b"]
+    assert storage.list_values("unfinished_downloads") == []
+
+
+def test_cancelling_an_update_too_late_keeps_the_model_and_says_it_is_there(blobs):
+    ollama = _Finishing(blobs, installed=["xbig:latest"])
+    manager = _manager(ollama)
+    manager.start("xbig")
+    assert ollama.started.wait(5)
+    manager.cancel("xbig")
+    ollama.go_on.set()
+    _until(lambda: manager.list()[0]["state"] == "done")
+    assert "already finished" in manager.list()[0]["status"]
+    assert "xbig:latest" in ollama.installed and "a" in _names(blobs)
+
+
+def test_cancelling_before_ollama_has_named_a_file_still_removes_everything(blobs):
+    # Seen with a real Ollama: Cancel within the first second left 18 MB for good, and the
+    # small files (a config, a licence) stayed after every cancel, "Nothing was kept" or not.
+    ollama = _Silent(blobs)
+    manager = _manager(ollama, plan=lambda _name: PLAN)
+    manager.start(MODEL)
+    assert ollama.started.wait(5)
+    manager.cancel(MODEL)
+    _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
+    assert _names(blobs) == ["b"]  # what was there before stays
+    assert storage.list_values("unfinished_downloads") == []
+
+
+def test_a_model_that_cannot_fit_is_refused_before_it_fills_the_disk(blobs, monkeypatch):
+    ollama = _Silent(blobs)
+    monkeypatch.setattr(
+        pull_cleanup.shutil, "disk_usage", lambda _path: type("Usage", (), {"free": 12_300_000_000})
+    )
+    plan = PLAN._replace(files={f"sha256:{NEW}": 36_000_000_000, f"sha256:{OLD}": 5_000_000_000})
+    manager = _manager(ollama, plan=lambda _name: plan)
+    manager.start(MODEL)
+    _until(lambda: manager.list()[0]["state"] == "error")
+    error = manager.list()[0]["error"]
+    assert "36.0 GB" in error and "12.3 GB" in error  # one file of it is here already
+    assert not ollama.started.is_set() and _names(blobs) == ["b"]
 
 
 def test_a_download_that_fails_for_good_is_removed(blobs):
@@ -219,3 +321,43 @@ def test_an_ollama_on_another_computer_is_left_alone(blobs):
     time.sleep(0.2)
     assert manager.list()[0]["status"] == "Cancelled"  # no claim about its files
     assert len(_names(blobs)) == 3
+
+
+def test_the_models_folder_is_known_before_the_first_model_is_installed(monkeypatch):
+    # With a folder chosen in Ollama's settings, nothing was noted about somebody's very first
+    # download, so stopping it left the half model for good.
+    from cagentic.ollama_client import PROBE_MODEL, OllamaClient
+
+    folder = "D:\\AI\\models"
+    here: list[str] = ["gpt-oss:120b-cloud"]  # runs in the cloud, so it says nothing about disks
+
+    class _Answer:
+        status_code = 200
+
+        def __init__(self, body):
+            self._body = body
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._body
+
+    def post(_url, json=None, **_kw):
+        cloud = "cloud" in json["model"]
+        assert json["model"] in here
+        return _Answer({"modelfile": "" if cloud else f"FROM {folder}\\blobs\\sha256-{NEW}\n"})
+
+    def create(_self, name, _files):
+        here.append(name)
+        yield {"status": "success"}
+
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
+    monkeypatch.setattr(
+        OllamaClient, "list_models_detailed", lambda _self: [{"name": n} for n in here]
+    )
+    monkeypatch.setattr(OllamaClient, "put_blob", lambda *_a: None)
+    monkeypatch.setattr(OllamaClient, "create_stream", create)
+    monkeypatch.setattr(OllamaClient, "delete_model", lambda _self, name: here.remove(name))
+    assert str(OllamaClient().models_folder()) == folder
+    assert PROBE_MODEL not in here

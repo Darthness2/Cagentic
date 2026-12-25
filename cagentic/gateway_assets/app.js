@@ -3160,6 +3160,7 @@ window.addEventListener('pagehide',saveDraft);
 function setCurrent(cur){
   switchDraft(cur);
   state.currentId=cur.id;
+  adoptModel(cur.model);
   _userMsgIdx=0;
   setConversationTitle(cur.title);
   const s=$('#jSession'); if(s) s.textContent=(cur.id||'--------').slice(0,8).toUpperCase();
@@ -3235,7 +3236,9 @@ async function api(path,body){
   let r;
   try{
     r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
-  }catch(error){
+  }catch(e){
+    // The browser's own words are "Failed to fetch".
+    const error=new Error('Cagentic isn\u2019t answering. If the app was closed, open it again.');
     error.isNetworkError=true;
     throw error;
   }
@@ -3248,6 +3251,13 @@ async function api(path,body){
     error.status=r.status; throw error;
   }
   return data;
+}
+// For what the person asked for and didn't get. A request the gateway turned down proves that it is
+// there, so only one without any answer makes it "unavailable".
+function noteFailure(what,e){
+  setConnectionState(e&&e.isNetworkError?'offline':'online');
+  const why=String((e&&e.message)||'Try again.').trim();
+  addNote(what+' '+why.charAt(0).toUpperCase()+why.slice(1)+(/[.!?]$/.test(why)?'':'.'),true);
 }
 function requireCurrent(result){
   const current=result&&result.current;
@@ -3357,6 +3367,23 @@ function setModelBadge(m){
   const had=input.placeholder!=='Choose a model first'; syncModelNeed();
   if(had!==!!m&&log.querySelector('.j-empty')) showEmpty();
 }
+// Which model answers is the gateway's to say: an opened chat brings its own along, another window
+// or /model changes it, a deleted one is replaced. Every answer that names it ends here, so the
+// header, the menu and the settings can't each believe something else. *since* is mm.changes from
+// before the request was sent: an answer from before the last change is out of date.
+function adoptModel(spec,since=mm.changes){
+  if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
+  if(spec!==state.settings.model){ mm.changes++; refreshContextMeter(); }
+  state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
+  setModelBadge(spec); refreshModelMenu();
+}
+// The gateway's settings, as a request sent at *since* got them.
+function adoptSettings(settings,since){
+  const model=state.settings&&state.settings.model;
+  state.settings={...settings,model:model===undefined?settings.model:model};
+  if(mm.catalog&&settings.effort) mm.catalog.effort=settings.effort;
+  adoptModel(settings.model,since);
+}
 async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
@@ -3365,9 +3392,7 @@ async function boot(){
     if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'Bootstrap response is incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
     state.userName=b.user_name||''; state.commands=b.commands||[];
-    setModelBadge(b.model);
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
-    renderModelMenu();
     setBootReady(true);
     setCurrent(b.current); renderSessions(); setConnectionState('online');
     // What the model is doing, and which of the known ones are really installed: the header shows
@@ -3390,7 +3415,6 @@ async function newChat(){
     // This avoids the intermittent lock conflict users saw from a direct swap.
     if(state.busy) await abortGeneration({announce:false,refresh:false});
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
-    if(current.model){state.settings.model=current.model;setModelBadge(current.model);renderModelMenu();}
     clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
   }catch(e){
     if(e&&e.isNetworkError){
@@ -3410,20 +3434,22 @@ function focusChat(){ (matchMedia('(hover: hover)').matches?input:$('#mainConten
 async function loadChat(id){
   if(!state.bootReady) return;
   try{
-    const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); if(current.model){state.settings.model=current.model;setModelBadge(current.model);renderModelMenu();} closeSessions(false,false);
+    const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(focusChat);
-  }catch(e){ setConnectionState('offline'); addNote('That chat could not be opened. Try again.',true); }
+  }catch(e){ noteFailure('That chat could not be opened.',e); }
 }
 async function deleteChat(id){
   if(!state.bootReady) return;
   try{
     const r=await api('/api/chats/delete',{id}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects; setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
-  }catch(e){ setConnectionState('offline'); addNote('The chat could not be deleted. Try again.',true); }
+  }catch(e){ noteFailure('The chat could not be deleted.',e); }
 }
 async function refreshChats(){
+  const since=mm.changes;
   try{
     const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
+    adoptModel(b.model,since);
     renderSessions(); setConversationTitle(current.title); setOrbLabel(current.title||'New Chat');
     setConnectionState('online');
   }catch(e){ setConnectionState('offline'); }
@@ -3432,7 +3458,7 @@ async function refreshChats(){
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,seq:0,at:0,rows:[]};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',chosenAt:-1e9};
 const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -3444,12 +3470,13 @@ function fallbackCatalog(){
     groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
 }
 async function loadModelCatalog(){
-  const seq=++mm.seq;
+  const seq=++mm.seq, since=mm.changes;
   try{
     const c=await api('/api/models/catalog');
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
-    mm.catalog=c; setModelBadge(state.settings.model);
-    if(!$('#modelMenu').classList.contains('hidden')) renderModelMenu();
+    mm.catalog=c;
+    state.settings.effort=c.effort||state.settings.effort;
+    adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels();
   }catch(e){}
 }
 // -- what is in memory --
@@ -3509,15 +3536,15 @@ function paintModelState(){
 }
 function memPending(){ return [...mem.rows.values()].some(r=>r.state==='loading'||r.state==='unloading'); }
 function memWatched(){
-  return !$('#modelMenu').classList.contains('hidden')||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed');
+  return modelMenuOpen()||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed');
 }
 function memApply(r){
   if(!r||!Array.isArray(r.models)) return;
-  const before=mem.rows;
+  const before=mem.rows, turned=mem.known&&mem.available!==!!r.available;
   mem.known=true; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
   mem.rows=new Map(r.models.map(m=>[mbKey(m.name),m]));
   for(const [key,m] of mem.rows){
-    if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.elapsed||0)*1000);
+    if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
     if(m.state==='loaded'&&mem.since.has(key)) noteLoadTime(m.name,(Date.now()-mem.since.get(key))/1000);
   }
   for(const key of [...mem.since.keys()]) if((mem.rows.get(key)||{}).state!=='loading') mem.since.delete(key);
@@ -3527,10 +3554,11 @@ function memApply(r){
   if(!seen) for(const [key,was] of before){
     const now=mem.rows.get(key);
     if(was.state==='loading'&&now&&now.state==='loaded') toast(modelTitle(was.name)+' is ready');
-    else if(was.state==='loading'&&now&&now.state==='error') toast(now.error||'The model could not be loaded.',true);
+    else if(was.state==='loading'&&now&&now.state==='error') toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true);
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
   }
   memPaint(); syncWait(); paintModelState();
+  if(turned) loadModelCatalog();  // Ollama went or came back, and its models with it
 }
 function memDetail(row){
   if(!row) return '';
@@ -3618,7 +3646,15 @@ function memEvery(){
   if(memPending()||(wait.phase&&wait.phase!=='thinking')) return 1000;
   return memWatched()?4000:document.hidden?120000:20000;
 }
-document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bootReady) memPoll(); });
+// Back from another window, from the tray or from sleep: models may have come and gone meanwhile.
+let _modelsSeen=-1e9;
+function lookAtModels(){
+  if(document.hidden||!state.bootReady) return;
+  memPoll();
+  if(performance.now()-_modelsSeen>3000){ _modelsSeen=performance.now(); loadModelCatalog(); }
+}
+document.addEventListener('visibilitychange',lookAtModels);
+window.addEventListener('focus',lookAtModels);
 async function memAct(path,body){
   clearTimeout(mem.timer); ++mem.seq;
   try{ memApply(await api(path,body)); }
@@ -3633,6 +3669,8 @@ function loadModel(spec){
 // One listener for every Load and Unload button, in the menu and in the Models dialog.
 document.addEventListener('click',e=>{
   const b=e.target.closest&&e.target.closest('[data-mem],[data-mem-all]'); if(!b) return;
+  // The rest of a double click: by now the button says Cancel, which nobody meant to press.
+  if(e.detail>1) return;
   if(b.hasAttribute('data-mem-all')){ memAct('/api/models/unload',{all:true}); return; }
   if(b.getAttribute('aria-disabled')==='true') return;
   const row=memRow(b.dataset.mem), inside=!!row&&(row.state==='loaded'||row.state==='loading');
@@ -3653,6 +3691,8 @@ function modelFacts(m){
   if(m.missing) return 'Not installed';
   return [m.remote?'':fmtSize(m.size),FIT_WORDS[m.fit]||'',m.owner].filter(Boolean).join(' · ');
 }
+// Every model that can be chosen: one list for the menu, the settings and the command palette.
+function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.models); }
 function renderModelMenu(){
   const list=$('#mmList'); if(!list) return;
   const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
@@ -3677,9 +3717,12 @@ function renderModelMenu(){
   if(!n) html=query
     ?'<div class="mm-empty">Not on this computer<button type="button" class="mm-mem" data-mm-find>Search for “'+esc(query)+'” to download</button></div>'
     :'<div class="mm-empty">No models yet<button type="button" class="mm-mem" data-mm-first>See what runs well here</button></div>';
-  list.innerHTML=html;
-  mm.rows=[...list.querySelectorAll('.mm-item')];
-  mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.parentElement.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
+  // Drawn again only when something changed: a click whose row is replaced halfway never arrives.
+  if(html!==mm.html){
+    list.innerHTML=mm.html=html;
+    mm.rows=[...list.querySelectorAll('.mm-item')];
+    mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.parentElement.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
+  }
   memPaint();
   const current=mm.rows.findIndex(it=>it.dataset.m===active);
   modelMenuMark(query||current<0?0:current,true);
@@ -3696,6 +3739,32 @@ function modelMenuMark(i,scroll){
   $('#mmSearch').setAttribute('aria-activedescendant',mm.rows[mm.at].id);
   if(scroll) mm.rows[mm.at].scrollIntoView({block:'nearest'});
 }
+// Draws the list again while somebody may be in it: the row they had moved to stays marked.
+function refreshModelMenu(){
+  if(!modelMenuOpen()) return;
+  const at=mm.rows[mm.at], kept=at&&at.getAttribute('aria-selected')!=='true'?at.dataset.m:'', top=$('#mmList').scrollTop;
+  renderModelMenu();
+  const row=kept?mm.rows.findIndex(it=>it.dataset.m===kept):-1;
+  if(row>=0){ modelMenuMark(row,false); $('#mmList').scrollTop=top; }
+}
+// Asks the gateway for another model and answers with what went wrong, if anything did. The
+// header shows the choice at once. One made while another is on its way is sent after it, never
+// beside it, so that the last choice is the one that stands.
+async function chooseModel(spec){
+  mm.wish=spec; setModelBadge(spec);
+  if(mm.switching) return null;
+  mm.switching=true;
+  let sent, model, error;
+  do{
+    sent=mm.wish; error=null;
+    try{ model=(await api('/api/model',{model:sent})).model; setConnectionState('online'); }
+    catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
+  }while(mm.wish!==sent);
+  if(error) try{ model=(await api('/api/settings')).model; }catch(e){}
+  mm.switching=false; mm.changes++;
+  adoptModel(model===undefined?state.settings.model:model);
+  return {error};
+}
 // Reading a model from the disk is the longest wait there is, and it only began when a message was
 // sent. It begins with the first words typed now, so much of it is over by then. Once per model and
 // message: someone who cancels or unloads it while writing doesn't get it back at the next key.
@@ -3707,23 +3776,21 @@ function warmModel(){
 }
 // Choosing a model means wanting to use it, so it goes into memory at once and the first message
 // doesn't wait for it. (It took two clicks, Use and then Load, and the difference was a riddle.)
-async function switchModel(m){
-  if(!state.bootReady) return;
+// Null when another choice came after this one, else {error} with what went wrong, if anything did.
+async function takeModel(m){
   const before=state.settings.model;
-  closeModelMenu();
-  if(m!==before){
-    try{
-      const r=await api('/api/model',{model:m});
-      if(r.error) throw new Error(r.error);
-      state.settings.model=r.model; if(mm.catalog) mm.catalog.active=r.model;
-      setModelBadge(r.model); renderModelMenu(); refreshContextMeter(); setConnectionState('online');
-    }catch(e){ toast(e.message||'The model could not be switched.',true); return; }
-  }
-  input.focus();
+  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error) return r; }
   // Two models at once would fight over the memory in the middle of a reply.
-  if(state.busy){ if(m!==before) toast(modelTitle(m)+' will answer your next message'); return; }
+  if(state.busy){ if(m!==before) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
   if(m!==before&&modelState(before).kind==='loading') await memAct('/api/models/unload',{model:before.replace(/^ollama:/,'')});
   loadModel(state.settings.model);
+  return {};
+}
+async function switchModel(m){
+  if(!state.bootReady) return;
+  closeModelMenu(); input.focus(); mm.chosenAt=performance.now();
+  const r=await takeModel(m);
+  if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
 }
 async function setMenuEffort(level){
   const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
@@ -3747,10 +3814,20 @@ function toggleModelMenu(open){
 }
 // From inside a click: the same click, on its way up, would close the menu again.
 function toggleModelMenuSoon(ms=0){ setTimeout(()=>toggleModelMenu(true),ms); }
+function modelMenuOpen(){ return !$('#modelMenu').classList.contains('hidden'); }
 function closeModelMenu(){
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
 }
+// A model is chosen with the first click of a double click and the menu is gone. The second one
+// would press what lay under it, such as a suggestion that writes itself into the message box.
+for(const type of ['mousedown','mouseup','click','dblclick']) document.addEventListener(type,e=>{
+  if(e.detail>1&&performance.now()-mm.chosenAt<600){ e.preventDefault(); e.stopPropagation(); }
+},true);
+// The menu belongs to whoever is in it: Tab past its end, or a shortcut leading elsewhere, closes it.
+document.addEventListener('focusin',e=>{
+  if(modelMenuOpen()&&!e.target.closest('#modelMenu,#modelSwitch')) closeModelMenu();
+});
 $('#modelSwitch').onclick=e=>{ e.stopPropagation(); toggleModelMenu(); };
 $('#modelSwitch').addEventListener('keydown',e=>{
   if(e.target!==e.currentTarget) return;
@@ -3956,7 +4033,7 @@ function finishTurn(announce=true, refresh=true){
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
-  if(!(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))&&!_visibleDialog()) input.focus();
+  if(!(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))&&!_visibleDialog()&&!modelMenuOpen()) input.focus();
   _abortCtrl=null;
   // `announce` is true only for a reply that completed normally.
   const next=unqueue(!announce);
@@ -4006,7 +4083,7 @@ async function send(text,presentation={}){
       const d=await r.json();
       if(!r.ok||d.error) throw new Error(d.error||('Command failed ('+r.status+').'));
       if(d.current){ if(d.current.error) throw new Error(d.current.error); setCurrent(d.current); }
-      if(d.model) { state.settings.model=d.model; setModelBadge(d.model); renderModelMenu(); }
+      if(d.model) adoptModel(d.model);
       if(d.ok && d.action && d.action.type==='retry'){
         clearThinking(); setBusy(false);
         const rows=[...getThread().querySelectorAll('.msg-row.user')];
@@ -4506,14 +4583,14 @@ function stFieldError(field,message){
 // One request per change. On failure the control goes back to what the gateway
 // last confirmed, so the page never shows a value that was not saved.
 async function saveSetting(patch){
-  stStatus('Saving…');
+  stStatus('Saving…'); const since=mm.changes;
   try{
-    state.settings=await api('/api/settings',patch);
+    adoptSettings(await api('/api/settings',patch),since);
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
     stStatus(e.message||'Settings could not be saved. Try again.',true);
-    try{ state.settings=await api('/api/settings'); }catch(_){}
+    try{ const at=mm.changes; adoptSettings(await api('/api/settings'),at); }catch(_){}
     stFill();
     return false;
   }
@@ -4521,7 +4598,7 @@ async function saveSetting(patch){
 function stAfterSave(){
   const s=state.settings;
   state.userName=s.user_name||'';
-  setModelBadge(s.model); renderModelMenu(); refreshContextMeter();
+  refreshModelMenu(); refreshContextMeter();
   const title=document.querySelector('.j-empty-title');
   if(title){ const who=state.userName.trim().split(/\s+/)[0]; title.textContent='What should we work on'+(who?', '+who:'')+'?'; }
   stFill();
@@ -4540,13 +4617,7 @@ function stFill(){
   const set=(id,value)=>{ const el=$('#'+id); if(el&&el!==active) el.value=value; };
   const check=(id,on)=>{ const el=$('#'+id); if(el) el.checked=!!on; };
   set('setName',s.user_name||'');
-  const sel=$('#setModel');
-  if(sel&&sel!==active){
-    sel.innerHTML='';
-    (s.models&&s.models.length?s.models:[s.model]).forEach(m=>{
-      const o=document.createElement('option'); o.value=m; o.textContent=modelTitle(m); if(m===s.model) o.selected=true; sel.appendChild(o);
-    });
-  }
+  stFillModels();
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
   check('setStream',s.stream); check('setYolo',s.yolo);
   check('setPanels',s.panels!==false);
@@ -4582,6 +4653,13 @@ function stFill(){
     : 'Turn on network access above and restart Cagentic first.';
   stLoadDevices();
   stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill();
+}
+function stFillModels(){
+  const s=state.settings||{}, sel=$('#setModel'); if(!sel||sel===document.activeElement) return;
+  sel.innerHTML='';
+  mmModels().map(m=>m.spec).forEach(m=>{
+    const o=document.createElement('option'); o.value=m; o.textContent=modelTitle(m); if(m===s.model) o.selected=true; sel.appendChild(o);
+  });
 }
 function stPromptCount(){
   const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
@@ -4670,7 +4748,8 @@ function openSettings(pane,opts={}){
   if(target) requestAnimationFrame(()=>target.scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'}));
   // Providers and model counts change outside this page (a download finishing,
   // Ollama starting), so ask again rather than showing what boot saw.
-  api('/api/settings').then(s=>{ state.settings=s; stFill(); }).catch(()=>{});
+  const since=mm.changes;
+  api('/api/settings').then(s=>{ adoptSettings(s,since); stFill(); loadModelCatalog(); }).catch(()=>{});
 }
 function closeSettings(){
   // A prompt still inside its typing pause is saved rather than dropped.
@@ -4726,7 +4805,13 @@ document.querySelectorAll('#settingsModal input[type="checkbox"][data-setting]')
   c.onchange=()=>saveSetting({[c.dataset.setting]:c.checked});
 });
 $('#setName').addEventListener('change',e=>saveSetting({user_name:e.target.value}));
-$('#setModel').addEventListener('change',e=>saveSetting({model:e.target.value}));
+$('#setModel').addEventListener('change',async e=>{
+  stStatus('Saving\u2026');
+  const r=await chooseModel(e.target.value); if(!r) return;
+  // By hand, because filling the pane leaves the control in use alone.
+  e.target.value=state.settings.model;
+  if(r.error) stStatus(r.error.message||'The model could not be switched.',true); else stStatus('Saved');
+});
 $('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target.value).toFixed(2); });
 $('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));
 $('#setGwPort').addEventListener('change',e=>{
@@ -5155,7 +5240,7 @@ function paletteActions(){
     {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
     {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
   ];
-  (state.settings.models||[]).forEach(m=>{
+  mmModels().map(m=>m.spec).forEach(m=>{
     if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelTitle(m),group:'Models',run:()=>switchModel(m)});
   });
   return acts.map(a=>({group:'Actions',...a}));
@@ -5290,8 +5375,8 @@ $('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.sla
 // and downloads on its own threads, so this page only polls progress — closing the dialog, or the tab, doesn't stop a download.
 const mb={
   tab:'recommended', rec:null, group:null, query:{hf:'',library:''}, sort:'trending', results:[], selected:null,
-  files:{}, installed:[], ollamaUp:true, ollamaReason:'', pulls:[], pollTimer:null,
-  searchTimer:null, seq:0, shape:null, loading:false, error:'', narrowDetail:false, lastDone:new Set(),
+  files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
+  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', narrowDetail:false, settling:new Set(),
 };
 function mbCount(n){
   n=+n||0;
@@ -5319,8 +5404,15 @@ function mbAvatar(name){
   const letter=esc((name||'?').replace(/[^A-Za-z0-9]/g,'').charAt(0).toUpperCase()||'?');
   return '<span class="mb-avatar" style="--h:'+mbHue(name)+'" aria-hidden="true">'+letter+'</span>';
 }
-function mbKey(name){ return (name||'').toLowerCase().replace(/:latest$/,''); }
-function mbInstalledSet(){ return new Set(mb.installed.map(m=>mbKey(m.name))); }
+// One key per model. Ollama itself takes these spellings for the same one.
+function mbKey(name){ return (name||'').toLowerCase().replace(/^ollama:/,'').replace(/^huggingface\.co\//,'hf.co/').replace(/:latest$/,''); }
+// Until the list of installed models has been answered once, the menu's names stand in for it:
+// guessing "nothing" offered an installed model for download.
+// Ollama being off uninstalls nothing either, so the names it last gave still count then.
+function mbInstalledSet(){ return new Set((mb.known?[...mb.installed.map(m=>m.name),...mb.asleep]:state.settings.models||[]).map(mbKey)); }
+function mbInstalledRow(name){ return mb.installed.find(m=>mbKey(m.name)===mbKey(name)); }
+// What to call a model when asking for it: the name it is installed by, if it is.
+function mbOwnName(name){ return (mbInstalledRow(name)||{name}).name; }
 function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
 function mbCaps(caps){
   const label={vision:'Vision',tools:'Tools',thinking:'Reasoning',embedding:'Embedding',gated:'Gated'};
@@ -5345,8 +5437,12 @@ function findModel(text){
   mb.query[tab]=query; openModels(tab);
 }
 function closeModels(){ closeDialog('#modelsModal'); }
-function mbSelectTab(tab,{focus=true}={}){
+function mbSelectTab(tab,{focus=true,go=''}={}){
+  // A search still in its pause belongs to the tab being left, which keeps the words in mb.query.
+  // It ran on whatever tab was open by then: Installed listed the Ollama library as its own.
+  clearTimeout(mb.searchTimer);
   mb.tab=tab; mb.selected=null; mb.group=null; mb.narrowDetail=false; mb.error='';
+  mb.results=[]; mb.goTo=go; // what was found belongs to the tab it was found in
   $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   document.querySelectorAll('.mb-tab').forEach(b=>{
     const on=b.dataset.tab===tab; b.setAttribute('aria-selected',on?'true':'false'); b.tabIndex=on?0:-1;
@@ -5359,8 +5455,8 @@ function mbSelectTab(tab,{focus=true}={}){
   $('#modelsModal .mb-card').dataset.tab=tab;
   if(tab==='recommended') mbLoadRecommended();
   else if(tab==='hf') mbSearchHf();
-  else if(tab==='library') mbSearchLibrary();
-  else { mbRenderInstalled(); memPoll(); }
+  else if(tab==='library'){ $('#mbList').innerHTML=mbSkeleton(7); mbSearchLibrary(); }
+  else { mbShowInstalled(); mbRefreshInstalled(); memPoll(); }
   if(focus&&tab!=='recommended') search.focus();
 }
 function mbSkeleton(n){
@@ -5369,6 +5465,12 @@ function mbSkeleton(n){
 function mbEmpty(icon,title,body,action){
   return '<div class="mb-empty"><span class="mb-empty-icon" aria-hidden="true"><svg class="ico"><use href="#'+icon+'"/></svg></span>'+
     '<strong>'+esc(title)+'</strong><p>'+body+'</p>'+(action||'')+'</div>';
+}
+function mbWhy(e){ return (e&&e.message)||'Try again in a moment.'; }
+// A request that failed is not an empty answer: say so, with the way to ask again under it.
+function mbFail(box,title,why,again){
+  box.innerHTML=mbEmpty('i-warning',title,esc(why),'<button class="btn-ghost mb-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>');
+  box.querySelector('.mb-retry').onclick=again;
 }
 
 // -- For this PC --
@@ -5389,7 +5491,12 @@ async function mbLoadRecommended(){
     const r=await api('/api/models/recommended');
     if(seq!==mb.seq) return;
     mb.rec=r;
-  }catch(e){ if(seq!==mb.seq) return; if(!mb.rec) mb.rec={hardware:{known:false,facts:[]},picks:[],failed:true}; }
+  }catch(e){
+    // Suggestions from a moment ago are still good. With none, an empty page read as a fact about
+    // this computer ("its memory couldn’t be read").
+    if(seq===mb.seq&&!mb.rec) mbFail($('#mbDetail'),'Suggestions couldn’t be loaded',mbWhy(e),mbLoadRecommended);
+    return;
+  }
   mbRenderRecommended();
 }
 function mbRenderRecommended(){
@@ -5417,19 +5524,34 @@ function mbRenderRecommended(){
 
 // -- Hugging Face --
 async function mbSearchHf(){
-  const seq=++mb.seq; mb.loading=true; mb.error='';
+  const seq=++mb.seq, at=mbRead(mb.query.hf); mb.loading=true; mb.error='';
   $('#mbList').innerHTML=mbSkeleton(7);
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
+  const ask=async q=>(await api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(mb.sort))).results||[];
+  let exact=null, instead=false;
   try{
-    const q=encodeURIComponent(mb.query.hf||''), sort=encodeURIComponent(mb.sort);
-    const r=await api('/api/models/hf/search?q='+q+'&sort='+sort);
+    let found=await ask(at.hub||at.words||(at.name||'').replace(/:/g,' '));
+    exact=at.hub?mbFindRepo(found,at.hub):null;
+    // Links mostly lead to the maker's own repository, which has the original weights and no GGUF
+    // files. Other people's conversions carry the model's name, not the maker's.
+    if(seq===mb.seq&&at.hub&&!exact&&mb.goTo){
+      const others=await ask(at.hub.split('/')[1]);
+      if(others.length){ found=others; instead=true; }
+    }
     if(seq!==mb.seq) return;
-    mb.results=r.results||[];
+    mb.results=found;
   }catch(e){
     if(seq!==mb.seq) return;
-    mb.results=[]; mb.error=e.message||'Hugging Face could not be searched.';
+    mb.results=[]; mb.error=mbWhy(e);
   }
   mb.loading=false; mbRenderHfList();
+  if(instead) $('#mbList').insertAdjacentHTML('afterbegin','<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg><span>No GGUF files in '+esc(at.hub)+'. These come closest by name.</span></div>');
+  if(mb.goTo&&!mb.error){ mb.goTo=''; if(exact) mbOpenRepo(exact.repo,exact.group,at.file); }
+}
+// One repository among search rows, each of which can stand for several.
+function mbFindRepo(rows,id){
+  for(const group of rows) for(const repo of [group,...(group.variants||[])]) if(repo.id.toLowerCase()===id.toLowerCase()) return {repo,group};
+  return null;
 }
 function mbHfIntro(){
   return '<div class="mb-intro">'+
@@ -5442,10 +5564,7 @@ function mbHfIntro(){
 }
 function mbRenderHfList(){
   const list=$('#mbList');
-  if(mb.error){
-    list.innerHTML=mbEmpty('i-warning','Hugging Face is unreachable',esc(mb.error),'<button class="btn-ghost mb-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>');
-    list.querySelector('.mb-retry').onclick=mbSearchHf; return;
-  }
+  if(mb.error){ mbFail(list,'Hugging Face couldn’t be searched',mb.error,mbSearchHf); return; }
   if(!mb.results.length){
     list.innerHTML=mbEmpty('i-search','No GGUF models found','Try a model family such as <em>qwen</em>, <em>gemma</em> or <em>llama</em>.'); return;
   }
@@ -5474,10 +5593,10 @@ function mbVariantsHtml(group,currentId){
     '<span class="mb-row-stats"><span title="Downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+'</div>'+
     '<p class="mb-footnote">Other versions are the same model packaged by someone else. The files and sizes on offer can differ.</p>';
 }
-async function mbOpenRepo(m,group){
+async function mbOpenRepo(m,group,want){
   if(!m) return;
   group=group||mb.results.find(r=>mbGroupHas(r,m.id))||m;
-  mb.group=group; mb.selected=m.id; mb.narrowDetail=true;
+  mb.group=group; mb.selected=m.id; mb.want=(want||'').toLowerCase(); mb.narrowDetail=true;
   $('#modelsModal .mb-card').classList.add('mb-show-detail');
   document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mbGroupHas(mb.results[+b.dataset.i],m.id); b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
   const head='<div class="mb-detail-head">'+
@@ -5496,15 +5615,37 @@ async function mbOpenRepo(m,group){
   $('#mbDetail').querySelectorAll('[data-variant]').forEach(b=>b.onclick=()=>{ const v=[group,...(group.variants||[])].find(x=>x.id===b.dataset.variant); $('#mbDetail').scrollTop=0; mbOpenRepo(v,group); });
   mbLoadFiles(m.id);
 }
+// The files known from last time are shown at once and asked for again. Which engine a file goes to
+// and whether this Ollama can run it change with Ollama's version, with what is installed and with
+// what Magnitude has refused; the gateway keeps Hugging Face's part, so asking costs little.
 async function mbLoadFiles(repo){
-  try{
-    if(!mb.files[repo]) mb.files[repo]=await api('/api/models/hf/files?repo='+encodeURIComponent(repo));
-    if(mb.selected===repo) mbRenderQuants(repo);
-  }catch(e){
-    if(mb.selected!==repo) return;
-    $('#mbQuants').innerHTML=mbEmpty('i-warning','Files could not be listed',esc(e.message||'Try again.'));
+  const had=mb.files[repo], seq=++mb.fileSeq; let r=null;
+  if(had) mbShowFiles(repo);
+  try{ r=await api('/api/models/hf/files?repo='+encodeURIComponent(repo)); }
+  catch(e){
+    if(mb.selected===repo&&seq===mb.fileSeq&&!had) mbFail($('#mbQuants'),'Files couldn’t be listed',mbWhy(e),()=>{ $('#mbQuants').innerHTML=mbSkeleton(4); mbLoadFiles(repo); });
+    return;
   }
+  if(mb.selected===repo&&seq!==mb.fileSeq) return; // asked again meanwhile, and that answer is newer
+  r.raw=JSON.stringify(r); mb.files[repo]=r;
+  if(mb.selected===repo&&(!had||had.raw!==r.raw)) mbShowFiles(repo);
 }
+// By size, except that the file a link named comes first, then the recommended one. It could be the
+// 16th of 23 and out of sight, and somebody who doesn't know the names takes the first one they see,
+// which is the worst.
+function mbShowFiles(repo){
+  const info=mb.files[repo]; if(!info) return;
+  const place=q=>mbIsWanted(q)?0:q.model===info.recommended&&!info.unsupported?1:2;
+  info.quants=[...(info.quants||[])].sort((a,b)=>place(a)-place(b));
+  mbRenderQuants(repo);
+  if(info.quants.some(mbIsWanted)) $('#mbQuants .mb-quant-name').insertAdjacentHTML('beforeend','<span class="mb-rec">From your link</span>');
+}
+function mbIsWanted(q){
+  const names=[q.label,(q.model||'').split(':').pop(),...(q.files||[]).flatMap(f=>[f,f.split('/').pop()])];
+  return !!mb.want&&names.some(n=>(n||'').toLowerCase()===mb.want);
+}
+// Something changed on this computer that the open repository's files may depend on.
+function mbRecheckFiles(){ if(mbIsOpen()&&mb.tab==='hf'&&mb.selected) mbLoadFiles(mb.selected); }
 function mbBack(){
   mb.narrowDetail=false; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   requestAnimationFrame(()=>$('#mbList .mb-row.active, #mbList .mb-row')?.focus());
@@ -5515,18 +5656,26 @@ function mbBack(){
 function mbCantRun(why){ return '<span class="mb-state-pill" title="'+esc(why)+'">Can’t run</span>'; }
 function mbActionButton(model,label,opts={}){
   const pull=mbPull(model);
-  if(pull&&pull.state==='running'){
+  if(pull&&(pull.state==='running'||mb.settling.has(mbKey(model)))){
     const pct=pull.total?Math.floor(pull.completed/pull.total*100):0;
     return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(model)+'"><i style="width:'+pct+'%"></i><b>'+(pull.total?pct+'%':'Starting')+'</b></span>';
   }
   if(mbInstalledSet().has(mbKey(model))){
-    const broken=mb.installed.find(m=>mbKey(m.name)===mbKey(model)&&m.unsupported);
-    if(broken&&mbKey(state.settings.model)!==mbKey(model)) return mbCantRun(broken.unsupported);
-    const active=mbKey(state.settings.model)===mbKey(model);
+    const row=mbInstalledRow(model), active=mbKey(state.settings.model)===mbKey(model);
+    if(row&&row.unsupported&&!active) return mbCantRun(row.unsupported);
+    if(!active&&!mb.ollamaUp&&!isBig(model)) return '<span class="mb-state-pill" title="Ollama isn’t running, so this model can’t be used right now.">Installed</span>';
     return active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>'
       :'<button class="mb-btn" type="button" data-use="'+esc(model)+'">Use</button>';
   }
   return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(label||model)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+'><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
+}
+// A press is answered at once, before the gateway has: the button says what it is doing and takes no
+// second press. aria-disabled, because a disabled button loses the keyboard focus it was pressed with.
+function mbBusy(button,text){
+  if(!button) return true;
+  if(button.getAttribute('aria-disabled')==='true') return false;
+  button.setAttribute('aria-disabled','true'); if(text) button.textContent=text;
+  return true;
 }
 function mbBindActions(root){
   root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>{
@@ -5541,7 +5690,7 @@ function mbBindActions(root){
       ()=>mbStartPull(b.dataset.pull,b.dataset.label),
       {title:'Download '+(b.dataset.label||b.dataset.pull)+' anyway?',ok:'Download anyway',danger:false});
   });
-  root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use));
+  root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use,b));
   root.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>mbDelete(b.dataset.delete));
 }
 function mbRenderQuants(repo){
@@ -5565,14 +5714,28 @@ function mbRenderQuants(repo){
 
 // -- Ollama library --
 async function mbSearchLibrary(){
-  const seq=++mb.seq;
+  // The size is no part of a family's name: "qwen3:8b" is in the list as "qwen3".
+  const seq=++mb.seq, at=mbRead(mb.query.library), q=at.name?at.name.split(':')[0]:at.hub||at.words; mb.loading=true;
+  if(mb.error){ mb.error=''; $('#mbList').innerHTML=mbSkeleton(7); }
+  if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
   try{
-    const r=await api('/api/models/library?q='+encodeURIComponent(mb.query.library||''));
+    const r=await api('/api/models/library?q='+encodeURIComponent(q));
     if(seq!==mb.seq) return;
     mb.results=r.results||[];
-  }catch(e){ if(seq!==mb.seq) return; mb.results=[]; }
-  mbRenderLibraryList();
-  if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
+  }catch(e){
+    if(seq!==mb.seq) return;
+    mb.results=[]; mb.error=mbWhy(e);
+  }
+  mb.loading=false; mbShowLibrary();
+  if(!mb.goTo||mb.error) return;
+  const family=mb.results.find(m=>m.name.toLowerCase()===q.toLowerCase());
+  if(family) mbOpenFamily(family);
+  else if(mb.goTo==='enter') $('#mbList .mb-direct button')?.focus();
+  mb.goTo='';
+}
+function mbShowLibrary(){
+  if(mb.error) mbFail($('#mbList'),'The library couldn’t be loaded',mb.error,mbSearchLibrary);
+  else mbRenderLibraryList();
 }
 function mbLibraryIntro(){
   return '<div class="mb-intro"><span class="mb-intro-mark" aria-hidden="true"><svg class="ico"><use href="#i-cube"/></svg></span>'+
@@ -5580,14 +5743,41 @@ function mbLibraryIntro(){
     '<ul class="mb-tips"><li>Smaller sizes (1b to 8b) run on most laptops.</li><li>Models marked <strong>Tools</strong> can use Cagentic’s tools: files, web, calendar and more.</li>'+
     '<li>Know the exact name? Type it in the search box, like <code>qwen3:8b</code>.</li></ul></div>';
 }
-// What people paste is often the command or the page's address, not the name. The server
-// cleans it the same way (model_hub.clean_model_name); this copy is so the row can offer it.
+// What people paste is often a command or a page's address, not the name. Says what a text names:
+// {hub:'owner/repo', file} on Hugging Face (the file by its path or quantization, if it says one),
+// {name} for one of Ollama's, or {words} to search for, which is all a text naming neither can be.
+const MB_HUB_PAGES=/^(?:api|blog|chat|collections|datasets|docs|enterprise|join|learn|login|models|new|organizations|papers|posts|pricing|search|settings|spaces|tasks)$/i;
+const MB_OLLAMA_PAGES=/^(?:about|blog|cloud|connect|contact|docs|download|library|models|pricing|privacy|public|search|settings|signin|signup|terms|turbo)$/i;
+function mbRead(text){
+  const words=(text||'').trim().split(/\s+/).map(w=>w.replace(/^[`"'“”‘’(<[]+|[`"'“”‘’)>\],;]+$/g,'')).filter(Boolean);
+  const file=w=>/\.gguf$/i.test(w||'')?w:'';
+  for(let i=0;i<words.length;i++){
+    // `-hf` and `download` are how llama.cpp and Hugging Face's own tool name a repository.
+    const bare=words.length===1?/^([^/:]+\/[^/:]+-gguf)(?::([^/:]+))?$/i.exec(words[i])
+      :/^(?:-hfr?|--hf-repo|download)$/.test(words[i-1])&&/^([^/:]+\/[^/:]+)(?::([^/:]+))?$/.exec(words[i]);
+    if(bare) return {hub:bare[1],file:bare[2]||file(words[i+1])};
+    const at=/^(?:hf:\/\/|(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf\.co)\/)([^?#]*)\??([^#]*)/i.exec(words[i]); if(!at) continue;
+    const path=at[1].split('/').filter(Boolean), asked=new URLSearchParams(at[2]);
+    if(path.length<2||MB_HUB_PAGES.test(path[0])) return {words:asked.get('search')||(path.length===1&&!MB_HUB_PAGES.test(path[0])?path[0]:'')};
+    const [name,tag]=path[1].split(':'), inside=/^(?:blob|resolve|raw)$/i.test(path[2])?path.slice(4):path.slice(2);
+    return {hub:path[0]+'/'+name,file:tag||file(inside.join('/'))||file(asked.get('show_file_info'))};
+  }
+  const run=words.findIndex((w,i)=>/^(?:run|pull|show)$/i.test(w)&&/^ollama(?:\.exe)?$/i.test(words[i-1]));
+  let name=words.length===1?words[0]:run<0?'':words.slice(run+1).find((w,i,all)=>!w.startsWith('-')&&!/^--(?:keepalive|format)$/.test(all[i-1]))||'';
+  const at=/^(?:https?:\/\/)?(?:www\.)?(?:registry\.)?ollama\.(?:com|ai)(?:\/([^?#]*))?\??([^#]*)/i.exec(name);
+  if(at){
+    const path=(at[1]||'').split('/').filter(Boolean);
+    if(path.length>1&&/^library$/i.test(path[0])) name=path[1];
+    else if(path.length>1&&!MB_OLLAMA_PAGES.test(path[0])) name=path[0]+'/'+path[1];
+    else return {words:new URLSearchParams(at[2]).get('q')||(path.length&&!MB_OLLAMA_PAGES.test(path[0])?path[0]:'')};
+  }
+  name=name.replace(/^library\//i,'');
+  return name?{name}:{words:run<0?words.join(' '):''};
+}
+// A name Ollama can download, or "" when the text names no model.
 function mbCleanName(text){
-  let n=text.trim().replace(/^ollama\s+(pull|run)\s+/i,'').replace(/^["'`]+|["'`]+$/g,'').replace(/^https?:\/\/(www\.)?/i,'').split(/[?#]/)[0].replace(/\/+$/,'');
-  const hub=n.match(/^(?:huggingface\.co|hf\.co)\/([^/:]+\/[^/:]+)(\/.*)?$/i);
-  if(hub){ const f=(hub[2]||'').match(/\/(?:blob|resolve)\/[^/]+\/([^/]+\.gguf)$/i); return 'hf.co/'+hub[1]+(f?':'+f[1]:''); }
-  n=n.replace(/^ollama\.com\/(library\/)?/i,'');
-  return /^[^/:]+\/[^/:]+-gguf(:[^/]+)?$/i.test(n)?'hf.co/'+n:n;
+  const at=mbRead(text), tag=(at.file||'').split('/').pop();
+  return at.hub?'hf.co/'+at.hub+(tag?':'+tag:''):at.name||'';
 }
 function mbRenderLibraryList(){
   const list=$('#mbList'), q=mbCleanName(mb.query.library||'');
@@ -5596,7 +5786,7 @@ function mbRenderLibraryList(){
     html+='<div class="mb-direct"><span class="mb-direct-text"><span>Download by name</span><code>'+esc(q)+'</code></span>'+mbActionButton(q,q,{primary:true})+'</div>';
   }
   if(!mb.results.length){
-    list.innerHTML=html+mbEmpty('i-search','Not in the curated list','Ollama has hundreds more models. If you know the name, download it above.');
+    list.innerHTML=html+mbEmpty('i-search','Not in the curated list','Ollama has hundreds more models. If you know the '+(html?'name, download it above.':'exact name, type it, like <code>qwen3:8b</code>.'));
     mbBindActions(list); return;
   }
   html+=mb.results.map((m,i)=>'<button class="mb-row'+(mb.selected===m.name?' active':'')+'" type="button" role="option" aria-selected="'+(mb.selected===m.name)+'" data-i="'+i+'">'+
@@ -5631,17 +5821,56 @@ function mbRenderFamily(){
 
 // -- Installed --
 async function mbRefreshInstalled(){
+  mb.askedAt=Date.now(); const seq=++mb.listSeq;
   try{
     const r=await api('/api/models/installed');
-    mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
-  }catch(e){ mb.ollamaUp=false; mb.ollamaReason=e.message||''; }
+    if(seq===mb.listSeq) mbTakeInstalled(r);
+  }catch(e){
+    // No news about Ollama or the models: what was known stands.
+    if(seq===mb.listSeq){ mb.listError=mbWhy(e); if(!mb.known) mbRerender(); }
+  }
+}
+// Every answer about what is installed comes in here: a look, or the list a delete sends back. It
+// makes a look that was already on its way worthless: that one brought the deleted model back.
+function mbTakeInstalled(r){
+  ++mb.listSeq;
+  const before=JSON.stringify([mb.known,mb.ollamaUp,mb.installed]);
+  const had=mb.installed.filter(m=>!isBig(m.name)).map(m=>m.name);
+  mb.asleep=r.available?[]:mb.known?had.concat(mb.asleep):(state.settings.models||[]).filter(n=>!isBig(n));
+  mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
+  mb.known=true; mb.listError='';
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
-  mbRerender();
+  // Asked again and again while the dialog is open, so only a change may redraw it.
+  if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])===before) return;
+  mb.pulls=mb.pulls.filter(mbPullStands);
+  mbRenderDownloads(); mbRerender(); mbRecheckFiles();
+}
+function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }
+// A model can be removed in a terminal or another window, and Ollama can stop or start, while the
+// dialog is open. Asking costs a list from Ollama and one from Magnitude's own program, so it is
+// every 20 seconds; sooner while Ollama is off, because then somebody is about to start it.
+function mbLookAgain(){
+  if(!mbIsOpen()||document.hidden) return;
+  const sign=!mb.ollamaUp||(mb.tab==='installed'&&mem.available!==mb.ollamaUp);
+  if(sign||Date.now()-mb.askedAt>=20000) mbRefreshInstalled();
+}
+// Back from the terminal, or from starting Ollama.
+window.addEventListener('focus',()=>{ if(mbIsOpen()) mbRefreshInstalled(); });
+// Every word of the filter has to be somewhere in the row, in any order, like in the model menu.
+function mbMatches(m,text){
+  const at=mbRead(text), row=[m.name,mbTitle(m),m.family,m.params,m.quant,m.source==='huggingface'?'hugging face':''].join(' ').toLowerCase();
+  return (at.hub||at.name||at.words).toLowerCase().split(/\s+/).every(w=>row.includes(w));
+}
+function mbShowInstalled(){
+  if(mb.known){ mbRenderInstalled(); return; }
+  $('#mbDetail').innerHTML='';
+  if(mb.listError) mbFail($('#mbList'),'Your models couldn’t be listed',mb.listError,()=>{ mb.listError=''; mbShowInstalled(); mbRefreshInstalled(); });
+  else $('#mbList').innerHTML=mbSkeleton(4);
 }
 function mbTitle(m){ return m.title||m.name.replace(/^(hf\.co|huggingface\.co)\//,''); }
 // What a model is called on screen. A bigger model's own name is a path to a file.
 function mbName(name){
-  const m=mb.installed.find(x=>x.name===name), p=mbPull(name);
+  const m=mbInstalledRow(name), p=mbPull(name);
   return m?mbTitle(m):isBig(name)?(p&&p.label)||modelTitle(name):name.replace(/^(hf\.co|huggingface\.co)\//,'');
 }
 function mbRenderInstalled(){
@@ -5652,7 +5881,7 @@ function mbRenderInstalled(){
     list.innerHTML=mbEmpty('i-warning','Ollama isn’t running','Local models are run by Ollama. Start it (or <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer">install it</a>), then try again.',down);
     list.querySelector('.mb-retry').onclick=mbRefreshInstalled; return;
   }
-  const rows=mb.installed.filter(m=>!q||(m.name+' '+mbTitle(m)).toLowerCase().includes(q));
+  const rows=mb.installed.filter(m=>mbMatches(m,q));
   if(!rows.length){
     list.innerHTML=q?mbEmpty('i-search','No installed model matches','Clear the filter to see everything you have.')
       :mbEmpty('i-cube','No local models yet','Download one from Hugging Face or the Ollama library to chat offline.','<button class="btn-primary mb-go-hf" type="button">Browse Hugging Face</button>');
@@ -5677,16 +5906,15 @@ function mbRenderInstalled(){
   mbBindActions(list); memPaint();
 }
 function mbRerender(){
-  if($('#modelsModal').classList.contains('hidden')) return;
-  if(mb.tab==='installed'){ mbRenderInstalled(); return; }
+  if(!mbIsOpen()) return;
+  if(mb.tab==='installed'){ mbShowInstalled(); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
-  if(mb.tab==='hf'&&mb.selected){ if(mb.files[mb.selected]) mbRenderQuants(mb.selected); else mbLoadFiles(mb.selected); }
-  if(mb.tab==='library'){ mbRenderLibraryList(); if(mb.selected) mbRenderFamily(); }
+  if(mb.tab==='hf'&&mb.selected) mbShowFiles(mb.selected);
+  if(mb.tab==='library'&&!mb.loading){ mbShowLibrary(); if(mb.selected) mbRenderFamily(); }
 }
 
 // -- actions --
 async function mbStartPull(model,label,anyway,setup){
-  mb.lastDone.delete(model);
   try{
     const r=await api('/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
     if(r.needs_setup){
@@ -5694,42 +5922,44 @@ async function mbStartPull(model,label,anyway,setup){
         ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
       return;
     }
-    mb.pulls=r.pulls||mb.pulls; mb.shape=null; mbRenderDownloads(); mbRerender(); mbPoll();
+    mbTakePulls(r.pulls);
   }catch(e){ mbToast(e.message||'The download could not start.',true); }
 }
-async function mbUse(model){
-  try{
-    const r=await api('/api/model',{model});
-    state.settings.model=r.model; setModelBadge(r.model);
-    await mbRefreshSettings();
-    mbToast('Now using '+mbName(r.model));
-    mbRerender(); mbRenderDownloads();
-  }catch(e){ mbToast(e.message||'The model could not be switched.',true); }
+// After choosing a model comes a message, so the dialog makes way for the composer, as the model menu
+// does. Left open, it got the first words of that message in its search box.
+async function mbUse(model,button){
+  if(!mbBusy(button,'Switching…')) return;
+  const r=await takeModel(mbOwnName(model)); if(!r) return; // another choice came after this one
+  if(r.error){ mbToast(mbWhy(r.error),true); mbRenderDownloads(); mbRerender(); return; }
+  if(mbIsOpen()) closeModels();
+  input.focus();
 }
 // Deleting the selected model is allowed: the gateway moves to another one on this computer, and
 // says which, or selects none when that was the last.
 function mbDeleteNote(spec){ return mbKey(state.settings.model)===mbKey(spec)?' It’s the selected model, so Cagentic will switch to another one on this computer, if there is one.':''; }
 async function mbSwitched(done,model){
-  state.settings.model=model; setModelBadge(model); refreshContextMeter();
+  adoptModel(model); refreshContextMeter();
   await Promise.all([mbRefreshSettings(),loadModelCatalog()]);
   mbRerender(); mbRenderDownloads();
   mbToast(done+(model?' Now using '+modelTitle(model):' Choose another model to keep chatting.'));
 }
 function mbDelete(model){
+  model=mbOwnName(model);
   const label=mbName(model);
   $('#confirmOk').textContent='Delete';
   showConfirm('It will be removed from this computer and free its disk space. You can download it again later.'+mbDeleteNote(model),async()=>{
+    const since=mm.changes;
     try{
       if(isBig(model)) mbToast('Deleting '+label+'…');
       const r=await api('/api/models/delete',{model});
-      mb.installed=r.models||[]; if(r.settings){ state.settings=r.settings; renderModelMenu(); }
-      $('#mbInstalledCount').textContent=mb.installed.length?String(mb.installed.length):'';
-      mbRerender(); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label);
+      if(r.settings) adoptSettings(r.settings,since);
+      mbTakeInstalled(r); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label);
     }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
   },{title:'Delete '+label+'?',ok:'Delete model'});
 }
 async function mbRefreshSettings(){
-  try{ state.settings=await api('/api/settings'); renderModelMenu(); }catch(e){}
+  const since=mm.changes;
+  try{ adoptSettings(await api('/api/settings'),since); refreshModelMenu(); }catch(e){}
 }
 function mbToast(text,isErr){
   let t=$('#mbToast');
@@ -5748,41 +5978,56 @@ $('#mbSearchClear').onclick=()=>{
 
 // -- downloads --
 async function mbPoll(){
-  clearTimeout(mb.pollTimer);
+  clearTimeout(mb.pollTimer); const seq=++mb.pullSeq; let pulls=null;
+  try{ pulls=(await api('/api/models/pulls')).pulls; }catch(e){} // nothing new, so ask again later
+  if(seq===mb.pullSeq) mbTakePulls(pulls);
+}
+// Every answer about downloads comes in here: a poll's, and the list that starting, stopping or
+// dismissing one sends back. That list is newer than a poll already on its way, whose answer is
+// dropped: it said "no downloads" just after one was started, and the row vanished for a moment.
+function mbTakePulls(pulls){
+  clearTimeout(mb.pollTimer); ++mb.pullSeq;
+  const before=mb.pulls; mb.pulls=pulls||mb.pulls;
+  const running=mb.pulls.filter(p=>p.state==='running').length;
   try{
-    const r=await api('/api/models/pulls'); const before=mb.pulls; mb.pulls=r.pulls||[];
     for(const p of mb.pulls){
-      const was=before.find(b=>b.model===p.model);
-      if(p.state==='done'&&!mb.lastDone.has(p.model)&&was&&was.state==='running'){
-        mb.lastDone.add(p.model);
-        await mbRefreshInstalled(); await mbRefreshSettings();
-        if(p.warning) mbToast((p.label||p.model)+' downloaded, but Ollama can\u2019t run it.',true);
-        else mbToast((p.label||p.model)+' is ready to use');
-      } else if(p.state==='error'&&was&&was.state==='running'){
-        mbToast(p.error||'A download failed.',true);
-      }
+      const was=before.find(b=>mbKey(b.model)===mbKey(p.model));
+      if(was&&was.state==='running'&&p.state!=='running') mbEnded(p);
     }
-  }catch(e){}
-  // Re-render only when a download starts, ends or changes state; between those
-  // the bars are moved in place, so a 700ms poll never steals focus or hover.
-  const shape=mb.pulls.map(p=>p.model+'\u0000'+p.state).join('\u0001');
-  if(shape!==mb.shape){
-    // Which engine a file goes to can change with a download, so its list is asked for again.
-    if(mb.shape!==null) mb.files={};
-    mb.shape=shape; mbRenderDownloads(); mbRerender();
+    mb.pulls=mb.pulls.filter(mbPullStands);
+    // Re-render only when a download starts, ends or says something new after it ended; while one
+    // runs its bar is moved in place, so a 700ms poll never steals focus or hover.
+    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?'':p.status,p.error,p.warning].join('\u0000')).join('\u0001');
+    if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); mbRecheckFiles(); }
+    else mbUpdateProgress();
+    const badge=$('#sidebarPullBadge');
+    if(badge){ badge.classList.toggle('hidden',!running); badge.textContent=running?String(running):''; }
+    mbLookAgain();
+  }finally{
+    if(running||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
   }
-  else mbUpdateProgress();
-  const running=mb.pulls.some(p=>p.state==='running');
-  const badge=$('#sidebarPullBadge');
-  if(badge){ badge.classList.toggle('hidden',!running); badge.textContent=running?String(mb.pulls.filter(p=>p.state==='running').length):''; }
-  if(running||!$('#modelsModal').classList.contains('hidden')) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
+}
+// "Ready to use" stops being true when the model is deleted, here or in a terminal; the server
+// lists the finished download for a few minutes more.
+function mbPullStands(p){
+  return p.state!=='done'||!mb.known||!mb.ollamaUp||mb.settling.has(mbKey(p.model))||mbInstalledSet().has(mbKey(p.model));
+}
+async function mbEnded(p){
+  if(p.state==='error'){ mbToast(p.error||'A download failed.',true); return; }
+  if(p.state!=='done') return;
+  // It isn't in the list of installed models yet, and its button would say Download again.
+  mb.settling.add(mbKey(p.model));
+  await mbRefreshInstalled(); await mbRefreshSettings();
+  mb.settling.delete(mbKey(p.model)); mbRerender();
+  if(p.warning) mbToast((p.label||p.model)+' downloaded, but Ollama can\u2019t run it.',true);
+  else mbToast((p.label||p.model)+' is ready to use');
 }
 function mbUpdateProgress(){
   for(const p of mb.pulls){
     if(p.state!=='running') continue;
     const pct=p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0;
     document.querySelectorAll('#modelsModal [data-model]').forEach(el=>{
-      if(el.dataset.model!==p.model) return;
+      if(mbKey(el.dataset.model)!==mbKey(p.model)) return;
       const bar=el.querySelector('i'); if(bar) bar.style.width=pct+'%';
       el.setAttribute('aria-valuenow',pct);
       el.classList.toggle('indeterminate',!p.total);
@@ -5818,8 +6063,8 @@ function mbRenderDownloads(){
       // The exact words, for searching or a bug report; the sentence above is for reading.
       (p.state==='error'&&p.detail?'<details class="mb-dl-raw"><summary>Technical details</summary><code>'+esc(p.detail)+'</code></details>':'')+'</div>';
   }).join('');
-  box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/cancel',{model:b.dataset.cancel}); mb.pulls=r.pulls||mb.pulls; mbRenderDownloads(); }catch(e){} });
-  box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/dismiss',{model:b.dataset.dismiss}); mb.pulls=r.pulls||[]; mbRenderDownloads(); mbRerender(); }catch(e){} });
+  box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/cancel',{model:b.dataset.cancel}); mbTakePulls(r.pulls); }catch(e){} });
+  box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=async()=>{ try{ const r=await api('/api/models/pull/dismiss',{model:b.dataset.dismiss}); mbTakePulls(r.pulls); }catch(e){} });
   mbBindActions(box);
 }
 
@@ -5835,14 +6080,23 @@ $('.mb-tabs').addEventListener('keydown',e=>{
   const next=tabs[(at+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];
   e.preventDefault(); mbSelectTab(next.dataset.tab,{focus:false}); next.focus();
 });
+function mbSearchNow(go){ clearTimeout(mb.searchTimer); mb.goTo=go||''; return mb.tab==='hf'?mbSearchHf():mbSearchLibrary(); }
 $('#mbSearch').addEventListener('input',e=>{
-  const v=e.target.value;
-  if(mb.tab==='installed'){ mbRenderInstalled(); return; }
+  const v=e.target.value, pasted=/^insertFrom(?:Paste|Drop)$/.test(e.inputType||'');
+  // A pasted link or command names one model in one place, so it goes there and opens it. The box it
+  // was pasted into keeps what it had. Of an installed model it is a filter like any other.
+  if(pasted&&!(mb.tab==='installed'&&mb.installed.some(m=>mbMatches(m,v)))){
+    const at=mbRead(v), home=at.hub?'hf':at.name&&/\bollama\b/i.test(v)?'library':mb.tab;
+    if(home!==mb.tab){ mb.query[home]=v; mbSelectTab(home,{go:'paste'}); return; }
+  }
+  if(mb.tab==='installed'){ mbShowInstalled(); return; }
   mb.query[mb.tab]=v; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
-  clearTimeout(mb.searchTimer);
-  mb.searchTimer=setTimeout(()=>mb.tab==='hf'?mbSearchHf():mbSearchLibrary(), mb.tab==='hf'?350:80);
+  clearTimeout(mb.searchTimer); mb.goTo='';
+  if(pasted) mbSearchNow('paste');
+  else mb.searchTimer=setTimeout(mbSearchNow, mb.tab==='hf'?350:80);
 });
 $('#mbSearch').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.isComposing&&(mb.tab==='hf'||mb.tab==='library')){ e.preventDefault(); mbSearchNow('enter'); return; }
   if(e.key==='ArrowDown'){ const first=$('#mbList .mb-row, #mbList button'); if(first){ e.preventDefault(); first.focus(); } }
 });
 $('#mbList').addEventListener('keydown',e=>{

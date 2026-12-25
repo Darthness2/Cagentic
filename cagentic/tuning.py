@@ -76,6 +76,8 @@ BY_NAME = {dial.name: dial for dial in DIALS}
 # Passed straight through as Ollama `options`. The others have a client
 # attribute (or an engine setting) of their own.
 _LOAD_OPTIONS = ("num_gpu", "num_thread", "num_batch", "use_mmap")
+# What Ollama loads a model with. When one of these changes, the next request loads it again.
+MEMORY_OPTIONS = ("num_ctx", *_LOAD_OPTIONS)
 _SAMPLE_OPTIONS = (
     "seed",
     "top_k",

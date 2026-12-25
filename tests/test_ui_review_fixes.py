@@ -169,7 +169,7 @@ def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
             finally:
                 closed.append(True)
 
-    gw.engine.client = StreamingClient()
+    gw.agent.client = gw.engine.client = StreamingClient()
     gw.engine.stream = True
     gw.engine.learning = False
     seen: list[str] = []
