@@ -10,6 +10,7 @@ hangs up on whom, and when, is most of the point.
 from __future__ import annotations
 
 import json
+import os
 import select
 import socket
 import threading
@@ -17,13 +18,14 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+import requests
 
 from cagentic import gateway as gateway_module
 from cagentic import ollama_client
 from cagentic.agent import Agent
 from cagentic.engine import STOPPED
 from cagentic.gateway import Gateway
-from cagentic.ollama_client import OllamaClient
+from cagentic.ollama_client import OllamaClient, OllamaUnreachableError
 
 
 class FakeOllama:
@@ -228,9 +230,10 @@ def test_stop_ends_the_wait_for_a_silent_model(gw, ollama, waiting_for, first_me
     assert following.text("delta") == "Hello there."
 
 
-def test_localhost_costs_no_waiting() -> None:
+def test_localhost_costs_no_waiting(monkeypatch) -> None:
     """Windows tries ::1 first, where Ollama doesn't listen, and takes two seconds to be refused.
     Every request paid that: three before the first word of a new chat, one for each step after."""
+    monkeypatch.setattr(ollama_client, "_REFUSES_SLOWLY", os.name == "nt")
     fake = FakeOllama()
     port = fake.url.rpartition(":")[2]
     client = OllamaClient(f"http://localhost:{port}")
@@ -240,6 +243,13 @@ def test_localhost_costs_no_waiting() -> None:
     assert time.monotonic() - started < 2
     assert client.host == f"http://localhost:{port}"  # still what the person typed
 
+    fake.server.shutdown()
+    fake.server.server_close()
+    started = time.monotonic()
+    with pytest.raises(OllamaUnreachableError):
+        client.list_models()
+    assert time.monotonic() - started < 1.5  # "Ollama isn't running" took four seconds
+
 
 @pytest.mark.parametrize(
     ("typed", "listening", "asked"),
@@ -248,7 +258,7 @@ def test_localhost_costs_no_waiting() -> None:
         ("http://LocalHost:1234/v1", "127.0.0.1", "http://127.0.0.1:1234/v1"),
         ("http://me:p%40w@localhost:11434", "127.0.0.1", "http://me:p%40w@127.0.0.1:11434"),
         ("http://localhost:11434", "::1", "http://[::1]:11434"),
-        ("http://localhost:11434", None, "http://127.0.0.1:11434"),
+        ("http://127.0.0.1:11434", "127.0.0.1", "http://127.0.0.1:11434"),
         ("https://localhost:11434", "127.0.0.1", "https://localhost:11434"),  # its certificate
         ("http://localhost.lan:11434", "127.0.0.1", "http://localhost.lan:11434"),
         ("http://192.168.1.5:11434", "127.0.0.1", "http://192.168.1.5:11434"),
@@ -263,3 +273,7 @@ def test_localhost_is_asked_where_something_listens(monkeypatch, typed, listenin
     monkeypatch.setattr(ollama_client, "_REFUSES_SLOWLY", True)
     monkeypatch.setattr(ollama_client.socket, "create_connection", connect)
     assert ollama_client.direct(typed) == asked
+    if "localhost:" in typed.lower() and typed.startswith("http:"):
+        listening = None
+        with pytest.raises(requests.ConnectionError):
+            ollama_client.direct(typed)
