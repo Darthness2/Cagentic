@@ -513,6 +513,36 @@ def test_a_load_cancelled_in_the_menu_is_not_begun_again(gw, ollama) -> None:
     assert ollama.chats() == []
 
 
+def _as_soon_as_it_is_in(gw, monkeypatch, act) -> None:
+    """Do *act* between the end of a load and the moment the message that waits for it looks."""
+    look, done = gw._in_memory, []
+
+    def looks(spec: str):
+        if not done and look(spec)[0].get("state") == "loaded":
+            done.append(act())
+        return look(spec)
+
+    monkeypatch.setattr(gw, "_in_memory", looks)
+
+
+def test_unload_pressed_as_the_load_ends_waits_for_the_answer(gw, ollama, monkeypatch) -> None:
+    # The unload waited for the reply, and the reply for the model to be anything but "unloading".
+    _as_soon_as_it_is_in(gw, monkeypatch, lambda: gw.unload_model("big"))
+    turn = Turn(gw)
+    assert turn.ends_within(5)
+    assert turn.text("delta") == "Hello there."
+    _until(lambda: ollama.loaded == {})
+
+
+def test_a_model_pushed_out_as_the_load_ends_was_not_cancelled(gw, ollama, monkeypatch) -> None:
+    # By "ollama run" in a terminal, say: "Loading big was cancelled", which nobody had done.
+    _as_soon_as_it_is_in(gw, monkeypatch, lambda: ollama.loaded.clear())
+    turn = Turn(gw)
+    assert turn.ends_within(5)
+    assert turn.text("error") == "" and turn.text("delta") == "Hello there."
+    assert ollama.loads == ["big", "big"]
+
+
 def test_a_model_chosen_during_the_load_answers_instead(gw, ollama) -> None:
     # Somebody who has waited two minutes for one model and picks another wants an answer from
     # that one, not first the whole load and then the reply of the model they gave up on.
@@ -729,6 +759,22 @@ def test_a_routine_ends_for_a_message_to_another_model(gw, ollama) -> None:
     ollama.can_work.set()
     time.sleep(0.3)
     assert ollama.loads == ["big", "eyes"]
+
+
+def test_a_routine_that_ends_does_not_speak_for_the_waiting_message(gw, ollama) -> None:
+    # Its end took back that the chat is still waiting for its model, so another choice was said
+    # to count from the next message on, and answered this one.
+    ollama.can_load.clear()
+    routine = Routine(gw)
+    _until(lambda: ollama.asked)
+    gw.set_model("eyes")
+    turn = Turn(gw)
+    assert routine.ends_within(3)
+    _until(lambda: "model" in [k for k, _ in turn.events])
+    assert "after_reply" not in gw.set_model("small")
+    ollama.can_load.set()
+    assert turn.ends_within(5)
+    assert [c["model"] for c in ollama.chats()] == ["small"]
 
 
 def test_what_a_routine_has_changed_is_told_however_it_ends(gw, ollama) -> None:

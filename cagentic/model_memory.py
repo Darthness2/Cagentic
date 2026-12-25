@@ -152,6 +152,7 @@ class ModelMemory:
         self._start_ollama = start_ollama or (lambda: _not_running(self._host()))
         self._lock = threading.Lock()
         self._ops: dict[str, dict] = {}
+        self._cancelled: set[str] = set()  # models whose last load somebody ended
         self._ollama = Latest(self._ask)
         self.still_asking = self._ollama.still_asking
 
@@ -176,9 +177,15 @@ class ModelMemory:
                 return
             op = {"model": model, "state": "loading", "call": Call(), "since": time.monotonic()}
             self._ops[key] = op
+            self._cancelled.discard(key)
         threading.Thread(
             target=self._load, args=(key, op), name="cagentic-model-load", daemon=True
         ).start()
+
+    def was_cancelled(self, model: str) -> bool:
+        """Whether *model* isn't there because somebody ended its last load."""
+        with self._lock:
+            return model_key(model) in self._cancelled
 
     def _load(self, key: str, op: dict) -> None:
         error = ""
@@ -293,6 +300,7 @@ class ModelMemory:
                 # Ollama frees nothing that is still on its way in: its answer is "done", and the
                 # model comes in all the same. Hanging up on the load is what makes it stop.
                 del self._ops[key]
+                self._cancelled.add(key)
                 op["call"].hang_up()
                 return
             op = {"model": model, "state": "unloading", "since": time.monotonic()}
