@@ -33,7 +33,7 @@ class TestRequestErrorMessages(unittest.TestCase):
     def setUp(self) -> None:
         import requests
 
-        from cagentic.tools import describe_request_error
+        from cagentic.web import describe_request_error
 
         self.requests = requests
         self.describe = describe_request_error

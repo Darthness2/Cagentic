@@ -52,8 +52,8 @@ def test_gateway_and_extension_share_the_product_palette() -> None:
         assert dark in gateway and light in gateway
         assert dark in extension and light in extension
 
-    background = (EXTENSION / "background.js").read_text(encoding="utf-8").lower()
-    assert 'const cag_accent = "#ededed"' in background
+    page = (EXTENSION / "page.js").read_text(encoding="utf-8").lower()
+    assert "#ededed" in page  # the glow round a page the assistant is working in
 
 
 def test_extension_shells_use_one_flat_brand_system() -> None:

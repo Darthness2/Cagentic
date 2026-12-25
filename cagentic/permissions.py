@@ -176,8 +176,8 @@ def _self_managed_ok(name: str, args: dict, state: AppState) -> bool:
 # part of an address the conversation showed it before it was read.
 FETCH_TOOLS: frozenset[str] = frozenset({"web_fetch"})
 NOVEL_FETCH_NOTE = (
-    "The model wrote this address itself after reading something. "
-    "Check it doesn't carry anything private."
+    "This address is neither from you nor from a page in this chat: the model put it together "
+    "itself. Check that there is nothing private in it."
 )
 
 
@@ -198,8 +198,27 @@ def _message_text(message: object) -> str:
     return ""
 
 
-def _normalize_url(url: str) -> str:
-    return url.strip().rstrip("/")
+def _shown_as(url: str) -> re.Pattern[str]:
+    """Finds `url` in a text, in any of the ways to write the one address.
+
+    Somebody types "example.com/post" and the model opens "https://www.example.com/post#more".
+    That adds nothing that could carry anything, and still it asked.
+    """
+    address = re.sub(r"https?://", "", _readable(url).partition("#")[0], flags=re.IGNORECASE)
+    address = re.sub(r"www\.", "", address.rstrip("/"), count=1, flags=re.IGNORECASE)
+    host, slash, rest = re.match(r"([^/?]*)([/?]?)(.*)", address, re.DOTALL).groups()  # type: ignore[union-attr]
+    # Not a part of another name: neither "notexample.com" nor "example.com.evil.test".
+    ends = re.escape(slash + rest) if slash else r"(?![\w-]|\.\w)"
+    return re.compile(rf"(?<![\w.-])(?:www\.)?(?i:{re.escape(host)}){ends}")
+
+
+def _readable(text: str) -> str:
+    """`text` with "&amp;" and "%20" read, which is how a page and a person write one address."""
+    from html import unescape
+    from urllib.parse import unquote
+
+    text = unescape(text) if "&" in text else text
+    return unquote(text) if "%" in text else text
 
 
 def fetch_is_novel(args: dict, messages: list | None) -> bool:
@@ -207,27 +226,48 @@ def fetch_is_novel(args: dict, messages: list | None) -> bool:
 
     `messages` is the engine's conversation. Only user and tool messages count
     as sources: an assistant message is the model's own writing, and that is
-    exactly where a composed exfiltration URL would first appear.
+    exactly where a composed exfiltration URL would first appear. Nor does a tool that only
+    says after the model what it was given: a to-do list with the address in it.
     """
+    from . import web
+    from .services.compact import is_result
+
     if not messages:
         return False
-    url = _normalize_url(str(args.get("url") or ""))
-    if not url:
-        return False
-    read_something = False
+    try:
+        shown = _shown_as(web.address(str(args.get("url") or "")))
+    except web.WebError:
+        return False  # not an address, and the tool says so without opening anything
+    read_something = wrote = False
     for message in messages:
         if not isinstance(message, dict):
             continue
-        role = message.get("role")
-        if role == "tool":
+        role, text = message.get("role"), _readable(_message_text(message))
+        if role == "assistant":
+            calls = _readable(json.dumps(message.get("tool_calls") or [], ensure_ascii=False))
+            wrote = wrote or bool(shown.search(text) or shown.search(calls))
+        elif is_result(message):
             read_something = True
-        if role not in ("user", "tool"):
-            continue
-        if url in _message_text(message):
-            return False
+            if shown.search(text) and (not wrote or _opened(message, text)):
+                return False
+        elif role == "user":
+            if shown.search(text):
+                return False
+            # A file or a page that came with it is something read as well.
+            read_something = read_something or "_display_content" in message
     # Nothing has been read yet, so nothing in the context came from anyone but
     # the user and the system prompt: there is nothing for a URL to smuggle.
     return read_something
+
+
+def _opened(message: dict, text: str) -> bool:
+    """Whether this is a page that was opened, so that its address has been through all this."""
+    header, _, rest = text.partition("\n")
+    if message.get("role") == "user":  # the result as a model without tool calls gets it
+        name, text = header.removeprefix("Tool result for ").rstrip(":"), rest
+    else:
+        name = str(message.get("name") or "")
+    return name in FETCH_TOOLS and not text.startswith("ERROR")
 
 
 # Resolver: (tool_name, args, state) -> 'yes' | 'always' | 'rule' | 'no' | 'never' | 'unanswered'

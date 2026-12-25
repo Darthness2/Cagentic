@@ -6,6 +6,8 @@ fed back to the model as the tool's output.
 
 from __future__ import annotations
 
+import base64
+import functools
 import json
 import logging
 import os
@@ -17,8 +19,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
+from urllib.parse import unquote, urlsplit
 
 from . import diff as _diff
 from . import documents as _documents
@@ -30,7 +33,10 @@ from . import proactive as _proactive
 from . import reminders as _reminders
 from . import routines as _routines
 from . import search as _search
-from . import text_files, ui
+from . import text_files, ui, web_text
+from . import web as _web
+from .config import config_dir
+from .fmt import fmt_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -2149,132 +2155,162 @@ def _browser(ctx: ToolContext):
     return state.browser
 
 
-def _browser_setup_hint(bridge) -> str:
+def _browser_ready(ctx: ToolContext) -> bool:
+    """Whether the model has the browser tools and a browser is there for them."""
+    bridge = getattr(ctx.state, "browser", None)
+    groups = getattr(ctx.state, "tool_groups", None)
+    return "browser" in active_groups(groups) and bridge is not None and bridge.is_connected()
+
+
+def _browser_help(bridge) -> str:
+    """What the model tells somebody whose browser isn't connected."""
+    if bridge.auth_failing():
+        said = "Cagentic's extension is in Chrome, but it has an old key, so it can't connect."
+    else:
+        said = "Chrome isn't connected to Cagentic, so the browser tools can't do anything yet."
     return (
-        f"the Cagentic Chrome extension isn't connected (bridge listening on "
-        f"port {bridge.port}). To connect it: open chrome://extensions, turn on "
-        f"Developer mode, click 'Load unpacked', and select the 'extension/' "
-        f"folder in the Cagentic repo. Run /browser for the exact path."
+        f"{said} The steps are in the app under Settings > Tools > Browser, and in the terminal "
+        "with /browser. Tell the user, and don't try again before they have done it."
     )
 
 
+def _browser_tool(tool: Callable[[dict, ToolContext], str]) -> Callable[[dict, ToolContext], str]:
+    @functools.wraps(tool)
+    def answered(args: dict, ctx: ToolContext) -> str:
+        try:
+            return tool(args, ctx)
+        except (ToolError, _web.WebError) as exc:
+            return f"ERROR: {exc}"
+
+    return answered
+
+
+def _in_browser(ctx: ToolContext, action: str, timeout: float = 30.0, **params: Any) -> dict:
+    """Have the browser do something and return what came of it."""
+    from .browser import NOT_CONNECTED
+
+    bridge = _browser(ctx)
+    if bridge is None:
+        raise ToolError("the browser can't be used here")
+    # One reply stays in the tab it works in. "The active tab" is another one as soon as the
+    # person looks at something else meanwhile, and the next click landed there.
+    reply = (id(ctx.engine), getattr(ctx.state, "turn_index", 0))
+    if bridge.last_tab[0] == reply:
+        params["last_tab"] = bridge.last_tab[1]
+    answer = bridge.send(action, params, timeout=timeout)
+    if not answer["ok"]:
+        problem = answer["error"]
+        raise ToolError(_browser_help(bridge) if problem == NOT_CONNECTED else problem)
+    result = answer["result"]
+    if not isinstance(result, dict):
+        return {"result": result}
+    if "tab" in result:
+        bridge.last_tab = (reply, result["tab"])
+    return result
+
+
+def _page_now(result: dict) -> str:
+    """Where the browser is after a click or a step to another page."""
+    if not result.get("url"):
+        return "The tab has closed."  # it was the button that does that
+    title = _web._one_line(str(result.get("title") or "")) or "a page without a title"
+    where = f'"{title}", {result["url"]}'
+    if result.get("new_tab"):
+        return f"It opened a new tab, {result.get('tab')}: {where}"
+    return f"The page is now {where}"
+
+
+@_browser_tool
 def t_browser_status(args: dict, ctx: ToolContext) -> str:
     b = _browser(ctx)
     if b is None:
-        return "ERROR: browser bridge unavailable"
+        return "ERROR: the browser can't be used here"
     if b.error:
-        return f"ERROR: browser bridge could not start — {b.error}"
-    if b.is_connected():
-        return f"OK: the Chrome extension is connected (bridge on port {b.port})."
-    return _browser_setup_hint(b)
+        return f"ERROR: {b.error}"
+    return "OK: Chrome is connected." if b.is_connected() else _browser_help(b)
 
 
+@_browser_tool
 def t_browser_tabs(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    r = b.send("tabs", {})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    tabs = r.get("result") or []
+    tabs = _in_browser(ctx, "tabs")["result"] or []
     if not tabs:
-        return "(no open browser tabs)"
-    lines = []
-    for t in tabs:
-        mark = "*" if t.get("active") else " "
-        title = (t.get("title") or "")[:60]
-        lines.append(f"  [{mark}] tab {t.get('id')}  {title}  — {t.get('url', '')}")
-    return _truncate("\n".join(lines))
+        return "(no tabs are open)"
+    lines = ["Open tabs, by their tab_id. * is the one the user is looking at."]
+    for tab in tabs[:60]:
+        title = _web._one_line(str(tab.get("title") or ""), 70)
+        url = _web._one_line(str(tab.get("url") or ""), 120)
+        lines.append(f"{'*' if tab.get('active') else ' '} {tab.get('id')}  {title}  {url}")
+    if len(tabs) > 60:
+        lines.append(f"… and {len(tabs) - 60} more")
+    return "\n".join(lines)
 
 
+@_browser_tool
 def t_browser_read(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    r = b.send("read", {"tab_id": args.get("tab_id")})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    return _truncate(f"{res.get('title', '')}\n{res.get('url', '')}\n\n{res.get('text', '')}")
+    page = _in_browser(ctx, "read", tab_id=args.get("tab_id"))
+    if "pdf" in str(page.get("kind")):
+        raise ToolError(
+            f"this tab shows a PDF, which web_fetch can read: {page.get('url')}. If the site wants "
+            "a sign-in, browser_download gets it, and read_file reads it then."
+        )
+    return _web.in_the_browser(
+        page,
+        view=str(args.get("view") or "article").strip().lower(),
+        part=_whole(args.get("part"), 1),
+        room=_page_room(ctx),
+    )
 
 
+@_browser_tool
 def t_browser_open(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    url = args.get("url")
-    if not url:
-        return "ERROR: browser_open requires 'url'"
+    url = _web.address(args["url"])
     if not ctx.confirm("open a browser tab", url):
         return "ERROR: user denied"
-    r = b.send("open", {"url": url, "active": args.get("active", True)})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    return f"OK: opened tab {res.get('id')} → {res.get('url', url)}"
+    page = _in_browser(ctx, "open", url=url, active=args.get("active", True))
+    title = _web._one_line(str(page.get("title") or "")) or "a page without a title"
+    return f'OK: opened "{title}" in tab {page.get("tab")}\n{page.get("url") or url}'
 
 
+@_browser_tool
 def t_browser_navigate(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    url = args.get("url")
-    if not url:
-        return "ERROR: browser_navigate requires 'url'"
+    url = _web.address(args["url"])
     if not ctx.confirm("navigate the browser", url):
         return "ERROR: user denied"
-    r = b.send("navigate", {"url": url, "tab_id": args.get("tab_id")})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    return f"OK: navigated to {url}"
+    page = _in_browser(ctx, "navigate", url=url, tab_id=args.get("tab_id"))
+    return f"OK. {_page_now(page)}"
 
 
+@_browser_tool
 def t_browser_click(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    selector = args.get("selector")
-    text = args.get("text")
+    selector, text = args.get("selector"), args.get("text")
     if not selector and not text:
-        return "ERROR: browser_click requires 'selector' or 'text'"
-    target = selector or f"text:{text}"
-    if not ctx.confirm("click in the browser", target):
+        raise ToolError('browser_click needs what to click: text="Next", or a CSS selector')
+    if not ctx.confirm("click in the browser", str(selector or text)):
         return "ERROR: user denied"
-    r = b.send("click", {"selector": selector, "text": text, "tab_id": args.get("tab_id")})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'click failed')}"
-    return f"OK: clicked {res.get('clicked', target)}"
+    done = _in_browser(ctx, "click", selector=selector, text=text, tab_id=args.get("tab_id"))
+    same = done.get("same") or 1
+    others = f" ({same} here are called that, this was the first)" if same > 1 else ""
+    return f"OK: clicked {done.get('clicked')}{others}. {_page_now(done)}"
 
 
+@_browser_tool
 def t_browser_fill(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    selector = args.get("selector")
-    value = args.get("value")
+    selector, value = args.get("selector"), args.get("value")
     if not selector or value is None:
-        return "ERROR: browser_fill requires 'selector' and 'value'"
+        raise ToolError("browser_fill needs 'selector', the field, and 'value', what goes in it")
     if not ctx.confirm("fill a browser field", f"{selector} = {str(value)[:60]}"):
         return "ERROR: user denied"
-    r = b.send("fill", {"selector": selector, "value": value, "tab_id": args.get("tab_id")})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'fill failed')}"
-    return f"OK: filled {selector}"
+    submit = bool(args.get("submit"))
+    done = _in_browser(
+        ctx, "fill", selector=selector, value=value, submit=submit, tab_id=args.get("tab_id")
+    )
+    filled = f"OK: filled {done.get('filled')}"
+    return f"{filled} and pressed Enter. {_page_now(done)}" if submit else filled
 
 
+@_browser_tool
 def t_browser_eval(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    code = args.get("code")
-    if not code:
-        return "ERROR: browser_eval requires 'code'"
+    code = args["code"]
     # Show the full script in the approval detail so a dangerous tail isn't
     # hidden behind a truncation; flag very long scripts explicitly.
     if len(code) > 2000:
@@ -2283,243 +2319,196 @@ def t_browser_eval(args: dict, ctx: ToolContext) -> str:
         detail = code
     if not ctx.confirm("run JavaScript in the browser", detail):
         return "ERROR: user denied"
-    r = b.send("eval", {"code": code, "tab_id": args.get("tab_id")})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'eval failed')}"
-    return _truncate(f"OK: {res.get('value', '')}")
+    done = _in_browser(ctx, "eval", code=code, tab_id=args.get("tab_id"))
+    return _truncate(f"OK: {done.get('value', '')}")
 
 
+@_browser_tool
 def t_browser_close(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
     tab_id = args.get("tab_id")
     if tab_id is None:
-        return "ERROR: browser_close requires 'tab_id' (use browser_tabs to find it)"
+        raise ToolError("browser_close needs 'tab_id'. browser_tabs lists them")
     if not ctx.confirm("close a browser tab", f"tab {tab_id}"):
         return "ERROR: user denied"
-    r = b.send("close", {"tab_id": tab_id})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    return f"OK: closed tab {tab_id}"
+    done = _in_browser(ctx, "close", tab_id=tab_id)
+    return f'OK: closed "{_web._one_line(str(done.get("title") or f"tab {tab_id}"))}"'
 
 
+@_browser_tool
 def t_browser_scroll(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    to = args.get("to")
-    y = args.get("y")
-    selector = args.get("selector")
-    target = selector or (f"y={y}" if y is not None else (to or "bottom"))
-    if not ctx.confirm("scroll the page", target):
+    to, y, selector = args.get("to"), args.get("y"), args.get("selector")
+    if not ctx.confirm("scroll the page", str(selector or y or to or "bottom")):
         return "ERROR: user denied"
-    r = b.send(
-        "scroll",
-        {
-            "to": to,
-            "y": y,
-            "selector": selector,
-            "tab_id": args.get("tab_id"),
-        },
-    )
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'scroll failed')}"
-    return f"OK: scrolled {res.get('scrolled', target)}"
+    done = _in_browser(ctx, "scroll", to=to, y=y, selector=selector, tab_id=args.get("tab_id"))
+    return f"OK: scrolled {done.get('scrolled')}"
 
 
+@_browser_tool
 def t_browser_screenshot(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    r = b.send("screenshot", {"tab_id": args.get("tab_id")}, timeout=15)
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    img_b64 = res.get("data")
-    if not img_b64:
-        return "ERROR: screenshot returned no image data"
-    w = res.get("width") or 0
-    h = res.get("height") or 0
+    sees = getattr(ctx.engine, "sees_pictures", None)
+    if sees is not None and sees() is False:
+        # It was told that a picture is attached, and described one it had never seen.
+        raise ToolError(
+            "you can't see pictures, so a screenshot is no use to you. browser_read gives the "
+            "text of the page, and browser_links what there is to click and to fill in."
+        )
+    shot = _in_browser(ctx, "screenshot", tab_id=args.get("tab_id"))
+    picture = shot.get("data")
+    if not picture:
+        raise ToolError("the browser took no picture")
     # Hand the raw base64 to the engine so it can attach the image to the
     # tool result message — vision-capable Ollama models will see it.
-    try:
-        ctx.pending_images.append(img_b64)
-    except Exception:
-        logger.warning("browser_screenshot: could not queue image for vision", exc_info=True)
-    # Also save a copy to disk so the user can open it directly.
+    ctx.pending_images.append(picture)
     saved = ""
     try:
-        import base64 as _b64
-        import time as _t
-        from pathlib import Path
-
-        sdir = Path.home() / ".config" / "cagentic" / "screenshots"
-        sdir.mkdir(parents=True, exist_ok=True)
-        path = sdir / f"shot-{int(_t.time())}.png"
-        path.write_bytes(_b64.b64decode(img_b64))
-        saved = f"  ·  saved to {path}"
-    except Exception:
+        folder = config_dir() / "screenshots"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"shot-{time.strftime('%Y%m%d-%H%M%S')}.png"
+        path.write_bytes(base64.b64decode(picture))
+        saved = f" It is saved as {path}."
+    except (OSError, ValueError):
         logger.warning("browser_screenshot: failed saving screenshot to disk", exc_info=True)
     return (
-        f"OK: captured the viewport ({w}×{h}). The image is attached for "
-        f"vision models — use browser_click_at with x,y in this coordinate "
-        f"space (origin top-left).{saved}"
+        f"OK: this is what the tab shows, {shot.get('width')} × {shot.get('height')} pixels "
+        f"(image attached). browser_click_at takes places on it, from the top left.{saved}"
     )
 
 
+@_browser_tool
 def t_browser_links(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    r = b.send("links", {"tab_id": args.get("tab_id")}, timeout=15)
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    links = res.get("links") or []
-    if not links:
-        return "(no links found on this page)"
-    contains = (args.get("contains") or "").lower().strip()
-    if contains:
-        links = [
-            ln
-            for ln in links
-            if contains in (ln.get("text", "").lower())
-            or contains in (ln.get("aria", "").lower())
-            or contains in (ln.get("href", "").lower())
-        ]
-    out = []
-    for ln in links[:120]:
-        label = (ln.get("text") or ln.get("aria") or "").strip()
-        label = label.replace("\n", " ")
-        out.append(f"  {label[:80]}  →  {ln.get('href', '')}")
-    head = f"{len(links)} link(s){' matching ' + contains if contains else ''}:"
-    return _truncate(head + "\n" + "\n".join(out))
+    contains = str(args.get("contains") or "").strip()
+    found = _in_browser(ctx, "links", contains=contains, tab_id=args.get("tab_id"))
+    things = found.get("links") or []
+    if not things:
+        about = f' that say "{contains}"' if contains else ""
+        return f"(there are no links, buttons or fields{about} on this page)"
+    links, buttons, fields = (
+        [thing for thing in things if thing.get("kind") == kind]
+        for kind in ("link", "button", "field")
+    )
+    lines = []
+    if fields:
+        lines.append("Fields: " + " · ".join(f'"{f["text"]}"' for f in fields[:60]))
+    if buttons:
+        lines.append("Buttons: " + " · ".join(b["text"] for b in buttons[:100]))
+    if links:
+        lines.append("Links:")
+        lines += [f"  {link['text'] or '(picture)'}  →  {link['href']}" for link in links[:120]]
+    left = (found.get("more") or 0) + max(0, len(links) - 120) + max(0, len(buttons) - 100)
+    if left:
+        lines.append(f"[{left} more are not listed. 'contains' narrows it down.]")
+    return _truncate("\n".join(lines))
 
 
+# What a server calls a file it gave no name with an ending.
+_ENDINGS = {
+    "pdf": ".pdf",
+    "wordprocessingml": ".docx",
+    "msword": ".doc",
+    "spreadsheetml": ".xlsx",
+    "ms-excel": ".xls",
+    "presentationml": ".pptx",
+    "ms-powerpoint": ".ppt",
+    "csv": ".csv",
+    "json": ".json",
+    "html": ".html",
+    "xml": ".xml",
+    "zip": ".zip",
+    "png": ".png",
+    "jpeg": ".jpg",
+    "gif": ".gif",
+    "webp": ".webp",
+    "text/plain": ".txt",
+}
+
+
+def _file_name(found: dict) -> str:
+    """What to call a downloaded file: as the site calls it, or else its address does."""
+    said = str(found.get("disposition") or "")
+    if match := re.search(r"filename\*\s*=\s*[\w-]*'[^']*'([^;]+)", said, re.IGNORECASE):
+        name = unquote(match.group(1).strip())
+    elif match := re.search(r'filename\s*=\s*(?:"([^"]+)"|([^;]+))', said, re.IGNORECASE):
+        name = match.group(1) or match.group(2)
+    else:
+        name = unquote(urlsplit(str(found.get("url") or "")).path).rstrip("/")
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r'[<>:"|?*\x00-\x1f]+', "_", name).strip(" .")[-120:]
+    if not re.search(r"\.\w{1,8}$", name):
+        kind = str(found.get("contentType") or "").lower()
+        name = (name or "download") + next((e for k, e in _ENDINGS.items() if k in kind), "")
+    # Windows keeps these names for devices, whatever comes after the dot.
+    if re.match(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\.|$)", name):
+        name = "_" + name
+    return name
+
+
+@_browser_tool
 def t_browser_download(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    url = args.get("url")
-    if not url:
-        return "ERROR: browser_download requires 'url'"
+    url = _web.address(args["url"])
     if not ctx.confirm("download via browser", url[:80]):
         return "ERROR: user denied"
-    r = b.send("download", {"url": url}, timeout=120)
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'download failed')}"
-    data_b64 = res.get("data") or ""
-    if not data_b64:
-        return "ERROR: download returned no bytes"
-
-    # Hard ceiling on the decoded blob. Base64 inflates by ~4/3, so a too-large
-    # payload would otherwise be held fully in memory. Reject early using the
-    # encoded length, then re-check the decoded length defensively.
-    MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
-    approx_decoded = (len(data_b64) * 3) // 4
-    if approx_decoded > MAX_DOWNLOAD_BYTES:
-        return (
-            f"ERROR: download too large (~{approx_decoded:,} bytes, cap "
-            f"{MAX_DOWNLOAD_BYTES:,}). Fetch a smaller resource."
+    # Signed in as the person is, which is the point of going through their browser. Left out, a
+    # file behind a sign-in came as the sign-in page, saved under the name of the file.
+    found = _in_browser(ctx, "download", timeout=120, url=url, credentials=True)
+    raw = base64.b64decode(found.get("data") or "")
+    if not raw:
+        raise ToolError("the file is empty")
+    name = _file_name(found)
+    kind = str(found.get("contentType") or "").lower()
+    if "html" in kind and _wanted_a_file(url, found):
+        title = _web._one_line(web_text.parse(web_text.decode(raw, kind)).title)
+        raise ToolError(
+            f'the site answered with a web page, "{title or found.get("url")}", and not with a '
+            "file. The user may have to sign in there first: browser_open shows them the page."
         )
-
-    import base64 as _b64
-
-    try:
-        raw = _b64.b64decode(data_b64)
-    except Exception as e:
-        logger.warning("browser_download: base64 decode failed", exc_info=True)
-        return f"ERROR: bad base64 from extension: {e}"
-    if len(raw) > MAX_DOWNLOAD_BYTES:
-        return (
-            f"ERROR: download too large ({len(raw):,} bytes, cap "
-            f"{MAX_DOWNLOAD_BYTES:,}). Fetch a smaller resource."
-        )
-
-    # Decide on the destination path.
-    out_path = args.get("path")
-    if out_path:
+    if args.get("path"):
         try:
-            p = _resolve_contained(out_path, ctx.root)
+            path = _resolve_contained(str(args["path"]), ctx.root)
         except PathEscapeError as exc:
-            return f"ERROR: {exc}"
-        p.parent.mkdir(parents=True, exist_ok=True)
+            raise ToolError(str(exc)) from None
+        if path.is_dir() or not path.suffix:  # "downloads", rather than a file without an ending
+            path = path / name
     else:
-        import re as _re
-        import time as _t
-
-        ddir = Path.home() / ".config" / "cagentic" / "downloads"
-        ddir.mkdir(parents=True, exist_ok=True)
-        ext = ""
-        ct = (res.get("contentType") or "").lower()
-        if "pdf" in ct:
-            ext = ".pdf"
-        elif "html" in ct:
-            ext = ".html"
-        elif "json" in ct:
-            ext = ".json"
-        elif "text/plain" in ct:
-            ext = ".txt"
-        elif "csv" in ct:
-            ext = ".csv"
-        elif "presentation" in ct or "powerpoint" in ct:
-            ext = ".pptx"
-        elif "wordprocessing" in ct or "msword" in ct:
-            ext = ".docx"
-        elif "png" in ct:
-            ext = ".png"
-        elif "jpeg" in ct or "jpg" in ct:
-            ext = ".jpg"
-        elif "zip" in ct:
-            ext = ".zip"
-        # Try to lift a name out of the URL.
-        slug = _re.search(r"[?&]title=([^&]+)", url)
-        name = slug.group(1) if slug else f"download-{int(_t.time())}"
-        name = _re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:80]
-        p = ddir / (name + ext)
-
-    p.write_bytes(raw)
-    sz = len(raw)
-    return f"OK: saved {sz:,} bytes to {p}  (content-type: {res.get('contentType', 'unknown')})"
+        # In the workspace, where read_file can open it. It used to go into the settings folder,
+        # and the next step, reading it, was refused every time.
+        path = ctx.root / "downloads" / name
+        number = 2
+        while path.exists():
+            path = path.with_name(f"{Path(name).stem} ({number}){Path(name).suffix}")
+            number += 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    try:
+        shown = path.resolve().relative_to(ctx.root.resolve()).as_posix()
+    except ValueError:
+        shown = str(path)
+    return f"OK: saved as {shown} ({fmt_bytes(len(raw))}). read_file can read it."
 
 
+def _wanted_a_file(url: str, found: dict) -> bool:
+    """Whether a web page is not what this address promised."""
+    asked = urlsplit(url)
+    ending = PurePosixPath(asked.path).suffix.lower()
+    if ending and ending not in (".html", ".htm", ".php", ".asp", ".aspx", ".jsp"):
+        return True
+    return bool(
+        re.search(r"export|download", f"{asked.path}?{asked.query}", re.IGNORECASE)
+        or re.search(r"log-?in|sign-?in|accounts?\.|auth", str(found.get("url")), re.IGNORECASE)
+    )
+
+
+@_browser_tool
 def t_browser_click_at(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    x = args.get("x")
-    y = args.get("y")
-    if x is None or y is None:
-        return (
-            "ERROR: browser_click_at needs 'x' and 'y' — call "
-            "browser_screenshot first to see where things are"
-        )
+    try:
+        x, y = round(float(args["x"])), round(float(args["y"]))
+    except (KeyError, TypeError, ValueError):
+        raise ToolError(
+            "browser_click_at needs 'x' and 'y'. browser_screenshot shows where things are"
+        ) from None
     if not ctx.confirm("click at coordinates", f"({x}, {y})"):
         return "ERROR: user denied"
-    r = b.send(
-        "click_at",
-        {
-            "x": int(x),
-            "y": int(y),
-            "tab_id": args.get("tab_id"),
-        },
-    )
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'click failed')}"
-    return f"OK: clicked {res.get('clicked', '')} at ({x}, {y})"
+    done = _in_browser(ctx, "click_at", x=x, y=y, tab_id=args.get("tab_id"))
+    return f"OK: clicked {done.get('clicked')} at ({x}, {y}). {_page_now(done)}"
 
 
 # ============================================================================
@@ -2527,403 +2516,35 @@ def t_browser_click_at(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _ip_is_blocked(ip: str) -> bool:
-    """True if `ip` is loopback/link-local/private/reserved/multicast.
-
-    Reusable SSRF guard: refuses 127/8, 10/8, 172.16/12, 192.168/16,
-    169.254/16, ::1, fc00::/7, etc. so a URL (or a redirect hop) can't be
-    used to reach internal services.
-    """
-    import ipaddress
-
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        # Not a literal IP — treat as unsafe; we only ever pass resolved IPs.
-        return True
-    # ipaddress flags cover loopback, link-local, private, reserved,
-    # multicast and the unspecified address (0.0.0.0 / ::).
-    return (
-        addr.is_loopback
-        or addr.is_link_local
-        or addr.is_private
-        or addr.is_reserved
-        or addr.is_multicast
-        or addr.is_unspecified
+def t_web_fetch(args: dict, ctx: ToolContext) -> str:
+    return _web.fetch(
+        args["url"],
+        view=str(args.get("view") or "article").strip().lower(),
+        part=_whole(args.get("part"), 1),
+        room=_page_room(ctx),
+        verify=not ctx.insecure_ssl,
+        browser=_browser_ready(ctx),
     )
 
 
-def _host_is_blocked(host: str) -> tuple[bool, str]:
-    """Resolve `host` and report whether any resolved IP is in a blocked range.
-
-    Returns (blocked, detail). Blocks when resolution fails or any address
-    falls in a private/loopback/link-local/reserved range. We block if *any*
-    resolved address is unsafe (DNS rebinding / multi-record defence).
-    """
-    import socket
-
-    if not host:
-        return True, "missing host"
+def _whole(value: Any, default: int) -> int:
     try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError as exc:
-        logger.warning("web_fetch: DNS resolution failed for %r", host, exc_info=True)
-        return True, f"could not resolve host {host!r}: {exc}"
-    for info in infos:
-        ip = str(info[4][0])
-        if _ip_is_blocked(ip):
-            return True, f"host {host!r} resolves to blocked address {ip}"
-    return False, ""
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
-def describe_request_error(exc: Exception, url: str) -> str:
-    """One actionable line for a failed HTTP request.
-
-    The raw `requests` exception string is a nested wall of urllib3 detail —
-    useless to the user and, worse, useless to the *model*, which then retries
-    the same doomed call. Name the actual cause and the actual fix.
-    """
-    import requests
-
-    text = str(exc)
-    host = ""
-    try:
-        from urllib.parse import urlparse
-
-        host = urlparse(url).hostname or ""
-    except ValueError:
-        host = ""
-
-    if isinstance(exc, requests.exceptions.SSLError):
-        # Overwhelmingly a corporate/school TLS-inspecting proxy, not a real
-        # attack — and there is a supported switch for it, so say so.
-        return (
-            f"ERROR: TLS certificate verification failed for {host or url}. "
-            "This usually means a network appliance (corporate/school proxy, or "
-            "some antivirus) is intercepting HTTPS with its own certificate. "
-            "Do NOT retry this URL as-is — either install that proxy's root "
-            "certificate, or the user can run `/set insecure_ssl true` to skip "
-            "verification for this session (which weakens transport security)."
-        )
-    if isinstance(exc, requests.exceptions.ConnectTimeout):
-        return f"ERROR: timed out connecting to {host or url}. The host may be down or blocked."
-    if isinstance(exc, requests.exceptions.ReadTimeout):
-        return f"ERROR: {host or url} accepted the connection but sent no response in time."
-    if isinstance(exc, requests.exceptions.TooManyRedirects):
-        return f"ERROR: too many redirects from {host or url}."
-    if isinstance(exc, requests.exceptions.ProxyError):
-        return f"ERROR: the configured HTTP proxy refused the request to {host or url}."
-    if isinstance(exc, requests.exceptions.ConnectionError):
-        lowered = text.lower()
-        if "name or service not known" in lowered or "nodename nor servname" in lowered:
-            return f"ERROR: could not resolve {host or url} — check the address or your DNS."
-        if "connection refused" in lowered:
-            return f"ERROR: {host or url} refused the connection."
-        return f"ERROR: could not reach {host or url} — no network route, or the host is offline."
-    # Anything else: one line of the underlying message, never the traceback.
-    first = text.splitlines()[0] if text else exc.__class__.__name__
-    return f"ERROR: fetch failed for {host or url}: {_truncate_line(first)}"
-
-
-def _truncate_line(text: str, limit: int = 200) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def t_web_fetch(args: dict, ctx: ToolContext) -> str:
-    from urllib.parse import urljoin, urlparse
-
-    import requests
-
-    url = args["url"]
-    if not url.startswith(("http://", "https://")):
-        return "ERROR: url must be http:// or https://"
-    timeout = int(args.get("timeout", 20))
-    max_bytes = int(args.get("max_bytes", 200_000))
-    headers = {"User-Agent": "cagentic/0.1"}
-    max_redirects = 5
-
-    # Disable automatic redirect following so we can re-validate every hop
-    # against the SSRF guard (a public URL can 30x to a private one).
-    current = url
-    r = None
-    for _ in range(max_redirects + 1):
-        parsed = urlparse(current)
-        if parsed.scheme not in ("http", "https"):
-            return f"ERROR: refusing non-http(s) redirect target: {current}"
-        blocked, detail = _host_is_blocked(parsed.hostname or "")
-        if blocked:
-            return f"ERROR: refusing to fetch internal/blocked address ({detail})"
-        try:
-            r = requests.get(
-                current,
-                timeout=timeout,
-                headers=headers,
-                verify=not ctx.insecure_ssl,
-                stream=True,
-                allow_redirects=False,
-            )
-        except requests.RequestException as e:
-            # The traceback goes to the log file (see cagentic/logs.py); the
-            # model and the user get one sentence they can act on.
-            logger.warning("web_fetch: request to %r failed", current, exc_info=True)
-            return describe_request_error(e, current)
-        if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
-            location = r.headers.get("Location")
-            try:
-                r.close()
-            except Exception:
-                logger.warning("web_fetch: failed closing redirect response", exc_info=True)
-            if not location:
-                return f"ERROR: redirect with no Location header from {current}"
-            current = urljoin(current, location)
-            continue
-        break
-    else:
-        return f"ERROR: too many redirects (>{max_redirects})"
-
-    if r is None:
-        return "ERROR: fetch failed: no response"
-
-    chunks: list[bytes] = []
-    seen = 0
-    try:
-        for chunk in r.iter_content(8192):
-            if not chunk:
-                continue
-            # Hard total ceiling: never keep more than max_bytes overall.
-            remaining = max_bytes - seen
-            if remaining <= 0:
-                break
-            if len(chunk) > remaining:
-                chunk = chunk[:remaining]
-            chunks.append(chunk)
-            seen += len(chunk)
-            if seen >= max_bytes:
-                break
-    finally:
-        # Close in finally so a connection drop mid-stream (iter_content
-        # raising) still releases the socket instead of leaking it.
-        try:
-            r.close()
-        except Exception:
-            logger.warning("web_fetch: failed closing response", exc_info=True)
-    raw = b"".join(chunks)
-    try:
-        body = raw.decode(r.encoding or "utf-8", errors="replace")
-    except Exception:
-        logger.warning("web_fetch: decode with declared encoding failed", exc_info=True)
-        body = raw.decode("utf-8", errors="replace")
-    # Optional: strip HTML tags for readability.
-    if args.get("text_only") and ("<html" in body.lower() or "<body" in body.lower()):
-        body = _strip_html(body)
-    return _truncate(f"HTTP {r.status_code}  {current}\n{body}")
-
-
-_HTML_TAG_RX = re.compile(r"<[^>]+>")
-_HTML_SCRIPT_RX = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.DOTALL | re.IGNORECASE)
-_HTML_WS_RX = re.compile(r"\n[ \t]*\n[ \t]*\n+")
-
-# Cap the input handed to backtracking regexes. Adversarial/huge HTML can make
-# the DOTALL script/style pattern backtrack pathologically; only scan a bounded
-# prefix so a hostile page can't hang the process.
-_HTML_SCAN_CAP = 512 * 1024  # 512 KB
-
-
-def _strip_html(html: str) -> str:
-    if len(html) > _HTML_SCAN_CAP:
-        html = html[:_HTML_SCAN_CAP]
-    text = _HTML_SCRIPT_RX.sub("", html)
-    text = _HTML_TAG_RX.sub("", text)
-    text = re.sub(r"&nbsp;", " ", text)
-    text = re.sub(r"&amp;", "&", text)
-    text = re.sub(r"&lt;", "<", text)
-    text = re.sub(r"&gt;", ">", text)
-    text = re.sub(r"&quot;", '"', text)
-    text = _HTML_WS_RX.sub("\n\n", text)
-    return text.strip()
-
-
-# DuckDuckGo answers a *GET* on duckduckgo.com/html/ with HTTP 202 and an
-# anti-bot "anomaly" interstitial carrying zero results, so every search failed
-# with a bare `ERROR: HTTP 202`. The form on that page POSTs to
-# html.duckduckgo.com, and that endpoint answers 200 with real results.
-_DDG_ENDPOINT = "https://html.duckduckgo.com/html/"
-_BING_RSS_ENDPOINT = "https://www.bing.com/search"
-
-_DDG_RESULT_RX = re.compile(
-    r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL
-)
-# DDG has shipped the snippet as both an <a> and a <div> over the years, and it
-# is only a bonus on top of title+url — so close on whichever tag arrives rather
-# than losing every snippet the next time they switch.
-_DDG_SNIPPET_RX = re.compile(
-    r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>', re.DOTALL
-)
-# The interstitial names itself, which is what lets us say "blocked" instead of
-# reporting an empty-but-successful search.
-_DDG_CHALLENGE_RX = re.compile(r"anomaly|challenge-form|captcha", re.IGNORECASE)
-
-# Search pages increasingly challenge non-browser clients. Keep the primary
-# DDG parser because its results are good, but fail over to Bing's XML/RSS
-# representation when DDG serves an interstitial or is unavailable. XML is a
-# much more stable fallback contract than scraping a second engine's HTML.
-_SEARCH_CHALLENGE_RX = re.compile(
-    r"captcha|challenge-form|verify (?:that )?you are human|unusual traffic|"
-    r"automated queries|bot check|bots use",
-    re.IGNORECASE,
-)
-
-
-def _ddg_clean(fragment: str) -> str:
-    """Tags out, entities decoded, whitespace collapsed. Raw `&#x27;` in titles
-    reached the model, which then quoted them back verbatim; and the markup's
-    own newlines would break the one-line-per-field result layout."""
-    import html as html_mod
-
-    return " ".join(html_mod.unescape(_HTML_TAG_RX.sub("", fragment)).split())
-
-
-def _ddg_unwrap(href: str) -> str:
-    """DDG sometimes wraps hits as `//duckduckgo.com/l/?uddg=<encoded>`. The
-    model is handed these to fetch, so give it the destination, not the
-    redirector."""
-    if "duckduckgo.com/l/" not in href:
-        return href
-    from urllib.parse import parse_qs, urlsplit
-
-    try:
-        target = parse_qs(urlsplit(href).query).get("uddg", [""])[0]
-    except ValueError:
-        return href
-    return target or href
-
-
-def _format_search_results(results: list[tuple[str, str, str]], limit: int) -> str:
-    out: list[str] = []
-    for title, url, snippet in results[:limit]:
-        line = f"- {title}\n  {url}"
-        if snippet:
-            line += "\n  " + (snippet if len(snippet) <= 240 else snippet[:239] + "…")
-        out.append(line)
-    return _truncate("\n".join(out)) if out else "(no results)"
-
-
-def _search_ddg(query: str, limit: int, ctx: ToolContext) -> tuple[str | None, str | None]:
-    """Return ``(results, failure)`` for the DuckDuckGo HTML frontend."""
-    import requests
-
-    try:
-        r = requests.post(
-            _DDG_ENDPOINT,
-            data={"q": query},
-            headers={
-                "User-Agent": "Mozilla/5.0 cagentic/0.1",
-                # This endpoint is the search form's own target; a matching
-                # Referer makes it markedly less likely to serve the interstitial.
-                "Referer": "https://duckduckgo.com/",
-            },
-            timeout=15,
-            verify=not ctx.insecure_ssl,
-        )
-    except requests.RequestException as e:
-        logger.warning("web_search: DuckDuckGo request failed", exc_info=True)
-        return None, describe_request_error(e, _DDG_ENDPOINT).removeprefix("ERROR: ")
-
-    # Bound the HTML we run the (DOTALL, backtracking) result regexes over so a
-    # huge/adversarial response can't trigger pathological backtracking.
-    body = r.text
-    if len(body) > _HTML_SCAN_CAP:
-        body = body[:_HTML_SCAN_CAP]
-
-    hits = list(_DDG_RESULT_RX.finditer(body))
-    if not hits:
-        if _DDG_CHALLENGE_RX.search(body) or _SEARCH_CHALLENGE_RX.search(body):
-            return None, f"DuckDuckGo returned a bot check (HTTP {r.status_code})"
-        if r.status_code != 200:
-            return None, f"DuckDuckGo returned HTTP {r.status_code}"
-        return "(no results)", None
-
-    snippets = list(_DDG_SNIPPET_RX.finditer(body))
-    results: list[tuple[str, str, str]] = []
-    for i, m in enumerate(hits[:limit]):
-        # Pair by position: a snippet belongs to the last title above it, so
-        # only accept one that falls before the next result begins.
-        stop = hits[i + 1].start() if i + 1 < len(hits) else len(body)
-        nxt = next((s for s in snippets if m.end() < s.start() < stop), None)
-        snippet = _ddg_clean(nxt.group(1)) if nxt is not None else ""
-        results.append((_ddg_clean(m.group(2)), _ddg_unwrap(m.group(1)), snippet))
-    return _format_search_results(results, limit), None
-
-
-def _search_bing_rss(query: str, limit: int, ctx: ToolContext) -> tuple[str | None, str | None]:
-    """Structured fallback that avoids scraping another challenge-prone page."""
-    import xml.etree.ElementTree as ET
-
-    import requests
-
-    try:
-        r = requests.get(
-            _BING_RSS_ENDPOINT,
-            params={"q": query, "format": "rss"},
-            headers={
-                "User-Agent": "Mozilla/5.0 cagentic/0.1",
-                "Accept": "application/rss+xml, application/xml, text/xml",
-            },
-            timeout=15,
-            verify=not ctx.insecure_ssl,
-        )
-    except requests.RequestException as e:
-        logger.warning("web_search: Bing RSS request failed", exc_info=True)
-        return None, describe_request_error(e, _BING_RSS_ENDPOINT).removeprefix("ERROR: ")
-
-    body = r.content[:_HTML_SCAN_CAP]
-    preview = body[:16_384].decode(r.encoding or "utf-8", errors="replace")
-    if _SEARCH_CHALLENGE_RX.search(preview):
-        return None, f"Bing returned a bot check (HTTP {r.status_code})"
-    if r.status_code != 200:
-        return None, f"Bing returned HTTP {r.status_code}"
-    try:
-        root = ET.fromstring(body)
-    except (ET.ParseError, ValueError):
-        logger.warning("web_search: Bing returned malformed RSS")
-        return None, "Bing returned an unreadable RSS response"
-
-    results: list[tuple[str, str, str]] = []
-    for item in root.findall(".//item"):
-        title = _ddg_clean(item.findtext("title") or "")
-        url = (item.findtext("link") or "").strip()
-        snippet = _ddg_clean(item.findtext("description") or "")
-        if title and url.startswith(("http://", "https://")):
-            results.append((title, url, snippet))
-        if len(results) >= limit:
-            break
-    if not results:
-        return "(no results)", None
-    return _format_search_results(results, limit), None
+def _page_room(ctx: ToolContext) -> int:
+    """How many characters of a page go into one answer: a quarter of what the model can read at
+    once, so that the question and the next step still fit. More was cut out of the middle later."""
+    window_of = getattr(ctx.engine, "context_window", None)
+    window = int(window_of(ask=False)) if window_of else MAX_OUTPUT_CHARS
+    return max(3000, min(window, MAX_OUTPUT_CHARS - 1000))
 
 
 def t_web_search(args: dict, ctx: ToolContext) -> str:
-    """Search the web with automatic fallback when a provider blocks bots."""
-    query = str(args["query"]).strip()
-    if not query:
-        return "ERROR: query must not be empty"
-    limit = max(1, min(int(args.get("limit", 10)), 20))
-
-    result, ddg_failure = _search_ddg(query, limit, ctx)
-    if result is not None:
-        return result
-
-    result, bing_failure = _search_bing_rss(query, limit, ctx)
-    if result is not None:
-        return result
-
-    details = "; ".join(part for part in (ddg_failure, bing_failure) if part)
-    return (
-        "ERROR: all search providers failed"
-        + (f": {details}" if details else "")
-        + ". Do not immediately retry the same search; fetch a known URL or try a narrower query."
-    )
+    limit = _whole(args.get("limit"), 10)
+    return _web.search(str(args["query"]), limit, verify=not ctx.insecure_ssl)
 
 
 # ============================================================================
@@ -3862,7 +3483,14 @@ _WIDGET_SHAPES = (
     "progress: {items:[{label,pct}]} · "
     "metric: {value,unit,trend:up|down|flat,sub} · "
     "alert: {level:info|warn|error,title,text} · "
-    "image: {url,caption}"
+    "image: {url,caption} · "
+    "web: {results:[{title,url,snippet}]} · "
+    "weather: {location,current:{temp,condition,humidity,wind},"
+    "forecast:[{day,high,low,condition}]} · "
+    "stocks/crypto: {symbol,name,price,change,change_pct,chart:{values:[num]}} · "
+    "sports: {league,games:[{home,away,home_score,away_score,status}]} · "
+    "calendar: {date,events:[{title,start:HH:MM,end:HH:MM,location}]} · "
+    "map: {label,lat,lon}"
 )
 
 
@@ -4843,27 +4471,45 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_status",
-            "description": "Check whether the Cagentic Chrome extension is connected. Call this before other browser_* tools.",
-            "parameters": {"type": "object", "properties": {}},
+            "description": "Say whether Chrome is connected. The other browser tools say so themselves when it isn't.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
         },
     },
     {
         "type": "function",
         "function": {
             "name": "browser_tabs",
-            "description": "List the open browser tabs (id, title, url, which is active).",
-            "parameters": {"type": "object", "properties": {}},
+            "description": "List the open tabs of the user's browser, with their tab_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
         },
     },
     {
         "type": "function",
         "function": {
             "name": "browser_read",
-            "description": "Read the title, URL and visible text of a browser tab (the active tab if tab_id is omitted).",
+            "description": "Read the page that is open in the user's browser: its text, without the menus. A long page comes in parts, and the answer says how to get the next one.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
+                    "part": {
+                        "type": "integer",
+                        "description": "Which part of a long page, from 1.",
+                    },
+                    "view": {
+                        "type": "string",
+                        "enum": ["article", "everything"],
+                        "description": "everything: with menus and link addresses.",
+                    },
                 },
             },
         },
@@ -4872,12 +4518,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_open",
-            "description": "Open a URL in a new browser tab. Asks for approval.",
+            "description": "Open a web page in a new tab of the user's browser, where they are signed in. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "active": {"type": "boolean"},
+                    "active": {
+                        "type": "boolean",
+                        "description": "false opens it in the background.",
+                    },
                 },
                 "required": ["url"],
             },
@@ -4887,12 +4536,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_navigate",
-            "description": "Navigate a tab to a URL (active tab if tab_id omitted). Asks for approval.",
+            "description": "Go to another page in the same tab. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
                 "required": ["url"],
             },
@@ -4902,13 +4554,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_click",
-            "description": "Click an element in a tab — by CSS 'selector' or by visible 'text'. Asks for approval.",
+            "description": "Click a link or a button on the page, by the text on it or by a CSS selector, and say which page that led to. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "selector": {"type": "string"},
-                    "text": {"type": "string"},
-                    "tab_id": {"type": "integer"},
+                    "text": {
+                        "type": "string",
+                        "description": "The words on it, as browser_links lists them.",
+                    },
+                    "selector": {"type": "string", "description": "A CSS selector instead."},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
             },
         },
@@ -4917,13 +4575,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_fill",
-            "description": "Set the value of a form field matched by CSS selector. Asks for approval.",
+            "description": "Type into a field of the page, choose from a list or tick a box. Never for passwords: the user types those. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "selector": {"type": "string"},
+                    "selector": {
+                        "type": "string",
+                        "description": "The field: its label or placeholder, or a CSS selector.",
+                    },
                     "value": {"type": "string"},
-                    "tab_id": {"type": "integer"},
+                    "submit": {
+                        "type": "boolean",
+                        "description": "Press Enter afterwards, as in a search box.",
+                    },
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
                 "required": ["selector", "value"],
             },
@@ -4933,12 +4601,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_eval",
-            "description": "Run a JavaScript expression in a browser tab and return its result. Prefer the dedicated browser_scroll, browser_click, and browser_fill for those actions — pages with strict Content Security Policy reject eval. Asks for approval.",
+            "description": "Run JavaScript in the page and return its result. Only for what the other browser tools can't do: some sites forbid it. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "code": {"type": "string"},
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
                 "required": ["code"],
             },
@@ -4948,14 +4619,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_scroll",
-            "description": "Scroll a browser tab. Set 'to' to 'top' or 'bottom', OR pass a 'selector' to scroll an element into view, OR pass a numeric 'y' pixel offset. CSP-safe — works on every page.",
+            "description": "Scroll the page by a screen, to its top or bottom, or to an element. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "to": {"type": "string", "enum": ["top", "bottom"]},
-                    "selector": {"type": "string"},
-                    "y": {"type": "integer"},
-                    "tab_id": {"type": "integer"},
+                    "to": {"type": "string", "enum": ["down", "up", "top", "bottom"]},
+                    "selector": {
+                        "type": "string",
+                        "description": "An element to scroll to instead.",
+                    },
+                    "y": {"type": "integer", "description": "Or a place, in pixels from the top."},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
             },
         },
@@ -4964,11 +4641,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_screenshot",
-            "description": "Capture the visible viewport of the current browser tab as a PNG. Vision-capable models receive the image inline (attached to the tool result); a copy is also saved to ~/.config/cagentic/screenshots/. Use this with browser_click_at when CSS selectors aren't enough.",
+            "description": "Take a picture of what the tab shows, and look at it. For pages whose text doesn't say enough, and to find places for browser_click_at. Only for models that can see pictures.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
             },
         },
@@ -4977,13 +4657,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_click_at",
-            "description": "Click at exact viewport coordinates (x, y) — the fallback when browser_click can't find the element by CSS. Coordinates are in the same space as the most recent browser_screenshot (origin top-left, pixels). Bypasses CSP and works with framework-rendered apps. Asks for approval.",
+            "description": "Click a place on the last screenshot, in pixels from its top left. For what browser_click can't find. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
                 "required": ["x", "y"],
             },
@@ -4993,15 +4676,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_links",
-            "description": "List every clickable thing on the page — text, href, aria-label — without using eval. Use this on dynamically-rendered pages (Google Drive, Classroom, React apps) where browser_read returns very little. Pass 'contains' to filter to matching links.",
+            "description": "List what there is on the page to click and to fill in: its links, buttons and fields.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "contains": {
-                        "type": "string",
-                        "description": "Case-insensitive substring filter.",
+                    "contains": {"type": "string", "description": "Only those that say this."},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
                     },
-                    "tab_id": {"type": "integer"},
                 },
             },
         },
@@ -5010,14 +4693,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_download",
-            "description": "Download a URL through the browser session and save the bytes to disk. Authenticated as the user (their cookies are sent), so it works with Google Drive / Docs export URLs and any other login-walled file. Saves to ~/.config/cagentic/downloads/ unless 'path' is given; returns the local file path so you can read_file it. Asks for approval. Google export URL patterns:  https://docs.google.com/document/d/<ID>/export?format=txt  ·  https://docs.google.com/presentation/d/<ID>/export/txt  ·  https://docs.google.com/presentation/d/<ID>/export/pdf  ·  https://drive.google.com/uc?export=download&id=<ID>",
+            "description": "Download a file as the user, so also one behind their sign-in, and say where it is saved for read_file. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
                     "path": {
                         "type": "string",
-                        "description": "Optional destination path; defaults to ~/.config/cagentic/downloads/.",
+                        "description": "Where to save it. Otherwise in downloads/ in the working folder.",
                     },
                 },
                 "required": ["url"],
@@ -5028,11 +4711,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_close",
-            "description": "Close a browser tab by id. Asks for approval.",
+            "description": "Close a tab. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {"type": "integer", "description": "From browser_tabs."},
                 },
                 "required": ["tab_id"],
             },
@@ -5043,14 +4726,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_fetch",
-            "description": "Fetch a URL and return the body. Pass text_only=true to strip HTML for readability.",
+            "description": "Read a web page, PDF or other file on the web by its address. Gives the text of the article, a long one in parts.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "timeout": {"type": "integer"},
-                    "max_bytes": {"type": "integer"},
-                    "text_only": {"type": "boolean"},
+                    "part": {
+                        "type": "integer",
+                        "description": "Which part of a long page to read, from 1.",
+                    },
+                    "view": {
+                        "type": "string",
+                        "enum": ["article", "everything", "source"],
+                        "description": "everything: also menus, comments and the addresses of all links. source: the HTML.",
+                    },
                 },
                 "required": ["url"],
             },
@@ -5060,7 +4749,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Search the web with automatic provider fallback. Returns titles, URLs, and snippets.",
+            "description": "Search the web. Returns titles, addresses and short extracts; open the best ones with web_fetch.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5076,7 +4765,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_bash",
-            "description": "Run a shell command in the workspace. Requires user approval. Runs in a sandbox: it can read the system but can only write inside the workspace, and has NO network access unless you pass network=true. Commands share one persistent shell, so `cd` and exported variables persist between calls. Nobody can type into it: pass -y and the like.",
+            "description": "Run a shell command in the workspace. It has no network unless you pass network=true, and writes only inside the workspace. The user approves each call. Nobody can type into it: pass -y and the like. Commands share one persistent shell, so `cd` and exported variables persist between calls.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5099,7 +4788,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "bash_async",
-            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id; task_status shows what it printed so far, task_wait waits for it. It ends when Cagentic closes. Sandboxed exactly like run_bash — workspace-only writes, no network unless network=true.",
+            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5240,10 +4929,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "show_widget",
             "description": (
-                "Draw structured data as a rich visual panel in the user's Cagentic tab "
-                "— bar/line/pie charts, tables, stat blocks, progress bars and more. "
-                "Prefer this over an ASCII table whenever the user should compare or "
-                "scan numbers. Data shapes — " + _WIDGET_SHAPES
+                # One sentence, so that the shapes are in the short form as well.
+                "Show the user a chart, a table or figures, instead of drawing them in text; "
+                "`data` by type — " + _WIDGET_SHAPES
             ),
             "parameters": {
                 "type": "object",
@@ -5573,18 +5261,37 @@ DEFAULT_GROUPS: set[str] = {
 ASSISTANT_GROUPS: frozenset[str] = frozenset({"life", "browser", "notes", "reminders"})
 
 
+# About how long the short form of a description may be, and of what is said about one argument.
+_SHORT = 220
+_SHORT_ARGUMENT = 90
+_SENTENCE_END_RX = re.compile(r"(?<=[.!?)])(?<!e\.g\.)(?<!i\.e\.)\s+(?=[A-Z`])")
+
+
+def _in_short(description: str) -> str:
+    """The first sentences of a tool's description: always the first one, and more while there is
+    room. So the first has to say what matters most.
+
+    It was cut at 140 characters, wherever that fell. run_bash lost that it has no network unless
+    asked, show_widget every shape of its data, and small models then called them wrong.
+    """
+    sentences = _SENTENCE_END_RX.split(" ".join(description.split()))
+    short = sentences[0]
+    for sentence in sentences[1:]:
+        if len(short) + 1 + len(sentence) > _SHORT:
+            break
+        short += " " + sentence
+    return short
+
+
 def _compact_schema(schema: dict) -> dict:
+    """The same tool in fewer tokens: a small model's window has to hold fifty of them."""
     fn = schema.get("function", {}) or {}
-    desc = (fn.get("description") or "").strip()
-    short_desc = desc.splitlines()[0].strip() if desc else ""
-    if len(short_desc) > 140:
-        short_desc = short_desc[:137] + "…"
-    new_fn = {**fn, "description": short_desc}
+    new_fn = {**fn, "description": _in_short(fn.get("description") or "")}
     params = new_fn.get("parameters") or {}
     if isinstance(params, dict) and isinstance(params.get("properties"), dict):
         new_props = {}
         for pname, pspec in params["properties"].items():
-            if isinstance(pspec, dict):
+            if isinstance(pspec, dict) and len(str(pspec.get("description"))) > _SHORT_ARGUMENT:
                 new_props[pname] = {k: v for k, v in pspec.items() if k != "description"}
             else:
                 new_props[pname] = pspec
@@ -5659,7 +5366,14 @@ TOOL_ALIASES: dict[str, str] = {
     "fetch": "web_fetch",
     "curl": "web_fetch",
     "wget": "web_fetch",
+    "fetch_url": "web_fetch",
+    "open_url": "web_fetch",
+    "read_url": "web_fetch",
+    "fetch_webpage": "web_fetch",
     "search_web": "web_search",
+    "google": "web_search",
+    "google_search": "web_search",
+    "internet_search": "web_search",
     "todo": "todo_write",
     "todos": "todo_write",
     # personal-assistant friendly aliases
@@ -5702,6 +5416,9 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "end_line": ("end", "line_end"),
     "pattern": ("query", "regex", "name", "glob"),
     "command": ("cmd",),
+    "url": ("address", "link", "uri", "href", "page_url", "website"),
+    "query": ("q", "search_query", "search_term", "search", "keywords", "question"),
+    "part": ("page", "part_number"),
 }
 
 

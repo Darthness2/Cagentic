@@ -266,3 +266,40 @@ def test_a_long_project_file_leaves_room_for_the_chat(tmp_path):
     short = prompt(8192)
     assert "Use tabs here." in short and "Older rules." in short
     assert "left out" not in short
+
+
+def test_no_tool_is_described_with_half_a_sentence():
+    """The short form was cut at 140 characters wherever that fell: 15 tools lost how to use
+    them. run_bash no longer said that it has no network unless asked, and show_widget none of
+    the shapes its data comes in, so small models drew empty charts."""
+    from cagentic.tools import _WIDGET_TYPES, TOOL_GROUPS, _in_short, all_tool_schemas
+
+    everything = set(TOOL_GROUPS)
+    whole = {
+        s["function"]["name"]: " ".join(s["function"]["description"].split())
+        for s in all_tool_schemas(everything, compact=False)
+    }
+    short = {
+        s["function"]["name"]: s["function"]["description"] for s in all_tool_schemas(everything)
+    }
+    assert short.keys() == whole.keys()
+    for name, said in short.items():
+        assert said and whole[name].startswith(said), name
+        rest = whole[name][len(said) :]
+        assert not rest or (said[-1] in ".!?)" and rest[0] == " "), f"{name}: {said[-40:]}"
+    assert "network=true" in short["run_bash"] and "network=true" in short["bash_async"]
+    for kind in _WIDGET_TYPES:
+        assert kind in short["show_widget"], kind
+    # An abbreviation is not the end of a sentence, and one long sentence stays whole.
+    assert _in_short("Ask, e.g. `X`, for it. " + "Then more. " * 40).startswith(
+        "Ask, e.g. `X`, for it. Then"
+    )
+    assert _in_short("a" * 400 + ". B.") == "a" * 400 + "."
+
+
+def test_what_an_argument_means_is_said_when_it_is_short():
+    from cagentic.tools import all_tool_schemas
+
+    spec = {s["function"]["name"]: s["function"]["parameters"] for s in all_tool_schemas()}
+    assert "part" in spec["web_fetch"]["properties"]["part"]["description"]
+    assert "description" not in spec["run_bash"]["properties"]["session"], "long ones cost too much"

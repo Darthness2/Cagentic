@@ -581,7 +581,10 @@ def _summarize_args(name: str, args: dict) -> str:
     if name == "mcp_call":
         return f"{args.get('server', '?')}/{args.get('tool', '?')}"
     if name in ("web_fetch", "web_search"):
-        return str(args.get("url") or args.get("query") or "")
+        part = args.get("part")
+        return str(args.get("url") or args.get("query") or "") + (
+            f", part {part}" if part not in (None, 1) else ""
+        )
     if name in ("browser_open", "browser_navigate"):
         return str(args.get("url", ""))
     if name == "browser_click":
@@ -742,7 +745,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Web
     (
         "web",
-        "- **Web** (web_search, web_fetch): for anything current. Search first, fetch\n  the most promising result. Pass text_only=true to web_fetch when reading\n  articles to strip noise.",
+        "- **Web** (web_search, web_fetch): for anything current, and for every link the\n  user gives you: open it before you answer. Search first, then read the most\n  promising results; their extracts alone are not enough to answer from. Name the\n  pages you used as Markdown links with their address. If the web can't be\n  reached, say so rather than answer as if you had looked.",
     ),
     # MCP
     (
@@ -752,7 +755,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Browser
     (
         "browser",
-        "- **Browser** (browser_status, browser_tabs, browser_read, browser_links,\n  browser_open, browser_navigate, browser_click, browser_fill,\n  browser_scroll, browser_screenshot, browser_click_at, browser_download,\n  browser_eval, browser_close): control the user's Chrome browser through\n  the companion extension. Call browser_status FIRST — if not connected,\n  tell the user to run /browser and stop. Then browser_read for plain\n  pages, browser_tabs to list tabs, browser_open / browser_navigate to go\n  places, and browser_click / browser_fill to act.\n  Dynamic / framework-rendered pages (Google Drive, Classroom, React\n  apps): browser_read often returns very little because the content is\n  rendered after page load. Use browser_links to enumerate every\n  clickable thing with its text and href without going through eval.\n  When a click won't land — strict CSP, Shadow DOM, framework swallows\n  .click() — fall back to browser_screenshot then browser_click_at with\n  the (x, y) of the target.\n  When the user asks you to DOWNLOAD or PROCESS a file from a logged-in\n  site, use browser_download with the file's URL — your session cookies\n  are sent, so Google Drive / Docs export URLs work directly:\n    https://docs.google.com/document/d/<ID>/export?format=txt\n    https://docs.google.com/presentation/d/<ID>/export/txt\n    https://docs.google.com/presentation/d/<ID>/export/pdf\n    https://drive.google.com/uc?export=download&id=<ID>\n  Then read_file the saved path to use the contents.",
+        "- **Browser** (browser_tabs, browser_read, browser_links, browser_open,\n  browser_navigate, browser_click, browser_fill, browser_scroll, browser_screenshot,\n  browser_click_at, browser_download, browser_eval, browser_close, browser_status):\n  the user's own Chrome, with their sign-ins. \"This page\" is the one they are\n  looking at: browser_read reads it. To do something on a page, see with\n  browser_links what is there, then browser_click by the text on it, or browser_fill\n  by the field's label. Say what came of it. Use the browser for pages that need\n  their sign-in or that web_fetch can't read; for the rest web_fetch is quicker.\n  A file from a site they are signed in to: browser_download, then read_file. Google\n  documents download from\n    https://docs.google.com/document/d/<ID>/export?format=txt\n    https://docs.google.com/spreadsheets/d/<ID>/export?format=csv\n    https://docs.google.com/presentation/d/<ID>/export/txt\n    https://drive.google.com/uc?export=download&id=<ID>",
     ),
     # Files
     (
