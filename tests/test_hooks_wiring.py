@@ -278,6 +278,12 @@ def test_plan_mode_says_how_to_go_on(tmp_path: Path) -> None:
     assert "exit_plan_mode" in text
 
 
+def test_a_no_to_a_plan_is_not_a_no_to_planning(tmp_path: Path) -> None:
+    ex, _asked = _asking(tmp_path, "no", plan_mode=True)
+    text = results(run(ex, ("exit_plan_mode", {"plan": "1. Go"}, "tool")))[0].data["result"]
+    assert "Ask what should be different" in text and "Do not try this again" not in text
+
+
 def test_a_hook_hears_the_real_name_of_an_aliased_tool(tmp_path: Path) -> None:
     """A hook that blocks run_bash was told "bash", and let it through."""
     body = "import json, sys\nsys.exit(2 if json.load(sys.stdin)['tool'] == 'run_bash' else 0)"

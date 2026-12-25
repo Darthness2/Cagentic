@@ -1042,7 +1042,7 @@ class StreamingToolExecutor:
         if not allowed:
             if reason == permissions.USER_DENIED:
                 self._refused.add(signature)
-            err = permissions.denial_text(reason)
+            err = permissions.denial_text(reason, tool)
             yield Message("tool_denied", {"id": tid, "name": name, "reason": reason}, task_id=tid)
             yield Message(
                 "tool_result",

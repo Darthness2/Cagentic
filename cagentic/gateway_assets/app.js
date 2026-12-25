@@ -2156,6 +2156,10 @@ function showPermission(d){
       span.textContent=line+'\n'; pre.appendChild(span);
     });
     box.appendChild(pre);
+  } else if(d.plan){
+    // Drawn like a reply: it is one, and the raw version was a wall of ** and ##.
+    const plan=document.createElement('div'); plan.className='perm-plan'; plan.tabIndex=0;
+    plan.innerHTML=md(d.plan); box.appendChild(plan);
   } else if(d.request){
     // The whole of it. The summary is one cut line, and the end of a long command
     // is exactly the part that matters.
@@ -2178,7 +2182,7 @@ function showPermission(d){
     box.appendChild(row);
   }
   const btns=document.createElement('div'); btns.className='perm-btns';
-  const summary=d.summary||String(d.request||'').split('\n')[0].slice(0,120);
+  const summary=d.plan?'':d.summary||String(d.request||'').split('\n')[0].slice(0,120);
   const decide=(past,denied)=>{
     box.classList.add('decided');
     box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(summary?'<span class="pq-sum">'+esc(summary)+'</span>':'')+'</div>'+
@@ -2200,8 +2204,8 @@ function showPermission(d){
     const covers=d.rule_label||d.rule;
     choices.push(['rule','Always allow '+covers,'Approved. Won’t ask again for '+covers+' until you close Cagentic',d.rule]);
   }
-  if(!d.once) choices.push(['always',d.any_label||'Always allow this tool','Approved. Won’t ask again for this until you close Cagentic',null]);
-  choices.push(['no','Deny','Denied',null]);
+  if(!d.once) choices.push(['always','Always allow '+(d.any_label||'this tool'),'Approved. Won’t ask again for '+(d.any_label||'this tool')+' until you close Cagentic',null]);
+  choices.push(d.plan?['no','Keep planning','Not approved',null]:['no','Deny','Denied',null]);
   choices.forEach(([a,l,p,rule])=>{
     const b=document.createElement('button'); b.type='button';
     b.className=a==='rule'?'rule':a; b.textContent=l;

@@ -637,6 +637,8 @@ body {
   overflow: auto; font: var(--fs-sm)/1.6 var(--code); white-space: pre;
   background: var(--code-bg); border: 1px solid var(--border);
 }
+.perm-plan { margin: 0 0 10px; max-height: 360px; overflow: auto; }
+.perm-plan > :first-child { margin-top: 0; }
 /* A command or a list of settings, not a patch: it wraps, so its end is in view. */
 .perm-req { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; }
 .perm-diff .da { color: var(--ok); }

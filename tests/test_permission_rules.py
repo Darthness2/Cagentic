@@ -302,6 +302,29 @@ class TestAnswersAtThePrompt(_Base):
         self.assertTrue(ok, why)
 
 
+class TestWhatIsNotWorthAsking(_Base):
+    def test_the_models_own_checklist_does_not_ask(self) -> None:
+        """ "Approval needed: Use todo write" came up in every longer piece of work."""
+        for name in ("todo_write", "task_create", "task_wait", "enter_plan_mode", "brief"):
+            ok, _ = can_use_tool(name, {}, self.state, _deny)
+            self.assertTrue(ok, name)
+        self.state.update(ask_all=True)
+        self.assertFalse(can_use_tool("todo_write", {}, self.state, _deny)[0])
+        self.state.update(ask_all=False, permission_rules={"deny": ["todo_write"]})
+        self.assertFalse(can_use_tool("todo_write", {}, self.state, _deny)[0])
+        for name in ("task_delete", "task_stop", "skill", "reminder_add", "chat_search"):
+            state = AppState(workspace=self.root, home=self.root, tool_groups={"all"})
+            self.assertFalse(can_use_tool(name, {}, state, _deny)[0], name)
+
+    def test_every_tool_that_asks_says_what_for_in_words(self) -> None:
+        from cagentic.permissions import READ_ONLY
+        from cagentic.tool_labels import _ASKS
+        from cagentic.tools import TOOL_GROUPS
+
+        asking = {name for tools in TOOL_GROUPS.values() for name in tools} - READ_ONLY
+        self.assertEqual(asking - set(_ASKS), set())
+
+
 class TestCallsThatGrantPermission(_Base):
     """ "Always allow write_file" is a yes to files, not to new permissions."""
 

@@ -137,6 +137,16 @@ CONCURRENT_SAFE: set[str] = set(READ_ONLY)
 SELF_MANAGED: set[str] = {"memory", "skill_save"}
 
 
+# The model's own bookkeeping: its checklist, its list of tasks, waiting for a job it
+# was allowed to start, switching to the stricter mode. None of it touches anything of
+# the person's, and "Use todo write: approve or deny?" came up in the middle of every
+# longer piece of work. Not READ_ONLY either: "ask for everything" asks and a deny rule
+# wins, and they must not run side by side.
+OWN_BOOKKEEPING: frozenset[str] = frozenset(
+    {"todo_write", "brief", "task_create", "task_update", "task_wait", "enter_plan_mode"}
+)
+
+
 def _self_managed_ok(name: str, args: dict, state: AppState) -> bool:
     if name == "memory":
         return True
@@ -843,6 +853,8 @@ def can_use_tool(
     novel_fetch = name in FETCH_TOOLS and fetch_is_novel(args, messages)
     if name in READ_ONLY and not ask_all and not novel_fetch:
         return True, "read-only tool"
+    if name in OWN_BOOKKEEPING and not ask_all:
+        return True, "the model's own bookkeeping"
 
     if (
         name in SELF_MANAGED
@@ -901,14 +913,18 @@ PLAN_MODE = "plan mode is on, so nothing can be changed yet"
 DRY_RUN = "dry run is on, so nothing is changed"
 
 
-def denial_text(reason: str) -> str:
+def denial_text(reason: str, tool: str = "") -> str:
     """The result a refused call gets: what happened on the first line, which is
     also the one people see, and below it what the model should do about it.
 
     "permission denied (user denied)" alone reads like a passing failure, and
     small models answered it by making the same call again, prompt and all.
     """
-    if reason in (USER_DENIED, NEVER_ALLOWED, ALREADY_DENIED):
+    if tool == "exit_plan_mode" and reason in (USER_DENIED, ALREADY_DENIED):
+        # A no to a plan is not a no to planning.
+        reason = "the user did not approve this plan"
+        advice = "Ask what should be different. You are still in plan mode: change nothing yet."
+    elif reason in (USER_DENIED, NEVER_ALLOWED, ALREADY_DENIED):
         advice = (
             "Do not try this again, and do not get the same effect another way. Carry on "
             "without it, or say what you wanted to do and ask the user what they prefer."

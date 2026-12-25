@@ -860,7 +860,9 @@ class Gateway:
             # No "always" for a call that hands out permission itself; the gate
             # would not honour one, so the page must not offer it.
             payload["once"] = True
-            if name != "exit_plan_mode":
+            if name == "exit_plan_mode":
+                payload["plan"] = payload.pop("request", "")
+            else:
                 payload["note"] = permissions.EVERY_TIME_NOTE
         else:
             # The narrow standing approval the terminal already offers. Without it
@@ -871,7 +873,7 @@ class Gateway:
             payload["rule"] = rule
             payload["rule_label"] = permissions.rule_title(rule)
         if name in permissions.SHELL_TOOLS:
-            payload["any_label"] = "Always allow any command"
+            payload["any_label"] = "any command"
             payload.update(self._confinement(name, args))
         if name in permissions.FETCH_TOOLS:
             # It only reaches the prompt when the address is new (see
