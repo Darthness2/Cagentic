@@ -1225,9 +1225,11 @@ def repl(
 
             # ---- notes ----
             if cmd == "notes":
+                from .tools import active_groups
+
                 items = _notes.list_all()
                 if not items:
-                    ui.info("(no notes yet — ask Cagentic to remember something)")
+                    ui.info("no notes yet. Ask Cagentic to write something down for you.")
                 else:
                     print()
                     ui.heading("Notes")
@@ -1236,6 +1238,9 @@ def repl(
                         ui.list_item(note.short())
                     if len(items) > 40:
                         ui.meta(f"{len(items) - 40} more notes")
+                    ui.meta(f"/note <name> shows one  ·  they are files in {_notes.notes_dir()}")
+                if "notes" not in active_groups(agent.state.tool_groups):
+                    ui.meta("notes are switched off  (/groups enable notes)")
                 continue
             if cmd == "memory":
                 from . import learn as _learn

@@ -712,9 +712,8 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
         "- **Notes** (note_write, note_get, note_list, note_search, note_delete):\n"
         "  longer material {user_name} wants to keep: lists, plans, recipes, reference text.\n"
         '  Read them on your own when they could help ("what should I make for dinner?" →\n'
-        '  note_search "food"). Before you write to a note that is there, read it: without\n'
-        "  append=true the new text takes the place of the old. Notes are not for facts\n"
-        "  about {user_name}, which only the `memory` tool keeps, when you have it.",
+        '  note_search "food"). Notes are not for facts about {user_name}, which only the\n'
+        "  `memory` tool keeps, when you have it.",
     ),
     # Past conversations
     (

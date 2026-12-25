@@ -190,7 +190,7 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("groups", "[enable|disable <name>]", "Turn groups of tools on or off"),
     ("plan", "[on|off]", "Plan first, without changing anything"),
     ("yolo", "[on|off]", "Run tools without asking each time"),
-    ("notes", "", "List saved notes"),
+    ("notes", "[name]", "List your notes, or show one"),
     ("mcp", "[server]", "List connected MCP servers and their tools"),
     ("name", "[name]", "Show or set your name"),
     ("host", "[url]", "Show or change the Ollama address"),
@@ -3704,22 +3704,13 @@ class Gateway:
             # A calendar's private address is its password: whoever has it can read everything.
             if isinstance(calendar, dict) and calendar.get("url"):
                 calendar["url"] = urlparse(str(calendar["url"])).hostname or ""
-        notes_out: dict[str, str] = {}
-        try:
-            for path in sorted(_notes.notes_dir(create=False).glob("*.md")):
-                try:
-                    notes_out[path.stem] = path.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    continue
-        except OSError:
-            pass
         return {
             "app": "Cagentic",
             "kind": "everything",
             "version": __import__("cagentic").__version__,
             "exported_at": int(time.time()),
             "store": store,
-            "notes": notes_out,
+            "notes": {note.name: note.body for note in _notes.list_all()},
             "settings": scrub(self.config),
         }
 
@@ -4714,9 +4705,7 @@ class Gateway:
         if cmd == "tools":
             mode = "native" if agent.tools_enabled else "text-protocol fallback"
             known = set(_all_tools())
-            active_groups = (
-                agent.state.tool_groups if agent.state.tool_groups is not None else DEFAULT_GROUPS
-            )
+            on = active_groups(agent.state.tool_groups)
             from .engine import _PANEL_TOOLS
 
             # A tool the engine withholds is not active, whatever the groups say —
@@ -4724,12 +4713,12 @@ class Gateway:
             withheld = set() if self.panels_enabled else set(_PANEL_TOOLS)
             active_names = {
                 name
-                for group in active_groups
+                for group in on
                 for name in TOOL_GROUPS.get(group, ())
                 if name in known and name not in withheld
             }
             lines = [f"{len(active_names)} of {len(known)} tools active ({mode}):"]
-            for group in sorted(active_groups):
+            for group in sorted(on):
                 names = sorted(
                     name
                     for name in TOOL_GROUPS.get(group, ())
@@ -4859,12 +4848,25 @@ class Gateway:
         if cmd == "notes":
             from . import notes as _notes
 
+            if full_arg:
+                one = _notes.get(full_arg)
+                if one is None:
+                    return {
+                        "ok": False,
+                        "error": f"No note is called '{full_arg}'. /notes lists them.",
+                    }
+                return {"ok": True, "text": one.body.strip()}
             all_notes = _notes.list_all()
-            if not all_notes:
-                return {"ok": True, "text": "no notes"}
+            off = "notes" not in active_groups(agent.state.tool_groups)
             lines = [note.short() for note in all_notes[:40]]
             if len(all_notes) > 40:
                 lines.append(f"…and {len(all_notes) - 40} more")
+            if not all_notes and not off:
+                lines = ["No notes yet. Ask Cagentic to write something down for you."]
+            if all_notes:
+                lines += ["", f"/notes <name> shows one. They are files in {_notes.notes_dir()}"]
+            if off:
+                lines.append("Notes are switched off. Settings > Tools switches them on.")
             return {"ok": True, "text": "\n".join(lines)}
 
         if cmd == "mcp":

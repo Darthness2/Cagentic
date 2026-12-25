@@ -1388,17 +1388,25 @@ def t_set_workspace(args: dict, ctx: ToolContext) -> str:
 
 
 def t_note_write(args: dict, ctx: ToolContext) -> str:
-    name = args.get("name")
+    name = str(args.get("name") or "").strip()
     body = args.get("body") or args.get("content")
     append = bool(args.get("append", False))
     if not name or body is None:
         return "ERROR: note_write requires 'name' and 'body'"
+    there = _notes.get(name)
+    if there and there.body.strip() and not append and not args.get("overwrite"):
+        # "Add milk to my shopping list" came as the word milk, and that was the list then.
+        return (
+            f"ERROR: there is a note '{there.name}' already ({len(there.body):,} characters). Give "
+            "append=true to add to it, or overwrite=true to put this in its place."
+        )
     if not ctx.confirm(
         "save note", f"{name} ({len(body)} chars, {'append' if append else 'overwrite'})"
     ):
         return "ERROR: user denied"
-    note = _notes.write(name, body, append=append)
-    return f"OK: saved note '{note.name}' ({len(note.body)} chars) at {note.path}"
+    note = _notes.write(name, str(body), append=append)
+    did = "saved" if there is None else "added to" if append else "replaced"
+    return f"OK: {did} note '{note.name}' ({len(note.body)} chars) at {note.path}"
 
 
 def t_note_get(args: dict, ctx: ToolContext) -> str:
@@ -1415,7 +1423,8 @@ def t_note_list(args: dict, ctx: ToolContext) -> str:
     items = _notes.list_all()
     if not items:
         return "(no notes saved yet)"
-    return "\n".join(n.short() for n in items[:80])
+    more = [f"({len(items) - 80} more; note_search finds them)"] if len(items) > 80 else []
+    return "\n".join([n.short() for n in items[:80]] + more)
 
 
 def t_note_search(args: dict, ctx: ToolContext) -> str:
@@ -1439,7 +1448,10 @@ def t_note_delete(args: dict, ctx: ToolContext) -> str:
         return "ERROR: note_delete requires 'name'"
     if not ctx.confirm("delete note", name):
         return "ERROR: user denied"
-    return "OK: deleted" if _notes.delete(name) else f"ERROR: no note named '{name}'"
+    note = _notes.get(name)
+    if note is None or not _notes.delete(name):
+        return f"ERROR: no note named '{name}'"
+    return f"OK: deleted note '{note.name}'"
 
 
 def t_chat_search(args: dict, ctx: ToolContext) -> str:
@@ -4154,7 +4166,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "note_write",
-            "description": "Save a markdown note for the user: a list, a plan, a recipe, reference text. Not for facts about them (use memory). Without append the body replaces a note of that name.",
+            "description": "Save a markdown note for the user: a list, a plan, a recipe, reference text. Not for facts about them (use memory).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4166,6 +4178,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "append": {
                         "type": "boolean",
                         "description": "Keep what is there and put this above it, with the date",
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "Replace all of a note that exists already",
                     },
                 },
                 "required": ["name", "body"],
@@ -4196,7 +4212,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "note_search",
-            "description": "Substring search across saved notes.",
+            "description": "Find notes by words in their name or text.",
             "parameters": {
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
