@@ -4970,11 +4970,15 @@ function mbAvatar(name){
   const letter=esc((name||'?').replace(/[^A-Za-z0-9]/g,'').charAt(0).toUpperCase()||'?');
   return '<span class="mb-avatar" style="--h:'+mbHue(name)+'" aria-hidden="true">'+letter+'</span>';
 }
-function mbKey(name){ return (name||'').toLowerCase().replace(/:latest$/,''); }
+// One key per model. Ollama itself takes these spellings for the same one.
+function mbKey(name){ return (name||'').toLowerCase().replace(/^ollama:/,'').replace(/^huggingface\.co\//,'hf.co/').replace(/:latest$/,''); }
 // Until the list of installed models has been answered once, the menu's names stand in for it:
 // guessing "nothing" offered an installed model for download.
 // Ollama being off uninstalls nothing either, so the names it last gave still count then.
 function mbInstalledSet(){ return new Set((mb.known?[...mb.installed.map(m=>m.name),...mb.asleep]:state.settings.models||[]).map(mbKey)); }
+function mbInstalledRow(name){ return mb.installed.find(m=>mbKey(m.name)===mbKey(name)); }
+// What to call a model when asking for it: the name it is installed by, if it is.
+function mbOwnName(name){ return (mbInstalledRow(name)||{name}).name; }
 function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
 function mbCaps(caps){
   const label={vision:'Vision',tools:'Tools',thinking:'Reasoning',embedding:'Embedding',gated:'Gated'};
@@ -5190,9 +5194,8 @@ function mbActionButton(model,label,opts={}){
     return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(model)+'"><i style="width:'+pct+'%"></i><b>'+(pull.total?pct+'%':'Starting')+'</b></span>';
   }
   if(mbInstalledSet().has(mbKey(model))){
-    const broken=mb.installed.find(m=>mbKey(m.name)===mbKey(model)&&m.unsupported);
-    if(broken&&mbKey(state.settings.model)!==mbKey(model)) return mbCantRun(broken.unsupported);
-    const active=mbKey(state.settings.model)===mbKey(model);
+    const row=mbInstalledRow(model), active=mbKey(state.settings.model)===mbKey(model);
+    if(row&&row.unsupported&&!active) return mbCantRun(row.unsupported);
     if(!active&&!mb.ollamaUp&&!isBig(model)) return '<span class="mb-state-pill" title="Ollama isn’t running, so this model can’t be used right now.">Installed</span>';
     return active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>'
       :'<button class="mb-btn" type="button" data-use="'+esc(model)+'">Use</button>';
@@ -5354,7 +5357,7 @@ function mbShowInstalled(){
 function mbTitle(m){ return m.title||m.name.replace(/^(hf\.co|huggingface\.co)\//,''); }
 // What a model is called on screen. A bigger model's own name is a path to a file.
 function mbName(name){
-  const m=mb.installed.find(x=>x.name===name), p=mbPull(name);
+  const m=mbInstalledRow(name), p=mbPull(name);
   return m?mbTitle(m):isBig(name)?(p&&p.label)||modelLabel(name):name.replace(/^(hf\.co|huggingface\.co)\//,'');
 }
 function mbRenderInstalled(){
@@ -5410,6 +5413,7 @@ async function mbStartPull(model,label,anyway,setup){
   }catch(e){ mbToast(e.message||'The download could not start.',true); }
 }
 async function mbUse(model){
+  model=mbOwnName(model);
   try{
     const r=await api('/api/model',{model});
     state.settings.model=r.model; setModelBadge(r.model);
@@ -5428,6 +5432,7 @@ async function mbSwitched(done,model){
   mbToast(done+(model?' Now using '+modelShortName(model):' Choose another model to keep chatting.'));
 }
 function mbDelete(model){
+  model=mbOwnName(model);
   const label=mbName(model);
   $('#confirmOk').textContent='Delete';
   showConfirm('It will be removed from this computer and free its disk space. You can download it again later.'+mbDeleteNote(model),async()=>{
@@ -5508,7 +5513,7 @@ function mbUpdateProgress(){
     if(p.state!=='running') continue;
     const pct=p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0;
     document.querySelectorAll('#modelsModal [data-model]').forEach(el=>{
-      if(el.dataset.model!==p.model) return;
+      if(mbKey(el.dataset.model)!==mbKey(p.model)) return;
       const bar=el.querySelector('i'); if(bar) bar.style.width=pct+'%';
       el.setAttribute('aria-valuenow',pct);
       el.classList.toggle('indeterminate',!p.total);

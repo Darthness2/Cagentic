@@ -509,3 +509,28 @@ def test_a_repositorys_files_follow_what_changes_on_this_computer(dialog: Dialog
     dialog.says[INSTALLED] = {"available": True, "models": [model(theirs)]}
     dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
     dialog.page.wait_for_selector("#mbQuants [data-use]")
+
+
+# -- one model, written two ways ----------------------------------------------------
+
+
+def test_the_same_model_written_another_way_is_recognised(dialog: Dialog) -> None:
+    """Ollama takes `huggingface.co/…` for `hf.co/…` and any mix of capitals. The page didn't
+    everywhere: such a model was offered for download again, or its progress stood still."""
+    dialog.says[FILES] = lambda q: {"quants": [file(q["repo"], "Q4_K_M"), file(q["repo"], "Q8_0")]}
+    here = "huggingface.co/acme/tiny-gguf:q4_k_m"
+    dialog.says[INSTALLED] = {"available": True, "models": [model(here)]}
+    going = pull("hf.co/ACME/Tiny-GGUF:q8_0", total=100, completed=10)
+    dialog.says[PULLS] = {"pulls": [going]}
+    dialog.open("Hf")
+    dialog.page.click("#mbList .mb-row >> nth=0")
+    row = dialog.page.locator("#mbQuants .mb-quant")
+    dialog.until(lambda: "10%" in row.nth(1).inner_text(), "the progress")
+    dialog.says[PULLS] = {"pulls": [{**going, "completed": 60}]}
+    dialog.until(lambda: "60%" in row.nth(1).inner_text(), "the progress moving")
+
+    # Used under the name it is installed by, not the one this page would have given it.
+    dialog.says["/api/model"] = lambda asked: {"model": asked["model"]}
+    row.nth(0).get_by_role("button", name="Use").click()
+    dialog.wait_for_request("/api/model")
+    assert ("/api/model", {"model": here}) in dialog.asked
