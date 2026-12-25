@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 
 import pytest
@@ -242,6 +243,21 @@ def test_a_wipe_takes_the_attachments_of_every_chat(tmp_path, monkeypatch, wipe)
     assert not (tmp_path / ".cagentic" / "uploads").exists()
     assert not (folder / ".cagentic" / "uploads").exists()
     assert (tmp_path / ".cagentic" / "settings.json").exists(), "the folder's own settings stay"
+
+
+@pytest.mark.parametrize("wipe", ["erase_all_data", "delete_all_chats"])
+def test_a_wipe_that_has_to_wait_says_what_for(tmp_path, monkeypatch, wipe):
+    # It said "a chat is busy in another request", and nothing about what to do.
+    gw = _gateway(tmp_path, monkeypatch)
+    chat = sessions.make("test")
+    chat["messages"] = [{"role": "user", "content": "hello"}]
+    sessions.save(chat)
+    answering = threading.Lock()
+    gw._actors[chat["id"]] = {"lock": answering}
+    with answering:
+        said = getattr(gw, wipe)()["error"]
+    assert "another window" in said and "Stop it there" in said
+    assert sessions.load(chat["id"]), "nothing is deleted halfway"
 
 
 def test_a_deleted_chat_takes_only_its_own_attachments(tmp_path, monkeypatch):

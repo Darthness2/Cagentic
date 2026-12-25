@@ -268,6 +268,7 @@ def ollama_address(typed: str) -> str:
 _CHAT_BUSY = (
     "It is still being answered in another window. Stop it there, or wait until it is done."
 )
+_SOME_CHAT_BUSY = _CHAT_BUSY.replace("It", "A chat", 1)  # for what is done to all of them
 RESPONSE_STYLES = ("default", "concise", "detailed")
 _RESPONSE_STYLE_PROMPTS = {
     "concise": (
@@ -3687,7 +3688,7 @@ class Gateway:
         try:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
-                    return {"error": "a chat is busy in another request"}
+                    return {"error": _SOME_CHAT_BUSY}
                 self._drop_learning()
                 self._actors.clear()
             # Detach the chat on screen first, or the save that precedes opening a
@@ -3862,7 +3863,7 @@ class Gateway:
         try:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
-                    return {"error": "a chat is busy in another request"}
+                    return {"error": _SOME_CHAT_BUSY}
                 self._drop_learning()
                 self._actors.clear()
             self._detach_current_session()
