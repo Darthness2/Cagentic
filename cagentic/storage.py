@@ -394,10 +394,10 @@ _problem = ""
 
 def problem() -> str:
     """What is wrong with the saved data, in words for the person, or ""."""
-    return " ".join(text for text in (_cannot_save(), _problem) if text)
+    return " ".join(text for text in (cannot_save(), _problem) if text)
 
 
-def _cannot_save() -> str:
+def cannot_save() -> str:
     root = config_dir()
     probe = root / f".probe-{os.getpid()}"
     try:

@@ -103,7 +103,7 @@ def test_new_chat_is_serialized_and_stops_an_active_turn_first() -> None:
 
 def test_rejected_busy_send_restores_the_draft_and_optimistic_bubble() -> None:
     send = _JS[_JS.index("async function send(") : _JS.index("// ---- ATTACHMENTS")]
-    assert "const conflict=!!res&&res.status===409" in send
+    assert "detail=String((await res.json()).error||'')" in send
     assert "removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation)" in send
     assert "Your message was not sent and your draft was restored" in send
     assert "if(outcome.hadError)" in send

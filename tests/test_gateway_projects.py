@@ -495,9 +495,9 @@ def test_context_compact_http_contract(tmp_path, monkeypatch):
         gw.stop()
 
 
-def test_a_body_that_is_not_a_json_object_is_treated_as_empty(tmp_path, monkeypatch):
-    # Handlers read fields with .get(); a JSON list, or bytes that aren't UTF-8, raised
-    # inside the handler instead of being answered like any other malformed request.
+def test_a_body_that_is_not_a_json_object_makes_no_project(tmp_path, monkeypatch):
+    # Handlers read fields with .get(). A JSON list, or bytes that aren't UTF-8, counted as a
+    # request without any fields, which made an "Untitled Project".
     gw = make_gateway(tmp_path, monkeypatch, 19008)
     assert gw.start()
     try:
@@ -507,8 +507,9 @@ def test_a_body_that_is_not_a_json_object_is_treated_as_empty(tmp_path, monkeypa
                 data=raw,
                 headers={"X-Cagentic-Token": gw.token, "Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(req) as response:
-                assert response.status == 200
-                assert json.loads(response.read())["project"]["name"] == "Untitled Project"
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(req)
+            assert refused.value.code == 400
+        assert request(gw, "/api/projects") == (200, [])
     finally:
         gw.stop()

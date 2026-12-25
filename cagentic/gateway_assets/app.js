@@ -2182,11 +2182,10 @@ async function streamEdit(idx,text,edit){
   try{
     if(target&&!target._id) adoptIds(requireCurrent(await api('/api/bootstrap')));
     const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text,...shownChat()}),signal:_abortCtrl.signal});
-    if(response.status===409){
+    if(!response.ok||!response.body){   // refused, so the chat is as it was
       const why=String((await response.json().catch(()=>({}))).error||'');
-      clearThinking(); finishTurn(false,false); addNote(why||'This message can\u2019t be sent again.',true); return false;
+      clearThinking(); finishTurn(false,false); if(response.status!==403) addNote(why||'This message can\u2019t be sent again.',true); return false;
     }
-    if(!response.ok||!response.body) throw new Error('Edit request failed'+(response?' ('+response.status+')':'')+'.');
     if(target){
       // The indicator was appended after the turn being regenerated, so the
       // history truncation removes it along with the stale reply. Reattach the
@@ -4758,9 +4757,8 @@ async function send(text,presentation={}){
   if(!res||!res.ok||!res.body){
     let detail='';
     if(res&&!res.ok) try{ detail=String((await res.json()).error||''); }catch(e){}
-    const conflict=!!res&&res.status===409;
-    setConnectionState(conflict?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    if(!res||res.status!==403) addNote(conflict?(detail||'The previous response is still finishing.')+' Your message was not sent and your draft was restored.':'Your message could not be sent'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
+    setConnectionState(detail?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
+    if(!res||res.status!==403) addNote(detail?detail+' Your message was not sent and your draft was restored.':'Your message could not be sent'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
   }
   setConnectionState('online');
   try{

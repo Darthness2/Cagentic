@@ -31,6 +31,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -134,6 +135,11 @@ NOT_SAVED = (
     "This chat can't be saved right now, so closing Cagentic would lose it. Check that your disk "
     "isn't full, and copy what you want to keep."
 )
+
+# What a request gets that isn't carried out. The page shows these as they are.
+UNREADABLE = "This didn't arrive complete, so nothing was changed. Try again."
+TOO_LONG = "This text is too long to send. Put it in a file and add that instead."
+NO_SUCH_ROUTE = "This version of Cagentic can't do that."
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
@@ -336,6 +342,26 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
 
 class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
+
+
+class _Refused(Exception):
+    """A request that isn't carried out. The text is what the person reads."""
+
+    def __init__(self, status: int, text: str) -> None:
+        super().__init__(text)
+        self.status = status
+
+
+def _in_plain_words(exc: Exception) -> str:
+    """What the person reads when something failed that nobody had foreseen."""
+    if cannot_save := storage.cannot_save():
+        return cannot_save
+    if isinstance(exc, sqlite3.Error) and "locked" in str(exc):
+        return "Another program is using Cagentic's saved data. Try again in a moment."
+    return (
+        "Something went wrong in Cagentic. Try again. If it keeps happening, close Cagentic and "
+        "open it again."
+    )
 
 
 from .engine import (
@@ -5056,7 +5082,10 @@ class _Handler(BaseHTTPRequestHandler):
         return False
 
     def _deny(self) -> None:
-        self._send(b"forbidden", "text/plain", status=403)
+        text = "forbidden"
+        if not self.path.startswith("/api/"):  # a person, with the address in a browser
+            text = f"Cagentic only opens on the computer it runs on, at {self._gw().url()}"
+        self._send(text.encode("utf-8"), "text/plain; charset=utf-8", status=403)
 
     def _send(
         self,
@@ -5108,21 +5137,116 @@ class _Handler(BaseHTTPRequestHandler):
     # are bounded, because an unbounded read is a trivial memory DoS.
     _MAX_JSON_BODY = 4 * 1024 * 1024
     _MAX_UPLOAD_BODY = MAX_UPLOAD_BYTES * 4 // 3 + 64 * 1024
+    # What is still read of a body nobody wants, so that its sender gets the answer.
+    _MAX_UNWANTED_BODY = 64 * 1024 * 1024
+    # Seconds without a byte until a body counts as cut off.
+    _BODY_TIMEOUT = 30
 
-    def _body(self, max_bytes: int | None = None) -> dict:
-        limit = max_bytes or self._MAX_JSON_BODY
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > limit:
-            return {}
-        raw = self.rfile.read(length) if length else b"{}"
-        try:
-            data = json.loads(raw or b"{}")
-        except ValueError:  # bad JSON, or bytes that aren't UTF-8
-            return {}
-        # Every handler reads fields with .get(); a JSON list or string here was a 500.
-        return data if isinstance(data, dict) else {}
+    _begun = False  # an answer to this request is on its way
+    _unread = 0  # bytes of this request's body that nobody has read
+    _emit: Callable[[str, dict], None] | None = None
 
     def do_GET(self) -> None:  # noqa: N802
+        self._serve(self._get)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._serve(self._post)
+
+    def _serve(self, route: Callable[[], None]) -> None:
+        """Carry out one request, and answer it whatever happens.
+
+        An error in a route closed the connection without a word. The page could only say that
+        Cagentic wasn't responding, and no log said why.
+        """
+        self._begun, self._unread, self._emit = False, 0, None
+        try:
+            self._unread = self._body_length()
+            route()
+        except (_ClientGone, ConnectionError):
+            self.close_connection = True
+        except _Refused as exc:
+            self._json({"error": str(exc)}, status=exc.status)
+        except Exception as exc:
+            _log.exception("%s %s failed", self.command, self.path.split("?")[0])
+            self._fail(_in_plain_words(exc))
+        self._skip_unread()
+
+    def _fail(self, text: str) -> None:
+        if not self._begun:
+            self._json({"error": text}, status=500)
+            return
+        self.close_connection = True
+        if self._emit is not None:
+            with contextlib.suppress(_ClientGone):
+                self._emit("error", {"text": text})
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._begun = True
+        super().send_response(code, message)
+
+    def _body_length(self) -> int:
+        said = (self.headers.get("Content-Length") or "0").strip()
+        if self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,15}", said):
+            # Where the next request on this connection begins is anyone's guess.
+            self.close_connection = True
+            raise _Refused(400, UNREADABLE)
+        return int(said)
+
+    def _read(self, length: int) -> bytes:
+        """The next *length* bytes of the body, or fewer when the sender stops halfway."""
+        self.connection.settimeout(self._BODY_TIMEOUT)
+        try:
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            raw = b""
+        finally:
+            self.connection.settimeout(None)
+        self._unread -= len(raw)
+        if len(raw) < length:
+            self.close_connection, self._unread = True, 0
+        return raw
+
+    def _skip_unread(self) -> None:
+        """Read what a route left of the request.
+
+        Left where it was, it became the beginning of the next request on this connection, and
+        that one failed: after opening the pairing code, the next thing the page asked for was
+        "an unreadable response". A browser that is cut off while it is still sending doesn't
+        see the answer either.
+        """
+        if self._unread > self._MAX_UNWANTED_BODY:
+            self.close_connection = True
+            return
+        with contextlib.suppress(OSError):
+            while self._unread:
+                self._read(min(self._unread, 1 << 16))
+            return
+        self.close_connection = True
+
+    def _body(self, max_bytes: int | None = None) -> dict:
+        """The fields of the request. One that can't be read whole is refused: it counted as one
+        without any fields, so a message that was cut off opened a new chat."""
+        length = self._unread
+        if length > (max_bytes or self._MAX_JSON_BODY):
+            raise _Refused(413, TOO_LONG)
+        raw = self._read(length) if length else b""
+        try:
+            data = json.loads(raw or b"{}") if len(raw) == length else None
+        except ValueError:  # bad JSON, or bytes that aren't UTF-8
+            data = None
+        if not isinstance(data, dict):
+            raise _Refused(400, UNREADABLE)
+        return data
+
+    @staticmethod
+    def _index(body: dict) -> int:
+        """Which message is meant, for a client that doesn't know its id."""
+        index = body.get("index") or 0
+        if not isinstance(index, int):
+            raise _Refused(400, UNREADABLE)
+        return index
+
+    def _get(self) -> None:
         path = self.path.split("?")[0]
         # Static page assets bootstrap the UI (and carry the token to the
         # browser), so they aren't token-gated — but they must still be a
@@ -5225,10 +5349,12 @@ class _Handler(BaseHTTPRequestHandler):
                     ref,
                 )
             )
+        elif path.startswith("/api/"):
+            raise _Refused(404, NO_SUCH_ROUTE)
         else:
-            self._send(b"not found", "text/plain", status=404)
+            self._send(b"There is no such page.", "text/plain; charset=utf-8", status=404)
 
-    def do_POST(self) -> None:  # noqa: N802
+    def _post(self) -> None:
         path = self.path.split("?")[0]
         # Pairing is the single route that cannot carry the token, because
         # handing the token over is what it exists to do. It stays gated by a
@@ -5337,7 +5463,7 @@ class _Handler(BaseHTTPRequestHandler):
             b = self._body()
             if self._refuse_other_chat(b):
                 return
-            message_id = str(b.get("id") or "")
+            message_id, index = str(b.get("id") or ""), self._index(b)
             # The turn first: an edit that was stopped puts the old message back as it ends.
             if not gw._interrupt_turn():
                 self._json({"error": STILL_WORKING}, status=409)
@@ -5347,9 +5473,7 @@ class _Handler(BaseHTTPRequestHandler):
                 gw._turn_lock.release()
                 self._json({"error": NOT_IN_CHAT}, status=409)
                 return
-            self._stream_chat_edit(
-                int(b.get("index") or 0), str(b.get("message", "")).strip(), message_id
-            )
+            self._stream_chat_edit(index, str(b.get("message", "")).strip(), message_id)
             return
         if path == "/api/chat/swap":
             b = self._body()
@@ -5359,7 +5483,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chat/delete-msg":
             b = self._body()
-            self._json(gw.delete_message(int(b.get("index") or 0), str(b.get("id") or "")))
+            self._json(gw.delete_message(self._index(b), str(b.get("id") or "")))
             return
         if path == "/api/answer":
             b = self._body()
@@ -5584,9 +5708,6 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/upload":
             b = self._body(max_bytes=self._MAX_UPLOAD_BODY)
-            if not b:
-                self._json({"error": "attachment too large"}, status=413)
-                return
             result, status = gw.save_upload(str(b.get("name") or ""), str(b.get("data") or ""))
             self._json(result, status=status)
             return
@@ -5602,7 +5723,7 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             )
             return
-        self._send(b"not found", "text/plain", status=404)
+        raise _Refused(404, NO_SUCH_ROUTE)
 
     def _answered(self, accepted: bool) -> None:
         """Reply to an answered approval or question, honestly: a page that shows
@@ -5645,6 +5766,7 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _ClientGone()
 
         emit.ping = ping  # type: ignore[attr-defined]
+        self._emit = emit
         return emit
 
     def _stream_chat(
