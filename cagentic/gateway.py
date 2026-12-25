@@ -61,6 +61,7 @@ from . import (
 )
 from . import config as _config
 from . import learn as _learn
+from .ollama_client import can_chat
 from .providers import (
     build_client as _build_client,
 )
@@ -1986,6 +1987,7 @@ class Gateway:
         `available` and `reason` are about Ollama; Magnitude's models are listed either way.
         """
         raw, big, problem = _on_this_computer(self.config)
+        big = [{**m, "can_chat": can_chat(m)} for m in big]
         if problem:
             return {
                 "available": False,
@@ -2010,6 +2012,8 @@ class Gateway:
                     "format": details.get("format") or "",
                     # Listed by Ollama but run on its servers, so never in this PC's memory.
                     "remote": bool(m.get("remote_host")),
+                    # An embedding model takes up room like any other, but is no use in a chat.
+                    "can_chat": can_chat(m),
                     "source": "huggingface"
                     if name.startswith(("hf.co/", "huggingface.co/"))
                     else "ollama",
@@ -2026,7 +2030,7 @@ class Gateway:
         return {"available": True, "models": big + models, "active": self._model_spec}
 
     def model_catalog(self) -> dict:
-        """Every model that can be switched to, grouped by where it runs, for the picker.
+        """Every model that can be chatted with, grouped by where it runs, for the picker.
 
         Unlike `installed_models` this never fails as a whole: Ollama being down only empties
         the facts about local models (and says so in `local_available`), because the cloud
@@ -2046,7 +2050,7 @@ class Gateway:
             }
 
         specs: dict[str, list[str]] = {
-            "local": list(facts),
+            "local": [str(m["name"]) for m in [*big, *rows] if can_chat(m)],
             "openai": list(listed.get("openai") or []),
             "anthropic": list(listed.get("anthropic") or []),
         }
@@ -2377,7 +2381,7 @@ class Gateway:
         models = [
             m["name"]
             for m in self.installed_models()["models"]
-            if not (m.get("remote") or m["unsupported"]) and "embed" not in m["name"].lower()
+            if m["can_chat"] and not (m.get("remote") or m["unsupported"])
         ]
         # The engine that ran the deleted one first: it is already going.
         models.sort(key=lambda m: local_models.is_big(m) != local_models.is_big(deleted))

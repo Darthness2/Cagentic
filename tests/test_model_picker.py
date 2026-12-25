@@ -139,6 +139,41 @@ def test_a_cloud_model_nobody_lists_is_not_called_gone(tmp_path, monkeypatch) ->
     assert _group(catalog, "openai")["models"][0]["missing"] is False
 
 
+# What can't hold a conversation, as Ollama 0.40 lists it and as older versions did.
+_CANNOT_CHAT = [
+    {"name": "nomic-embed-text:latest", "capabilities": ["embedding"]},
+    {"name": "x/z-image-turbo:latest", "capabilities": ["image"]},
+    {"name": "bge-m3:latest", "details": {"family": "bert"}},
+    {"name": "qwen3-embedding:0.6b", "details": {"family": "qwen3"}, "capabilities": []},
+]
+_CAN_CHAT = [
+    {"name": "qwen3:8b", "capabilities": ["completion", "tools"], "details": {"family": "qwen3"}},
+    {"name": "llama3.2:3b", "details": {"family": "llama"}},
+    # Owners are called all sorts of things, and a word in a name is not what a model is.
+    {"name": "hf.co/robertson/embedded-7b-GGUF:Q4_K_M", "details": {"family": "llama"}},
+    {"name": "my-embed-mix:7b", "capabilities": ["completion"], "details": {"family": "llama"}},
+]
+
+
+def test_only_models_that_can_chat_are_offered_for_a_chat(tmp_path, monkeypatch) -> None:
+    # Dec 2026: nomic-embed-text sat in the menu like any other, and answered with an error.
+    gw = _gateway(tmp_path, monkeypatch, local=_CANNOT_CHAT + _CAN_CHAT)
+    offered = [m["spec"] for m in _group(gw.model_catalog(), "local")["models"]]
+    assert offered == [m["name"] for m in _CAN_CHAT]
+    # The names every other list and `/models` go by, as the cloud clients give theirs.
+    assert OllamaClient().list_models() == offered
+    # They are on the disk all the same, so the list to delete them from has them, and says so.
+    rows = {m["name"]: m["can_chat"] for m in gw.installed_models()["models"]}
+    assert rows == {m["name"]: m in _CAN_CHAT for m in _CANNOT_CHAT + _CAN_CHAT}
+
+
+def test_the_model_in_use_keeps_its_row_whatever_it_is(tmp_path, monkeypatch) -> None:
+    gw = _gateway(tmp_path, monkeypatch, model="bge-m3:latest", local=_CANNOT_CHAT + _CAN_CHAT)
+    rows = {m["spec"]: m for m in _group(gw.model_catalog(), "local")["models"]}
+    assert rows["bge-m3:latest"]["missing"] is False
+    assert "nomic-embed-text:latest" not in rows
+
+
 def test_an_empty_provider_has_no_heading(tmp_path, monkeypatch) -> None:
     catalog = _gateway(tmp_path, monkeypatch).model_catalog()
     assert [g["id"] for g in catalog["groups"]] == ["local"]

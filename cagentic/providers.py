@@ -376,7 +376,7 @@ def on_this_computer(cfg: dict) -> tuple[list[dict], list[dict], str]:
     """
     global _MODEL_CACHE, _OLLAMA_SAID
     from . import local_models
-    from .ollama_client import OllamaError
+    from .ollama_client import OllamaError, can_chat
 
     host = problem = ""
     try:
@@ -392,7 +392,7 @@ def on_this_computer(cfg: dict) -> tuple[list[dict], list[dict], str]:
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE = {
             **_MODEL_CACHE,
-            "ollama": [str(m["name"]) for m in rows],
+            "ollama": [str(m["name"]) for m in rows if can_chat(m)],
             "magnitude": [m["name"] for m in big],
         }
     return list(rows), big, problem
