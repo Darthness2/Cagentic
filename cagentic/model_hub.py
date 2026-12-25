@@ -1286,6 +1286,7 @@ class PullManager:
     `ollama_downloads` puts all of these together for a real Ollama.
     """
 
+    ENGINE = "Ollama"  # `local_models.Downloads` is the same for Magnitude
     # Seconds a row stays once it is over. A failed one stays until it is dismissed or retried:
     # a download left running used to fail and be gone, reason and all, by the time anyone
     # looked. "Ready to use" went after five minutes, so nobody who had left the computer with
@@ -1343,14 +1344,18 @@ class PullManager:
         self._looked = 0.0
         self._records = records or pull_records.Records()
 
-    def start(self, model: str, label: str = "", anyway: bool = False) -> dict:
-        model = _own_name(clean_model_name(model))
-        if not valid_model_name(model):
+    def _name(self, model: str) -> str:
+        """What to download *model* by, however it was typed. ValueError says it is no model."""
+        name = _own_name(clean_model_name(model))
+        if not valid_model_name(name):
             raise ValueError(
                 "That isn't a model name. Use one like qwen3:8b, or paste the address of "
                 "the model's page on ollama.com or huggingface.co."
             )
-        return self._start(_Run(model, anyway), label)
+        return name
+
+    def start(self, model: str, label: str = "", anyway: bool = False) -> dict:
+        return self._start(_Run(self._name(model), anyway), label)
 
     def _start(self, run: _Run, label: str) -> dict:
         with self._lock:
@@ -1592,7 +1597,8 @@ class PullManager:
                     return "here", None, ""
                 raw = str(exc) or exc.__class__.__name__
                 away = exc.__class__.__name__ == "OllamaUnreachableError"
-            problem = pull_problem(raw, run.model)
+                # Magnitude's failures come with their meaning (`local_models.Downloads`).
+                problem = getattr(exc, "problem", None) or pull_problem(raw, run.model)
             run.failures += 1
             run.damaged += problem.passes == DAMAGED
             if run.failures <= len(self._delays) or not run.failures % 100:  # it may be days
@@ -1722,7 +1728,7 @@ class PullManager:
         self._update(
             run,
             state="done",
-            status="Downloaded, but Ollama can't run it" if warning else "Ready to use",
+            status=f"Downloaded, but {self.ENGINE} can't run it" if warning else "Ready to use",
             warning=warning,
             detail="",  # of a wait it got over
             finished=time.time(),
@@ -1740,6 +1746,7 @@ class PullManager:
     def _clear(self, run: _Run, problem: PullProblem | None) -> None:
         """Delete what a stopped download brought in, however long Ollama holds on to it."""
         error, cancelled = problem.text if problem else "", problem is None
+        tracked = self._tracked.get(run.key)
         if cancelled and run.here:
             self._say(run, "Cancelled. Removing what had arrived…")
         for delay in (*self.CLEANUP_DELAYS, None):
@@ -1760,7 +1767,12 @@ class PullManager:
                     run, "Cancelled. Some files are still in use, so Cagentic removes them later."
                 )
             return
+        self._say(run, completed=0)
         if problem:
+            if problem is DISK_FULL and tracked is not None and run.plan is not None:
+                room = tracked.room(run.plan.files)
+                if room is not None and room[0] > room[1]:  # then say how much is missing
+                    error = pull_problem(pull_repair.no_room(*room)).text
             if run.removed:
                 again = ", so a retry starts over" if problem.can_retry else ""
                 error = f"{error} What had arrived was removed{again}."
@@ -1978,18 +1990,26 @@ class PullManager:
         self._update(run, **run.progress())
         if room is not None:
             needed, free, folder = room
-            free = max(0, free - self._promised(run))
-            if needed > free:
-                raise RuntimeError(pull_repair.no_room(needed, free, folder))
+            taken = min(free, self._promised(run))
+            if needed > free - taken:
+                raise RuntimeError(pull_repair.no_room(needed, free, folder, taken))
 
     def _promised(self, run: _Run) -> int:
         """Bytes the other running downloads are still going to write."""
         with self._lock:
-            return sum(
-                max(0, e["total"] - e["completed"])
-                for key, e in self._pulls.items()
-                if e["state"] == "running" and key != run.key
-            )
+            others = [
+                (self._runs[key], entry["total"] - entry["completed"])
+                for key, entry in self._pulls.items()
+                if entry["state"] == "running" and key != run.key
+            ]
+        promised = 0
+        for other, left in others:
+            tracked, plan = self._tracked.get(other.key), other.plan
+            # On a drive without sparse files (exFAT) all of a download's room is taken from its
+            # first byte on, and what is still to come has gone from the free space already.
+            room = tracked.room(plan.files) if tracked is not None and plan is not None else None
+            promised += max(0, left) if room is None else room[0]
+        return promised
 
     def _was_installed(self, client: Any, model: str) -> bool | None:
         try:
@@ -2209,6 +2229,12 @@ class PullProblem(NamedTuple):
     can_retry: bool = True  # False: trying again can't help, whatever the person does first
 
 
+DISK_FULL = PullProblem(
+    "There isn't enough disk space for this model. Free some space or delete a model you no "
+    "longer use, then try again."
+)
+
+
 def pull_problem(message: str, model: str = "") -> PullProblem:
     """What a pull error means for the person, and for the download.
 
@@ -2227,21 +2253,21 @@ def pull_problem(message: str, model: str = "") -> PullProblem:
     hub = _has(f"{model} {message}".lower(), "hf.co", "huggingface")
     # -- this computer --
     room = re.search(
-        r"not enough space: (\d+) bytes needed in (.*), (\d+) bytes free", message or ""
+        r"not enough space: (\d+) bytes needed in (.*), (\d+) bytes free(?:, (\d+) bytes taken)?",
+        message or "",
     )
     if room:
         drive = re.match(r"([A-Za-z]:)", room[2])
         where = f"drive {drive[1].upper()}" if drive else "the drive Ollama saves models on"
+        free = f"{fmt_bytes(int(room[3]))} free"
+        if room[4]:
+            free += f", but {fmt_bytes(int(room[4]))} of that is for downloads already running"
         return said(
             f"This download needs {fmt_bytes(int(room[1]))} of disk space, and {where} has "
-            f"{fmt_bytes(int(room[3]))} free. Free some space or delete a model you no longer "
-            "use, then try again.",
+            f"{free}. Free some space or delete a model you no longer use, then try again.",
         )
     if _has(m, "no space left", "not enough space", "disk full", "disk quota", "insufficient"):
-        return said(
-            "There isn't enough disk space for this model. Free some space or delete "
-            "a model you no longer use, then try again.",
-        )
+        return DISK_FULL
     if _has(m, "file too large", "file size exceeds", "file size limit"):
         return said(
             "The drive Ollama saves models on can't hold a file this big. That is usual for "

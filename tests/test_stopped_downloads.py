@@ -289,6 +289,60 @@ def test_a_model_that_cannot_fit_is_refused_before_it_fills_the_disk(blobs, monk
     assert not ollama.started.is_set() and _names(blobs) == ["b"]
 
 
+@pytest.mark.parametrize("sparse", [True, False])
+def test_what_is_free_for_a_download_is_what_the_running_ones_leave(blobs, monkeypatch, sparse):
+    # Two that fit alone filled the disk together, hours later. The room is taken as the bytes
+    # come, except on a drive without sparse files (exFAT), where it is gone from the first on.
+    disk = type("Usage", (), {"free": 50_000_000_000})
+    monkeypatch.setattr(pull_cleanup.shutil, "disk_usage", lambda _path: disk)
+    monkeypatch.setattr(
+        pull_cleanup,
+        "_on_disk",
+        lambda path: 36_000_000_000 if path.exists() and not sparse else 0,
+    )
+    ollama = _Silent(blobs)
+    plans = {
+        MODEL: pull_repair.Plan("", {f"sha256:{NEW}": 36_000_000_000}),
+        "qwen3:8b": pull_repair.Plan("", {f"sha256:{'d' * 64}": 20_000_000_000}),
+    }
+    manager = _manager(ollama, plan=plans.get)
+    manager.start(MODEL)
+    assert ollama.started.wait(5)
+    ollama.started.clear()
+    manager.start("qwen3:8b")
+    if sparse:
+        _until(lambda: manager._pulls["qwen3:8b"]["state"] == "error")
+        assert manager._pulls["qwen3:8b"]["error"] == (
+            "This download needs 20.0 GB of disk space, and the drive Ollama saves models on has "
+            "50.0 GB free, but 36.0 GB of that is for downloads already running. Free some space "
+            "or delete a model you no longer use, then try again."
+        )
+    else:
+        assert ollama.started.wait(5)
+    assert manager._pulls[model_hub.pull_key(MODEL)]["state"] == "running"
+
+
+def test_a_disk_that_something_else_filled_names_what_is_missing(blobs, monkeypatch):
+    disk = type("Usage", (), {"free": 50_000_000_000})
+    monkeypatch.setattr(pull_cleanup.shutil, "disk_usage", lambda _path: disk)
+    ollama = _Silent(blobs)
+
+    def pull(_model):
+        yield {"status": "pulling", "digest": f"sha256:{NEW}", "total": 9, "completed": 5}
+        _half(blobs, NEW)
+        disk.free = 21_000_000_000
+        yield {"error": "write /models/blobs/sha256-1-partial: no space left on device"}
+
+    ollama.pull_stream = pull
+    plan = pull_repair.Plan("", {f"sha256:{NEW}": 36_000_000_000})
+    manager = _manager(ollama, plan=lambda _name: plan)
+    manager.start(MODEL)
+    _until(lambda: "a retry starts over" in manager.list()[0]["error"])
+    row = manager.list()[0]
+    assert "needs 36.0 GB" in row["error"] and "has 21.0 GB free." in row["error"]
+    assert row["completed"] == 0 and _names(blobs) == ["b"]
+
+
 def test_a_download_that_fails_for_good_is_removed(blobs):
     manager = _manager(_Ollama(blobs, end={"error": "no space left on device"}))
     manager.start(MODEL)
