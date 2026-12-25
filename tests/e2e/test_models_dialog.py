@@ -1157,6 +1157,55 @@ def test_a_model_that_is_still_being_tried_out_can_be_used_already(dialog: Dialo
     assert page.inner_text("#msName") == "Tiny"
 
 
+def test_a_name_that_nobody_has_leads_to_one_that_exists(dialog: Dialog) -> None:
+    """ "Gemma 3 8B" sounds right and doesn't exist. Its row told people to check the name, and left
+    the looking to them."""
+    page = dialog.page
+    why = "That model or size wasn't found. Check the name, or pick one from the list."
+    lost = {"error": why, "detail": "pull model manifest: file does not exist", "can_retry": False}
+    names = ["gemma3:8b", "somebody/notamodel:7b"]
+    dialog.says[PULLS] = {"pulls": [pull(name, "error", **lost) for name in names]}
+    dialog.open("Installed")
+    row = page.locator("#mbDownloads .mb-dl")
+    sync_api.expect(row).to_have_count(2)
+    # Only the size is wrong: the ones there are.
+    row.nth(0).get_by_role("button", name="Pick another").click()
+    sync_api.expect(page.locator("#mbDetail h3")).to_have_text("Gemma 3")
+    sync_api.expect(page.locator("#mbDetail .mb-quant code")).to_have_text("4B")
+    # The name that just failed isn't offered for download again beside them.
+    assert page.locator("#mbList .mb-direct").count() == 0
+    # Not in Ollama's library at all: what Hugging Face has by that name.
+    row.nth(1).get_by_role("button", name="Pick another").click()
+    dialog.until(
+        lambda: (SEARCH, {"q": "notamodel 7b", "sort": "trending"}) in dialog.asked, "the search"
+    )
+    assert page.get_attribute("#mbTabHf", "aria-selected") == "true"
+    assert page.input_value("#mbSearch") == "notamodel 7b"
+
+
+def test_the_pages_that_a_failed_download_speaks_of_are_a_click_away(dialog: Dialog) -> None:
+    """ "If its page asks you to accept a licence, accept it": which page, and where?"""
+    locked = "Hugging Face won't hand over this model: it is gated, private or no longer there. If its page asks you to accept a licence, accept it, add your Ollama key at huggingface.co/settings/keys, then try again."
+    old = "This model needs a newer Ollama than the one installed. Update Ollama from ollama.com/download, then download it again."
+    rows = [
+        pull("hf.co/acme/Locked-GGUF:Q4_K_M", "error", error=locked, can_retry=True),
+        pull("qwen3:8b", "error", error=old, can_retry=True),
+    ]
+    dialog.says[PULLS] = {"pulls": rows}
+    dialog.open()
+    row = dialog.page.locator("#mbDownloads .mb-dl")
+    sync_api.expect(row).to_have_count(2)
+    links = "links => links.map(a => [a.textContent, a.href, a.target])"
+    assert row.nth(0).locator("a").evaluate_all(links) == [
+        ["its page", "https://huggingface.co/acme/Locked-GGUF", "_blank"],
+        ["huggingface.co/settings/keys", "https://huggingface.co/settings/keys", "_blank"],
+    ]
+    assert row.nth(1).locator("a").evaluate_all(links) == [
+        ["ollama.com/download", "https://ollama.com/download", "_blank"]
+    ]
+    assert locked in row.nth(0).inner_text()
+
+
 def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -> None:
     """Closing the window left nothing to see of a download that goes on for half an hour."""
     row = pull("qwen3:8b", total=8 * GB, completed=2 * GB, status="Downloading…")

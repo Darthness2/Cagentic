@@ -6362,7 +6362,8 @@ function findModel(text,exact){
   const big=/^magnitude:hf:([^/]+\/[^/]+)\/(.+)$/.exec(text);
   const name=big?'https://huggingface.co/'+big[1]+'/blob/main/'+big[2]:text.replace(/^ollama:/,'');
   const tab=/^(?:https:\/\/)?(?:hf\.co|huggingface\.co)\//.test(name)?'hf':'library';
-  mb.query[tab]=name; openModels(tab,exact?'paste':'');
+  mb.query[tab]=name;
+  if(mbIsOpen()) mbSelectTab(tab,{go:exact?'paste':''}); else openModels(tab,exact?'paste':'');
 }
 function closeModels(){ closeDialog('#modelsModal'); }
 // Each search tab comes back as it was left: what was found, what was open, how far down. A look at
@@ -6714,6 +6715,7 @@ async function mbSearchLibrary(){
   const family=mb.results.find(m=>m.name.toLowerCase()===q.toLowerCase());
   if(family) mbOpenFamily(family,false,(at.name||'').split(':')[1]);
   else if(mb.goTo==='enter') $('#mbList .mb-direct button')?.focus();
+  else if(mbNoSuch(at.name)){ mb.query.hf=at.name.split('/').pop().replace(/:/g,' '); mbSelectTab('hf'); return; }
   mb.goTo='';
 }
 function mbShowLibrary(){
@@ -6752,6 +6754,8 @@ function mbRead(text){
   name=name.replace(/^library\//i,'');
   return name?{name}:{words:run<0?words.join(' '):''};
 }
+// Ollama has said that there is no such model, so its name isn't offered for download again.
+function mbNoSuch(name){ const p=mbPull(name); return !!p&&p.state==='error'&&/file does not exist/.test(p.detail||''); }
 // A name Ollama can download, or "" when the text names no model.
 function mbCleanName(text){
   const at=mbRead(text), tag=(at.file||'').split('/').pop();
@@ -6760,7 +6764,7 @@ function mbCleanName(text){
 function mbRenderLibraryList(){
   const list=$('#mbList'), typed=(mb.query.library||'').trim(), name=mbCleanName(typed), here=[...mbInstalledSet()];
   // A tag or an owner in it means one exact model. A single word is a search, unless it finds nothing.
-  const exact=/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(name)&&(/[:/]/.test(name)||!mb.results.length);
+  const exact=/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(name)&&(/[:/]/.test(name)||!mb.results.length)&&!mbNoSuch(name);
   const direct=exact?'<div class="mb-direct" data-row="'+esc(name)+'"><span class="mb-direct-text"><span>Download by its exact name</span><code>'+esc(name)+'</code></span>'+mbActionButton(name,{primary:true})+'</div>':'';
   const rows=mb.results.map((m,i)=>{
     const sizes=m.sizes.map(s=>s.toUpperCase()), fits=Object.values(m.fits||{});
@@ -7116,16 +7120,23 @@ function mbRenderDownloads(){
   // The first screen follows the same download, and so does what the message box says.
   drawFirstModel(); if(!state.settings?.model){ syncModelNeed(); renderQueue(); }
 }
+// The addresses in a reason are links, and "its page" is the model's: people were sent to a page
+// without being told which.
+function mbReason(text,model){
+  const link=(to,words)=>'<a class="mb-linkbtn" href="'+esc(to)+'" target="_blank" rel="noopener noreferrer">'+words+'</a>';
+  const hub=/^(?:hf\.co|huggingface\.co)\/([^/:]+\/[^/:]+)/i.exec(model), html=esc(text).replace(/\b(?:huggingface\.co|ollama\.com)\/[\w/-]+/g,at=>link('https://'+at,at));
+  return hub?html.replace(/\bits page\b/i,words=>link('https://huggingface.co/'+hub[1],words)):html;
+}
 function mbDownloadRow(p){
   const running=p.state==='running', name=modelTitle(p.model), of='="'+esc(p.model)+'" aria-label="';
-  const button=(act,text,cls='')=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(text+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
+  const button=(act,text,cls='',says=text)=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(says+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
   // Downloaded, but Ollama can't start it (a model newer than its llama.cpp): say why and offer
   // Delete, rather than a button whose first reply would fail. While that is being found out, a minute
   // with a big model, it is installed: too late to cancel, and good to use.
   const action=running?(p.stopping?'':p.usable?mbUseButton(p.model,'Use now',true):(p.waiting?button('pull','Try now'):'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
-    :p.blocked?button('pull','Download anyway'):p.can_retry===false?'':button('pull','Try again');
+    :p.blocked?button('pull','Download anyway'):p.can_retry===false?button('find','Pick another','','Pick another instead of'):button('pull','Try again');
   return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
-    '<span class="mb-dl-meta">'+esc(running?mbProgress(p):p.state==='error'?(p.error||p.status):(p.warning||p.status))+'</span>'+
+    '<span class="mb-dl-meta">'+(running?esc(mbProgress(p)):mbReason(p.state==='error'?(p.error||p.status):(p.warning||p.status),p.model))+'</span>'+
     '<span class="mb-dl-actions">'+action+(running?'':'<button class="icon-btn mb-dl-x" type="button" data-dismiss'+of+'Dismiss '+esc(name)+'" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>')+'</span></div>'+
     (running?'<div class="mb-bar'+(p.total||p.waiting?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+mbPercent(p)+'" aria-label="'+esc(name)+'"><i style="width:'+mbPercent(p)+'%"></i></div>':'')+
     // The exact words, for searching or a bug report; the sentence above is for reading.
@@ -7134,6 +7145,7 @@ function mbDownloadRow(p){
 function mbBindDownloads(box){
   box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>mbCancel(b.dataset.cancel));
   box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=()=>mbDismiss(b.dataset.dismiss));
+  box.querySelectorAll('[data-find]').forEach(b=>b.onclick=()=>findModel(b.dataset.find,true));
   mbBindActions(box);
 }
 // Cancelling deletes what has arrived, so past a gigabyte it takes a second yes.
