@@ -119,6 +119,18 @@ def test_hugging_faces_limit_says_how_long_it_lasts(monkeypatch, headers, wait):
     )
 
 
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_a_name_that_does_not_exist_is_no_question_of_a_licence(monkeypatch, status):
+    # "unsloth/Qwen3-0.6-GGUF", a slip for Qwen3-0.6B: Hugging Face says 401 to somebody without an
+    # account, and the app said that the repository was gated.
+    refusal = requests.Response()
+    refusal.status_code = status
+    monkeypatch.setattr(model_hub.requests, "get", lambda *a, **k: refusal)
+    model_hub.clear_cache()
+    with pytest.raises(model_hub.NoSuchRepo, match="no such repository .*, or it is private"):
+        model_hub.repository("unsloth/Qwen3-0.6-GGUF")
+
+
 def test_a_file_is_as_large_as_what_its_download_fetches(monkeypatch):
     # Muse Glimmer 1.5, Dec 2026: "15.7 GB" in the list, 19.5 GB in the download bar. The part
     # that reads images comes along, one of them, and it takes its place on the graphics card.
