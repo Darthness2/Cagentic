@@ -458,6 +458,38 @@ def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw
     assert gw._model_spec == GEMMA
 
 
+def test_a_model_that_cant_run_here_says_so_in_the_menu(gw, pg) -> None:
+    """The Installed tab said "Can't run" and the menu "Runs well". Choosing it there was refused
+    after the menu had closed, and the header showed its name for a moment."""
+    why = 'Ollama can\'t run this model yet: it is built in a new way ("dory9").'
+    asked = []
+    pg.on("request", lambda r: asked.append(r.url) if r.url.endswith("/api/model") else None)
+
+    def cant(route):
+        answer = route.fetch()
+        catalog = answer.json()
+        for m in catalog["groups"][0]["models"]:
+            if m["spec"] == GEMMA:
+                m["unsupported"] = why
+        route.fulfill(response=answer, json=catalog)
+
+    pg.route("**/api/models/catalog", cant)
+    pg.click("#modelSwitch")
+    row = pg.locator(f'#mmList [data-m="{GEMMA}"]')
+    expect(row.locator(".mm-facts")).to_contain_text("Can\u2019t run")
+    assert "Runs" not in row.inner_text()
+
+    row.click()
+
+    expect(row.locator(".mm-facts")).to_have_text(why)
+    expect(pg.locator("#msName")).to_have_text("Qwen3 0.6B")
+    assert asked == []
+    # The row was drawn anew under the mouse, and the keyboard is still in the menu.
+    expect(pg.locator("#mmSearch")).to_be_focused()
+    pg.keyboard.press("Escape")
+    expect(pg.locator("#modelMenu")).to_be_hidden()
+
+
 TOO_BIG = "This model ran out of memory. Lower the context length in Settings > Tuning, or use a smaller model."
 DAMAGED = (
     "Ollama can't open this model, because its file isn't complete. Delete the model and "

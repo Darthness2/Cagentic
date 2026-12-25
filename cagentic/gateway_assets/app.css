@@ -3265,6 +3265,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* What the model is doing in memory matters more than its size on the disk. */
 .mem-detail:not(.hidden) + .mm-facts { display: none; }
 .mem-detail.is-bad, .mm-facts.is-bad { color: var(--hot); }
+.mm-item.cant .mm-name { color: var(--text-dim); }
 .mem-detail.is-in::before {
   content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px;
   border-radius: var(--r-pill); background: var(--ok); vertical-align: 1px;
