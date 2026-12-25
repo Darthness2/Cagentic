@@ -416,8 +416,10 @@ def test_setup_dry_run_does_not_save(monkeypatch, capsys):
 
 
 def test_public_setup_flag_runs_the_guided_wizard(tmp_path, monkeypatch):
-    answers = iter(["test-model", "Alex", str(tmp_path), "n"])
+    answers = iter(["Alex", str(tmp_path)])
     saved: list[dict] = []
+    chosen = cli.model_choice.Model("test-model", "test-model")
+    monkeypatch.setattr(cli.model_choice, "choose", lambda *_args, **_kwargs: chosen)
     monkeypatch.setattr(cli.config, "load", lambda: {})
     monkeypatch.setattr(cli.config, "save", lambda cfg: saved.append(copy.deepcopy(cfg)))
     monkeypatch.setattr(cli.ui, "input_prompt", lambda *_args, **_kwargs: next(answers))
@@ -1361,6 +1363,8 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/model": "/model",
         "/models": "/models",
         "/pull": "/pull ../nothing",
+        "/load": "/load openai:nothing",
+        "/unload": "/unload openai:nothing",
         "/host": "/host",
         "/stream": "/stream on",
         "/config": "/config",
@@ -1379,6 +1383,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
     # which is the path this smoke test is here to check.
     (tmp_path / "AGENTS.md").write_text("# already here\n", encoding="utf-8")
 
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
     monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)

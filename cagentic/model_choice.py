@@ -52,7 +52,7 @@ from .providers import (
     on_this_computer,
     parse_model,
 )
-from .terminal_models import display_name, size_text
+from .terminal_models import EMBEDS, display_name, size_text
 
 _LIST = "/models shows what there is"
 LOCAL = "On this computer"
@@ -77,7 +77,8 @@ class Unusable(Exception):
     `choices` holds the models it could have meant, and `missing` the name of one that isn't here
     but may be downloadable. `in_chat` and `outside` say what to do next, because a slash command
     can't be typed at the shell's prompt, nor an option in the chat. `asked` is for what an engine
-    that was asked just now had to say: asking it again would only take as long again.
+    that was asked just now had to say: asking it again would only take as long again. `near` is
+    the model that a slip of the finger most likely meant.
     """
 
     def __init__(
@@ -89,6 +90,7 @@ class Unusable(Exception):
         in_chat: str = "",
         outside: str = "",
         asked: bool = False,
+        near: str = "",
     ) -> None:
         super().__init__(message)
         self.choices = choices or []
@@ -96,6 +98,7 @@ class Unusable(Exception):
         self.in_chat = in_chat
         self.outside = outside or in_chat
         self.asked = asked
+        self.near = near
 
 
 def same(spec: str, other: str) -> bool:
@@ -197,8 +200,9 @@ def _trouble(host: str, problem: str, stopped: bool) -> Unusable:
     """Why Ollama's list didn't come, with what to do about it in a terminal."""
     from . import desktop
 
-    here = desktop._is_local_host(host)
-    if stopped and here and not (desktop.ollama_launch_command() or desktop._is_a_service(host)):
+    # Anywhere but at the usual address, a wrong address is likelier than no Ollama.
+    usual = desktop._is_local_host(host) and urlparse(host).port == 11434
+    if stopped and usual and not (desktop.ollama_launch_command() or desktop._is_a_service(host)):
         page = desktop.OLLAMA_DOWNLOAD_URL
         return Unusable(
             problem,
@@ -211,14 +215,23 @@ def _trouble(host: str, problem: str, stopped: bool) -> Unusable:
         return Unusable(
             problem, in_chat="it may be busy; try again in a minute, or restart it", asked=True
         )
-    if here and urlparse(host).port == 11434:
+    if usual:
         return Unusable(problem, asked=True)  # it says what to do
     return Unusable(
         problem,
-        in_chat="is that address right? /host changes it",
-        outside="is that address right? It comes from --host, OLLAMA_HOST or your settings",
+        in_chat=f"is {host} the right address? /host changes it",
+        outside=f"is {host} the right address? It comes from --host, OLLAMA_HOST or your settings",
         asked=True,
     )
+
+
+def what_to_do(host: str, problem: str, stopped: bool) -> str:
+    """*problem* with the next step behind it, for a place that has one line for both."""
+    return in_one_line(problem, _trouble(host, problem, stopped).in_chat)
+
+
+def in_one_line(problem: object, step: str) -> str:
+    return f"{problem} {step[:1].upper()}{step[1:]}".strip()
 
 
 def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
@@ -228,14 +241,7 @@ def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
         details: dict = raw if isinstance(raw, dict) else {}
         name, size = str(row["name"]), int(row.get("size") or 0)
         family, away = str(details.get("family") or ""), bool(row.get("remote_host"))
-        if not can_chat(row):
-            cant = "It only makes embeddings, which are for searching, so it can't chat."
-        elif name.startswith(("hf.co/", "huggingface.co/")):
-            # Ollama's own library only has what Ollama runs, so that isn't asked.
-            digest = str(row.get("digest") or "")
-            cant = ollama_support.installed_problem(client, name, family, digest)
-        else:
-            cant = ""
+        cant = ollama_support.listed_problem(client, row) if can_chat(row) else EMBEDS
         models.append(
             _model(
                 name,
@@ -363,6 +369,23 @@ def find(typed: str, models: list[Model]) -> list[Model]:
     return [m for m in models if words and all(w in f"{m.spec} {m.name}".casefold() for w in words)]
 
 
+def in_memory(typed: str, cfg: dict, *, shown: list[str] | None = None) -> str:
+    """The model that *typed* means of those in memory, which can be one that nobody chats with."""
+    inside = terminal_models.engines(cfg).inside()
+    number = _number(typed)
+    if number is not None:
+        return _row(number, shown if shown is not None else inside)
+    if not inside or parse_model(typed)[0] in CLOUD:
+        return typed  # `Engines.unload` says what about it
+    found = find(typed, [Model(spec, display_name(spec)) for spec in inside])
+    if len(found) == 1:
+        return found[0].spec
+    raise Unusable(
+        f"'{typed}' fits more than one model in memory." if found else f"{typed} isn't in memory.",
+        in_chat=_names(found or [Model(spec, display_name(spec)) for spec in inside], "in memory"),
+    )
+
+
 def _number(typed: str) -> int | None:
     text = typed.strip().removeprefix("#")
     return int(text) if text.isdecimal() else None
@@ -447,8 +470,9 @@ def _not_installed(typed: str, models: list[Model]) -> Unusable:
     # Wide enough for a slip of the finger, and too narrow to offer 8b for 14b.
     names = {m.name.casefold(): m.name for m in models if not m.cant}
     near = difflib.get_close_matches(name.casefold(), names, n=1, cutoff=0.85)
-    if near:
-        message += f" Did you mean {names[near[0]]}?"
+    meant = next((m for m in models if near and m.name == names[near[0]]), None)
+    if meant:
+        message += f" Did you mean {meant.name}?"
     # A single word is somebody looking for an installed model, unless it names one of Ollama's.
     known = any(name.casefold() == entry["name"] for entry in model_hub.OLLAMA_LIBRARY)
     full = known or ":" in name or "/" in name
@@ -456,6 +480,7 @@ def _not_installed(typed: str, models: list[Model]) -> Unusable:
     return Unusable(
         message,
         missing=missing,
+        near=meant.spec if meant else "",
         in_chat=_LIST,
         outside=f"download it with: ollama pull {missing}"
         if missing
@@ -509,13 +534,16 @@ def _suggested(cfg: dict) -> list[Model]:
     ]
 
 
-def _found(words: str, cfg: dict) -> list[Model]:
-    """Models to download that several words fit: the top of what the app's search shows."""
+def _found(typed: str, cfg: dict) -> list[Model]:
+    """Models to download that somebody can mean by *typed*: the top of what the app's search
+    shows."""
+    machine, context = terminal_models.this_computer(cfg)
     trouble, repos = "", []
-    with ui.Spinner(f"looking for {words}"):
-        families = model_hub.search_library(words, *terminal_models.this_computer(cfg))[:4]
+    with ui.Spinner(f"looking for {typed}"):
+        families = model_hub.search_library(typed, machine, context)[:4]
         try:
-            repos = model_hub.group_repos(model_hub.search_hf(words, limit=100))[:6]
+            here = model_hub.Here(machine, context)
+            repos = model_hub.find(typed, here=lambda: here)["results"]
         except model_hub.HubError as exc:
             trouble = str(exc)
     if trouble:
@@ -525,39 +553,73 @@ def _found(words: str, cfg: dict) -> list[Model]:
         size = row["best"] or next(iter(row["about"]))
         spec = f"{row['name']}:{size}" if size else row["name"]
         facts = f"about {size_text(row['about'][size])} · {row['desc']}"
-        found.append(Model(spec, spec, facts, group="Ollama's library"))
-    for repo in repos:
+        notes = tuple(filter(None, [_Here.FIT.get(row["fits"][size])]))
+        found.append(Model(spec, spec, facts, group="Ollama's library", notes=notes))
+    for repo in [r for r in repos if not r["cannot_chat"] and r["fit"] != "no"][:6]:
         spec, by = f"hf.co/{repo['id']}", repo["author"]
         facts = f"{by} · {repo['downloads']:,} downloads"
         found.append(Model(spec, display_name(spec, ()), facts, group="Hugging Face"))
     return found
 
 
-def pull(typed: str, cfg: dict) -> str:
-    """Download what *typed* means. Without a name it is one of the models that suit this computer,
-    and with words that are no name one of those they fit.
+def _pick_download(typed: str, cfg: dict) -> str:
+    """Ask which model to download, of those that *typed* finds or that suit this computer."""
+    offers = _found(typed, cfg) if typed else _suggested(cfg)
+    if not offers:
+        why = "nothing like that was found" if typed else "what suits this computer best is here"
+        ui.meta(f"{why}; /pull with a few words searches, like: qwen coder")
+        return ""
+    print()
+    ui.heading("Download a model")
+    shown = show(offers)
+    print()
+    ui.meta("or any other name from ollama.com/library or huggingface.co")
+    typed = ui.input_prompt("Number or name to download").strip()
+    number = _number(typed)
+    try:
+        return typed if number is None else _row(number, shown)
+    except Unusable as exc:
+        ui.warn(str(exc))
+        return ""
 
-    Answers the name it can be used by, or "". Ctrl+C and Ctrl+D go through to the caller.
+
+def fetch(typed: str, cfg: dict, *, ask: bool = True) -> str:
+    """Download what *typed* means, and answer the name it can be used by now, or "".
+
+    Words that are no name, and a name that leads nowhere, lead to a list of what they can have
+    meant. *ask* as for `Engines.fetch`. Ctrl+C and Ctrl+D go through to the caller.
     """
-    if not typed or " " in clean_model_name(typed):
-        offers = _found(typed, cfg) if typed else _suggested(cfg)
-        if not offers:
-            ui.warn(f"Nothing was found for {typed}." if typed else "There is nothing to suggest.")
-            return ""
-        print()
-        ui.heading("Download a model")
-        shown = show(offers)
-        print()
-        ui.meta("or any other name from ollama.com/library or huggingface.co")
-        typed = ui.input_prompt("Number or name to download").strip()
-        number = _number(typed)
-        if number is not None:
-            try:
-                typed = _row(number, shown)
-            except Unusable as exc:
-                ui.warn(str(exc))
-                return ""
-    return terminal_models.engines(cfg).fetch(typed, ask=False) if typed else ""
+    while typed:
+        if " " in clean_model_name(typed):
+            typed, ask = _pick_download(typed, cfg), False
+            continue
+        try:
+            return terminal_models.engines(cfg).fetch(typed, ask=ask)
+        except terminal_models.NoSuchModel as exc:
+            ui.warn(str(exc))
+            typed, ask = _pick_download(typed, cfg), False
+    return ""
+
+
+def pull(typed: str, cfg: dict) -> Model | None:
+    """What `/pull` does: `fetch`, where no name at all is one of the models that suit this
+    computer. Answers the model when it can be used now."""
+    if not local_models.is_big(typed):
+        # A download waits for an Ollama that went away. One that isn't there is said.
+        trouble = local(cfg, wake=True)[1]
+        if trouble:
+            ui.warn(str(trouble))
+            if trouble.in_chat:
+                ui.meta(trouble.in_chat)
+            return None
+    fetched = fetch(typed or _pick_download("", cfg), cfg, ask=False)
+    if not fetched:
+        return None
+    try:
+        return resolve(fetched, cfg, exact=True, wake=False)
+    except Unusable as exc:  # what a model is for is only known for sure once it is here
+        ui.warn(str(exc))
+        return None
 
 
 def choose(
@@ -567,11 +629,13 @@ def choose(
     among: list[Model] | None = None,
     trouble: Unusable | None = None,
     first: bool = False,
+    near: str = "",
 ) -> Model:
     """Ask which model to use until the answer is one that can be talked to.
 
-    *current* is the one marked in the list and taken on Enter, *among* the few to list when the
-    name already given fits those, and *trouble* why Ollama has none to add. On a *first* start
+    *current* is the one marked in the list and taken on Enter, *near* the one that a slip most
+    likely meant, which Enter takes first. *among* are the few to list when the name already given
+    fits those, and *trouble* is why Ollama has none to add. On a *first* start
     with just one model there is nothing to ask. Raises `Unusable` when there is nothing to choose
     from; Ctrl+C and Ctrl+D go through to the caller.
     """
@@ -605,7 +669,8 @@ def choose(
     print()
     default = ""
     if usable:
-        start = next((s for s in shown if current and same(s, current)), "")
+        start = near if near in shown else ""
+        start = start or next((s for s in shown if current and same(s, current)), "")
         start = start or desktop.pick_installed_model([m.row for m in usable if m.row]) or shown[0]
         default = str(shown.index(start) + 1)
         ui.meta("or type another model's name, like qwen3:8b, to download it")
@@ -621,17 +686,24 @@ def choose(
             return resolve(answer, cfg, shown=shown)
         except Unusable as exc:
             missing = exc.missing
-            if not (offers and missing):
+            if offers and not (exc.choices or exc.asked) and _number(answer) is None:
+                missing = missing or answer  # nothing is here, so it is a download or a search
+            else:
                 ui.warn(str(exc))
             if exc.choices:
                 shown, default = show(exc.choices, current), ""
                 print()
+            elif exc.near in shown:
+                default = str(shown.index(exc.near) + 1)  # Enter is a yes to "Did you mean"
             elif not missing and exc.outside:
                 ui.meta(exc.outside)
         # Asked for a download, a name is an answer. Asked for a model, it may be a slip.
-        fetched = missing and terminal_models.engines(cfg).fetch(missing, ask=not offers)
+        fetched = missing and fetch(missing, cfg, ask=not offers)
         if fetched:
-            return resolve(fetched, cfg)
+            try:
+                return resolve(fetched, cfg)
+            except Unusable as exc:
+                ui.warn(str(exc))
 
 
 def project_model(workspace: Path) -> str:
@@ -673,7 +745,7 @@ def prepare(
         except Unusable as exc:
             if ask or not saved:
                 ui.warn(f"This project is set to {project}. {exc}")
-    among, trouble = None, None
+    among, trouble, near = None, None, ""
     if named or saved:
         try:
             return resolve(named or saved, cfg, exact=not named).spec, False
@@ -686,11 +758,11 @@ def prepare(
                 trouble = exc  # said beside what there is to choose from without that engine
             else:
                 ui.warn(str(exc))
-            among = exc.choices
+            among, near = exc.choices, exc.near
     elif not ask:
         raise Unusable(
             "No model is chosen yet.",
             outside="choose one with: cagentic --setup, or name one with -m",
         )
     first = not (named or saved)
-    return choose(cfg, among=among, trouble=trouble, first=first).spec, not named
+    return choose(cfg, among=among, trouble=trouble, first=first, near=near).spec, not named

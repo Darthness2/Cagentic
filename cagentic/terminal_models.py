@@ -22,7 +22,7 @@ import re
 import signal
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -39,7 +39,17 @@ from . import (
     ui,
 )
 from .fmt import fmt_bytes
-from .providers import build_client, list_all_models, ollama_host, on_this_computer
+from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon
+from .providers import (
+    build_client,
+    list_all_models,
+    ollama_host,
+    on_this_computer,
+    parse_model,
+    sent_to,
+)
+
+EMBEDS = "It only makes embeddings, which are for searching, so it can't chat."
 
 
 def display_name(spec: str, others: Iterable[str] | None = None) -> str:
@@ -75,6 +85,12 @@ def _build_of(spec: str) -> str:
 
 def size_text(size: float) -> str:
     return fmt_bytes(size) if size else ""
+
+
+def _key(spec: str) -> str:
+    """One key per model, for a spec and for a row of what is in memory."""
+    provider, name = parse_model(spec)
+    return model_memory.model_key(spec if provider == "magnitude" else name)
 
 
 def this_computer(cfg: dict) -> tuple[hardware.Hardware, int]:
@@ -168,6 +184,39 @@ def _yes(question: str, *, enter: bool = False) -> bool:
     return answer in ("y", "yes") or enter and not answer
 
 
+# What a load waits for beside the loading, in the app's words (`loadWaits` in app.js).
+_WAITS = {
+    "room": "making room in memory",
+    "load": "waiting for another model to finish loading",
+    "reply": "waiting for an answer to finish",
+}
+
+
+_SLOW = "Ollama is slow to answer. It may be busy; try again in a minute."
+
+
+def _on_its_way(spec: str, row: dict) -> str:
+    """ "loading Qwen4-35B-A3B into memory (36 GB)", or what that waits for."""
+    why = row.get("waits_for")
+    if why == "engine":
+        return "starting Magnitude" if local_models.is_big(spec) else "starting Ollama"
+    size = size_text(row.get("file_size") or 0)
+    loading = f"loading {display_name(spec)} into memory" + (f" ({size})" if size else "")
+    return _WAITS.get(str(why), loading)
+
+
+def _how(row: dict) -> str:
+    """How a loaded model is there, as the app's list has it: " (24 GB, partly on the processor)"."""
+    share = 0 if _is_apple_silicon() else row["cpu_percent"]
+    slow = "partly on the processor" if 0 < share < 100 else "on the processor" if share else ""
+    said = ", ".join(filter(None, [size_text(row["size"]), slow]))
+    return f" ({said})" if said else ""
+
+
+class NoSuchModel(ValueError):
+    """Nothing can be downloaded by that name, so something else was meant."""
+
+
 @dataclass(frozen=True)
 class Offer:
     """A model that can be downloaded, under the name the downloader takes."""
@@ -177,6 +226,7 @@ class Offer:
     fit: str = ""  # as `hardware.verdict` has it, "" where nothing is known
     why: str = ""  # the sentence to that
     chosen: str = ""  # why this size, when the name left that open
+    cant: str = ""  # why nobody can chat with it
     here: bool = False  # on this computer already, so this only looks for a newer version
 
     def __str__(self) -> str:
@@ -221,31 +271,188 @@ class Engines:
     """The downloads of this run, for whichever settings it has at the moment."""
 
     TIDYING = 20.0  # seconds to wait for the files of a stopped download to go
+    LOOK_EVERY = 0.2  # seconds between two looks at a load
 
     def __init__(self, cfg: dict) -> None:
         self.cfg = cfg
-        self.pulls = model_hub.ollama_downloads(self._ollama, ensure_ollama=self._wake_ollama)
+        self.pulls = model_hub.ollama_downloads(
+            self._ollama, ensure_ollama=lambda: self._wake_ollama() == ""
+        )
         self.big_pulls = local_models.Downloads(closes="its terminal")
-        self.memory = model_memory.ModelMemory(self._ollama)
-        self.big_memory = local_models.Memory()
+        self.memory: model_memory.ModelMemory = model_memory.ModelMemory(
+            self._ollama,
+            make_room=lambda hold: self._make_room(self.big_memory, hold),
+            start_ollama=self._wake_ollama,
+        )
+        self.big_memory: local_models.Memory = local_models.Memory(
+            make_room=lambda: self._make_room(self.memory)
+        )
 
     def _ollama(self) -> Any:
         return build_client(self.cfg, "ollama")
 
-    def _wake_ollama(self) -> bool:
-        from .desktop import wake_ollama
+    def _wake_ollama(self) -> str:
+        from .desktop import ollama_state, wake_ollama
+        from .model_choice import what_to_do
 
-        return wake_ollama(self._ollama()) == ""
+        client = self._ollama()
+        problem = wake_ollama(client)
+        return problem and what_to_do(client.host, problem, ollama_state(client) == "stopped")
 
     def in_memory(self) -> dict[str, str]:
         """What is in memory, or on its way in or out, by the model's key: "loaded", "loading"…
 
         Waits a second for an engine that is slow to answer, and then goes by its last answer.
         """
+        return {_key(row["name"]): row["state"] for row in self._rows()}
+
+    def inside(self) -> list[str]:
+        """The specs of what is in memory, or on its way in or out."""
+        return [row["name"] for row in self._rows() if row["state"] != "error"]
+
+    def _rows(self) -> list[dict]:
         rows = self.memory.rows()
-        if magnitude.executable() is not None:
-            rows += self.big_memory.rows()
-        return {model_memory.model_key(row["name"]): row["state"] for row in rows}
+        return rows + (self.big_memory.rows() if magnitude.executable() is not None else [])
+
+    def _make_room(self, other: Any, hold: Callable[[str], bool] = lambda waits_for: True) -> None:
+        """Before a load by one engine: have the *other* free what it holds, as the app does (see
+        `Gateway._make_room`). Each sizes a model against the memory that is free."""
+        if magnitude.executable() is None:
+            return
+        asked: set[str] = set()
+        why, end = "", time.monotonic() + model_memory.UNLOAD_GRACE
+        while hold(why) and time.monotonic() < end:
+            inside = [r["name"] for r in other.rows() if r["state"] != "error"]
+            if not inside:
+                return
+            for name in inside:
+                if name not in asked:
+                    asked.add(name)
+                    other.unload(name)
+            why = "room"
+            time.sleep(0.1)
+
+    def _memory_of(self, spec: str) -> Any:
+        return self.big_memory if local_models.is_big(spec) else self.memory
+
+    def _inside(self, spec: str) -> tuple[dict, bool]:
+        """A model's row, {} when it isn't in memory or on its way, and whether its engine tells."""
+        if local_models.is_big(spec):
+            rows, tells = self.big_memory.rows(), True
+        else:
+            status = self.memory.status()
+            rows, tells = status["models"], status["ollama"] != "slow"
+        return next((r for r in rows if _key(r["name"]) == _key(spec)), {}), tells
+
+    def bring_in(self, spec: str, stopping: Callable[[], bool] = lambda: False) -> float:
+        """Have a local model in memory, and say meanwhile what that waits for.
+
+        Answers how many seconds it took; 0 when it was there. Ctrl+C, or a yes from *stopping*,
+        ends the load. Raises OllamaError when the model can't be loaded.
+        """
+        row, tells = self._inside(spec)
+        there = row.get("state") == "loaded" and not row["reload"]
+        _ours.setdefault(_key(spec), not there)
+        if there or not (row or tells):
+            return 0.0  # it is there, or nobody can tell: then the message itself loads it
+        _ours[_key(spec)] = True
+        memory, name = self._memory_of(spec), parse_model(spec)[1]
+        began, loaded = time.monotonic(), False
+        memory.load(name)
+        try:
+            with ui.Spinner(_on_its_way(spec, {})) as line:
+                while not loaded and not stopping():
+                    row, tells = self._inside(spec)
+                    if row.get("state") == "error":
+                        failed = OllamaError(row["error"], retry=False)
+                        failed.code = row["code"]
+                        raise failed
+                    loaded = row.get("state") == "loaded" or tells and not row
+                    line.set_label(_on_its_way(spec, row))
+                    if not loaded:
+                        time.sleep(self.LOOK_EVERY)
+        finally:
+            if not loaded and row.get("state") != "error":
+                with contextlib.suppress(OllamaError):
+                    memory.unload(name)  # which hangs up on the load
+        return time.monotonic() - began
+
+    def get_ready(self, engine: Any) -> int:
+        """For `QueryEngine.get_ready`: a message has its model loaded as a step of its own.
+
+        Asked while it isn't in memory, its engine loads it first and says nothing until that is
+        done: "thinking", for the minutes that a large one takes. Answers the milliseconds.
+        """
+        spec = str(engine.state.active_model_spec or engine.model)
+        if parse_model(spec)[0] not in ("ollama", "magnitude") or sent_to(spec):
+            return 0
+        took = self.bring_in(spec, engine.stopping)
+        if isinstance(engine.client, OllamaClient):
+            engine.client.use_briefly(engine.model)  # also when it is stopped before the reply
+        return int(took * 1000)
+
+    def load(self, spec: str) -> bool:
+        """What `/load` does. Answers whether the model is in memory now."""
+        name = display_name(spec)
+        if sent_to(spec):
+            ui.info(f"{name} runs in the cloud, so it takes up no memory here.")
+            return False
+        try:
+            self.bring_in(spec)
+        except KeyboardInterrupt:
+            ui.warn(f"Stopped loading {name}.")
+            return False
+        except OllamaError as exc:
+            ui.error(str(exc))
+            return False
+        row, tells = self._inside(spec)
+        if not row:
+            gone = f"{name} left memory again. Another program may have needed the room."
+            ui.warn(gone if tells else _SLOW)
+            return False
+        ui.info(f"{name} is in memory{_how(row)}.")
+        return True
+
+    def unload(self, spec: str = "") -> None:
+        """What `/unload` does: free one model, or without a name all of them."""
+        if spec and sent_to(spec):
+            ui.info(f"{display_name(spec)} runs in the cloud, so it takes up no memory here.")
+            return
+        rows = [r for r in self._rows() if r["state"] != "error"]
+        inside = [r for r in rows if not spec or _key(r["name"]) == _key(spec)]
+        for row in inside:
+            self._free(row)
+        if inside:
+            return
+        if self.memory.status()["ollama"] == "slow":
+            ui.warn(_SLOW)
+        elif spec:
+            ui.info(f"{display_name(spec)} isn't in memory.")
+        else:
+            ui.info("There is no model in memory.")
+
+    def _free(self, row: dict) -> None:
+        spec, name, size = row["name"], display_name(row["name"]), size_text(row["size"])
+        try:
+            self._memory_of(spec).unload(spec)
+            with ui.Spinner(f"unloading {name}") as line:
+                while (row := self._inside(spec)[0]) and not row["error"]:
+                    if row["waits_for"] == "reply":
+                        line.set_label(f"unloading {name}: {_WAITS['reply']}")
+                    time.sleep(self.LOOK_EVERY)
+        except KeyboardInterrupt:
+            ui.meta(f"{name} goes as soon as nothing uses it any more")
+        except OllamaError as exc:
+            ui.error(str(exc))
+        else:
+            if row:
+                ui.warn(f"{name} is still in memory. {row['error']}")
+            else:
+                ui.info(f"{name} is unloaded" + (f", which frees {size}." if size else "."))
+
+    def reply_over(self) -> None:
+        """Call this after every reply: with "Unload right away", now is when that is."""
+        self.memory.reply_over()
 
     def _pulls_of(self, model: str) -> model_hub.PullManager:
         return self.big_pulls if local_models.is_big(model) else self.pulls
@@ -258,19 +465,25 @@ class Engines:
         """Download what *typed* means, and answer the name it can be used by now, or "".
 
         *ask* is for a name that may have been a slip: it was given to choose a model, not to
-        download one. What costs more than the time is asked in any case.
+        download one. What costs more than the time is asked in any case. Raises NoSuchModel.
         """
         try:
             with ui.Spinner("looking it up"):
                 offer = self._look_up(typed)
+        except NoSuchModel:
+            raise
         except ValueError as exc:
             ui.warn(str(exc))
             return ""
-        return offer.model if self._agreed(offer, ask) and self.download(offer.model) else ""
+        ready = self._agreed(offer, ask) and self.download(offer.model)
+        return offer.model if ready and not offer.cant else ""
 
     def _agreed(self, offer: Offer, ask: bool) -> bool:
         if offer.here:
             return True
+        if offer.cant:
+            ui.warn(f"{display_name(offer.model, ())} can't be used here. {offer.cant}")
+            return not ask and _yes("Download it anyway?")
         if local_models.is_big(offer.model) and magnitude.executable() is None:
             ui.info(
                 "This model is too big to run the usual way, so it needs one more free program: "
@@ -317,7 +530,9 @@ class Engines:
                 chosen = (
                     f"{family} comes in {others + 1} sizes, and this one suits this computer best"
                 )
-        return Offer(name, row["about"][size], row["fits"][size], row["fit_notes"][size], chosen)
+        cant = EMBEDS if "embedding" in row["caps"] else ""
+        fit, why = row["fits"][size], row["fit_notes"][size]
+        return Offer(name, row["about"][size], fit, why, chosen, cant)
 
     def _on_the_hub(self, name: str, repo: str, tag: str, have: set[str]) -> Offer:
         """The file of a repository that *tag* names, or the one that suits this computer best, by
@@ -328,9 +543,12 @@ class Engines:
         except model_hub.HubError as exc:
             if isinstance(exc.__cause__, requests.RequestException):
                 return Offer(name)  # offline: the download itself says so, and waits for the line
-            raise ValueError(str(exc)) from exc
+            unknown = isinstance(exc, model_hub.NoSuchRepo)
+            raise (NoSuchModel if unknown else ValueError)(str(exc)) from exc
         if info["cannot_chat"]:
-            raise ValueError(info["cannot_chat"])
+            # A maker's own page has no GGUF file. What others made of it is what was meant.
+            other = info["cannot_chat"] == model_hub.cannot_chat({}, [])
+            raise (NoSuchModel if other else ValueError)(info["cannot_chat"])
         kind = info["architecture"]
         about = {"context": context, "longest": info["context_length"]}
         info = model_hub.fit_quants(info, machine, architecture=kind, **about)
@@ -384,7 +602,13 @@ class Engines:
                 self._watch(model, line)
         except KeyboardInterrupt:
             self._stop(model)
-        return self._say_how_it_ended(self._row(model) or row)
+        row = self._row(model) or row
+        if row["state"] == "error" and "file does not exist" in row["detail"]:
+            raise NoSuchModel(f"There is no {display_name(model)} to download.")
+        self._say_how_it_ended(row)
+        if row["state"] == "done" and row["warning"]:
+            self._offer_to_delete(row)
+        return bool(row["usable"])
 
     def _watch(self, model: str, line: _Line) -> None:
         told: set[str] = set()
@@ -412,7 +636,25 @@ class Engines:
                 while not pulls.over(model) and time.monotonic() < end:
                     time.sleep(0.05)
 
-    def _say_how_it_ended(self, row: dict) -> bool:
+    def _offer_to_delete(self, row: dict) -> None:
+        """A model that turned out to be no use takes up its gigabytes all the same."""
+        model = row["model"]
+        if not _yes("Delete it?", enter=not row["status"].startswith("Already")):
+            return
+        try:
+            with ui.Spinner("deleting"):
+                if local_models.is_big(model):
+                    magnitude.engine.delete(local_models.bare(model))
+                else:
+                    # Windows won't remove a file that a loaded model still has open.
+                    self.memory.free(model)
+                    self._ollama().delete_model(model)
+        except (OllamaError, RuntimeError) as exc:
+            ui.error(str(exc))
+        else:
+            ui.info(f"Deleted {display_name(model)}.")
+
+    def _say_how_it_ended(self, row: dict) -> None:
         name = display_name(row["model"])
         if row["state"] == "cancelled":
             how, _, rest = row["status"].partition(". ")
@@ -425,7 +667,6 @@ class Engines:
             ui.info(f"{name} is already on this computer.")
         else:
             ui.info(f"{name} is ready.")
-        return bool(row["usable"])
 
     def close(self) -> None:
         """This run is over: what is still on its way is stopped, and removed."""
@@ -437,6 +678,16 @@ class Engines:
 
 
 _engines: Engines | None = None
+
+
+# By model: whether this run had it loaded. False for one that was in memory before its first use.
+_ours: dict[str, bool] = {}
+
+
+def may_free(model: str) -> bool:
+    """Whether the end of this run frees *model*. Closing a terminal took the model away from the
+    app beside it, which had loaded it, after a single message to the same one."""
+    return _ours.get(_key(model), True)
 
 
 def engines(cfg: dict) -> Engines:
