@@ -1742,7 +1742,7 @@ function showEmpty() {
   const who=(state.userName||'').trim().split(/\s+/)[0];
   wrap.innerHTML=
     '<h1 class="j-empty-title">What should we work on'+(who?', '+esc(who):'')+'?</h1>'+
-    '<p class="j-empty-sub">Start with a thought or choose a direction below.</p>';
+    '<p class="j-empty-sub">Start with a thought<span class="j-empty-or"> or choose a direction below</span>.</p>';
   log.appendChild(wrap);
   const promptList=$('#starterPromptList');
   if(!promptList) return;
@@ -2652,8 +2652,12 @@ function speak(text){
 let _speechRun=0;
 function populateVoiceSelect(){
   const sel=$('#setVoice'); if(!sel) return;
+  // Every voice, this device's language first. Only the English ones used to be listed, so
+  // someone who chats in Dutch could not pick the Dutch voice they have.
+  const mine=(navigator.language||'en').slice(0,2).toLowerCase(), rank=v=>{ const l=v.lang.slice(0,2).toLowerCase(); return l===mine?0:l==='en'?1:2; };
   sel.innerHTML='<option value="">Auto</option>'+
-    voices.filter(v=>/^en/i.test(v.lang)).map(v=>'<option value="'+esc(v.name)+'">'+esc(v.name+' — '+v.lang)+'</option>').join('');
+    [...voices].sort((a,b)=>rank(a)-rank(b)||a.lang.localeCompare(b.lang)||a.name.localeCompare(b.name))
+      .map(v=>'<option value="'+esc(v.name)+'">'+esc(v.name+' — '+v.lang)+'</option>').join('');
   sel.value=state.voiceName||'';
 }
 
@@ -4428,6 +4432,7 @@ function stFill(){
   check('setStream',s.stream); check('setYolo',s.yolo);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
+  $('#setDesktopNotifications').disabled=s.proactive_enabled===false;  // nothing looks, so nothing is sent
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
   set('setSysPrompt',_stPromptUnsaved===null?s.system_prompt||'':_stPromptUnsaved); stPromptCount();
@@ -4658,12 +4663,18 @@ $('#stProviders').addEventListener('keydown',e=>{
   const row=e.target.closest('.st-inline'); const btn=row&&row.querySelector('button[data-act]'); if(btn) btn.click();
 });
 $('#stBrowseModels').onclick=()=>{ closeSettings(); openModels(); };
-$('#prefVoiceOut').onchange=()=>toggleVoiceOut();
+// Without a voice on the device nothing is spoken and nothing said so.
+function stHasVoice(){
+  if(!voices.length) loadVoices();
+  if(!voices.length) stStatus('This device has no voices to read with.',true);
+  return !!voices.length;
+}
+$('#prefVoiceOut').onchange=()=>{ toggleVoiceOut(); if(state.voiceOut) stHasVoice(); };
 $('#setVoice').addEventListener('change',e=>{
   state.voiceName=e.target.value||'';
   try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(_){}
 });
-$('#stVoiceTest').onclick=()=>speak('This is how Cagentic sounds when it reads a reply aloud.');
+$('#stVoiceTest').onclick=()=>stHasVoice()&&speak('This is how Cagentic sounds when it reads a reply aloud.');
 $('#setAutostart').onchange=e=>{
   const api_=window.pywebview&&window.pywebview.api; if(!api_||!api_.set_autostart) return;
   api_.set_autostart(e.target.checked).then(r=>{ e.target.checked=!!(r&&r.enabled); stStatus('Saved'); })
@@ -4953,8 +4964,9 @@ function stMemEdit(row){
     if(done) return; done=true;
     const text=input.value.trim();
     if(save&&text&&text!==m.text){
+      // Refused or not arrived: the box stays open with what was typed, Esc puts the old text back.
       try{ _memData=await api('/api/memory/update',{id:m.id,text}); toast('Memory updated'); }
-      catch(e){ toast(e.message||'That memory could not be saved.',true); }
+      catch(e){ toast(e.message||'That memory could not be saved.',true); done=false; return; }
     }
     input.remove(); stRenderMemory();
     // Back to the row's own Edit button, not to the top of the dialog.
@@ -5009,7 +5021,7 @@ $('#stMemFilter').addEventListener('keydown',e=>{
 });
 $('#stMemForgetAll').onclick=()=>{
   const n=((_memData&&_memData.memories)||[]).length;
-  showConfirm('Cagentic will start over knowing nothing about you. Skills it wrote are kept. This can\'t be undone.',async()=>{
+  showConfirm('Everything in this list is gone. Your name, your instructions and the skills Cagentic wrote are kept. This can\'t be undone.',async()=>{
     try{ _memData=await api('/api/memory/forget',{all:true}); toast('All memories forgotten'); }
     catch(e){ toast(e.message||'Memory could not be cleared.',true); }
     stRenderMemory();

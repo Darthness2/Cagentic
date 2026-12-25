@@ -3137,7 +3137,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 :root[data-density="compact"] .chat-item-j { min-height: 30px; }
 :root[data-codewrap="on"] .codeblock pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 :root[data-stats="off"] .done-stats { display: none; }
-:root[data-starters="off"] .starter-prompts { display: none !important; }
+:root[data-starters="off"] .starter-prompts, :root[data-starters="off"] .j-empty-or { display: none !important; }
 :root[data-motion="reduce"] *, :root[data-motion="reduce"] *::before, :root[data-motion="reduce"] *::after {
   animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important;
 }

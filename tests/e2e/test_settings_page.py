@@ -140,3 +140,43 @@ def test_after_erasing_everything_settings_lists_nothing(gw, pg):
     pg.click("#stTab-personalization")
     pg.wait_for_selector("#stMemList:has-text('Nothing yet')", timeout=5000)
     assert "Miso" not in pg.inner_text("#stMemList")
+
+
+def test_a_refused_memory_edit_keeps_what_was_typed(gw, pg):
+    memory.remember("Sam has a dog named Rex")
+    pg.evaluate("openSettings('personalization')")
+    pg.click("#stMemList [data-act='edit']")
+    typed = "Sam's key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"
+    pg.fill("#stMemList input", typed)
+    pg.press("#stMemList input", "Enter")
+    pg.wait_for_selector("#appToast.show:has-text('Secrets are never saved')", timeout=5000)
+    assert pg.input_value("#stMemList input") == typed
+    pg.press("#stMemList input", "Escape")
+    pg.wait_for_selector("#stMemList:has-text('named Rex')", timeout=5000)
+    assert pg.is_visible("#settingsModal")
+
+
+def test_what_a_switch_says_is_what_happens(gw, pg):
+    # Nothing looks at the schedule, so there is nothing to notify about.
+    pg.evaluate("openSettings('notifications')")
+    pg.eval_on_selector("#setProactive", "e=>e.click()")
+    until(lambda: pg.is_disabled("#setDesktopNotifications"))
+    # No voices on the device: the sample said nothing and gave no reason.
+    pg.click("#stTab-voice")
+    pg.evaluate("voices=[]; loadVoices=()=>{}")
+    pg.click("#stVoiceTest")
+    pg.wait_for_selector("#settingsStatus.error:has-text('no voices')", timeout=5000)
+    # Every voice can be picked, not only the English ones.
+    pg.evaluate(
+        "voices=[{name:'Xander',lang:'nl-NL'},{name:'David',lang:'en-US'}]; populateVoiceSelect()"
+    )
+    assert pg.locator("#setVoice option").all_inner_texts() == [
+        "Auto",
+        "David \u2014 en-US",
+        "Xander \u2014 nl-NL",
+    ]
+    # Without suggestions the empty chat no longer points at a "direction below".
+    pg.click("#closeSettings")
+    assert "direction below" in pg.inner_text(".j-empty")
+    pg.evaluate("setPref('starters',false)")
+    assert "direction below" not in pg.inner_text(".j-empty")
