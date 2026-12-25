@@ -597,6 +597,9 @@ class DesktopApi:
     def dismiss_update(self) -> None:
         self._app.updates.dismiss()
 
+    def dismiss_notice(self) -> None:
+        self._app.dismiss_notice()
+
     def open_release_notes(self) -> None:
         page = self._app.updates.state.get("release_page")
         if isinstance(page, str) and page.startswith(f"https://github.com/{updater.REPO}/"):
@@ -746,11 +749,11 @@ class DesktopApp:
             self._draw(wait=0)
         else:
             # Off the event thread: evaluate_js waits on the page, and the page is still settling.
-            threading.Thread(target=self._inject_update_card, daemon=True).start()
+            threading.Thread(target=self._inject_cards, daemon=True).start()
 
     # -- updates -----------------------------------------------------------
 
-    def _inject_update_card(self) -> None:
+    def _inject_cards(self) -> None:
         try:
             script = _asset_path("update.js").read_text(encoding="utf-8")
         except OSError:
@@ -758,6 +761,14 @@ class DesktopApp:
             return
         self._run_js(script, failed="could not add the update card")
         self._push_update_state(self.updates.state)
+        if problem := self.gateway.start_problem:
+            self._run_js(
+                f"window.cagenticUpdate && cagenticUpdate.notice({json.dumps(problem)})",
+                failed="could not show what is wrong with the settings",
+            )
+
+    def dismiss_notice(self) -> None:
+        self.gateway.start_problem = ""
 
     def _push_update_state(self, state: dict) -> None:
         if self.window is None or self.gateway is None:
@@ -908,7 +919,7 @@ class DesktopApp:
         with self._try_lock:
             self._watch_over.set()
             self._retry.clear()
-        cfg = config.load()
+        cfg, damage = config.read()
         configured = os.environ.get("CAGENTIC_MODEL") or cfg.get("model")
         configured = configured.strip() if isinstance(configured, str) else ""
         if configured and parse_model(configured)[0] != "ollama":
@@ -938,11 +949,12 @@ class DesktopApp:
             return None
         if not chosen or configured:
             return configured  # not known yet, or none: `_catch_up` goes on from here
-        cfg["model"] = chosen
-        try:
-            config.save(cfg)
-        except (OSError, TypeError, ValueError):
-            _log.warning("could not save the chosen model", exc_info=True)
+        if not damage:  # `cli` saves then, once it has seen what has to be said about it
+            cfg["model"] = chosen
+            try:
+                config.save(cfg)
+            except (OSError, TypeError, ValueError):
+                _log.warning("could not save the chosen model", exc_info=True)
         _log.info("no model configured; using installed %s", chosen)
         return chosen
 
@@ -1067,7 +1079,8 @@ class DesktopApp:
             _log.info("%s", problem)
         else:
             self._have_page_look()
-        while not gateway.model and not self._stop.is_set():
+        # A cloud model that only lacks its key is still the one that was chosen.
+        while not (gateway.model or gateway.config.get("model") or self._stop.is_set()):
             try:
                 chosen = first_model(build_client(gateway.config, "ollama"))
             except OllamaError:

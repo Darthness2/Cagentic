@@ -277,6 +277,7 @@ def test_the_app_hooks_install_on_a_real_mac():
 class _GatewayStub:
     port = 8700
     model = "openai:gpt-5.2"
+    start_problem = ""
     desktop_shell_eval = False
 
 

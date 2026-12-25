@@ -8,31 +8,36 @@
  * Python drives it through window.cagenticUpdate.render(state); buttons call back through
  * window.pywebview.api. Same states and wording as AnyGear's updater. The same state also
  * drives an "Updates" row added to the Settings dialog.
+ *
+ * window.cagenticUpdate.notice(text) is a second card in the same place, for what is wrong with
+ * the settings this run started with. It stays until it is closed, or Settings are opened from it.
  */
 (function () {
   'use strict';
   if (window.cagenticUpdate) return;
 
   var STYLE = [
-    '#cagentic-update{position:fixed;left:12px;bottom:64px;z-index:2147483000;width:236px;',
-    'box-sizing:border-box;padding:12px;border:1px solid var(--border-h,var(--border,#333));',
+    '#cagentic-cards{position:fixed;left:12px;z-index:2147483000;width:236px;',
+    'display:flex;flex-direction:column;gap:8px}',
+    '#cagentic-cards>div{position:relative;box-sizing:border-box;padding:12px;',
+    'border:1px solid var(--border-h,var(--border,#333));',
     'border-radius:10px;background:var(--panel-bg,var(--bg,#000));color:var(--text,#ededed);',
     'font:13px/1.4 var(--sans,system-ui,sans-serif);box-shadow:var(--shadow-lg,0 12px 32px rgba(0,0,0,.4));',
     'animation:cagentic-update-rise .32s cubic-bezier(.16,1,.3,1) both}',
     '@keyframes cagentic-update-rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}',
-    '#cagentic-update .cu-title{margin:0 22px 10px 0;font-weight:500}',
-    '#cagentic-update .cu-note{margin:-4px 0 10px;color:var(--text-dim,#8f8f8f);font-size:12px}',
-    '#cagentic-update .cu-note a{color:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer}',
-    '#cagentic-update button.cu-primary{width:100%;height:32px;border:0;border-radius:8px;cursor:pointer;',
+    '#cagentic-cards .cu-title{margin:0 22px 10px 0;font-weight:500;overflow-wrap:anywhere}',
+    '#cagentic-cards .cu-note{margin:-4px 0 10px;color:var(--text-dim,#8f8f8f);font-size:12px}',
+    '#cagentic-cards .cu-note a{color:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer}',
+    '#cagentic-cards button.cu-primary{width:100%;height:32px;border:0;border-radius:8px;cursor:pointer;',
     'background:var(--text,#ededed);color:var(--bg,#000);font:500 13px var(--sans,system-ui,sans-serif)}',
-    '#cagentic-update button.cu-primary:hover{opacity:.9}',
-    '#cagentic-update button.cu-close{position:absolute;top:8px;right:8px;width:22px;height:22px;border:0;',
+    '#cagentic-cards button.cu-primary:hover{opacity:.9}',
+    '#cagentic-cards button.cu-close{position:absolute;top:8px;right:8px;width:22px;height:22px;border:0;',
     'border-radius:6px;background:transparent;color:var(--text-dim,#8f8f8f);cursor:pointer;font-size:15px;line-height:1}',
-    '#cagentic-update button.cu-close:hover{background:var(--surface-2,rgba(255,255,255,.07));color:var(--text,#ededed)}',
+    '#cagentic-cards button.cu-close:hover{background:var(--surface-2,rgba(255,255,255,.07));color:var(--text,#ededed)}',
     '#cagentic-update .cu-bar{height:4px;border-radius:99px;overflow:hidden;background:var(--surface-2,rgba(255,255,255,.08))}',
     '#cagentic-update .cu-bar>span{display:block;height:100%;background:var(--text,#ededed);transition:width .3s ease}',
     '#cagentic-update .cu-error{color:var(--hot,#d98a87)}',
-    '@media (prefers-reduced-motion:reduce){#cagentic-update{animation:none}}'
+    '@media (prefers-reduced-motion:reduce){#cagentic-cards>div{animation:none}}'
   ].join('');
 
   var hideTimer = null;
@@ -40,27 +45,58 @@
   function api() { return window.pywebview && window.pywebview.api; }
   function call(name) { var a = api(); if (a && a[name]) a[name](); }
 
-  function card() {
-    var el = document.getElementById('cagentic-update');
+  function card(id) {
+    var el = document.getElementById(id);
     if (!el) {
-      if (!document.getElementById('cagentic-update-style')) {
+      var cards = document.getElementById('cagentic-cards');
+      if (!cards) {
         var style = document.createElement('style');
-        style.id = 'cagentic-update-style';
         style.textContent = STYLE;
         document.head.appendChild(style);
+        cards = document.createElement('div');
+        cards.id = 'cagentic-cards';
+        document.body.appendChild(cards);
       }
       el = document.createElement('div');
-      el.id = 'cagentic-update';
+      el.id = id;
       el.setAttribute('role', 'status');
       el.setAttribute('aria-live', 'polite');
-      document.body.appendChild(el);
+      cards.appendChild(el);
     }
+    // Above the buttons at the foot of the sidebar: it lay on top of Settings.
+    var foot = document.querySelector('.sidebar-foot');
+    var top = foot && foot.offsetHeight ? foot.getBoundingClientRect().top : 0;
+    el.parentNode.style.bottom = (top ? window.innerHeight - top + 8 : 64) + 'px';
     return el;
   }
 
-  function remove() {
-    var el = document.getElementById('cagentic-update');
+  function remove(id) {
+    var el = document.getElementById(id);
     if (el) el.remove();
+  }
+
+  function closeButton(label, then) {
+    var x = text('button', 'cu-close', '×');
+    x.type = 'button';
+    x.title = label;
+    x.setAttribute('aria-label', label);
+    x.onclick = then;
+    return x;
+  }
+
+  function notice(message) {
+    if (!message) { remove('cagentic-notice'); return; }
+    var el = card('cagentic-notice');
+    el.textContent = '';
+    var done = function () { remove('cagentic-notice'); call('dismiss_notice'); };
+    el.appendChild(closeButton('Dismiss', done));
+    el.appendChild(text('p', 'cu-title', message));
+    if (typeof openSettings === 'function') {
+      var go = text('button', 'cu-primary', 'Open Settings');
+      go.type = 'button';
+      go.onclick = function () { done(); openSettings('models'); };
+      el.appendChild(go);
+    }
   }
 
   function text(tag, cls, content) {
@@ -129,18 +165,13 @@
     try { settingsRow(s); } catch (e) { /* the card matters more than the row */ }
     clearTimeout(hideTimer);
     var step = s && s.step;
-    if (!step || step === 'idle') { remove(); return; }
-    var el = card();
+    if (!step || step === 'idle') { remove('cagentic-update'); return; }
+    var el = card('cagentic-update');
     el.textContent = '';
     el.dataset.step = step;
 
     if (step === 'available') {
-      var close = text('button', 'cu-close', '×');
-      close.type = 'button';
-      close.title = 'Later';
-      close.setAttribute('aria-label', 'Remind me later');
-      close.onclick = function () { call('dismiss_update'); };
-      el.appendChild(close);
+      el.appendChild(closeButton('Remind me later', function () { call('dismiss_update'); }));
       el.appendChild(text('p', 'cu-title', 'Cagentic ' + s.version + ' is available'));
       var note = document.createElement('p');
       note.className = 'cu-note';
@@ -185,11 +216,7 @@
       return;
     }
     if (step === 'error') {
-      var x = text('button', 'cu-close', '×');
-      x.type = 'button';
-      x.setAttribute('aria-label', 'Dismiss');
-      x.onclick = function () { call('dismiss_update'); };
-      el.appendChild(x);
+      el.appendChild(closeButton('Dismiss', function () { call('dismiss_update'); }));
       el.appendChild(text('p', 'cu-title cu-error', 'Couldn’t update'));
       el.appendChild(text('p', 'cu-note', s.message ? s.message.charAt(0).toUpperCase() + s.message.slice(1) + '.' : ''));
       var again = text('button', 'cu-primary', 'Try again');
@@ -199,5 +226,5 @@
     }
   }
 
-  window.cagenticUpdate = { render: render };
+  window.cagenticUpdate = { render: render, notice: notice };
 })();

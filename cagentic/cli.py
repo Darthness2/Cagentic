@@ -2564,6 +2564,41 @@ def _list_models_with_retry(client, attempts: int = 5, delay: float = 2.0):
     raise last_err
 
 
+def _settings_put_right(cfg: dict, *, damaged: bool) -> list[str]:
+    """Replace what the app can't use in its settings, and say what that was, in sentences.
+
+    What had to be replaced is saved at once, so it is said at one start and not at every one.
+    """
+    from .ollama_client import _normalize_host
+
+    said = []
+    if wrong := command_utils.put_right(cfg):
+        names = ", ".join(wrong[:3]) + (f" and {len(wrong) - 3} more" if len(wrong) > 3 else "")
+        said.append(
+            f"A setting couldn't be used and is back to its standard value: {names}."
+            if len(wrong) == 1
+            else f"Some settings couldn't be used and are back to their standard values: {names}."
+        )
+    if damaged or wrong:
+        try:
+            config.save(cfg)
+        except (OSError, TypeError, ValueError):
+            logger.warning("could not save the repaired settings", exc_info=True)
+    from_environment = os.environ.get("OLLAMA_HOST")
+    address = from_environment or cfg.get("host") or ""
+    try:
+        _normalize_host(address)
+    except ValueError:
+        said.append(
+            f"OLLAMA_HOST is set to {address}, which isn't an address Cagentic can use. It looks "
+            "for Ollama on this computer."
+            if from_environment
+            else f"The address {address} for Ollama can't be used, so Cagentic looks for it on "
+            "this computer. Correct it in Settings > Models."
+        )
+    return said
+
+
 def _run_runtime(args: RuntimeOptions) -> int:
     """Run chat, one-shot, or the desktop app's backend after Click has validated syntax."""
     # "desktop" is reached only from desktop.py, never from the command line:
@@ -2571,7 +2606,8 @@ def _run_runtime(args: RuntimeOptions) -> int:
     desktop_mode = args.mode == "desktop"
     if desktop_mode and args.on_gateway is None:
         raise ValueError("desktop mode needs the window that hosts it (on_gateway)")
-    cfg = config.load()
+    cfg, damage = config.read()
+    problems = [damage] if damage else []  # what the app says about its settings once it is open
 
     # Runtime overrides are ephemeral. Persistent identity/model changes belong
     # to the explicit `setup` command.
@@ -2581,6 +2617,8 @@ def _run_runtime(args: RuntimeOptions) -> int:
         cfg["model"] = args.model
     if args.name:
         config.set_value(cfg, "user_name", args.name)
+    if desktop_mode:
+        problems += _settings_put_right(cfg, damaged=bool(damage))
 
     raw_workspace = args.cwd or Path(".")
     root = raw_workspace.expanduser().resolve()
@@ -2613,7 +2651,6 @@ def _run_runtime(args: RuntimeOptions) -> int:
             model_raw = parsed_model
 
     # Build initial client (Ollama by default; cloud if model has prefix).
-    start_problem = ""
     try:
         client = _build_client(cfg, provider)
     except (RuntimeError, ValueError) as exc:
@@ -2628,13 +2665,14 @@ def _run_runtime(args: RuntimeOptions) -> int:
         # choice stays as it is saved: with the key the model is there again.
         from .gateway import client_problem
 
-        start_problem = client_problem(provider, exc)
-        ui.warn(f"starting without {model_raw}: {start_problem}")
+        problems.append(client_problem(provider, exc))
+        ui.warn(f"starting without {model_raw}: {problems[-1]}")
         model_raw, provider = None, "ollama"
         client = _build_client(cfg, provider)
 
-    # Normalize the Ollama host so /config shows the routable address.
-    if isinstance(client, OllamaClient):
+    # Normalize the Ollama host so /config shows the routable address. The app leaves it as it is
+    # saved: Settings has to show what there is to correct.
+    if isinstance(client, OllamaClient) and not desktop_mode:
         raw_host = (
             args.host or os.environ.get("OLLAMA_HOST") or cfg.get("host", "http://localhost:11434")
         )
@@ -2875,7 +2913,7 @@ def _run_runtime(args: RuntimeOptions) -> int:
         from .gateway import Gateway
 
         gw = Gateway(agent, cfg, port=_configured_port(cfg, "gateway", 8700))
-        gw.start_problem = start_problem
+        gw.start_problem = " ".join(problems)
         if not gw.start():
             ui.error(f"the gateway couldn't start: {gw.error}")
             if args.result is not None:

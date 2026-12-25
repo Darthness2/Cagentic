@@ -443,6 +443,7 @@ class Gateway:
     """As much of the gateway as the shell looks at once the page is there."""
 
     port = 18765
+    start_problem = ""
 
     def __init__(self, model: str = "") -> None:
         self.model, self.config = model, config.load()
@@ -483,6 +484,17 @@ def test_a_first_model_is_chosen_once_ollama_is_there(tmp_path, monkeypatch):
     assert busy.model == "openai:gpt-5", "somebody chose one meanwhile"
 
 
+def test_a_chosen_model_without_its_key_is_not_replaced(tmp_path, monkeypatch):
+    # It can't answer now, and is there again with the key. A local one took its place for good.
+    ollama_lists(monkeypatch, listed("qwen3:8b"))
+    monkeypatch.setattr(desktop, "wake_ollama", lambda client: "")
+    choose("openai:gpt-5.2")
+    app, _ = make_app(tmp_path)
+    gateway = Gateway("")
+    app._catch_up(gateway)
+    assert gateway.model == ""
+
+
 def test_the_page_hears_that_ollama_has_come_up(tmp_path, monkeypatch):
     # It asks every 20 seconds, and said "Ollama is off" until then.
     monkeypatch.setattr(desktop, "wake_ollama", lambda client: "")
@@ -492,6 +504,18 @@ def test_the_page_hears_that_ollama_has_come_up(tmp_path, monkeypatch):
     for ask in ("memPoll", "loadModelCatalog"):
         assert any(f"{ask}()" in script for script in window.scripts)
         assert f"function {ask}(" in page, "the page still has it under this name"
+
+
+def test_the_window_says_what_is_wrong_with_the_settings_until_it_is_read(tmp_path):
+    app, window = make_app(tmp_path)
+    app.gateway = Gateway()
+    app.gateway.start_problem = 'The address "x" can\'t be used.'
+    app._inject_cards()
+    assert f"notice({json.dumps(app.gateway.start_problem)})" in window.scripts[-1]
+    desktop.DesktopApi(app).dismiss_notice()
+    before = len(window.scripts)
+    app._inject_cards()  # the page was loaded again
+    assert not any('notice("' in script for script in window.scripts[before:])
 
 
 def test_ollama_is_found_when_it_is_installed_later(tmp_path, monkeypatch):

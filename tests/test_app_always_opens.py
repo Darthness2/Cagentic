@@ -18,9 +18,9 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+import requests
 
-from cagentic import cli, config, desktop, sessions
-from cagentic.ollama_client import OllamaClient, OllamaUnreachableError
+from cagentic import cli, command_utils, config, desktop, sessions
 
 GETS = (
     "/api/bootstrap",
@@ -51,11 +51,11 @@ def a_computer_of_its_own(tmp_path, monkeypatch):
     for name in ("CAGENTIC_MODEL", "OLLAMA_HOST", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.delenv(name, raising=False)
 
-    def off(self, *a, **k):
-        raise OllamaUnreachableError("nothing is listening")
+    def off(*a, **k):
+        raise requests.ConnectionError("nothing is listening")
 
-    for question in ("list_models_detailed", "loaded_models"):
-        monkeypatch.setattr(OllamaClient, question, off)
+    for question in ("get", "post", "head", "delete"):
+        monkeypatch.setattr(requests, question, off)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr("cagentic.openai_client.OpenAIClient.list_models", lambda self: ["gpt-5.2"])
     return tmp_path
@@ -151,7 +151,7 @@ def test_the_app_runs_without_any_model(tmp_path):
             status, answer = app.ask(path)
             assert status == 200, (path, answer)
         page = app.ask("/api/bootstrap")[1]
-        assert page["model"] == "" and page["models"] == [], "no nameless entry to choose"
+        assert page["model"] == "" and "" not in page["models"], "no nameless entry to choose"
         status, answer = app.ask("/api/chat", {"message": "hello"})
         assert status == 409 and "model" in answer["error"]
         for command in ("/model", "/models", "/diag", "/status", "/context"):
@@ -225,3 +225,131 @@ def test_old_chats_can_be_read_without_the_model_they_were_with(tmp_path):
         assert "deleted" in app.says("/api/chat", {"id": "gone", "message": "go on"})
         for chat in chats:
             assert len(sessions.load(chat)["messages"]) == 2, "nothing was lost by trying"
+
+
+# ---------------------------------------------------------------- the settings file ---------
+
+
+def the_file(content: bytes) -> Path:
+    path = config.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"\0" * 300,  # what a power cut leaves on Windows
+        b'{"model": "qwen3:8b", "user_name": "S',
+        b'{"model": "qwen3:8b",}',
+        b"[]",
+        b"\xff\xfe\x00\xd8{}",
+        b"[" * 100_000,
+    ],
+    ids=["empty", "zeros", "half", "comma", "list", "no-text", "deep"],
+)
+def test_a_damaged_settings_file_is_kept_and_the_app_opens(tmp_path, monkeypatch, content):
+    monkeypatch.setitem(config._DEFAULTS["gateway"], "port", free_port())
+    monkeypatch.setitem(config._DEFAULTS["browser"], "enabled", False)
+    kept = the_file(content).with_name("config.broken.json")
+    with the_app(tmp_path, "") as app:
+        assert app.ask("/api/bootstrap")[0] == 200
+        said = app.gateway.start_problem
+        assert "settings" in said and "json" not in said.replace("config.broken.json", "")
+    if content.strip(b"\0"):
+        assert kept.read_bytes() == content, "an API key in it can still be copied out"
+        assert "config.broken.json" in said
+    else:
+        assert not kept.exists() and "config.broken.json" not in said
+    with the_app(tmp_path, "") as app:
+        assert app.gateway.start_problem == "", "said once"
+
+
+def test_a_settings_file_that_cannot_be_read_is_never_written_over(tmp_path):
+    # Every program that saves one setting reads the file first. With a comma missing it got the
+    # standard settings, added its own, and wrote them over everything the person had.
+    path = the_file(b'{"user_name": "Sam", "providers": {"openai": {"api_key": "sk-1"}},}')
+    cfg = config.load()
+    cfg["model"] = "qwen3:8b"
+    config.save(cfg)
+    assert config.load()["model"] == "qwen3:8b"
+    assert b"sk-1" in path.with_name("config.broken.json").read_bytes()
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+def test_a_settings_file_saved_by_a_windows_editor_is_read(encoding):
+    the_file(json.dumps({"user_name": "Zoë"}, ensure_ascii=False).encode(encoding))
+    assert config.load()["user_name"] == "Zoë"
+
+
+def test_a_settings_file_that_is_being_replaced_is_read_a_moment_later(monkeypatch):
+    # Windows refuses to open a file while another program puts a new one in its place. That
+    # moment made the settings the standard ones, and the next save made them so for good.
+    the_file(b'{"user_name": "Sam"}')
+    looks = []
+    really = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name == "config.json":
+            looks.append(1)
+            if len(looks) < 3:
+                raise PermissionError(13, "The process cannot access the file")
+        return really(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert config.load()["user_name"] == "Sam"
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("gateway", "yes"),
+        ("gateway.port", "eighty"),
+        ("ollama", "fast"),
+        ("ollama.num_ctx", "big"),
+        ("providers", []),
+        ("temperature", "warm"),
+        ("effort", 3),
+        ("model", ["qwen3:8b"]),
+        ("tool_groups", "files"),
+        ("permissions", "allow"),
+        ("proactive", 60),
+        ("hooks", ["x"]),
+        ("mcp", True),
+    ],
+)
+def test_a_wrong_value_opens_the_app_and_is_named(tmp_path, monkeypatch, key, value):
+    monkeypatch.setitem(config._DEFAULTS["gateway"], "port", free_port())
+    values: dict = {"browser": {"enabled": False}}
+    config.set_value(values, key, value)
+    the_file(json.dumps(values).encode())
+    with the_app(tmp_path) as app:
+        for path in ("/api/bootstrap", "/api/settings", "/api/context"):
+            assert app.ask(path)[0] == 200
+        assert key in app.gateway.start_problem
+        assert app.ask("/api/settings", {"user_name": "Sam"})[0] == 200
+    with the_app(tmp_path) as app:
+        assert app.gateway.start_problem == "", "the standard value is in its place"
+
+
+def test_what_was_meant_is_taken_for_what_was_written():
+    # A number in quotes, and nothing at all, are how people write settings by hand.
+    cfg = config.defaults()
+    cfg.update(temperature="0.7", yolo="true", mcp=None, user_name="42")
+    cfg["gateway"]["port"] = "8800"
+    assert command_utils.put_right(cfg) == []
+    assert (cfg["temperature"], cfg["yolo"], cfg["gateway"]["port"]) == (0.7, True, 8800)
+    assert cfg["mcp"] == {"servers": {}} and cfg["user_name"] == "42", "a name may be a number"
+
+
+def test_an_impossible_ollama_address_is_named_until_it_is_corrected(tmp_path):
+    write_config(host="http://localhost:99999", model="qwen3:8b")
+    with the_app(tmp_path, "qwen3:8b") as app:
+        assert "http://localhost:99999" in app.gateway.start_problem
+        shown = app.ask("/api/settings")[1]["providers"]["ollama"]["host"]
+        assert shown == "http://localhost:99999", "Settings shows what there is to correct"
+        app.ask("/api/settings", {"ollama_host": "http://localhost:11434"})
+    with the_app(tmp_path, "qwen3:8b") as app:
+        assert app.gateway.start_problem == ""

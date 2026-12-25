@@ -6,8 +6,9 @@ import json
 import math
 from typing import Any
 
-from . import tuning
+from . import config, tuning
 
+_NONE = object()  # no standard value: not a setting of a new installation
 _BOOLEAN_SETTINGS = {
     "browser.enabled",
     "gateway.auto_port",
@@ -115,6 +116,43 @@ def validate_config_value(key: str, value: Any) -> str | None:
     ):
         return f"{key} must be text or null"
     return None
+
+
+def put_right(cfg: dict) -> list[str]:
+    """Give the settings Cagentic can't use their standard values. Returns the names of those.
+
+    For a file somebody edited by hand. Every reader of a setting copes with some wrong values
+    and trips over others, so the app starts from ones that all of them can use. A number or a
+    true/false in quotes is only written differently, and is taken as meant.
+    """
+    standard = config.defaults()
+    wrong: list[str] = []
+
+    def usable(key: str, value: Any, shipped: Any) -> bool:
+        if isinstance(shipped, (dict, list)):
+            return isinstance(value, type(shipped))
+        return validate_config_value(key, value) is None
+
+    def visit(values: dict, prefix: str) -> None:
+        for name, value in list(values.items()):
+            key = prefix + str(name)
+            shipped = config.get_value(standard, key, _NONE)
+            if not usable(key, value, shipped) and isinstance(value, str):
+                value = parse_config_value(value)
+            if usable(key, value, shipped):
+                values[name] = value
+                if isinstance(value, dict):
+                    visit(value, key + ".")
+                continue
+            if value is not None:  # null is how "nothing" is written
+                wrong.append(key)
+            if shipped is _NONE:
+                del values[name]
+            else:
+                values[name] = shipped
+
+    visit(cfg, "")
+    return wrong
 
 
 def apply_runtime_setting(state: Any, engine: Any, key: str, value: Any) -> bool:
