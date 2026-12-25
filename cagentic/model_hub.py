@@ -1160,6 +1160,42 @@ class _Silence(Exception):
     """The registry has not said what the model is made of, and Ollama would wait for ever."""
 
 
+# Whether what stopped a download passes without anybody doing something about it.
+# WAIT: it does, once the line, the server or Ollama is back, so wait as long as that takes.
+WAIT = "wait"
+# IN_THE_WAY: before anything has arrived, it is for the person to settle. Half a model later it is
+# a hotel's sign-in page or a VPN just switched on, and waiting beats throwing that half away.
+IN_THE_WAY = "in the way"
+# PERHAPS: worth a few tries, and once something has arrived, worth waiting for too.
+PERHAPS = "perhaps"
+# DAMAGED: the file is fetched again from its start, so not over and over.
+DAMAGED = "damaged"
+STAYS = "stays"
+
+
+class PullProblem(NamedTuple):
+    """Why a download stopped. Decided once, by `pull_problem`, and never read off the words
+    later. An exception can bring its own as `problem`."""
+
+    text: str  # for the person
+    passes: str = STAYS
+    can_retry: bool = True  # False: trying again can't help, whatever the person does first
+
+
+class _Elsewhere(Exception):
+    problem = PullProblem(
+        "Another Cagentic, such as one in a terminal, is downloading this model already.", WAIT
+    )
+
+
+class _Unlisted(Exception):
+    """Ollama refuses a model for being in several files, and nobody can say which ones."""
+
+    problem = PullProblem(
+        "Hugging Face doesn't say at the moment which files this model is made of.", WAIT
+    )
+
+
 def pull_key(model: str) -> str:
     """One key per model, however it is written: each spelling used to be a download of its own."""
     return model_key(model).replace("huggingface.co/", "hf.co/", 1)
@@ -1210,6 +1246,8 @@ class _Run:
         # refills for each blob. It lives across retries for the same reason.
         self.layers: dict[str, tuple[int, int]] = {}
         self.plan: pull_repair.Plan | None = None  # every file and its size, if that is known
+        # The files, when Cagentic fetches them itself; False once it is clear that Ollama does.
+        self.parts: Any = None
         self.whole = False  # the total is of every file, not of those mentioned so far
         self.before: set[str] = set()  # files of it that were on this computer already
         self.here = 0  # bytes that have arrived and would be lost
@@ -1276,8 +1314,8 @@ class PullManager:
     `plan` says what a model is made of before any of it is fetched, `prepare` runs before
     every attempt, and `repair` when Ollama trips over its own damaged leftovers (it returns
     whether it fixed any): see `pull_repair`.
-    `split` returns the event stream for a model stored in several files, which Ollama
-    can't pull by itself, and None for any other: see `split_models`.
+    `split` returns the files of a model that Ollama can't pull by itself, because it is stored
+    in several, with a `download()` of their own, and None for any other: see `split_models`.
     `check` says why a model can't run here ("" if it can), before gigabytes are spent on
     finding out; `start(anyway=True)` skips it.
     `track` returns the `pull_cleanup.Unfinished` that notes a download's files.
@@ -1314,7 +1352,7 @@ class PullManager:
         plan: Callable[[str], pull_repair.Plan | None] | None = None,
         prepare: Callable[[str, threading.Event], Any] | None = None,
         repair: Callable[[], Any] | None = None,
-        split: Callable[[str, threading.Event], Any] | None = None,
+        split: Callable[[str], Any] | None = None,
         check: Callable[[str], str] | None = None,
         track: Callable[[str], Any] | None = None,
         on_ready: Callable[[str], None] | None = None,
@@ -1974,6 +2012,18 @@ class PullManager:
             row = dict(entry)
         self._records.failed(key, row)
 
+    def _expect(self, run: _Run, client: Any, files: dict[str, int]) -> None:
+        """Note every file of the download before it begins. The total is right from the start
+        then, and nothing that it brings in goes unnoticed."""
+        have = {f for f in files if f.startswith("sha256:") and client.has_blob(f)}
+        tracked = self._tracked.get(run.key)
+        if tracked is not None:
+            tracked.saw(*files)
+        run.whole, run.before = True, have
+        for digest, size in files.items():
+            run.layers[digest] = (size if digest in have else 0, size)
+        self._update(run, **run.progress())
+
     def _look_ahead(self, run: _Run, client: Any) -> None:
         """Learn every file of the download before it begins; raises when they can't fit."""
         # Ollama has to be up: only it knows which files are here, and where.
@@ -1982,25 +2032,31 @@ class PullManager:
         plan = self._plan(run.model)
         if plan is None:
             return
-        room = None
+        tracked, room = self._tracked.get(run.key), None
         try:
-            have = {digest for digest in plan.files if client.has_blob(digest)}
-            tracked = self._tracked.get(run.key)
+            self._expect(run, client, plan.files)
             if tracked is not None:
-                tracked.saw(*plan.files)
                 room = tracked.room(plan.files)
         except Exception:
             _log.warning("could not look ahead at %s", run.model, exc_info=True)
             return
-        run.plan, run.whole, run.before = plan, True, have
-        for digest, size in plan.files.items():
-            run.layers[digest] = (size if digest in have else 0, size)
-        self._update(run, **run.progress())
+        run.plan = plan
         if room is not None:
             needed, free, folder = room
             taken = min(free, self._promised(run))
             if needed > free - taken:
                 raise RuntimeError(pull_repair.no_room(needed, free, folder, taken))
+
+    def _in_parts(self, run: _Run) -> Any:
+        """The files of a model that Ollama can't pull by itself; None for any other."""
+        if run.parts is None and self._split is not None:
+            try:
+                run.parts = self._split(run.model) or False
+            except HubError as exc:
+                # Hugging Face can't be asked, so it stays open. Ollama may be able to pull it all
+                # the same, and if not, its error is the one to explain.
+                _log.warning("could not look up the files of %s: %s", run.model, exc)
+        return run.parts or None
 
     def _promised(self, run: _Run) -> int:
         """Bytes the other running downloads are still going to write."""
@@ -2017,6 +2073,7 @@ class PullManager:
             # first byte on, and what is still to come has gone from the free space already.
             room = tracked.room(plan.files) if tracked is not None and plan is not None else None
             promised += max(0, left) if room is None else room[0]
+            promised += other.parts.extra if other.parts else 0
         return promised
 
     def _was_installed(self, client: Any, model: str) -> bool | None:
@@ -2055,24 +2112,31 @@ class PullManager:
             run.had = self._was_installed(client, model)
             if run.had:
                 self._records.add(run.key, had=True)
-        stream = self._split(model, cancel) if self._split is not None else None
-        if stream is None:
+        parts, stream = self._in_parts(run), None
+        if parts is not None and self._records.elsewhere(run.key):
+            # Ollama lets two of its clients share a download. Two of us would write one file.
+            raise _Elsewhere("another Cagentic is downloading it")
+        if parts is None:
             self._look_ahead(run, client)
-            if run.had and not run.failures and self._plan is not None:
-                run.up_to_date = run.plan is None or run.before >= set(run.plan.files)
-                if run.plan is None:  # its registry says nothing, so neither would Ollama
-                    return "here"
-            if self._prepare is not None and not cancel.is_set():
-                try:
-                    self._prepare(model, cancel)
-                except Exception:
-                    _log.warning("preparing the pull of %s failed", model, exc_info=True)
+        elif not run.whole:
+            self._expect(run, client, parts.files)
+        if run.had and not run.failures and (parts is not None or self._plan is not None):
+            if parts is None and run.plan is None:
+                return "here"  # its registry says nothing, so neither would Ollama
+            run.up_to_date = run.before >= set(run.layers)
+        if parts is None and self._prepare is not None and not cancel.is_set():
+            try:
+                self._prepare(model, cancel)
+            except Exception:
+                _log.warning("preparing the pull of %s failed", model, exc_info=True)
         began: dict[str, int] = {}  # file -> how much of it was here when this one began
         try:
             if cancel.is_set():
                 return "cancelled"
-            if stream is None:
+            if parts is None:
                 stream = client.pull_stream(model)
+            else:
+                stream = parts.download(client, cancel, self._promised(run))
             silence.start()
             for event in stream:
                 status = str(event.get("status") or "")
@@ -2085,7 +2149,10 @@ class PullManager:
                     # So see it through, and delete the model then (`_take_back`).
                     self._say(run, "Cancelled. Removing it once Ollama has checked the files…")
                 if event.get("error"):
-                    raise RuntimeError(str(event["error"]))
+                    said = str(event["error"])
+                    if run.parts is None and self._split is not None and "sharded" in said.lower():
+                        raise _Unlisted(said)
+                    raise RuntimeError(said)
                 digest = event.get("digest")
                 tracked = self._tracked.get(run.key)
                 if tracked is not None:
@@ -2210,7 +2277,7 @@ def ollama_downloads(
         ),
         repair=repair,
         track=lambda name: pull_cleanup.Unfinished(client(), name),
-        split=lambda name, cancel: split_models.pull(client(), name, cancel),
+        split=split_models.find,
         records=pull_records.Records(closes),
     )
 
@@ -2240,27 +2307,6 @@ def _code(m: str, *codes: int) -> bool:
 def _server_error(m: str) -> bool:
     """A 5xx from the download server, whatever its number (Cloudflare has its own 52x)."""
     return bool(re.search(r"(?:^|: |http |status |status code )5\d\d(?![\w-])", m))
-
-
-# Whether what stopped a download passes without anybody doing something about it.
-# WAIT: it does, once the line, the server or Ollama is back, so wait as long as that takes.
-WAIT = "wait"
-# IN_THE_WAY: before anything has arrived, it is for the person to settle. Half a model later it is
-# a hotel's sign-in page or a VPN just switched on, and waiting beats throwing that half away.
-IN_THE_WAY = "in the way"
-# PERHAPS: worth a few tries, and once something has arrived, worth waiting for too.
-PERHAPS = "perhaps"
-# DAMAGED: the file is fetched again from its start, so not over and over.
-DAMAGED = "damaged"
-STAYS = "stays"
-
-
-class PullProblem(NamedTuple):
-    """Why a download stopped. Decided once, here, and never read off the words later."""
-
-    text: str  # for the person
-    passes: str = STAYS
-    can_retry: bool = True  # False: trying again can't help, whatever the person does first
 
 
 DISK_FULL = PullProblem(
@@ -2363,6 +2409,7 @@ def pull_problem(message: str, model: str = "") -> PullProblem:
         "looking for beginning of value",
         "unexpected end of json",
         "gave http response to https client",
+        "came instead of the file",
     ):
         return said(
             "Something on this network answered instead of the download server, such as a "
@@ -2412,7 +2459,13 @@ def pull_problem(message: str, model: str = "") -> PullProblem:
         return said(
             "This model is gated or private on Hugging Face and comes in several files. "
             "Cagentic can only download those from open repositories.",
+            IN_THE_WAY,
             can_retry=False,
+        )
+    if _has(m, "files of this model changed"):
+        return said(
+            "This model was changed on Hugging Face after the download began. Start it again to "
+            "get it as it is now."
         )
     if _has(m, "sharded", "split gguf", "split across"):
         return said(

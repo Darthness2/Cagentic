@@ -646,7 +646,7 @@ class OllamaClient:
                     yield chunk
 
         try:
-            r = requests.post(
+            r = hang_up.post(
                 f"{self.host}/api/blobs/{digest}",
                 data=chunks(),
                 timeout=(self.connect_timeout, 600.0),
@@ -709,7 +709,7 @@ class OllamaClient:
     def create_stream(self, model: str, files: dict[str, str]) -> Iterator[dict]:
         """Register files already in Ollama's store (name -> digest) as *model*."""
         try:
-            with requests.post(
+            with hang_up.post(
                 f"{self.host}/api/create",
                 json={"model": model, "files": files, "stream": True},
                 stream=True,

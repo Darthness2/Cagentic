@@ -14,13 +14,16 @@ The trades:
     be gone if it restarted a day into a 100 GB download. This way a download survives that
     and a dropped connection, and continues at the byte it had reached. (Once it is stopped
     for good, `pull_cleanup` deletes the parts.)
-    It costs the size of the largest part in extra space while the parts are copied over.
+    It costs the size of the largest part in extra space while the parts are copied over, and
+    all of them where there is room for that: an Ollama that restarts just then has thrown away
+    the ones it was given.
   * **Cagentic does this download, not Ollama,** so Ollama's Hugging Face key isn't used
     and a gated model in several files can't be fetched.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import re
@@ -34,7 +37,7 @@ from urllib.parse import quote
 
 import requests
 
-from . import model_hub, pull_repair, storage
+from . import hang_up, model_hub, pull_repair, storage
 from .config import config_dir
 
 _log = logging.getLogger(__name__)
@@ -43,6 +46,7 @@ HF_FILES = "https://huggingface.co"
 MIN_OLLAMA = (0, 35)
 _AT_ONCE = 3
 _CHUNK = 1024 * 1024
+_ARRIVING = 64 * 1024  # small, or a slow line seems to stand still between two of them
 _TIMEOUT = (15.0, 60.0)
 _TICK = 0.5
 _FOLDER = "cagentic-downloads"
@@ -50,7 +54,7 @@ _NAMESPACE = "split_downloads"
 
 
 class SplitDownloadError(RuntimeError):
-    """A download failed; the text is matched by `model_hub.explain_pull_error`."""
+    """A download failed; the text is matched by `model_hub.pull_problem`."""
 
 
 class _Stopped(Exception):
@@ -143,6 +147,37 @@ def discard(model: str) -> bool | None:
 # ------------------------------------------------------------------- one part --
 
 
+@contextlib.contextmanager
+def _get(url: str, headers: dict[str, str]) -> Iterator[requests.Response]:
+    """A download that ends with the one it belongs to, also while the server says nothing."""
+    with requests.Session() as session:
+        hang_up.listen(session)
+        with session.get(url, headers=headers, stream=True, timeout=_TIMEOUT) as r:
+            yield r
+
+
+def _begins_at(r: requests.Response, have: int, size: int) -> int:
+    """The byte an answer starts with, asked for the rest of a file of *size* from *have* on.
+
+    Something else can answer as well: the page of a web filter that reads along in HTTPS once
+    took the place of what had arrived. And the file can have been replaced since yesterday.
+    """
+    if r.status_code in (401, 403):
+        raise SplitDownloadError("split model is gated on huggingface")
+    if r.status_code in (404, 416):  # it isn't there any more, or it is shorter
+        raise SplitDownloadError("the files of this model changed on huggingface")
+    if r.status_code not in (200, 206):
+        raise SplitDownloadError(f"HTTP {r.status_code} from huggingface")
+    part = re.fullmatch(r"bytes (\d+)-\d+/(\d+)", r.headers.get("Content-Range") or "")
+    begins = have if r.status_code == 206 else 0
+    whole = int(part[2]) if part else begins + int(r.headers.get("Content-Length") or size - begins)
+    if whole == size and (part is None or int(part[1]) == begins):
+        return begins
+    if "text/" in (r.headers.get("Content-Type") or "").lower():
+        raise SplitDownloadError("huggingface: a web page came instead of the file")
+    raise SplitDownloadError("the files of this model changed on huggingface")
+
+
 def _fetch(repo: str, part: dict, target: Path, stop: threading.Event) -> None:
     """Download one part to *target*, continuing from what is already there."""
     from . import __version__
@@ -157,19 +192,16 @@ def _fetch(repo: str, part: dict, target: Path, stop: threading.Event) -> None:
     headers = {"User-Agent": f"cagentic/{__version__}", "Accept-Encoding": "identity"}
     if have:
         headers["Range"] = f"bytes={have}-"
-    url = f"{HF_FILES}/{repo}/resolve/main/{quote(part['path'])}"
     try:
-        with requests.get(url, headers=headers, stream=True, timeout=_TIMEOUT) as r:
-            if r.status_code in (401, 403):
-                raise SplitDownloadError("split model is gated on huggingface")
-            if r.status_code not in (200, 206):
-                raise SplitDownloadError(f"HTTP {r.status_code} from huggingface")
-            if have and r.status_code == 200:  # the server ignored Range and starts over
-                have = 0
-            # Unbuffered, and stop is checked between reading and writing: a worker that was
-            # cancelled while waiting must not write once a new run owns this file.
+        with _get(f"{HF_FILES}/{repo}/resolve/main/{quote(part['path'])}", headers) as r:
+            have = _begins_at(r, have, size)
+            # A worker that was cancelled while it waited must not touch the file: a new run can
+            # own it by now. So this is asked before opening, and between reading and writing,
+            # which is unbuffered for the same reason.
+            if stop.is_set():
+                raise _Stopped
             with open(target, "ab" if have else "wb", buffering=0) as out:
-                for chunk in r.iter_content(_CHUNK):
+                for chunk in r.iter_content(_ARRIVING):
                     if stop.is_set():
                         raise _Stopped
                     have += len(chunk)
@@ -177,6 +209,8 @@ def _fetch(repo: str, part: dict, target: Path, stop: threading.Event) -> None:
                         raise SplitDownloadError("size mismatch: more data than expected")
                     out.write(chunk)
     except requests.RequestException as exc:
+        if stop.is_set():
+            raise _Stopped from exc
         # requests words this like an Ollama that isn't running ("connection refused").
         _log.warning("downloading %s failed: %s", part["path"], exc)
         raise SplitDownloadError("connection to huggingface dropped: connection reset") from exc
@@ -197,100 +231,132 @@ def _sha256(path: Path, stop: threading.Event) -> str:
 # --------------------------------------------------------------- the download --
 
 
-def pull(client: Any, model: str, cancel: threading.Event) -> Iterator[dict] | None:
-    """Events like `OllamaClient.pull_stream`'s for a model in several files.
+def find(model: str) -> Parts | None:
+    """The parts of a model in several files; None when *model* isn't one.
 
-    None when *model* isn't one, or when Hugging Face can't be asked: then the ordinary
-    download goes ahead, and its error is the one to explain.
+    Raises HubError when Hugging Face can't be asked.
     """
-    try:
-        found = model_hub.split_files(model)
-    except model_hub.HubError as exc:
-        _log.warning("could not look up the files of %s: %s", model, exc)
-        return None
-    return _download(client, model, found, cancel) if found else None
+    found = model_hub.split_files(model)
+    return Parts(model, found["repo"], found["parts"]) if found else None
 
 
-def _download(client: Any, model: str, found: dict, cancel: threading.Event) -> Iterator[dict]:
-    yield {"status": "pulling manifest"}
-    version = client.version()
-    if (0, 0) < version[:2] < MIN_OLLAMA:
-        raise SplitDownloadError("a split model requires a newer version of Ollama")
-    parts: list[dict] = found["parts"]
-    folder = _staging_folder(client, model)
-    files = [folder / f"{i:05d}.part" for i in range(len(parts))]
-    stored = [bool(p["sha256"]) and client.has_blob(f"sha256:{p['sha256']}") for p in parts]
+def _key(part: dict) -> str:
+    return f"sha256:{part['sha256']}" if part["sha256"] else str(part["path"])
 
-    def progress(i: int) -> int:
-        if stored[i]:
-            return int(parts[i]["size"])
+
+class Parts:
+    """A model Cagentic fetches itself, as Hugging Face listed its files when that began.
+
+    One of these serves every try of a download. Asked again for each, a Hugging Face that was
+    busy at that moment made it look like an ordinary model: Ollama got it, refused it for being
+    in several files, and what had arrived in a night was deleted.
+    """
+
+    def __init__(self, model: str, repo: str, parts: list[dict]) -> None:
+        self.model, self.repo, self.parts = model, repo, parts
+        self._keys = [_key(p) for p in parts]
+        self.files = {key: int(p["size"]) for key, p in zip(self._keys, parts)}
+        # Needed for a moment on top: Ollama gets a copy of each part before ours is deleted.
+        self.extra = max(self.files.values())
+        self._folder: Path | None = None  # the same one for every try, whatever Ollama says then
+
+    def download(self, client: Any, cancel: threading.Event, taken: int = 0) -> Iterator[dict]:
+        """Events like `OllamaClient.pull_stream`'s. *taken* is how much of what is free on the
+        drive the other downloads will still fill."""
+        yield {"status": "pulling manifest"}
+        version = client.version()
+        if (0, 0) < version[:2] < MIN_OLLAMA:
+            raise SplitDownloadError("a split model requires a newer version of Ollama")
+        parts = self.parts
+        if self._folder is None or not self._folder.is_dir():
+            self._folder = _staging_folder(client, self.model)
+        folder = self._folder
+        files = [folder / f"{i:05d}.part" for i in range(len(parts))]
+        stored = [bool(p["sha256"]) and client.has_blob(f"sha256:{p['sha256']}") for p in parts]
+
+        def progress(i: int) -> int:
+            if stored[i]:
+                return int(parts[i]["size"])
+            try:
+                return min(files[i].stat().st_size, int(parts[i]["size"]))
+            except OSError:
+                return 0
+
+        def events() -> Iterator[dict]:
+            for i, key in enumerate(self._keys):
+                yield {
+                    "status": "downloading",
+                    "digest": key,
+                    "total": int(parts[i]["size"]),
+                    "completed": progress(i),
+                }
+
+        waiting = [i for i in range(len(parts)) if not stored[i]]
+        if waiting:
+            needed = sum(int(parts[i]["size"]) - progress(i) for i in waiting) + self.extra
+            free = shutil.disk_usage(folder).free
+            taken = min(free, taken)
+            if needed > free - taken:
+                raise SplitDownloadError(pull_repair.no_room(needed, free, folder.parent, taken))
+        yield from events()
+
+        stop = threading.Event()
+        calls = [hang_up.Call() for _ in parts]
+
+        def fetch(i: int) -> None:
+            with hang_up.on(calls[i]):
+                _fetch(self.repo, parts[i], files[i], stop)
+
+        pool = ThreadPoolExecutor(max_workers=_AT_ONCE, thread_name_prefix="cagentic-part")
+        jobs = [pool.submit(fetch, i) for i in waiting]
         try:
-            return min(files[i].stat().st_size, int(parts[i]["size"]))
-        except OSError:
-            return 0
+            running = set(jobs)
+            while running:
+                finished, running = wait(running, timeout=_TICK, return_when=FIRST_EXCEPTION)
+                yield from events()  # also where a cancelled run is closed by its reader
+                for job in finished:
+                    job.result()
 
-    def events() -> Iterator[dict]:
-        for i, part in enumerate(parts):
-            yield {
-                "status": "downloading",
-                "digest": part["path"],
-                "total": int(part["size"]),
-                "completed": progress(i),
+            size = sum(int(parts[i]["size"]) for i in waiting)
+            spare = shutil.disk_usage(folder).free > size + taken
+            for i in waiting:
+                adding = f"Adding to Ollama ({i + 1} of {len(parts)})…"
+                yield {"status": adding}
+                sha = parts[i]["sha256"] or _sha256(files[i], cancel)
+                digest = f"sha256:{sha}"
+                if not client.has_blob(digest):
+                    yield {"status": adding, "stored": digest}
+                    try:
+                        client.put_blob_file(digest, files[i], cancel)
+                    except Exception as exc:
+                        if "digest mismatch" in str(exc).lower():
+                            files[i].unlink(missing_ok=True)  # damaged: fetch it again
+                        raise
+                parts[i]["sha256"], stored[i] = sha, True
+                if not spare:
+                    files[i].unlink(missing_ok=True)
+
+            # llama.cpp's naming is how Ollama tells which files belong together, and in what
+            # order; the repository's own names may sit in folders it wouldn't accept.
+            shards = [p for p in parts if not p["projector"]]
+            names = {
+                f"model-{n:05d}-of-{len(shards):05d}.gguf": f"sha256:{p['sha256']}"
+                for n, p in enumerate(shards, 1)
             }
-
-    waiting = [i for i in range(len(parts)) if not stored[i]]
-    if waiting:
-        missing = sum(int(parts[i]["size"]) - progress(i) for i in waiting)
-        needed = missing + max(int(parts[i]["size"]) for i in waiting)
-        free = shutil.disk_usage(folder).free
-        if needed > free:
-            raise SplitDownloadError(pull_repair.no_room(needed, free, folder.parent))
-    yield from events()
-
-    stop = threading.Event()
-    pool = ThreadPoolExecutor(max_workers=_AT_ONCE, thread_name_prefix="cagentic-part")
-    try:
-        running = {pool.submit(_fetch, found["repo"], parts[i], files[i], stop) for i in waiting}
-        while running:
-            finished, running = wait(running, timeout=_TICK, return_when=FIRST_EXCEPTION)
-            yield from events()  # also where a cancelled run is closed by its reader
-            for job in finished:
-                job.result()
-
-        for i in waiting:
-            adding = f"Adding to Ollama ({i + 1} of {len(parts)})…"
-            yield {"status": adding}
-            if not parts[i]["sha256"]:
-                parts[i]["sha256"] = _sha256(files[i], cancel)
-            digest = f"sha256:{parts[i]['sha256']}"
-            if not client.has_blob(digest):
-                yield {"status": adding, "stored": digest}
-                try:
-                    client.put_blob_file(digest, files[i], cancel)
-                except Exception as exc:
-                    if "digest mismatch" in str(exc).lower():
-                        files[i].unlink(missing_ok=True)  # damaged: fetch it again
-                    raise
-            stored[i] = True
-            files[i].unlink(missing_ok=True)
-
-        # llama.cpp's naming is how Ollama tells which files belong together, and in what
-        # order; the repository's own names may sit in folders it wouldn't accept.
-        shards = [p for p in parts if not p["projector"]]
-        names = {
-            f"model-{n:05d}-of-{len(shards):05d}.gguf": f"sha256:{p['sha256']}"
-            for n, p in enumerate(shards, 1)
-        }
-        names.update({"mmproj.gguf": f"sha256:{p['sha256']}" for p in parts if p["projector"]})
-        for event in client.create_stream(model, names):
-            if event.get("status") == "success":
-                _forget(folder)
-            elif not event.get("error"):
-                event = {"status": "writing manifest"}
-            yield event
-    except _Stopped:
-        return
-    finally:
-        stop.set()
-        # Not waited for: a stalled connection may take a minute to notice.
-        pool.shutdown(wait=False, cancel_futures=True)
+            names.update({"mmproj.gguf": f"sha256:{p['sha256']}" for p in parts if p["projector"]})
+            for event in client.create_stream(self.model, names):
+                if event.get("status") == "success":
+                    _forget(folder)
+                elif not event.get("error"):
+                    event = {"status": "writing manifest"}
+                yield event
+        except _Stopped:
+            return
+        finally:
+            stop.set()
+            for call in calls:
+                call.hang_up()
+            pool.shutdown(wait=False, cancel_futures=True)
+            # Windows can't delete a file that a worker still has open. One that is only just
+            # connecting isn't waited for.
+            wait(jobs, timeout=2.0)

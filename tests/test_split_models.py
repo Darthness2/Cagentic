@@ -1,13 +1,15 @@
 """Models Hugging Face stores in several files: fetched part by part, never joined."""
 
 import hashlib
+import itertools
 import threading
 import time
 
 import pytest
 import requests
 
-from cagentic import model_hub, pull_cleanup, split_models, storage
+from cagentic import hang_up, model_hub, pull_cleanup, split_models, storage
+from cagentic.ollama_client import OllamaClient, OllamaError
 
 REPO = "someone/Big-GGUF"
 MODEL = f"hf.co/{REPO}:Q4_K_M"
@@ -17,6 +19,9 @@ PARTS = {
     "mmproj-F16.gguf": b"eyes" * 100,
     "mmproj-F32.gguf": b"bigger eyes" * 100,
 }
+
+
+_REAL_GET = split_models._get
 
 
 def _sha(data):
@@ -66,18 +71,28 @@ class _Hub:
         self.cut = {}
         self.status = 200
         self.ranges = []
+        self.answers = []  # given before any file
+        self.silent = set()  # paths whose every answer breaks off before the first byte
 
-    def get(self, url, headers=None, **_kw):
+    def get(self, url, headers):
         path = url.split("/resolve/main/")[1]
         start = int((headers.get("Range") or "bytes=0-")[6:-1])
         self.ranges.append((path, start))
-        return _Answer(self.status, self.files[path][start:], self.cut.pop(path, None), start)
+        if self.answers:
+            return self.answers.pop(0)
+        data = self.files[path]
+        cut = 0 if path in self.silent else self.cut.pop(path, None)
+        answer = _Answer(self.status, data[start:], cut)
+        if self.status == 200 and start:
+            answer.status_code = 206
+            answer.headers = {"Content-Range": f"bytes {start}-{len(data) - 1}/{len(data)}"}
+        return answer
 
 
 class _Answer:
-    def __init__(self, status, body, cut, start):
-        self.status_code = 206 if status == 200 and start else status
-        self._body, self._cut = body, cut
+    def __init__(self, status, body, cut=None, kind="application/octet-stream"):
+        self.status_code, self._body, self._cut = status, body, cut
+        self.headers = {"Content-Length": str(len(body)), "Content-Type": kind}
 
     def __enter__(self):
         return self
@@ -101,20 +116,27 @@ def hub(monkeypatch, tmp_path):
     ]
     model_hub.clear_cache()
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
-    monkeypatch.setattr(split_models.requests, "get", fake.get)
+    monkeypatch.setattr(split_models, "_get", fake.get)
     monkeypatch.setattr(split_models, "_TICK", 0.01)
     monkeypatch.setattr(pull_cleanup, "SETTLE", 0.02)
     yield fake
+    while _managers:  # one still clearing up would delete the parts of the next test
+        _managers.pop().stop(5)
     model_hub.clear_cache()
 
 
+_managers = []
+
+
 def _manager(ollama):
-    return model_hub.PullManager(
+    manager = model_hub.PullManager(
         lambda: ollama,
-        retry_delays=(0.0, 0.0),
-        split=lambda name, cancel: split_models.pull(ollama, name, cancel),
+        retry_delays=(0.02, 0.02),
+        split=split_models.find,
         track=lambda name: pull_cleanup.Unfinished(ollama, name),
     )
+    _managers.append(manager)
+    return manager
 
 
 def _run(ollama, model=MODEL):
@@ -157,20 +179,223 @@ def test_a_dropped_connection_continues_where_it_stopped(hub):
     assert [start for path, start in hub.ranges if path == second] == [0, 1234]
 
 
+def _until(check):
+    deadline = time.time() + 10
+    while not check() and time.time() < deadline:
+        time.sleep(0.01)
+    assert check()
+
+
 def test_a_stopped_download_blames_the_right_server_and_leaves_no_parts(hub, tmp_path):
-    hub.files[list(PARTS)[1]] = b""  # never sends anything
+    hub.silent.add(list(PARTS)[1])
     manager = _manager(_Ollama())
     manager.start(MODEL)
-    deadline = time.time() + 10
-    while "is kept" not in manager.list()[0]["status"] and time.time() < deadline:
-        time.sleep(0.01)
+    _until(lambda: "is kept" in manager.list()[0]["status"])
     row = manager.list()[0]
     assert row["waiting"] and "download server dropped" in row["status"]  # and not Ollama
     assert _waiting(tmp_path)
     manager.cancel(MODEL)
-    while "Nothing was kept" not in manager.list()[0]["status"] and time.time() < deadline:
-        time.sleep(0.01)
+    _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
     assert _waiting(tmp_path) == [] and storage.list_values("split_downloads") == []
+
+
+def test_a_hugging_face_that_is_busy_does_not_end_what_has_begun(hub, monkeypatch, tmp_path):
+    # Asked for the files again after a dropped line, it answered 429. So the model went to Ollama
+    # like an ordinary one, which refuses those in several files: a night's download, deleted.
+    second = list(PARTS)[1]
+    hub.silent.add(second)
+    ollama = _Ollama()
+    ollama.pull_stream = lambda _model: pytest.fail("Ollama can't pull these")
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    _until(lambda: manager.list()[0]["waiting"])
+
+    def busy(_model):
+        raise model_hub.HubError("Hugging Face is rate limiting requests.")
+
+    monkeypatch.setattr(model_hub, "split_files", busy)
+    tries = len(hub.ranges)
+    _until(lambda: len(hub.ranges) > tries + 3)
+    assert _waiting(tmp_path)
+    hub.silent.clear()
+    manager.start(MODEL)  # "Try now"
+    _until(lambda: manager.list()[0]["state"] == "done")
+
+
+def test_a_hugging_face_that_is_busy_at_the_start_is_waited_for(hub, monkeypatch):
+    # Ollama's refusal read "Cagentic couldn't tell which files belong together", with no Retry.
+    real, busy = model_hub.split_files, [True]
+
+    def split_files(model):
+        if busy:
+            raise model_hub.HubError("Hugging Face is rate limiting requests.")
+        return real(model)
+
+    monkeypatch.setattr(model_hub, "split_files", split_files)
+    ollama = _Ollama()
+    refusal = {"error": "The specified repository contains sharded GGUF. Ollama does not support"}
+    ollama.pull_stream = lambda _model: iter([refusal])
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    _until(lambda: "doesn't say at the moment which files" in manager.list()[0]["status"])
+    assert manager.list()[0]["waiting"]
+    busy.clear()
+    manager.start(MODEL)
+    _until(lambda: manager.list()[0]["state"] == "done")
+
+
+@pytest.mark.parametrize(
+    "answer, says",
+    [
+        (_Answer(200, b"<html>Sign in", kind="text/html; charset=utf-8"), "Something on this net"),
+        (_Answer(416, b""), ""),
+        (_Answer(200, b"another file"), ""),
+        (_Answer(404, b"Entry not found", kind="text/plain"), ""),
+    ],
+)
+def test_only_the_rest_of_the_same_file_is_added_to_what_has_arrived(hub, tmp_path, answer, says):
+    # A web filter's page came with 200, as if the server had started over: 40 GB gone for 3 KB
+    # of HTML, which the next try then continued.
+    second = list(PARTS)[1]
+    hub.silent.update(PARTS)
+    manager = _manager(_Ollama())
+    manager.start(MODEL)
+    _until(lambda: manager.list()[0]["waiting"])
+    part = next((tmp_path / "cfg/cagentic/downloads").iterdir()) / "00001.part"
+    part.write_bytes(PARTS[second][:1234])
+    real = hub.get
+
+    def get(url, headers):
+        return answer if second in url and headers.get("Range") else real(url, headers)
+
+    hub.silent.clear()
+    split_models._get, before = get, split_models._get
+    try:
+        if says:
+            _until(lambda: says in manager.list()[0]["status"])
+            assert part.read_bytes() == PARTS[second][:1234]  # and it is waited for
+            split_models._get = before
+            _until(lambda: manager.list()[0]["state"] == "done")
+            assert (second, 1234) in hub.ranges
+        else:
+            _until(lambda: manager.list()[0]["state"] == "error")
+            assert "was changed on Hugging Face" in manager.list()[0]["error"]
+            assert manager.list()[0]["can_retry"]
+    finally:
+        split_models._get = before
+
+
+def test_an_old_worker_does_not_touch_the_file_of_a_new_download(monkeypatch, tmp_path):
+    # Cancelled while the server was silent, and started again at once: the first one's answer
+    # came after all, and it opened the file for writing from the start.
+    target, stop = tmp_path / "00000.part", threading.Event()
+
+    def get(_url, _headers):
+        stop.set()
+        target.write_bytes(b"the new one's")
+        return _Answer(200, b"x" * 20)
+
+    monkeypatch.setattr(split_models, "_get", get)
+    with pytest.raises(split_models._Stopped):
+        split_models._fetch("a/b", {"path": "x.gguf", "size": 20}, target, stop)
+    assert target.read_bytes() == b"the new one's"
+
+
+def test_cancel_hangs_up_on_a_file_server_that_says_nothing(hub, monkeypatch, tmp_path):
+    import socket
+
+    server = socket.create_server(("127.0.0.1", 0))
+    monkeypatch.setattr(split_models, "_get", _REAL_GET)
+    monkeypatch.setattr(split_models, "HF_FILES", f"http://127.0.0.1:{server.getsockname()[1]}")
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    manager = _manager(_Ollama())
+    manager.start(MODEL)
+    lines = [server.accept()[0] for _ in range(3)]
+    began = time.monotonic()
+    manager.cancel(MODEL)
+    manager._runs[model_hub.pull_key(MODEL)].thread.join(5)
+    assert time.monotonic() - began < 4 and not _waiting(tmp_path)
+    assert not [t for t in threading.enumerate() if t.name.startswith("cagentic-part")]
+    for line in [*lines, server]:
+        line.close()
+
+
+@pytest.mark.parametrize("asks", ["a copy of a part", "the model itself"])
+def test_cancel_hangs_up_on_an_ollama_that_says_nothing(tmp_path, asks):
+    # It was only noted, and looked at again when Ollama answered or ten minutes had passed.
+    import socket
+
+    server = socket.create_server(("127.0.0.1", 0))
+    client = OllamaClient(host=f"http://127.0.0.1:{server.getsockname()[1]}")
+    (tmp_path / "part").write_bytes(b"GGUF")
+    call, said = hang_up.Call(), []
+
+    def ask():
+        with hang_up.on(call), pytest.raises(OllamaError) as caught:
+            if asks == "the model itself":
+                list(client.create_stream("a", {"m.gguf": "sha256:1"}))
+            else:
+                client.put_blob_file("sha256:1", tmp_path / "part", threading.Event())
+        said.append(str(caught.value))
+
+    thread = threading.Thread(target=ask, daemon=True)
+    thread.start()
+    line = server.accept()[0]
+    line.recv(65536)
+    call.hang_up()
+    thread.join(3)
+    assert said and not thread.is_alive()
+    line.close()
+    server.close()
+
+
+def test_time_left_is_known_from_the_whole_model(hub):
+    hub.silent.add(list(PARTS)[1])
+    manager = _manager(_Ollama())
+    manager.start(MODEL)
+    _until(lambda: manager.list()[0]["waiting"])
+    run = manager._runs[model_hub.pull_key(MODEL)]
+    assert run.whole and manager.list()[0]["total"] == sum(
+        len(PARTS[p]) for p in PARTS if "F32" not in p
+    )
+    manager.cancel(MODEL)
+
+
+@pytest.mark.parametrize("room", [True, False])
+def test_an_ollama_that_restarts_while_it_is_given_the_parts(hub, monkeypatch, tmp_path, room):
+    # At its start Ollama deletes files no model uses, so the parts it had been given are gone.
+    # Looked at twice a try: before the parts are fetched, and with all of them here.
+    free = itertools.cycle([10**12, 10**12 if room else 0])
+    usage = lambda _path: type("U", (), {"free": next(free)})()  # noqa: E731
+    monkeypatch.setattr(split_models.shutil, "disk_usage", usage)
+    ollama = _Ollama()
+    real, puts = ollama.put_blob_file, []
+
+    def put(digest, path, cancel):
+        puts.append(digest)
+        if len(puts) == 2:
+            ollama.blobs.clear()
+            raise RuntimeError("Ollama closed the download before it finished")
+        real(digest, path, cancel)
+
+    ollama.put_blob_file = put
+    assert _run(ollama)["state"] == "done"
+    fetched_again = len(hub.ranges) - 3
+    assert fetched_again == (0 if room else 1)
+    assert _waiting(tmp_path) == []
+
+
+def test_two_cagentics_do_not_write_the_same_file(hub, monkeypatch, tmp_path):
+    ollama = _Ollama()
+    manager = _manager(ollama)
+    elsewhere = [True]
+    monkeypatch.setattr(manager._records, "elsewhere", lambda _key: bool(elsewhere))
+    manager.start(MODEL)
+    _until(lambda: "Another Cagentic" in manager.list()[0]["status"])
+    assert manager.list()[0]["waiting"] and not hub.ranges and not _waiting(tmp_path)
+    elsewhere.clear()  # it is through, or was cancelled there
+    _until(lambda: manager.list()[0]["state"] == "done")
 
 
 def test_a_damaged_part_is_fetched_again(hub):
@@ -220,12 +445,12 @@ def test_only_the_parts_of_one_model_are_put_together(hub, monkeypatch):
     assert model_hub.split_files(MODEL) is None
     # A model in one file, and one from ollama.com, stay Ollama's to download.
     for name in (f"hf.co/{REPO}:Q8_0", "qwen3:8b"):
-        assert split_models.pull(_Ollama(), name, threading.Event()) is None
+        assert split_models.find(name) is None
 
 
 def test_parts_left_by_a_quit_are_cleared_at_the_next_start(hub, tmp_path):
-    hub.files[list(PARTS)[1]] = b""
-    stream = split_models.pull(_Ollama(), MODEL, threading.Event())
+    hub.cut[list(PARTS)[1]] = 1000
+    stream = split_models.find(MODEL).download(_Ollama(), threading.Event())
     with pytest.raises(split_models.SplitDownloadError):
         list(stream)  # nobody cleans up, as when the app is killed
     assert _waiting(tmp_path)
