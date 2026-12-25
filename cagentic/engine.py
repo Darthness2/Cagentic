@@ -63,6 +63,7 @@ from .tool_labels import label_pair, permission_label
 from .tools import (
     ToolContext,
     _all_tools,
+    active_groups,
     all_tool_schemas,
     canonical_name,
     change_problem,
@@ -913,13 +914,6 @@ def _today() -> str:
     return f"{time.strftime('%A, %B', now)} {now.tm_mday}, {time.strftime('%Y (%Y-%m-%d)', now)}"
 
 
-def chosen_groups(state: AppState) -> set[str]:
-    """The tool groups the person has switched on."""
-    from .tools import DEFAULT_GROUPS, resolve_groups
-
-    return resolve_groups(state.tool_groups) if state.tool_groups else set(DEFAULT_GROUPS)
-
-
 def groups_for_window(chosen: set[str], window: int) -> set[str]:
     """The *chosen* tool groups a model with this *window* (0: unknown) has room for."""
     from .tools import ASSISTANT_GROUPS
@@ -964,7 +958,7 @@ def fetch_system_prompt_parts(
     workspace = state.workspace
     home = state.home
     user_name = state.user_name or "the user"
-    chosen = chosen_groups(state)
+    chosen = active_groups(state.tool_groups)
     groups = chosen if groups is None else groups
     tools_enabled = state.tools_enabled and bool(groups)
     provider, model_name = parse_model(model or str(state.active_model_spec or ""))
@@ -1802,7 +1796,9 @@ class QueryEngine:
 
     def tool_groups(self) -> set[str]:
         """The tool groups the model is given: the chosen ones, as far as its window has room."""
-        return groups_for_window(chosen_groups(self.state), self.context_window(ask=False))
+        return groups_for_window(
+            active_groups(self.state.tool_groups), self.context_window(ask=False)
+        )
 
     def _tool_schemas(self) -> list[dict]:
         """The schemas actually offered to the model this turn."""
@@ -1861,7 +1857,7 @@ class QueryEngine:
             "parts": parts,
             "shorten_at": shorten_at if shorten_at < limit else 0,
             # The window is too small for all the tools that are switched on.
-            "fewer_tools": self.tool_groups() != chosen_groups(self.state),
+            "fewer_tools": self.tool_groups() != active_groups(self.state.tool_groups),
             # Only a local model's window is a setting; a cloud model's is fixed.
             "adjustable": parse_model(self._spec)[0] == "ollama",
         }
@@ -2053,13 +2049,10 @@ class QueryEngine:
         return prompt
 
     def _learning_allowed(self) -> bool:
-        from .tools import DEFAULT_GROUPS, resolve_groups
-
         state = self.state
         if not self.learning or state.dry_run or getattr(state, "tool_allowlist", None) is not None:
             return False
-        groups = resolve_groups(state.tool_groups) if state.tool_groups else set(DEFAULT_GROUPS)
-        return "memory" in groups and learn_enabled(self.config)
+        return "memory" in active_groups(state.tool_groups) and learn_enabled(self.config)
 
     def maybe_learn(self, *, ending: bool = False) -> bool:
         """Start a background learning pass if one is due. Returns whether it started.

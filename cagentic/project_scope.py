@@ -276,6 +276,7 @@ def apply_project_settings(state, cfg: dict | None = None) -> list[str]:
       trade worth making for the convenience, so a committed file cannot do it
       and says so in the log.
     """
+    from .config import get_value, set_for_this_run
     from .permissions import is_own_settings, project_settings
 
     applied: list[str] = []
@@ -293,7 +294,9 @@ def apply_project_settings(state, cfg: dict | None = None) -> list[str]:
 
         model = data.get("model")
         if isinstance(model, str) and model.strip() and cfg is not None:
-            cfg["model"] = model.strip()
+            # This folder's model, not the person's: saving any other setting while in here
+            # used to make it the default everywhere.
+            set_for_this_run(cfg, "model", model.strip())
             applied.append(f"model: {model.strip()}")
 
         servers = (
@@ -308,7 +311,8 @@ def apply_project_settings(state, cfg: dict | None = None) -> list[str]:
                 )
                 applied.append(f"ignored mcp.servers in {filename} (committed file)")
             elif cfg is not None:
-                existing = cfg.setdefault("mcp", {}).setdefault("servers", {})
-                existing.update(servers)
+                existing = get_value(cfg, "mcp.servers")
+                existing = existing if isinstance(existing, dict) else {}
+                set_for_this_run(cfg, "mcp.servers", {**existing, **servers})
                 applied.append(f"mcp servers: {', '.join(sorted(servers))}")
     return applied

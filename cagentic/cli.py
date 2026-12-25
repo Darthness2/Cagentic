@@ -820,10 +820,9 @@ def _settle_in(agent: Agent) -> None:
         # notes and reminders saved came here for them, so say plainly that the
         # data is still there but the model cannot reach it yet — otherwise this
         # line reads as a promise the next turn quietly fails to keep.
-        from .tools import ASSISTANT_GROUPS, DEFAULT_GROUPS
+        from .tools import ASSISTANT_GROUPS, active_groups
 
-        active = agent.state.tool_groups or DEFAULT_GROUPS
-        missing = sorted(ASSISTANT_GROUPS - set(active))
+        missing = sorted(ASSISTANT_GROUPS - active_groups(agent.state.tool_groups))
         if missing:
             ui.meta(f"ask me to use them with /groups enable {' '.join(missing)}")
     else:
@@ -1290,7 +1289,7 @@ def repl(
                     continue
                 print()
                 ui.heading("What I remember")
-                for mem_kind, mem_label in _memory.KINDS.items():
+                for mem_kind, mem_label in _memory.KIND_LABELS.items():
                     mem_group = [m for m in remembered if m.kind == mem_kind]
                     if not mem_group:
                         continue
@@ -2628,13 +2627,16 @@ def _run_runtime(args: RuntimeOptions) -> int:
     cfg = config.load()
 
     # Runtime overrides are ephemeral. Persistent identity/model changes belong
-    # to the explicit `setup` command.
+    # to the explicit `setup` command. Set for this run only: `-m` "for this session"
+    # used to become the default as soon as any other setting was saved.
     if args.host:
-        cfg["host"] = args.host
+        config.set_for_this_run(cfg, "host", args.host)
     if args.model:
-        cfg["model"] = args.model
+        config.set_for_this_run(cfg, "model", args.model)
     if args.name:
         config.set_value(cfg, "user_name", args.name)
+    if config.file_problem():
+        ui.warn(config.file_problem())
 
     raw_workspace = args.cwd or Path(".")
     root = raw_workspace.expanduser().resolve()
@@ -2684,7 +2686,7 @@ def _run_runtime(args: RuntimeOptions) -> int:
         )
         if not isinstance(raw_host, str):
             raw_host = client.host
-        cfg["host"] = client.host
+        config.set_for_this_run(cfg, "host", client.host)
         if "0.0.0.0" in raw_host or raw_host.strip() in ("::", "[::]", "0"):
             ui.info(
                 f"Ollama host {raw_host!r} is a bind-all address — "
@@ -3763,9 +3765,9 @@ def _reset_config(dry_run: bool, output_format: str) -> int:
             ui.info(f"dry run: would remove {path} · conversations and notes remain")
         return 0
     try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
+        path.unlink(missing_ok=True)
+        # The copy load() falls back on: left behind, it would keep the API keys.
+        config.backup_path().unlink(missing_ok=True)
     except OSError as exc:
         message = f"could not reset config: {exc}; existing settings were preserved"
         if output_format == "json":

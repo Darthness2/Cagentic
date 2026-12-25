@@ -5608,6 +5608,15 @@ def resolve_groups(groups) -> set[str]:
     return {GROUP_ALIASES.get(g, g) for g in groups}
 
 
+def active_groups(groups) -> set[str]:
+    """The groups an agent has: None means the defaults, and an empty set means none.
+
+    `groups or DEFAULT_GROUPS` gets the second one wrong. With every tool switched off in
+    Settings, the prompt still described the default ones and the gate still let them through.
+    """
+    return set(DEFAULT_GROUPS) if groups is None else resolve_groups(groups)
+
+
 @lru_cache(maxsize=32)
 def _cached_tool_schemas(groups: frozenset[str], compact: bool) -> tuple[dict, ...]:
     from .coding_tools import CODING_TOOL_SCHEMAS

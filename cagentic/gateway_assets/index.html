@@ -346,7 +346,7 @@
           </div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><span>Workspace</span><small>The folder Cagentic reads and edits files in.</small></div>
+              <div class="st-label"><span>Workspace</span><small>The folder Cagentic reads and edits files in. To use another one, ask for it in a chat.</small></div>
               <span class="st-value-row"><code class="st-value" id="stWorkspace"></code>
                 <button id="stWorkspaceCopy" class="st-btn" type="button" hidden><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy path</span></button></span>
             </div>
@@ -393,7 +393,7 @@
               <label class="toggle"><input id="prefCodeWrap" type="checkbox" data-pref="codeWrap" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="prefStats">Show reply details</label><small>Tokens and time under each reply.</small></div>
+              <div class="st-label"><label for="prefStats">Show reply details</label><small>Model, speed and time under each reply.</small></div>
               <label class="toggle"><input id="prefStats" type="checkbox" data-pref="showStats" /><span></span></label>
             </div>
             <div class="st-row">
@@ -655,10 +655,6 @@
               <div class="st-label"><label for="setWinSandbox">Confine commands</label><small id="setWinSandboxHint">Runs shell commands in a Windows AppContainer: they can only change files in the workspace and can't use the internet unless they ask. Tools installed just for you, like Python or Node in your user folder, can't run inside it.</small></div>
               <label class="toggle"><input id="setWinSandbox" type="checkbox" aria-describedby="setWinSandboxHint" data-setting="windows_sandbox" /><span></span></label>
             </div>
-            <div class="st-row">
-              <div class="st-label"><label for="setPanels">Charts and tables in replies</label><small>Lets the model draw visual panels. Off also frees up context.</small></div>
-              <label class="toggle"><input id="setPanels" type="checkbox" data-setting="panels" /><span></span></label>
-            </div>
           </div>
           <div class="st-section-head"><h4>What Cagentic can use</h4></div>
           <div class="st-group" id="stToolGroups"></div>
@@ -694,14 +690,15 @@
         <section class="st-pane" id="stPane-notifications" role="tabpanel" aria-labelledby="stTab-notifications" data-pane="notifications" hidden>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><label for="setProactive">Watch my schedule and deadlines</label><small>Cagentic checks reminders, deadlines and routines in the background.</small></div>
+              <div class="st-label"><label for="setProactive">Watch my schedule and deadlines</label><small>Cagentic checks reminders, deadlines and routines in the background. With this off, none of them go off on their own.</small></div>
               <label class="toggle"><input id="setProactive" type="checkbox" data-setting="proactive_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show a system notification when something needs you.</small></div>
+              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show a system notification when something needs you. With this off, reminders stay silent.</small></div>
               <label class="toggle"><input id="setDesktopNotifications" type="checkbox" data-setting="desktop_notifications" /><span></span></label>
             </div>
           </div>
+          <p class="st-note" id="stNotifyNote" hidden>Cagentic can't set reminders or deadlines for you while "Reminders" and "Goals and calendar" are off under Tools.</p>
         </section>
 
         <section class="st-pane" id="stPane-devices" role="tabpanel" aria-labelledby="stTab-devices" data-pane="devices" hidden>
@@ -735,7 +732,7 @@
           <div class="st-group st-mem" id="stDevices" aria-label="Paired devices" aria-live="polite"></div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><label for="setGwPort">Port</label><small>Applies the next time Cagentic starts.</small></div>
+              <div class="st-label"><label for="setGwPort">Port</label><small id="stPortHint">Applies the next time Cagentic starts.</small></div>
               <input id="setGwPort" class="st-input mono narrow" type="number" min="1" max="65535" placeholder="8700" data-setting="gateway_port" />
             </div>
           </div>
@@ -747,6 +744,11 @@
         </section>
 
         <section class="st-pane" id="stPane-data" role="tabpanel" aria-labelledby="stTab-data" data-pane="data" hidden>
+          <div class="st-group" id="stFileProblem" hidden>
+            <div class="st-row">
+              <div class="st-label"><span>Settings file</span><small class="pending" id="stFileProblemText"></small></div>
+            </div>
+          </div>
           <div class="st-group">
             <div class="st-row">
               <div class="st-label"><span>Export chats</span><small>Save every conversation as one JSON file.</small></div>
@@ -767,11 +769,11 @@
           </div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><span>Delete all chats</span><small>Removes every conversation from this computer. This can't be undone.</small></div>
+              <div class="st-label"><span>Delete all chats</span><small>Removes every conversation and its attachments. The daily backups keep a copy for up to 7 days. This can't be undone.</small></div>
               <button id="stDeleteAll" class="st-btn danger" type="button">Delete all</button>
             </div>
             <div class="st-row">
-              <div class="st-label"><span>Erase all data</span><small>Chats, memories, skills, notes, tasks, goals, calendar, inbox, paired devices and backups. Your settings and keys stay. This can't be undone.</small></div>
+              <div class="st-label"><span>Erase all data</span><small>Chats and their attachments, memories, skills, notes, tasks, goals, calendar, inbox, paired devices and backups. Your settings and keys stay. This can't be undone.</small></div>
               <button id="stEraseAll" class="st-btn danger" type="button">Erase all</button>
             </div>
           </div>

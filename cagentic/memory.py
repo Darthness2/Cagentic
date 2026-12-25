@@ -52,6 +52,14 @@ KINDS: dict[str, str] = {
     "work": "Work, projects and goals",
     "other": "Other",
 }
+# The same, said to the person. The prompt talks about them; Settings and /memory talk to them,
+# and "About them" there read as if somebody else was meant.
+KIND_LABELS = {
+    **KINDS,
+    "about": "About you",
+    "preference": "How you like things",
+    "people": "People and pets in your life",
+}
 KIND_ALIASES = {
     "user": "about",
     "profile": "about",
