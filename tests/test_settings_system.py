@@ -114,6 +114,27 @@ def test_one_field_can_change_without_touching_the_others(gw) -> None:
         assert after[key] == before[key]
 
 
+def test_a_setting_that_could_not_be_saved_says_so(gw, monkeypatch) -> None:
+    # A full disk or a read-only folder was logged and answered with "Saved".
+    def full(_cfg):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(gateway_module._config, "save", full)
+
+    result = gw.update_settings({"user_name": "Mete", "effort": "high"})
+
+    assert result["error"] == (
+        "Not saved (No space left on device). The change lasts until you close Cagentic."
+    )
+    assert result["user_name"] == "Mete", "it is still applied, so the page must show it"
+
+
+def test_a_port_that_cannot_work_is_refused_out_loud(gw) -> None:
+    for port in (0, 70000, "x", True, None):
+        assert "port" in gw.update_settings({"gateway_port": port})["error"]
+    assert gw.config["gateway"]["port"] == 19514
+
+
 def test_a_saved_key_is_never_sent_back(gw) -> None:
     secret = "sk-test-0123456789abcdefWXYZ"
 

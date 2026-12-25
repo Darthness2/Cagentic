@@ -1280,7 +1280,7 @@ def test_gateway_config_write_failure_is_a_command_error(tmp_path, monkeypatch):
     )
     result = gateway.handle_cmd("yolo", "on")
     assert result["ok"] is False
-    assert "could not save config" in result["text"]
+    assert result["text"].startswith("Not saved (disk full)")
 
 
 def test_session_write_failures_do_not_crash_command_surfaces(tmp_path, monkeypatch):

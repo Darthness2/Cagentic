@@ -1227,12 +1227,14 @@ class Gateway:
         return applied
 
     def _persist_command_config(self) -> str | None:
+        """Save the settings. Returns what to tell the person when that fails."""
         try:
             _config.save(self.config)
             return None
         except (OSError, TypeError, ValueError) as exc:
-            _log.warning("gateway command could not save config", exc_info=True)
-            return f"could not save config: {exc}; any live change lasts only until restart"
+            _log.warning("could not save the settings", exc_info=True)
+            reason = getattr(exc, "strerror", None) or str(exc)
+            return f"Not saved ({reason}). The change lasts until you close Cagentic."
 
     # -- chats --------------------------------------------------------------
 
@@ -2749,10 +2751,11 @@ class Gateway:
                 if isinstance(raw_port, bool):
                     raise ValueError
                 port = int(raw_port)
-                if 1 <= port <= 65535:
-                    _config.set_value(cfg, "gateway.port", port)
+                if not 1 <= port <= 65535:
+                    raise ValueError
+                _config.set_value(cfg, "gateway.port", port)
             except (TypeError, ValueError):
-                _log.warning("ignoring invalid gateway_port %r", data.get("gateway_port"))
+                errors.append("The port must be a number from 1 to 65535.")
         if "gateway_auto_start" in data:
             enabled = incoming_bool("gateway_auto_start")
             if enabled is not None:
@@ -2863,13 +2866,15 @@ class Gateway:
             # Ask every provider again, so a new key's models are in the picker by
             # the time this request returns rather than a minute later.
             self._refresh_model_list()
-        try:
-            _config.save(cfg)
-        except Exception:
-            _log.warning("failed to save config after settings update", exc_info=True)
+        # Said out loud: this used to go to the log only, so Settings answered "Saved" on a full
+        # disk or a read-only folder and the change was gone after a restart.
+        not_saved = self._persist_command_config()
+        if not_saved:
+            errors.append(not_saved)
         result = self.get_settings()
         if errors:
-            result["error"] = "; ".join(errors)
+            # Once each: the effort dial saves on its own as well.
+            result["error"] = "; ".join(dict.fromkeys(errors))
         return result
 
     def _update_tuning(self, changes: object) -> list[str]:
