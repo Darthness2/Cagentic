@@ -550,3 +550,44 @@ def test_dictation_follows_the_browser_language_and_ends_with_the_message(app):
         assert until(lambda: rows(page) == ["merhaba", "re: merhaba"])
         assert page.input_value("#input") == ""
         browser.close()
+
+
+# -- when something is slow or gone -------------------------------------------------
+
+
+def test_a_file_that_is_still_being_added_goes_with_its_chat(page):
+    # Left before the file was in, the chat had lost it on the way back. A second file did not
+    # even show until the first one was in.
+    say(page, "chat one")
+    one = page.evaluate("state.currentId")
+    page.evaluate(
+        "() => { const f = window.fetch; window.fetch = (u, o) => String(u).includes('/api/upload')"
+        " ? new Promise(r => setTimeout(() => r(f(u, o)), 700)) : f(u, o); }"
+    )
+    names = ["removed.txt", "late.txt"]
+    page.set_input_files(
+        "#fileInput", files=[{"name": n, "mimeType": "text/plain", "buffer": b"x"} for n in names]
+    )
+    assert until(lambda: all(n in attached(page) for n in names), 0.5)
+    page.locator(".attach-chip .ac-x").first.click()
+    page.evaluate("newChat()")
+    assert until(lambda: not rows(page))
+    time.sleep(1.8)
+    assert attached(page) == ""
+    page.evaluate(f"loadChat('{one}')")
+    assert until(lambda: "late.txt" in attached(page))
+    assert "removed.txt" not in attached(page)
+
+
+def test_after_a_restart_the_page_says_to_reload(page, app):
+    # Every action failed with "(403)": the token is a new one each time the app starts.
+    gw, _workspace = app
+    say(page, "hello")
+    gw.token = "made anew"
+    page.fill("#input", "still there?")
+    page.press("#input", "Enter")
+    page.click(".note-row.err button:has-text('Reload')")
+    page.wait_for_selector("#input:enabled")
+    # Kept with the chat it was written in.
+    page.evaluate(f"loadChat('{gw.session['id']}')")
+    assert until(lambda: "still there?" in page.evaluate("localStorage.getItem('cagentic_drafts')"))

@@ -10,9 +10,18 @@ window.fetch = (resource, options={}) => {
     const headers = new Headers(options.headers || (resource&&resource.headers) || {});
     headers.set('X-Cagentic-Token', _gatewayToken);
     options={...options,headers};
+    return _nativeFetch(resource,options).then(r=>{ if(r.status===403) sayRestarted(); return r; });
   }
   return _nativeFetch(resource,options);
 };
+// The page's token is made anew each time the app starts. A page left open over a restart was
+// refused everything it asked, as "failed (403)", with no word on what to do.
+let _saidRestarted=false;
+function sayRestarted(){
+  if(_saidRestarted) return;
+  _saidRestarted=true;
+  addNote('Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+}
 let state = {
   chats: [], currentId: null, settings: {}, busy: false, bootReady: false, creatingChat: false,
   voiceOut: false, voiceName: '', renderedPanels: new Set(), closedWindows: [],
@@ -1902,7 +1911,7 @@ function truncateAfter(row, includeSelf){
 // a model that fails to load (Mac, Dec 2026) reads only as "could not be completed".
 function withReason(summary,reason){
   const why=String(reason||'').trim();
-  return why?summary+' '+why:summary+' The conversation was restored to the gateway state.';
+  return why?summary+' '+why:summary;
 }
 async function reconcileCurrent(message){
   try{
@@ -1913,7 +1922,7 @@ async function reconcileCurrent(message){
     return true;
   }catch(e){
     setConnectionState('offline'); setBootReady(false);
-    addNote('The gateway could not confirm the saved conversation. Reload this page before continuing.',true);
+    addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
     return false;
   }
 }
@@ -1972,13 +1981,13 @@ async function streamEdit(idx,text,edit){
     const undone=outcome.hadError?undoEmptyEdit():null;
     if(state.busy) finishTurn(!outcome.hadError,!outcome.hadError);
     if(undone){ addNote('There is no new reply, so the old one is back. '+(outcome.errorText||''),true); undone(); return; }
-    if(outcome.hadError) await reconcileCurrent(withReason('The edited turn could not be completed.',outcome.errorText));
+    if(outcome.hadError) await reconcileCurrent(withReason('The new reply could not be finished.',outcome.errorText));
     else if(target){ target._replaced=true; offerOtherVersion(target); }
   }catch(e){
     if(e&&e.name==='AbortError') return;
     setConnectionState('offline'); clearThinking();
     if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The edit was interrupted. The conversation was restored to the gateway state.');
+    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
   }
 }
 
@@ -3225,10 +3234,17 @@ function saveDraft(){
   const all=_drafts(), waiting=_queued?_queued.presentation:{displayText:'',attachments:[]};
   // A slash command is an action, not a thought to come back to.
   const text=[waiting.displayText,commandIn(input.value)?'':input.value].filter(t=>t.trim()).join('\n\n');
-  const files=[...waiting.attachments,..._attachments].filter(a=>a.path&&!a.error).map(({name,path,size,kind,chars})=>({name,path,size,kind,chars}));
+  const files=[...waiting.attachments,..._attachments].filter(a=>a.path&&!a.error).map(_draftFile);
   if(files.length) all[_draftKey]={text,files}; else if(text) all[_draftKey]=text; else delete all[_draftKey];
   // Bounded: drafts for chats long gone must not pile up for ever.
   const keys=Object.keys(all); if(keys.length>40) keys.slice(0,keys.length-40).forEach(k=>delete all[k]);
+  try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
+}
+function _draftFile({name,path,size,kind,chars}){ return {name,path,size,kind,chars}; }
+// A file that was still being added when its chat was left waits there.
+function addToDraft(key,entry){
+  const all=_drafts(), was=all[key], draft=was&&was.files?was:{text:was||'',files:[]};
+  draft.files.push(_draftFile(entry)); all[key]=draft;
   try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
 }
 function scheduleDraftSave(){ clearTimeout(_draftTimer); _draftTimer=setTimeout(saveDraft,300); }
@@ -4069,14 +4085,14 @@ async function send(text,presentation={}){
   catch(e){
     if(e.name==='AbortError') return;   // Stop and leaving the chat tidy up themselves
     setConnectionState('offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    addNote('The local gateway could not be reached. Your draft was restored.',true); finishTurn(false); return;
+    addNote('Cagentic isn\u2019t responding. Your draft was restored.',true); finishTurn(false); return;
   }
   if(!res||!res.ok||!res.body){
     let detail='';
     if(res&&!res.ok) try{ detail=String((await res.json()).error||''); }catch(e){}
     const conflict=!!res&&res.status===409;
     setConnectionState(conflict?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    addNote(conflict?(detail||'The previous response is still finishing.')+' Your message was not sent and your draft was restored.':'The request could not be completed'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
+    if(!res||res.status!==403) addNote(conflict?(detail||'The previous response is still finishing.')+' Your message was not sent and your draft was restored.':'Your message could not be sent'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
   }
   setConnectionState('online');
   try{
@@ -4094,7 +4110,7 @@ async function send(text,presentation={}){
     if(e&&e.name==='AbortError') return;
     setConnectionState('offline'); settleLiveBody(false); clearThinking();
     if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The response was interrupted. The conversation was restored to the gateway state.');
+    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
   }
 }
 
@@ -4125,7 +4141,7 @@ function renderAttachments(){
     chip.innerHTML=thumb+'<span class="ac-name">'+esc(a.name)+'</span>'+
       '<span class="ac-meta">'+(a.error?esc(a.error):(a.pending?'adding…':fmtBytes(a.size)))+'</span>'+
       '<button class="ac-x" title="Remove" aria-label="Remove attachment"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    chip.querySelector('.ac-x').onclick=()=>{ _attachments=_attachments.filter(x=>x!==a); renderAttachments(); };
+    chip.querySelector('.ac-x').onclick=()=>{ a.removed=true; _attachments=_attachments.filter(x=>x!==a); renderAttachments(); input.focus({preventScroll:true}); };
     bar.appendChild(chip);
   });
   syncComposerState(); scheduleDraftSave();
@@ -4139,21 +4155,24 @@ function _readAsBase64(file){
   });
 }
 async function addFiles(files){
-  for(const file of Array.from(files||[])){
-    const entry={name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
-    if(file.size>MAX_ATTACH_BYTES){
-      entry.pending=false; entry.error='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.';
-      _attachments.push(entry); renderAttachments(); continue;
-    }
-    if(/^image\//.test(file.type)){
+  // Every file at once: they appeared one by one, each after the one before it had been read.
+  const home=_draftKey, added=Array.from(files||[]).map(file=>{
+    const entry={file,name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
+    if(file.size>MAX_ATTACH_BYTES){ entry.pending=false; entry.error='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.'; }
+    else if(/^image\//.test(file.type)){
       entry.kind='image';
       try{ entry.thumb=URL.createObjectURL(file); }catch(e){}
     }
-    _attachments.push(entry); renderAttachments();
+    return entry;
+  });
+  _attachments.push(...added); renderAttachments();
+  for(const entry of added){
+    if(entry.error||entry.removed) continue;
     try{
-      const data=await _readAsBase64(file);
-      const r=await api('/api/upload',{name:file.name,data});
+      const data=await _readAsBase64(entry.file);
+      const r=await api('/api/upload',{name:entry.name,data});
       Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
+      if(_draftKey!==home){ if(!entry.removed) addToDraft(home,entry); continue; }
       if(r.unseen&&_attachments.includes(entry)) toast('This model can\u2019t see pictures. Choose one with vision before you send it.',true);
     }catch(e){
       // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.

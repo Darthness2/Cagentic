@@ -72,7 +72,7 @@ def test_user_facing_messages_hide_internal_upload_paths() -> None:
     assert "user-attachment-name" in _JS
     assert "displayText" in _JS
     assert "r._attachments=parsed.attachments" in _JS
-    assert "newRaw=mentions?newText" in _JS
+    assert "newRaw=withMentions(newText," in _JS
 
 
 def test_streams_require_a_terminal_event_and_keep_handler_failures_visible() -> None:
@@ -132,7 +132,8 @@ def test_composer_accepts_the_next_draft_while_a_response_streams() -> None:
     assert "input.disabled=!state.bootReady" in composer
     assert "input.disabled=state.busy" not in composer
     assert "sendBtn.disabled=state.busy" in composer
-    assert "$('#attachBtn').disabled=state.busy" in composer
+    # A file waits with the message it was added to, like the words.
+    assert "$('#attachBtn').disabled=!state.bootReady" in composer
     assert "$('#micBtn').disabled=state.busy" in composer
 
 

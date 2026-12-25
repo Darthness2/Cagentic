@@ -221,7 +221,7 @@ def test_a_reply_stopped_while_the_model_was_thinking_keeps_the_thoughts(gw) -> 
 
 def test_stop_settles_the_live_reply_and_escape_closes_dialogs_first() -> None:
     assert "settleLiveBody(false);" in _function("abortGeneration")
-    keys = _JS[_JS.index("if(e.key==='Escape'){") :]
+    keys = _JS[_JS.index("// Whatever is open on top closes first.") :]
     keys = keys[: keys.index("// ---- SETTINGS")]
     # Stop is the last resort, after every dialog and menu has had its turn.
     assert keys.index("closeSettings()") < keys.index("abortGeneration()")
