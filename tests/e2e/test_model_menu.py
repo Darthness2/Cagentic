@@ -444,3 +444,71 @@ def test_a_model_that_runs_on_ollamas_servers_is_not_on_this_computer(gw, pg, ol
     pg.click("#mmList .mm-item:has-text('GPT-OSS 120B')")
     expect(pg.locator("#msState")).to_have_text("Cloud")
     assert "Ollama\u2019s servers" in (pg.get_attribute("#modelSwitch", "title") or "")
+
+
+# -- when the app itself doesn't answer -------------------------------------------------------
+
+
+def test_an_app_that_is_gone_says_nothing_about_the_model(gw, pg, ollama) -> None:
+    """With the app gone the header went on saying "in memory and ready" with a green dot, and of a
+    model that wasn't loaded "Ollama is off". Unload stayed at "Unloading" for ever."""
+    ollama.load(QWEN)
+    pg.reload()
+    pg.click("#modelSwitch")
+    button = pg.locator(f'#mmList [data-mem="{QWEN}"]')
+    expect(button).to_have_text("Unload")
+    pg.route("**/api/models/unload", lambda route: route.abort())
+    button.click()
+    # Not even asked, so it is still there and can be pressed again.
+    expect(pg.locator("#appToast.show")).to_contain_text("isn\u2019t answering")
+    expect(button).to_have_text("Unload")
+
+    pg.route("**/api/**", lambda route: route.abort())
+    pg.evaluate("memPoll()")
+    # One request that got lost (a computer that just woke up) is no reason to say anything.
+    assert pg.inner_text("#gatewayStatusText") == ""
+    expect(pg.locator("#gatewayStatusText")).to_have_text("Cagentic isn\u2019t responding")
+    assert pg.get_attribute("#modelSwitch", "title").startswith("Cagentic isn\u2019t responding")
+    assert "ready" not in pg.get_attribute("#msDot", "class")
+    expect(button).to_be_hidden()
+    assert "In memory" not in pg.inner_text("#mmList")
+    assert "Ollama" not in pg.inner_text("#modelMenu")
+
+    pg.unroute("**/api/**")
+    pg.unroute("**/api/models/unload")
+    # It notices by itself when the app is back.
+    expect(pg.locator("#gatewayStatusText")).to_have_text("")
+    expect(button).to_have_text("Unload")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+
+
+def test_an_answer_that_never_comes_does_not_stop_the_asking(gw, pg, ollama) -> None:
+    """A connection that died without a word (a computer that slept) held the one question there
+    is for ever, so nothing on the page noticed anything any more."""
+    pg.evaluate("mem.patience=400")
+    held = []
+    pg.route(
+        "**/api/models/loaded",
+        lambda route: route.continue_() if held else held.append(route),
+    )
+    pg.evaluate("void memPoll()")
+    pg.wait_for_timeout(200)
+    ollama.load(QWEN)
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready", timeout=4000)
+    held[0].abort()
+
+
+def test_a_page_from_before_a_restart_offers_to_load_itself_again(gw, pg) -> None:
+    """Every start of the app hands out a new key. The page only said so to somebody who pressed
+    something, and went on showing the model as it was hours ago."""
+    pg.fill("#input", "half a question")
+    pg.wait_for_timeout(500)  # typed text is kept once the typing pauses
+    old, gw.token = gw.token, "another-key"
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#gatewayStatusText")).to_have_text("Reload this page")
+    assert "ready" not in pg.get_attribute("#msDot", "class")
+    pg.get_by_role("button", name="Reload", exact=True).click()
+    pg.wait_for_selector("#modelSwitch:enabled")
+    expect(pg.locator("#gatewayStatusText")).to_have_text("")
+    assert pg.input_value("#input") == "half a question"
+    assert old != gw.token

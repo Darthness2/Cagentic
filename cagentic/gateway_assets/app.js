@@ -3838,6 +3838,7 @@ function setCurrent(cur){
 }
 
 // ---- NETWORK ----------------------------------------------------------------
+function appGone(){ return state.connection==='offline'||state.connection==='restarted'; }
 function setConnectionState(kind){
   // "Local gateway ready" sat in the corner all day beside a green dot: a word nobody outside the
   // code uses, saying that nothing is wrong. Now it speaks up only when something is.
@@ -3845,12 +3846,13 @@ function setConnectionState(kind){
     loading:{label:'Starting\u2026',title:'Cagentic is starting'},
     online:{label:'',title:''},
     offline:{label:'Cagentic isn’t responding',title:'The window lost touch with the app behind it. If this stays, quit Cagentic and open it again.'},
+    restarted:{label:'Reload this page',title:'Cagentic was started again, so this page isn’t connected to it any more. Reload the page to go on.'},
   };
   if(!states[kind]) kind='offline';
   state.connection=kind;
   const next=states[kind], status=$('.gateway-status'); if(status) status.title=next.title;
   const text=$('#gatewayStatusText'); if(text) text.textContent=next.label;
-  const dot=$('#gatewayStatusDot'); if(dot) dot.className='gateway-status-dot '+kind;
+  const dot=$('#gatewayStatusDot'); if(dot) dot.className='gateway-status-dot '+(appGone()?'offline':kind);
   paintModelState();
 }
 function showBootState(kind){
@@ -3871,18 +3873,21 @@ function showBootState(kind){
 // Which chat this window shows. Another window may have opened a different one since, and what is
 // typed here must not go into that one.
 function shownChat(){ return {chat:state.currentId,empty:!getThread().querySelector('.msg-row')}; }
-async function api(path,body){
-  let r;
+// *patience* is the longest to wait, for a question that is asked again and again: a connection can
+// die without a word (the computer slept), and one that waited for it for ever was the last.
+async function api(path,body,patience=0){
+  const stop=patience?new AbortController():null, timer=stop?setTimeout(()=>stop.abort(),patience):0;
+  let r, data, unreadable=false;
   try{
-    r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+    r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:stop?stop.signal:undefined});
+    try{ data=await r.json(); }catch(e){ if(!(e instanceof SyntaxError)) throw e; unreadable=true; }
   }catch(e){
     // The browser's own words are "Failed to fetch".
     const error=new Error('Cagentic isn\u2019t answering. If the app was closed, open it again.');
     error.isNetworkError=true;
     throw error;
-  }
-  let data;
-  try{ data=await r.json(); }catch(e){
+  }finally{ clearTimeout(timer); }
+  if(unreadable){
     // Every start of the app hands out a new key, so a browser tab from before a restart (an update,
     // say) is refused from then on. "Unreadable response" gave no hint that a reload is all it takes.
     const error=new Error(r.status===403
@@ -4182,7 +4187,7 @@ async function loadModelCatalog(){
 // asked again while anything on screen shows it, and every second while one is on its way in or
 // out. Rows are painted in place: redrawing them would drop keyboard focus from the button just
 // pressed and reset the marked row.
-const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0};
+const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0,failed:0,patience:15000};
 function memRow(name){ return mem.rows.get(mbKey(String(name||'').replace(/^ollama:/,''))); }
 // Two engines run local models: Ollama, and Magnitude for the ones bigger than the graphics card.
 // Only the start of a model's name tells them apart here.
@@ -4228,8 +4233,8 @@ function describeModel(spec){
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
-  const spec=state.settings.model, lost=state.connection==='offline';
-  const now=lost?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
+  const spec=state.settings.model;
+  const now=appGone()?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
   dot.className='ms-dot '+now.dot; dot.classList.toggle('hidden',!now.dot);
   if(text.textContent!==now.text) text.textContent=now.text;
   text.classList.toggle('hidden',!now.text); text.classList.toggle('is-bad',now.dot==='bad');
@@ -4354,14 +4359,29 @@ async function startOllama(){
 document.addEventListener('click',e=>{ if(e.target.closest&&e.target.closest('[data-ollama-start]')) startOllama(); },true);
 async function memPoll(){
   clearTimeout(mem.timer); const seq=++mem.seq;
-  // An older gateway has no such route, and Ollama can stop: either way the buttons just go.
-  try{ const r=await api('/api/models/loaded'); if(seq===mem.seq) memApply(r); }
-  catch(e){ if(seq===mem.seq){ mem.available=mem.big=false; memPaint(); paintModelState(); } }
+  try{ const r=await api('/api/models/loaded',undefined,mem.patience); if(seq===mem.seq){ memFound(); memApply(r); } }
+  catch(e){ if(seq===mem.seq) memLost(e); }
   if(seq===mem.seq) mem.timer=setTimeout(memPoll,memEvery());
+}
+// Cagentic itself didn't answer. That says nothing about Ollama or about what is in memory, but the
+// header went on saying "ready", or "Ollama is off". One request can get lost when the computer wakes
+// up, so it takes two in a row.
+function memLost(e){
+  const restarted=e.status===403;  // the page's key is from before the restart; sayRestarted() offers the reload
+  if(++mem.failed<2&&!restarted) return;
+  mem.rows=new Map(); mem.since.clear(); mem.ollama=mem.problem=''; mem.known=mem.available=mem.big=false;
+  if(state.bootReady&&(restarted||e.isNetworkError)) setConnectionState(restarted?'restarted':'offline');
+  memPaint(); paintModelState();
+}
+function memFound(){
+  const gone=mem.failed>1; mem.failed=0;
+  if(state.bootReady&&appGone()) setConnectionState('online');
+  if(gone){ loadModelCatalog(); mbPoll(); }
 }
 // Every second while something is moving, a few seconds while a list of models is open, and now and
 // then for the header, so that it notices Ollama stopping or a model timing out by itself.
 function memEvery(){
+  if(mem.failed) return document.hidden?20000:Math.min(5000,mem.failed*1000);
   if(memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
   return memWatched()||!mem.known?4000:document.hidden?120000:20000;
 }
@@ -4375,18 +4395,22 @@ function lookAtModels(){
 document.addEventListener('visibilitychange',lookAtModels);
 window.addEventListener('focus',lookAtModels);
 async function memAct(path,body){
-  clearTimeout(mem.timer); ++mem.seq;
+  clearTimeout(mem.timer); const seq=++mem.seq;
   // Shown the moment it is pressed. What the engine makes of it follows, and a busy one takes its time.
-  const into=path==='/api/models/load';
-  for(const key of body.all?[...mem.rows.keys()]:[mbKey(body.model)]){
-    const row=mem.rows.get(key);
+  const into=path==='/api/models/load', before=new Map(mem.rows), keys=body.all?[...before.keys()]:[mbKey(body.model)];
+  for(const key of keys){
+    const row=before.get(key);
     if(into) mem.rows.set(key,{name:body.model,state:'loading',size:0});
     else if(row&&row.state==='loading') mem.rows.delete(key);
-    else if(row) mem.rows.set(key,{...row,state:'unloading',error:''});
+    else if(row&&row.state!=='error') mem.rows.set(key,{...row,state:'unloading',error:''});
   }
   memPaint(); paintModelState();
-  try{ memApply(await api(path,body)); }
-  catch(e){ mbToast(e.message||'That didn’t work. Try again.',true); }
+  try{ const r=await api(path,body); if(seq===mem.seq) memApply(r); }
+  catch(e){
+    // Nothing came of it, so nothing is on its way: "Unloading" stayed for ever.
+    for(const key of keys) if(before.has(key)) mem.rows.set(key,before.get(key)); else mem.rows.delete(key);
+    memPaint(); paintModelState(); mbToast(e.message||'That didn’t work. Try again.',true);
+  }
   memPoll();
 }
 // Into memory now, so that the first reply doesn't wait for it. Nothing happens for a cloud model or
@@ -5868,6 +5892,7 @@ function tnPaintStatus(){
   const text=st.kind==='none'?'No model is chosen yet.'
     :isBig(spec)?'Magnitude runs this one and manages its memory itself, so the context length and most of Memory and speed don\u2019t apply to it.'
     :st.kind==='cloud'?'This is a cloud model. Only temperature, steps and how the chat is shortened affect it.'
+    :appGone()?'Cagentic isn\u2019t responding, so how it is loaded isn\u2019t known.'
     :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
     :st.kind==='loaded'?loaded()
     :st.kind==='idle'?'Not loaded right now. Your next message loads it with these settings.'
