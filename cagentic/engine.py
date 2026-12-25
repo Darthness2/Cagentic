@@ -1156,8 +1156,14 @@ def _call_is_concurrent_safe(call, messages: list | None = None) -> bool:
 
 
 # Reading changes nothing, so a stopped turn doesn't wait for it: a web page that never answers
-# held up the next message for half a minute. Everything else is let finish.
-_CAN_BE_LEFT = (CONCURRENT_SAFE | FETCH_TOOLS) - {"agent_call"}
+# held up the next message for half a minute. Everything else is let finish. A tool that speaks to
+# the person stays on the turn's own thread: that is how the app knows which chat it is for, and
+# how the terminal hears Ctrl-C.
+_CAN_BE_LEFT = (CONCURRENT_SAFE | FETCH_TOOLS) - {
+    "agent_call",
+    "ask_user_question",
+    "show_widget",
+}
 
 
 class StreamingToolExecutor:
@@ -2508,8 +2514,7 @@ class QueryEngine:
                 self._record_unrun_call(
                     name,
                     role,
-                    "identical call repeated — suppressed by the loop guard. "
-                    "Try a different approach.",
+                    "skipped, because it was the same step again. Try a different approach.",
                 )
                 continue
             cleaned_calls.append((name, args, role))
@@ -2563,7 +2568,7 @@ class QueryEngine:
                         self._record_unrun_call(
                             pending_name,
                             pending_role,
-                            "not run — the turn was ended after a repeated-result loop.",
+                            "not run, because the same step kept coming back.",
                         )
                     return
                 if seen >= LOOP_THRESHOLD and steer_key not in self._steered_result_keys:

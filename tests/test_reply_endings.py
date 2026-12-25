@@ -352,3 +352,26 @@ def test_a_model_that_repeats_itself_is_stopped_with_a_reason(make) -> None:
     for i, message in enumerate(engine.messages):
         if message.get("tool_calls"):
             assert engine.messages[i + 1]["role"] == "tool"
+
+
+def test_a_tool_that_speaks_to_the_person_stays_on_the_turns_own_thread(make) -> None:
+    # The app finds the chat a question or a card is for by the thread, and the terminal hears
+    # Ctrl-C only there. Reading runs apart from it, so that Stop needn't wait.
+    seen = {}
+
+    def asker(question, options):
+        seen["ask"] = threading.current_thread()
+        return "a"
+
+    def widget(kind, title, data):
+        seen["widget"] = threading.current_thread()
+        return "emitted"
+
+    ask = ("call", "ask_user_question", {"question": "Which one?", "options": ["a", "b"]})
+    card = ("call", "show_widget", {"type": "list", "title": "T", "data": {"items": ["x"]}})
+    engine = make([ask], [card], HI)
+    engine.executor.ask_user, engine.executor.widget_action = asker, widget
+    events = list(engine.submit_message("go"))
+    assert [e.data["ok"] for e in events if e.kind == "tool_result"] == [True, True], events
+    assert set(seen.values()) == {threading.current_thread()}
+    assert set(seen) == {"ask", "widget"}
