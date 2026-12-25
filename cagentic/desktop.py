@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import atexit
 import errno
-import ipaddress
 import json
 import logging
 import os
@@ -131,14 +130,9 @@ OLLAMA_PATIENCE = 90.0
 
 
 def _is_local_host(host: str) -> bool:
-    name = (urlparse(host if "://" in host else f"http://{host}").hostname or "").lower()
-    if name in ("localhost", ""):
-        return True
-    try:
-        address = ipaddress.ip_address(name)
-    except ValueError:
-        return False
-    return address.is_loopback or address.is_unspecified
+    from .loopback import is_this_computer
+
+    return is_this_computer(urlparse(host if "://" in host else f"http://{host}").hostname or "")
 
 
 def _can_start(host: str) -> bool:

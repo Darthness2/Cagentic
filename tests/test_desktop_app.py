@@ -8,6 +8,7 @@ serve-mode hook it relies on in cli.py.
 
 from __future__ import annotations
 
+import http.server
 import json
 import socket
 import subprocess
@@ -336,6 +337,96 @@ def test_a_port_that_windows_refuses_slowly_is_an_ollama_that_is_off(monkeypatch
     assert desktop.ollama_state(OllamaClient()) == "stopped"
     times_out(requests.ReadTimeout)
     assert desktop.ollama_state(OllamaClient()) == "slow"
+
+
+@pytest.fixture
+def listening():
+    """The port of a program that answers like an Ollama with nothing in memory, at 127.0.0.1."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_POST = do_GET  # noqa: N815
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_proxy_is_not_asked_for_an_ollama_on_this_computer(listening, monkeypatch):
+    """With a proxy set on the computer the requests to Ollama went there too, and an Ollama that
+    was running counted as switched off. A browser never does that."""
+    import requests
+
+    from cagentic.gateway import Gateway
+    from cagentic.ollama_client import OllamaClient
+
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        proxy = f"http://127.0.0.1:{closed.getsockname()[1]}"
+    for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, proxy)
+    for name in ("127.0.0.1", "localhost"):
+        assert desktop.ollama_state(OllamaClient(f"http://{name}:{listening}")) == "running"
+    # The terminal's /token asks the running app, with the key to it.
+    assert Gateway.open_pairing_on_running_gateway(listening, "key") == ({}, None)
+    asked_for = requests.utils.get_environ_proxies
+    for elsewhere in ("http://192.168.1.20:11434", "http://example.com"):
+        assert asked_for(elsewhere)["http"] == proxy, "that one is for the proxy to reach"
+
+
+def test_localhost_is_looked_for_where_ollama_listens(monkeypatch):
+    """ "localhost" is ::1 before it is 127.0.0.1, where Ollama is, and Windows takes two seconds to
+    find out that nobody is at the first. They were in front of every request to Ollama."""
+    from cagentic import loopback
+
+    there = {("127.0.0.1", 11434), ("::1", 5000), ("192.168.1.20", 11434)}
+    tried = []
+
+    def connect(address, *a, **k):
+        tried.append(address)
+        if address not in there:
+            raise ConnectionRefusedError(address)
+        return "a connection"
+
+    monkeypatch.setattr(loopback, "_create_connection", connect)
+    monkeypatch.setattr(loopback, "_answers_at", {})
+    for _ in range(2):
+        assert loopback.create_connection(("localhost", 11434), 5) == "a connection"
+    assert tried == [("127.0.0.1", 11434)] * 2
+
+    tried.clear()  # a server in WSL can be at ::1 only, and is found there from then on
+    for _ in range(2):
+        assert loopback.create_connection(("localhost", 5000), 5) == "a connection"
+    assert tried == [("127.0.0.1", 5000), ("::1", 5000), ("::1", 5000)]
+
+    tried.clear()
+    loopback.create_connection(("192.168.1.20", 11434), 5)
+    with pytest.raises(ConnectionRefusedError):
+        loopback.create_connection(("localhost", 1), 5)
+    assert tried == [("192.168.1.20", 11434), ("127.0.0.1", 1), ("::1", 1)]
+
+
+def test_a_request_to_localhost_does_not_take_seconds(listening):
+    # Says something on Windows only: everywhere else a closed port refuses at once.
+    from cagentic.ollama_client import OllamaClient
+
+    client = OllamaClient(f"http://localhost:{listening}")
+    client.loaded_models(strict=True)
+    start = time.monotonic()
+    client.loaded_models(strict=True)
+    assert time.monotonic() - start < 1
 
 
 def test_ollama_behind_a_proxy_is_not_ours_to_start(monkeypatch):

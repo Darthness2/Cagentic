@@ -15,11 +15,12 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import hang_up
+from . import hang_up, loopback
 from .hang_up import Call
 from .tuning import MEMORY_OPTIONS
 
 _log = logging.getLogger(__name__)
+loopback.install()
 
 # The memory options each model was last asked for with, by server and name. /api/ps tells only
 # the context length, and any of them being different makes Ollama load the model again.
