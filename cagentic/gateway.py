@@ -2093,6 +2093,8 @@ class Gateway:
                         "params": known.get("params", ""),
                         "quant": known.get("quant", ""),
                         "remote": known.get("remote", group_id in ("openai", "anthropic")),
+                        "missing": spec == current
+                        and self._is_gone(spec, set(facts), ollama_answered=local_available),
                     }
                 )
             if rows:
@@ -2103,6 +2105,22 @@ class Gateway:
             "local_available": local_available,
             "groups": groups,
         }
+
+    def _is_gone(self, spec: str, installed: set[str], *, ollama_answered: bool) -> bool:
+        """Whether the engine that would run *spec* says that it doesn't have it.
+
+        Only an answer counts: while an engine is off its models are still on the disk. A cloud
+        provider's list isn't complete, so it never proves anything.
+        """
+        provider, name = _parse_model(spec)
+        if self._model_id(spec) in map(self._model_id, installed):
+            return False
+        if provider == "magnitude":
+            # It lists only part of its models in the first seconds; what it had stands in.
+            if name in [m["id"] for m in magnitude.engine.known_models()]:
+                return False
+            return magnitude.executable() is None or magnitude.alive(magnitude.base_url())
+        return provider == "ollama" and ollama_answered
 
     def model_recommendations(self) -> dict:
         """This machine and the library models picked for it, for the browser's first tab."""

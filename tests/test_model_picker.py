@@ -114,6 +114,28 @@ def test_ollama_being_down_is_a_state_not_an_error(tmp_path, monkeypatch) -> Non
     assert [m["spec"] for m in _group(catalog, "openai")["models"]] == ["openai:gpt-4o"]
 
 
+def test_a_chosen_model_that_is_gone_says_so(tmp_path, monkeypatch) -> None:
+    # Dec 2026: started with a model that wasn't installed, the menu listed it under "On this
+    # computer" like the others, and the first message was what found out.
+    rows = _group(_gateway(tmp_path, monkeypatch, model="smol:latest").model_catalog(), "local")
+    missing = {m["spec"]: m["missing"] for m in rows["models"]}
+    assert missing.pop("smol:latest") is True
+    assert missing and not any(missing.values())
+
+
+def test_a_chosen_model_is_not_called_gone_while_ollama_is_off(tmp_path, monkeypatch) -> None:
+    catalog = _gateway(tmp_path, monkeypatch, model="qwen3:8b", local=None).model_catalog()
+    assert [(m["spec"], m["missing"]) for m in _group(catalog, "local")["models"]] == [
+        ("qwen3:8b", False)
+    ]
+
+
+def test_a_cloud_model_nobody_lists_is_not_called_gone(tmp_path, monkeypatch) -> None:
+    # OpenAI's list falls back to a few built-in names, so it proves nothing about a model.
+    catalog = _gateway(tmp_path, monkeypatch, model="openai:gpt-4.1", local=[]).model_catalog()
+    assert _group(catalog, "openai")["models"][0]["missing"] is False
+
+
 def test_an_empty_provider_has_no_heading(tmp_path, monkeypatch) -> None:
     catalog = _gateway(tmp_path, monkeypatch).model_catalog()
     assert [g["id"] for g in catalog["groups"]] == ["local"]
