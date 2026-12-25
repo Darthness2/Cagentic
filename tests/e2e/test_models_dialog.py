@@ -439,6 +439,32 @@ def test_a_computer_too_small_for_any_model_is_shown_another_way(dialog: Dialog)
     assert dialog.page.locator("#modelsModal").get_attribute("class").find("hidden") > 0
 
 
+def test_getting_models_begins_with_what_runs_here(dialog: Dialog) -> None:
+    """ "Get models" opened the tab somebody had been on last: after tidying up, the installed list."""
+    tab = dialog.page.locator("#modelsModal [role=tab][aria-selected=true]")
+    for way in ("menu", "settings", "palette"):
+        dialog.open("Installed")
+        dialog.page.keyboard.press("Escape")
+        if way == "menu":
+            dialog.page.click("#modelSwitch")
+            dialog.page.click("#mmBrowse")
+        elif way == "settings":
+            dialog.page.evaluate("openSettings('models')")
+            dialog.page.click("#stBrowseModels")
+        else:
+            dialog.page.keyboard.press("Control+k")
+            dialog.page.wait_for_selector("#paletteInput:focus")
+            dialog.page.keyboard.type("get models")
+            dialog.page.keyboard.press("Enter")
+        sync_api.expect(tab).to_have_attribute("data-tab", "recommended")
+        dialog.page.keyboard.press("Escape")
+    # The sidebar's own button goes back to where one was.
+    dialog.open("Installed")
+    dialog.page.keyboard.press("Escape")
+    dialog.open()
+    sync_api.expect(tab).to_have_attribute("data-tab", "installed")
+
+
 def test_the_installed_list_never_guesses_before_it_has_an_answer(dialog: Dialog) -> None:
     """Until the first answer came, Installed said "No local models yet" and an installed model was
     offered for download; when none came at all it said "Ollama isn't running"."""

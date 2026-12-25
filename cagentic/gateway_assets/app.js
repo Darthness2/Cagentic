@@ -4626,9 +4626,9 @@ $('#mmList').addEventListener('click',e=>{
   if(!get&&!first&&!find) return;
   const query=$('#mmSearch').value.trim();
   closeModelMenu();
-  if(first) openModels(); else findModel(get?get.dataset.mmGet:query,!!get);
+  if(first) openModels('recommended'); else findModel(get?get.dataset.mmGet:query,!!get);
 });
-$('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
+$('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels('recommended'); };
 $('#mmTuning').onclick=()=>{ closeModelMenu(); openSettings('tuning'); };
 $('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models',{focus:'#stProviders'}); };
 
@@ -5729,7 +5729,7 @@ $('#stProviders').addEventListener('keydown',e=>{
   e.preventDefault();
   const row=e.target.closest('.st-inline'); const btn=row&&row.querySelector('button[data-act]'); if(btn) btn.click();
 });
-$('#stBrowseModels').onclick=()=>{ closeSettings(); openModels(); };
+$('#stBrowseModels').onclick=()=>{ closeSettings(); openModels('recommended'); };
 // Without a voice on the device nothing is spoken and nothing said so.
 function stHasVoice(){
   if(!voices.length) loadVoices();
@@ -6131,7 +6131,7 @@ function paletteActions(){
     // Once the palette has closed: closing hands focus back, and the menu's search box wants it.
     {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' ⇧ M',run:()=>toggleModelMenuSoon(60)},
     {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
-    {icon:'i-download',label:'Get models',run:()=>openModels()},
+    {icon:'i-download',label:'Get models',run:()=>openModels('recommended')},
     {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
     {icon:'i-sidebar',label:'Show or hide the sidebar',hint:MOD_KEY+' B',run:()=>toggleSessions()},
     {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
@@ -6344,6 +6344,7 @@ function mbCaps(caps){
 }
 function mbLine(parts){ return parts.filter(Boolean).map(esc).join(' \u00b7 '); }
 
+// "Get models" begins with what runs here; the sidebar's Models goes back to where one was.
 function openModels(tab,go){
   closeHeaderMenu(); closeModelMenu();
   if(!mbIsOpen()) mb.query.installed=''; // a filter from last time looked like missing models
