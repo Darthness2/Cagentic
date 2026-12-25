@@ -146,14 +146,15 @@ def moved_span(event: dict, changes: dict) -> tuple[float, float, bool]:
     return _until(first, end, changes.get("length"), all_day)
 
 
-def say_span(event: dict, now: float | None = None) -> str:
+def say_span(event: dict, now: float | None = None, *, fixed: bool = False) -> str:
     """ "tomorrow at 15:00 to 16:00", "on Friday 1 January, all day"."""
     start, end = float(event.get("start_at") or 0), float(event.get("end_at") or 0)
     all_day = bool(event.get("all_day"))
     last = end - 1 if all_day else end
-    said = when.say(start, now, timed=not all_day)
+    said = when.say(start, now, timed=not all_day, fixed=fixed)
     if datetime.fromtimestamp(max(start, last)).date() != datetime.fromtimestamp(start).date():
-        said += f" to {when.say(last, now, timed=not all_day).removeprefix('on ')}"
+        to = when.say(last, now, timed=not all_day, fixed=fixed)
+        said += f" to {to.removeprefix('on ')}"
     elif not all_day and end > start:
         said += f" to {datetime.fromtimestamp(end):%H:%M}"
     return said + (", all day" if all_day else "")
@@ -406,12 +407,6 @@ def delete_event(event_id: str) -> bool:
     return bool(current and storage.delete("os_events", str(current["id"])))
 
 
-def _fmt_time(timestamp: float | None) -> str:
-    if timestamp is None:
-        return ""
-    return time.strftime("%a %b %d, %I:%M %p", time.localtime(timestamp)).replace(" 0", " ")
-
-
 def integration_summary(config: dict, *, browser_connected: bool = False) -> list[dict]:
     items: list[dict] = []
     mcp = (config.get("mcp") or {}).get("servers") or {}
@@ -611,28 +606,3 @@ def briefing(
         "goals": goals,
         "integrations": integrations,
     }
-
-
-def system_context(now: float | None = None) -> str:
-    """A compact life snapshot that lets the assistant reason proactively."""
-    data = briefing(now=now)
-    active_goals = [g for g in data["goals"] if g.get("status") == "active"][:6]
-    upcoming = data["agenda"][:8]
-    if not active_goals and not upcoming:
-        # It asked for goal and calendar tools to be used that are switched off at first.
-        return ""
-    lines = [
-        "=== PERSONAL OS CONTEXT ===",
-        "Proactively flag conflicts, approaching deadlines, and realistic next actions when "
-        "relevant.",
-    ]
-    if active_goals:
-        lines.append("Active goals:")
-        for goal in active_goals:
-            target = f", target {_fmt_time(goal.get('target_at'))}" if goal.get("target_at") else ""
-            lines.append(f"- {goal['title']} ({goal.get('progress', 0)}%{target})")
-    if upcoming:
-        lines.append("Upcoming schedule and deadlines:")
-        for item in upcoming:
-            lines.append(f"- {_fmt_time(item.get('start_at'))}: {item.get('title', '')}")
-    return "\n".join(lines)

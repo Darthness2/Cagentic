@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 MORNING = 9  # when only a day is named
@@ -487,7 +487,7 @@ class Repeat:
     days: tuple[int, ...]
     minutes: int
     # False when only days were named, and the time is the one that stands for a morning.
-    timed: bool = True
+    timed: bool = field(default=True, compare=False)
 
     @property
     def clock(self) -> str:
@@ -616,16 +616,19 @@ def say_now() -> str:
     return f"{_DAY_NAMES[now.weekday()]} {now:%Y-%m-%d %H:%M}"
 
 
-def say(at: float, now: float | None = None, *, timed: bool = True) -> str:
-    """ "tomorrow at 09:00", "on Friday 1 January at 15:00": what a person and a model both read."""
+def say(at: float, now: float | None = None, *, timed: bool = True, fixed: bool = False) -> str:
+    """ "tomorrow at 09:00", "on Friday 1 January at 15:00": what a person and a model both read.
+
+    *fixed* is for what is read again on another day, when "tomorrow" is no longer right.
+    """
     base = datetime.fromtimestamp(time.time() if now is None else now)
     moment = datetime.fromtimestamp(at)
     days = (moment.date() - base.date()).days
-    if days in (-1, 0, 1):
+    if days in (-1, 0, 1) and not fixed:
         day = ("yesterday", "today", "tomorrow")[days + 1]
     else:
         day = f"on {_DAY_NAMES[moment.weekday()]} {moment.day} {_MONTH_NAMES[moment.month - 1]}"
-        if moment.year != base.year and not 0 < days < 60:
+        if moment.year != base.year and not -60 < days < 60:
             day += f" {moment.year}"
     return f"{day} at {moment:%H:%M}" if timed else day
 

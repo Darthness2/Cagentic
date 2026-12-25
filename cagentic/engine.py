@@ -38,6 +38,7 @@ from .permissions import (
     can_use_tool,
     fetch_is_novel,
 )
+from .plans import Plans
 from .services.compact import (
     BOUNDARY_MARKER,
     SUMMARY_MARKER,
@@ -61,6 +62,7 @@ from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import label_pair, permission_label
 from .tools import (
+    TOOL_GROUPS,
     ToolContext,
     _all_tools,
     active_groups,
@@ -1660,6 +1662,8 @@ class QueryEngine:
         # Optional extra instructions appended to the system prompt (e.g. the
         # gateway teaches the model to drive its HUD). Empty for the REPL.
         self.system_suffix: str = ""
+        # What is coming up for the person, for a chat in the app; see plans.py.
+        self.plans: Plans | None = None
         # Project-specific system prompt and context, set when loading a chat
         # that belongs to a project.
         self.project_system_prompt: str = ""
@@ -1955,7 +1959,7 @@ class QueryEngine:
         if report.summary_added:
             # Nearly everything is read anew now anyway, and a memory saved from what was just
             # summed up is no longer in front of the model.
-            self._sections.clear()
+            self._write_sections_anew()
             self.refresh_system_prompt()
         if after != before:
             yield Message(
@@ -2056,7 +2060,17 @@ class QueryEngine:
             prompt += "\n\n=== PROJECT CONTEXT ===\n" + self.project_context
         if self.system_suffix:
             prompt += "\n\n" + self.system_suffix
+        if self.plans:
+            if not any(message.get("role") == "user" for message in self.messages):
+                self.plans.forget()  # the app may have been open for hours before the first word
+            if planned := self.plans.section(self.tool_groups()):
+                prompt += "\n\n" + planned
         return prompt
+
+    def _write_sections_anew(self) -> None:
+        self._sections.clear()
+        if self.plans:
+            self.plans.forget()
 
     def _learning_allowed(self) -> bool:
         state = self.state
@@ -2089,7 +2103,7 @@ class QueryEngine:
 
     def reset(self) -> None:
         self.maybe_learn(ending=True)
-        self._sections.clear()
+        self._write_sections_anew()
         self.messages = [{"role": "system", "content": self._system_content()}]
         self._warned_window = 0
         self.learner.restart(self.messages)
@@ -2100,7 +2114,7 @@ class QueryEngine:
             record_transcript(self.session_id or "", role, content, **extra)
 
     def load_messages(self, messages: list[dict]) -> None:
-        self._sections.clear()
+        self._write_sections_anew()
         first_content = str(messages[0].get("content") or "") if messages else ""
         if (
             not messages
@@ -2344,7 +2358,7 @@ class QueryEngine:
         # stays open for weeks) changes what the prompt has to say.
         self.context_window()
         if self._prompt_facts() != self._prompt_made_for:
-            self._sections.clear()
+            self._write_sections_anew()
             self.refresh_system_prompt()
         yield from self._warn_if_hopeless()
         self._refusals = 0
@@ -2968,6 +2982,8 @@ class QueryEngine:
                     new_root = Path(d.get("ctx_root") or self.state.workspace)
                     self.state.update(workspace=new_root)
                     self.refresh_system_prompt()
+                if self.plans and tool in _ABOUT_PLANS:
+                    self.plans.told()
 
                 images = d.get("images") or []
                 if role == "tool":
@@ -3023,6 +3039,9 @@ class QueryEngine:
         # After the last result: a provider refuses a step whose results aren't together.
         if not self.stopping():
             self.messages.extend(self._steering)
+
+
+_ABOUT_PLANS = frozenset(TOOL_GROUPS["life"] + TOOL_GROUPS["reminders"])
 
 
 def _calls_of(message: dict) -> list[dict]:

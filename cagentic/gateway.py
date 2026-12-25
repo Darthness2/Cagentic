@@ -45,7 +45,6 @@ from . import (
     documents,
     hang_up,
     hardware,
-    inbox,
     local_models,
     magnitude,
     model_hub,
@@ -53,7 +52,7 @@ from . import (
     ollama_support,
     paired_devices,
     permissions,
-    personal_os,
+    plans,
     proactive,
     projects,
     reasoning,
@@ -1236,6 +1235,10 @@ class Gateway:
         turns run concurrently under their own locks — a shared field would let one chat's persona
         leak into another's.
         """
+        engine = engine or self.engine
+        if engine.plans is None:
+            # Not a part of this text: it is kept for as long as a chat is open (plans.py).
+            engine.plans = plans.Plans()
         parts: list[str] = []
         prompt = self._user_system_prompt if system_prompt is None else system_prompt
         if prompt:
@@ -1244,12 +1247,9 @@ class Gateway:
         if style:
             parts.append(style)
         # A thousand tokens about panels are more than a small model has to spare for looks.
-        window = (engine or self.engine).context_window(ask=False)
+        window = engine.context_window(ask=False)
         if (self.panels_enabled if panels is None else panels) and not 0 < window < SMALL_WINDOW:
             parts.append(_HUD_INSTRUCTIONS)
-        parts.append(personal_os.system_context())
-        parts.append(inbox.system_context())
-        parts.append(routines.system_context())
         return "\n\n".join(part for part in parts if part)
 
     @staticmethod

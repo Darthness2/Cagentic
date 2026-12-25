@@ -4,7 +4,7 @@ import errno
 import time
 
 from cagentic import gateway as gateway_module
-from cagentic import personal_os, storage
+from cagentic import personal_os, plans, storage
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
@@ -36,7 +36,7 @@ def test_personal_os_goal_event_and_briefing_roundtrip(tmp_path, monkeypatch):
     assert data["stats"]["active_goals"] == 1
     assert data["stats"]["events_today"] >= 1
     assert any(item["kind"] == "event" for item in data["agenda"])
-    assert "Launch the personal OS" in personal_os.system_context(now=now)
+    assert "Launch the personal OS: 55%" in plans.overview(now=now)
 
 
 def test_external_calendar_event_upserts_by_source_and_id(tmp_path, monkeypatch):

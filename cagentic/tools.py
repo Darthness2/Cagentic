@@ -1884,20 +1884,13 @@ def t_calendar_event_delete(args: dict, ctx: ToolContext) -> str:
 
 
 def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
-    data = _personal_os.briefing()
-    lines = [
-        f"{data['greeting']} — {data['date_label']}",
-        f"Today: {data['stats']['events_today']} events, "
-        f"{data['stats']['open_deadlines']} open deadlines, "
-        f"{data['stats']['active_goals']} active goals",
-    ]
-    lines.extend(f"- {item['title']}: {item['body']}" for item in data["insights"])
-    if data["agenda"]:
-        lines.append("Upcoming:")
-        lines.extend(
-            f"- {time.strftime('%a %H:%M', time.localtime(item['start_at']))} {item['title']}"
-            for item in data["agenda"][:12]
-        )
+    from . import plans  # it lists the routines, which build on more than tools do
+
+    found = [i for i in _personal_os.briefing()["insights"] if i["id"] != "overdue"]
+    lines = [f"It is {when.say_now()}.", *(f"{i['title']}: {i['body']}" for i in found)]
+    lines.append(plans.overview() or "Nothing is planned and there are no active goals.")
+    if new := _inbox.unread_count():
+        lines.append(f"New in the inbox: {new} (inbox_list shows them)")
     return "\n".join(lines)
 
 

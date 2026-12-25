@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any
 
-from . import inbox, personal_os, storage, when
+from . import inbox, storage, when
 
 _NS = "os_routines"
 KINDS = {"daily_plan", "inbox_digest", "weekly_review", "custom"}
@@ -288,6 +288,8 @@ def late(routine: dict, now: float | None = None) -> str:
 
 
 def build_prompt(routine: dict) -> str:
+    from . import plans  # it lists the routines too
+
     task = str(
         routine.get("prompt")
         or DEFAULT_PROMPTS.get(str(routine.get("kind")), DEFAULT_PROMPTS["custom"])
@@ -295,7 +297,7 @@ def build_prompt(routine: dict) -> str:
     parts = [task, f"It is {when.say_now()}. {late(routine)}".strip()]
     if not routine.get("web"):
         parts += [
-            personal_os.system_context() or "Nothing is scheduled and there are no active goals.",
+            plans.overview() or "Nothing is planned and there are no active goals.",
             inbox.system_context() or "The inbox is empty.",
         ]
     return "\n\n".join(parts)
@@ -304,12 +306,3 @@ def build_prompt(routine: dict) -> str:
 def say_times(routine: dict) -> str:
     """ "every weekday at 08:00"."""
     return when.say_repeat(routine.get("days") or range(7), _rhythm(routine).clock)
-
-
-def system_context() -> str:
-    items = list_routines(include_disabled=False)
-    if not items:
-        return ""
-    lines = ["=== PROACTIVE ROUTINES ==="]
-    lines.extend(f"- {item['name']}: {say_times(item)}" for item in items[:20])
-    return "\n".join(lines)
