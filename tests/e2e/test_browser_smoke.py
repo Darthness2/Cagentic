@@ -369,7 +369,7 @@ def test_the_page_says_what_a_message_waits_for(app, page, monkeypatch) -> None:
     label = pg.locator(".thinking-label")
     sync_api.expect(label).to_have_text("Starting Ollama")
     steps["engine"].set()
-    sync_api.expect(label).to_have_text("Loading qwen3:8b into memory (5.2 GB)")
+    sync_api.expect(label).to_have_text("Loading Qwen3 8B into memory (5.2 GB)")
     steps["loading"].set()
     sync_api.expect(label).not_to_contain_text("Loading")
     steps["loaded"].set()
