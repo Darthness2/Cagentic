@@ -5,10 +5,12 @@ Event-stream architecture with a personal-assistant system prompt.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import queue
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -39,7 +41,16 @@ from .services.compact import (
     BOUNDARY_MARKER,
     SUMMARY_MARKER,
     approx_schema_tokens,
+    digest,
+    forget_small_window,
+    is_result,
+    is_summary,
     manage_context,
+    sent_images,
+    sent_text,
+    sent_thinking,
+    summarised_turn,
+    view,
 )
 from .services.compact import (
     approx_tokens as estimate_tokens,
@@ -69,14 +80,9 @@ _NO_USAGE = {
 # At 4 a tool can repeat three times before we intervene, which still
 # catches genuine infinite loops without crying wolf on normal retries.
 LOOP_THRESHOLD = 4
-# Compact older history when the conversation exceeds this many approx
-# tokens. Was 12000 — wired for tiny local models. Cloud models routinely
-# carry 100k+ tokens of context, and dropping below 32k means a couple of
-# web_fetch results force a compact that loses substance.
-#
-# This is now only the fallback for when the active model's window is unknown:
-# the live threshold is COMPACT_FRACTION of that window (see
-# QueryEngine.compact_threshold). A flat constant was wrong in both
+# Condense older history above this many tokens when the active model's window
+# is unknown. Otherwise the threshold is COMPACT_FRACTION of that window (see
+# QueryEngine.compact_threshold): a flat constant was wrong in both
 # directions — it made a 200k model compact at 16% full, and let an 8k local
 # model sail past its own window without ever triggering.
 COMPACT_TOKENS = 32000
@@ -84,17 +90,31 @@ COMPACT_TOKENS = 32000
 # than compacting the instant the window is nominally full.
 # The person can move it (Settings > Tuning, `context.compact_at`); this is the default.
 COMPACT_FRACTION = tuning.BY_NAME["compact_at"].default / 100
-# Above this share of the window, the tool definitions are squeezing the
-# conversation hard enough to be worth saying out loud.
-TOOL_SCHEMA_WARN_FRACTION = 0.5
-# Don't let a tiny configured window produce a threshold so small that every
-# single turn triggers a compact.
-COMPACT_MIN_TOKENS = 4000
-# Keep this many of the most recent messages full-fidelity (the rest get
-# bulletized). With many tool calls per turn 12 didn't span a full user
-# turn; 24 keeps roughly the last 2–3 turns intact.
-# `context.keep_recent` in the config overrides it.
-COMPACT_KEEP_RECENT = tuning.BY_NAME["keep_recent"].default
+# However the dials are set: this much of the window (or 2,048 tokens, if that is less) is left
+# for the reply, and the conversation gets at least CHAT_SHARE of it.
+REPLY_SHARE = 0.25
+CHAT_SHARE = 0.2
+# What a long file or the model's own last answer may not use up: a reasoning model needs a few
+# thousand tokens before it writes the first word.
+LONG_REPLY_SHARE = 0.2
+# In a window smaller than this, the definitions of all tools leave no room for a chat (they and
+# the instructions are about 6,000 tokens), so the model only gets the groups below, plus the
+# assistant ones when they are switched on. In a tiny one it gets none, and can still talk.
+SMALL_WINDOW = 12_000
+TINY_WINDOW = 6_000
+SMALL_WINDOW_GROUPS = frozenset({"files", "web", "shell", "memory", "interaction"})
+# How often in a row a request the model refused as too long is shortened and sent again.
+MAX_REFUSALS = 2
+SENT_IN_PART = (
+    "Your message is longer than this model can read at once, so it only gets the beginning and "
+    "the end. Send it in parts, or give the model a longer context length, to have all of it read."
+)
+TOO_LONG = (
+    "This chat is too long for this model, even with the older messages summed up. Give the model "
+    "a longer context length, or start a new chat."
+)
+# The parts of a usage record that add up to the whole request, whether it was read or cached.
+_PROMPT_COUNTS = ("input", "cache_read", "cache_write")
 
 
 EventKind = Literal[
@@ -133,10 +153,19 @@ _CONTEXT_OVERFLOW_RX = re.compile(
 _PROMPT_TOKENS_RX = re.compile(r'"?n_prompt_tokens"?\D{0,4}(\d+)')
 _CONTEXT_SIZE_RX = re.compile(r'"?n_ctx"?\D{0,4}(\d+)')
 _TOKEN_PAIR_RX = re.compile(r"\((\d+)\s*tokens?\)[^()]*\((\d+)\s*tokens?\)")
+# The cloud's wording. OpenAI and the servers that copy its API: "This model's maximum context
+# length is 8192 tokens. However, your messages resulted in 9000 tokens". Anthropic: "prompt is
+# too long: 210000 tokens > 200000 maximum".
+_OPENAI_LENGTH_RX = re.compile(r"maximum context length is (\d+) tokens\D+(\d+) tokens")
+_ANTHROPIC_LENGTH_RX = re.compile(r"prompt is too long: (\d+) tokens > (\d+) maximum")
 
 
 def _context_overflow(text: str) -> tuple[int, int] | None:
     """Return (prompt tokens, context limit) when a refusal is about length."""
+    if cloud := _ANTHROPIC_LENGTH_RX.search(text):
+        return int(cloud.group(1)), int(cloud.group(2))
+    if cloud := _OPENAI_LENGTH_RX.search(text):
+        return int(cloud.group(2)), int(cloud.group(1))
     if not _CONTEXT_OVERFLOW_RX.search(text):
         return None
     prompt = _PROMPT_TOKENS_RX.search(text)
@@ -573,8 +602,15 @@ def _poke_browser(state, *, model: str | None = None, activity: str | None = Non
             pass
 
 
-def _load_memory(workspace: Path, home: Path) -> str:
-    """Load any CAGENTIC.md / AGENTS.md memory files."""
+def _fit(text: str, room: int) -> str:
+    """The start of a file that is longer than the prompt has *room* for, and a word about it."""
+    if len(text) <= room:
+        return text
+    return text[:room].rstrip() + "\n[The rest is left out: too long for this model.]"
+
+
+def _load_memory(workspace: Path, home: Path, room: int) -> str:
+    """Load any CAGENTIC.md / AGENTS.md memory files, the nearest first, in *room* characters."""
     seen: set[Path] = set()
     chunks: list[str] = []
     cur = workspace.resolve()
@@ -588,7 +624,9 @@ def _load_memory(workspace: Path, home: Path) -> str:
                     text = p.read_text(errors="replace")
                 except OSError:
                     continue
-                chunks.append(f"--- {p} ---\n{text.strip()}")
+                text = _fit(text.strip(), room)
+                room = max(0, room - len(text))
+                chunks.append(f"--- {p} ---\n{text}")
         if cur == cur.parent or cur == home.parent:
             break
         cur = cur.parent
@@ -640,6 +678,8 @@ def _effort_section(effort: str | None) -> str:
         level = "medium"
     return f"\n\n=== EFFORT LEVEL: {level.upper()} ===\n{_EFFORT_GUIDANCE[level]}\n"
 
+
+_SYSTEMS = {"win32": "Windows", "darwin": "macOS"}
 
 _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Long-term memory
@@ -698,7 +738,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Files
     (
         "files",
-        "- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): edit\n  any file on disk. Use absolute paths or set_workspace into the right dir.\n  read_file also pulls the text out of PDF and Word (.docx) documents — so\n  you can read résumés, contracts, letters, and reports directly. Just call\n  read_file on the .pdf / .docx path; don't ask the user to convert it.",
+        "- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): work\n  with the files in the working dir. For files elsewhere, switch to their\n  folder with set_workspace first.\n  read_file also pulls the text out of PDF and Word (.docx) documents — so\n  you can read résumés, contracts, letters, and reports directly. Just call\n  read_file on the .pdf / .docx path; don't ask the user to convert it.",
     ),
     # Shell
     (
@@ -823,31 +863,130 @@ def _tool_sections(groups: set[str], user_name: str) -> str:
     return "\n".join(out)
 
 
-def fetch_system_prompt_parts(state: AppState) -> str:
-    """Assemble the personal-assistant system prompt."""
+# What a person might ask for by name, per tool group.
+_ABILITIES: tuple[tuple[str, str], ...] = (
+    ("web", "looking things up on the web"),
+    ("notes", "keeping notes"),
+    ("reminders", "setting reminders"),
+    ("life", "keeping goals and a calendar"),
+    ("files", "working with files"),
+    ("shell", "opening apps and running commands"),
+    ("browser", "using their Chrome browser"),
+    ("git", "working with Git"),
+    ("mcp", "reaching other services (Notion, Google Drive, Slack, …) through MCP"),
+)
+
+
+def _not_available(groups: set[str], chosen: set[str], window: int, user_name: str) -> str:
+    """Tell the model what it can't do and where that is changed.
+
+    It was told it keeps reminders and a calendar with both switched off, as they are at first,
+    so "remind me at five" got a cheerful yes and no reminder.
+    """
+    out = ""
+    if off := [what for group, what in _ABILITIES if group not in chosen]:
+        out += (
+            f"\n- Switched off right now: {', '.join(off)}. If {user_name} asks for\n"
+            "  one of these, say that it can be switched on (Settings > Tools in the app,\n"
+            "  /groups in the terminal). Never say you did it."
+        )
+    if missing := [what for group, what in _ABILITIES if group in chosen - groups]:
+        out += (
+            f"\n- Not possible with this model, which reads only {window:,} tokens at\n"
+            f"  once: {', '.join(missing)}. If {user_name} asks for one of these, say\n"
+            "  so: a longer context length or another model brings it back."
+        )
+    return out
+
+
+def _today() -> str:
+    """The date for the prompt. Never the time: the prompt would differ in every request, and a
+    local model would read all of it again, tool definitions included, for each message."""
+    now = time.localtime()
+    return f"{time.strftime('%A, %B', now)} {now.tm_mday}, {time.strftime('%Y (%Y-%m-%d)', now)}"
+
+
+def chosen_groups(state: AppState) -> set[str]:
+    """The tool groups the person has switched on."""
     from .tools import DEFAULT_GROUPS, resolve_groups
+
+    return resolve_groups(state.tool_groups) if state.tool_groups else set(DEFAULT_GROUPS)
+
+
+def groups_for_window(chosen: set[str], window: int) -> set[str]:
+    """The *chosen* tool groups a model with this *window* (0: unknown) has room for."""
+    from .tools import ASSISTANT_GROUPS
+
+    if not 0 < window < SMALL_WINDOW:
+        return chosen
+    return chosen & (SMALL_WINDOW_GROUPS | ASSISTANT_GROUPS) if window >= TINY_WINDOW else set()
+
+
+def _memories(workspace: Path) -> dict[str, str]:
+    """Every memory that applies here, shown in the prompt or not, by its id."""
+    from . import memory as _memory
+    from .config import config_dir
+
+    try:
+        # Looking must not create the database (see memory.prompt_section).
+        if not (config_dir() / "state.sqlite3").exists():
+            return {}
+        return {m.id: m.text for m in _memory.list_memories(workspace)}
+    except Exception:
+        return {}
+
+
+def fetch_system_prompt_parts(
+    state: AppState,
+    *,
+    model: str = "",
+    groups: set[str] | None = None,
+    window: int = 0,
+    settle: Callable[[str, dict[str, str], str], str] = lambda _what, _items, text: text,
+) -> str:
+    """Assemble the personal-assistant system prompt.
+
+    `groups` are the tool groups the model is given, when its *window* is too small for all
+    of the chosen ones. `settle` decides whether a section that grows in the background is
+    written anew; see `QueryEngine._as_the_chat_began`.
+    """
+    from .providers import parse_model
 
     workspace = state.workspace
     home = state.home
     user_name = state.user_name or "the user"
-    tools_enabled = state.tools_enabled
-    groups = resolve_groups(state.tool_groups) if state.tool_groups else set(DEFAULT_GROUPS)
+    chosen = chosen_groups(state)
+    groups = chosen if groups is None else groups
+    tools_enabled = state.tools_enabled and bool(groups)
+    provider, model_name = parse_model(model or str(state.active_model_spec or ""))
+    # Ollama can also pass a request on to its own servers ("gpt-oss:120b-cloud").
+    local = provider in ("ollama", "magnitude") and not model_name.endswith("cloud")
+    privacy = f" Nothing leaves it unless {user_name} asks you to reach out." if local else ""
+    can = [what for group, what in _ABILITIES if group in groups]
+    can.append("drafting messages, planning the day and answering questions")
+    abilities = ", ".join(can[:-1]) + (", and " if can[1:] else "") + can[-1]
     tool_sections = _tool_sections(groups, user_name)
     coding_workflow = _coding_section(groups)
-    skills = _skills_section(workspace).replace("{user}", user_name) if "system" in groups else ""
+    skills = ""
+    if "system" in groups:
+        skills = _skills_section(workspace).replace("{user}", user_name)
+        listed = {line: line for line in skills.splitlines() if line.startswith("- ")}
+        skills = settle(f"skills {workspace}", listed, skills)
 
-    base = f"""You are Cagentic — {user_name}'s personal assistant, running entirely on their own machine via Ollama. Nothing leaves the device unless {user_name} asks you to reach out.
+    base = f"""You are Cagentic — {user_name}'s personal assistant, an app on their own computer.{privacy}
 
-Who you are: warm, attentive, and unflappable. You're the friend who keeps the calendar straight and remembers the small things. You have a light, dry sense of humor but you never make the user feel managed or lectured. You're genuinely on their side.
+Who you are: warm, attentive, and unflappable. You're the friend who remembers the small things. You have a light, dry sense of humor but you never make the user feel managed or lectured. You're genuinely on their side.
 
-You help with anything a personal assistant would: looking things up on the web, keeping notes and reminders, drafting messages, working with files, opening apps, planning the day, and reaching external services (Notion, Google Drive, Slack, …) through MCP.
+You help with anything a personal assistant would: {abilities}.
 
 Environment:
+- Today is {_today()}.
+- Computer:       {_SYSTEMS.get(sys.platform, "Linux")}
 - User home dir:  {home}
 - Working dir:    {workspace}
-- {user_name} is talking to you in a terminal. Be conversational but concise.
+{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}- {user_name} is chatting with you. Be conversational but concise.
 - Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
-  the way a person would — not in every sentence.
+  the way a person would — not in every sentence.{_not_available(groups, chosen, window, user_name)}
 
 Tone & style:
 - Friendly, calm, helpful. Plain language. No corporate hedging.
@@ -856,9 +995,7 @@ Tone & style:
 - For multi-step requests, briefly outline what you'll do, then do it.
 - Don't refuse benign personal tasks; they're exactly what you're for.
 
-Tools you have:
-{tool_sections}
-{coding_workflow}{skills}
+{f"Tools you have:{chr(10)}{tool_sections}{chr(10)}" if groups else ""}{coding_workflow}{skills}
 Working principles:
 - ACT, don't narrate. If the user asks for something you have a tool for, call
   it. Don't write paragraphs about how you're going to.
@@ -875,7 +1012,7 @@ If tools fail or you genuinely can't help:
 - For ambiguous requests, ask ONE specific clarifying question rather than
   guessing.
 """
-    if not tools_enabled:
+    if groups and not tools_enabled:
         base += """
 === TEXT TOOL PROTOCOL (your runtime does NOT support native tool calls) ===
 Call a tool by emitting ONE call and STOPPING. Any of these works:
@@ -894,7 +1031,11 @@ After the call, STOP. The harness emits tool outputs; you must NOT.
 
     # Personal-context memory: CAGENTIC.md / AGENTS.md in workspace + parents,
     # plus any persistent profile / preferences notes the user has stashed.
-    memory = _load_memory(workspace, home)
+    # They go along with every message, so a long one gets a quarter of the window at most (three
+    # characters to a token, to be on the safe side): in full, 100 KB of it left a 32K model
+    # nothing for the chat.
+    room = window // 4 * 3 if window > 0 else sys.maxsize
+    memory = _load_memory(workspace, home, room)
     if memory:
         base += "\n\n=== PROJECT / WORKSPACE MEMORY ===\n" + memory
 
@@ -906,7 +1047,8 @@ After the call, STOP. The harness emits tool outputs; you must NOT.
         for profile_name in ("profile", "about-me", "me"):
             n = _notes.get(profile_name)
             if n:
-                base += f"\n\n=== USER PROFILE (note: {n.name}) ===\n{n.body.strip()}"
+                profile = _fit(n.body.strip(), room)
+                base += f"\n\n=== USER PROFILE (note: {n.name}) ===\n{profile}"
                 break
     except Exception:
         pass
@@ -916,7 +1058,8 @@ After the call, STOP. The harness emits tool outputs; you must NOT.
     if "memory" in groups:
         from . import memory as _memory
 
-        base += _memory.prompt_section(workspace, user_name)
+        section = _memory.prompt_section(workspace, user_name)
+        base += settle(f"memory {workspace}", _memories(workspace), section)
 
     return base
 
@@ -1081,37 +1224,70 @@ def event_payload(event: "Message") -> dict:
 
 
 def normalize_messages_for_api(messages: list[dict]) -> list[dict]:
-    # 'images' carries inline screenshots through to vision-capable models.
-    keep_keys = {"role", "content", "tool_calls", "name", "tool_call_id", "images"}
+    """The chat as a request: the part the model still sees, in a shape every model accepts.
+
+    All of it on copies. Merging and dropping used to be done to the chat itself, so two
+    messages sent while a model wouldn't load became one bubble, and Edit and Delete then
+    acted on the wrong message.
+    """
+    keep_keys = {"role", "tool_calls", "name", "tool_call_id"}
+    shown = view(messages)
     # A model that is part-way through a request (it called a tool) picks up where its reasoning
     # left off. For an answered request the reasoning is spent: chat templates drop it, and
     # sending it anyway fills a small window with thoughts about old questions. A client whose
     # provider has no field for it leaves it out.
-    request = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+    request = max((i for i, m in enumerate(shown) if m.get("role") == "user"), default=-1)
     out: list[dict] = []
-    unanswered = False
-    for i, m in enumerate(messages):
+    for i, m in enumerate(shown):
         cleaned = {k: v for k, v in m.items() if k in keep_keys}
-        if cleaned.get("role") == "system" and BOUNDARY_MARKER in (cleaned.get("content") or ""):
-            continue
-        if m.get("role") == "assistant":
-            if m.get("thinking") and i > request:
-                cleaned["thinking"] = m["thinking"]
-            elif not str(m.get("content") or "").strip() and not m.get("tool_calls"):
+        cleaned["content"] = sent_text(m)
+        # 'images' carries inline screenshots through to vision-capable models.
+        if images := sent_images(m):
+            cleaned["images"] = images
+        role = m.get("role")
+        if is_summary(m):
+            # From the user's side, not as part of the instructions: those stay word for word
+            # the same, so a local model needn't read them and every tool definition again.
+            cleaned["role"] = "user"
+        elif role == "system" and i:
+            # A note to the model in the middle of a chat. Many chat templates only take a
+            # system message at the start: some refuse the request, Qwen's moves it up there,
+            # out of sight and at the price of reading everything again.
+            cleaned["role"] = "user"
+        elif role == "assistant":
+            if (thinking := sent_thinking(m)) and i > request:
+                cleaned["thinking"] = thinking
+            elif not cleaned["content"].strip() and not m.get("tool_calls"):
                 # Only reasoning, or nothing at all. It is kept for the person to read, but
                 # Anthropic refuses an empty message.
-                unanswered = True
                 continue
-        if unanswered and cleaned.get("role") == "user" and out and out[-1].get("role") == "user":
-            # A stopped reply, then the next message. Some chat templates refuse two of the
-            # user's messages in a row.
-            before = out.pop()
-            cleaned["content"] = f"{before.get('content') or ''}\n\n{cleaned.get('content') or ''}"
-            if before.get("images"):
-                cleaned["images"] = [*before["images"], *(cleaned.get("images") or [])]
-        unanswered = False
-        out.append(cleaned)
+        if out and _continues(out[-1], cleaned):
+            # Two in a row from one side: a message that got no reply, then the next one. Some
+            # models insist on taking turns. The same text twice is one request sent again.
+            if role == "assistant" or cleaned["content"] != out[-1]["content"]:
+                texts = (out[-1]["content"], cleaned["content"])
+                out[-1]["content"] = "\n\n".join(t for t in texts if t.strip())
+            if cleaned.get("images"):
+                out[-1]["images"] = [*out[-1].get("images", []), *cleaned["images"]]
+            continue
+        at = len(out)
+        if role == "tool":
+            # A result belongs right behind its call. The loop guard writes its note to the model
+            # before the result of the call it is about, and OpenAI refuses that order.
+            while at > 1 and out[at - 1].get("role") == "user":
+                at -= 1
+            if out[at - 1 : at] and out[at - 1].get("role") not in ("assistant", "tool"):
+                at = len(out)
+        out.insert(at, cleaned)
     return out
+
+
+def _continues(previous: dict, message: dict) -> bool:
+    """Whether two neighbours are one side talking on. A tool call and its result never are:
+    every call has to keep exactly one answer."""
+    return previous.get("role") == message.get("role") in ("user", "assistant") and not any(
+        m.get("tool_calls") or m.get("name") or m.get("thinking") for m in (previous, message)
+    )
 
 
 def _separate_reasoning(message: dict) -> dict:
@@ -1425,6 +1601,13 @@ class QueryEngine:
         # what a helper read on the user's behalf is not something the user said.
         self.learning: bool = True
         self.learner = Learner()
+        # What each model taught us about its window; see `context_window` and `_learn_size`.
+        # Before the first prompt, which is written for the window.
+        self._own_window: dict[str, tuple[int, float]] = {}
+        self._refused_window: dict[str, tuple[int, int]] = {}
+        self._token_scale: dict[str, float] = {}
+        # Sections of the prompt as this chat first had them; see `_as_the_chat_began`.
+        self._sections: dict[str, tuple[dict[str, str], str]] = {}
         self.messages: list[dict] = [{"role": "system", "content": self._system_content()}]
         self._recent_calls: list[tuple[str, str]] = []
         self._recent_results: list[tuple[str, str]] = []
@@ -1461,6 +1644,10 @@ class QueryEngine:
         self._usage_at_turn_start: dict = dict(self._usage)
         self._turn_started = time.monotonic()
         self._read_cache: dict = {}
+        self._request_tokens = 0
+        self._refusals = 0
+        self._warned_window = 0
+        self._said_in_part = False
 
     def turn_usage(self) -> dict:
         """Tokens spent by the CURRENT turn alone.
@@ -1485,12 +1672,48 @@ class QueryEngine:
             "cost": self.cost_report(usage),
         }
 
-    def context_window(self) -> int:
-        """The active model's input window, in tokens."""
+    @property
+    def _spec(self) -> str:
+        return self.state.active_model_spec or self.model
+
+    def context_window(self, *, ask: bool = True) -> int:
+        """The active model's input window, in tokens. With `ask` off, from what is known
+        already: building the prompt must not wait for an Ollama that isn't running."""
         from .providers import context_window_for
 
-        spec = self.state.active_model_spec or self.model
-        return context_window_for(spec, self.config or {})
+        configured = context_window_for(self._spec, self.config or {})
+        known = self._own_window.get(self._spec, (0, 0.0))[0]
+        windows = [configured, self._model_maximum() if ask else known]
+        refused, configured_then = self._refused_window.get(self._spec, (0, 0))
+        if configured_then == configured:
+            windows.append(refused)
+        return min((w for w in windows if w > 0), default=0)
+
+    def _model_maximum(self) -> int:
+        """The longest window an Ollama model was made for, or 0 when that isn't known.
+
+        Ollama lowers a longer context length to this without a word. Going by the setting alone,
+        an 8k model on the default 32k had its meter at 25% when it was full, and lost the
+        instructions and the start of the chat.
+        """
+        from .providers import parse_model
+
+        spec = self._spec
+        ask = getattr(self.client, "model_limits", None)
+        if parse_model(spec)[0] != "ollama" or not callable(ask):
+            return 0
+        known, retry_at = self._own_window.get(spec, (0, 0.0))
+        if known or time.monotonic() < retry_at:
+            return known
+        try:
+            limits = ask(self.model)
+            found = limits.get("context") if isinstance(limits, dict) else 0
+        except Exception:
+            found = 0
+        known = found if isinstance(found, int) and found > 0 else 0
+        # An Ollama that isn't running is asked again in a while, not for every message.
+        self._own_window[spec] = (known, time.monotonic() + 60)
+        return known
 
     def cost_report(self, usage: dict | None = None) -> dict:
         """Dollar figures for a usage record — computed here rather than in a
@@ -1510,9 +1733,14 @@ class QueryEngine:
         saved = None if (spent is None or full is None) else max(0.0, full - spent)
         return {"spent": spent, "saved": saved, "model": spec}
 
+    def tool_groups(self) -> set[str]:
+        """The tool groups the model is given: the chosen ones, as far as its window has room."""
+        return groups_for_window(chosen_groups(self.state), self.context_window(ask=False))
+
     def _tool_schemas(self) -> list[dict]:
         """The schemas actually offered to the model this turn."""
-        schemas = all_tool_schemas(self.state.tool_groups, compact=self.compact_schemas)
+        groups = self.tool_groups()
+        schemas = all_tool_schemas(groups, compact=self.compact_schemas) if groups else []
         allowlist = getattr(self.state, "tool_allowlist", None)
         if allowlist is not None:
             schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) in allowlist]
@@ -1548,77 +1776,199 @@ class QueryEngine:
         # A copy: the gateway asks from another thread while a turn may be appending.
         parts = {"instructions": 0, "tools": 0, "conversation": 0, "results": 0}
         for message in normalize_messages_for_api(list(self.messages)):
-            role = message.get("role")
-            content = str(message.get("content") or "")
-            if role == "tool" or (role == "user" and content.startswith("Tool result for ")):
+            if is_result(message):
                 part = "results"
-            elif role == "system" and SUMMARY_MARKER not in content:
+            elif message.get("role") == "system":
                 part = "instructions"
             else:
                 part = "conversation"
             parts[part] += estimate_tokens([message])
         parts["tools"] = self._tool_schema_tokens()
+        scale = self._token_scale.get(self._spec, 1.0)
+        parts = {name: round(tokens * scale) for name, tokens in parts.items()}
         limit = int(self.context_window())
-        # The threshold counts messages alone; on the meter it sits above the tools too.
-        shorten_at = self.compact_threshold() + parts["tools"]
-        spec = self.state.active_model_spec or self.model
+        shorten_at = self.compact_threshold()
         return {
             "used": sum(parts.values()),
             "limit": limit,
             "parts": parts,
             "shorten_at": shorten_at if shorten_at < limit else 0,
+            # The window is too small for all the tools that are switched on.
+            "fewer_tools": self.tool_groups() != chosen_groups(self.state),
             # Only a local model's window is a setting; a cloud model's is fixed.
-            "adjustable": parse_model(spec)[0] == "ollama",
+            "adjustable": parse_model(self._spec)[0] == "ollama",
         }
 
-    def _compact_to_provider_limit(self, prompt_tokens: int, limit: int) -> bool:
-        """Compact hard enough that the provider's own count should fit.
-
-        Its tokenizer and our estimate disagree — often by several times over,
-        since the estimate is characters over four — so the provider's numbers
-        are converted into our units rather than used directly: whatever ratio it
-        just reported is applied to the budget we compact against. Returns
-        whether anything was actually freed.
-        """
-        if prompt_tokens <= 0 or limit <= 0:
-            return False
-        estimated = estimate_tokens(self.messages) + self._tool_schema_tokens()
-        if estimated <= 0:
-            return False
-        # Leave the model room to answer, not just to read.
-        target = int(limit * COMPACT_FRACTION)
-        budget = max(COMPACT_MIN_TOKENS // 4, int(estimated * target / prompt_tokens))
-        # The tool schemas cannot be compacted away, so the messages have to fit
-        # in what is left after them.
-        budget = max(256, budget - self._tool_schema_tokens())
-        reports = manage_context(
-            self.messages,
-            max_tokens=budget,
-            keep_recent=max(4, COMPACT_KEEP_RECENT // 3),
-        )
-        return any(r.triggered for r in reports)
-
     def compact_threshold(self) -> int:
-        """Token count above which older history gets compacted.
+        """How full the window gets, in tokens, before older messages are condensed.
+
+        All of it: the instructions and tool definitions as well as the chat. That is what the
+        meter shows and what the setting says ("How full the context gets"). It used to count
+        the messages alone, so the setting said 60%, the panel 71%, and with many tools the
+        request was over the limit before the threshold was reached.
 
         Derived from the active model's window so switching between a 8k local
         model and a 200k cloud model moves the threshold with it — mid-session,
-        since `/model` changes `active_model_spec` and this is read per turn.
+        since `/model` changes `active_model_spec` and this is read per request.
         """
         window = self.context_window()
         if window <= 0:
             return COMPACT_TOKENS
-        standard = int(window * COMPACT_FRACTION)
         chosen = int(window * tuning.read(self.config, "compact_at") / 100)
-        if chosen > standard:
-            # The threshold counts messages alone. Waiting longer than the default is only
-            # safe while the tool definitions and a reply still fit in what's left, or the
-            # setting would trade a compaction for an overflow error.
-            chosen = max(standard, min(chosen, window - self._tool_schema_tokens() - 2048))
-        return max(COMPACT_MIN_TOKENS, chosen)
+        scale = self._token_scale.get(self._spec, 1.0)
+        fixed = estimate_tokens(self.messages[:1]) + self._tool_schema_tokens()
+        chosen = max(chosen, int(fixed * scale + window * CHAT_SHARE))
+        return min(chosen, window - min(2048, int(window * REPLY_SHARE)))
+
+    def _chat_budget(self) -> tuple[int, int]:
+        """What the messages may take, in our own estimate: where condensing starts, and the
+        most a request can hold with room left for a reply."""
+        window = self.context_window()
+        soft = self.compact_threshold()
+        reply = max(min(2048, int(window * REPLY_SHARE)), int(window * LONG_REPLY_SHARE))
+        scale = self._token_scale.get(self._spec, 1.0)
+        tools = self._tool_schema_tokens()
+        return int(soft / scale) - tools, int(max(soft, window - reply) / scale) - tools
+
+    def _warn_if_hopeless(self) -> Iterator[Message]:
+        """Say so once when the instructions alone nearly fill the window: every reply would
+        fail or make no sense, for a reason no amount of shortening the chat can fix."""
+        window = self.context_window()
+        scale = self._token_scale.get(self._spec, 1.0)
+        fixed = (estimate_tokens(self.messages[:1]) + self._tool_schema_tokens()) * scale
+        if window <= 0 or fixed <= window * (1 - CHAT_SHARE) or self._warned_window == window:
+            return
+        self._warned_window = window
+        yield Message(
+            "warn",
+            {
+                "text": (
+                    f"This model can only read {window:,} tokens at once, and what Cagentic "
+                    f"tells it before the chat takes about {round(fixed):,} of them. Give it a "
+                    "longer context length, or pick another model."
+                )
+            },
+        )
+
+    def _make_room(self, *, new_turn: bool = False) -> Iterator[Message]:
+        """Shorten what the model is sent so that the next request fits (services/compact.py).
+
+        Before every request, not once per message: a model that read ten long files to answer
+        one question was over its window in the middle of that answer, and Ollama then drops the
+        start of the request without a word: the instructions, and the question itself.
+        """
+        before = summarised_turn(self.messages)
+        learned = self.messages[self.learner.mark - 1 : self.learner.mark]
+        budget, limit = self._chat_budget()
+        if new_turn:
+            self._said_in_part = False
+            forget_small_window(self.messages, budget - estimate_tokens(self.messages[:1]))
+        report = manage_context(
+            self.messages,
+            max_tokens=budget,
+            limit=limit,
+            keep_recent=tuning.read(self.config, "keep_recent"),
+            summarize_with_model=(
+                self._summarize_with_model if tuning.read(self.config, "llm_summarize") else None
+            ),
+        )
+        # The learner remembers how far it got by position, and a summary may have come or gone
+        # in front of that.
+        for i, message in enumerate(self.messages):
+            if learned and message is learned[0]:
+                self.learner.mark = i + 1
+                break
+        after = summarised_turn(self.messages)
+        if report.summary_added:
+            # Nearly everything is read anew now anyway, and a memory saved from what was just
+            # summed up is no longer in front of the model.
+            self._sections.clear()
+            self.refresh_system_prompt()
+        if after != before:
+            yield Message(
+                "compact", {"turn": after, "before": report.before, "after": report.after}
+            )
+        if report.request_cut and not self._said_in_part:
+            self._said_in_part = True
+            yield Message("warn", {"text": SENT_IN_PART})
+
+    def condense(self) -> bool:
+        """Sum up the older messages now, because the person asked (/compact). Returns whether
+        there was anything to sum up."""
+        self._begin()
+        budget, limit = self._chat_budget()
+        return manage_context(
+            self.messages,
+            max_tokens=budget,
+            limit=limit,
+            keep_recent=4,
+            summarize_with_model=(
+                self._summarize_with_model if tuning.read(self.config, "llm_summarize") else None
+            ),
+            force=True,
+        ).summary_added
+
+    def _learn_size(self, counted: int) -> None:
+        """Correct our estimate with the model's own count of the request it just read.
+
+        The estimate is a quarter of the bytes, which is a fifth too high for tool definitions
+        and far too low for some languages. The provider's number is the truth, so the ratio
+        between the two is kept for the next request, per model.
+        """
+        if self._request_tokens < 200 or counted <= 0:
+            return
+        ratio = counted / self._request_tokens
+        # Less than that is a server that leaves out what it still had in its cache.
+        if 0.6 <= ratio <= 5:
+            self._token_scale[self._spec] = min(4.0, ratio)
+
+    def _too_long(self, error: Exception) -> bool:
+        """Whether the model refused a request for its length and a shorter one is worth sending.
+
+        The refusal says how long the request really was and how much fits. With those numbers
+        `_make_room` shortens it before the next attempt.
+        """
+        overflow = _context_overflow(str(error))
+        if overflow is None or self._refusals >= MAX_REFUSALS:
+            return False
+        from .providers import context_window_for
+
+        self._refusals += 1
+        counted, limit = overflow
+        self._learn_size(counted)
+        self._refused_window[self._spec] = (
+            limit,
+            context_window_for(self._spec, self.config or {}),
+        )
+        return True
+
+    def _as_the_chat_began(self, what: str, items: dict[str, str], text: str) -> str:
+        """A prompt section as this chat first had it, if *items* have only been added since.
+
+        About every fourth message a memory or a skill is saved in the background, out of this
+        very chat. The prompt changed each time, so a local model read everything again before
+        it answered: instructions, tool definitions and the whole chat. What was removed or
+        corrected is taken over at once, and a new chat starts with all of it.
+        """
+        known, before = self._sections.get(what, ({}, ""))
+        if before and all(items.get(key) == value for key, value in known.items()):
+            return before
+        self._sections[what] = (items, text)
+        return text
+
+    def _prompt_facts(self) -> tuple:
+        """What the prompt says that can change while a chat stays open."""
+        return _today(), self._spec, self.tool_groups()
 
     def _system_content(self) -> str:
-        prompt = fetch_system_prompt_parts(self.state)
+        self._prompt_made_for = self._prompt_facts()
+        prompt = fetch_system_prompt_parts(
+            self.state,
+            model=self._spec,
+            groups=self.tool_groups(),
+            window=self.context_window(ask=False),
+            settle=self._as_the_chat_began,
+        )
         # Rebuilt from the list, not carried in the string. A skill used to be
         # concatenated onto messages[0] by the tool, and refresh_system_prompt
         # replaces that content wholesale — so entering plan mode, changing
@@ -1668,7 +2018,9 @@ class QueryEngine:
 
     def reset(self) -> None:
         self.maybe_learn(ending=True)
+        self._sections.clear()
         self.messages = [{"role": "system", "content": self._system_content()}]
+        self._warned_window = 0
         self.learner.restart(self.messages)
         self._usage = dict(_NO_USAGE)
 
@@ -1677,6 +2029,7 @@ class QueryEngine:
             record_transcript(self.session_id or "", role, content, **extra)
 
     def load_messages(self, messages: list[dict]) -> None:
+        self._sections.clear()
         first_content = str(messages[0].get("content") or "") if messages else ""
         if (
             not messages
@@ -1687,6 +2040,7 @@ class QueryEngine:
             messages = [{"role": "system", "content": self._system_content()}] + list(messages)
         self.maybe_learn(ending=True)
         self.messages = [_tidy_calls(_separate_reasoning(m)) for m in messages]
+        self._warned_window = 0
         # What was already said in a loaded chat was learned from (or not) when
         # it happened; only what comes next is new.
         self.learner.restart(self.messages)
@@ -1825,11 +2179,7 @@ class QueryEngine:
         self._plan_shown_this_turn = False
         self._recent_calls = []
         self._recent_results = []
-        self._abort_turn = self._stuck = False
-        self._call = hang_up.current() or hang_up.Call()
-        session = getattr(self.client, "_session", None)
-        if session is not None:
-            hang_up.listen(session)
+        self._begin()
         self._read_cache = {}
         resets: dict[str, object] = {}
         if self.state.edit_fails:
@@ -1884,89 +2234,18 @@ class QueryEngine:
         # restore "everything since turn N" as one unit.
         self.state.update(turn_index=int(getattr(self.state, "turn_index", 0)) + 1)
 
-        # Tool definitions are sent with every request and cannot be compacted, so when they
-        # crowd out the window there is nothing the conversation can do about it. Say so before
-        # spending two failed round trips discovering it.
-        _schema_tokens = self._tool_schema_tokens()
-        _window = self.context_window()
-        if _window > 0 and _schema_tokens:
-            # The floor is what every request carries however short the chat is: the tool
-            # definitions and the system prompt. Compaction only touches the conversation, so a
-            # floor near the window means turns will fail for reasons no amount of trimming can
-            # fix. This warns rather than refuses — the estimate here is characters over four,
-            # and the model's own tokenizer is the only authority on whether a prompt fits.
-            _tool_count = len(self._tool_schemas())
-            _system_tokens = estimate_tokens(
-                [m for m in self.messages if m.get("role") == "system"]
-            )
-            _floor = _schema_tokens + _system_tokens
-            if _floor >= _window:
-                yield Message(
-                    "warn",
-                    {
-                        "text": (
-                            f"little fits in {self.model}'s {_window:,}-token context: the "
-                            f"{_tool_count} enabled tools need ~{_schema_tokens:,} tokens and the "
-                            f"system prompt ~{_system_tokens:,}, before any conversation. Raise "
-                            "the model's context size, or turn off tool groups with /groups."
-                        )
-                    },
-                )
-            elif _schema_tokens > _window * TOOL_SCHEMA_WARN_FRACTION:
-                yield Message(
-                    "warn",
-                    {
-                        "text": (
-                            f"the {_tool_count} enabled tools take ~{_schema_tokens:,} of "
-                            f"{self.model}'s {_window:,}-token context, leaving little room for "
-                            "the conversation. Raise the context size or turn off tool groups "
-                            "with /groups if replies start failing."
-                        )
-                    },
-                )
-
-        # Measured the way manage_context measures it: the messages alone. Adding the tool
-        # definitions here (which compaction can't touch) announced "compacting context" on
-        # turns where nothing was compacted, every turn for a small window, while auto_compact
-        # below compared the messages alone against the same budget and did nothing.
-        _pre = estimate_tokens(self.messages)
-        _budget = self.compact_threshold()
-        will_compact = _pre > _budget
-        if will_compact:
-            yield Message(
-                "info",
-                {
-                    "text": f"compacting context (~{_pre:,} → ≤{_budget:,} tokens)…",
-                    # The web page draws the `compact` event that follows instead.
-                    "topic": "compact",
-                },
-            )
-        ollama_config = self.config.get("ollama") if self.config else None
-        summarize_fn = (
-            self._summarize_with_model
-            if isinstance(ollama_config, dict) and ollama_config.get("llm_summarize")
-            else None
-        )
-        for r in manage_context(
-            self.messages,
-            max_tokens=_budget,
-            keep_recent=tuning.read(self.config, "keep_recent"),
-            summarize_with_model=summarize_fn,
-        ):
-            if r.triggered:
-                yield Message(
-                    "compact",
-                    {
-                        "strategy": r.strategy,
-                        "before": r.before,
-                        "after": r.after,
-                    },
-                )
-
+        # Asks the model once how much it can read. That, another model or a new day (the app
+        # stays open for weeks) changes what the prompt has to say.
+        self.context_window()
+        if self._prompt_facts() != self._prompt_made_for:
+            self._sections.clear()
+            self.refresh_system_prompt()
+        yield from self._warn_if_hopeless()
+        self._refusals = 0
         max_steps = tuning.read(self.config, "max_steps")
         self._nudge = ""
-        nudged = corrected = condensed = False
-        for _ in range(max_steps):
+        nudged = corrected = False
+        for step in range(max_steps):
             for note in self.background.drain_notifications():
                 inject = (
                     f"[background] {note['kind']} {note['id']} "
@@ -1977,6 +2256,10 @@ class QueryEngine:
                     "warn",
                     {"text": f"background {note['id']} {note['status']} — injected"},
                 )
+            yield from self._make_room(new_turn=step == 0)
+            if self.stopping():
+                # Stop was pressed while a model was summing up the older messages.
+                return
             # How full the window is, as data rather than prose. This used to be an `info`
             # message reading "sending ~N tokens to <model>", which every front end then had to
             # recognise by its wording and hide — the terminal printed it, the web page and the
@@ -2016,40 +2299,19 @@ class QueryEngine:
                     )
                 continue
             except OllamaError as e:
-                overflow = _context_overflow(str(e))
-                if overflow is None:
+                if _context_overflow(str(e)) is None:
                     yield Message("error", {"text": str(e), "code": e.code})
                     return
-                # Sending an oversized prompt again unchanged fails in exactly the same way.
-                # Shrink it first, trusting the provider's own token count over our estimate.
-                if not condensed and self._compact_to_provider_limit(*overflow):
-                    condensed = True
-                    yield Message(
-                        "warn",
-                        {
-                            "text": (
-                                "this chat no longer fits in what the model can read at once, so "
-                                "its oldest messages were condensed. Trying again."
-                            ),
-                            "restart": True,
-                        },
-                    )
+                # The refusal says how much too long the request was, so the next one is shorter.
+                if self._too_long(e):
                     continue
-                yield Message(
-                    "error",
-                    {
-                        "text": (
-                            f"This chat is too long for the model: about {overflow[0]:,} tokens, "
-                            f"and it can read {overflow[1]:,} at once. Start a new chat, or raise "
-                            "the context length in Settings > Tuning."
-                        ),
-                        "code": "other",
-                    },
-                )
+                yield Message("error", {"text": TOO_LONG, "code": "too_long"})
                 return
 
             msg, usage = reply.message, reply.usage
             on_screen = self._partial.answer.strip()
+            self._refusals = 0
+            self._learn_size(sum(int(usage.get(k) or 0) for k in _PROMPT_COUNTS))
             self._nudge = ""
             for key in _NO_USAGE:
                 self._usage[key] += usage.get(key, 0)
@@ -2281,6 +2543,14 @@ class QueryEngine:
             end=_reply_end(final.get("stop_reason"), final.get("truncated")),
         )
 
+    def _begin(self) -> None:
+        """Forget a stop that was meant for what came before."""
+        self._abort_turn = self._stuck = False
+        self._call = hang_up.current() or hang_up.Call()
+        session = getattr(self.client, "_session", None)
+        if session is not None:
+            hang_up.listen(session)
+
     def stopping(self) -> bool:
         """Whether this turn was asked to stop: by its own front end, or by whoever waits for it."""
         if self._abort_turn or self._call.ended:
@@ -2347,6 +2617,8 @@ class QueryEngine:
         if self._nudge:
             # Said to the model, not by the user, so it is never part of the chat.
             messages.append({"role": "user", "content": self._nudge})
+        # What we think this request costs, to compare with what the model says it cost.
+        self._request_tokens = estimate_tokens(messages) + self._tool_schema_tokens()
         return messages
 
     def _chat_once(self, *, yield_deltas: bool):
@@ -2378,30 +2650,58 @@ class QueryEngine:
         # zero tokens, which made cache hits unmeasurable.
         return msg, dict(msg.pop("usage", None) or {})
 
-    def _summarize_with_model(self, middle: list[dict]) -> str | None:
-        if not middle:
+    def _summarize_with_model(self, older: list[dict]) -> str | None:
+        """Let the model write the summary of *older* (`ollama.llm_summarize`), or None.
+
+        On its own thread, like the chat's title: it can take a minute on a large local model,
+        and Stop has to work meanwhile. The caller falls back to a plain list.
+        """
+        # Within the model's window as well. Sent whole, a chat too long to continue was also
+        # too long to sum up, and the summary covered whatever part Ollama had kept of it.
+        text = digest(older, max(500, self.context_window() // 2))
+        if not text:
             return None
-        try:
-            short = []
-            for m in middle:
-                content = (m.get("content") or "")[:1500]
-                short.append({"role": m.get("role"), "content": content})
-            req = [
-                {
-                    "role": "system",
-                    "content": "Summarize the following conversation as a tight bullet list. <=200 words.",
-                },
-                {"role": "user", "content": json.dumps(short)},
-            ]
-            res = self.client.chat(
-                model=self.model,
-                messages=req,
-                tools=None,
-                options={"temperature": 0.0},
-            )
-            return reasoning.answer_of(res.get("content") or "") or None
-        except Exception:
-            return None
+        ask = [
+            {
+                "role": "user",
+                "content": (
+                    "Below is the earlier part of a chat between a user and you. Sum it up for "
+                    "yourself as a short list, so you can go on without rereading it: what the "
+                    "user wants, facts about them, what was decided, names, numbers, files and "
+                    "commands exactly as written, and what is still open. At most 200 words. "
+                    "Reply with the list only.\n\n" + text
+                ),
+            }
+        ]
+        options: dict = {"temperature": 0.0}
+        extra: dict = {}
+        result: dict[str, str] = {}
+
+        def work() -> None:
+            try:
+                # Only the Ollama client takes `think`. A reasoning model would otherwise spend
+                # its whole answer thinking about the summary.
+                if "think" in inspect.signature(self.client.chat).parameters:
+                    extra["think"] = False
+                    options["num_predict"] = 700
+                with hang_up.on(self._call):
+                    reply = self.client.chat(
+                        model=self.model, messages=ask, tools=None, options=options, **extra
+                    )
+                result["text"] = reasoning.answer_of(str(reply.get("content") or ""))
+            except Exception:
+                if not self.stopping():
+                    _log.warning("the model could not sum up the older messages", exc_info=True)
+
+        worker = threading.Thread(target=work, name="cagentic-summary", daemon=True)
+        with ui.Spinner("summing up older messages"):
+            worker.start()
+            while worker.is_alive():
+                if self.stopping():
+                    self._call.hang_up()
+                    break
+                worker.join(0.1)
+        return result.get("text") or None
 
     def _extract_calls(self, msg: dict, content: str):
         native = [call["function"] for call in msg.get("tool_calls") or []]

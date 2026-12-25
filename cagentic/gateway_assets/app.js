@@ -421,9 +421,11 @@ function renderContextPanel(){
     +'<li><span class="ctx-dot" aria-hidden="true"></span><span>Free</span><span class="ctx-num">'+ctxTokens(Math.max(0,d.limit-d.used),d.limit)+'</span></li>';
   const fixed=(+parts.instructions||0)+(+parts.tools||0);
   // Shortening only touches the chat, so when the fixed part is the problem say that instead.
-  $('#ctxNote').textContent=fixed>=d.limit*0.5
+  $('#ctxNote').textContent=d.fewer_tools
+    ?'This model reads only '+ctxTokens(d.limit,d.limit)+' tokens at once, so Cagentic gives it fewer tools. '+(d.adjustable?'A longer context length or another model':'Another model')+' brings them back.'
+    :fixed>=d.limit*0.5
     ?'Instructions and tools fill most of this model\u2019s context before you type. '+(d.adjustable?'A longer context or fewer tools':'Turning off tools you don\u2019t need')+' leaves more room for the chat.'
-    :d.shorten_at?'Cagentic condenses older messages when this reaches about '+ctxPercent(d.shorten_at,d.limit)+'.':'Cagentic condenses older messages when the chat gets long.';
+    :(d.shorten_at?'At about '+ctxPercent(d.shorten_at,d.limit):'When the chat gets long')+', the model gets a summary of the oldest messages. You still see all of them.';
   $('#ctxLength').hidden=!d.adjustable;
 }
 // Asks for the meter of the open chat: after a reply, on opening a chat, and after anything
@@ -2122,11 +2124,16 @@ function toast(text,isErr,action){
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
 }
-function addCompactMark(d){
-  const n=document.createElement('div'); n.className='compact-mark'; n.setAttribute('role','status');
-  const freed=(+d.before||0)-(+d.after||0);
-  n.textContent='Older messages condensed'+(freed>0?', '+fmtTokens(freed)+' tokens freed':'');
-  getThread().appendChild(n); scrollDown();
+// Where the model's own view of a long chat begins, above *row*. It said "Older messages condensed,
+// 35 tokens freed" over reply after reply, which told nobody what had happened to their chat.
+// There is one line at most, in the same place live and after a reload, and nothing is removed.
+function markSummary(row){
+  getThread().querySelectorAll('.compact-mark').forEach(n=>n.remove());
+  if(!row||!row.previousElementSibling) return;
+  const n=document.createElement('div'); n.className='compact-mark'; n.setAttribute('role','note');
+  n.textContent='The model gets a summary of the messages above';
+  n.title='This chat is longer than the model can read at once. You still have every message.';
+  row.before(n);
 }
 // A line about the chat itself. `how` is true for a problem, or {bad, actions:[{label, run}]}:
 // a problem with a known way out carries the button for it, so nobody has to go looking.
@@ -2583,14 +2590,9 @@ function handle(ev){
     live.tokensIn=+d.used||0;
     showContextMeter(d);
   } else if(k==='compact'){
-    // Dropping old reasoning and joining two unanswered messages lose nothing of the chat, and said
-    // "Older messages condensed" on the third message of a new one.
-    if(d.strategy==='snipCompact'||d.strategy==='contextCollapse') return;
-    // One quiet line where it happened. The terminal's "compacting context (~96,412 \u2192
-    // \u226496,000 tokens)\u2026" used to be printed into the chat, and what it freed never was.
-    settleLiveBody(); addCompactMark(d); keepThinkingLast();
+    // `turn` counts the person's messages; null means the model reads the whole chat again.
+    markSummary(d.turn==null?null:getThread().querySelector('.msg-row.user[data-idx="'+(+d.turn)+'"]'));
   } else if(k==='info'){
-    if(d.topic==='compact') return;
     addNote(d.text,{once:true}); settleLiveBody(); keepThinkingLast();
   } else if(k==='warn'){
     if(d.restart) restartLiveStep();
@@ -3208,6 +3210,8 @@ function setCurrent(cur){
     if(m.role==='user'){
       if(pendingTools.length||pendingThinks.length){ const toolsRow=withThinks(addAssistant('',pendingTools)); toolsRow.style.setProperty('--i',Math.min(idx++,5)); pendingTools=[]; }
       row=addUser(m.content); idx++;
+      if(m.summary_above) markSummary(row);
+      if(m.note) addNote(m.note,false);
     }
     else {
       pendingThinks.push(...(m.thinking||[]).filter(t=>t&&String(t).trim())); pendingMs+=m.thinking_ms||0;

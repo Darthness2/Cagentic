@@ -543,11 +543,11 @@
               <div class="st-range wide"><input id="tnCtxRange" type="range" min="0" max="12" step="1" aria-label="Context length" /><input id="tn-num_ctx" class="st-input narrow" type="number" inputmode="numeric" min="1024" max="10485760" step="1" autocomplete="off" aria-describedby="tnCtxHint" data-tune="num_ctx" /></div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before earlier messages are condensed. Also applies to cloud models.</small></div>
+              <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before the model gets a summary of the oldest messages. You still see all of them. Also applies to cloud models.</small></div>
               <div class="st-range"><input id="tn-compact_at" type="range" min="20" max="95" step="5" data-tune="compact_at" /><output id="tnCompactVal" for="tn-compact_at">60%</output></div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="tn-keep_recent">Recent messages kept whole</label><small>The newest messages are never condensed. Tool results count as messages.</small></div>
+              <div class="st-label"><label for="tn-keep_recent">Recent messages kept whole</label><small>At most this many of your newest messages, with their replies, reach the model word for word. Fewer when they don't fit.</small></div>
               <input id="tn-keep_recent" class="st-input narrow" type="number" inputmode="numeric" min="4" max="200" step="1" placeholder="Auto" autocomplete="off" data-tune="keep_recent" />
             </div>
             <div class="st-row">

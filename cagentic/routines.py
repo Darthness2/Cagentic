@@ -200,8 +200,8 @@ def build_prompt(routine: dict) -> str:
                 routine.get("prompt")
                 or DEFAULT_PROMPTS.get(str(routine.get("kind")), DEFAULT_PROMPTS["custom"])
             ),
-            personal_os.system_context(),
-            inbox.system_context(),
+            personal_os.system_context() or "Nothing is scheduled and there are no active goals.",
+            inbox.system_context() or "The inbox is empty.",
             "You may take small, additive actions with your tools where they clearly help "
             "(save or append a note, add a reminder, block calendar time, capture an inbox item). "
             "Then return a short proactive briefing with concrete next actions. "
@@ -226,7 +226,7 @@ def fallback_output(routine: dict) -> str:
 def system_context() -> str:
     items = list_routines(include_disabled=False)
     if not items:
-        return "=== PROACTIVE ROUTINES ===\nNo proactive routines configured."
+        return ""
     lines = ["=== PROACTIVE ROUTINES ==="]
     for item in items[:20]:
         days = ",".join(str(day) for day in item.get("days") or [])

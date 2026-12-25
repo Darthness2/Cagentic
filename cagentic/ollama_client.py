@@ -426,6 +426,12 @@ def _reason(body: str) -> str:
     return (line[:117].rstrip() + "…" if len(line) > 118 else line) or "no reason given"
 
 
+# Left to itself, Ollama cuts a request that is too long down to half of the window and answers
+# what is left (12,026 tokens in, 4,098 read, on 0.40). Refused, it says how much too long it was,
+# and the engine sends a shorter one. Versions that don't know the field ignore it.
+_REFUSE_TOO_LONG = {"truncate": False}
+
+
 def _name_tool_results(messages: list[dict]) -> list[dict]:
     """The messages as Ollama wants them: a tool result's name goes in `tool_name`.
 
@@ -1121,6 +1127,7 @@ class OllamaClient:
             "model": model,
             "messages": _name_tool_results(messages),
             "stream": False,
+            **_REFUSE_TOO_LONG,
         }
         if tools:
             payload["tools"] = tools
@@ -1214,6 +1221,7 @@ class OllamaClient:
             "model": model,
             "messages": _name_tool_results(messages),
             "stream": True,
+            **_REFUSE_TOO_LONG,
         }
         if tools:
             payload["tools"] = tools

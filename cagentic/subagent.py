@@ -169,8 +169,11 @@ def fork_subagent(
     sub.learning = False
     sub.stop_asked = stop_asked
 
-    if role and sub.messages and sub.messages[0].get("role") == "system":
-        sub.messages[0]["content"] = sub.messages[0]["content"] + "\n\n=== ROLE ===\n" + role
+    if role:
+        # Not onto the message itself: the prompt is written again when the helper changes
+        # folder or its model turns out to have no tools, and the role was gone from then on.
+        sub.system_suffix = "=== ROLE ===\n" + role
+        sub.refresh_system_prompt()
 
     final = ""
     try:
