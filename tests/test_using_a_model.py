@@ -48,7 +48,8 @@ Promise.resolve(run()).then(v => process.stdout.write(JSON.stringify(v)));
 
 def page(expr: str, *names: str, before: str = ""):
     """The value of *expr* with the named functions of app.js around it."""
-    before = "const mb={pulls:[]};" + before  # downloads: a name has to differ from theirs too
+    # Downloads: a name has to differ from theirs too. And what is being deleted.
+    before = "const mb={pulls:[],deleting:new Set()};" + before
     done = subprocess.run(
         ["node", "-e", _HARNESS],
         input=json.dumps([JS, list(names), before, expr]),
@@ -276,6 +277,7 @@ _STATES = (
     "memCan",
     "catalogRow",
     "isCloudModel",
+    "ollamaSilent",
     "modelState",
     "PROVIDER_NAMES",
     "loadWaits",
@@ -324,7 +326,7 @@ let _warmed='';
 const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
 const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{},
-  refreshContextMeter=()=>{}, setConnectionState=()=>{};
+  refreshContextMeter=()=>{}, setConnectionState=()=>{}, tnOpen=()=>false;
 """
 
 
@@ -382,27 +384,53 @@ def test_the_model_loads_while_the_message_is_written() -> None:
 
 
 def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) -> None:
-    from cagentic import hardware, providers
+    from cagentic import hardware, local_models, providers
     from cagentic.agent import Agent
-    from cagentic.ollama_client import OllamaClient
 
     GB = 1024**3
-    card = hardware.Hardware(32 * GB, "Card", 16 * GB, False)
+    card = hardware.Hardware(64 * GB, "Card", 16 * GB, False)
     monkeypatch.setattr(hardware, "detect", lambda *a, **k: card)
-    sizes = {"gemma3:12b": 8 * GB, "qwen4:35b": 21 * GB, "huge:200b": 120 * GB}
-    rows = [{"name": name, "size": size} for name, size in sizes.items()]
+    # 36 GB of which a small part is at work, by its name, by its family: "Runs slowly" in the
+    # menu and "Runs well" everywhere else (Dec 2026).
+    kinds = {
+        "gemma3:12b": (8, "gemma3"),
+        "qwen4:35b-a3b": (36, "qwen4moe"),
+        "big:latest": (36, "gptoss"),
+        "plain:70b": (36, "llama"),
+        "huge:200b": (120, "llama"),
+    }
+    rows = [
+        {"name": name, "size": size * GB, "details": {"family": family}}
+        for name, (size, family) in kinds.items()
+    ] + [{"name": "gpt-oss:120b-cloud", "size": 400, "remote_host": "https://ollama.com:443"}]
     monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(rows))
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
     monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
-    monkeypatch.setattr("cagentic.local_models.installed", lambda *_a, **_k: [])
+    row = {"id": "hf:qwen/Qwen4-35B-A3B-GGUF/m.gguf", "name": "m", "quant": "Q8_0", "params": ""}
+    big = local_models.facts({**row, "size": 36 * GB})
+    listed = {**big, "modified": "", "unsupported": ""}
+    monkeypatch.setattr(local_models, "installed", lambda *_a, **_k: [dict(listed)])
     agent = Agent(OllamaClient("http://127.0.0.1:1"), "gemma3:12b", home)
     gateway = Gateway(agent, {"gateway": {"port": 19531}}, port=19531)
-    local = gateway.model_catalog()["groups"][0]["models"]
-    assert {m["spec"]: m["fit"] for m in local} == {
+    menu = {m["spec"]: m for m in gateway.model_catalog()["groups"][0]["models"]}
+    assert {spec: m["fit"] for spec, m in menu.items()} == {
+        big["name"]: "good",
         "gemma3:12b": "good",
-        "qwen4:35b": "slow",
+        "qwen4:35b-a3b": "good",
+        "big:latest": "good",
+        "plain:70b": "slow",
         "huge:200b": "no",
+        "gpt-oss:120b-cloud": "",  # it runs on Ollama's servers
     }
+    assert "only a small part of it works at a time" in menu["qwen4:35b-a3b"]["fit_note"]
+    tab = {m["name"]: m for m in gateway.installed_models()["models"]}
+    for spec, m in menu.items():
+        same = ("fit", "fit_note", "size", "params", "quant", "source", "unsupported")
+        assert {key: tab[spec][key] for key in same} == {key: m[key] for key in same}
+    # Ollama on another computer: the memory of this one says nothing about it.
+    gateway.config["host"] = "http://192.168.1.20:11434"
+    elsewhere = gateway.model_catalog()["groups"][0]["models"]
+    assert {m["fit"] for m in elsewhere if m["spec"] in kinds} == {"unknown"}
 
 
 # ---------------------------------------------- writing while a reply is written --
@@ -503,15 +531,23 @@ def test_a_download_says_how_far_how_fast_and_how_long() -> None:
     assert says(status="Finishing up…") == "Finishing up…"
 
 
-def _ending(error: Exception | dict, *, model: str = "gemma3:12b", fixed: bool = False):
+def _ending(
+    error: Exception | dict,
+    *,
+    model: str = "gemma3:12b",
+    fixed: bool = False,
+    others: tuple[str, ...] = (),
+):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
-    *fixed*: it has looked since, and what was missing is there."""
+    *fixed*: it has looked since, and what was missing is there. *others* are in memory too."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
         f"const state={{settings:{{models:[],model:{json.dumps(model)}}}}}, mm={{catalog:null}},"
-        "mem={available:true}, _ctxUsage={adjustable:true}; function modelState(){ return {kind:'idle'}; }"
+        "mem={available:true,rows:new Map()}, _ctxUsage={adjustable:true};"
+        f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
+        "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
         f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
     )
     return page(
@@ -519,6 +555,8 @@ def _ending(error: Exception | dict, *, model: str = "gemma3:12b", fixed: bool =
         *_NAMING,
         "SAID_BY_BUTTON",
         "endingText",
+        "isBig",
+        "memOthers",
         "waysOut",
         before=setup,
     )
@@ -542,6 +580,17 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         "Lower the context length",
         "Try again",
     ]
+    # Magnitude sizes the context itself, so that setting would do nothing for its models.
+    full = ollama._http_error(500, too_big)
+    assert _ending(full, model="magnitude:hf:a/b/c.gguf")[1:] == ["Try another model", "Try again"]
+    # With other models in memory there is a better way than a smaller model.
+    assert _ending(ollama._http_error(500, too_big), others=("gemma3:12b", "qwen3:8b"))[1:] == [
+        "Unload the others",
+        "Try another model",
+        "Lower the context length",
+    ]
+    beside = _ending(full, model="magnitude:hf:a/b/c.gguf", others=("gemma3:12b",))
+    assert beside[1:] == ["Unload the others", "Try another model"]
     said, *ways = _ending(ollama._http_error(500, crash, 131072))
     assert said.endswith("A large context size is the usual cause, and yours is 128K tokens.")
     assert ways == ["Lower the context length", "Try another model", "Try again"]
@@ -556,6 +605,13 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     assert said == "Ollama isn't running, so the model can't answer."
     assert ways == ["Start Ollama", "Try another model"]
     assert _ending(away, fixed=True)[1:] == ["Try again", "Try another model"]
+    # "Start Ollama" could only answer that there is none.
+    none = {
+        "how": "failed",
+        "code": "not_running",
+        "text": "Ollama isn't installed on this computer.",
+    }
+    assert _ending(none)[1:] == ["Get Ollama", "Try again", "Try another model"]
     remote = ollama._chat_connection_error(
         "http://10.0.0.2:11434", ollama.requests.ConnectionError()
     )

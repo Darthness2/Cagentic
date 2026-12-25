@@ -88,11 +88,19 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         ],
     ),
     (
+        "models",
+        [
+            ("/model", "[name|number]", "show or switch the model"),
+            ("/models", "", "list the models there are"),
+            ("/pull", "[name]", "download a model, or see which suit this computer"),
+            ("/load", "[name]", "put a model in memory now, so its first reply is quick"),
+            ("/unload", "[name]", "free the memory that models take up"),
+            ("/host", "[address]", "show or change where Ollama runs"),
+        ],
+    ),
+    (
         "system",
         [
-            ("/model", "[name]", "show or switch model"),
-            ("/models", "", "list available models"),
-            ("/host", "[url]", "show or change the Ollama host"),
             ("/stream", "[on|off]", "toggle live token streaming"),
             ("/config", "", "show current config (tokens redacted)"),
             ("/set", "<key> <value>", "set a config value"),

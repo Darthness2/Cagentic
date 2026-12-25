@@ -1995,7 +1995,7 @@ function drawCards(cards){
   list.querySelectorAll('.qcard').forEach((c,i)=>{ c.onclick=()=>cards[i].run(); });
 }
 function waysToAModel(){
-  const have=(state.settings.models||[]).length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
+  const have=readyModels().length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
   // The best one for a strong computer is a download of an hour on a slow line.
   const pull=firstPull(), quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||pull.state==='error'&&mbKey(pull.model)!==mbKey(small.model));
   return [
@@ -2017,10 +2017,10 @@ function drawFirstModel(){
   drawCards(waysToAModel());
   if(pull){ mbDraw(box,mbDownloadRow(pull)); mbBindDownloads(box); return; }
   // Models to choose from make a download the second-best idea; the list below leads with them.
-  if((state.settings.models||[]).some(m=>!isCloudModel(m))){ box.innerHTML=''; return; }
+  if(mmModels().some(m=>!isCloudModel(m.spec)&&!m.missing)){ box.innerHTML=''; return; }
   if(ollamaOff()){
-    box.innerHTML='<div class="first-card"><div class="first-text"><strong>Ollama isn’t running</strong><span class="mb-line">It downloads and runs the models on this computer.</span></div>'+
-      '<button class="mb-btn primary" type="button" data-ollama-start>Start Ollama</button></div>';
+    const away=ollamaAway();
+    mbDraw(box,'<div class="first-card" data-row="ollama"><div class="first-text"><strong>'+away.title+'</strong><span class="mb-line">'+esc(away.text)+'</span></div>'+away.button('mb-btn primary')+'</div>');
     return;
   }
   const pick=mb.rec&&(mb.rec.picks||[])[0];
@@ -2604,8 +2604,15 @@ function toast(text,isErr,action){
     t.appendChild(b);
   }
   // Restart the timer bar when one toast replaces another.
+  const time=toastTime(t,action?6400:3200);
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),time);
+}
+// Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
+function toastTime(t,least){
+  const time=Math.max(least,Math.min(15000,t.firstChild?t.firstChild.textContent.length*60:0));
+  t.style.setProperty('--toast-time',time+'ms');
+  return time;
 }
 // Where the model's own view of a long chat begins, above *row*. It said "Older messages condensed,
 // 35 tokens freed" over reply after reply, which told nobody what had happened to their chat.
@@ -2733,7 +2740,7 @@ function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; row.
 // this line is the same live and after coming back to it, where the reason used to be gone and
 // only the question was left. The sentences are written for the terminal too, so the part that only
 // says what a button here does is left out.
-const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Turn thinking off, or raise|Then send your message again\.$|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
+const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Delete the model and download it again|Turn thinking off, or raise|Then send your message again\.$|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
 function endingText(text,ways){
   if(!ways.length) return text;
   return text.replace(SAID_BY_BUTTON,'').replace(/^"([^"]+)"(?= isn't installed)/,(all,name)=>modelTitle(name));
@@ -2744,8 +2751,9 @@ function addEnding(e){
   n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
   n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
   getThread().appendChild(n); paintEnding(n); scrollDown();
-  // Until it has looked again, the page still believes what this failure just disproved.
-  const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'?memPoll():null;
+  // Until it has looked again, the page still believes what this failure just disproved. One that
+  // breaks off in the middle has no code for it: Ollama being gone is the likeliest reason.
+  const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'||failed&&state.busy&&!isCloudModel(wait.spec)?memBroke():null;
   if(look) look.then(()=>{ n.looked=true; paintEnding(n); });
   return n;
 }
@@ -2781,11 +2789,15 @@ function waysOut({how,code,text},note){
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
+    :/isn.t installed/.test(text)?[['Get Ollama',getOllama],again,other]
+    :note.looked&&mem.problem?[again,other] // a service, say: nothing to start from here
     :[['Start Ollama',async()=>{ if(await startOllama()){ note.busy=false; regenerate(note); } },'Starting…'],other];
   if(code==='not_installed') return note.looked&&modelState(spec).kind!=='missing'?[again,other]:[other,['Download it',()=>findModel(spec,true)]];
+  if(code==='cant_run'&&/download it again/.test(text)&&!isBig(spec)) return [['Download it again',()=>fetchAgain(spec.replace(/^ollama:/,''))],other];
   if(code==='cant_run'||says('Pick another model.')) return [other];
+  if(code==='no_memory'&&memOthers(spec).length) return [['Unload the others',async()=>{ await memAlone(spec); note.busy=false; regenerate(note); },'Freeing memory…'],other,...(isBig(spec)?[]:[tune('Lower the context length','num_ctx')])];
   if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
-  if(code==='no_memory') return [other,tune('Lower the context length','num_ctx'),again];
+  if(code==='no_memory') return isBig(spec)?[other,again]:[other,tune('Lower the context length','num_ctx'),again];
   if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],...(says('context length')&&_ctxUsage?.adjustable?[tune('Raise the context length','num_ctx')]:[])];
   if(says('Turn thinking off')) return [tune('Change it in Tuning','think'),again,other];
   if(says('"Give up after"')) return [again,other,tune('Wait longer','read_timeout')];
@@ -3213,7 +3225,8 @@ function syncWait(){
 function waitForModel(d){
   if(!live.thinking) return;
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0;
-  setWaitPhase(d.state!=='ready'?'loading':wait.again?'thinking':'reading'); paintWait();
+  if(d.state==='ready') memHeard();
+  setWaitPhase(d.state!=='ready'?'loading':wait.again?'thinking':'reading'); paintWait(); paintModelState();
 }
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
@@ -3284,6 +3297,7 @@ function handle(ev){
   const k=ev.kind, d=ev.data||{};
   if(k==='model'){ waitForModel(d); return; }
   if(k==='ping') return;
+  if(/^(?:delta|assistant|narration|thinking|tool_call)$/.test(k)) memHeard();
   // The waiting line ends with the first word that can be seen (`paintLiveBody`), a card, or the
   // reply. Everything else happens above it.
   if(k==='assistant'||k==='narration'||k==='error'||k==='done') clearThinking();
@@ -4051,6 +4065,7 @@ function setCurrent(cur){
 }
 
 // ---- NETWORK ----------------------------------------------------------------
+function appGone(){ return state.connection==='offline'||state.connection==='restarted'; }
 function setConnectionState(kind){
   // "Local gateway ready" sat in the corner all day beside a green dot: a word nobody outside the
   // code uses, saying that nothing is wrong. Now it speaks up only when something is.
@@ -4058,12 +4073,13 @@ function setConnectionState(kind){
     loading:{label:'Starting\u2026',title:'Cagentic is starting'},
     online:{label:'',title:''},
     offline:{label:'Cagentic isn’t responding',title:'The window lost touch with the app behind it. If this stays, quit Cagentic and open it again.'},
+    restarted:{label:'Reload this page',title:'Cagentic was started again, so this page isn’t connected to it any more. Reload the page to go on.'},
   };
   if(!states[kind]) kind='offline';
   state.connection=kind;
   const next=states[kind], status=$('.gateway-status'); if(status) status.title=next.title;
   const text=$('#gatewayStatusText'); if(text) text.textContent=next.label;
-  const dot=$('#gatewayStatusDot'); if(dot) dot.className='gateway-status-dot '+kind;
+  const dot=$('#gatewayStatusDot'); if(dot) dot.className='gateway-status-dot '+(appGone()?'offline':kind);
   paintModelState();
 }
 function showBootState(kind){
@@ -4084,18 +4100,21 @@ function showBootState(kind){
 // Which chat this window shows. Another window may have opened a different one since, and what is
 // typed here must not go into that one.
 function shownChat(){ return {chat:state.currentId,empty:!getThread().querySelector('.msg-row')}; }
-async function api(path,body){
-  let r;
+// *patience* is the longest to wait, for a question that is asked again and again: a connection can
+// die without a word (the computer slept), and one that waited for it for ever was the last.
+async function api(path,body,patience=0){
+  const stop=patience?new AbortController():null, timer=stop?setTimeout(()=>stop.abort(),patience):0;
+  let r, data, unreadable=false;
   try{
-    r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+    r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:stop?stop.signal:undefined});
+    try{ data=await r.json(); }catch(e){ if(!(e instanceof SyntaxError)) throw e; unreadable=true; }
   }catch(e){
     // The browser's own words are "Failed to fetch".
     const error=new Error('Cagentic isn\u2019t answering. If the app was closed, open it again.');
     error.isNetworkError=true;
     throw error;
-  }
-  let data;
-  try{ data=await r.json(); }catch(e){
+  }finally{ clearTimeout(timer); }
+  if(unreadable){
     // Every start of the app hands out a new key, so a browser tab from before a restart (an update,
     // say) is refused from then on. "Unreadable response" gave no hint that a reload is all it takes.
     const error=new Error(r.status===403
@@ -4123,7 +4142,22 @@ function requireCurrent(result){
     if(current) error.status=409;   // it answered, and said why not
     throw error;
   }
+  setTimeout(noteStandIn,0,current);   // when it has been drawn
   return current;
+}
+// A chat whose own model is gone, or has no key any more, opened with another one without a word.
+function noteStandIn(current){
+  const own=current.stands_in_for, now=current.model;
+  if(!own||state.currentId!==current.id||state.busy) return;
+  const who={openai:'OpenAI',anthropic:'Anthropic'}, cloud=modelParts(own.model).provider;
+  const by=now&&isCloudModel(now)&&!cloud?who[modelParts(now).provider]||'Ollama’s cloud':'';
+  const why=own.why==='no_key'?'which needs a key from '+who[cloud]:own.why==='gone'?'which isn’t on this computer any more':'which can’t be used here';
+  addNote('This chat was with '+modelTitle(own.model)+', '+why+'. '+
+    (now?modelTitle(now)+' answers from here on'+(by?', so '+by+' will read this chat':'')+'.':'Choose another model to go on.'),
+    {once:true,actions:[
+      ...(own.why==='no_key'?[{label:'Add the key',keep:true,run:()=>openSettings('models',{focus:cloud==='anthropic'?'#setAnthropicKey':'#setOpenaiKey'})}]:[]),
+      ...(own.why==='gone'?[{label:'Download it',keep:true,run:()=>findModel(own.model,true)}]:[]),
+      {label:'Another model',keep:true,run:()=>toggleModelMenuSoon()}]});
 }
 function setBootReady(ready){
   state.bootReady=!!ready;
@@ -4235,10 +4269,12 @@ function setModelBadge(m){
 // before the request was sent: an answer from before the last change is out of date.
 function adoptModel(spec,since=mm.changes){
   if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
-  if(spec!==state.settings.model){ mm.changes++; refreshContextMeter(); }
+  const other=spec!==state.settings.model;
+  if(other){ mm.changes++; refreshContextMeter(); }
   if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
   state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
   setModelBadge(spec); refreshModelMenu();
+  if(other&&tnOpen()) tnLoadStatus();
   const got=mbPull(spec); if(got&&got.state==='done'&&!got.warning) mbDismiss(got.model);
 }
 // The gateway's settings, as a request sent at *since* got them.
@@ -4258,11 +4294,11 @@ async function boot(){
     state.userName=b.user_name||''; state.commands=b.commands||[];
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true);
-    setCurrent(b.current); renderSessions(); setConnectionState('online');
+    setCurrent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
     stNoteFileProblem(b.settings.file_problem);
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.
-    memPoll(); loadModelCatalog();
+    memPoll(); loadModelCatalog(); mbTellInterrupted();
     // Ready to type on launch, like every chat app; the skip link stays first in
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
@@ -4359,7 +4395,7 @@ window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',chosenAt:-1e9};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',chosenAt:-1e9,why:''};
 const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -4385,7 +4421,7 @@ async function loadModelCatalog(){
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
     c.groups=cloudApart(c.groups); mm.catalog=c;
     state.settings.effort=c.effort||state.settings.effort;
-    adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels();
+    adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels(); drawFirstModel();
   }catch(e){}
 }
 // -- what is in memory --
@@ -4393,7 +4429,7 @@ async function loadModelCatalog(){
 // asked again while anything on screen shows it, and every second while one is on its way in or
 // out. Rows are painted in place: redrawing them would drop keyboard focus from the button just
 // pressed and reset the marked row.
-const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0};
+const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0,failed:0,patience:15000,stale:false,slowSince:0};
 function memRow(name){ return mem.rows.get(mbKey(String(name||'').replace(/^ollama:/,''))); }
 // Two engines run local models: Ollama, and Magnitude for the ones bigger than the graphics card.
 // Only the start of a model's name tells them apart here.
@@ -4414,10 +4450,13 @@ function modelState(spec){
   if(isCloudModel(spec)) return {kind:'cloud'};
   if((catalogRow(spec)||{}).missing) return {kind:'missing'};
   const row=memRow(spec);
-  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)) return {kind:row.state,row,since:memSince(spec)};
+  // What was in memory when it last answered is no news any more once it has been silent for a while.
+  const silent=ollamaSilent()&&!isBig(spec)&&!state.busy;
+  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)&&!(silent&&row.state==='loaded')) return {kind:row.state,row,since:memSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
   if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',row:{waits_for:wait.waitsFor},since:wait.since};
   if(mem.ollama==='starting'&&!isBig(spec)) return {kind:'starting'};
+  if(silent) return {kind:'silent'};
   if(mem.known&&!memCan(spec)) return {kind:'off'};
   return {kind:'idle'};
 }
@@ -4428,6 +4467,7 @@ function describeModel(spec){
   if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'Ollama')+'’s servers. Your messages are sent there.'};
   if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':mem.problem||'Ollama runs the models on this computer, and it isn’t running.'};
+  if(st.kind==='silent') return {dot:'bad',text:'Ollama isn’t answering',tip:'Ollama is open but has stopped answering. If it stays like this, quit it and start it again.'};
   if(st.kind==='loading'||st.kind==='starting'){
     const why=st.row?st.row.waits_for:'engine', waits=loadWaits(spec,why);
     return {dot:'busy',text:(why==='engine'?waits:waits?'Waiting':'Loading')+(secs>=2&&why!=='engine'?' '+fmtSeconds(secs*1000):'…'),tip:waits?waits+'.':name+' is being put into memory.'};
@@ -4439,8 +4479,8 @@ function describeModel(spec){
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
-  const spec=state.settings.model, lost=state.connection==='offline';
-  const now=lost?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
+  const spec=state.settings.model;
+  const now=appGone()?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
   dot.className='ms-dot '+now.dot; dot.classList.toggle('hidden',!now.dot);
   if(text.textContent!==now.text) text.textContent=now.text;
   text.classList.toggle('hidden',!now.text); text.classList.toggle('is-bad',now.dot==='bad');
@@ -4454,9 +4494,15 @@ function memWatched(){
 }
 function memApply(r){
   if(!r||!Array.isArray(r.models)) return;
-  const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available;
+  // Older than the words arriving: the gateway tells what it saw last while the engine is too busy
+  // to be asked.
+  const said=r.models.find(m=>mbKey(m.name)===lastWord.key);
+  mem.stale=Date.now()-lastWord.at<2000&&!(said&&/^(?:loaded|unloading)$/.test(said.state));
+  if(mem.stale) return;
+  const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available, was=mem.ollama+mem.problem;
   mem.ollama=r.ollama||(r.available?'running':'stopped'); mem.problem=r.problem||''; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
   mem.known=mem.available||mem.ollama!=='slow';  // slow to say anything at all isn't off
+  mem.slowSince=mem.ollama==='slow'?mem.slowSince||Date.now():0;
   mem.rows=new Map(r.models.map(m=>[mbKey(m.name),m]));
   for(const [key,m] of mem.rows){
     if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
@@ -4469,22 +4515,32 @@ function memApply(r){
   if(!seen) for(const [key,was] of before){
     const now=mem.rows.get(key);
     if(was.state==='loading'&&now&&now.state==='loaded') toast(modelTitle(was.name)+' is ready');
-    else if(was.state==='loading'&&now&&now.state==='error') toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true);
+    else if(was.state==='loading'&&now&&now.state==='error'){
+      const fix=loadFix(now); toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true,fix?{label:fix[0],run:fix[1]}:null);
+    }
+    else if(was.state==='unloading'&&now&&now.state==='loaded'&&now.error) toast(modelTitle(was.name)+' is still in memory. '+now.error,true);
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
   }
   memPaint(); syncWait(); paintModelState();
+  if(mem.ollama+mem.problem!==was) drawFirstModel();
+  if(!mb.known&&!mb.listError&&mb.tab==='installed'&&mbIsOpen()&&ollamaSilent()) mbShowInstalled(); // grey bars for as long as it hung
   if(turned) loadModelCatalog();  // Ollama went or came back, and its models with it
 }
 function memDetail(row){
   if(!row) return '';
   if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':isBig(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
   if(row.state==='unloading') return 'Freeing its memory…';
-  if(row.state==='error') return row.error||'It could not be loaded.';
+  if(row.state==='error'||row.error) return row.error||'It could not be loaded.';
   if(row.state!=='loaded') return '';
   // One line: how long it stays, or, when part of it is on the processor, why it is slow.
   return ['In memory',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
 }
 function memSlow(row){ return row.cpu_percent>0&&!mem.unified?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
+// Why it is slow. With all of it on the processor there may be no graphics card to blame at all.
+function memWhy(share){
+  return share<100?share+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.'
+    :'It runs on the processor alone, which makes it slower.';
+}
 function memStays(row){
   if(row.expires_in==null) return '';
   const min=Math.max(1,Math.round(row.expires_in/60));
@@ -4493,29 +4549,58 @@ function memStays(row){
 function memTip(row){
   if(!row||row.state!=='loaded') return '';
   const slow=memSlow(row), stays=memStays(row);
-  return [slow?row.cpu_percent+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.':'',
+  return [slow?memWhy(row.cpu_percent):'',
     stays?'It '+stays+' if you don’t use it. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
+}
+// What helps with a model that couldn’t be loaded, by the `code` of its row: [what the button says,
+// what it does], or null when nothing here does. "Try again" stood beside every reason, also beside a
+// file that can’t be read, and the way out was a sentence about another window.
+function loadFix(row){
+  const name=row.name, big=isBig(name), again=()=>memAct('/api/models/load',{model:name});
+  if(/^Ollama isn.t installed/.test(row.error)) return ['Get Ollama',getOllama];
+  if(row.code==='not_running'&&!big) return mem.problem?null:['Start Ollama',again]; // a load starts it by itself
+  if(row.code==='not_installed') return ['Download it',()=>{ closeModelMenu(); findModel(name,true); }];
+  if(row.code==='no_memory'&&memOthers(name).length) return ['Unload the others',()=>memAlone(name).then(again)];
+  if(row.code==='no_memory'&&!big) return ['Lower the context length',()=>{ closeModelMenu(); closeModels(); openSettings('tuning',{focus:'#tn-num_ctx'}); }];
+  if(row.code==='cant_run') return /download it again/.test(row.error)&&!big?['Download it again',()=>fetchAgain(name)]:null;
+  return ['Try again',again];
+}
+function memOthers(name){ return [...mem.rows.values()].filter(r=>/^(?:loaded|loading|unloading)$/.test(r.state)&&mbKey(r.name)!==mbKey(String(name||'').replace(/^ollama:/,''))); }
+// Frees every other model, and waits until they are gone or it is clear that one stays.
+async function memAlone(name){
+  await memAct('/api/models/unload',{all:true});
+  for(let i=0;i<40&&memOthers(name).some(r=>r.state==='unloading');i++) await new Promise(r=>setTimeout(r,500));
+}
+// A download over a damaged file finds that file and leaves it, so it is deleted first.
+function fetchAgain(name){
+  const row=mbInstalledRow(name)||catalogRow(name)||{}, title=modelTitle(name);
+  closeModelMenu();
+  showConfirm('Its file on this computer is damaged, so it is deleted first'+(row.size?'. The download is '+fmtSize(row.size):'')+'.',async()=>{
+    try{ mbTakeInstalled(await api('/api/models/delete',{model:name})); }catch(e){ mbToast(mbWhy(e),true); return; }
+    mbRefreshSettings(); mbStartPull(name,title);
+  },{title:'Download '+title+' again?',ok:'Download again',danger:false});
 }
 function memPaint(){
   const chosen=mbKey(String(state.settings.model||'').replace(/^ollama:/,''));
   document.querySelectorAll('[data-mem]').forEach(b=>{
     const row=memRow(b.dataset.mem), state=row?row.state:'', name=modelTitle(b.dataset.mem);
-    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':state==='error'?'Try again':'Load';
+    const fix=state==='error'?loadFix(row):null;
+    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':state==='error'?fix?fix[0]:'':'Load';
     // Choosing a model already loads it, so only the one in use offers Load.
     const spare=(!state||state==='error')&&mbKey(b.dataset.mem.replace(/^ollama:/,''))!==chosen;
-    b.classList.toggle('hidden',!memCan(b.dataset.mem)||spare);
+    b.classList.toggle('hidden',!memCan(b.dataset.mem)&&!fix||spare||!text);
     b.classList.toggle('is-in',!!state&&state!=='error');
     // aria-disabled, not disabled: a disabled button loses the keyboard focus it was pressed with.
     b.setAttribute('aria-disabled',state==='unloading'?'true':'false');
     b.setAttribute('aria-label',text+' '+name);
     b.title=state==='loaded'?'Free the memory this model is using. It loads again when you message it.'
-      :state==='loading'?'Stop loading this model':state==='unloading'?'':'Put this model in memory now, so its first reply is quick';
+      :state==='loading'?'Stop loading this model':state==='unloading'||fix?'':'Put this model in memory now, so its first reply is quick';
     if(b.textContent!==text) b.textContent=text;
   });
   document.querySelectorAll('[data-mem-detail]').forEach(el=>{
-    const row=memCan(el.dataset.memDetail)?memRow(el.dataset.memDetail):null, text=memDetail(row);
+    const has=memRow(el.dataset.memDetail), row=memCan(el.dataset.memDetail)||has&&has.state==='error'?has:null, text=memDetail(row);
     el.textContent=text; el.title=memTip(row)||text; el.classList.toggle('hidden',!text);
-    el.classList.toggle('is-bad',!!row&&row.state==='error');
+    el.classList.toggle('is-bad',!!row&&(row.state==='error'||!!row.error));
     el.classList.toggle('is-in',!!row&&row.state==='loaded');
   });
   const inside=[...mem.rows.values()].filter(r=>r.state==='loaded'), total=inside.reduce((a,r)=>a+r.size,0);
@@ -4525,11 +4610,23 @@ function memPaint(){
     if(inside.length>1) el.querySelector('span').textContent=inside.length+' models in memory'+(total?' · '+fmtSize(total):'');
   });
   paintOllamaStrip();
+  if(tnOpen()) tnPaintStatus();
 }
 // -- Ollama itself --
 // "Some models may be missing" said nothing about why or what to do. One line, one button, and it
 // goes away by itself when Ollama is back.
 function ollamaOff(){ return mem.ollama==='stopped'; }
+// Open, but it hasn't said a word for a while.
+function ollamaSilent(){ return !!mem.slowSince&&Date.now()-Math.max(mem.slowSince,lastWord.at)>8000; }
+// What to say while it isn't there, and the one button that helps. "Start Ollama" stood on every
+// screen, also on a computer without Ollama, where all it could answer was that it isn't installed.
+function ollamaAway(){
+  const p=mem.problem, does='It downloads and runs the models on this computer', button=(at,text)=>cls=>'<button class="'+cls+'" type="button" '+at+'>'+text+'</button>';
+  if(/isn.t installed/.test(p)) return {title:'Ollama isn’t installed yet',text:does+', and it is free. Once it is installed, this goes on by itself.',button:button('data-ollama-get','Get Ollama')};
+  if(/^Ollama can.t be reached/.test(p)) return {title:'Ollama can’t be reached',text:p.replace(/^Ollama can.t be reached at (\S+)\. /,(all,at)=>at+' doesn’t answer. '),button:button('data-ollama-address','Change the address')};
+  if(p) return {title:'Ollama isn’t running',text:p.replace(/^Ollama isn.t running\. /,''),button:()=>''};
+  return {title:'Ollama isn’t running',text:does+'.',button:button('data-ollama-start','Start Ollama')};
+}
 function paintOllamaStrip(){
   const starting=mem.ollama==='starting', off=ollamaOff()||starting;
   document.querySelectorAll('[data-ollama-off]').forEach(el=>{
@@ -4537,7 +4634,9 @@ function paintOllamaStrip(){
     const words=el.querySelector('span'), text=starting?'Ollama is starting…':mem.problem||'Ollama isn’t running, so the models on this computer can’t answer.';
     if(off&&words&&words.textContent!==text) words.textContent=text;
     // Not where it can't help: Ollama isn't installed, or runs on another computer.
-    el.querySelector('[data-ollama-start]').classList.toggle('hidden',starting||!!mem.problem);
+    const start=el.querySelector('[data-ollama-start]'), way=off&&mem.problem?ollamaAway().button(start.className.replace(' hidden','')):'';
+    start.classList.toggle('hidden',starting||!!mem.problem);
+    if((el._way||'')!==way){ el._way=way; el.querySelectorAll('[data-ollama-get],[data-ollama-address]').forEach(b=>b.remove()); start.insertAdjacentHTML('afterend',way); }
     if(el.classList.contains('hidden')===!off) return;
     el.classList.toggle('hidden',!off);
     if(!off){ loadModelCatalog(); if(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed') mbRefreshInstalled(); }
@@ -4555,18 +4654,57 @@ async function startOllama(){
   await memPoll();
   return mem.available;
 }
-document.addEventListener('click',e=>{ if(e.target.closest&&e.target.closest('[data-ollama-start]')) startOllama(); },true);
+document.addEventListener('click',e=>{
+  const at=what=>e.target.closest&&e.target.closest('[data-ollama-'+what+']');
+  if(at('start')) startOllama(); else if(at('get')) getOllama();
+  else if(at('address')){ closeModelMenu(); closeModels(); openSettings('models',{focus:'#setOllamaHost'}); }
+},true);
+// A click on a link, which the desktop window opens in the browser.
+function getOllama(){ Object.assign(document.createElement('a'),{href:'https://ollama.com/download',target:'_blank',rel:'noopener noreferrer'}).click(); }
 async function memPoll(){
   clearTimeout(mem.timer); const seq=++mem.seq;
-  // An older gateway has no such route, and Ollama can stop: either way the buttons just go.
-  try{ const r=await api('/api/models/loaded'); if(seq===mem.seq) memApply(r); }
-  catch(e){ if(seq===mem.seq){ mem.available=mem.big=false; memPaint(); paintModelState(); } }
+  try{ const r=await api('/api/models/loaded',undefined,mem.patience); if(seq===mem.seq){ memFound(); memApply(r); } }
+  catch(e){ if(seq===mem.seq) memLost(e); }
   if(seq===mem.seq) mem.timer=setTimeout(memPoll,memEvery());
+}
+// Cagentic itself didn't answer. That says nothing about Ollama or about what is in memory, but the
+// header went on saying "ready", or "Ollama is off". One request can get lost when the computer wakes
+// up, so it takes two in a row.
+function memLost(e){
+  const restarted=e.status===403;  // the page's key is from before the restart; sayRestarted() offers the reload
+  if(++mem.failed<2&&!restarted) return;
+  mem.rows=new Map(); mem.since.clear(); mem.ollama=mem.problem=''; mem.known=mem.available=mem.big=false;
+  if(state.bootReady&&(restarted||e.isNetworkError)) setConnectionState(restarted?'restarted':'offline');
+  memPaint(); paintModelState();
+}
+// A reply knows more about its engine than the last look at it, which can be 20 seconds old: a model
+// that is writing is in memory. "Ollama is off" stood over an answer being written, and the green dot
+// over one that had broken off because Ollama was gone.
+const lastWord={key:'',at:0};
+function memHeard(){
+  const spec=wait.spec; if(!spec||isCloudModel(spec)) return;
+  const name=spec.replace(/^ollama:/,''), key=mbKey(name);
+  lastWord.key=key; lastWord.at=Date.now();
+  if(/^(?:loaded|unloading)$/.test(modelState(spec).kind)) return;
+  const back=!isBig(name)&&!mem.available;
+  if(!isBig(name)){ mem.ollama='running'; mem.available=true; mem.problem=''; mem.slowSince=0; }
+  mem.known=true;
+  mem.rows.set(key,{name,size:0,cpu_percent:0,context:0,expires_in:null,...mem.rows.get(key),state:'loaded',error:''});
+  memPaint(); paintModelState(); memPoll();
+  if(back) loadModelCatalog();
+}
+function memBroke(){ lastWord.at=0; return memPoll(); }
+function memFound(){
+  const gone=mem.failed>1; mem.failed=0;
+  if(state.bootReady&&appGone()) setConnectionState('online');
+  if(gone){ loadModelCatalog(); mbPoll(); }
 }
 // Every second while something is moving, a few seconds while a list of models is open, and now and
 // then for the header, so that it notices Ollama stopping or a model timing out by itself.
 function memEvery(){
-  if(memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
+  if(mem.failed) return document.hidden?20000:Math.min(5000,mem.failed*1000);
+  if(mem.stale||memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
+  if(mem.ollama==='slow'&&!document.hidden) return 3000;
   return memWatched()||!mem.known?4000:document.hidden?120000:20000;
 }
 // Back from another window, from the tray or from sleep: models may have come and gone meanwhile.
@@ -4579,15 +4717,28 @@ function lookAtModels(){
 document.addEventListener('visibilitychange',lookAtModels);
 window.addEventListener('focus',lookAtModels);
 async function memAct(path,body){
-  clearTimeout(mem.timer); ++mem.seq;
-  try{ memApply(await api(path,body)); }
-  catch(e){ mbToast(e.message||'That didn’t work. Try again.',true); }
+  clearTimeout(mem.timer); const seq=++mem.seq;
+  // Shown the moment it is pressed. What the engine makes of it follows, and a busy one takes its time.
+  const into=path==='/api/models/load', before=new Map(mem.rows), keys=body.all?[...before.keys()]:[mbKey(body.model)];
+  for(const key of keys){
+    const row=before.get(key);
+    if(into) mem.rows.set(key,{name:body.model,state:'loading',size:0});
+    else if(row&&row.state==='loading') mem.rows.delete(key);
+    else if(row&&row.state!=='error') mem.rows.set(key,{...row,state:'unloading',error:''});
+  }
+  memPaint(); paintModelState();
+  try{ const r=await api(path,body); if(seq===mem.seq) memApply(r); }
+  catch(e){
+    // Nothing came of it, so nothing is on its way: "Unloading" stayed for ever.
+    for(const key of keys) if(before.has(key)) mem.rows.set(key,before.get(key)); else mem.rows.delete(key);
+    memPaint(); paintModelState(); mbToast(e.message||'That didn’t work. Try again.',true);
+  }
   memPoll();
 }
 // Into memory now, so that the first reply doesn't wait for it. Nothing happens for a cloud model or
 // one that is already there.
 function loadModel(spec){
-  if(/^(idle|error|off|starting)$/.test(modelState(spec).kind)) memAct('/api/models/load',{model:spec.replace(/^ollama:/,'')});
+  if(/^(idle|error|off|starting|silent)$/.test(modelState(spec).kind)) memAct('/api/models/load',{model:spec.replace(/^ollama:/,'')});
 }
 // One listener for every Load and Unload button, in the menu and in the Models dialog.
 document.addEventListener('click',e=>{
@@ -4597,6 +4748,7 @@ document.addEventListener('click',e=>{
   if(b.hasAttribute('data-mem-all')){ memAct('/api/models/unload',{all:true}); return; }
   if(b.getAttribute('aria-disabled')==='true') return;
   const row=memRow(b.dataset.mem), inside=!!row&&(row.state==='loaded'||row.state==='loading');
+  const fix=row&&row.state==='error'&&loadFix(row); if(fix){ fix[1](); return; }
   memAct(inside?'/api/models/unload':'/api/models/load',{model:b.dataset.mem.replace(/^ollama:/,'')});
 },true);
 function modelMenuFilter(catalog,query){
@@ -4615,11 +4767,17 @@ const FIT={good:['Runs well','Fits this computer with room to spare.'],
   big:['Should run','Too big for the graphics card alone, so it runs across the card, memory and the SSD.'],
   maybe:['Might run','Bigger than this computer’s memory. Cagentic checks whether it can run before downloading anything.']};
 function modelFacts(m){
+  if(mb.deleting.has(mbKey(m.spec))) return 'Deleting…';
   if(m.missing) return 'Not installed';
-  return [m.remote?'':fmtSize(m.size),m.fit==='no'?'Too big for this computer':(FIT[m.fit]||[''])[0],m.owner].filter(Boolean).join(' · ');
+  if(m.unsupported&&mm.why===m.spec) return m.unsupported;
+  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit),m.owner].filter(Boolean).join(' · ');
 }
+function fitWords(fit){ return fit==='no'?'Too big for this computer':(FIT[fit]||[''])[0]; }
 // Every model that can be chosen: one list for the menu, the settings and the command palette.
 function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.models); }
+// Those of them that can answer. The menu has the others too, with the reason.
+function canAnswer(m){ return !m.unsupported&&!m.missing; }
+function readyModels(){ return mmModels().filter(canAnswer); }
 function renderModelMenu(){
   const list=$('#mmList'); if(!list) return;
   const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
@@ -4630,14 +4788,14 @@ function renderModelMenu(){
     // The one in use leads its group: it is what most visits here are about.
     [...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active)).forEach(m=>{
       const on=m.spec===active, local=g.id==='local'&&!m.remote, facts=modelFacts(m);
-      const tip=[m.spec.replace(/^ollama:/,''),m.params?m.params+' parameters':'',m.quant].filter(Boolean).join('\n');
-      html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+'" type="button" role="option" tabindex="-1" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(tip)+'">'+
+      const tip=[m.spec.replace(/^ollama:/,''),m.params?m.params+' parameters':'',m.quant,m.unsupported||m.fit_note].filter(Boolean).join('\n');
+      html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+(m.unsupported?' cant':'')+'" type="button" role="option" tabindex="-1" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(tip)+'">'+
         '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
         '<span class="mm-text"><span class="mm-name">'+esc(modelTitle(m.spec))+'</span>'+
         (local&&!m.missing?'<span class="mm-sub mem-detail hidden" data-mem-detail="'+esc(m.spec)+'"></span>':'')+
         (facts?'<span class="mm-sub mm-facts'+(m.missing?' is-bad':'')+'">'+esc(facts)+'</span>':'')+'</span></button>'+
         (m.missing?'<button class="mm-mem" type="button" data-mm-get="'+esc(m.spec)+'">Download</button>'
-          :local?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
+          :local&&!mb.deleting.has(mbKey(m.spec))?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
       n++;
     });
   });
@@ -4646,7 +4804,9 @@ function renderModelMenu(){
     :'<div class="mm-empty">No models yet<button type="button" class="mm-mem" data-mm-first>See what runs well here</button></div>';
   // Drawn again only when something changed: a click whose row is replaced halfway never arrives.
   if(html!==mm.html){
+    const had=list.contains(document.activeElement);
     list.innerHTML=mm.html=html;
+    if(had) $('#mmSearch').focus({preventScroll:true}); // or it fell out of the menu, and Esc did nothing
     mm.rows=[...list.querySelectorAll('.mm-item')];
     mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.parentElement.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
   }
@@ -4672,7 +4832,8 @@ function refreshModelMenu(){
   const at=mm.rows[mm.at], kept=at&&at.getAttribute('aria-selected')!=='true'?at.dataset.m:'', top=$('#mmList').scrollTop;
   renderModelMenu();
   const row=kept?mm.rows.findIndex(it=>it.dataset.m===kept):-1;
-  if(row>=0){ modelMenuMark(row,false); $('#mmList').scrollTop=top; }
+  if(row>=0) modelMenuMark(row,false);
+  $('#mmList').scrollTop=top; // also for whoever scrolled by touch or with the bar, which moves no mark
 }
 // Asks the gateway for another model and answers with what went wrong, if anything did. The
 // header shows the choice at once. One made while another is on its way is sent after it, never
@@ -4684,7 +4845,8 @@ async function chooseModel(spec){
   let sent, model, error;
   do{
     sent=mm.wish; error=null;
-    try{ model=(await api('/api/model',{model:sent})).model; setConnectionState('online'); }
+    // What somebody chooses is also what their new chats begin with.
+    try{ model=state.settings.default_model=(await api('/api/model',{model:sent})).model; setConnectionState('online'); }
     catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
   }while(mm.wish!==sent);
   if(error) try{ model=(await api('/api/settings')).model; }catch(e){}
@@ -4714,7 +4876,9 @@ async function takeModel(m){
   return {};
 }
 async function switchModel(m){
-  if(!state.bootReady) return;
+  if(!state.bootReady||mb.deleting.has(mbKey(m))) return;
+  // The gateway would refuse it. Why is said in its row, and the menu stays open for another one.
+  if((catalogRow(m)||{}).unsupported&&modelMenuOpen()&&m!==state.settings.model){ mm.why=m; refreshModelMenu(); return; }
   const then=mm.then;
   closeModelMenu(); input.focus(); mm.chosenAt=performance.now();
   const r=await takeModel(m);
@@ -4735,7 +4899,7 @@ function toggleModelMenu(open){
   if(!opening){ closeModelMenu(); return; }
   closeHeaderMenu();
   mm.from=document.activeElement===input?input:$('#modelSwitch'); // where Esc goes back to
-  $('#mmSearch').value='';
+  $('#mmSearch').value=''; mm.why='';
   menu.classList.remove('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','true');
   renderModelMenu();
@@ -4745,6 +4909,16 @@ function toggleModelMenu(open){
 // From inside a click: the same click, on its way up, would close the menu again.
 // *then* runs once a model has been chosen in it ("Try another model" under a failed reply).
 function toggleModelMenuSoon(ms=0,then=null){ setTimeout(()=>{ toggleModelMenu(true); mm.then=then; },ms); }
+// "/model qwen3": the one that is meant is chosen as if it had been clicked. With several, or none,
+// the menu opens on what was typed. (It was looked up in a list of its own, with models that can't
+// chat, and "llama" fitted every model of Ollama.)
+async function findInModelMenu(words){
+  if(words&&!mm.catalog) await loadModelCatalog();
+  const key=mbKey(words.replace(/^ollama:/,'')), found=words?modelMenuFilter(mm.catalog||fallbackCatalog(),words).flatMap(g=>g.models):[];
+  const m=found.find(m=>mbKey(m.spec.replace(/^ollama:/,''))===key)||(found.length===1?found[0]:null);
+  if(m&&!m.missing){ switchModel(m.spec); return; }
+  toggleModelMenu(true); $('#mmSearch').value=words; renderModelMenu();
+}
 function modelMenuOpen(){ return !$('#modelMenu').classList.contains('hidden'); }
 function closeModelMenu(){
   mm.then=null;
@@ -4797,9 +4971,9 @@ $('#mmList').addEventListener('click',e=>{
   if(!get&&!first&&!find) return;
   const query=$('#mmSearch').value.trim();
   closeModelMenu();
-  if(first) openModels(); else findModel(get?get.dataset.mmGet:query,!!get);
+  if(first) openModels('recommended'); else findModel(get?get.dataset.mmGet:query,!!get);
 });
-$('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
+$('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels('recommended'); };
 $('#mmTuning').onclick=()=>{ closeModelMenu(); openSettings('tuning'); };
 $('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models',{focus:'#stProviders'}); };
 
@@ -5028,8 +5202,8 @@ async function send(text,presentation={}){
   }
   if(cmd){
     const parts=text.split(/\s+/);
-    // Without a name it printed the model's tag into the chat; the menu shows it and can change it.
-    if(/^models?$/.test(cmd)&&!parts[1]){ toggleModelMenuSoon(); return; }
+    // It printed the model's tag into the chat; the menu shows it and can change it.
+    if(/^models?$/.test(cmd)){ findInModelMenu(parts.slice(1).join(' ')); return; }
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
     setBusy(true); _abortCtrl=new AbortController();
@@ -5592,6 +5766,7 @@ function stSelectPane(name,{focus=false}={}){
   // In the strip on a phone the chosen section could be out of sight.
   requestAnimationFrame(()=>$('.st-tab.active').scrollIntoView({block:'nearest',inline:'center'}));
   if(name==='tuning') tnLoadStatus();
+  if(name==='models') stCheckUnknown();
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
 }
 function stFieldError(field,message){
@@ -5727,9 +5902,13 @@ function stFill(){
 }
 function stFillModels(){
   const s=state.settings||{}, sel=$('#setModel'); if(!sel||sel===document.activeElement) return;
+  // Always among them, also when it is gone or none is chosen: a list without it would show its
+  // first model as the default.
+  const chosen=s.default_model||'', all=readyModels().map(m=>m.spec);
+  if(!all.includes(chosen)) all.unshift(chosen);
   sel.innerHTML='';
-  mmModels().map(m=>m.spec).forEach(m=>{
-    const o=document.createElement('option'); o.value=m; o.textContent=modelTitle(m); if(m===s.model) o.selected=true; sel.appendChild(o);
+  all.forEach(m=>{
+    const o=document.createElement('option'); o.value=m; o.textContent=m?modelTitle(m):'None chosen yet'; if(m===chosen) o.selected=true; sel.appendChild(o);
   });
 }
 function stPromptCount(){
@@ -5737,6 +5916,10 @@ function stPromptCount(){
   const n=ta.value.length, full=n>=ta.maxLength;  // the box cuts a longer paste without a word
   out.textContent=n?n.toLocaleString(UI_LANG)+' / 8,000'+(full?'. Anything longer is cut off here.':''):'';
 }
+// What a provider's row says beside its name: only what is known about the key. "Connected, 7 models"
+// used to stand beside any made-up key without internet, from a list of names Cagentic knew.
+const ST_CLOUD={works:'Connected',listed:'Key not tried yet',refused:'Key refused',no_credit:'No credit',unreachable:'Can’t be reached',unsuitable:'Wrong address',unchecked:'Not checked yet'};
+const _stChecking=new Set();
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
   document.querySelectorAll('.st-provider').forEach(card=>{
@@ -5746,29 +5929,52 @@ function stRenderProviders(){
     let label, on, saved=false;
     if(name==='ollama'){
       const off=ollamaOff();
-      on=p.models>0&&!off; label=off?'Not running':on?count:'No models yet';
+      on=p.models>0&&!off; label=off?(/isn.t installed/.test(mem.problem)?'Not installed':'Not running'):on?count:'No models yet';
       const host=$('#setOllamaHost');
       if(host!==document.activeElement) host.value=p.host||'';
       host.disabled=!!p.host_from_env;
       card.querySelector('[data-act="save-host"]').disabled=!!p.host_from_env;
       if(p.host_from_env) label+=' · set by OLLAMA_HOST';
     } else {
-      // A saved key that lists no models is most often a wrong key, so it does not
-      // get the green dot a working one does.
-      saved=!!p.configured; on=saved&&p.models>0;
-      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count):'Not working';
-      const key=card.querySelector('input[type="password"]'), wrong=card.querySelector('.st-problem');
-      wrong.textContent=saved&&!on?'No models came back with this key. Check that you copied all of it.':'';
-      key.toggleAttribute('aria-invalid',saved&&!on);
+      saved=!!p.configured; on=saved&&p.status==='works';
+      const good=on||p.status==='listed', checking=saved&&_stChecking.has(name);
+      label=!saved?'Not connected':checking?'Checking…':[ST_CLOUD[p.status]||ST_CLOUD.unchecked,p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
+      const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
+      const wrong=card.querySelector('.st-problem'), at=p.problem_field==='address'&&base?base:key;
+      const says=saved&&!checking?p.problem||'':'';
+      let again=card.querySelector('[data-act="check"]');
+      if(!again){
+        const row=document.createElement('div'); row.className='st-provider-note';
+        again=document.createElement('button'); again.type='button'; again.className='st-btn'; again.dataset.act='check'; again.textContent='Check again';
+        row.appendChild(again); wrong.after(row);
+      }
+      if(wrong.previousElementSibling!==at.closest('.st-inline')) at.closest('.st-inline').after(wrong,again.parentElement); // under the box it is about
+      if(wrong.textContent!==says) wrong.textContent=says;
+      // Asking again says nothing new about credit: only an answered message does.
+      again.parentElement.hidden=!says||/^(works|no_credit)$/.test(p.status);
+      [key,base].forEach(box=>{ if(box) says&&box===at&&p.problem_field?box.setAttribute('aria-invalid','true'):box.removeAttribute('aria-invalid'); });
       key.placeholder=p.from_env?'Set by an environment variable':(saved?'Enter a new key to replace it':(name==='openai'?'sk-...':'sk-ant-...'));
       key.disabled=!!p.from_env;
       card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
       const remove=card.querySelector('[data-act="remove-key"]');
       remove.hidden=!saved||!!p.from_env;
-      if(name==='openai'){ const base=$('#setOpenaiBase'); if(base!==document.activeElement) base.value=p.base_url||''; }
+      if(base&&base!==document.activeElement) base.value=p.base_url||'';
     }
-    stateEl.textContent=label; dot.classList.toggle('on',!!on);
+    stateEl.textContent=label; stateEl.title=label; dot.classList.toggle('on',!!on);
   });
+}
+// Asks a provider whether the saved key works: when its row is first looked at, and by a click.
+async function stCheckProvider(name){
+  if(_stChecking.has(name)) return;
+  _stChecking.add(name); stRenderProviders();
+  const since=mm.changes;
+  try{ adoptSettings(await api('/api/providers/check',{provider:name}),since); loadModelCatalog(); }
+  catch(e){ stStatus(e.message||'It could not be checked. Try again.',true); }
+  _stChecking.delete(name); stRenderProviders();
+}
+function stCheckUnknown(){
+  const info=(state.settings&&state.settings.providers)||{};
+  for(const name of ['openai','anthropic']) if(info[name]&&info[name].configured&&/^(unchecked|unreachable)$/.test(info[name].status)) stCheckProvider(name);
 }
 function stRenderToolGroups(){
   const host=$('#stToolGroups'); if(!host) return;
@@ -5893,11 +6099,10 @@ document.querySelectorAll('#settingsModal input[type="checkbox"][data-setting]')
 });
 $('#setName').addEventListener('change',e=>saveSetting({user_name:e.target.value}));
 $('#setModel').addEventListener('change',async e=>{
-  stStatus('Saving\u2026');
-  const r=await chooseModel(e.target.value); if(!r) return;
+  // For new chats: the open one keeps the model it has, unless nothing was said in it yet.
+  await saveSetting({default_model:e.target.value});
   // By hand, because filling the pane leaves the control in use alone.
-  e.target.value=state.settings.model;
-  if(r.error) stStatus(r.error.message||'The model could not be switched.',true); else stStatus('Saved');
+  e.target.value=state.settings.default_model;
 });
 $('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target.value).toFixed(2); });
 $('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));
@@ -5922,35 +6127,44 @@ $('#setSysPrompt').addEventListener('blur',e=>{
 $('#stProviders').addEventListener('click',async e=>{
   const btn=e.target.closest('button[data-act]'); if(!btn) return;
   const card=btn.closest('.st-provider'), provider=card.dataset.provider, act=btn.dataset.act;
-  const key=card.querySelector('input[type="password"]');
+  const key=card.querySelector('input[type="password"]'), base=provider==='openai'?$('#setOpenaiBase'):null;
+  const now=()=>(state.settings.providers||{})[provider]||{};
+  if(act==='check'){ stCheckProvider(provider); return; }
   let patch=null;
   if(act==='save-host') patch={ollama_host:$('#setOllamaHost').value.trim()};
-  else if(act==='save-base') patch={openai_base_url:$('#setOpenaiBase').value.trim()};
+  else if(act==='save-base') patch={openai_base_url:base.value.trim()};
   else if(act==='save-key'){
     if(!key.value.trim()){ key.focus(); stStatus('Paste the key first.',true); return; }
     patch={[provider+'_api_key']:key.value.trim()};
   } else if(act==='remove-key') patch={[provider+'_api_key']:''};
   if(!patch) return;
-  btn.disabled=true;
+  // A service of its own has an address and a key. Saved one after the other, the new key went to the
+  // old address first, or the old key to the new one: to another company, either way.
+  if(act==='save-base'&&key.value.trim()) patch.openai_api_key=key.value.trim();
+  if(act==='save-key'&&base&&base.value.trim()!==(now().base_url||'')) patch.openai_base_url=base.value.trim();
+  const asks=act!=='save-host'&&act!=='remove-key';
+  btn.disabled=true; if(asks){ _stChecking.add(provider); stRenderProviders(); }
   const ok=await saveSetting(patch);
-  btn.disabled=false;
+  btn.disabled=false; _stChecking.delete(provider);
   // Clear the field either way: a key is never left sitting in the page.
-  if(key&&(act==='save-key'||act==='remove-key')) key.value='';
-  const works=((state.settings.providers||{})[provider]||{}).models>0;
-  if(ok&&act==='save-key'&&!works){ stStatus(''); key.focus(); } // the line under it says what is wrong
+  if(key&&('openai_api_key' in patch||act==='save-key'||act==='remove-key')) key.value='';
+  if(ok&&base) base.value=now().base_url||'';  // as it was understood
+  stRenderProviders();
+  const works=now().models>0&&/^(works|listed)$/.test(now().status);
+  if(ok&&asks&&now().configured&&!works){ stStatus(''); (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
   else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
   // Somebody without a model came for this one's, so the next step is to choose it.
   if(ok&&act==='save-key'&&!state.settings.model&&works){
     await loadModelCatalog(); closeSettings();
     requestAnimationFrame(()=>toggleModelMenuSoon()); // after the closing window gave the focus back
-  }
+  } else if(ok) loadModelCatalog();
 });
 $('#stProviders').addEventListener('keydown',e=>{
   if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
   e.preventDefault();
   const row=e.target.closest('.st-inline'); const btn=row&&row.querySelector('button[data-act]'); if(btn) btn.click();
 });
-$('#stBrowseModels').onclick=()=>{ closeSettings(); openModels(); };
+$('#stBrowseModels').onclick=()=>{ closeSettings(); openModels('recommended'); };
 // Without a voice on the device nothing is spoken and nothing said so.
 function stHasVoice(){
   if(!voices.length) loadVoices();
@@ -6042,8 +6256,8 @@ $('#stDeleteAll').onclick=()=>{
 // ---- TUNING (Settings > Tuning) -------------------------------------------------
 // Every dial Ollama takes, plus how Cagentic manages the context. A control names its
 // dial in data-tune and posts only that one; an empty box is "automatic" (null). What the
-// model allows and how it is loaded right now come from /api/tuning, asked for when the
-// pane opens rather than on every settings read, because it talks to Ollama.
+// model allows comes from /api/tuning, asked for when the pane opens rather than on every
+// settings read, because it talks to Ollama.
 let _tuneStatus=null, _tuneAsk=0;
 const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
 const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString(UI_LANG);
@@ -6060,11 +6274,22 @@ async function tnLoadStatus(){
   if(ask!==_tuneAsk) return;  // a newer question is on its way
   _tuneStatus=got; tnFill();
 }
+// What an empty box means for this model. It was read as 0: "0K tokens", the slider at the far left,
+// and a warning that so little leaves no room for the chat, on every new installation.
+function tnAuto(){ return (_tuneStatus&&_tuneStatus.auto_context)||32768; }
 function tnCtxHint(value){
   const el=$('#tnCtxHint'), max=_tuneStatus&&_tuneStatus.limits&&_tuneStatus.limits.context;
-  let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(max?' This model supports up to '+tnK(max)+'.':''), warn=false;
-  if(max&&value>max){ text='This model only supports up to '+tnK(max)+'. Anything past that is lost.'; warn=true; }
-  else if(value<16384){ text='Cagentic\u2019s own instructions and tools can take around 10K, so this leaves little room for the chat.'; warn=true; }
+  let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(value?'':' Automatic is '+tnK(tnAuto())+'.')+(max?' This model supports up to '+tnK(max)+'.':''), warn=true;
+  // What this computer has room for comes first: too much of it is a load that takes minutes and fails.
+  const room=(_tuneStatus&&_tuneStatus.longest)||{}, asked=Math.min(value||tnAuto(),max||Infinity);
+  if(room.slow===0) text='This model needs more memory than this computer has, however short the context.';
+  else if(room.slow&&asked>room.slow) text='This computer has room for about '+tnK(room.slow)+' with this model. With more it probably won\u2019t load.';
+  // Below 8K there is no room for a chat, so that is no advice.
+  else if(room.good>=8192&&asked>room.good) text='On this computer, this model runs well with up to about '+tnK(room.good)+'. With more, its replies are slow.';
+  else if(max&&value>max) text='This model only supports up to '+tnK(max)+'. Anything past that is lost.';
+  else if(max&&max<16384&&!(value&&value<max)) text='This model supports no more than '+tnK(max)+'. Cagentic\u2019s own instructions and tools take much of that, so long chats don\u2019t fit.';
+  else if((value||tnAuto())<16384) text='Cagentic\u2019s own instructions and tools can take around 10K, so this leaves little room for the chat.';
+  else warn=false;
   el.textContent=text; el.classList.toggle('pending',warn);
 }
 function tnFill(){
@@ -6087,27 +6312,42 @@ function tnFill(){
     stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
   });
   $('#tnCompactVal').textContent=t.compact_at+'%';
-  const stops=tnStops(), range=$('#tnCtxRange'); range.max=stops.length-1;
-  if(range!==active){ let at=stops.findIndex(n=>n>=t.num_ctx); range.value=at<0?stops.length-1:at; }
-  range.setAttribute('aria-valuetext',tnK(t.num_ctx)+' tokens');
+  const stops=tnStops(), range=$('#tnCtxRange'), tokens=t.num_ctx||tnAuto(); range.max=stops.length-1;
+  if(range!==active){ let at=stops.findIndex(n=>n>=tokens); range.value=at<0?stops.length-1:at; }
+  range.setAttribute('aria-valuetext',(t.num_ctx?'':'Automatic, ')+tnK(tokens)+' tokens');
+  $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
   tnCtxHint(t.num_ctx);
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
-  $('#tnModel').textContent=st&&st.model?modelTitle(state.settings.model||st.model):'Local model';
-  const now=$('#tnLoaded'); now.classList.remove('pending');
-  if(!st) now.textContent='Ollama\u2019s status isn\u2019t available right now.';
-  else if(!state.settings.model) now.textContent='No model is chosen yet.';
-  else if(!st.local) now.textContent=(isBig(state.settings.model)?'Magnitude runs this one and manages its memory itself.':'This is a cloud model.')+' Only temperature, steps and how the chat is shortened affect it.';
-  else if(!st.loaded) now.textContent='Not loaded right now. Your next message loads it with these settings.';
-  else {
-    // Apple silicon shares one memory, so "on the processor" means nothing there.
-    const l=st.loaded, cpu=st.unified?0:Math.round(l.cpu_percent||0), ctx=l.context?' with '+tnK(l.context)+' context':'';
-    now.classList.toggle('pending',cpu>0);
-    now.textContent='Loaded'+ctx+', using '+fmtSize(l.size)+(cpu>0
-      ?'. '+cpu+'% of it is on the processor, which is slower. A shorter context leaves more room on the graphics card.'
-      :st.unified?' of memory.':', all of it on the graphics card.');
-  }
+  tnPaintStatus();
 }
-async function tnSave(name,value){ return saveSetting({tuning:{[name]:value}}); }
+// How the model in use is loaded, from the rows the header and the lists go by. /api/tuning was asked
+// once, when the page opened: a model that was loaded, freed or chosen after that was still described
+// as before, and nothing said that a new context length makes the next message load it again.
+function tnPaintStatus(){
+  const spec=state.settings.model, st=modelState(spec), row=st.row||{}, now=$('#tnLoaded');
+  const cpu=mem.unified?0:row.cpu_percent||0, slow=st.kind==='loaded'&&cpu>0;
+  const loaded=()=>!row.size?'Loaded.':'Loaded'+(row.context?' with '+tnK(row.context)+' context':'')+', using '+fmtSize(row.size)+
+    // Apple silicon shares one memory, so "on the processor" means nothing there.
+    (slow?'. '+memWhy(cpu)+(cpu<100?' A shorter context leaves more room on the card.':''):mem.unified?' of memory.':', all of it on the graphics card.')+
+    (row.reload?' Your next message loads it again, with the settings you have now.':'');
+  const text=st.kind==='none'?'No model is chosen yet.'
+    :isBig(spec)?'Magnitude runs this one and manages its memory itself, so the context length and most of Memory and speed don\u2019t apply to it.'
+    :st.kind==='cloud'?'This is a cloud model. Only temperature, steps and how the chat is shortened affect it.'
+    :appGone()?'Cagentic isn\u2019t responding, so how it is loaded isn\u2019t known.'
+    :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
+    :st.kind==='loaded'?loaded()
+    :st.kind==='idle'?'Not loaded right now. Your next message loads it with these settings.'
+    :memDetail(row)||describeModel(spec).tip;
+  $('#tnModel').textContent=spec?modelTitle(spec):'Local model';
+  if(now.textContent!==text) now.textContent=text;
+  now.classList.toggle('pending',slow);
+}
+function tnOpen(){ return !$('#settingsModal').classList.contains('hidden')&&!$('#stPane-tuning').hidden; }
+async function tnSave(name,value){
+  const saved=await saveSetting({tuning:{[name]:value}});
+  if(saved) memPoll();  // whether the model has to load again for it
+  return saved;
+}
 document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
   const name=el.dataset.tune;
   el.addEventListener('change',()=>{
@@ -6132,7 +6372,7 @@ $('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent
 $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
 $('#tnReset').onclick=()=>showConfirm('Every setting on this page, temperature included, goes back to how Cagentic came.',
-  ()=>{ saveSetting({tuning_reset:true}); },{title:'Reset this page?',ok:'Reset'});
+  ()=>{ saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };
@@ -6332,7 +6572,7 @@ function paletteActions(){
     // Once the palette has closed: closing hands focus back, and the menu's search box wants it.
     {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' ⇧ M',run:()=>toggleModelMenuSoon(60)},
     {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
-    {icon:'i-download',label:'Get models',run:()=>openModels()},
+    {icon:'i-download',label:'Get models',run:()=>openModels('recommended')},
     {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
     {icon:'i-sidebar',label:'Show or hide the sidebar',hint:MOD_KEY+' B',run:()=>toggleSessions()},
     {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
@@ -6343,7 +6583,7 @@ function paletteActions(){
     {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
     {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
   ];
-  mmModels().map(m=>m.spec).forEach(m=>{
+  mmModels().filter(m=>canAnswer(m)||m.spec===state.settings.model).map(m=>m.spec).forEach(m=>{
     const chosen=m===state.settings.model;
     acts.push({icon:'i-cube',label:(chosen?'':'Use ')+modelTitle(m),hint:chosen?'Selected':'',group:'Models',run:()=>{ if(!chosen) switchModel(m); }});
   });
@@ -6510,7 +6750,8 @@ const mb={
   // How each search tab was left (see mbKeep), the search its results answer, and what is folded out.
   kept:{}, shownFor:'', more:new Set(), lead:false,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
-  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(),
+  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(),
+  said:[], pressed:new Map(), stoppedAt:0, // the gateway's list of downloads, and what was pressed since (see mbPress)
 };
 function mbCount(n){
   n=+n||0;
@@ -6545,6 +6786,7 @@ function mbCaps(caps){
 }
 function mbLine(parts){ return parts.filter(Boolean).map(esc).join(' \u00b7 '); }
 
+// "Get models" begins with what runs here; the sidebar's Models goes back to where one was.
 function openModels(tab,go){
   closeHeaderMenu(); closeModelMenu();
   if(!mbIsOpen()) mb.query.installed=''; // a filter from last time looked like missing models
@@ -6560,7 +6802,8 @@ function findModel(text,exact){
   const big=/^magnitude:hf:([^/]+\/[^/]+)\/(.+)$/.exec(text);
   const name=big?'https://huggingface.co/'+big[1]+'/blob/main/'+big[2]:text.replace(/^ollama:/,'');
   const tab=/^(?:https:\/\/)?(?:hf\.co|huggingface\.co)\//.test(name)?'hf':'library';
-  mb.query[tab]=name; openModels(tab,exact?'paste':'');
+  mb.query[tab]=name;
+  if(mbIsOpen()) mbSelectTab(tab,{go:exact?'paste':''}); else openModels(tab,exact?'paste':'');
 }
 function closeModels(){ closeDialog('#modelsModal'); }
 // Each search tab comes back as it was left: what was found, what was open, how far down. A look at
@@ -6568,7 +6811,7 @@ function closeModels(){ closeDialog('#modelsModal'); }
 function mbKeep(){
   if(mb.tab!=='hf'&&mb.tab!=='library') return;
   mb.kept[mb.tab]=mb.loading||mb.error||!mb.results.length?null:{results:mb.results,selected:mb.selected,group:mb.group,
-    query:mb.shownFor,sort:mb.sort,list:$('#mbList').scrollTop,detail:$('#mbDetail').scrollTop};
+    query:mb.shownFor,sort:mb.sort,later:mb.later,list:$('#mbList').scrollTop,detail:$('#mbDetail').scrollTop};
 }
 function mbSelectTab(tab,{focus=true,go=''}={}){
   // A search still in its pause belongs to the tab being left, which keeps the words in mb.query.
@@ -6597,7 +6840,7 @@ function mbSelectTab(tab,{focus=true,go=''}={}){
 }
 function mbBringBack(kept){
   ++mb.seq; mb.results=kept.results; mb.shownFor=kept.query;
-  if(mb.tab==='hf') mbRenderHfList(); else mbShowLibrary();
+  if(mb.tab==='hf'){ mbRenderHfList(); mbLabelLater(kept.later); } else mbShowLibrary();
   $('#mbDetail').innerHTML=mb.tab==='hf'?mbHfIntro():mbLibraryIntro();
   if(kept.selected&&mb.tab==='hf') mbOpenRepo(mbGroupRepos(kept.group).find(r=>r.id===kept.selected),kept.group);
   else if(kept.selected) mbOpenFamily(kept.results.find(m=>m.name===kept.selected));
@@ -6615,8 +6858,13 @@ function mbDraw(box,html){
   box.innerHTML=html;
   if(!row) return;
   const again=[...box.querySelectorAll('[data-row]')].find(r=>r.dataset.row===row.dataset.row);
-  const buttons=again?[...again.querySelectorAll('button')]:[];
-  (buttons[at]||buttons[0]||(box.id==='mbList'?$('#mbSearch'):null))?.focus({preventScroll:true});
+  // A memory button is hidden until memPaint has given it its word, and what is hidden takes no focus.
+  if(had.dataset.mem!==undefined) memPaint();
+  const buttons=again?[...again.querySelectorAll('button')]:[], next=[buttons[at],...buttons].find(b=>b&&!b.classList.contains('hidden'));
+  // A bar takes the place of the Download that was pressed. The row keeps the focus then, and Tab
+  // goes on from there; without the row it is the search box, or the message box on the first screen.
+  if(!next&&again&&again.tabIndex<0) again.tabIndex=-1; // a row that is a button can have it already
+  (next||again||$(box.id==='firstModel'?'#input':mb.tab==='recommended'?'#mbTabRec':'#mbSearch')).focus({preventScroll:true});
 }
 function mbEmpty(title,body,action){
   return '<div class="mb-empty"><strong>'+esc(title)+'</strong><p>'+esc(body)+'</p>'+(action||'')+'</div>';
@@ -6634,6 +6882,11 @@ function mbFail(box,title,why,again){
 function mbFit(fit,note){
   const is=FIT[fit];
   return is?'<span class="mb-fit mb-fit-'+fit+'" title="'+esc(note||is[1])+'"><i aria-hidden="true"></i>'+is[0]+'</span>':'';
+}
+// What speaks against a search result before it is opened.
+function mbAgainst(m){
+  const no=m.cannot_chat?['Not for chat',m.cannot_chat]:m.unsupported&&m.fit!=='no'?['Can’t run yet',m.unsupported]:null;
+  return no?'<span class="mb-fit mb-fit-no" title="'+esc(no[1])+'"><i aria-hidden="true"></i>'+no[0]+'</span>':mbFit(m.fit,m.fit_note);
 }
 async function mbFetchRecommended(){
   try{ mb.rec=await api('/api/models/recommended'); mb.recError=false; }
@@ -6656,37 +6909,52 @@ async function mbLoadRecommended(){
 function mbRenderRecommended(){
   const box=$('#mbDetail'), r=mb.rec; if(!r||mb.tab!=='recommended') return;
   const hw=r.hardware||{}, picks=r.picks||[], facts=hw.facts||[];
-  const lead=!hw.known?'This computer’s memory couldn’t be read, so these are models that run almost anywhere.'
-    :hw.comfortable>=1e9?'Models up to about '+Math.round(hw.comfortable/1e9)+' GB run well here'+(hw.dedicated?'':', on the processor')+'. Bigger ones may still load, slowly.'
-    :'This computer is short on memory for models. The smallest ones are your best bet.';
-  const role={best:'Best for this computer',alt:'From another maker',fast:'Faster',code:'For writing code',vision:'For images',big:'Bigger and more capable'}, had=new Set();
-  const cards=picks.map((p,i)=>{
+  // The server’s own sentence, by the rule the labels go by. Put together here from one number, it
+  // said "up to about 9 GB run well here" right above a mixture of experts of 36 GB that does.
+  const lead=(hw.summary||'').replace(/'/g,'’')+'.'+(hw.known?'':' These run on almost any computer.');
+  const role={best:hw.known?'Best for this computer':'A safe start',alt:'From another maker',fast:'Faster',code:'For writing code',vision:'For images',big:'Bigger and more capable'}, had=new Set();
+  // The best one may be here already. It is no suggestion then, and without a word about it the
+  // second best headed the page.
+  const best=mbInstalledSet().has(mbKey(r.best_installed))?r.best_installed:'', mine=best&&mbInstalledRow(best);
+  const cards=(best?'<div class="mb-pick lead" data-row="'+esc(best)+'"><div class="mb-pick-head"><span class="mb-eyebrow">'+role.best+'</span></div>'+
+      '<h4 title="'+esc(best)+'">'+esc(modelTitle(best))+'</h4><p>You already have the model that suits this computer best.</p>'+
+      '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):''])+'</span>'+mbUseButton(best,'Use',true)+'</div></div>':'')+picks.map((p,i)=>{
     // Two cards under one heading left it open what tells them apart.
     const says=!had.has(p.role)?role[p.role]||'':p.role==='big'?'Another big one':'Another choice'; had.add(p.role);
-    return '<div class="mb-pick'+(i?'':' lead')+'" data-row="'+esc(p.model)+'">'+
+    // For the others the heading has said it: "For writing code. Trained for writing and fixing code."
+    const why=p.role==='best'||p.role==='big'||!p.desc?p.why:'';
+    return '<div class="mb-pick'+(i||best?'':' lead')+'" data-row="'+esc(p.model)+'">'+
       '<div class="mb-pick-head"><span class="mb-eyebrow">'+esc(says)+'</span>'+mbFit(p.fit,p.fit_note)+'</div>'+
       '<h4 title="'+esc(p.model)+'">'+esc(modelTitle(p.model))+'</h4>'+
-      '<p>'+esc([p.why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
+      '<p>'+esc([why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
       '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([p.size?'About '+fmtSize(p.size):'',...mbCaps((p.caps||[]).filter(c=>c==='vision'))])+'</span>'+
-      mbActionButton(p.model,{primary:!i,fit:p.fit})+'</div></div>';
+      mbActionButton(p.model,{primary:!i&&!best,fit:p.fit})+'</div></div>';
   }).join('');
-  mbDraw(box,'<div class="mb-rec-page"><div class="mb-hw"><h3>Recommended for this computer</h3><p>'+esc(lead)+'</p>'+
+  mbDraw(box,'<div class="mb-rec-page"><div class="mb-hw"><h3>'+(hw.known?'Recommended for this computer':'Models to start with')+'</h3><p>'+esc(lead)+'</p>'+
     (facts.length?'<p class="mb-line">'+mbLine(facts)+'</p>':'')+'</div>'+
-    (cards?'<div class="mb-picks">'+cards+'</div>':mbEmpty('No suggestions right now','Look in the Ollama library or on Hugging Face instead.'))+
+    (cards?'<div class="mb-picks">'+cards+'</div>':hw.known
+      ?mbEmpty('No model runs well here','ChatGPT and Claude run on their makers’ computers. You need a key of your own for them.','<button class="btn-primary" type="button" data-cloud>Use ChatGPT or Claude</button>')
+      :mbEmpty('No suggestions right now','Look in the Ollama library or on Hugging Face instead.'))+
     '<p class="mb-footnote">Looking for something else? <button type="button" class="mb-linkbtn" data-goto="library">Browse the Ollama library</button> or <button type="button" class="mb-linkbtn" data-goto="hf">search Hugging Face</button>.'+
     (picks.some(p=>isBig(p.model))?' The bigger models run with <a class="mb-linkbtn" href="https://magnitude.dev" target="_blank" rel="noopener noreferrer">Magnitude</a>, which is free and open source.':'')+'</p></div>');
   mbBindActions(box);
   box.querySelectorAll('[data-goto]').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.goto));
+  const cloud=box.querySelector('[data-cloud]');
+  if(cloud) cloud.onclick=()=>{ closeModels(); openSettings('models',{focus:'#setOpenaiKey'}); };
 }
 
 // -- Hugging Face --
 async function mbSearchHf(){
   // The words are noted now: by the time the answer comes, more may have been typed, and what was
   // found for "" was then kept as what "qwen" had found.
-  const seq=++mb.seq, words=mb.query.hf, at=mbRead(words); mb.loading=true; mb.error='';
+  const seq=++mb.seq, words=mb.query.hf, at=mbRead(words), sort=mb.sort; mb.loading=true; mb.error=''; mb.later=null;
   $('#mbList').innerHTML=mbSkeleton(7);
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
-  const ask=async q=>(await api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(mb.sort))).results||[];
+  let later=null;
+  const ask=async q=>{
+    const again=()=>api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(sort)), r=await again();
+    later=r.asking?again:null; return r.results||[];
+  };
   let exact=null, instead=false;
   try{
     let found=await ask(at.hub||at.words||(at.name||'').replace(/:/g,' '));
@@ -6707,9 +6975,25 @@ async function mbSearchHf(){
     if(seq!==mb.seq) return;
     mb.results=[]; mb.error=mbWhy(e);
   }
-  mb.loading=false; mbRenderHfList();
+  mb.loading=false; mbRenderHfList(); mbLabelLater(later);
   if(instead) $('#mbList').insertAdjacentHTML('afterbegin','<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg><span>No GGUF files in '+esc(at.hub)+'. These come closest by name.</span></div>');
   if(mb.goTo&&!mb.error){ mb.goTo=''; if(exact) mbOpenRepo(exact.repo,exact.group,at.file); }
+}
+// Whether this Ollama can run a new kind of model is asked while the list is already there. The rows
+// get their label when that is known, and nothing else in the list moves.
+function mbLabelLater(ask,wait=700){
+  const seq=mb.seq; mb.later=ask;
+  if(ask) setTimeout(async()=>{
+    if(seq!==mb.seq||!mbIsOpen()) return;
+    const r=await ask().catch(()=>null); if(!r||seq!==mb.seq) return;
+    const now=new Map((r.results||[]).flatMap(mbGroupRepos).map(m=>[m.id,m])); let news=false;
+    for(const m of mb.results.flatMap(mbGroupRepos)){
+      const is=now.get(m.id); if(!is||is.unsupported===m.unsupported&&is.fit===m.fit) continue;
+      Object.assign(m,{unsupported:is.unsupported,fit:is.fit,fit_note:is.fit_note}); news=true;
+    }
+    if(news) mbRenderHfList();
+    mbLabelLater(r.asking&&wait<15000?ask:null,wait*2);
+  },wait);
 }
 function mbShowFiles(repo){
   const info=mb.files[repo], box=$('#mbQuants'); if(!info||!box) return;
@@ -6775,7 +7059,7 @@ function mbRenderHfList(){
   if(!mb.results.length){ list.innerHTML=mbEmpty('Nothing found','Try a shorter name, such as qwen, gemma or llama.'); return; }
   mbDraw(list,mb.results.map((m,i)=>mbRow({i,raw:m.id,title:mbRepoTitle(m),on:mbGroupHas(m,mb.selected),have:mbHaveRepo(m),
     line:[m.author,...mbCaps([m.vision?'vision':'',m.gated?'gated':''].filter(Boolean)),m.updated?'updated '+mbAgo(m.updated):''],
-    side:mbFit(m.fit,m.fit_note)+'<span title="'+mbCount(m.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'})).join(''));
+    side:mbAgainst(m)+'<span title="'+mbCount(m.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'})).join(''));
   list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenRepo(mb.results[+b.dataset.i],null,'',!e.detail));
 }
 function mbGroupHas(group,id){ return !!id&&!!group&&(group.id===id||(group.variants||[]).some(v=>v.id===id)); }
@@ -6787,7 +7071,7 @@ function mbVariantsHtml(group,currentId){
   if(!all.length) return '';
   return '<h4 class="mb-section">The same model from others</h4><div class="mb-variants">'+all.map((v,i)=>
     '<button class="mb-variant'+(i<few?'':' hidden')+'" type="button" data-variant="'+esc(v.id)+'" title="'+esc(v.id)+'"><span class="mb-variant-main"><span class="mb-variant-author">'+esc(v.author)+'</span><span class="mb-variant-name">'+esc(v.name.replace(/[-_.]gguf$/i,''))+'</span></span>'+
-    '<span class="mb-row-side"><span title="'+mbCount(v.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+
+    '<span class="mb-row-side">'+mbAgainst(v)+'<span title="'+mbCount(v.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+
     (all.length>few?'<button class="mb-variant mb-all" type="button" data-all>Show all '+all.length+'</button>':'')+'</div>';
 }
 // The top of an opened model, the same for both sources.
@@ -6819,7 +7103,7 @@ async function mbOpenRepo(m,group,want,byKey){
 // The files known from last time are shown at once and asked for again. Which engine a file goes to
 // and whether this Ollama can run it change with Ollama's version, with what is installed and with
 // what Magnitude has refused; the gateway keeps Hugging Face's part, so asking costs little.
-async function mbLoadFiles(repo){
+async function mbLoadFiles(repo,wait=1500){
   const had=mb.files[repo], seq=++mb.fileSeq; let r=null;
   if(had) mbShowFiles(repo);
   try{ r=await api('/api/models/hf/files?repo='+encodeURIComponent(repo)); }
@@ -6830,6 +7114,8 @@ async function mbLoadFiles(repo){
   if(mb.selected===repo&&seq!==mb.fileSeq) return; // asked again meanwhile, and that answer is newer
   r.raw=JSON.stringify(r); mb.files[repo]=r;
   if(mb.selected===repo&&(!had||had.raw!==r.raw)) mbShowFiles(repo);
+  // Ollama was busy, and hasn't said yet whether it can run this kind of model.
+  if(r.asking&&wait<30000) setTimeout(()=>{ if(seq===mb.fileSeq&&mbIsOpen()&&mb.tab==='hf'&&mb.selected===repo) mbLoadFiles(repo,wait*2); },wait);
 }
 function mbIsWanted(q){
   const names=[q.label,(q.model||'').split(':').pop(),...(q.files||[]).flatMap(f=>[f,f.split('/').pop()])];
@@ -6847,16 +7133,17 @@ function mbBack(){
 function mbCantRun(why){ return '<span class="mb-state-pill" title="'+esc(why)+'">Can’t run</span>'; }
 function mbActionButton(model,opts={}){
   const pull=mbPull(model), name=modelTitle(model);
-  if(pull&&(pull.state==='running'||mb.settling.has(mbKey(model)))){
+  if(pull&&!pull.usable&&(pull.state==='running'||mb.settling.has(mbKey(model)))){
     const pct=mbPercent(pull);
-    return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+(pull.total?pct+'%':'Starting')+'</b></span>';
+    return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+mbShort(pull)+'</b></span>';
   }
-  if(mbInstalledSet().has(mbKey(model))) return mbUseButton(model);
+  if(mbInstalledSet().has(mbKey(model))||pull&&pull.usable) return mbUseButton(model);
   return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
 // For a model that is on this computer: Use, or why there is nothing to press.
 function mbUseButton(model,text='Use',primary=false){
   const row=mbInstalledRow(model);
+  if(mb.deleting.has(mbKey(model))) return '<span class="mb-state-pill">Deleting…</span>';
   if(mbKey(state.settings.model)===mbKey(model)) return '<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>';
   if(row&&row.unsupported) return mbCantRun(row.unsupported);
   if(row&&row.can_chat===false) return '<span class="mb-state-pill" title="It is made for searching texts and can’t chat.">Not for chat</span>';
@@ -6902,6 +7189,7 @@ async function mbSearchLibrary(){
   const family=mb.results.find(m=>m.name.toLowerCase()===q.toLowerCase());
   if(family) mbOpenFamily(family,false,(at.name||'').split(':')[1]);
   else if(mb.goTo==='enter') $('#mbList .mb-direct button')?.focus();
+  else if(mbNoSuch(at.name)){ mb.query.hf=at.name.split('/').pop().replace(/:/g,' '); mbSelectTab('hf'); return; }
   mb.goTo='';
 }
 function mbShowLibrary(){
@@ -6940,6 +7228,8 @@ function mbRead(text){
   name=name.replace(/^library\//i,'');
   return name?{name}:{words:run<0?words.join(' '):''};
 }
+// Ollama has said that there is no such model, so its name isn't offered for download again.
+function mbNoSuch(name){ const p=mbPull(name); return !!p&&p.state==='error'&&/file does not exist/.test(p.detail||''); }
 // A name Ollama can download, or "" when the text names no model.
 function mbCleanName(text){
   const at=mbRead(text), tag=(at.file||'').split('/').pop();
@@ -6948,7 +7238,7 @@ function mbCleanName(text){
 function mbRenderLibraryList(){
   const list=$('#mbList'), typed=(mb.query.library||'').trim(), name=mbCleanName(typed), here=[...mbInstalledSet()];
   // A tag or an owner in it means one exact model. A single word is a search, unless it finds nothing.
-  const exact=/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(name)&&(/[:/]/.test(name)||!mb.results.length);
+  const exact=/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(name)&&(/[:/]/.test(name)||!mb.results.length)&&!mbNoSuch(name);
   const direct=exact?'<div class="mb-direct" data-row="'+esc(name)+'"><span class="mb-direct-text"><span>Download by its exact name</span><code>'+esc(name)+'</code></span>'+mbActionButton(name,{primary:true})+'</div>':'';
   const rows=mb.results.map((m,i)=>{
     const sizes=m.sizes.map(s=>s.toUpperCase()), fits=Object.values(m.fits||{});
@@ -7002,12 +7292,15 @@ function mbTakeInstalled(r){
   const had=mb.installed.filter(m=>!isBig(m.name)).map(m=>m.name);
   mb.asleep=r.available?[]:mb.known?had.concat(mb.asleep):(state.settings.models||[]).filter(n=>!isBig(n));
   mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
+  mb.after={active:r.active||'',next:r.after_delete||''};
   mb.known=true; mb.listError='';
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
   // Asked again and again while the dialog is open, so only a change may redraw it.
   if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])===before) return;
-  mb.pulls=mb.pulls.filter(mbPullStands);
+  mb.pulls=mbPressed(mb.said).filter(mbPullStands);
   mbRenderDownloads(); mbRerender(); mbRecheckFiles();
+  // The one that suits this computer best was deleted: it is a suggestion again.
+  if(mb.rec&&mb.rec.best_installed&&!mbInstalledSet().has(mbKey(mb.rec.best_installed))) mbFetchRecommended().then(mbRenderRecommended,()=>{});
   loadModelCatalog(); // or the header goes on saying "Not installed" of a model that just arrived
 }
 function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }
@@ -7030,7 +7323,7 @@ function mbShowInstalled(){
   if(mb.known){ mbRenderInstalled(); return; }
   $('#mbDetail').innerHTML='';
   if(mb.listError) mbFail($('#mbList'),'Your models couldn’t be listed',mb.listError,()=>{ mb.listError=''; mbShowInstalled(); mbRefreshInstalled(); });
-  else $('#mbList').innerHTML=mbSkeleton(4);
+  else $('#mbList').innerHTML=ollamaSilent()?mbEmpty('Ollama isn’t answering','It lists the models on this computer, and they appear here as soon as it does. If it stays like this, quit Ollama and start it again.'):mbSkeleton(4);
 }
 function mbRenderInstalled(){
   const list=$('#mbList'), q=mb.query.installed.trim(), none=!mb.installed.length, typing=document.activeElement===$('#mbSearch');
@@ -7039,7 +7332,8 @@ function mbRenderInstalled(){
   $('#modelsModal .mb-card').classList.toggle('mb-none',none);
   if(none&&typing) requestAnimationFrame(()=>{ const next=list.querySelector('.btn-primary'); if(next) next.focus(); });
   if(!mb.ollamaUp&&none){
-    list.innerHTML=mbEmpty('Ollama isn’t running','It runs the models on this computer, so they are listed again as soon as it does.','<button class="btn-primary" type="button" data-ollama-start>Start Ollama</button>'); return;
+    const away=ollamaAway();
+    list.innerHTML=mbEmpty(away.title,mem.problem?away.text:'It runs the models on this computer, so they are listed again as soon as it does.',away.button('btn-primary')); return;
   }
   const rows=mb.installed.filter(m=>mbMatches(m,q));
   if(!rows.length){
@@ -7054,18 +7348,18 @@ function mbRenderInstalled(){
   const here=mb.installed.filter(m=>!m.remote), total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
   mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer</span>'+
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
-    (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>Ollama isn’t running, so the models it runs aren’t listed.</span><button class="mb-btn" type="button" data-ollama-start>Start Ollama</button></div>')+
+    (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+ollamaAway().title.replace(' yet','')+', so the models it runs aren’t listed.</span>'+ollamaAway().button('mb-btn')+'</div>')+
     rows.map(m=>{
-      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner;
+      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner, going=mb.deleting.has(mbKey(m.name));
       return '<div class="mb-row mb-installed'+(active?' active':'')+'" data-row="'+esc(m.name)+'">'+
         '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
-           '<span class="mb-row-sub mm-facts">'+mbLine([owner,m.source==='found'?'from another app':'',m.modified?'added '+mbAgo(m.modified):''])+'</span>')+'</span>'+
-        (m.remote||m.unsupported?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
+           '<span class="mb-row-sub mm-facts">'+mbLine([owner,m.remote||m.can_chat===false?'':fitWords(m.fit),m.source==='found'?'from another app':'',m.modified?'added '+mbAgo(m.modified):''])+'</span>')+'</span>'+
+        (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
-        '<span class="mb-row-actions">'+mbUseButton(m.name)+
-        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button></span></div>';
+        '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':
+        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button></span></div>');
     }).join(''));
   mbBindActions(list); memPaint();
   list.querySelectorAll('[data-dots]').forEach(b=>b.onclick=e=>{ e.stopPropagation(); showModelCtx(e,b.dataset.dots); });
@@ -7104,15 +7398,11 @@ function mbRerender(){
 
 // -- actions --
 async function mbStartPull(model,label,anyway,setup){
-  try{
-    const r=await api('/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
-    if(r.needs_setup){
-      showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
-        ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
-      return;
-    }
-    mbTakePulls(r.pulls);
-  }catch(e){ mbToast(e.message||'The download could not start.',true); }
+  const had=mbPull(model), kept=had&&had.waiting?{completed:had.completed,total:had.total,status:'Trying again…'}:{};
+  const row={model,label:label||'',state:'running',status:'Starting download…',completed:0,total:0,error:'',warning:'',...kept};
+  const r=await mbPress(model,{row},'/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
+  if(r&&r.needs_setup) showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
+    ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
 }
 // After choosing a model comes a message, so the dialog makes way for the composer, as the model menu
 // does. Left open, it got the first words of that message in its search box.
@@ -7123,12 +7413,14 @@ async function mbUse(model,button){
   if(mbIsOpen()) closeModels();
   input.focus();
 }
-// Deleting the selected model is allowed: the gateway moves to another one on this computer, and
-// says which, or selects none when that was the last.
+// Deleting the selected model is allowed: the gateway goes on with another one on this computer, or
+// with none when that was the last. Which one is the gateway's to say, and is then kept to.
+function mbAfterDelete(spec){ return mb.after&&mbKey(mb.after.active)===mbKey(spec)?mb.after.next:null; }
 function mbDeleteNote(spec){
   if(mbKey(state.settings.model)!==mbKey(spec)) return '';
-  const others=mb.installed.some(m=>mbKey(m.name)!==mbKey(spec)&&m.can_chat!==false&&!m.unsupported);
-  return others?' It’s the selected model, so Cagentic switches to another one on this computer.':' It’s the selected model and the only one here, so you’ll need another to keep chatting.';
+  const next=mbAfterDelete(spec);
+  if(next===null) return ' It’s the selected model, so Cagentic goes on with another one on this computer.';
+  return next?' It’s the selected model, so Cagentic goes on with '+modelTitle(next)+'.':' It’s the selected model and the only one here that can chat, so you’ll need another to keep chatting.';
 }
 async function mbSwitched(done,model){
   adoptModel(model); refreshContextMeter();
@@ -7138,15 +7430,21 @@ async function mbSwitched(done,model){
 }
 function mbDelete(model){
   model=mbOwnName(model);
-  const label=modelTitle(model), row=mbInstalledRow(model);
+  const label=modelTitle(model), row=mbInstalledRow(model), then=mbAfterDelete(model)||'';
   showConfirm((row&&row.size?'This frees '+fmtSize(row.size)+'.':'It is removed from this computer.')+' You can download it again later.'+mbDeleteNote(model),async()=>{
-    const since=mm.changes;
+    const since=mm.changes, key=mbKey(model), redraw=()=>{ mbRerender(); mbRenderDownloads(); refreshModelMenu(); };
+    const forNew=mbKey(state.settings.default_model)===key;
+    // A model has to leave the memory first, and its files are large: seconds in which the row stood
+    // there with Load, Use and Delete, as if nothing had been pressed.
+    mb.deleting.add(key); redraw();
     try{
-      if(isBig(model)) mbToast('Deleting '+label+'…');
-      const r=await api('/api/models/delete',{model});
+      const r=await api('/api/models/delete',{model,then});
+      mb.deleting.delete(key);
       if(r.settings) adoptSettings(r.settings,since);
-      mbTakeInstalled(r); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.');
-    }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
+      mbTakeInstalled(r); redraw();
+      const first=forNew&&r.settings&&r.settings.default_model;
+      if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.'+(first?' New chats begin with '+modelTitle(first)+' now.':''));
+    }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'The model could not be deleted.',true); }
   },{title:'Delete '+label+'?',ok:'Delete'});
 }
 async function mbRefreshSettings(){
@@ -7158,8 +7456,9 @@ function mbToast(text,isErr){
   let t=$('#mbToast');
   // In the panel, not the window: at the window's bottom edge it lay over the downloads.
   if(!t){ t=document.createElement('div'); t.id='mbToast'; t.className='mb-toast'; t.setAttribute('role','status'); t.setAttribute('aria-live','polite'); $('#mbPanel').appendChild(t); }
-  t.textContent=text; t.classList.toggle('err',!!isErr); t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),3200);
+  t.textContent=text; const time=toastTime(t,3200);
+  t.classList.toggle('err',!!isErr); t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),time);
 }
 
 // The field's own clear button, in place of the browser's (which was the one
@@ -7175,37 +7474,65 @@ async function mbPoll(){
   try{ pulls=(await api('/api/models/pulls')).pulls; }catch(e){} // nothing new, so ask again later
   if(seq===mb.pullSeq) mbTakePulls(pulls);
 }
-function mbTakePulls(pulls){
+// Download, Cancel and the cross show at once. With the app busy nothing changed for seconds, and
+// people pressed again. Until the gateway has answered, the press goes over whatever its list says.
+async function mbPress(model,press,path,body){
+  const key=mbKey(model); mb.pressed.set(key,press); mbTakePulls(null);
+  let r=null, error=null;
+  try{ r=await api(path,body); }catch(e){ error=e; }
+  if(mb.pressed.get(key)===press) mb.pressed.delete(key);
+  mbTakePulls(r&&r.pulls,r&&press.row?key:'');
+  if(error){ mbToast(mbWhy(error),true); mbPoll(); }
+  return r;
+}
+function mbPressed(pulls){
+  const press=p=>mb.pressed.get(mbKey(p.model))||{};
+  const asked=[...mb.pressed.values()].map(p=>p.row).filter(row=>row&&!pulls.some(p=>mbKey(p.model)===mbKey(row.model)&&p.state==='running'&&!p.waiting));
+  return [...asked,...pulls.filter(p=>!press(p).gone&&!asked.some(row=>mbKey(row.model)===mbKey(p.model))).map(p=>press(p).stop?{...p,stopping:true}:p)];
+}
+function mbTakePulls(pulls,asked=''){
   clearTimeout(mb.pollTimer); ++mb.pullSeq;
-  const before=mb.pulls; mb.pulls=pulls||mb.pulls;
+  const before=mb.said; mb.said=pulls||before; mb.pulls=mbPressed(mb.said);
   const running=mb.pulls.some(p=>p.state==='running');
   try{
-    for(const p of mb.pulls){
-      const was=before.find(b=>mbKey(b.model)===mbKey(p.model));
-      if(was&&was.state==='running'&&p.state!=='running') mbEnded(p);
+    for(const p of mb.said){
+      const key=mbKey(p.model), was=before.find(b=>mbKey(b.model)===key);
+      if(p.state!=='running'&&(key===asked||was&&was.state==='running')) mbEnded(p);
+      else if(p.state!=='running'&&was&&was.state==='cancelled'&&was.status!==p.status) mbAfterCancel(p);
+      else if(p.usable&&p.state==='running'&&!(was&&was.usable)){ mbRefreshInstalled(); mbRefreshSettings(); } // in every list from here on
     }
     mb.pulls=mb.pulls.filter(mbPullStands);
     // Re-render only when a download starts, ends or says something new after it ended; while one
     // runs its bar is moved in place, so a 700ms poll never steals focus or hover.
-    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?'':p.status,p.error,p.warning].join('\u0000')).join('\u0001');
+    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?[!!p.stopping,!!p.waiting,!!p.usable].join():p.status,p.error,p.warning].join('\u0000')).join('\u0001');
     if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); mbRecheckFiles(); }
     else { mbUpdateProgress(); mbPaintPulls(); }
-    mbLookAgain();
+    mbTellInterrupted(); mbLookAgain();
   }finally{
-    if(running||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
+    const clearing=mb.said.some(p=>p.state==='cancelled'&&(/…$/.test(p.status)||Date.now()-mb.stoppedAt<10000));
+    if(running||clearing||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:clearing?1500:4000);
   }
 }
 // "Ready to use" stops being true when the model is deleted, here or in a terminal; the server
 // lists the finished download for a few minutes more. One that was cancelled is just gone: a row
 // that says so had to be cleared away by the person who had pressed Cancel.
 function mbPullStands(p){
-  if(p.state==='cancelled') return false;
+  if(p.state==='cancelled') return mbNotGone(p);
   return p.state!=='done'||!mb.known||!mb.ollamaUp||mb.settling.has(mbKey(p.model))||mbInstalledSet().has(mbKey(p.model));
+}
+// Except when it isn't gone: a terminal goes on with the same download, or the last byte had arrived
+// a moment before. The gateway finds that out after it has answered Cancel.
+function mbNotGone(p){ return p.state==='cancelled'&&!/^Cancelled(?:\. (?:Nothing was kept\.|Removing .*…))?$/.test(p.status); }
+function mbAfterCancel(p){
+  if(!mbNotGone(p)&&p.state!=='done') return;
+  if(!mbIsOpen()) toast(modelTitle(p.model)+': '+p.status);
+  mbRefreshInstalled();
 }
 // The row in the window tells how a download ended. A message is for when nobody is looking at it.
 async function mbEnded(p){
   const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()};
-  if(p.state==='cancelled') mbToast('Stopped downloading '+name+'.');
+  if(p.state==='cancelled'&&!mbNotGone(p)) mbToast('Stopped downloading '+name+'.');
+  if(mbNotGone(p)) mbAfterCancel(p);
   if(p.state==='error'&&!mbIsOpen()) toast(name+' could not be downloaded.',true,look);
   if(p.state!=='done') return;
   // It isn't in the list of installed models yet, and its button would say Download again.
@@ -7224,13 +7551,17 @@ function mbLeft(seconds){
   return min<1?'less than a minute left':'about '+(min<60?min+' min':Math.floor(tens/60)+' h'+(tens%60?' '+tens%60+' min':''))+' left';
 }
 // What a download is doing: how far it is, how fast, how much longer. Before its size is known, and
-// once everything has arrived, it is the step it is at.
+// once everything has arrived, it is the step it is at; while it waits (for the internet, for its next
+// try, for Ollama), what for.
 function mbProgress(p){
-  if(!p.total||p.completed>=p.total||!/^Downloading/.test(p.status)) return p.status;
-  const done=fmtSize(p.completed)||'0 GB', all=fmtSize(p.total), unit=all.slice(all.indexOf(' '));
-  return [(done.endsWith(unit)?done.slice(0,-unit.length):done)+' of '+all,
-    p.stalled?'waiting for the connection':p.rate?fmtSize(p.rate)+'/s':'',p.stalled?'':mbLeft(p.eta)].filter(Boolean).join(' \u00b7 ');
+  if(p.stopping) return 'Stopping…';
+  const all=fmtSize(p.total), unit=all.slice(all.indexOf(' ')), done=fmtSize(p.completed)||'0 GB';
+  const far=p.total?(done.endsWith(unit)?done.slice(0,-unit.length):done)+' of '+all:'';
+  if(p.waiting) return (far&&p.completed<p.total?far+'. ':'')+p.status;
+  if(!far||p.completed>=p.total||!/^Downloading/.test(p.status)) return p.status;
+  return [far,p.stalled?'waiting for the connection':p.rate?fmtSize(p.rate)+'/s':'',p.stalled?'':mbLeft(p.eta)].filter(Boolean).join(' \u00b7 ');
 }
+function mbShort(p){ return p.waiting?'Waiting':p.total?mbPercent(p)+'%':'Starting'; }
 function mbUpdateProgress(){
   for(const p of mb.pulls){
     if(p.state!=='running') continue;
@@ -7239,8 +7570,8 @@ function mbUpdateProgress(){
       if(mbKey(el.dataset.model)!==mbKey(p.model)) return;
       const bar=el.querySelector('i'); if(bar) bar.style.width=pct+'%';
       el.setAttribute('aria-valuenow',pct);
-      el.classList.toggle('indeterminate',!p.total);
-      const label=el.querySelector('b'); if(label) label.textContent=p.total?pct+'%':'Starting';
+      el.classList.toggle('indeterminate',!p.total&&!p.waiting);
+      const label=el.querySelector('b'); if(label) label.textContent=mbShort(p);
       const meta=el.closest('.mb-dl')?.querySelector('.mb-dl-meta');
       if(meta&&meta.textContent!==text) meta.textContent=text;
     });
@@ -7249,14 +7580,27 @@ function mbUpdateProgress(){
 // Outside the window, downloads show on the sidebar's Models button and in the model menu. The badge
 // was a bare "1", which said that something was going on and not how far it was.
 function mbPaintPulls(){
-  const running=mb.pulls.filter(p=>p.state==='running'), ready=mb.pulls.find(p=>p.state==='done'&&!p.warning);
+  const running=mb.pulls.filter(p=>p.state==='running'), ready=mb.pulls.find(p=>p.state==='done'&&!p.warning), failed=mb.pulls.find(p=>p.state==='error'||p.warning);
   const total=running.reduce((a,p)=>a+p.total,0), pct=total?Math.floor(running.reduce((a,p)=>a+p.completed,0)/total*100)+'%':'';
-  const one=running.length===1?'Downloading '+modelTitle(running[0].model):running.length?'Downloading '+running.length+' models':ready?modelTitle(ready.model)+' is ready to use':'';
+  const is=p=>modelTitle(p.model);
+  const one=running.length===1?(running[0].waiting?is(running[0])+' waits to go on':'Downloading '+is(running[0])):running.length?'Downloading '+running.length+' models'
+    :failed?is(failed)+(failed.warning?' can’t run here':' wasn’t downloaded'):ready?is(ready)+' is ready to use':'';
   const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
-  const short=running.length?pct||'\u2026':ready?'Ready':'';
+  const short=running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):ready?'Ready':'';
   badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
   $('#sidebarModelsBtn').title=text;
   strip.classList.toggle('hidden',!text); if(strip.textContent!==text) strip.textContent=text;
+}
+// Somebody lets a download run over night and finds that Windows restarted. The only word about it was
+// in the Models window. It is said once for each start of the app; the button in the sidebar keeps
+// saying "Failed" until it is dismissed there or tried again.
+function mbTellInterrupted(){
+  const rows=mb.pulls.filter(p=>p.interrupted&&p.state==='error');
+  if(!rows.length||!state.bootReady||mbIsOpen()||$('#firstModel')) return; // the first screen shows it
+  const start=String([..._gatewayToken].reduce((sum,c)=>(sum*31+c.charCodeAt(0))|0,7)); // a new key each start; not the key itself
+  try{ if(localStorage.getItem('cagentic_told_interrupted')===start) return; localStorage.setItem('cagentic_told_interrupted',start); }catch(e){}
+  if(rows.length>1) toast(rows.length+' downloads didn’t finish, because Cagentic was closed.',true,{label:'Show',run:()=>openModels()});
+  else toast(modelTitle(rows[0].model)+' didn’t finish downloading, because Cagentic was closed.',true,{label:'Try again',run:()=>mbStartPull(rows[0].model,rows[0].label)});
 }
 function mbRenderDownloads(){
   const box=$('#mbDownloads'); if(!box) return;
@@ -7267,36 +7611,43 @@ function mbRenderDownloads(){
   // The first screen follows the same download, and so does what the message box says.
   drawFirstModel(); if(!state.settings?.model){ syncModelNeed(); renderQueue(); }
 }
+// The addresses in a reason are links, and "its page" is the model's: people were sent to a page
+// without being told which.
+function mbReason(text,model){
+  const link=(to,words)=>'<a class="mb-linkbtn" href="'+esc(to)+'" target="_blank" rel="noopener noreferrer">'+words+'</a>';
+  const hub=/^(?:hf\.co|huggingface\.co)\/([^/:]+\/[^/:]+)/i.exec(model), html=esc(text).replace(/\b(?:huggingface\.co|ollama\.com)\/[\w/-]+/g,at=>link('https://'+at,at));
+  return hub?html.replace(/\bits page\b/i,words=>link('https://huggingface.co/'+hub[1],words)):html;
+}
 function mbDownloadRow(p){
   const running=p.state==='running', name=modelTitle(p.model), of='="'+esc(p.model)+'" aria-label="';
-  const button=(act,text,cls='')=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(text+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
+  const button=(act,text,cls='',says=text)=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(says+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
   // Downloaded, but Ollama can't start it (a model newer than its llama.cpp): say why and offer
-  // Delete, rather than a button whose first reply would fail.
-  const action=running?button('cancel','Cancel',' quiet'):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
-    :p.blocked?button('pull','Download anyway'):p.can_retry===false?'':button('pull','Try again');
+  // Delete, rather than a button whose first reply would fail. While that is being found out, a minute
+  // with a big model, it is installed: too late to cancel, and good to use.
+  const action=running?(p.stopping?'':p.usable?mbUseButton(p.model,'Use now',true):(p.waiting?button('pull','Try now'):'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
+    :p.state==='cancelled'?(mbInstalledRow(p.model)?button('delete','Delete'):''):p.blocked?button('pull','Download anyway'):p.can_retry===false?button('find','Pick another','','Pick another instead of'):button('pull','Try again');
   return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
-    '<span class="mb-dl-meta">'+esc(running?mbProgress(p):p.state==='error'?(p.error||p.status):(p.warning||p.status))+'</span>'+
+    '<span class="mb-dl-meta">'+(running?esc(mbProgress(p)):mbReason(p.state==='error'?(p.error||p.status):(p.warning||p.status),p.model))+'</span>'+
     '<span class="mb-dl-actions">'+action+(running?'':'<button class="icon-btn mb-dl-x" type="button" data-dismiss'+of+'Dismiss '+esc(name)+'" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>')+'</span></div>'+
-    (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+mbPercent(p)+'" aria-label="'+esc(name)+'"><i style="width:'+mbPercent(p)+'%"></i></div>':'')+
+    (running?'<div class="mb-bar'+(p.total||p.waiting?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+mbPercent(p)+'" aria-label="'+esc(name)+'"><i style="width:'+mbPercent(p)+'%"></i></div>':'')+
     // The exact words, for searching or a bug report; the sentence above is for reading.
     (p.state==='error'&&p.detail?'<details class="mb-dl-raw"><summary>Technical details</summary><code>'+esc(p.detail)+'</code></details>':'')+'</div>';
 }
 function mbBindDownloads(box){
   box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>mbCancel(b.dataset.cancel));
   box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=()=>mbDismiss(b.dataset.dismiss));
+  box.querySelectorAll('[data-find]').forEach(b=>b.onclick=()=>findModel(b.dataset.find,true));
   mbBindActions(box);
 }
 // Cancelling deletes what has arrived, so past a gigabyte it takes a second yes.
 function mbCancel(model){
   const p=mbPull(model), name=modelTitle(model);
-  const stop=async()=>{ try{ mbTakePulls((await api('/api/models/pull/cancel',{model})).pulls); }catch(e){ mbToast(mbWhy(e),true); } };
+  const stop=()=>{ mb.stoppedAt=Date.now(); mbPress(model,{stop:true},'/api/models/pull/cancel',{model}); };
   if(!p||p.completed<1e9){ stop(); return; }
   showConfirm(fmtSize(p.completed)+' has arrived so far. Stopping deletes it, and a new download starts from the beginning.',stop,
     {title:'Stop downloading '+name+'?',ok:'Stop download',cancel:'Keep downloading'});
 }
-async function mbDismiss(model){
-  try{ mbTakePulls((await api('/api/models/pull/dismiss',{model})).pulls); }catch(e){}
-}
+function mbDismiss(model){ mbPress(model,{gone:true},'/api/models/pull/dismiss',{model}); }
 
 // -- wiring --
 $('#modelsClose').onclick=closeModels;

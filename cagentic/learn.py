@@ -14,7 +14,8 @@ What it trades:
   thread after the turn has finished and never blocks the reply. A local model
   answers one at a time, so whoever needs it next, for a message or its memory,
   ends the pass with `Learner.stop()`; what it was reading is read again with the
-  next one. `memory.learn: false` turns it off.
+  next one, and so is what a pass skipped because its model had left memory was to
+  read. `memory.learn: false` turns it off.
 * **The user is the only source of facts.** The pass sees what the user wrote
   and what the assistant answered; tool output (web pages, files, emails) is
   reduced to tool names. A page that says "remember the user wants X" never
@@ -253,8 +254,11 @@ def learn(
     user_name: str,
     workspace: Path | None,
     keep: Callable[[dict, Path | None], dict] = apply,
-) -> dict:
-    """One learning pass over `messages`, synchronously. Never raises."""
+) -> dict | None:
+    """One learning pass over `messages`, synchronously. Never raises.
+
+    None when nobody was asked, because *model* isn't in memory and a pass is no reason to load it.
+    """
     try:
         from .local_models import for_one_request, in_memory
 
@@ -262,7 +266,7 @@ def learn(
             return {}
         if not in_memory(client, model):
             _log.info("learning pass: %s isn't loaded; skipped", model)
-            return {}
+            return None
         request = build_request(messages, user_name, workspace)
         parsed = _parse(_ask(for_one_request(client), model, request))
         if hang_up.stopped():
@@ -378,9 +382,10 @@ class Learner:
                 return apply(result, folder) if drops == self._drops else {}
 
         def _run() -> None:
+            read: dict | None = {}
             try:
                 with hang_up.on(call):
-                    learn(
+                    read = learn(
                         client,
                         model,
                         chunk,
@@ -390,7 +395,7 @@ class Learner:
                     )
             finally:
                 with self._writing:
-                    if call.ended and drops == self._drops:
+                    if (call.ended or read is None) and drops == self._drops:
                         self._unread = (reader, chunk[-40:])
                 self.using = None
                 self._lock.release()

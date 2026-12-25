@@ -12,17 +12,21 @@ from __future__ import annotations
 
 import itertools
 import re
+import threading
+import time
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from cagentic import gateway as gateway_module
-from cagentic import hardware, model_hub, tuning
+from cagentic import hardware, local_models, model_hub, ollama_support, storage, tuning
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hardware import Hardware
-from cagentic.ollama_client import OllamaClient
+from cagentic.ollama_client import OllamaClient, OllamaError
 
 _ROOT = Path(__file__).resolve().parents[1]
 _ASSETS = _ROOT / "cagentic" / "gateway_assets"
@@ -142,6 +146,39 @@ def test_detection_never_raises(monkeypatch) -> None:
     monkeypatch.setattr(hardware, "_read_gpu", boom)
     hw = hardware.detect(refresh=True)
     assert hw.ram == 0 and hw.vram == 0
+    hardware.detect(refresh=True)  # leave the cache honest for other tests
+
+
+def test_a_graphics_card_that_takes_its_time_is_found_all_the_same(monkeypatch) -> None:
+    # nvidia-smi took 9 s. "Without a graphics card, models up to about 4.5 GB run well here", said
+    # a computer with an RTX 5080 until the app was restarted.
+    answers = threading.Event()
+
+    def run(command, patience=4.0):
+        if patience < 10:
+            return None
+        assert answers.wait(20)
+        return "NVIDIA GeForce RTX 5080, 16303\n"
+
+    monkeypatch.setattr(hardware, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(hardware.shutil, "which", lambda name: name)
+    monkeypatch.setattr(hardware, "_linux_cards", lambda: [])
+    monkeypatch.setattr(hardware, "_run", run)
+    hw = hardware.detect(refresh=True)
+    assert hw.unread and "graphics memory unknown" in hardware.describe(hw)["facts"]
+    assert hardware.verdict(replace(hw, ram=64 * GB), 12 * GB)["fit"] == "unknown"
+    answers.set()
+    deadline = time.monotonic() + 20
+    while hardware.detect().unread:
+        assert time.monotonic() < deadline, "it was never asked again"
+        time.sleep(0.01)
+    found = hardware.detect()
+    assert (found.gpu, found.vram, found.ram) == (
+        "NVIDIA GeForce RTX 5080",
+        16303 * 1024**2,
+        hw.ram,
+    )
+    monkeypatch.undo()
     hardware.detect(refresh=True)  # leave the cache honest for other tests
 
 
@@ -412,17 +449,27 @@ def test_the_quicker_pick_is_quicker_than_the_best_one() -> None:
     # Where the best one fits the card as well, only one that has much less to do is quicker.
     best, fast = (_picks(BIG_CARD)[role] for role in ("best", "fast"))
     assert best["fit_note"] == fast["fit_note"] == "Fits your graphics card"
-    assert "mixture" not in best["desc"] and "mixture" in fast["desc"]
+    assert not hardware.is_mixture(best["model"], "") and hardware.is_mixture(fast["model"], "")
 
 
 def test_a_better_model_that_takes_patience_is_not_the_first_suggestion() -> None:
     picks = _picks(BIG_CARD)
     # 58 GB, of which two thirds are read from memory: worth offering, not worth starting with.
     assert picks["best"]["size"] < 24e9 < 40e9 < picks["big"]["size"]
-    assert "Loading it can take a minute or more" in picks["big"]["why"]
+    assert "a minute or more to load" in picks["big"]["why"]
     # With 128 GB for models it is the best one and nothing special.
     apple = _picks(MAC_128)
     assert apple["best"]["model"] == picks["big"]["model"] and "big" not in apple
+
+
+def test_a_long_load_is_said_of_whatever_takes_one() -> None:
+    # The 22 GB one said "Loading it can take a minute or more", the 36 GB one above it nothing,
+    # and both "Runs well".
+    best = _picks(OWNER)["best"]
+    assert best["size"] > 30e9 and "a minute or more to load, and then" in best["why"]
+    big = local_models.big_picks(OWNER, 2)
+    assert {p["size"] > 30e9: "minute" in p["why"] for p in big} == {True: True, False: False}
+    assert "minute" not in _picks(GAMING_PC)["best"]["why"]
 
 
 def test_a_model_for_code_is_offered_where_there_is_a_good_one() -> None:
@@ -670,6 +717,100 @@ def test_different_models_are_never_folded_together() -> None:
     assert len(grouped) == 4 and all(g["variants"] == [] for g in grouped)
 
 
+def test_a_changed_model_is_not_the_same_model_from_somebody_else() -> None:
+    # "Other versions: the same model, packaged by someone else" listed uncensored and merged ones,
+    # because those declare the original as what they were quantized from (Dec 2026).
+    qwen = "Qwen/Qwen4-35B-A3B"
+    grouped = model_hub.group_repos(
+        [
+            _repo("unsloth/Qwen4-35B-A3B-GGUF", 900, qwen),
+            _repo("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", 800, qwen),
+            _repo("SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", 700, "unsloth/Qwen4-35B-A3B-GGUF"),
+            _repo("synthetic0x/Qwen4-35B-A3B-Heretic-GGUF", 600, qwen),
+            _repo("nokeepai/Qwen4-35B-A3B-Unbound-GGUF", 500, qwen),
+            _repo("LoyalAI/Underdog-Saluki-35B-1.0", 400, qwen),
+            _repo("TernaryNet/T-Qwen4-35B-A3B-GGUF", 300, qwen),
+            # These are the same: only the way they are packed is in the name.
+            _repo("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", 90, qwen),
+            _repo("bartowski/Qwen_Qwen4-35B-A3B-GGUF", 80, qwen),
+            _repo("mudler/Qwen4-35B-A3B-APEX-MTP-GGUF", 70, "unsloth/Qwen4-35B-A3B-GGUF"),
+            _repo("mradermacher/Qwen4-35B-A3B-i1-GGUF", 60, qwen),
+            _repo("anybody/qwen4-35b-a3b-v2-iMatrix-NVFP4-24GB-gguf", 50, qwen),
+        ]
+    )
+    assert [g["downloads"] for g in grouped] == [900, 800, 700, 600, 500, 400, 300]
+    assert [v["downloads"] for v in grouped[0]["variants"]] == [90, 80, 70, 60, 50]
+
+
+def test_two_changed_models_are_the_same_only_when_one_was_made_from_the_other() -> None:
+    grouped = model_hub.group_repos(
+        [
+            _repo("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", 9, "Qwen/Qwen4-35B-A3B"),
+            _repo("OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF", 8, "Qwen/Qwen4-35B-A3B"),
+            _repo(
+                "mradermacher/Qwen4-35B-A3B-Uncensored-i1-GGUF",
+                7,
+                "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+            ),
+        ]
+    )
+    assert [(g["downloads"], len(g["variants"])) for g in grouped] == [(9, 0), (8, 1)]
+
+
+def test_one_model_under_two_names_is_one_row() -> None:
+    # Meta's older name for it, and two that only say it by their own name.
+    grouped = model_hub.group_repos(
+        [
+            _repo(
+                "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+                9,
+                "meta-llama/Meta-Llama-3.1-8B-Instruct",
+            ),
+            _repo("unsloth/Llama-3.1-8B-Instruct-GGUF", 8, "meta-llama/Llama-3.1-8B-Instruct"),
+            _repo("a/Llama-3.1-8B-Instruct-bnb-4bit-GGUF", 7),
+            _repo("b/llama3.1-8b-instruct.Q4_K_M-GGUF", 6),
+            # The one it was made from only goes on with a text, and can't answer.
+            _repo("c/Llama-3.1-8B-GGUF", 5, "meta-llama/Llama-3.1-8B"),
+        ]
+    )
+    assert [(g["downloads"], len(g["variants"])) for g in grouped] == [(9, 3), (5, 0)]
+
+
+def test_a_known_packagers_build_stands_for_the_others() -> None:
+    # A stranger's was at the front, because it had been downloaded a little more.
+    grouped = model_hub.group_repos(
+        [
+            _repo("ljingjing/deepseek-v4-gguf", 334, "deepseek-ai/DeepSeek-V4-Flash"),
+            _repo("unsloth/DeepSeek-V4-Flash-GGUF", 310, "deepseek-ai/DeepSeek-V4-Flash"),
+        ]
+    )
+    assert [g["id"] for g in grouped] == ["unsloth/DeepSeek-V4-Flash-GGUF"]
+
+
+def test_a_model_called_after_who_trained_it_is_one_of_its_own() -> None:
+    grouped = model_hub.group_repos(
+        [
+            _repo("bartowski/Llama-3.1-8B-GGUF", 9, "meta-llama/Llama-3.1-8B"),
+            _repo("sam-llm-dev/Llama-3.1-8B-SAM-GGUF", 8, "meta-llama/Llama-3.1-8B"),
+            # Files that go with it and how the original was kept don't make another model.
+            _repo("magnitudedev/Llama-3.1-8B-GGUF", 7, "RadixArk/Llama-3.1-8B-Dflash2"),
+            _repo("lmstudio-community/Llama-3.1-8B-GGUF", 6, "meta-llama/Llama-3.1-8B-INT4"),
+        ]
+    )
+    assert [(g["downloads"], len(g["variants"])) for g in grouped] == [(9, 2), (8, 0)]
+
+
+def test_a_build_nobody_can_download_does_not_stand_for_the_others() -> None:
+    # A gated repository is refused to Ollama, which has no account there.
+    grouped = model_hub.group_repos(
+        [
+            _repo("google/gemma-3-4b-it-GGUF", 9, "google/gemma-3-4b-it", gated=True),
+            _repo("unsloth/gemma-3-4b-it-GGUF", 8, "google/gemma-3-4b-it"),
+        ]
+    )
+    assert [g["id"] for g in grouped] == ["unsloth/gemma-3-4b-it-GGUF"]
+
+
 def test_the_order_of_the_search_is_kept() -> None:
     grouped = model_hub.group_repos(
         [_repo("x/Zeta-GGUF", 1), _repo("x/Alpha-GGUF", 99), _repo("y/Zeta-GGUF", 2)]
@@ -720,14 +861,119 @@ def test_the_gateway_reports_the_machine_and_its_picks(gw) -> None:
 def test_search_results_arrive_grouped(gw, monkeypatch) -> None:
     monkeypatch.setattr(
         model_hub,
-        "search_hf",
-        lambda query, sort, limit=30: [
-            _repo("a/Phi-4-GGUF", 9, "microsoft/phi-4"),
-            _repo("b/phi-4-GGUF", 3, "microsoft/phi-4"),
+        "_hf_get",
+        lambda path, params=None: [
+            {"id": name, "downloads": n, "tags": ["base_model:quantized:microsoft/phi-4"]}
+            for name, n in (("a/Phi-4-GGUF", 9), ("b/phi-4-GGUF", 3))
         ],
     )
     results = gw.hub_search("phi", "trending")["results"]
     assert len(results) == 1 and [v["id"] for v in results[0]["variants"]] == ["b/phi-4-GGUF"]
+
+
+def _dory(monkeypatch) -> None:
+    """A search that finds two models of a new kind, one of them a mixture of experts."""
+    read = {"total": 4e9, "totalFileSize": 8e9}
+    found = [
+        {
+            "id": f"nvidia/{name}-GGUF",
+            "downloads": 9,
+            "gguf": {**read, "architecture": kind, "context_length": 4096, "bos_token": "<s>"},
+            "siblings": [{"rfilename": f"{name}-BF16.gguf"}],
+            "pipeline_tag": "text-generation",
+        }
+        for name, kind in (("Dory2.0-4B", "dory2"), ("Qwen4-4B-A1B", "qwen4exp"))
+    ]
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: found)
+    monkeypatch.setattr(ollama_support, "_probe", lambda client, kind: kind == "llama")
+
+
+def _said(gw) -> dict[str, str]:
+    results = gw.hub_search("", "trending")["results"]
+    return {row["name"]: row["unsupported"] for row in results}
+
+
+def _asked(gw) -> dict[str, str]:
+    """The same once Ollama has said what it can run, which the page looks for a moment later."""
+    deadline = time.monotonic() + 5
+    while gw.hub_search("", "trending")["asking"]:
+        assert time.monotonic() < deadline, "it never said"
+        time.sleep(0.01)
+    return _said(gw)
+
+
+def test_a_search_marks_the_kinds_of_model_this_ollama_cannot_run(gw, monkeypatch) -> None:
+    # NVIDIA's Dory2.0 was sixth in Trending, and looked like any other until it was opened.
+    _dory(monkeypatch)
+    version = [0, 40, 25]
+    monkeypatch.setattr(OllamaClient, "version", lambda self: tuple(version))
+    asked: list[str] = []
+
+    def probe(client, kind):
+        asked.append(kind)
+        return version[1] > 40
+
+    monkeypatch.setattr(ollama_support, "_probe", probe)
+    first = gw.hub_search("", "trending")
+    assert first["asking"] and {row["unsupported"] for row in first["results"]} == {""}
+    marked = _asked(gw)
+    assert "can't run this model yet" in marked["Dory2.0-4B-GGUF"]
+    assert marked["Qwen4-4B-A1B-GGUF"] == ""  # Magnitude may
+    assert _asked(gw) == marked and asked == ["dory2"]  # once is enough
+    # An update can bring support, so it is asked again after one.
+    version[1] = 41
+    assert set(_asked(gw).values()) == {""} and asked == ["dory2"] * 2
+
+
+@pytest.mark.parametrize("needed", ["reply", "load"])
+def test_nothing_is_asked_about_a_list_while_somebody_needs_ollama(gw, monkeypatch, needed) -> None:
+    _dory(monkeypatch)
+    monkeypatch.setattr(OllamaClient, "version", lambda self: (0, 40, 25))
+    asked: list[str] = []
+    monkeypatch.setattr(ollama_support, "_probe", lambda client, kind: asked.append(kind) or False)
+    status = {"models": [{"state": "loading"}] if needed == "load" else []}
+    monkeypatch.setattr(gw.model_memory, "status", lambda wait=True: status)
+    if needed == "reply":
+        gw._turn_lock.acquire()
+    for _ in range(5):
+        assert gw.hub_search("", "trending")["asking"]  # there is something to know yet
+        time.sleep(0.02)
+    assert asked == []
+    status["models"] = []
+    if needed == "reply":
+        gw._turn_lock.release()
+    assert "can't run" in _asked(gw)["Dory2.0-4B-GGUF"]
+
+
+def test_a_question_without_a_clear_answer_is_not_repeated_at_once(gw, monkeypatch) -> None:
+    _dory(monkeypatch)
+    monkeypatch.setattr(OllamaClient, "version", lambda self: (0, 40, 25))
+    asked: list[str] = []
+    monkeypatch.setattr(ollama_support, "_probe", lambda client, kind: asked.append(kind))
+    assert set(_asked(gw).values()) == {""}
+    assert not gw.hub_search("", "trending")["asking"] and asked == ["dory2"]
+
+
+@pytest.mark.parametrize("fault", ["silent", "off"])
+def test_a_search_does_not_wait_for_ollama(gw, monkeypatch, fault) -> None:
+    _dory(monkeypatch)
+    host = gateway_module._build_client(gw.config, "ollama").host
+    storage.put("ollama_architectures", f"{host} 0.40.25 dory2", {"runs": False})
+    awake = threading.Event()
+
+    def version(self):
+        if fault == "off":
+            raise OllamaError("nothing is listening")
+        awake.wait(20)
+        return 0, 40, 25
+
+    monkeypatch.setattr(OllamaClient, "version", version)
+    began = time.monotonic()
+    try:
+        assert set(_said(gw).values()) == {""}
+        assert time.monotonic() - began < 5
+    finally:
+        awake.set()
 
 
 def test_library_sizes_say_whether_they_fit(gw) -> None:
@@ -768,7 +1014,7 @@ def test_a_shorter_context_lets_more_models_run_well(gw) -> None:
 def test_an_ollama_on_another_computer_is_not_judged_by_this_one(gw, monkeypatch) -> None:
     monkeypatch.delenv("OLLAMA_HOST", raising=False)
     gw.config["host"] = "http://192.168.1.20:11434"
-    monkeypatch.setattr(gw, "_models_here", lambda: [])
+    monkeypatch.setattr(gw, "_models_here", lambda *_: [])
     family = next(r for r in gw.library_search("llama3.1")["results"] if r["name"] == "llama3.1")
     assert set(family["fits"].values()) == {"unknown"} and family["best"] == ""
     told = gw.model_recommendations()

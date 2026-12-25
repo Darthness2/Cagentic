@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import logging
@@ -71,7 +72,14 @@ from . import learn as _learn
 from .fmt import fmt_bytes
 from .ollama_client import OllamaError, can_chat
 from .providers import (
+    CLOUD,
+    OPENAI_URL,
     MissingKeyError,
+    check_cloud,
+    cloud_key,
+    cloud_status,
+    is_public,
+    look_again,
     takes_tools,
 )
 from .providers import (
@@ -86,7 +94,6 @@ from .providers import (
 from .providers import (
     parse_model as _parse_model,
 )
-from .providers import resolve_model_selector as _resolve_model_selector
 from .providers import (
     sent_to as _sent_to,
 )
@@ -108,6 +115,7 @@ from .workspaces import WorkspaceError, WorkspacePolicy
 
 if TYPE_CHECKING:
     from .discovery import ServiceAdvertiser
+    from .providers import OnThisComputer
 
 _log = logging.getLogger(__name__)
 
@@ -270,6 +278,31 @@ def ollama_address(typed: str) -> str:
     if parts.scheme == "https" and parts.port is None and not path:
         netloc += ":443"  # The client would add Ollama's 11434, where no https is served.
     return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
+
+
+def cloud_address(typed: str) -> str:
+    """The address of OpenAI, or of a service that speaks its language, from what somebody typed.
+
+    Raises ValueError for one nothing can connect to. A page of the service, copied from its
+    documentation (".../v1/chat/completions"), stands for the service.
+    """
+    text = typed.strip().strip("\"'").strip()
+    if not text:
+        return OPENAI_URL
+    if "://" not in text:
+        text = f"{'https' if is_public(f'https://{text}') else 'http'}://{text}"
+    parts = urlparse(text)
+    if parts.scheme not in ("http", "https") or not parts.hostname or re.search(r"\s", text):
+        raise ValueError(text)
+    _ = parts.port  # which raises for one above 65535
+    path = re.sub(
+        r"/(?:chat/completions|completions|responses|models|embeddings)$",
+        "",
+        parts.path.rstrip("/"),
+    )
+    if parts.hostname.endswith("openai.com"):  # whose key must never travel unencrypted
+        return f"https://{parts.netloc}{path or '/v1'}"
+    return f"{parts.scheme}://{parts.netloc}{path}"
 
 
 _CHAT_GONE = "This chat isn't there any more. Was it deleted in another window?"
@@ -723,7 +756,8 @@ _SKILL_STEPS_CHARS = 6000
 
 
 _KEY_WRAPPER = re.compile(
-    r"^(?:export\s+|set\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)\s*=\s*(?=[^=\s])|^Bearer\s+"
+    r"^(?:export\s+|setx?\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)(?:\s*[=:]\s*|\s+)(?=[^=\s])"
+    r"|^(?:Authorization:\s*)?Bearer\s+|^x-api-key:\s*",
 )
 
 
@@ -735,6 +769,16 @@ def _pasted_key(text: str) -> str:
     """
     seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
     return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
+
+
+def _wrong_company(key: str, provider: str, openai_url: str) -> str:
+    """Why *key* isn't one of *provider*'s, as far as it shows. Finding out by asking would hand
+    the key of one company to another."""
+    if provider == "anthropic" and key.startswith("sk-") and not key.startswith("sk-ant-"):
+        return "Anthropic's keys begin with sk-ant-, so this one is from another service."
+    if provider == "openai" and key.startswith("sk-ant-") and "openai.com" in openai_url:
+        return "This is a key from Anthropic. Paste it under Anthropic, below."
+    return ""
 
 
 def _skill_steps(path: object) -> str:
@@ -755,6 +799,15 @@ def _spec_for(client: Any, model: str) -> str:
     from .magnitude_client import MagnitudeClient
 
     return f"{local_models.PREFIX}{model}" if isinstance(client, MagnitudeClient) else model
+
+
+def _model_on_file() -> str | None:
+    """The chosen model as config.json has it now, "" for none, None when that can't be read."""
+    try:
+        stored = json.loads(_config.config_path().read_bytes())
+    except (OSError, ValueError):
+        return None
+    return str(stored.get("model") or "").strip() if isinstance(stored, dict) else None
 
 
 def client_problem(provider: str, exc: Exception) -> str:
@@ -779,11 +832,16 @@ class Gateway:
         self.error: str | None = None
         configured_model = str(config.get("model") or "").strip()
         _, configured_name = _parse_model(configured_model)
+        # The model that answers next in the open chat. What new chats begin with is another
+        # thing: the person's own last choice, which is `default_model`.
         self._model_spec = (
             agent.state.active_model_spec
             or (configured_model if configured_name and configured_name == agent.model else None)
             or agent.model
         )
+        if self._model_spec and not configured_model:
+            _config.set_for_this_run(config, "model", self._model_spec)
+        self._model_seen_on_file = _model_on_file()
         _warm_model_cache(config)
 
         # Per-process secret required on every /api/* request. Bound to
@@ -887,6 +945,16 @@ class Gateway:
             start_ollama=self.start_ollama,
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
+        # What is installed, for pages that only mark it and don't wait for a slow engine.
+        self._here = model_memory.Latest(lambda: _on_this_computer(self.config, hurry=True))
+        # What Ollama has said about kinds of model, for lists that must not wait for it, and
+        # whoever asks it about the others.
+        self._kinds = model_memory.Latest(
+            lambda: ollama_support.known_kinds(_build_client(self.config, "ollama"))
+        )
+        self._asking = ollama_support.Asking(
+            lambda: _build_client(self.config, "ollama"), self._ollama_rests
+        )
         self.big_pulls = local_models.Downloads(
             on_change=self._refresh_model_list,
             on_ready=self._choose_if_first,
@@ -895,8 +963,9 @@ class Gateway:
         )
         self.big_pulls.recall()
         self.big_memory = local_models.Memory(
-            make_room=lambda *hold: self._make_room("magnitude", *hold)
+            make_room=lambda hold: self._make_room("magnitude", hold), answering=self._in_use
         )
+        self._what_runs = model_memory.Latest(self._ask_what_runs)
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
         # must echo that id back when answering, so a stale/duplicate answer
@@ -1587,8 +1656,9 @@ class Gateway:
     def _chat_mark(self) -> tuple[list[str], str]:
         """What was said in the open chat, and everything else that is stored with it."""
         messages = self._stored_messages(self.engine)
-        setup = [self.session.get(k) for k in ("title", "project_id", "project", "chat_config")]
-        rest = json.dumps([self._model_spec, *setup, messages], default=str)
+        stored = ("model", "title", "project_id", "project", "chat_config")
+        setup = [self.session.get(k) for k in stored]
+        rest = json.dumps([*setup, messages], default=str)
         return sessions.said(messages), rest
 
     def _save_current(self, *, allow_empty: bool = False) -> None:
@@ -1608,7 +1678,6 @@ class Gateway:
             mark = self._chat_mark()
             if mark == self._saved_mark or (self._in_turn and sessions.newer(self.session)):
                 return
-            self.session["model"] = self._model_spec
             self.session["messages"] = messages
             sessions.save(self.session, touch=mark[0] != self._saved_mark[0])
             if self.session["messages"] is not messages:
@@ -1829,7 +1898,7 @@ class Gateway:
         writing = self.agent.state.active_model_spec if self._active_emit is not None else ""
         with self._actors_lock:
             others = [a["model_spec"] for a in self._actors.values() if a["lock"].locked()]
-        others += [errand.model for errand in list(self._errands)]
+        others += [errand.model for errand in list(self._errands) if not errand.ended]
         return self._model_id(spec) in [self._model_id(m) for m in (writing, *others) if m]
 
     def _in_use(self, spec: str) -> bool:
@@ -1882,21 +1951,16 @@ class Gateway:
             else:
                 errand.hang_up()  # its next request would push this model out again
 
-    def _end_errands(self, why: str, spec: str = "") -> None:
-        """Somebody has decided about the memory, or about *spec* alone, so what goes on unseen
-        there is over. Waits until it is, because it can be in the middle of a tool."""
+    def _end_errands(self, why: str, only: str = "", but: str = "") -> None:
+        """Somebody has decided about the memory, so what goes on unseen there is over: all of it,
+        what *only* one model does, or all *but* what that one does."""
         self._stop_learning()
-        ended = [
-            errand
-            for errand in list(self._errands)
-            if not spec or self._model_id(errand.model) == self._model_id(spec)
-        ]
-        for errand in ended:
+        for errand in list(self._errands):
+            same = self._model_id(errand.model) == self._model_id(only or but)
+            if (only and not same) or (but and same):
+                continue
             errand.why = why
             errand.hang_up()
-        patience = time.monotonic() + 2
-        while any(errand in self._errands for errand in ended) and time.monotonic() < patience:
-            time.sleep(0.02)
 
     def list_chats(self) -> list[dict]:
         self._flush()
@@ -2168,6 +2232,8 @@ class Gateway:
         }
         if self.session.get("project") is not None:
             current["project"] = self.session["project"]
+        if instead := self._stands_in_for():
+            current["stands_in_for"] = instead
         # So a client can show which profile and approval mode this chat is on without
         # having to remember what it last asked for.
         current["chat_config"] = self.chat_config(self.session)
@@ -2186,14 +2252,17 @@ class Gateway:
         self._save_current()
         if project is not None:
             project = self.validate_project(project)
+        model = self._model_for_chat(self.default_model)
         with self._chat_lock:
-            self.session = sessions.make(self._model_spec, project=project)
+            self.session = sessions.make(model, project=project)
             self.engine.project_system_prompt = ""
             self.engine.project_context = ""
             self.engine.reset()
             self.engine.session_id = self.session["id"]
             self._activate_session_project()
             self._saved_mark = self._chat_mark()
+        if model != self._model_spec:
+            self._activate_model(model)
         if project is not None:
             sessions.save(self.session)
         return self.current_chat()
@@ -2649,10 +2718,9 @@ class Gateway:
         for _provider, mlist in all_provider_models.items():
             models.extend(mlist)
         # Current model shown with provider prefix if cloud.
-        current = self._model_spec
+        current, default = map(self._as_listed, (self._model_spec, self.default_model))
         models = list(dict.fromkeys(models))
-        if current and current not in models:
-            models.insert(0, current)
+        models = [m for m in dict.fromkeys((current, default)) if m and m not in models] + models
         raw_gw_cfg = self.config.get("gateway")
         gw_cfg = raw_gw_cfg if isinstance(raw_gw_cfg, dict) else {}
         raw_proactive_cfg = self.config.get("proactive")
@@ -2665,7 +2733,8 @@ class Gateway:
         if not 1 <= gateway_port <= 65535:
             gateway_port = 8700
         return {
-            "model": current,
+            "model": current,  # answers in the open chat
+            "default_model": default,  # what new chats begin with
             "models": models,
             "temperature": self.engine.temperature,
             "tuning": tuning.values(self.config),
@@ -2771,23 +2840,43 @@ class Gateway:
                 "models": len(models.get("ollama") or []),
             }
         }
-        for provider, env in (("openai", "OPENAI_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY")):
-            env_key = os.environ.get(env)
-            saved = _config.get_value(cfg, f"providers.{provider}.api_key")
-            key = env_key or saved
+        for provider, (_name, variable) in CLOUD.items():
+            key, known = cloud_key(cfg, provider), cloud_status(cfg, provider)
             out[provider] = {
-                "configured": bool(isinstance(key, str) and key.strip()),
+                "configured": bool(key),
                 "key_hint": self._key_hint(key),
-                "from_env": bool(env_key),
-                "models": len(models.get(provider) or []),
+                "from_env": bool(os.environ.get(variable)),
+                "models": len(known.models),
+                # Only what is known: see `providers.Cloud`. The page words the good ones itself.
+                "status": known.status if key else "",
+                "problem": known.problem if key else "",
+                "problem_field": known.field if key else "",
             }
         base_url = _config.get_value(cfg, "providers.openai.base_url", "")
         out["openai"]["base_url"] = (
-            base_url
-            if isinstance(base_url, str) and base_url.strip()
-            else "https://api.openai.com/v1"
+            base_url if isinstance(base_url, str) and base_url.strip() else OPENAI_URL
         )
         return out
+
+    def check_provider(self, provider: str) -> dict:
+        """Ask OpenAI or Anthropic whether the saved key works; the settings then say what came
+        of it."""
+        if provider not in CLOUD:
+            return {"error": "That isn't a cloud provider."}
+        if self._check_key(provider):
+            self._use_new_key()
+            self._persist_command_config()
+        return self.get_settings()
+
+    def _check_key(self, provider: str) -> bool:
+        """Have a key checked. Returns whether that put its service's address right."""
+        try:
+            address = check_cloud(self.config, provider).address
+        except MissingKeyError:
+            return False
+        if address:
+            _config.set_value(self.config, "providers.openai.base_url", address)
+        return bool(address)
 
     # -- model browser --------------------------------------------------------
 
@@ -2814,59 +2903,86 @@ class Gateway:
         """Re-ask every provider for its models, so a fresh download shows up."""
         _all_models(self.config, max_age=0)
 
-    def installed_models(self) -> dict:
+    # How long the Installed tab waits for Ollama's list before it shows the one it had. It asks
+    # again every few seconds while it is open. After a delete it has to be the new one.
+    LIST_PATIENCE = 4.0
+
+    def installed_models(self, patience: float | None = None) -> dict:
         """The models on this computer with size and quantization, for the browser.
 
         `available` and `reason` are about Ollama; Magnitude's models are listed either way. An
         Ollama that is only slow is available, with the models it had and `reason` to say so.
         """
-        found = _on_this_computer(self.config)
-        big = [{**m, "can_chat": can_chat(m)} for m in found.magnitude]
+        found = _on_this_computer(self.config, patience=patience or self.LIST_PATIENCE)
         if not found.running:
-            return {
-                "available": False,
-                "reason": found.problem,
-                "models": big,
-                "active": self._model_spec,
-            }
+            found = found._replace(ollama=[])
+        elif not found.problem:
+            self._what_runs.look(self.ASK_WHAT_RUNS)
+            found = _on_this_computer(self.config, hurry=True)
+        # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
+        models = self._listed_models(found)
+        models.sort(key=lambda m: (local_models.is_big(m["name"]), m["modified"]), reverse=True)
+        return {
+            "available": found.running,
+            "reason": found.problem,
+            "models": models,
+            "active": self._as_listed(self._model_spec),
+            # What answers next once the active one is deleted, for the question before that.
+            "after_delete": self._model_after(self._model_spec, models),
+        }
+
+    # How long the Installed tab waits for `_ask_what_runs`. Ollama answers that after whatever it
+    # is loading, so minutes later for a big model; the next look at the tab has it then.
+    ASK_WHAT_RUNS = 2.0
+
+    def _ask_what_runs(self) -> None:
+        """Ask Ollama whether it can run what is here, as far as nobody has asked it before. From
+        then on `on_this_computer` knows, and with it every list."""
         client = _build_client(self.config, "ollama")
-        models = []
+        for m in _on_this_computer(self.config, hurry=True).ollama:
+            ollama_support.listed_problem(client, m)
+
+    def _listed_models(self, found: OnThisComputer) -> list[dict]:
+        """The models of both engines, each with what any list says about it."""
+        hw, context = self._computer()
+
+        def fits(size: int, name: str, architecture: str = "", longest: int = 0) -> dict[str, str]:
+            return hardware.verdict(
+                hw, size, name=name, architecture=architecture, context=context, longest=longest
+            )
+
+        models = [
+            {**m, "can_chat": can_chat(m), **fits(m["size"], m["title"])} for m in found.magnitude
+        ]
         for m in found.ollama:
             raw_details = m.get("details")
             details: dict = raw_details if isinstance(raw_details, dict) else {}
-            name = str(m.get("name"))
+            name, size = str(m["name"]), int(m.get("size") or 0)
+            family = str(details.get("family") or "")
+            # Listed by Ollama but run on its servers, so never in this PC's memory.
+            remote = bool(m.get("remote_host"))
             models.append(
                 {
                     "name": name,
-                    "size": int(m.get("size") or 0),
+                    "size": size,
                     "modified": m.get("modified_at") or "",
-                    "family": details.get("family") or "",
+                    "family": family,
                     "params": details.get("parameter_size") or "",
                     "quant": details.get("quantization_level") or "",
                     "format": details.get("format") or "",
-                    # Listed by Ollama but run on its servers, so never in this PC's memory.
-                    "remote": bool(m.get("remote_host")),
+                    "remote": remote,
                     # An embedding model takes up room like any other, but is no use in a chat.
                     "can_chat": can_chat(m),
-                    "source": "huggingface"
-                    if name.startswith(("hf.co/", "huggingface.co/"))
-                    else "ollama",
-                    # Ollama's own library only offers what Ollama runs, so it isn't asked.
-                    "unsupported": ollama_support.installed_problem(
-                        client, name, str(details.get("family") or "")
-                    )
-                    if name.startswith(("hf.co/", "huggingface.co/"))
-                    else "",
+                    "source": "huggingface" if name.startswith(_HF_PREFIXES) else "ollama",
+                    "unsupported": m.get("unsupported") or "",
+                    **(
+                        {"fit": "", "fit_note": ""}
+                        if remote
+                        else fits(size, name, family, int(details.get("context_length") or 0))
+                    ),
                 }
             )
-        models.sort(key=lambda x: x["modified"], reverse=True)
-        # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
-        return {
-            "available": True,
-            "reason": found.problem,
-            "models": big + models,
-            "active": self._model_spec,
-        }
+        return models
 
     def model_catalog(self) -> dict:
         """Every model that can be chatted with, grouped by where it runs, for the picker.
@@ -2877,30 +2993,20 @@ class Gateway:
         in use still have to be choosable.
         """
         listed = _all_models(self.config, cached_only=True)
+        look_again(self.config)
         found = _on_this_computer(self.config, hurry=True)
-        facts: dict[str, dict] = {m["name"]: m for m in found.magnitude}
-        for m in found.ollama:
-            raw_details = m.get("details")
-            details: dict = raw_details if isinstance(raw_details, dict) else {}
-            facts[str(m.get("name"))] = {
-                "size": int(m.get("size") or 0),
-                "params": details.get("parameter_size") or "",
-                "quant": details.get("quantization_level") or "",
-                "remote": bool(m.get("remote_host")),
-            }
-
+        facts = {m["name"]: m for m in self._listed_models(found)}
         specs: dict[str, list[str]] = {
-            "local": [str(m["name"]) for m in [*found.magnitude, *found.ollama] if can_chat(m)],
+            "local": [name for name, m in facts.items() if m["can_chat"]],
             "openai": list(listed.get("openai") or []),
             "anthropic": list(listed.get("anthropic") or []),
         }
-        current = self._model_spec
+        current = self._as_listed(self._model_spec)
         if current and not any(current in group for group in specs.values()):
             # The model in use always has a row, or the menu would show nothing ticked.
             prefix = current.split(":", 1)[0]
             specs[prefix if prefix in specs else "local"].insert(0, current)
 
-        machine = hardware.detect()
         groups = []
         for group_id, label in _MODEL_GROUP_LABELS:
             rows = []
@@ -2924,10 +3030,9 @@ class Gateway:
                         "params": known.get("params", ""),
                         "quant": known.get("quant", ""),
                         "remote": known.get("remote", group_id in ("openai", "anthropic")),
-                        # Magnitude sizes its own models; the usual rule would call them too big.
-                        "fit": ""
-                        if group_id != "local" or known.get("remote") or local_models.is_big(bare)
-                        else hardware.fit(machine, known.get("size", 0)),
+                        "fit": known.get("fit", ""),
+                        "fit_note": known.get("fit_note", ""),
+                        "unsupported": known.get("unsupported", ""),
                         "missing": spec == current
                         and self._is_gone(spec, set(facts), ollama_answered=not found.problem),
                     }
@@ -2963,7 +3068,7 @@ class Gateway:
         tokens of context they are loaded with."""
         from .desktop import _is_local_host
 
-        context = int(tuning.read(self.config, "num_ctx") or hardware.DEFAULT_CONTEXT)
+        context = tuning.context_length(self.config)
         # With Ollama on another computer, this one's memory says nothing about what fits.
         if not _is_local_host(str(_build_client(self.config, "ollama").host)):
             return hardware.Hardware(elsewhere=True), context
@@ -2986,72 +3091,112 @@ class Gateway:
             "best_installed": next((p["have"] for p in found if p["role"] == "best"), ""),
         }
 
-    def _models_here(self) -> list[dict]:
-        """The installed models of both engines, as far as they say so at once.
+    def _models_here(self, after: int | None = None) -> list[dict]:
+        """The installed models of both engines, as far as they say so at once, or said last.
 
         For a page that only marks what is here: it isn't worth waiting for an engine that is slow.
+        *after* is a mark of `self._here` from when the question was asked, if it was already.
         """
-        found: list[dict] = []
+        answer = self._here.look(1.5, after=self._here.mark() if after is None else after)
+        found = answer.value
+        return [*found.ollama, *found.magnitude] if found else []
 
-        def ask() -> None:
-            here = _on_this_computer(self.config, hurry=True)
-            found.extend([*here.ollama, *here.magnitude])
-
-        asking = threading.Thread(target=ask, name="cagentic-models-here", daemon=True)
-        asking.start()
-        asking.join(1.5)
-        return list(found)
+    def _ollama_rests(self) -> bool:
+        """Whether nobody waits for something from Ollama right now: a reply, or a load."""
+        rows = self.model_memory.status(wait=False)["models"]
+        return not self._answering() and all(row["state"] == "loaded" for row in rows)
 
     def hub_search(self, query: str, sort: str) -> dict:
+        """What Hugging Face has for *query*. With `asking`, the same question has more to say in a
+        moment: Ollama is being asked whether it runs the kinds of model that were found."""
+        # Ollama is asked for its version while Hugging Face searches, so that a slow one keeps
+        # nobody waiting. Without an answer in time nothing is said against a model.
+        before = self._kinds.mark()
+        self._kinds.look(0)
+
+        @functools.cache
+        def known() -> model_memory.Answer:
+            return self._kinds.look(0.5, after=before)
+
+        def for_ollama(architecture: str, repo: str) -> bool:
+            # What Ollama can't run says nothing about the files Magnitude would.
+            return not magnitude.suits(architecture, repo)
+
+        @functools.cache
+        def here() -> model_hub.Here:
+            told = {} if known().late or known().error else known().value
+
+            def cannot_run(architecture: str, repo: str) -> str:
+                return told.get(architecture, "") if for_ollama(architecture, repo) else ""
+
+            return model_hub.Here(*self._computer(), cannot_run)
+
         try:
-            # Three times the rows that are shown: what can't chat is left out and re-uploads of
-            # one model fold into a single entry, and a page of thirty must not shrink to a handful.
-            found = model_hub.search_hf(query, sort, limit=100)
-            return {"results": model_hub.group_repos(found)[:30]}
+            found = model_hub.find(query, sort, here)
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}
+        if known().late or known().error:
+            return {**found, "asking": known().late}
+        kinds = [
+            row["architecture"]
+            for shown in found["results"]
+            for row in (shown, *shown["variants"])
+            if for_ollama(row["architecture"], row["id"])
+        ]
+        new = [kind for kind in kinds if model_hub.is_kind(kind) and kind not in known().value]
+        return {**found, "asking": self._asking.about(new)}
 
     def hub_files(self, repo: str) -> dict:
+        """What can be downloaded of one repository. With `asking`, Ollama hasn't said yet whether
+        it runs this kind of model, and the same question has more to say in a moment."""
+        # Both engines are asked while Hugging Face answers. What they say only marks the files,
+        # so a slow or frozen one keeps nobody from seeing them: that took half a minute.
+        before, installed = self._kinds.mark(), self._here.mark()
+        self._kinds.look(0)
+        self._here.look(0)
         try:
-            hw, context = self._computer()
             info = model_hub.repository(repo)
-            architecture = info["architecture"]
-            about = {"context": context, "longest": info["context_length"]}
-            info = local_models.route_quants(
-                model_hub.fit_quants(info, hw, architecture=architecture, **about),
-                architecture,
-                hw,
-                {m["name"] for m in self.installed_models()["models"]},
-                self.big_pulls.refused,
-                **about,
-            )
-            if info["cannot_chat"]:
-                return {**info, "unsupported": info["cannot_chat"], "recommended": ""}
-            # What Ollama can't run says nothing about the files Magnitude would.
-            ours = {q["model"] for q in info["quants"] if not local_models.is_big(q["model"])}
-            client = _build_client(self.config, "ollama")
-            info = model_hub.mark_unreadable(
-                info,
-                lambda model: ollama_support.unreadable(client, model) if model in ours else "",
-            )
-            problems = [q.get("unsupported") or "" for q in info["quants"]]
-            return {
-                **info,
-                "unsupported": (self._unsupported(architecture) if ours else "")
-                # Every file has a problem of its own: then it is the whole model's.
-                or (problems[0] if problems and all(problems) else ""),
-            }
         except model_hub.HubError as exc:
             return {"error": str(exc), "quants": []}
+        hw, context = self._computer()
+        architecture = info["architecture"]
+        about = {"context": context, "longest": info["context_length"]}
+        info = local_models.route_quants(
+            model_hub.fit_quants(info, hw, architecture=architecture, **about),
+            architecture,
+            hw,
+            {str(m["name"]) for m in self._models_here(installed)},
+            self.big_pulls.refused,
+            **about,
+        )
+        if info["cannot_chat"]:
+            return {**info, "unsupported": info["cannot_chat"], "recommended": "", "asking": False}
+        # What Ollama can't run says nothing about the files Magnitude would.
+        ours = {q["model"] for q in info["quants"] if not local_models.is_big(q["model"])}
+        known = self._kinds.look(1.0, after=before)
+        if not ours or known.late or known.error:
+            return {**info, "unsupported": "", "asking": bool(ours) and known.late}
+        client = _build_client(self.config, "ollama")
+        info = model_hub.mark_unreadable(
+            info,
+            lambda model: ollama_support.unreadable(client, model) if model in ours else "",
+        )
+        asking = False
+        if model_hub.is_kind(architecture) and architecture not in known.value:
+            before = self._kinds.mark()
+            asking = self._asking.about([architecture], patience=1.0)
+            known = self._kinds.look(0.5, after=before)
+        problems = [q.get("unsupported") or "" for q in info["quants"]]
+        return {
+            **info,
+            "unsupported": known.value.get(architecture, "")
+            # Every file has a problem of its own: then it is the whole model's.
+            or (problems[0] if problems and all(problems) else ""),
+            "asking": asking,
+        }
 
     def library_search(self, query: str) -> dict:
         return {"results": model_hub.search_library(query, *self._computer())}
-
-    def _unsupported(self, architecture: str) -> str:
-        """Why the installed Ollama can't run this kind of model; "" if it can or may."""
-        if not architecture:
-            return ""
-        return ollama_support.why_not(_build_client(self.config, "ollama"), architecture)
 
     def _memory_unused(self, besides: str = "") -> bool:
         """Whether nothing but *besides* is in memory or on its way there, in either engine, and
@@ -3162,16 +3307,20 @@ class Gateway:
             return {"error": "That model runs in the cloud, so there is nothing to load."}, 400
         if not (magnitude.valid_model(name) if big else model_hub.valid_model_name(name)):
             return {"error": "That isn't a valid model name."}, 400
-        self._end_errands("Another model was loaded meanwhile.")
+        self._end_errands("Another model was loaded meanwhile.", but=model)
         (self.big_memory if big else self.model_memory).load(name)
-        return self.memory_status(), 200
+        return self.memory_status(wait=False), 200
 
-    def memory_status(self) -> dict:
-        """What is in memory, whichever engine put it there. `available` is about Ollama."""
-        status = self.model_memory.status()
+    def memory_status(self, wait: bool = True) -> dict:
+        """What is in memory, whichever engine put it there. `available` is about Ollama. The
+        answer to a click doesn't *wait* for it: see `ModelMemory.status`."""
+        status = self.model_memory.status(wait)
         if magnitude.executable() is None:
             return {**status, "big": False}
-        rows = [*status["models"], *self.big_memory.rows()]
+        rows = [
+            *status["models"],
+            *self.big_memory.rows(model_memory.PATIENCE if wait else 0),
+        ]
         return {**status, "big": True, "models": rows, "total": sum(r["size"] for r in rows)}
 
     def unload_model(self, model: str, everything: bool = False) -> tuple[dict, int]:
@@ -3181,16 +3330,15 @@ class Gateway:
             provider != "ollama" or not model_hub.valid_model_name(name)
         ):
             return {"error": "That isn't a model on this computer."}, 400
-        self._end_errands("Its model was unloaded meanwhile.", "" if everything else model)
+        self._end_errands("Its model was unloaded meanwhile.", only="" if everything else model)
+        if everything or not big:
+            self.model_memory.unload_all() if everything else self.model_memory.unload(name)
         try:
-            if everything:
-                self.big_memory.unload_all()
-                self.model_memory.unload_all()
-            else:
-                (self.big_memory if big else self.model_memory).unload(name)
+            if everything or big:
+                self.big_memory.unload_all() if everything else self.big_memory.unload(name)
         except (OllamaError, RuntimeError) as exc:
             return {"error": str(exc)}, 502
-        return self.memory_status(), 200
+        return self.memory_status(wait=False), 200
 
     def _make_room(self, engine: str, hold: Callable[[str], bool] = lambda why: True) -> None:
         """Before a load by *engine*: have the other one free what it holds, as Ollama does among
@@ -3203,9 +3351,9 @@ class Gateway:
         """
         other: Any = self.model_memory if engine == "magnitude" else self.big_memory
         asked: set[str] = set()
-        answering = False
+        why = ""  # nothing yet: only looking whether there is anything to free
         patience = time.monotonic() + model_memory.UNLOAD_GRACE
-        while hold("reply" if answering else "room"):
+        while hold(why):
             inside = answering = False
             for row in other.rows():
                 needed = self._at_work(row["name"])
@@ -3225,9 +3373,12 @@ class Gateway:
                 patience = time.monotonic() + model_memory.UNLOAD_GRACE
             if not inside or time.monotonic() > patience:
                 return
+            why = "reply" if answering else "room"
             time.sleep(0.1)
 
-    def delete_local_model(self, model: str) -> tuple[dict, int]:
+    def delete_local_model(self, model: str, then: str = "") -> tuple[dict, int]:
+        """Delete a model from this computer. *then* is the one the question before it named as
+        the next to answer."""
         model = (model or "").strip()
         big = local_models.is_big(model)
         if not (
@@ -3245,18 +3396,34 @@ class Gateway:
                 magnitude.engine.delete(local_models.bare(model))
                 return
             client = _build_client(self.config, "ollama")
+            if client.is_frozen():
+                # It keeps the request and carries it out when it comes to. The page was told that
+                # it had failed, after 40 seconds, and later the model was gone (Dec 2026).
+                raise OllamaError(
+                    "Ollama isn't answering, so nothing was deleted. Try again in a moment."
+                )
             # Ollama deletes the files without freeing the model first, and Windows won't
             # remove a file a running model still has open.
             self.model_memory.free(model)
             client.delete_model(model)
 
         try:
-            changed, status = self._delete_model(model, remove)
+            changed, status = self._delete_model(model, remove, then)
         except (OllamaError, RuntimeError) as exc:
             return {"error": str(exc)}, 502
         if status != 200:
             return changed, status
-        return {**self.installed_models(), "settings": self.get_settings(), **changed}, 200
+        listed = self.installed_models(patience=12.0)
+        return {**listed, "settings": self.get_settings(), **changed}, 200
+
+    def _as_listed(self, spec: str) -> str:
+        """*spec* as the lists have that model: "qwen3", from a settings file written by hand or an
+        old chat, is "qwen3:latest" there. The page compares the names letter by letter."""
+        names = _all_models(self.config, cached_only=True).get("ollama") or []
+        if spec in names or _parse_model(spec)[0] != "ollama":
+            return spec
+        key = self._model_id(spec)
+        return next((name for name in names if self._model_id(name) == key), spec)
 
     @staticmethod
     def _model_id(spec: str) -> str:
@@ -3264,7 +3431,9 @@ class Gateway:
         provider, name = _parse_model((spec or "").strip())
         return model_memory.model_key(name) if provider == "ollama" else f"{provider}:{name}"
 
-    def _delete_model(self, spec: str, remove: Callable[[], None]) -> tuple[dict, int]:
+    def _delete_model(
+        self, spec: str, remove: Callable[[], None], then: str = ""
+    ) -> tuple[dict, int]:
         """Delete a local model with *remove*, switching to another if it is the selected one.
 
         Only a reply being written counts as "in use". Until Dec 2026 being the selected model
@@ -3272,9 +3441,14 @@ class Gateway:
         lock is held throughout, so no message can start on a model that is going away.
         """
         key = self._model_id(spec)
-        busy = {"error": "This model is writing a reply. Stop it or let it finish, then delete."}
+        # True while a model is only being loaded for a message, too, and of the one for the next.
+        busy = {
+            "error": "A message is being answered. Stop that or let it finish, then delete this model."
+        }
         selected = key == self._model_id(self._model_spec)
-        if selected and not self._turn_lock.acquire(blocking=False):
+        # The one that writes can be another: picking a model during a reply is for the next one.
+        needed = selected or key == self._model_id(self._spec_of(self.engine))
+        if needed and not self._turn_lock.acquire(blocking=False):
             return busy, 409
         try:
             with self._actors_lock:
@@ -3285,39 +3459,61 @@ class Gateway:
                     return busy, 409
                 for chat_id in mine:
                     del self._actors[chat_id]
-            self._end_errands("Its model was deleted meanwhile.", spec)
+            self._end_errands("Its model was deleted meanwhile.", only=spec)
             remove()
-            if not selected:
+            default = key == self._model_id(self.default_model)
+            if not (selected or default):
                 return {}, 200
-            following = self._model_after(key)
-            if following:
-                error = self.set_model(following).get("error")
-                if error:
-                    _log.warning("switching to %s after a delete: %s", following, error)
-            else:
-                self._select_no_model()
+            following = self._model_after(spec, self.installed_models()["models"], then)
+            if not selected:
+                # Another chat's model, but what new chats begin with. They would have begun with
+                # the open chat's instead, which can be one of a cloud provider.
+                self._set_default(following)
+                return {}, 200
+            self._go_on_with(following)
             return {"switched": True, "model": self._model_spec}, 200
         finally:
-            if selected:
+            if needed:
                 self._turn_lock.release()
-            self._refresh_model_list()
 
-    def _model_after(self, deleted: str) -> str:
-        """The model to select once *deleted* is gone, or "" when no other is on this computer.
+    def _model_after(self, deleted: str, models: list[dict], named: str = "") -> str:
+        """The one of *models* that answers once *deleted* is gone, "" when no other can.
+
+        One that is in memory now; else the one last used; else the best that runs well here; and
+        only then the rest, the lightest first. It was the newest one, which left somebody who
+        deleted a small model with a 70B one, at a word per second (Dec 2026). The one *named* in
+        the question before the delete stands, whatever has changed since.
 
         Never a cloud one: that would send the next message off this computer, and maybe bill
         for it, because of a delete.
         """
         # From the list people see: Magnitude also knows the files in Ollama's folder, and
         # picking its copy would select a model that no list shows.
-        models = [
-            m["name"]
-            for m in self.installed_models()["models"]
+        able = {
+            self._model_id(m["name"]): m
+            for m in models
             if m["can_chat"] and not (m.get("remote") or m["unsupported"])
+        }
+        able.pop(self._model_id(deleted), None)
+        if self._model_id(named) in able:
+            return able[self._model_id(named)]["name"]
+        inside = [
+            self._model_id(row["name"])
+            for row in (self.memory_status()["models"] if len(able) > 1 else [])
+            if row["state"] == "loaded"
         ]
-        # The engine that ran the deleted one first: it is already going.
-        models.sort(key=lambda m: local_models.is_big(m) != local_models.is_big(deleted))
-        return next((m for m in models if self._model_id(m) != deleted), "")
+        able = {key: able[key] for key in inside if key in able} or able
+        if len(able) > 1:
+            for chat in sessions.list_all():  # the last one first
+                if self._model_id(chat["model"]) in able:
+                    return able[self._model_id(chat["model"])]["name"]
+
+        def rank(m: dict) -> tuple[int, int]:
+            if m["fit"] == "good":
+                return 0, -m["size"]
+            return {"no": 2}.get(m["fit"], 1), m["size"]
+
+        return min(able.values(), key=rank)["name"] if able else ""
 
     def _select_no_model(self) -> None:
         """The last model is gone. An empty choice is one the app opens with, where the deleted
@@ -3326,49 +3522,89 @@ class Gateway:
             self._model_spec = self.agent.model = ""
             if self._active_emit is None:
                 self._use_chosen_model()
-        self.config["model"] = ""
-        self._persist_command_config()
+            self._set_default("")
 
     @property
     def model(self) -> str:
-        """The chosen model's spec, "" while there is none."""
+        """The model that answers next in the open chat, "" while there is none."""
         return self._model_spec
+
+    @property
+    def default_model(self) -> str:
+        """The model a new chat begins with: the one the person last chose for themselves.
+
+        An opened chat brings its own model along. Until Dec 2026 that one was then used for
+        every new chat as well.
+        """
+        on_file = _model_on_file()
+        if on_file is not None and on_file != self._model_seen_on_file:
+            # Chosen in a terminal since. Both share config.json, and the last choice counts.
+            self._model_seen_on_file = on_file
+            _config.set_for_this_run(self.config, "model", on_file)
+        return str(self.config.get("model") or "").strip()
+
+    def _set_default(self, model: str) -> str | None:
+        """Keep *model* as the person's own choice. Returns what to tell them if it isn't saved."""
+        self.config["model"] = model
+        if isinstance(self.config, _config.Config):
+            # Written even when this run has had it all along: the file may say another one,
+            # chosen in a terminal since or passed over by CAGENTIC_MODEL.
+            self.config.base.pop("model", None)
+        error = self._persist_command_config()
+        if not error:
+            self._model_seen_on_file = model
+        return error
 
     def choose_first_model(self, spec: str) -> bool:
         """Choose *spec* if there is no model yet. Whoever asked for one meanwhile was first."""
         with self._model_lock:
             if self._model_spec or not spec:
                 return False
-            return not self.set_model(spec).get("error")
+            return not self._choose(spec).get("error")
 
     def _model_for_chat(self, spec: str) -> str:
-        """A saved chat's own model, or the selected one if its model has been deleted.
+        """A saved chat's own model, or one to stand in for it when that can't answer: it was
+        deleted, or its provider has no key any more. The chat can still be read and go on.
 
-        The same without a key for it: the chat can still be read, and go on with another model.
+        That is what new chats begin with, else the model used last. Not a cloud model where the
+        chat's own ran on this computer, as long as another one here can answer: opening a chat
+        is no reason to send it to a company.
         """
-        spec = str(spec or "").strip()
-        if not spec or self._model_id(spec) == self._model_id(self._model_spec):
-            return self._model_spec
-        provider, name = _parse_model(spec)
-        if provider in _PROVIDER_NAMES:
-            try:
-                _build_client(self.config, provider)
-            except MissingKeyError:
-                return self._model_spec
-        if provider == "magnitude":
-            known = [m["id"] for m in magnitude.engine.known_models()]
-            return spec if name in known else self._model_spec
-        if provider != "ollama":
+        spec, chosen = str(spec or "").strip(), self._model_spec
+        if not spec or self._model_id(spec) == self._model_id(chosen):
+            return chosen
+        if not self._why_not(spec):
             return spec
-        key = self._model_id(spec)
-        cached = _all_models(self.config, cached_only=True).get("ollama") or []
-        if any(self._model_id(m) == key for m in cached):
-            return spec
-        try:
-            names = _build_client(self.config, "ollama").list_models()
-        except Exception:
-            return spec  # Ollama is down: that says nothing about the model
-        return spec if any(self._model_id(m) == key for m in names) else self._model_spec
+        able = [m for m in (self.default_model, chosen) if m and not self._why_not(m)]
+        for model in able:
+            if _sent_to(spec) or not _sent_to(model):
+                return model
+        here = self._model_after(spec, self.installed_models()["models"])
+        return here or next(iter(able), chosen)
+
+    def _stands_in_for(self) -> dict | None:
+        """The model this chat was with and why another one answers in it now, for the page to say.
+        It stays the chat's own until it is written on, for when that model is back."""
+        own = str(self.session.get("model") or "")
+        if not own or self._model_id(own) == self._model_id(self._model_spec):
+            return None
+        if not self.engine.messages or not self._why_not(own):
+            return None
+        provider = _parse_model(own)[0]
+        found = _on_this_computer(self.config, hurry=True)
+        gone = self._is_gone(own, set(), ollama_answered=not found.problem) and self._model_id(
+            own
+        ) not in {self._model_id(m["name"]) for m in (*found.ollama, *found.magnitude)}
+        return {"model": own, "why": "no_key" if provider in CLOUD else "gone" if gone else "cant"}
+
+    def _go_on_with(self, spec: str) -> None:
+        """Have *spec* take over from the selected model, which can't answer any more; "" for none.
+        The open chat keeps the name of the one it was with."""
+        own = self.session.get("model")
+        if not spec or self.set_model(spec).get("error"):
+            self._select_no_model()
+        if self._stored_messages(self.engine):
+            self.session["model"] = own
 
     # -- pairing ------------------------------------------------------------
 
@@ -3586,6 +3822,10 @@ class Gateway:
             switched = self.set_model(str(data["model"]))
             if switched.get("error"):
                 return {**self.get_settings(), "error": switched["error"]}
+        if data.get("default_model"):
+            refused = self._set_default_model(str(data["default_model"]))
+            if refused:
+                return {**self.get_settings(), "error": refused}
         if "temperature" in data:
             try:
                 raw_temperature = data["temperature"]
@@ -3707,14 +3947,22 @@ class Gateway:
             elif enabled is not None:
                 # Read once, when the gateway binds: the page says it applies after a restart.
                 _config.set_value(cfg, "gateway.lan", enabled)
-        providers_changed = False
         if "ollama_host" in data:
             error = self._update_ollama_host(data["ollama_host"])
             if error:
                 errors.append(error)
             else:
-                providers_changed = True
-        for provider in ("openai", "anthropic"):
+                # So that its models are in every list by the answer. Where nothing answers, the
+                # page goes on asking; that is no reason to hold the button back for long.
+                _on_this_computer(cfg, patience=4.0)
+        cloud: dict[str, str | None] = {}  # what is new, by its place in the config
+        before = len(errors)
+        if "openai_base_url" in data:
+            try:
+                cloud["openai.base_url"] = cloud_address(str(data.get("openai_base_url") or ""))
+            except ValueError:
+                errors.append(f"That address can't be used. It should look like {OPENAI_URL}")
+        for provider in CLOUD:
             field = f"{provider}_api_key"
             if field not in data:
                 continue
@@ -3723,27 +3971,27 @@ class Gateway:
                 errors.append(f"{field} must be text")
                 continue
             # Empty removes the saved key. The key is stored and never sent back.
-            key = _pasted_key(raw_key or "") or None
-            if key and (len(key) > 512 or not key.isascii() or any(ch.isspace() for ch in key)):
+            pasted = _pasted_key(raw_key or "")
+            if len(pasted) > 512 or not pasted.isascii() or any(ch.isspace() for ch in pasted):
                 errors.append(
                     "That doesn't look like an API key. Copy it again and paste only the key."
                 )
                 continue
-            _config.set_value(cfg, f"providers.{provider}.api_key", key)
-            providers_changed = True
-        if "openai_base_url" in data:
-            base_url = str(data.get("openai_base_url") or "").strip()
-            if not base_url:
-                base_url = "https://api.openai.com/v1"
-            if urlparse(base_url).scheme in ("http", "https") and urlparse(base_url).netloc:
-                _config.set_value(cfg, "providers.openai.base_url", base_url.rstrip("/"))
-                providers_changed = True
-            else:
-                errors.append("The OpenAI base URL must start with http:// or https://")
-        if providers_changed:
-            # Ask every provider again, so a new key's models are in the picker by
-            # the time this request returns rather than a minute later.
-            self._refresh_model_list()
+            saved_at = _config.get_value(cfg, "providers.openai.base_url") or OPENAI_URL
+            wrong = _wrong_company(pasted, provider, cloud.get("openai.base_url") or str(saved_at))
+            if wrong:
+                errors.append(wrong)
+                continue
+            cloud[f"{provider}.api_key"] = pasted or None
+        if len(errors) > before:
+            cloud.clear()  # one without the other would send a key to a company it isn't for
+        for place, new in cloud.items():
+            _config.set_value(cfg, f"providers.{place}", new)
+        if cloud:
+            # Asked now, so that the answer says whether the key works and its models are in the
+            # menu by then. Only these: a frozen Ollama held "Save" back for twelve seconds.
+            for provider in sorted({place.partition(".")[0] for place in cloud}):
+                self._check_key(provider)
             self._use_new_key()
         # Said out loud: this used to go to the log only, so Settings answered "Saved" on a full
         # disk or a read-only folder and the change was gone after a restart.
@@ -3775,25 +4023,39 @@ class Gateway:
         return errors
 
     def tuning_status(self) -> dict:
-        """What the active local model allows, and how it is loaded right now.
+        """What the active local model allows.
 
         This is what makes the dials more than guesses: the longest context the
-        model supports, how many layers it has, the values its author set, and
-        whether it currently fits on the graphics card.
+        model supports, how many layers it has, and the values its author set. How it
+        is loaded right now is in `memory_status`, for this page as for every other.
         """
         provider, name = _parse_model(self._model_spec)
         if provider != "ollama" or not name:
             return {"local": False, "model": name}
-        from .ollama_client import _is_apple_silicon
-
-        client = _build_client(self.config, "ollama")
+        limits = _build_client(self.config, "ollama").model_limits(name)
         return {
             "local": True,
-            "unified": _is_apple_silicon(),
             "model": name,
-            "limits": client.model_limits(name),
-            "loaded": client.model_vram_status(name),
+            "limits": limits,
+            # What an empty box for the context length gives this model.
+            "auto_context": min(tuning.AUTO_CONTEXT, limits.get("context") or tuning.AUTO_CONTEXT),
+            "longest": self._longest_context(name, limits.get("context") or 0),
         }
+
+    def _longest_context(self, name: str, made_for: int) -> dict[str, int | None]:
+        """How long a context this computer has room for with an installed model."""
+        key = self._model_id(name)
+        m = next((m for m in self._models_here() if self._model_id(str(m["name"])) == key), {})
+        raw_details = m.get("details")
+        details: dict = raw_details if isinstance(raw_details, dict) else {}
+        hw, _ = self._computer()
+        return hardware.longest_context(
+            hw,
+            0 if m.get("remote_host") else int(m.get("size") or 0),
+            made_for or int(tuning.BY_NAME["num_ctx"].high),
+            name=name,
+            architecture=str(details.get("family") or ""),
+        )
 
     # ------------------------------------------------------------- memory ----
 
@@ -4160,19 +4422,27 @@ class Gateway:
             self._turn_lock.release()
 
     def set_model(self, model: str) -> dict:
-        """Switch the active model instantly (used by the header dropdown).
+        """Choose the model of the open chat, and with it of the new chats from now on.
 
         Accepts plain model names (Ollama) or 'provider:model' strings
-        (e.g. 'openai:gpt-4o', 'anthropic:claude-opus-4-8').
+        (e.g. 'openai:gpt-4o', 'anthropic:claude-opus-4-8'). One that can't answer is refused, and
+        the model there is stays.
         """
         model = (model or "").strip()
         if not model:
             return {"model": self._model_spec}
-        error = self._activate_model(model)
-        if error:
-            return {"error": error, "model": self._model_spec}
-        self.config["model"] = self._model_spec
-        save_error = self._persist_command_config()
+        problem = self._why_not(model)
+        if problem:
+            return {"error": problem, "model": self._model_spec}
+        return self._choose(model)
+
+    def _choose(self, model: str) -> dict:
+        with self._model_lock:  # so that chat, default and client are of one choice
+            error = self._activate_model(model)
+            if error:
+                return {"error": error, "model": self._model_spec}
+            self.session["model"] = self._model_spec
+            save_error = self._set_default(self._model_spec)
         if save_error:
             return {"error": save_error, "model": self._model_spec}
         if self._active_emit is not None and not self._waiting:
@@ -4180,9 +4450,47 @@ class Gateway:
             return {"model": self._model_spec, "after_reply": True}
         return {"model": self._model_spec}
 
+    def _set_default_model(self, model: str) -> str | None:
+        """Choose the model of new chats alone (Settings). The open chat keeps the one it has,
+        unless nothing was said in it yet: then it is a new one. Returns what is wrong, if anything.
+        """
+        if not self._stored_messages(self.engine):
+            return self.set_model(model).get("error")
+        return self._why_not(model) or self._set_default(model.strip())
+
+    # How long a click waits to hear whether its model is there.
+    GLANCE = 0.3
+
+    def _why_not(self, spec: str) -> str:
+        """Why this model can't answer, as a sentence; "" when it can, or when nobody knows.
+
+        Only what is certain counts. An engine that is off or slow says nothing about its models:
+        they are still on the disk.
+        """
+        provider, _ = _parse_model(spec)
+        try:
+            _build_client(self.config, provider)
+        except RuntimeError as exc:
+            return client_problem(provider, exc)
+        if provider in _PROVIDER_NAMES:
+            return ""
+        name, key = model_display_name(spec)[0], self._model_id(spec)
+        found = _on_this_computer(self.config, patience=self.GLANCE)
+        listed = {self._model_id(m["name"]): m for m in (*found.ollama, *found.magnitude)}
+        if key in listed:
+            if not can_chat(listed[key]):
+                return f"{name} is made for searching texts, so it can't chat."
+            return re.sub(r"^It\b", name, str(listed[key].get("unsupported") or ""))
+        if not self._is_gone(spec, set(), ollama_answered=not found.problem):
+            return ""
+        arriving = [row["model"] for row in self.list_pulls() if row["state"] == "running"]
+        if key in map(self._model_id, arriving):
+            return f"{name} is still being downloaded."
+        return f"{name} isn't on this computer. Download it under Models, or choose another one."
+
     def _activate_model(self, model_spec: str) -> str | None:
-        """Choose a model, which answers from the next message on."""
-        model_spec = str(model_spec or "").strip()
+        """Have the open chat answered by this model, from the next message on."""
+        model_spec = self._as_listed(str(model_spec or "").strip())
         provider, model_name = _parse_model(model_spec)
         if not model_name:
             return "model name is required"
@@ -4208,17 +4516,20 @@ class Gateway:
             self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
         # Without its key at the start the app runs without a model, and the choice is still there.
         chosen = self._model_spec or str(self.config.get("model") or "")
-        if _parse_model(chosen)[0] not in _PROVIDER_NAMES:
-            return
-        if self._activate_model(chosen) is None:
-            self.start_problem = ""
-            return
-        if not self._model_spec:
-            return
-        # Without a key none of its models can answer, as if this one had been deleted.
-        following = self._model_after(self._model_spec)
-        if not following or self.set_model(following).get("error"):
-            self._select_no_model()
+        own = str(self.session.get("model") or "")
+        if _parse_model(own)[0] in CLOUD and self._stored_messages(self.engine):
+            chosen = own  # another one may have stood in for it while it had no key
+        if _parse_model(chosen)[0] in CLOUD:
+            if self._activate_model(chosen) is None:
+                self.start_problem = ""
+            elif self._model_id(chosen) == self._model_id(self._model_spec):
+                # Without a key none of its models can answer, as if this one had been deleted.
+                self._go_on_with(self._model_after(chosen, self.installed_models()["models"]))
+        provider = _parse_model(self.default_model)[0]
+        if self._model_spec and provider in CLOUD and not cloud_key(self.config, provider):
+            # The open chat has another model, but new ones would begin with one of these.
+            following = self._model_after(self.default_model, self.installed_models()["models"])
+            self._set_default(following)
 
     def _use_chosen_model(self) -> None:
         """Give the chat's engine the chosen model.
@@ -4236,7 +4547,9 @@ class Gateway:
             # one. Left to the new model, a private chat with a local one went to a company
             # when New chat was pressed (Dec 2026). The model that was told can still do it.
             self.engine.maybe_learn(ending=True)
-            self.engine.learner.restart(self.engine.messages)
+            told = self.engine.messages
+            # A question still waiting for its model to load is the new one's to answer, and to read.
+            self.engine.learner.restart(told[:-1] if self._waiting else told)
         self.engine.client = self.agent.client
         self.engine.model = self.agent.model
         self.agent.state.update(active_model_spec=self._model_spec)
@@ -4263,6 +4576,8 @@ class Gateway:
             self._active_emit = emit
             self._in_turn = True
             self._use_chosen_model()
+            if self._model_spec:
+                self.session["model"] = self._model_spec  # the chat goes on with this one
         self._thread_context.emit = emit
 
     def _end_reply(self) -> None:
@@ -4771,7 +5086,9 @@ class Gateway:
                 told = now
                 emit("model", dict(now))
 
-        self._waiting = engine is self.engine
+        if engine is self.engine:  # and not a routine's, which can end while a message waits
+            self._waiting = True
+        pushed_out = False
         try:
             while not call.ended:
                 if engine is self.engine:
@@ -4794,13 +5111,20 @@ class Gateway:
                 state = row.get("state", "")
                 if state == "loaded" and (waiting or not row.get("reload")):
                     break
+                if waiting and state == "unloading" and row["waits_for"] == "reply":
+                    break  # Unload, pressed just as it was in: it goes after this answer
                 if known is False and not row:
                     break  # a server that doesn't say what is loaded: just ask the model
                 if waiting and state == "error":
                     raise _NoReply(row["error"], row["code"])
                 if waiting and known and not row:
-                    name = model_display_name(spec)[0]
-                    raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
+                    if local_models.is_big(spec) or self.model_memory.was_cancelled(engine.model):
+                        name = model_display_name(spec)[0]
+                        raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
+                    if pushed_out:
+                        break  # Ollama keeps a model for as long as it answers, so just ask
+                    # Another program's model needed the room, and took it between two looks.
+                    pushed_out, waiting = True, ""
                 if state == "loading":
                     waiting = spec
                     tell("loading", row.get("waits_for") or "", row.get("file_size") or 0)
@@ -4815,7 +5139,8 @@ class Gateway:
             call.hang_up()  # nobody is left to read an answer
             raise
         finally:
-            self._waiting = False
+            if engine is self.engine:
+                self._waiting = False
             if call.ended and began:
                 self._stop_loading(began)
         if call.ended:
@@ -5051,6 +5376,49 @@ class Gateway:
             _log.warning("gateway slash command failed: /%s", cmd, exc_info=True)
             return {"ok": False, "text": f"command failed: {type(exc).__name__}: {exc}"}
 
+    def _model_command(self, typed: str | None) -> dict:
+        """`/models` (None) and `/model <number or words>`, about the models of the menu.
+
+        They had a list of their own: only the current provider's, with models that can't chat.
+        """
+        from .model_choice import Model, find
+
+        groups = self.model_catalog()["groups"]
+        rows = [Model(m["spec"], m["name"], m["owner"]) for g in groups for m in g["models"]]
+        if typed == "":
+            return {"ok": True, "text": f"This chat is with {self._model_spec or 'no model yet'}."}
+
+        def lines(shown: list[Model]) -> list[str]:
+            return [
+                f"  {rows.index(m) + 1}. {m.spec}" + ("  (active)" if m.spec == current else "")
+                for m in shown
+            ]
+
+        current = self._as_listed(self._model_spec)
+        if typed is None:
+            text = "\n".join(["available models:", *lines(rows)]) if rows else "no models yet"
+            return {"ok": True, "text": text, "models": [m.spec for m in rows]}
+        number = typed.removeprefix("#")
+        if number.isdecimal():
+            found = rows[int(number) - 1 : int(number)] if int(number) else []
+            if not found:
+                return {"ok": False, "text": f"There is no model {number}. /models lists them."}
+        else:
+            found = find(typed, rows)
+        if len(found) > 1:
+            some = [*lines(found[:8]), *([f"  and {len(found) - 8} more"] if found[8:] else [])]
+            text = "\n".join([f"{len(found)} models fit that. Type more of the name:", *some])
+            return {"ok": False, "text": text, "models": [m.spec for m in found]}
+        spec = found[0].spec if found else typed
+        if not found and not _sent_to(spec) and not self._why_not(spec):
+            # Its engine is off, so nobody can say. The list is what it had last.
+            return {"ok": False, "text": f"No model here is called {typed}. /models lists them."}
+        result = self.set_model(spec)
+        if "error" in result:
+            return {"ok": False, "text": result["error"]}
+        name = model_display_name(result["model"])[0]
+        return {"ok": True, "text": f"{name} answers from here on.", "model": result["model"]}
+
     def _handle_cmd(self, cmd: str, arg1: str = "", arg2: str = "") -> dict:
         """Execute a slash command from the web UI and return a result dict.
 
@@ -5103,59 +5471,8 @@ class Gateway:
             finally:
                 self._turn_lock.release()
 
-        if cmd == "model":
-            if not full_arg:
-                return {
-                    "ok": True,
-                    "text": (
-                        f"current model: {self._model_spec or 'none'}\n"
-                        "use /models, then /model <number|unique words>"
-                    ),
-                }
-            try:
-                available_models = agent.client.list_models()
-            except Exception:
-                available_models = []
-            resolved, matches = _resolve_model_selector(full_arg, available_models)
-            if resolved is None and matches:
-                lines = [f"'{full_arg}' matches more than one model:"]
-                for index, model_name in enumerate(available_models, 1):
-                    if model_name in matches:
-                        lines.append(f"  {index}. {model_name}")
-                lines.append("add another word, or use /model <number>")
-                return {"ok": False, "text": "\n".join(lines), "models": matches}
-            if resolved is None and available_models and _parse_model(full_arg)[0] == "ollama":
-                return {
-                    "ok": False,
-                    "text": f"no installed model matches '{full_arg}' — use /models",
-                }
-            selected_model = resolved or full_arg
-            result = self.set_model(selected_model)
-            if "error" in result:
-                return {"ok": False, "text": result["error"]}
-            return {
-                "ok": True,
-                "text": f"model → {result['model']}",
-                "model": result["model"],
-            }
-
-        if cmd == "models":
-            try:
-                models = agent.client.list_models()
-            except Exception as e:
-                return {"ok": False, "text": f"could not list models: {e}"}
-            if not models:
-                return {
-                    "ok": True,
-                    "text": "no models reported by the current provider",
-                    "models": [],
-                }
-            lines = ["available models:"]
-            for index, model in enumerate(models, 1):
-                _, bare_name = _parse_model(model)
-                active = model == self._model_spec or bare_name == self.engine.model
-                lines.append(f"  {index}. {model}{'  (active)' if active else ''}")
-            return {"ok": True, "text": "\n".join(lines), "models": models}
+        if cmd in ("model", "models"):
+            return self._model_command(full_arg if cmd == "model" else None)
 
         if cmd == "diag":
             groups = (
@@ -6028,6 +6345,10 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/models/pull/dismiss":
             self._json(self._gw().dismiss_pull(str(self._body().get("model") or "")))
             return
+        if path == "/api/providers/check":
+            result = gw.check_provider(str(self._body().get("provider") or ""))
+            self._json(result, 400 if "error" in result else 200)
+            return
         if path == "/api/ollama/start":
             problem = gw.start_ollama()
             self._json({"error": problem} if problem else {"ok": True}, 502 if problem else 200)
@@ -6045,7 +6366,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/models/delete":
             data = self._body()
-            result, status = self._gw().delete_local_model(str(data.get("model") or ""))
+            result, status = self._gw().delete_local_model(
+                str(data.get("model") or ""), str(data.get("then") or "")
+            )
             self._json(result, status=status)
             return
         if path == "/api/model":

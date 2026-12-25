@@ -2777,7 +2777,7 @@ body {
   content: ""; position: absolute; left: 0; bottom: 0; height: 2px; width: 100%;
   background: var(--text-dim); transform-origin: left; transform: scaleX(0);
 }
-.mb-toast.show::after { animation: toastTimer 3.2s linear forwards; }
+.mb-toast.show::after { animation: toastTimer var(--toast-time, 3.2s) linear forwards; }
 .mb-toast.err { background: var(--panel-bg); color: var(--text); border-color: var(--hot); }
 .mb-toast.err::after { background: var(--hot); }
 @keyframes toastTimer { from { transform: scaleX(1); } to { transform: scaleX(0); } }
@@ -2874,7 +2874,6 @@ body {
 /* Toast with one action (Undo): text and button on one line; the toast takes
    clicks only then, and its timer bar runs for the longer wait. */
 .mb-toast.app-toast.has-action { display: flex; align-items: center; gap: var(--s-3); pointer-events: auto; text-align: left; }
-.mb-toast.app-toast.has-action.show::after { animation-duration: 6.4s; }
 .toast-act {
   flex-shrink: 0; padding: 2px var(--s-2); background: none; border: 1px solid var(--border-h);
   border-radius: var(--r-control); color: var(--text); font: 600 var(--fs-xs) var(--ui); cursor: pointer;
@@ -3185,6 +3184,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* What the model is doing in memory matters more than its size on the disk. */
 .mem-detail:not(.hidden) + .mm-facts { display: none; }
 .mem-detail.is-bad, .mm-facts.is-bad { color: var(--hot); }
+.mm-item.cant .mm-name { color: var(--text-dim); }
 .mem-detail.is-in::before {
   content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px;
   border-radius: var(--r-pill); background: var(--ok); vertical-align: 1px;

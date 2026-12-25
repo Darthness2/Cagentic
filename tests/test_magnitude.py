@@ -25,6 +25,7 @@ from cagentic.magnitude_client import MagnitudeClient
 from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 MODEL = "hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf"
+OTHER = "hf:unsloth/Other-8B-A1B-GGUF/Other-8B-A1B-Q4_K_M.gguf"
 
 
 def record(state, **over):
@@ -74,6 +75,9 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(magnitude, "_home", lambda: tmp_path / "home")
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(magnitude, "engine", magnitude.Engine())
+    monkeypatch.setattr(magnitude_client, "_contexts", {})
+    monkeypatch.setattr(magnitude_client, "_always_think", set())
+    monkeypatch.setattr(magnitude_client, "_sees", {})
 
 
 # -- the chat protocol ------------------------------------------------------
@@ -91,19 +95,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        data = [{"id": MODEL, "context_length": 131072}]
-        self._send(200, json.dumps({"object": "list", "data": data}).encode())
+        body = {"object": "list", "data": self.server.models}
+        self._send(200, json.dumps(body).encode())
 
     def do_POST(self):
         size = int(self.headers["Content-Length"])
-        self.server.bodies.append(json.loads(self.rfile.read(size)))
-        self._send(*self.server.reply)
+        body = json.loads(self.rfile.read(size))
+        self.server.bodies.append(body)
+        reply = self.server.reply
+        self._send(*(reply(body) if callable(reply) else reply))
 
 
 @pytest.fixture()
 def server():
     httpd = HTTPServer(("127.0.0.1", 0), _Handler)
     httpd.bodies = []
+    httpd.models = [{"id": MODEL, "context_length": 131072}]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield httpd
     httpd.shutdown()
@@ -183,6 +190,119 @@ def test_a_prompt_that_is_too_long_reaches_the_engines_recovery(server, said):
     assert _context_overflow(str(caught.value)) == (9000, 4096)
 
 
+def _refusal(code, message, status=400):
+    return status, json.dumps({"error": {"message": message, "code": code}}).encode()
+
+
+# What 0.3.51 answered, and what a person needs to know.
+RAW = [
+    ("worker_exited", "worker lost: the worker ended", "crashed", "The model crashed"),
+    ("model_instance_stopped", "model unloaded: shutdown", "other", "was unloaded before"),
+    (
+        "model_not_found",
+        f"Model '{MODEL}' is not installed. Currently loaded: …",
+        *("not_installed", "isn't installed"),
+    ),
+    ("memory_shortage", "needs 21 GiB", "no_memory", "ran out of memory"),
+    ("weight_read_failed", "pread: Input/output error (os error 5)", "other", "Check the drive"),
+]
+
+
+@pytest.mark.parametrize("raw, message, code, words", RAW)
+def test_what_went_wrong_is_said_in_words_for_people(server, raw, message, code, words):
+    # "worker lost: the worker ended" was the whole answer to a message, and the page had no idea
+    # what to offer.
+    for reply in (
+        _refusal(raw, message),
+        _stream(_delta(content="Hel"), json.loads(_refusal(raw, message)[1])),
+    ):
+        server.reply = reply
+        with pytest.raises(OllamaError) as told:
+            list(_client(server).chat_stream_assembled(MODEL, ASK))
+        assert (told.value.code, message in str(told.value)) == (code, False)
+        assert words in str(told.value)
+        assert not told.value.retry  # by itself: that would load the model once more, unseen
+
+
+def test_a_load_can_take_as_long_as_another_models_answer_and_be_called_off(monkeypatch, tmp_path):
+    # Its command returns only then. After 60 s that was "Magnitude took too long to answer".
+    script = tmp_path / "magnitude.py"
+    script.write_text("import time, sys\ntime.sleep(0 if 'context' in sys.argv else 30)", "utf-8")
+    monkeypatch.setattr(magnitude, "executable", lambda: sys.executable)
+    run = magnitude.Engine._run
+    monkeypatch.setattr(
+        magnitude.Engine, "_run", lambda self, *a, **k: run(self, str(script), *a, **k)
+    )
+    began, looks = time.monotonic(), iter([True, True, False])
+    with pytest.raises(magnitude.MagnitudeError):
+        magnitude.engine.act("load", MODEL, lambda: next(looks, False))
+    assert 0.4 < time.monotonic() - began < 10
+
+
+def test_a_load_that_failed_says_the_same(cli):
+    failed = {
+        "code": "worker_exited",
+        "message": "worker diagnostics: INFO tuned",
+        "retryable": True,
+    }
+    short = {"_tag": "MemoryShortage", "code": "memory_shortage", "message": "x"}
+    short["shortage"] = {"requiredBytes": 30 * 10**9, "availableBytes": 12 * 10**9}
+    cli.models = [
+        record({"_tag": "Installed", "residencyState": {"_tag": "Failed", "failure": f}})
+        for f in (failed, short)
+    ]
+    crashed, full = magnitude.engine.rows()
+    assert crashed["error"].startswith("The model crashed") and crashed["code"] == "crashed"
+    assert "it needs 30 GB and 12 GB is free" in full["error"] and full["code"] == "no_memory"
+
+
+def test_a_picture_goes_along(server):
+    # It was left out without a word, and the model described a picture it had never seen.
+    call = {"id": "c1", "function": {"name": "look", "arguments": {}}}
+    server.reply = _stream(_delta("stop", content="Red."))
+    chat = [
+        {"role": "user", "content": "And this?", "images": ["/9j/abc", "iVBORdef"]},
+        {"role": "user", "content": "Be brief."},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "name": "look", "content": "taken", "images": ["iVBORxyz"]},
+    ]
+    list(_client(server).chat_stream_assembled(MODEL, chat))
+    asked, _call, taken, shown = server.bodies[-1]["messages"]
+    jpeg, png = (part["image_url"]["url"] for part in asked["content"][1:])
+    assert asked["content"][0] == {"type": "text", "text": "And this?\nBe brief."}
+    assert (jpeg, png) == ("data:image/jpeg;base64,/9j/abc", "data:image/png;base64,iVBORdef")
+    assert taken["content"] == "taken" and shown["role"] == "user"
+    assert shown["content"][0]["image_url"]["url"].endswith("iVBORxyz")
+
+
+def test_a_picture_is_never_mistaken_for_text_that_a_tool_read(server):
+    # What a Windows program writes as UTF-16 has a zero byte on either side of every digit.
+    read = "a5b".encode("utf-16-le").decode("latin-1")
+    calls = [{"id": f"c{n}", "function": {"name": "look", "arguments": {}}} for n in range(2)]
+    server.reply = _stream(_delta("stop", content="Red."))
+    chat = [
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        {"role": "tool", "name": "look", "content": read},
+        {"role": "tool", "name": "look", "content": "taken", "images": ["iVBORxyz"]},
+        {"role": "user", "content": "And now?"},
+    ]
+    list(_client(server).chat_stream_assembled(MODEL, chat))
+    _calls, first, second, asked = server.bodies[-1]["messages"]
+    assert (first["content"], second["content"]) == (read, "taken")
+    words, picture = asked["content"]
+    assert words["text"] == "And now?" and picture["image_url"]["url"].endswith("iVBORxyz")
+    list(_client(server).chat_stream_assembled(MODEL, [*chat[:2], chat[3]]))
+    assert server.bodies[-1]["messages"][1]["content"] == read
+
+
+@pytest.mark.parametrize(
+    "takes, sees", [(["text"], False), (["text", "image"], True), (None, None)]
+)
+def test_whether_a_model_can_see_is_known_from_its_listing(server, takes, sees):
+    server.models = [{"id": MODEL, "architecture": {"input_modalities": takes}}]
+    assert _client(server).model_limits(MODEL).get("vision") is sees
+
+
 def test_dials_are_sent_under_magnitudes_names(server):
     message = {"message": {"content": "hi"}}
     server.reply = (200, json.dumps({"choices": [message]}).encode())
@@ -194,11 +314,72 @@ def test_dials_are_sent_under_magnitudes_names(server):
     assert "num_ctx" not in body and "repeat_penalty" not in body
 
 
+def _always_thinks(body):
+    """LFM2.5: what 0.3.51 says to a request that wants its thoughts left out."""
+    if body.get("enable_thinking") is False:
+        why = "reasoning cannot be disabled for this model; supported values: high"
+        return 400, json.dumps({"error": {"message": why, "code": "invalid_request"}}).encode()
+    if body.get("stream"):
+        return _stream(_delta(reasoning_content="Hm."), _delta(content="Yellow", finish="stop"))
+    message = {"message": {"content": "Colour of lemons", "reasoning_content": "Hm."}}
+    return 200, json.dumps({"choices": [message]}).encode()
+
+
+def test_a_model_that_always_thinks_answers_with_thinking_switched_off(server):
+    # Every message ended in "reasoning cannot be disabled for this model; supported values: high",
+    # and no chat with such a model ever got a name.
+    server.reply = _always_thinks
+    client = _client(server, think=False)
+    for _ in range(2):
+        done = list(client.chat_stream_assembled(MODEL, ASK))[-1][1]
+        assert done["message"]["content"] == "Yellow"
+    assert len(server.bodies) == 3  # it isn't asked for the impossible twice
+    assert client.short_answer(MODEL, "Name this chat") == "Colour of lemons"
+    assert len(server.bodies) == 4
+    # Its thoughts come first, and 32 tokens were over before the name began.
+    assert server.bodies[-1]["max_tokens"] > 300
+    client.short_answer("hf:a/b/other.gguf", "Name this chat")
+    assert server.bodies[4]["enable_thinking"] is False and server.bodies[4]["max_tokens"] == 32
+
+
+def test_whether_a_model_always_thinks_is_known_from_its_listing(server):
+    server.models = [{"id": MODEL, "context_length": 131072, "reasoning": {"mandatory": True}}]
+    server.reply = _always_thinks
+    client = _client(server, think=False)
+    client.models()
+    client.chat(MODEL, ASK)
+    assert len(server.bodies) == 1 and "enable_thinking" not in server.bodies[0]
+
+
 def test_the_context_window_is_the_one_magnitude_serves(server):
     client = _client(server)
     assert client.list_models() == [f"magnitude:{MODEL}"]
     assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 131072
     assert providers.price_for(f"magnitude:{MODEL}", {}) == (0.0, 0.0)
+
+
+def test_a_window_that_shrank_is_known_from_the_next_reply_on(server):
+    # `magnitude memory set --ram-max` made 32,768 out of 128,000 in the middle of a chat, and the
+    # meter and the shortening of the chat went by 128,000 until the app was closed.
+    server.reply = 200, json.dumps({"choices": [{"message": {"content": "hi"}}]}).encode()
+    client = _client(server)
+    client.chat(MODEL, ASK)
+    server.models = [{"id": MODEL, "context_length": 32768}]
+    client.chat(MODEL, ASK)
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 32768
+
+
+def test_a_refusal_tells_the_window(server):
+    said = "the input requires 9000 tokens but the loaded context is 4096"
+    error = {"message": said, "code": "context_length_exceeded"}
+    server.reply = 400, json.dumps({"error": error}).encode()
+    with pytest.raises(OllamaError):
+        _client(server).chat(MODEL, ASK)
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 4096
+    server.reply = _stream(_delta(content="Ok"), {"error": {**error, "message": "9 of 8000"}})
+    with pytest.raises(OllamaError):
+        list(_client(server).chat_stream_assembled(MODEL, ASK))
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 8000
 
 
 def test_a_message_starts_the_engine_once_and_says_so_when_it_cannot():
@@ -278,6 +459,8 @@ def cli(monkeypatch):
     def start(command, **_k):
         process = _Process()
         process.wait = lambda timeout=None: run(command).returncode
+        process.communicate = lambda timeout=None: (run(command).stdout, b"")
+        process.returncode = 0
         return process
 
     monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
@@ -349,6 +532,44 @@ def test_downloaded_models_are_remembered_for_when_it_is_not_running(cli, monkey
     assert later.known_models() == []
 
 
+def test_the_window_is_known_before_the_first_message_after_a_start(cli, monkeypatch):
+    # 32,768 stood in the meter until a reply had come, for a model that was loaded with 131,072.
+    spec = f"magnitude:{MODEL}"
+    assert providers.context_window_for(spec, {}) == 32768  # nothing is known of it yet
+    cli.models = [record(INSTALLED)]
+    magnitude.engine.rows()
+    assert providers.context_window_for(spec, {}) == 131072
+    # In its first minutes Magnitude tries its models out again and says nothing about them.
+    cli.models = [record(INSTALLED, servingState={"_tag": "Pending"})]
+    magnitude.engine.rows()
+    monkeypatch.setattr(magnitude_client, "_contexts", {})  # and then Cagentic is started again
+    monkeypatch.setattr(magnitude, "engine", magnitude.Engine())
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    assert providers.context_window_for(spec, {}) == 131072
+
+
+@pytest.mark.parametrize("sees", [True, False])
+def test_whether_a_model_can_see_is_known_before_magnitude_runs(cli, monkeypatch, sees):
+    # The first message after a start came without the warning, and the model, which had got only
+    # the name red.png, said that the picture was red.
+    serving = {"_tag": "Assessed", "capabilities": {"vision": sees}}
+    for said in (serving, {"_tag": "Pending"}):  # it says nothing in its first minutes, see above
+        cli.models = [record(INSTALLED, servingState=said)]
+        magnitude.engine.rows()
+    monkeypatch.setattr(magnitude_client, "_sees", {})  # and then Cagentic is started again
+    monkeypatch.setattr(magnitude, "engine", magnitude.Engine())
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    client = magnitude_client.MagnitudeClient("http://127.0.0.1:9")
+    assert client.model_limits(MODEL) == {"vision": sees}
+
+
+def test_a_loaded_model_takes_as_long_a_chat_as_it_was_loaded_for(cli):
+    loaded = {"_tag": "Ready", "allocation": {"contextWindowTokens": 65536}}
+    cli.models = [record({"_tag": "Installed", "residencyState": loaded})]
+    assert magnitude.engine.rows()[0]["context"] == 65536
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 65536
+
+
 def test_its_suggestions_are_remembered_for_when_it_is_not_running(cli, monkeypatch):
     cli.picks = [record(None, modelId="hf:a/b/c")]
     assert [p["id"] for p in magnitude.engine.picks()] == ["hf:a/b/c"]
@@ -391,7 +612,7 @@ def test_a_huge_automatic_context_is_limited_before_the_first_load(
     change = ["models", "context", MODEL, "131072", "--json"]
     assert asked == [["models", "context", MODEL, "--json"]] + [change] * limited
     assert cli.calls[-1][1] == "load"
-    assert (MODEL in magnitude_client._contexts) is not limited
+    assert magnitude_client.known_context(MODEL) == (131072 if limited else 786432)
 
 
 def test_a_model_still_loads_when_its_context_cannot_be_read(cli):
@@ -669,6 +890,89 @@ def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):
     magnitude.engine.stop()
 
 
+def test_nothing_starts_it_again_once_the_app_quits(monkeypatch):
+    # Whoever waited for its start tried again at once: a second Magnitude 2 ms after the quit had
+    # ended the first, and nobody was left to end that one.
+    started = []
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    monkeypatch.setattr(
+        magnitude.subprocess, "Popen", lambda *_a, **_k: started.append(_Process()) or started[-1]
+    )
+    monkeypatch.setattr(magnitude.subprocess, "run", lambda *_a, **_k: started[-1].terminate())
+    answers = []
+    waiting = threading.Thread(
+        target=lambda: answers.extend([magnitude.engine.ensure(), magnitude.engine.ensure()])
+    )
+    waiting.start()
+    while not started:
+        time.sleep(0.01)
+    magnitude.engine.stop()
+    waiting.join(5)
+    assert answers == [False, False] and len(started) == 1 and started[0].ended
+
+
+def test_quitting_frees_what_we_loaded_into_somebody_elses_magnitude(cli):
+    # Ours ends with the app, and the memory with it. One that its own app started goes on, and
+    # held the 35 GB that Cagentic had put there.
+    theirs = record({"_tag": "Installed", "residencyState": {"_tag": "Ready"}}, modelId=OTHER)
+    cli.models = [record(INSTALLED), theirs]
+    magnitude.engine.rows()
+    magnitude.engine.act("load", MODEL)
+    magnitude.engine.limit_context(OTHER)  # what a message to it does; it was there already
+    cli.calls.clear()
+    magnitude.engine.stop()
+    assert [c[1:3] for c in cli.calls if c[1] != "list"] == [["stop", MODEL]]
+
+
+def test_an_engine_that_comes_back_by_itself_is_waited_for(monkeypatch):
+    # Its service starts the engine again when that has crashed, within seconds. Cagentic ended the
+    # service at that moment, and everything began all over.
+    process, looks = _Process(), iter([False, False, False, True])
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+    monkeypatch.setattr(magnitude, "alive", lambda _url: next(looks))
+    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: pytest.fail("started"))
+    magnitude.engine._process = process
+    assert magnitude.engine.ensure() and not process.ended
+
+
+def test_a_message_waits_for_an_engine_that_is_coming_back(server):
+    answers = iter(
+        [_refusal("gateway_unavailable", "unavailable", 502), _stream(_delta("stop", content="Hi"))]
+    )
+    server.reply = lambda _body: next(answers)
+    waited = []
+    client = _client(server, ensure=lambda: not waited.append(1))
+    assert list(client.chat_stream_assembled(MODEL, ASK))[0] == ("delta", "Hi") and waited == [1]
+
+
+def test_another_program_at_its_port_is_not_magnitude(server, monkeypatch):
+    # Any program that answers "/health" counted as Magnitude, and nothing worked. Where one is in
+    # the way, trying again in a minute doesn't help either.
+    port = server.server_port
+    monkeypatch.setenv("MAGNITUDE_PORT", str(port))
+    assert not magnitude.alive(magnitude.base_url())
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: _Process(code=1))
+    client = _client(server, ensure=magnitude.engine.ensure)
+    client.base_url = "http://127.0.0.1:9"
+    with pytest.raises(OllamaUnreachableError, match=f"Another program is using .*{port}"):
+        client.chat(MODEL, ASK)
+
+
+def test_after_a_crash_the_models_are_looked_at_again(server, cli, monkeypatch):
+    # For a moment the list still said "loaded", so the next message waited without a word for a
+    # model that was being loaded.
+    monkeypatch.setattr(magnitude.Engine, "FRESH", 60.0)
+    cli.models = [record({"_tag": "Installed", "residencyState": {"_tag": "Ready"}})]
+    assert magnitude.engine.rows()[0]["state"] == "loaded"
+    cli.models = [record(INSTALLED)]
+    server.reply = _stream(json.loads(_refusal("worker_exited", "worker lost")[1]))
+    with pytest.raises(OllamaError):
+        list(_client(server).chat_stream_assembled(MODEL, ASK))
+    assert magnitude.engine.rows()[0]["state"] == "installed"
+
+
 def test_the_installer_is_pinned_and_never_asks_to_skip_the_script_policy(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     command = magnitude.install_command()
@@ -743,7 +1047,7 @@ def test_only_a_reply_in_progress_stops_a_model_from_being_deleted(gateway, cli,
     gateway._activate_model(f"magnitude:{MODEL}")
     with gateway._turn_lock:
         result, status = gateway.delete_local_model(f"magnitude:{MODEL}")
-    assert status == 409 and "writing a reply" in result["error"]
+    assert status == 409 and "message is being answered" in result["error"]
     assert not any(call[1] == "rm" for call in cli.calls)
 
     real = magnitude.subprocess.run
