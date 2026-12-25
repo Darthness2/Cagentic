@@ -23,8 +23,14 @@ import pytest
 from cagentic.coding_tools import _requested_groups
 from cagentic.engine import QueryEngine, StreamingToolExecutor, _call_is_concurrent_safe
 from cagentic.permissions import auto_deny_resolver
+from cagentic.providers import parse_model
 from cagentic.state import AppState
-from cagentic.subagent import _client_for, subagent_is_read_only
+from cagentic.subagent import (
+    _model_for,
+    fork_subagent,
+    own_client,
+    subagent_is_read_only,
+)
 
 
 class SlowClient:
@@ -243,7 +249,7 @@ def test_an_injected_client_is_reused():
         pass
 
     client = Plain()
-    assert _client_for(_Parent(client), None) is client
+    assert own_client(_Parent(client)) is client
 
 
 def test_a_client_with_a_shared_session_is_not_shared():
@@ -254,12 +260,64 @@ def test_a_client_with_a_shared_session_is_not_shared():
         _session = object()
 
     client = Cloud()
-    assert _client_for(_Parent(client), None) is not client
+    assert own_client(_Parent(client)) is not client
 
 
-def test_a_different_model_gets_its_own_client():
-    class Plain:
-        pass
+# ------------------------------------------- which model it works with --
 
-    client = Plain()
-    assert _client_for(_Parent(client), "ollama:something-else") is not client
+
+@pytest.fixture()
+def model_for(monkeypatch):
+    """What a helper gets when the model of a chat with *own* asks for *wanted*."""
+    monkeypatch.setattr("cagentic.local_models.in_memory", lambda _c, name: name != "asleep")
+
+    def ask(own: str, wanted: str) -> tuple[str, str, str]:
+        parent = _Parent(object())
+        parent.config = {"providers": {p: {"api_key": "k"} for p in ("openai", "anthropic")}}
+        parent.model = parse_model(own)[1]
+        parent.state.update(active_model_spec=own)
+        client, model, spec, instead = _model_for(parent, wanted)
+        assert parse_model(spec)[1] == model
+        provider = type(client).__name__.removesuffix("Client").lower()
+        return provider if client is not parent.client else "", model, instead
+
+    return ask
+
+
+@pytest.mark.parametrize(
+    "own, wanted, gets",
+    [
+        ("qwen3:8b", "", ("", "qwen3:8b")),
+        ("qwen3:8b", "qwen3:8b", ("", "qwen3:8b")),
+        ("qwen3:8b", "gemma3:4b", ("ollama", "gemma3:4b")),  # in memory as well
+        ("openai:gpt-5", "gpt-5-mini", ("openai", "gpt-5-mini")),
+        ("openai:gpt-5", "openai:gpt-5-mini", ("openai", "gpt-5-mini")),
+        ("openai:gpt-5", "ollama:gemma3:4b", ("ollama", "gemma3:4b")),
+    ],
+)
+def test_a_helper_can_work_with_another_model(model_for, own, wanted, gets):
+    # "gpt-5-mini" was taken for one of Ollama's, and "openai:gpt-5-mini" was sent as the name.
+    assert model_for(own, wanted) == (*gets, "")
+
+
+@pytest.mark.parametrize(
+    "own, wanted, why",
+    [
+        # A chat with a local model was sent to a company because the model made up a name.
+        ("qwen3:8b", "openai:gpt-5", "this chat isn't sent to anybody else"),
+        ("qwen3:8b", "gpt-oss:120b-cloud", "this chat isn't sent to anybody else"),
+        ("openai:gpt-5", "anthropic:claude-sonnet-5", "this chat isn't sent to anybody else"),
+        # And one that isn't in memory pushed out the model of the chat.
+        ("qwen3:8b", "asleep", "it isn't in memory"),
+    ],
+)
+def test_a_helper_does_not_get_every_model_a_model_asks_for(model_for, own, wanted, why):
+    instead = f"{wanted} wasn't used: {why}. This is {own}."
+    assert model_for(own, wanted) == ("", parse_model(own)[1], instead)
+
+
+def test_the_answer_says_which_model_it_is_from_instead(workspace):
+    state = AppState(workspace=workspace, home=workspace, active_model_spec="qwen3:8b")
+    parent = QueryEngine(client=SlowClient(0), state=state, model="qwen3:8b", config={})
+    answer = fork_subagent(parent, "look", model="openai:gpt-5")
+    assert answer.startswith("(openai:gpt-5 wasn't used:") and answer.endswith("done reading")

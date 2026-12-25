@@ -156,6 +156,7 @@ def run_routine(
     config: dict | None,
     workspace: Path,
     home: Path | None = None,
+    spec: str = "",
     tools_enabled: bool = True,
     permission_rules: dict | None = None,
 ) -> RoutineRun:
@@ -166,6 +167,7 @@ def run_routine(
     state = AppState(
         workspace=workspace,
         home=home or Path.home(),
+        active_model_spec=spec or None,
         tools_enabled=tools_enabled,
         # Deny rules still apply — a "never" the user wrote should hold here
         # too. Everything permissive is left at its default on purpose.
@@ -215,5 +217,9 @@ def run_routine(
             if text:
                 run.text = text
         elif ev.kind == "error":
-            raise RuntimeError(str(data.get("text") or "routine run failed"))
+            if not run.actions:
+                raise RuntimeError(str(data.get("text") or "routine run failed"))
+            # What it has changed is told in any case, and not done again by another run.
+            run.text = "The routine ended before it was done, but not without changes."
+            break
     return run

@@ -36,6 +36,7 @@ import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
@@ -61,6 +62,7 @@ from . import (
 )
 from . import config as _config
 from . import learn as _learn
+from .background import BackgroundExecutor
 from .engine import process_user_input
 from .ollama_client import can_chat
 from .providers import (
@@ -122,10 +124,14 @@ LAN_PAUSED = (
     "the same network could read the key. It comes back, encrypted, with the phone app."
 )
 
+# The events that show that a reply has begun: from then on others get their turn, too.
+_FIRST_WORDS = {"delta", "thinking", "tool_call", "assistant", "done", "error"}
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
 # How many seconds a new chat's first reply waits for the chat's name.
 TITLE_PATIENCE = 5.0
+# And a routine for a model somebody is using to leave the memory.
+ROUTINE_PATIENCE = 2 * 3600.0
 CANNOT_SEE = (
     "{name} can't see pictures, so it only knows that you attached one. "
     "Choose a model that can to ask about it."
@@ -701,9 +707,11 @@ class Gateway:
         # Simple in-memory rate limit for the email-verification endpoint:
         # list of monotonic timestamps of recent sends.
         self._turn_lock = threading.Lock()
-        # The call each turn is on, so that Stop can hang up on it: by the id of its engine, and
-        # of the `emit` it talks to the page through.
+        # The call each turn is on, by the id of the `emit` it talks to the page through.
         self._calls: dict[int, hang_up.Call] = {}
+        # Turns whose model hasn't said a word yet, and what makes way for them: see `_errand`.
+        self._unanswered: set[int] = set()
+        self._errands: set[hang_up.Errand] = set()
         self._slow_to_name: set[str] = set()  # models that aren't asked for a chat's name
         # The open chat's turn is waiting for its model to be loaded, so nothing is asked yet.
         self._waiting = False
@@ -711,7 +719,7 @@ class Gateway:
         # routine never makes chat answer "still working" (see
         # _run_proactive_routine), but still visible to is_busy.
         self._routine_lock = threading.Lock()
-        self._routine_model = ""  # the one it runs on
+        self._routine_waits: dict[str, float] = {}  # since when, by id: see _routine_may_load
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
         self._thread_context = threading.local()
@@ -801,6 +809,8 @@ class Gateway:
         # The current chat is a session record (shared store with the REPL).
         self.session = sessions.make(self._model_spec)
         self.engine.session_id = self.session["id"]
+        self._backgrounds: dict[str, BackgroundExecutor] = {}  # by the id of their chat
+        self._own_background()
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -888,6 +898,8 @@ class Gateway:
             _log.warning("could not advertise the gateway over mDNS", exc_info=True)
 
     def stop(self) -> None:
+        for errand in list(self._errands):  # a routine that isn't done is due at the next start
+            errand.hang_up()
         self.proactive_monitor.stop()
         backup_stop = getattr(self, "_backup_stop", None)
         if backup_stop is not None:
@@ -1345,7 +1357,7 @@ class Gateway:
         Ollama went on for nobody and every new message was refused as "still working".
         """
         engine._abort_turn = True
-        call = self._calls.get(id(engine))
+        call = hang_up.turns.get(engine)
         if call is not None:
             call.hang_up()
 
@@ -1365,7 +1377,7 @@ class Gateway:
         message" for as long, about an answer nobody would see. It also makes up for a Stop
         pressed so soon after Send that it got here first, because the page hangs up as well.
         """
-        call = self._calls[id(engine)] = self._calls[id(emit)] = hang_up.Call()
+        call = hang_up.turns[engine] = self._calls[id(emit)] = hang_up.Call()
         # A Stop left over from the last turn would end this one unseen.
         engine._abort_turn = False
         over = threading.Event()
@@ -1385,7 +1397,7 @@ class Gateway:
         finally:
             over.set()
             watcher.join()  # or it could still stop the turn after this one
-            self._calls.pop(id(engine), None)
+            hang_up.turns.pop(engine, None)
             self._calls.pop(id(emit), None)
 
     def is_busy(self) -> bool:
@@ -1400,30 +1412,30 @@ class Gateway:
         return self._answering() or self.pulls.active() or self.big_pulls.active()
 
     def _answering(self) -> bool:
-        if self._turn_lock.locked() or self._routine_lock.locked():
+        return self._routine_lock.locked() or self._replying()
+
+    def _replying(self) -> bool:
+        """Is somebody waiting for a reply, in whichever chat?"""
+        if self._turn_lock.locked():
             return True
         with self._actors_lock:
             actors = list(self._actors.values())
         return any(a["lock"].locked() for a in actors)
 
-    def _at_work(self, spec: str) -> str:
-        """What this very model is needed for right now: "reply", "routine", or "" for nothing."""
-        key = self._model_id(spec)
+    def _at_work(self, spec: str) -> bool:
+        """Is this very model needed right now, for a reply or for an errand?"""
         # The one the reply began with; another can have been chosen for the next message.
         writing = self.agent.state.active_model_spec if self._active_emit is not None else ""
         with self._actors_lock:
             others = [a["model_spec"] for a in self._actors.values() if a["lock"].locked()]
-        if key in [self._model_id(m) for m in (writing, *others) if m]:
-            return "reply"
-        if self._routine_lock.locked() and key == self._model_id(self._routine_model):
-            return "routine"
-        return ""
+        others += [errand.model for errand in list(self._errands)]
+        return self._model_id(spec) in [self._model_id(m) for m in (writing, *others) if m]
 
     def _in_use(self, spec: str) -> bool:
         """At work, or learning from the reply it has just written? Then it isn't freed yet."""
         learning = [e.learner.using for e in self._engines()]
         models = [_spec_for(*using) for using in learning if using is not None]
-        return bool(self._at_work(spec)) or self._model_id(spec) in map(self._model_id, models)
+        return self._at_work(spec) or self._model_id(spec) in map(self._model_id, models)
 
     def _engines(self) -> list:
         with self._actors_lock:
@@ -1434,9 +1446,56 @@ class Gateway:
         for engine in self._engines():
             engine.learner.stop()
 
-    def _answering_with(self, spec: str) -> bool:
-        """Is this very model writing a reply? The other ones can leave memory meanwhile."""
-        return bool(self._at_work(spec))
+    @contextlib.contextmanager
+    def _errand(self, engine, busy: Callable[[], bool]) -> Iterator[hang_up.Call]:
+        """What *engine* asks its model on this thread is something nobody sits waiting for.
+
+        *busy* says when it has to wait itself: see `hang_up.Errand`. A cloud model answers
+        everybody at once, and there it is an ordinary call.
+        """
+        spec = self._spec_of(engine)
+
+        def ready() -> bool:
+            row, known = self._in_memory(spec)
+            return not known or (row.get("state") == "loaded" and not row.get("reload"))
+
+        if not self._runs_here(engine):
+            with hang_up.on(call := hang_up.Call()):
+                yield call
+            return
+        errand = hang_up.Errand(spec, busy, ready)
+        self._errands.add(errand)
+        try:
+            with hang_up.on(errand):
+                yield errand
+        finally:
+            self._errands.discard(errand)
+            self.model_memory.reply_over()
+
+    def _go_first(self, spec: str) -> None:
+        """A message for a local model is next, before everything that nobody waits for."""
+        self._stop_learning()
+        for errand in list(self._errands):
+            if self._model_id(errand.model) == self._model_id(spec):
+                errand.make_way()
+            else:
+                errand.hang_up()  # its next request would push this model out again
+
+    def _end_errands(self, why: str, spec: str = "") -> None:
+        """Somebody has decided about the memory, or about *spec* alone, so what goes on unseen
+        there is over. Waits until it is, because it can be in the middle of a tool."""
+        self._stop_learning()
+        ended = [
+            errand
+            for errand in list(self._errands)
+            if not spec or self._model_id(errand.model) == self._model_id(spec)
+        ]
+        for errand in ended:
+            errand.why = why
+            errand.hang_up()
+        patience = time.monotonic() + 2
+        while any(errand in self._errands for errand in ended) and time.monotonic() < patience:
+            time.sleep(0.02)
 
     def list_chats(self) -> list[dict]:
         self._save_current()
@@ -1645,6 +1704,19 @@ class Gateway:
         finally:
             self._turn_lock.release()
 
+    def _own_background(self) -> None:
+        """What a chat has started in the background tells its result to that chat alone.
+
+        It goes in front of the next message. There was one background for all chats, so that
+        could be another chat's, and what a local model had found out was read by the company
+        whose model answers there (Dec 2026).
+        """
+        chat = str(self.session["id"])
+        self._backgrounds = {k: b for k, b in self._backgrounds.items() if not b.idle()}
+        mine = self._backgrounds.setdefault(chat, BackgroundExecutor(tasks=self.engine.task_graph))
+        mine.errand = lambda: self._errand(self.engine, lambda: bool(self._unanswered))
+        self.engine.background = self.engine.executor.background = mine
+
     def _new_chat_unlocked(self, project: dict | None = None) -> dict:
         self._save_current()
         if project is not None:
@@ -1654,6 +1726,7 @@ class Gateway:
         self.engine.project_context = ""
         self.engine.reset()
         self.engine.session_id = self.session["id"]
+        self._own_background()
         self._activate_session_project()
         if project is not None:
             sessions.save(self.session)
@@ -1751,6 +1824,7 @@ class Gateway:
         self.session = data
         self.engine.load_messages(data.get("messages", []))
         self.engine.session_id = self.session["id"]
+        self._own_background()
         # Apply project config if chat belongs to a project
         pid = data.get("project_id", "")
         if pid:
@@ -1973,9 +2047,10 @@ class Gateway:
         canned fallback as the day's run — so chatting at 8:00 silently cost
         you the morning plan. It no longer holds the turn lock either: a
         routine that can call tools takes long enough that the user's next
-        message would have bounced off "still working" for the whole run.
+        message would have bounced off "still working" for the whole run. Such a
+        message goes first, and the routine carries on after the reply.
         """
-        if self._turn_lock.locked() or not self._model_spec:
+        if self._replying() or not self._model_spec:
             return None
         if not self._routine_lock.acquire(blocking=False):
             return None
@@ -1983,29 +2058,62 @@ class Gateway:
             from . import routine_agent, subagent
 
             with self._model_lock:  # one model, whatever is being chosen at this moment
+                spec = self._spec_of(self.engine)
                 # Its own client where the shared one is not thread-safe (the
                 # cloud clients' requests.Session) — a chat may start mid-run.
-                client = subagent._client_for(self.engine, None)
-                model = self.engine.model
-                self._routine_model = str(self.agent.state.active_model_spec or "")
-                tools_enabled = self.engine.state.tools_enabled
-            run = routine_agent.run_routine(
-                routines.build_prompt(routine),
-                client=client,
-                model=model,
-                config=self.config,
-                workspace=self._default_workspace,
-                home=self.engine.state.home,
-                tools_enabled=tools_enabled,
-                permission_rules=self.engine.state.permission_rules,
-            )
+                client = subagent.own_client(self.engine)
+                worker = SimpleNamespace(
+                    client=client,
+                    model=self.engine.model,
+                    state=SimpleNamespace(active_model_spec=spec),
+                )
+            run = None
+            with self._errand(worker, self._replying) as call:
+                try:
+                    if self._runs_here(worker):
+                        if not self._routine_may_load(str(routine.get("id") or ""), spec):
+                            return None
+                        self._bring_in_model(worker, lambda *_: None, call)
+                    if not call.ended:
+                        run = routine_agent.run_routine(
+                            routines.build_prompt(routine),
+                            client=client,
+                            model=worker.model,
+                            spec=spec,
+                            config=self.config,
+                            workspace=self._default_workspace,
+                            home=self.engine.state.home,
+                            tools_enabled=takes_tools(spec, self.config),
+                            permission_rules=self.engine.state.permission_rules,
+                        )
+                except Exception as e:
+                    if not call.ended:
+                        raise RuntimeError(str(e)) from e
+            if run is None or (call.ended and not run.actions):
+                if call.why:
+                    raise RuntimeError(call.why)
+                return None  # a chat needed the memory, or the app is quitting
             run.text = _clean(run.text)
             return run.render()
         finally:
             self._routine_lock.release()
-            self.model_memory.reply_over()
 
-    # -- settings -----------------------------------------------------------
+    def _routine_may_load(self, routine: str, spec: str) -> bool:
+        """Whether a routine can have its model now: it is in memory, or nothing else is.
+
+        Loading it unseen would push out a model somebody is using, here or in another program.
+        That one leaves by itself some time after its last use, so the routine waits for that.
+        """
+        key = self._model_id(spec)
+        inside = [row for row in self.memory_status()["models"] if row["state"] != "error"]
+        if not inside or any(self._model_id(row["name"]) == key for row in inside):
+            self._routine_waits.pop(routine, None)
+            return True
+        if time.time() - self._routine_waits.setdefault(routine, time.time()) < ROUTINE_PATIENCE:
+            return False
+        del self._routine_waits[routine]
+        there, wanted = (model_display_name(m)[0] for m in (inside[0]["name"], spec))
+        raise RuntimeError(f"{there} stayed in memory, so {wanted} wasn't loaded for it.")
 
     def get_settings(self) -> dict:
         # Collect models from all configured providers, flattened to one list.
@@ -2449,18 +2557,14 @@ class Gateway:
 
     def load_model(self, model: str) -> tuple[dict, int]:
         """Start putting a local model in memory; the page follows it in `model_memory.status`."""
-        self._stop_learning()
         provider, name = _parse_model((model or "").strip())
-        if provider == "magnitude":
-            if not magnitude.valid_model(name):
-                return {"error": "That isn't a valid model name."}, 400
-            self.big_memory.load(name)
-            return self.memory_status(), 200
-        if provider != "ollama" or re.search(r"[:-]cloud$", name):
+        big = provider == "magnitude"
+        if not (big or provider == "ollama") or re.search(r"[:-]cloud$", name):
             return {"error": "That model runs in the cloud, so there is nothing to load."}, 400
-        if not model_hub.valid_model_name(name):
+        if not (magnitude.valid_model(name) if big else model_hub.valid_model_name(name)):
             return {"error": "That isn't a valid model name."}, 400
-        self.model_memory.load(name)
+        self._end_errands("Another model was loaded meanwhile.")
+        (self.big_memory if big else self.model_memory).load(name)
         return self.memory_status(), 200
 
     def memory_status(self) -> dict:
@@ -2480,7 +2584,7 @@ class Gateway:
             provider != "ollama" or not model_hub.valid_model_name(name)
         ):
             return {"error": "That isn't a model on this computer."}, 400
-        self._stop_learning()
+        self._end_errands("Its model was unloaded meanwhile.", "" if everything else model)
         try:
             if everything:
                 self.big_memory.unload_all()
@@ -2507,7 +2611,7 @@ class Gateway:
         while hold("reply" if answering else "room"):
             inside = answering = False
             for row in other.rows():
-                needed = bool(self._at_work(row["name"]))
+                needed = self._at_work(row["name"])
                 if row["state"] not in ("loaded", "loading", "unloading"):
                     continue
                 if needed and row["state"] == "loading":
@@ -2548,7 +2652,6 @@ class Gateway:
             client = _build_client(self.config, "ollama")
             # Ollama deletes the files without freeing the model first, and Windows won't
             # remove a file a running model still has open.
-            self._stop_learning()
             self.model_memory.free(model)
             client.delete_model(model)
 
@@ -2579,8 +2682,6 @@ class Gateway:
         if selected and not self._turn_lock.acquire(blocking=False):
             return busy, 409
         try:
-            if selected and self._routine_lock.locked():
-                return {"error": "A routine is using this model. Try again when it is done."}, 409
             with self._actors_lock:
                 mine = {
                     k: a for k, a in self._actors.items() if self._model_id(a["model_spec"]) == key
@@ -2589,6 +2690,7 @@ class Gateway:
                     return busy, 409
                 for chat_id in mine:
                     del self._actors[chat_id]
+            self._end_errands("Its model was deleted meanwhile.", spec)
             remove()
             if not selected:
                 return {}, 200
@@ -3653,6 +3755,8 @@ class Gateway:
             if model_spec == self._model_spec
             else _build_client(self.config, provider)
         )
+        if not local_models.in_memory(client, model_name):
+            return None  # it isn't worth pushing out the model in use; the plain summary will do
         transcript = json.dumps(normalize_messages_for_api(older), ensure_ascii=False, default=str)
         prompt = (
             "Create a compact but complete hidden context summary of the conversation below. "
@@ -3914,6 +4018,8 @@ class Gateway:
                         raise _NoReply(NO_MODEL)
                     if not self._runs_here(engine):
                         break
+                    if not isinstance(call, hang_up.Errand):
+                        self._go_first(spec)
                 row, known = self._in_memory(spec)
                 state = row.get("state", "")
                 if state == "loaded" and (waiting or not row.get("reload")):
@@ -3975,7 +4081,7 @@ class Gateway:
         """
         taken = completed = False
         partial = _PartialReply()
-        self._stop_learning()
+        self._unanswered.add(id(engine))
         with self._stoppable(engine, emit) as call:
             try:
                 if engine is self.engine:
@@ -4007,6 +4113,8 @@ class Gateway:
                     for ev in engine.submit_message(message, display_prompt=shown):
                         # The first event comes just before the message is in the chat.
                         taken = taken or ev.kind != "user"
+                        if ev.kind in _FIRST_WORDS:
+                            self._unanswered.discard(id(engine))
                         if blind and engine.messages[-1:] != before:
                             blind = False
                             if engine.messages[-1].get("images"):
@@ -4040,6 +4148,7 @@ class Gateway:
                     self._keep_question(engine, message, shown)
                 if not completed:
                     partial.keep(engine.messages)
+                self._unanswered.discard(id(engine))
                 if call.ended:  # Stop is for everything the model does
                     self._stop_learning()
 
@@ -4112,6 +4221,7 @@ class Gateway:
             )
             engine.executor.widget_action = self.engine.executor.widget_action
             engine.executor.ask_user = self.ask_user
+            engine.background.errand = lambda: self._errand(engine, lambda: bool(self._unanswered))
             engine.system_suffix = self._composed_suffix()
             engine.project_context = context
             engine.load_messages(data.get("messages", []))

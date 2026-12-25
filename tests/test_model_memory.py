@@ -316,19 +316,19 @@ def test_only_a_reply_by_that_model_holds_up_its_unload(tmp_path, monkeypatch) -
     gw = Gateway(agent, {"gateway": {"port": 19534}}, port=19534)
     with gw._turn_lock:
         # Held for a moment by much else, a delete of this very model among it.
-        assert not gw._answering_with("qwen3")
+        assert not gw._at_work("qwen3")
         gw._begin_reply(lambda *_: None)
-        assert gw._answering_with("qwen3:latest") and not gw._answering_with("other")
-        assert not gw._answering_with("magnitude:qwen3")
+        assert gw._at_work("qwen3:latest") and not gw._at_work("other")
+        assert not gw._at_work("magnitude:qwen3")
         # Chosen meanwhile, it answers from the next message on.
         gw._activate_model("other")
-        assert gw._answering_with("qwen3") and not gw._answering_with("other")
+        assert gw._at_work("qwen3") and not gw._at_work("other")
         gw._end_reply()
-        assert not gw._answering_with("qwen3")
+        assert not gw._at_work("qwen3")
     lock = threading.Lock()
     gw._actors["x"] = {"lock": lock, "model_spec": "magnitude:Big"}
     with lock:
-        assert gw._answering_with("magnitude:Big") and not gw._answering_with("qwen3")
+        assert gw._at_work("magnitude:Big") and not gw._at_work("qwen3")
 
 
 def test_a_slow_ollama_neither_holds_up_the_page_nor_empties_it(monkeypatch) -> None:
