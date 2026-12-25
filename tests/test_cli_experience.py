@@ -442,8 +442,10 @@ def test_setup_dry_run_does_not_save(monkeypatch, capsys):
 
 
 def test_public_setup_flag_runs_the_guided_wizard(tmp_path, monkeypatch):
-    answers = iter(["test-model", "Alex", str(tmp_path), "n"])
+    answers = iter(["Alex", str(tmp_path)])
     saved: list[dict] = []
+    chosen = cli.model_choice.Model("test-model", "test-model")
+    monkeypatch.setattr(cli.model_choice, "choose", lambda *_args, **_kwargs: chosen)
     monkeypatch.setattr(cli.config, "load", lambda: {})
     monkeypatch.setattr(cli.config, "save", lambda cfg: saved.append(copy.deepcopy(cfg)))
     monkeypatch.setattr(cli.ui, "input_prompt", lambda *_args, **_kwargs: next(answers))

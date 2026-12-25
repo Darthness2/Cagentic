@@ -1200,3 +1200,82 @@ def test_the_saved_effort_is_used_the_next_time(ollama, tmp_path) -> None:
     cli._apply_automation_options(agent, cli.RuntimeOptions(mode="chat"))
     assert agent.state.effort == "high"
     assert "EFFORT LEVEL: HIGH" in agent.messages[0]["content"]
+
+
+# ------------------------------------------------------- /set, the setup and the doctor ----
+
+
+def test_a_model_or_an_address_that_is_set_is_looked_at_first(chat, ollama) -> None:
+    """`/set model qwen3-0.7b` answered "set" and saved it: the next start was the first to say
+    that there is no such model. `/model` and `/host` have always looked."""
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b")]
+    config.save(config.load() | {"model": "qwen3:8b"})
+    said, agent = chat("/set model qwen3-0.7b")
+    assert "qwen3-0.7b isn't installed." in said and config.load()["model"] == "qwen3:8b"
+    said, agent = chat("/set host http://nonsense:99999999")
+    assert cli._NOT_AN_ADDRESS.split()[0] in said and "nonsense" not in str(config.load()["host"])
+    said, agent = chat("/set model llama3.2:3b")
+    assert "switched to llama3.2:3b, and saved" in said
+    assert agent.model == config.load()["model"] == "llama3.2:3b"
+
+
+@pytest.mark.parametrize(
+    ("typed", "said"),
+    [
+        ("/set num_ctx 8192", "There is no setting num_ctx. Did you mean ollama.num_ctx?"),
+        ("/set olama.num_ctx 8192", "no setting olama.num_ctx. Did you mean ollama.num_ctx?"),
+        ("/set ollama.num_ctx", "ollama.num_ctx isn't set"),
+        ("/set temperature", "temperature = 0.4"),
+        ("/set ollama.num_thread 400", "This computer runs 8 threads at once."),
+        ("/set context.max_steps 40", "set context.max_steps = 40"),
+        ("/set hooks {}", "set hooks = {} → saved for the next start"),
+    ],
+)
+def test_set_says_what_a_setting_is_and_what_it_is_called(
+    chat, ollama, monkeypatch, typed, said
+) -> None:
+    """`num_ctx` was "set", in a place where nothing reads it, and so was a number of threads with
+    which no model ever finishes loading."""
+    ollama.models = [tag("qwen3:8b")]
+    monkeypatch.setattr(providers, "most_threads", lambda _cfg: 8)
+    cfg = config.load() | {"model": "qwen3:8b"}
+    shown, _ = chat(typed, cfg=cfg)
+    assert said in shown
+    assert "num_ctx" not in cfg and not cfg["ollama"].get("num_thread")
+
+
+def test_the_setup_asks_for_the_model_like_a_first_start(ollama, answers, monkeypatch) -> None:
+    """Its first line took any text for a model, and saved it."""
+    ollama.models = [tag("smollm2:135m", 0.1), tag("qwen3:8b")]
+    asked = answers("qwen9:1b-nothing", "smol", "Mia", "")
+    monkeypatch.setattr(model_choice, "fetch", lambda *_a, **_kw: "")
+    assert cli.main(["--setup"]) == 0
+    assert config.load()["model"] == "smollm2:135m" and config.load()["user_name"] == "Mia"
+    assert [label for label, _ in asked][:2] == ["Number or name"] * 2
+
+
+def test_the_setup_goes_on_without_an_ollama(ollama, answers, capsys) -> None:
+    ollama.down = OllamaUnreachableError("connection refused")
+    answers("Mia", "")
+    assert cli.main(["--setup"]) == 0
+    assert "Ollama isn't installed on this computer." in " ".join(capsys.readouterr().out.split())
+    assert config.load()["user_name"] == "Mia" and not config.load()["model"]
+
+
+@pytest.mark.parametrize(
+    ("model", "ok", "says"),
+    [
+        ("qwen3:8b", True, "qwen3:8b is installed"),
+        ("gone:7b", False, "gone:7b isn't installed. download it with: ollama pull gone:7b"),
+        ("openai:gpt-5.6", False, "there is no OpenAI key yet. add one with: cagentic --login"),
+        ("", False, "No model is chosen yet. Choose one with: cagentic --setup"),
+    ],
+)
+def test_the_doctor_looks_at_the_chosen_model(ollama, model, ok, says) -> None:
+    """ "gone:7b; 7 model(s) visible", with a tick: that Ollama answers was all it looked at."""
+    from cagentic import diagnostics
+
+    ollama.models = [tag("qwen3:8b")]
+    report = diagnostics.run(config.load() | {"model": model})
+    check = next(c for c in report["checks"] if c["name"] == "provider")
+    assert check["ok"] is ok and says in check["detail"], check

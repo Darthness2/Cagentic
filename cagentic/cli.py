@@ -151,14 +151,22 @@ def _search_sessions(query: str) -> list[dict]:
     return results
 
 
-def _setup_wizard(cfg: dict, *, dry_run: bool = False) -> bool:
+def _setup_wizard(cfg: dict, *, named: str | None = None, dry_run: bool = False) -> bool:
+    """*named* is the model that the command line asks for."""
     print()
     ui.heading("Setup")
     ui.info("Press Enter to keep the current value.")
-    current_model = str(cfg.get("model") or "")
-    model = ui.input_prompt("Model", current_model or "none").strip() or current_model
-    if model:
-        cfg["model"] = model
+    try:
+        # The question a first start asks. A free line saved any slip of the finger as the model.
+        if named:
+            cfg["model"] = model_choice.prepare(cfg, named=named, ask=True)[0]
+        else:
+            cfg["model"] = model_choice.choose(cfg, current=str(cfg.get("model") or "")).spec
+        ui.info(f"Model: {terminal_models.display_name(cfg['model'])}")
+    except model_choice.Unusable as exc:  # nothing to choose from, which the rest can do without
+        ui.warn(str(exc))
+        ui.meta(exc.outside or "the next start asks for a model again")
+    print()
     name = ui.input_prompt("Your name", str(cfg.get("user_name") or "")).strip()
     if name:
         cfg["user_name"] = name
@@ -1015,6 +1023,10 @@ def repl(
 
         if line.startswith("/"):
             parts = line.split(maxsplit=2)
+            if parts[0].lower() == "/set" and parts[1:2] in (["model"], ["host"]) and parts[2:]:
+                # /model and /host look before they save. This saved a model that isn't here, or
+                # half an address, and the next start was the first to say so.
+                parts = f"/{parts[1]} {parts[2]}".split(maxsplit=2)
             cmd = parts[0][1:].lower()
             arg1 = parts[1] if len(parts) > 1 else ""
             arg2 = parts[2] if len(parts) > 2 else ""
@@ -1889,15 +1901,24 @@ def repl(
                 ui.meta(f"file · {config.config_path()}")
                 continue
             if cmd == "set":
-                if not arg1 or not arg2:
+                if not arg1:
                     ui.warn("usage: /set <key> <value>")
                     continue
                 key_error = command_utils.validate_config_key(arg1)
                 if key_error:
                     ui.warn(key_error)
                     continue
+                meant = command_utils.meant_key(arg1)
+                if meant:
+                    ui.warn(f"There is no setting {arg1}. Did you mean {meant}?")
+                    continue
+                if not arg2:
+                    now = config.get_value(_redact(cfg), arg1)
+                    ui.info(f"{arg1} isn't set" if now is None else f"{arg1} = {now}")
+                    ui.meta(f"/set {arg1} <value> changes it")
+                    continue
                 v = command_utils.parse_config_value(arg2)
-                value_error = command_utils.validate_config_value(arg1, v)
+                value_error = command_utils.validate_config_value(arg1, v, cfg)
                 if value_error:
                     ui.warn(value_error)
                     continue
@@ -1914,7 +1935,8 @@ def repl(
                 applied = _apply_live_setting(arg1, v)
                 shown = "••••" if config.is_secret_key(arg1) else v
                 ui.info(
-                    f"set {arg1} = {shown}" + ("  → applied live" if applied else "  → config only")
+                    f"set {arg1} = {shown}"
+                    + ("  → applied live" if applied else "  → saved for the next start")
                 )
                 continue
             if cmd == "name":
@@ -1964,7 +1986,7 @@ def repl(
                     ui.info(
                         "OpenAI API key saved"
                         + (" and applied to the current model." if live else ".")
-                        + " Use 'openai:<model>' to switch."
+                        + " /models lists its models."
                     )
                 else:
                     config.set_value(cfg, "providers.anthropic.api_key", secret)
@@ -1974,7 +1996,7 @@ def repl(
                     ui.info(
                         "Anthropic API key saved"
                         + (" and applied to the current model." if live else ".")
-                        + " Use 'anthropic:<model>' to switch."
+                        + " /models lists its models."
                     )
                 _warn_credential_environment(svc, login=True)
                 continue
@@ -3749,7 +3771,7 @@ def setup_command(
         if output_format == "json":
             raise click.UsageError("--interactive cannot be combined with --format json")
         try:
-            return 0 if _setup_wizard(cfg, dry_run=dry_run) else 1
+            return 0 if _setup_wizard(cfg, named=model, dry_run=dry_run) else 1
         except EOFError:
             ui.error("setup input ended; no settings were changed")
             return 1
@@ -4012,7 +4034,7 @@ def _run_classic_cli(
             lan=lan,
         )
         try:
-            return 0 if _setup_wizard(prepared, dry_run=dry_run) else 1
+            return 0 if _setup_wizard(prepared, named=model, dry_run=dry_run) else 1
         except EOFError:
             ui.error("setup input ended; no settings were changed")
             return 1
