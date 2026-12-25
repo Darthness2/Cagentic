@@ -7,7 +7,6 @@ It is a file on disk, not a page of the gateway: it is there before the gateway 
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 import pytest
 
