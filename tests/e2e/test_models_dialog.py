@@ -240,3 +240,35 @@ def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dial
     assert dialog.rows() == []
     dialog.let_go(LIBRARY)
     dialog.until(lambda: dialog.rows() == ["qwen3", "gemma3"], "the library's own rows")
+
+
+# -- an answer that never came ------------------------------------------------------
+
+
+def test_a_request_that_failed_says_so_and_offers_to_ask_again(dialog: Dialog) -> None:
+    """A lost connection was drawn as an empty answer: "Not in the curated list", "This computer's
+    memory couldn't be read", "Failed to fetch". Each sent people looking in the wrong place."""
+    paths = {"Rec": RECOMMENDED, "Lib": LIBRARY, "Hf": SEARCH}
+    usual = {path: dialog.says[path] for path in paths.values()}
+    dialog.says.update(dict.fromkeys(usual))
+    dialog.open()
+    empty = dialog.page.locator("#modelsModal .mb-empty")
+    for tab, path in paths.items():
+        dialog.page.click(f"#mbTab{tab}")
+        empty.wait_for()
+        assert "Cagentic didn’t answer" in empty.inner_text()
+        dialog.says[path] = usual[path]
+        empty.get_by_role("button", name="Try again").click()
+        empty.wait_for(state="hidden")
+    dialog.until(lambda: dialog.rows() == ["Tiny-GGUF", "Big-GGUF"], "the search's rows")
+
+
+def test_suggestions_stay_when_a_later_request_for_them_fails(dialog: Dialog) -> None:
+    dialog.open()
+    dialog.page.wait_for_selector(".mb-pick")
+    dialog.says[RECOMMENDED] = None
+    dialog.page.click("#mbTabInstalled")
+    dialog.page.click("#mbTabRec")
+    dialog.wait_for_request(RECOMMENDED, 2)
+    dialog.page.wait_for_timeout(100)
+    assert dialog.page.locator(".mb-pick").count() == 1

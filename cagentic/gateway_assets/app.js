@@ -5018,6 +5018,15 @@ function mbEmpty(icon,title,body,action){
   return '<div class="mb-empty"><span class="mb-empty-icon" aria-hidden="true"><svg class="ico"><use href="#'+icon+'"/></svg></span>'+
     '<strong>'+esc(title)+'</strong><p>'+body+'</p>'+(action||'')+'</div>';
 }
+// The browser's own words for a lost connection ("Failed to fetch") tell nobody anything.
+function mbWhy(e,otherwise){
+  return e&&e.isNetworkError?'Cagentic didn’t answer. Check that it’s still running, then try again.':(e&&e.message)||otherwise||'Try again in a moment.';
+}
+// A request that failed is not an empty answer: say so, with the way to ask again under it.
+function mbFail(box,title,why,again){
+  box.innerHTML=mbEmpty('i-warning',title,esc(why),'<button class="btn-ghost mb-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>');
+  box.querySelector('.mb-retry').onclick=again;
+}
 
 // -- For this PC --
 // The gateway reads memory and the graphics card once and sizes every suggestion against them.
@@ -5037,7 +5046,12 @@ async function mbLoadRecommended(){
     const r=await api('/api/models/recommended');
     if(seq!==mb.seq) return;
     mb.rec=r;
-  }catch(e){ if(seq!==mb.seq) return; if(!mb.rec) mb.rec={hardware:{known:false,facts:[]},picks:[],failed:true}; }
+  }catch(e){
+    // Suggestions from a moment ago are still good. With none, an empty page read as a fact about
+    // this computer ("its memory couldn’t be read").
+    if(seq===mb.seq&&!mb.rec) mbFail($('#mbDetail'),'Suggestions couldn’t be loaded',mbWhy(e),mbLoadRecommended);
+    return;
+  }
   mbRenderRecommended();
 }
 function mbRenderRecommended(){
@@ -5075,7 +5089,7 @@ async function mbSearchHf(){
     mb.results=r.results||[];
   }catch(e){
     if(seq!==mb.seq) return;
-    mb.results=[]; mb.error=e.message||'Hugging Face could not be searched.';
+    mb.results=[]; mb.error=mbWhy(e);
   }
   mb.loading=false; mbRenderHfList();
 }
@@ -5090,10 +5104,7 @@ function mbHfIntro(){
 }
 function mbRenderHfList(){
   const list=$('#mbList');
-  if(mb.error){
-    list.innerHTML=mbEmpty('i-warning','Hugging Face is unreachable',esc(mb.error),'<button class="btn-ghost mb-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>');
-    list.querySelector('.mb-retry').onclick=mbSearchHf; return;
-  }
+  if(mb.error){ mbFail(list,'Hugging Face couldn’t be searched',mb.error,mbSearchHf); return; }
   if(!mb.results.length){
     list.innerHTML=mbEmpty('i-search','No GGUF models found','Try a model family such as <em>qwen</em>, <em>gemma</em> or <em>llama</em>.'); return;
   }
@@ -5214,13 +5225,21 @@ function mbRenderQuants(repo){
 // -- Ollama library --
 async function mbSearchLibrary(){
   const seq=++mb.seq; mb.loading=true;
+  if(mb.error){ mb.error=''; $('#mbList').innerHTML=mbSkeleton(7); }
   if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
   try{
     const r=await api('/api/models/library?q='+encodeURIComponent(mb.query.library||''));
     if(seq!==mb.seq) return;
     mb.results=r.results||[];
-  }catch(e){ if(seq!==mb.seq) return; mb.results=[]; }
-  mb.loading=false; mbRenderLibraryList();
+  }catch(e){
+    if(seq!==mb.seq) return;
+    mb.results=[]; mb.error=mbWhy(e);
+  }
+  mb.loading=false; mbShowLibrary();
+}
+function mbShowLibrary(){
+  if(mb.error) mbFail($('#mbList'),'The library couldn’t be loaded',mb.error,mbSearchLibrary);
+  else mbRenderLibraryList();
 }
 function mbLibraryIntro(){
   return '<div class="mb-intro"><span class="mb-intro-mark" aria-hidden="true"><svg class="ico"><use href="#i-cube"/></svg></span>'+
@@ -5329,7 +5348,7 @@ function mbRerender(){
   if(mb.tab==='installed'){ mbRenderInstalled(); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
   if(mb.tab==='hf'&&mb.selected){ if(mb.files[mb.selected]) mbRenderQuants(mb.selected); else mbLoadFiles(mb.selected); }
-  if(mb.tab==='library'&&!mb.loading){ mbRenderLibraryList(); if(mb.selected) mbRenderFamily(); }
+  if(mb.tab==='library'&&!mb.loading){ mbShowLibrary(); if(mb.selected) mbRenderFamily(); }
 }
 
 // -- actions --
