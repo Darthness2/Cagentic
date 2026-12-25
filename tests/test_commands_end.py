@@ -193,7 +193,8 @@ def test_quotes_lines_and_letters_on_the_real_cmd(tmp_path: Path) -> None:
     (tmp_path / "ğüşiöç.txt").write_text("", encoding="utf-8")
     done = processes.Command(_cmd_line('type "My notes.txt"\ndir /b'), cwd=tmp_path).wait(60)
     assert done.returncode == 0, done.stderr
-    assert "içerik" in done.stdout and "ğüşiöç.txt" in done.stdout
+    page = processes.Command("cmd /d /c chcp 65001 & chcp & where chcp", cwd=tmp_path).wait(60)
+    assert "içerik" in done.stdout and "ğüşiöç.txt" in done.stdout, page
 
 
 @WINDOWS
