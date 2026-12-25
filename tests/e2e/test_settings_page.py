@@ -127,6 +127,14 @@ def test_instructions_that_could_not_be_saved_are_kept(gw, pg):
     until(lambda: gw.get_settings()["system_prompt"] == "Answer in Dutch.")
 
 
+def test_instructions_that_are_too_long_say_they_were_cut(pg):
+    pg.evaluate("openSettings('personalization')")
+    pg.focus("#setSysPrompt")
+    pg.evaluate("document.execCommand('insertText',false,'word '.repeat(2000))")
+    assert len(pg.input_value("#setSysPrompt")) == 8000
+    assert "cut off" in pg.inner_text("#sysPromptCount")
+
+
 def test_after_erasing_everything_settings_lists_nothing(gw, pg):
     memory.remember("Sam has a cat named Miso")
     send(pg, "hi there")

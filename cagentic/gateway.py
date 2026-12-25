@@ -3225,7 +3225,7 @@ class Gateway:
 
     def _upload_folders(self) -> list[Path]:
         """Where chats kept their attachments: in the workspace and in each project's folder."""
-        folders = {self._default_workspace}
+        folders = {self._default_workspace, self.agent.state.workspace}
         for entry in sessions.list_all():
             project = entry.get("project") or {}
             if project.get("kind") == "gatewayFolder":

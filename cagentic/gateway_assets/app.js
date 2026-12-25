@@ -4470,7 +4470,8 @@ function stFill(){
 }
 function stPromptCount(){
   const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
-  out.textContent=ta.value.length?ta.value.length.toLocaleString()+' / 8,000':'';
+  const n=ta.value.length, full=n>=ta.maxLength;  // the box cuts a longer paste without a word
+  out.textContent=n?n.toLocaleString()+' / 8,000'+(full?'. Anything longer is cut off here.':''):'';
 }
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
