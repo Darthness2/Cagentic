@@ -116,7 +116,8 @@ def _run(ollama, model=MODEL):
     )
     manager.start(model)
     deadline = time.time() + 10
-    while manager.active() and time.time() < deadline:
+    # What had arrived is removed after the row says how it ended.
+    while (manager.active() or manager._tracked) and time.time() < deadline:
         time.sleep(0.01)
     return manager.list()[0]
 

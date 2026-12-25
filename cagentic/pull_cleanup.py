@@ -157,7 +157,8 @@ class Unfinished:
         from . import split_models
 
         self.touched = bool(self.ours) or self.model in split_models.unfinished()
-        gone = split_models.discard(self.model)
+        parts = split_models.discard(self.model)
+        gone, self.removed = parts is not None, self.removed or bool(parts)
         mine = {d for d in self.ours if not in_use(d)}
         for folder in self.folders if mine else ():
             if not folder.is_dir():  # its drive may only be unplugged

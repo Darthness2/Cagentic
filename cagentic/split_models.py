@@ -122,15 +122,22 @@ def unfinished() -> set[str]:
     return {model for model, _ in _folders()}
 
 
-def discard(model: str) -> bool:
-    """Delete the parts fetched for *model*; whether none are left. See `pull_cleanup`."""
-    gone = True
+def discard(model: str) -> bool | None:
+    """Delete the parts fetched for *model*. See `pull_cleanup`.
+
+    Whether there was anything to delete; None if some of it can't be deleted yet.
+    """
+    found = False
     for name, folder in _folders():
-        if name == model:
-            if folder.parent.is_dir():  # else its drive may only be unplugged
-                _forget(folder)
-            gone = gone and folder.parent.is_dir() and not folder.exists()
-    return gone
+        if name != model:
+            continue
+        if not folder.parent.is_dir():  # its drive may only be unplugged
+            return None
+        found = found or folder.is_dir() and any(p.stat().st_size for p in folder.iterdir())
+        _forget(folder)
+        if folder.exists():
+            return None
+    return found
 
 
 # ------------------------------------------------------------------- one part --

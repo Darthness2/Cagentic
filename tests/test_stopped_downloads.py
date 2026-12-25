@@ -197,7 +197,8 @@ def test_a_download_that_fails_for_good_is_removed(blobs):
     manager = _manager(_Ollama(blobs, end={"error": "no space left on device"}))
     manager.start(MODEL)
     _until(lambda: not manager.active())
-    assert "a retry starts over" in manager.list()[0]["error"]
+    assert "disk space" in manager.list()[0]["error"]  # the reason doesn't wait for the clearing
+    _until(lambda: "a retry starts over" in manager.list()[0]["error"])
     assert _names(blobs) == ["b"]
 
 
