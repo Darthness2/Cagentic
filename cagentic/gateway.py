@@ -79,6 +79,9 @@ from .providers import (
 )
 from .providers import resolve_model_selector as _resolve_model_selector
 from .providers import (
+    sent_to as _sent_to,
+)
+from .providers import (
     warm_model_cache as _warm_model_cache,
 )
 from .services.compact import SUMMARY_MARKER, auto_compact
@@ -3214,6 +3217,12 @@ class Gateway:
         if self.engine.client is self.agent.client and before == self._model_spec:
             self.engine.model = self.agent.model
             return ""
+        if _sent_to(self._model_spec) not in ("", _sent_to(before)):
+            # The pass that looks for something to remember reads what was said since the last
+            # one. Left to the new model, a private chat with a local one went to a company
+            # when New chat was pressed (Dec 2026). The model that was told can still do it.
+            self.engine.maybe_learn(ending=True)
+            self.engine.learner.restart(self.engine.messages)
         self.engine.client = self.agent.client
         self.engine.model = self.agent.model
         tools_supported = bool(

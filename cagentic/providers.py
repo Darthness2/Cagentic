@@ -411,6 +411,21 @@ def on_this_computer(cfg: dict) -> tuple[list[dict], list[dict], str]:
     return list(rows), big, problem
 
 
+def sent_to(model_spec: str) -> str:
+    """The provider that reads what this model is told; "" when it stays on this computer.
+
+    A cloud model in Ollama's list ("gpt-oss:120b-cloud") counts: Ollama only passes it on.
+    """
+    provider, name = parse_model(model_spec)
+    if provider == "magnitude":
+        return ""
+    if provider == "ollama":
+        listed = next((m for m in _OLLAMA_SAID[1] if m["name"] == name), None)
+        away = listed.get("remote_host") if listed else name.lower().endswith("cloud")
+        return provider if away else ""
+    return provider
+
+
 # What OpenAI lists beside its chat models: search, speech, pictures, and the old completions.
 _NOT_FOR_CHAT = re.compile(
     r"embed|rerank|whisper|\btts\b|transcribe|realtime|gpt-(?:[\w.]+-)?(?:audio|image)|dall-e|^sora"
