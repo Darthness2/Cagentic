@@ -2201,6 +2201,7 @@ class Gateway:
             prefix = current.split(":", 1)[0]
             specs[prefix if prefix in specs else "local"].insert(0, current)
 
+        machine = hardware.detect()
         groups = []
         for group_id, label in _MODEL_GROUP_LABELS:
             rows = []
@@ -2224,6 +2225,10 @@ class Gateway:
                         "params": known.get("params", ""),
                         "quant": known.get("quant", ""),
                         "remote": known.get("remote", group_id in ("openai", "anthropic")),
+                        # Magnitude sizes its own models; the usual rule would call them too big.
+                        "fit": ""
+                        if group_id != "local" or known.get("remote") or local_models.is_big(bare)
+                        else hardware.fit(machine, known.get("size", 0)),
                         "missing": spec == current
                         and self._is_gone(spec, set(facts), ollama_answered=not found.problem),
                     }

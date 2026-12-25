@@ -131,8 +131,9 @@ def test_composer_accepts_the_next_draft_while_a_response_streams() -> None:
     composer = _JS[_JS.index("function syncComposerState") : _JS.index("function setBusy")]
     assert "input.disabled=!state.bootReady" in composer
     assert "input.disabled=state.busy" not in composer
-    assert "sendBtn.disabled=state.busy" in composer
-    assert "$('#attachBtn').disabled=state.busy" in composer
+    # A next message can be sent too, with files: it waits above the box (test_using_a_model.py).
+    assert "sendBtn.disabled=state.busy" not in composer
+    assert "$('#attachBtn').disabled=!state.bootReady" in composer
     assert "$('#micBtn').disabled=state.busy" in composer
 
 

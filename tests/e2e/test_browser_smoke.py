@@ -349,7 +349,7 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
 
 
 def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) -> None:
-    """The Load button, its in-between state and Unload all, against a pretend Ollama."""
+    """The Load button and its in-between state, against a pretend Ollama."""
     gw, _ = app
     pg, errors = page
     inside: dict[str, dict] = {}
@@ -379,10 +379,12 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
     button.click()
     sync_api.expect(button).to_have_text("Cancel")
     sync_api.expect(button).to_have_text("Unload")
-    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("In memory · 6.0 GB")
+    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("In memory · 6 GB")
     # Pressing Load is not choosing the model: the menu stays open.
     sync_api.expect(pg.locator("#modelMenu")).to_be_visible()
-    pg.click("#modelMenu [data-mem-all]")
+    # One model in memory has its own Unload; "Unload all" is for two or more.
+    sync_api.expect(pg.locator("#modelMenu [data-mem-all]")).to_be_hidden()
+    button.click()
     sync_api.expect(button).to_have_text("Load")
     assert not inside and not errors
 
@@ -441,7 +443,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     listed = pg.locator(".mb-installed", has_text="unsloth/Big-<b>70B-A3B-GGUF:Q4_K_M")
     listed.locator("[data-mem]").click()
     sync_api.expect(listed.locator("[data-mem]")).to_have_text("Unload")
-    sync_api.expect(listed).to_contain_text("In memory · 6.0 GB")
+    sync_api.expect(listed).to_contain_text("In memory · 6 GB")
     listed.locator("[data-mem]").click()
     sync_api.expect(listed.locator("[data-mem]")).to_have_text("Load")
     listed.locator("[data-delete]").click()
@@ -550,7 +552,8 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
     pg.click("#modelsModal [id$=Close]")
     pg.fill("#input", "hello")
     pg.keyboard.press("Enter")
-    pg.wait_for_selector("text=No model is selected.")
+    # Sending without a model opens the model menu, and the message waits in the box.
+    pg.wait_for_selector("#modelMenu:not(.hidden) >> text=No models yet")
     assert pg.input_value("#input") == "hello"
     _shot(pg, "no-model")
     assert errors == []

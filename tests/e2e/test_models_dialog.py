@@ -32,6 +32,7 @@ LIBRARY = "/api/models/library"
 SEARCH = "/api/models/hf/search"
 FILES = "/api/models/hf/files"
 LOADED = "/api/models/loaded"
+LOAD = "/api/models/load"
 RECOMMENDED = "/api/models/recommended"
 PULLS = "/api/models/pulls"
 PULL = "/api/models/pull"
@@ -719,6 +720,7 @@ def test_choosing_a_model_leads_to_the_composer(dialog: Dialog) -> None:
     button, so the first space of the next message opened the dialog again and the rest of the
     message was typed into its search box."""
     dialog.says[USE] = lambda asked: {"model": asked["model"]}
+    dialog.says[LOAD] = {"available": True, "big": False, "models": []}
     dialog.open("Installed")
     dialog.page.wait_for_selector("#mbList [data-use]")
     dialog.hold(USE)
@@ -733,8 +735,9 @@ def test_choosing_a_model_leads_to_the_composer(dialog: Dialog) -> None:
     dialog.page.wait_for_selector("#modelsModal", state="hidden")
     dialog.page.keyboard.type("What is the capital of France?")
     assert dialog.page.input_value("#input") == "What is the capital of France?"
-    assert "Now using Llama 3.2 3B" in dialog.page.inner_text("#appToast")
+    # The header names it, so no message says it again. Choosing is loading, as in the model menu.
     assert dialog.page.inner_text("#msName") == "Llama 3.2 3B"
+    assert {asked["model"] for path, asked in dialog.asked if path == LOAD} == {"llama3.2:3b"}
 
 
 def test_a_switch_that_fails_leaves_the_dialog_open_and_the_button_usable(dialog: Dialog) -> None:
