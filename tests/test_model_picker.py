@@ -127,6 +127,8 @@ def test_a_slow_ollama_does_not_hold_up_the_menu(tmp_path, monkeypatch) -> None:
     # Dec 2026: with a disk or a computer out of breath the menu had nothing but names for as
     # long as Ollama took, up to ten seconds, and then said that it wasn't running.
     monkeypatch.setattr(providers, "PATIENCE", 0.05)
+    # What a start asks by itself is not what this counts.
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
     gw = _gateway(tmp_path, monkeypatch)
     before = gw.model_catalog()
     assert before["local_available"] and before["local_problem"] == ""
@@ -151,6 +153,31 @@ def test_a_slow_ollama_does_not_hold_up_the_menu(tmp_path, monkeypatch) -> None:
     # Whoever needs to know waits for it, whatever has been asked before.
     assert [m["name"] for m in gw.installed_models()["models"]][-1] == "new:1b"
     assert gw.model_catalog()["local_problem"] == ""
+
+
+def test_the_first_menu_waits_for_the_question_of_the_start(tmp_path, monkeypatch) -> None:
+    # The app asks for the models as it starts. With an Ollama that took seconds for it, a page
+    # opened meanwhile waited for that answer, and then for one to the same question again.
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    monkeypatch.setattr("cagentic.local_models.installed", lambda *_a, **_k: [])
+    asked, answers = [], threading.Event()
+
+    def slow(_self):
+        asked.append(1)
+        answers.wait(5)
+        return list(_LOCAL)
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", slow)
+    start = threading.Thread(target=providers.on_this_computer, args=({},))
+    start.start()
+    while not asked:
+        time.sleep(0.001)
+    threading.Timer(0.1, answers.set).start()
+    found = providers.on_this_computer({}, hurry=True)
+    start.join(5)
+    assert [m["name"] for m in found.ollama] == [m["name"] for m in _LOCAL]
+    assert found.problem == "" and len(asked) == 1
 
 
 def test_an_ollama_that_went_away_stays_away_while_it_is_asked(tmp_path, monkeypatch) -> None:

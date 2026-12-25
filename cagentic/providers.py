@@ -446,8 +446,9 @@ def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
     """The models here, as the two engines list them.
 
     Without an answer, what this Ollama last said stands in: its models are still on the disk.
-    In a *hurry* that happens after a second, and a question that is still open is not asked
-    twice; otherwise the answer is to a question put just now, so it knows of a delete before it.
+    In a *hurry* that happens after a second, unless it never said anything yet, and a question
+    that is still open is not asked twice; otherwise the answer is to a question put just now, so
+    it knows of a delete before it.
 
     Each call also renews the names `list_all_models` keeps. Those were asked for at start and
     after a download only, so a model deleted in a terminal stayed on offer until a restart.
@@ -462,8 +463,8 @@ def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
         if asked is None or host != client.host:
             asked = Latest(lambda: _listed(client))
             _OLLAMA_LIST = (client.host, asked)
-    if hurry and asked.last().number:
-        answer = asked.look(PATIENCE)
+    if hurry:
+        answer = asked.look(PATIENCE if asked.last().number else 12.0)
     else:
         answer = asked.look(12.0, after=asked.mark())
     rows: list[dict] = list(answer.value or [])
