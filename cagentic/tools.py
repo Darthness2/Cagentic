@@ -2592,8 +2592,8 @@ def t_browser_screenshot(args: dict, ctx: ToolContext) -> str:
     if sees is not None and sees() is False:
         # It was told that a picture is attached, and described one it had never seen.
         raise ToolError(
-            "you can't see pictures, so a screenshot is no use to you. browser_read gives the "
-            "text of the page, and browser_links what there is to click and to fill in."
+            "this model can't see pictures. browser_read gives the text of the page, and "
+            "browser_links what there is to click and to fill in."
         )
     shot = _in_browser(ctx, "screenshot", tab_id=args.get("tab_id"))
     picture = shot.get("data")

@@ -155,7 +155,7 @@ def test_a_model_that_sees_nothing_gets_no_screenshot(use):
     picture = base64.b64encode(b"\x89PNG").decode()
     run = use(_Bridge(screenshot={"tab": 7, "data": picture, "width": 1000, "height": 700}))
     run.ctx.engine.sight = False
-    assert run("browser_screenshot").startswith("ERROR: you can't see pictures")
+    assert run("browser_screenshot").startswith("ERROR: this model can't see pictures")
     assert run.ctx.pending_images == []
 
     run.ctx.engine.sight = True
