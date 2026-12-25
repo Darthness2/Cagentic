@@ -457,6 +457,32 @@ def forget_all() -> int:
     return count
 
 
+def change(before: Memory | None, after: Memory | None) -> dict:
+    """What one write did. The call keeps it in the chat, so that it can be taken back there."""
+    m = after or before
+    assert m is not None
+    old = before.to_dict() if before else None
+    return {"id": m.id, "now": after.text if after else None, "before": old}
+
+
+def still_holds(done: dict) -> bool:
+    """Whether the memory is still as this change left it."""
+    m = get(str(done.get("id") or ""))
+    return (m.text if m else None) == done.get("now")
+
+
+def undo(done: dict) -> None:
+    if not still_holds(done):
+        raise MemoryRefused("that memory has been changed since, so there is nothing to undo here")
+    before = done.get("before")
+    old = Memory.from_dict(before) if isinstance(before, dict) else None
+    if old is None:
+        forget(str(done.get("id")))
+        return
+    old.text = _clean_text(old.text)
+    _save(old)
+
+
 def search(query: str, workspace: object | None = None, *, limit: int = 20) -> list[Memory]:
     """Memories mentioning any of the query's words, best match first."""
     words = content_words(query)

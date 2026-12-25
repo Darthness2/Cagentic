@@ -186,6 +186,8 @@ class ToolContext:
     # base64 PNG data here; the engine attaches it to the tool result
     # message so vision-capable models actually see the picture.
     pending_images: list = field(default_factory=list)
+    # What the call did to a memory or a skill (memory.change), for the Undo beside it in the chat.
+    undo: dict | None = None
 
     def confirm(self, action: str, detail: str) -> bool:
         """Approval hook for inside a tool.
@@ -3737,6 +3739,8 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
     if op in {"edit", "replace", "correct"}:
         op = "update"
     try:
+        # Copies from before, because remember() and update() change the record itself.
+        old = {m.id: m for m in _mem.list_memories(everything=True)}
         if op == "remember":
             m, action = _mem.remember(
                 str(args.get("text") or ""),
@@ -3747,13 +3751,15 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
             where = " (this folder only)" if m.scope else ""
             if action == "unchanged":
                 return f"OK: already remembered [{m.id}] {m.text}"
+            ctx.undo = _mem.change(old.get(m.id), m)
             if action == "updated":
-                return f"OK: updated memory [{m.id}]{where}: {m.text}"
+                return f"OK: updated memory [{m.id}]{where}: {m.text}\nBefore: {old[m.id].text}"
             return f"OK: remembered [{m.id}]{where}: {m.text}"
         if op == "update":
             text, kind = str(args.get("text") or ""), args.get("kind")
             m = _mem.update(str(args.get("id") or ""), text, kind, source="told")
-            return f"OK: updated memory [{m.id}]: {m.text}"
+            ctx.undo = _mem.change(old.get(m.id), m)
+            return f"OK: updated memory [{m.id}]: {m.text}\nBefore: {old[m.id].text}"
         if op == "forget":
             _mem.unlearn()  # even if it isn't saved yet
             target = str(args.get("id") or "").strip()
@@ -3774,6 +3780,7 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
             gone = _mem.forget(target)
             if gone is None:
                 return f"ERROR: no memory '{target}'"
+            ctx.undo = _mem.change(gone, None)
             return f"OK: forgot [{gone.id}] {gone.text}"
         if op == "search":
             query = str(args.get("query") or args.get("text") or "")
@@ -3799,8 +3806,11 @@ def t_skill_save(args: dict, ctx: ToolContext) -> str:
     scope = "project" if str(args.get("scope") or "user").strip().lower() == "project" else "user"
     try:
         if op in {"delete", "remove", "retire"}:
-            where = _skills.delete_skill(args.get("name"), workspace=ctx.root, scope=scope)
-            return f"OK: retired skill '{args.get('name')}' (a copy is kept in {where})"
+            name = _skills.clean_name(args.get("name"))
+            where = _skills.delete_skill(name, workspace=ctx.root, scope=scope)
+            if scope == "user":
+                ctx.undo = _skills.change(name, 0)
+            return f"OK: removed skill '{name}'\nA copy is kept in {where}"
         if op not in {"save", "create", "update"}:
             return f"ERROR: unknown op '{op}' (use save or delete)"
         path, action = _skills.save_skill(
@@ -3813,11 +3823,18 @@ def t_skill_save(args: dict, ctx: ToolContext) -> str:
         )
     except _skills.SkillRefused as exc:
         return f"ERROR: {exc}"
-    name = path.parent.name if path.name == _skills.SKILL_FILE else path.stem
+    name = _skills.clean_name(args.get("name"))
     if action == "unchanged":
         return f"OK: skill '{name}' is already up to date"
+    saved = _skills.read_info(path, name, scope)
+    if scope == "user":
+        ctx.undo = _skills.change(name, saved.version)
     verb = "saved new" if action == "created" else "updated"
-    return f"OK: {verb} skill '{name}' at {path}. Future sessions will list it."
+    # The first line is what the person sees in the chat.
+    return (
+        f"OK: {verb} skill '{name}': {saved.description}\n"
+        f"It is at {path}, and is listed in every chat that starts from now on."
+    )
 
 
 # ============================================================================

@@ -22,7 +22,7 @@ What it trades:
   instead — a committed file changes behaviour for everyone who clones it.
 * **Nothing is lost on overwrite.** The previous version goes to
   `skills/.history/` before each change, and delete moves rather than
-  unlinks, so a bad rewrite by the model is a file copy away from undone.
+  unlinks, so a bad rewrite by the model is one click on Undo away.
 * **Quality is checked, not hoped for.** A description is required (it is
   the only thing the model sees when deciding whether to load the skill),
   instructions have a floor and a ceiling, secrets are refused, and a new
@@ -32,6 +32,7 @@ What it trades:
 
 from __future__ import annotations
 
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -70,6 +71,9 @@ class SkillInfo:
     description: str
     author: str
     updated: str
+    version: int = 1
+    # "noticed" when it was written down after a chat, with nobody watching.
+    source: str = ""
 
 
 def user_skills_dir() -> Path:
@@ -114,7 +118,16 @@ def read_info(path: Path, name: str, origin: str) -> SkillInfo:
         description=fields.get("description", ""),
         author=fields.get("author", ""),
         updated=fields.get("updated", ""),
+        version=_version(fields),
+        source=fields.get("source", ""),
     )
+
+
+def _version(fields: dict[str, str]) -> int:
+    try:
+        return int(fields.get("version", "1"))
+    except ValueError:
+        return 1
 
 
 def is_own(path: Path | None) -> bool:
@@ -221,6 +234,7 @@ def save_skill(
     workspace: Path | None = None,
     scope: str = "user",
     replace_similar: bool = False,
+    source: str = "",
 ) -> tuple[Path, str]:
     """Create or update a skill. Returns (path, "created" | "updated" | "unchanged").
 
@@ -255,10 +269,7 @@ def save_skill(
         if old_body.strip() == body and fields.get("description", "") == desc:
             return existing, "unchanged"
         created = fields.get("created", today)
-        try:
-            version = int(fields.get("version", "1")) + 1
-        except ValueError:
-            version = 2
+        version = _version(fields) + 1
         # A skill the user wrote stays theirs after an approved edit.
         author = fields.get("author", "") or "you"
 
@@ -270,6 +281,7 @@ def save_skill(
         f"created: {created}\n"
         f"updated: {today}\n"
         f"version: {version}\n"
+        f"{f'source: {source}{chr(10)}' if source else ''}"
         "---\n\n"
         f"{body}\n"
     )
@@ -297,3 +309,54 @@ def delete_skill(name: object, *, workspace: Path | None = None, scope: str = "u
     )
     shutil.move(folder or path, kept)
     return kept
+
+
+def _kept(base: Path, name: str) -> list[Path]:
+    """The former versions of a skill, the last one last."""
+    ours = re.compile(re.escape(name) + r"-(\d{8}-\d{6})(?:-(\d+))?(?:\.md)?")
+    try:
+        found = [(m, p) for p in (base / HISTORY_DIR).iterdir() if (m := ours.fullmatch(p.name))]
+    except OSError:
+        return []
+    return [p for m, p in sorted(found, key=lambda f: (f[0][1], int(f[0][2] or 1)))]
+
+
+def restore_skill(name: object) -> Path:
+    """Bring back the version of the user's skill that was changed or removed last."""
+    base, filed_as = user_skills_dir(), clean_name(name)
+    now = skill_file(base, filed_as)
+    kept = [p for p in _kept(base, filed_as) if now is None or p.is_file()]
+    if not kept:
+        raise SkillRefused(f"no earlier version of '{filed_as}' was kept")
+    if now is None:
+        now = base / filed_as if kept[-1].is_dir() else base / filed_as / SKILL_FILE
+        now.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        # What is there now is kept in turn, in case the older one was the worse.
+        shutil.copy2(now, _kept_as(base, filed_as, ".md"))
+        now.unlink()
+    shutil.move(kept[-1], now)
+    return now
+
+
+def change(name: str, version: int) -> dict:
+    """What one write did to a skill of the user (version 0: it was removed), kept with the call
+    in the chat like memory.change()."""
+    return {"skill": name, "version": version}
+
+
+def still_holds(done: dict) -> bool:
+    """Whether the skill is still as this change left it, and what it was before is there."""
+    base, name = user_skills_dir(), clean_name(done.get("skill"))
+    path = skill_file(base, name)
+    version = read_info(path, name, "user").version if path else 0
+    return version == done.get("version") and (version == 1 or bool(_kept(base, name)))
+
+
+def undo(done: dict) -> None:
+    if not still_holds(done):
+        raise SkillRefused("that skill has been changed since, so there is nothing to undo here")
+    if done.get("version") == 1:
+        delete_skill(done.get("skill"))
+    else:
+        restore_skill(done.get("skill"))

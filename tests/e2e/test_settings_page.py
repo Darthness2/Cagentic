@@ -15,7 +15,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import memory  # noqa: E402
+from cagentic import memory, skills  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -219,6 +219,33 @@ def test_the_memory_list_talks_to_the_person_it_is_about(gw, pg):
         memory.remember(f"Sam knows someone called {'ABCDEFG'[n] * 4}", "people")
     pg.evaluate("stLoadMemory()")
     pg.wait_for_selector("#stMemFilter", state="visible", timeout=5000)
+
+
+def test_what_was_noticed_while_nobody_was_there_is_said_once(gw, pg):
+    until(lambda: pg.evaluate("localStorage.getItem(NOTICED_KEY)"))
+    memory.remember("Sam studies physics", source="noticed")
+    back = "_noticedAsked=0; tellNoticed()"  # what coming back to the window does
+    pg.evaluate(back)
+    pg.wait_for_selector("#appToast.show:has-text('Sam studies physics')", timeout=5000)
+    pg.click("#appToast .toast-act")
+    pg.wait_for_selector("#stMemList:has-text('Noticed in a chat')", timeout=5000)
+    pg.reload()
+    until(lambda: pg.evaluate("state.bootReady"))
+    pg.evaluate(back)
+    assert pg.query_selector("#appToast.show") is None
+
+
+def test_a_removed_skill_comes_back_with_undo(gw, pg):
+    steps = "1. List the folder.\n2. Make a folder per type.\n3. Move each file into its folder."
+    skills.save_skill("tidy-downloads", "Sort the Downloads folder by file type", steps)
+    pg.evaluate("openSettings('personalization')")
+    pg.click("#stSkillList [data-act='remove']")
+    pg.click("#confirmOk")
+    pg.wait_for_selector("#appToast.show:has-text('Skill removed')", timeout=5000)
+    assert skills.learned_skills() == []
+    pg.click("#appToast .toast-act")
+    pg.wait_for_selector("#stSkillList:has-text('tidy-downloads')", timeout=5000)
+    assert len(skills.learned_skills()) == 1
 
 
 def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):

@@ -505,6 +505,13 @@ def _attachments(text: str, uploads: dict) -> list[dict]:
     return found
 
 
+def _undo_module(done: dict) -> Any:
+    """Who takes back what a call did: memory or skills."""
+    from . import memory, skills
+
+    return skills if "skill" in done else memory
+
+
 def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> list[dict]:
     """Pair an assistant message's stored tool_calls with the result
     messages recorded right after it, in call order.
@@ -519,16 +526,18 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     from .tool_labels import label_pair, permission_label
     from .tools import canonical_name
 
-    results: list[tuple[str, str, bool]] = []  # tool name, result text, whether it ran
+    # Tool name, result text, whether it ran, and what it did to a memory or a skill.
+    results: list[tuple[str, str, bool, dict | None]] = []
     for m in messages[start : start + len(tool_calls) * 2]:
         role = m.get("role")
         content = m.get("content") or ""
         ran = not m.get("_unrun")
         if role == "tool":
-            results.append((m.get("name", "?"), content, ran))
+            results.append((m.get("name", "?"), content, ran, m.get("_undo")))
         elif role == "user" and content.startswith("Tool result for "):
             header, _, rest = content.partition("\n")
-            results.append((header[len("Tool result for ") :].rstrip(":"), rest, ran))
+            called = header[len("Tool result for ") :].rstrip(":")
+            results.append((called, rest, ran, m.get("_undo")))
         elif role == "system":
             continue  # loop-steering notes interleave with results
         else:
@@ -546,13 +555,15 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
                 args = {}
         ok = None
         first_line = result = ""
-        ran = True
-        for j, (rname, result, ran) in enumerate(results):
+        ran, undo = True, None
+        for j, (rname, result, ran, undo) in enumerate(results):
             if rname == name:
                 ok = not result.startswith("ERROR")
                 first_line = result.splitlines()[0][:300] if result else ""
                 results.pop(j)
                 break
+        else:
+            undo = None
         if ok is not None and not ran:
             continue
         tool = canonical_name(name)  # the live row says "Ran command" for a call to `bash` too
@@ -565,6 +576,9 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
             "ok": ok,
             "first_line": first_line,
         }
+        if undo:
+            # False once the memory or the skill has been changed again since.
+            detail["undo"] = undo if _undo_module(undo).still_holds(undo) else False
         # What these two put on the page besides their row. The stream sends it as an event of
         # its own; a chat opened again has only the call to rebuild it from.
         if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
@@ -661,6 +675,13 @@ def _pasted_key(text: str) -> str:
     """
     seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
     return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
+
+
+def _changed_at(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _skill_steps(path: object) -> str:
@@ -3486,6 +3507,8 @@ class Gateway:
                     "name": sk.name,
                     "description": sk.description,
                     "updated": sk.updated,
+                    "updated_at": _changed_at(sk.path),
+                    "source": sk.source,
                     "path": str(sk.path),
                     # The steps themselves, so Settings can show what Cagentic
                     # wrote instead of only a name: a skill you can't read is a
@@ -3530,11 +3553,22 @@ class Gateway:
         self._refresh_shared_prompts()
         return {"ok": True, **self.memory_overview()}
 
+    def memory_undo(self, data: dict) -> dict:
+        """Take back what one call in a chat did to a memory or a skill."""
+        try:
+            _undo_module(data).undo(data)
+        except ValueError as exc:  # MemoryRefused, SkillRefused
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
+
     def memory_update(self, data: dict) -> dict:
         from . import memory as _memory
 
         try:
-            _memory.update(str(data.get("id") or ""), str(data.get("text") or ""))
+            # In their own words now, whoever wrote it first.
+            text = str(data.get("text") or "")
+            _memory.update(str(data.get("id") or ""), text, source="told")
         except _memory.MemoryRefused as exc:
             return {"error": str(exc)[:1].upper() + str(exc)[1:]}
         self._refresh_shared_prompts()
@@ -3551,6 +3585,17 @@ class Gateway:
             _skills.delete_skill(name)
         except _skills.SkillRefused as exc:
             return {"error": str(exc)}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
+
+    def skill_restore(self, data: dict) -> dict:
+        """Put back a skill just removed from Settings (the toast's Undo)."""
+        from . import skills as _skills
+
+        try:
+            _skills.restore_skill(data.get("name"))
+        except _skills.SkillRefused as exc:
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
         self._refresh_shared_prompts()
         return {"ok": True, **self.memory_overview()}
 
@@ -5488,14 +5533,18 @@ class _Handler(BaseHTTPRequestHandler):
         if path in (
             "/api/memory/forget",
             "/api/memory/restore",
+            "/api/memory/undo",
             "/api/memory/update",
             "/api/skills/delete",
+            "/api/skills/restore",
         ):
             handler = {
                 "/api/memory/forget": gw.memory_forget,
                 "/api/memory/restore": gw.memory_restore,
+                "/api/memory/undo": gw.memory_undo,
                 "/api/memory/update": gw.memory_update,
                 "/api/skills/delete": gw.skill_delete,
+                "/api/skills/restore": gw.skill_restore,
             }[path]
             result = handler(self._body())
             self._json(result, status=400 if result.get("error") else 200)

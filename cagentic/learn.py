@@ -338,6 +338,7 @@ def apply(result: dict, workspace: Path | None, said: list[str]) -> dict:
                     skill.get("instructions"),
                     workspace=workspace,
                     scope="user",
+                    source="noticed",
                 )
                 if action != "unchanged":
                     changed["skill"].append(f"{action} {path}")

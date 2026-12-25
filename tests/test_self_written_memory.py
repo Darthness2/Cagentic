@@ -540,6 +540,60 @@ def test_the_other_files_of_a_skill_can_be_read(tmp_path) -> None:
     assert dispatch("skill", more, _ctx(state)).startswith("ERROR")
 
 
+# -- taking it back -------------------------------------------------------------------------
+
+
+def _undo_of(state: AppState, tool: str, args: dict) -> dict | None:
+    """Make a call that works, and return what the chat keeps for the Undo beside it."""
+    ctx = _ctx(state)
+    out = dispatch(tool, args, ctx)
+    assert out.startswith("OK"), out
+    return ctx.undo
+
+
+def test_what_a_chat_remembered_can_be_taken_back(tmp_path) -> None:
+    state = _state(tmp_path)
+    said = {"op": "remember", "text": "Sam prefers tabs over spaces", "kind": "work"}
+    new = _undo_of(state, "memory", said)
+    assert _undo_of(state, "memory", said) is None  # nothing changed, so nothing to undo
+    memory.undo(new)
+    assert memory.list_memories() == []
+
+    home, _ = memory.remember("Sam lives in Ghent")
+    text = {"op": "update", "id": home.id, "text": "Sam lives in Bruges"}
+    moved = _undo_of(state, "memory", text)
+    gone = _undo_of(state, "memory", {"op": "forget", "id": home.id})
+    # An older line in the chat must not bring back what has been forgotten since.
+    with pytest.raises(memory.MemoryRefused, match="changed since"):
+        memory.undo(moved)
+    memory.undo(gone)
+    assert [m.text for m in memory.list_memories()] == ["Sam lives in Bruges"]
+    memory.undo(moved)
+    assert [m.text for m in memory.list_memories()] == ["Sam lives in Ghent"]
+
+
+def test_a_skill_a_chat_wrote_can_be_taken_back(tmp_path) -> None:
+    state = _state(tmp_path)
+    args = {
+        "name": "release",
+        "description": "Cut a release of Cagentic. Use when asked to release or publish.",
+        "instructions": _STEPS,
+    }
+    file = skills.user_skills_dir() / "release" / "SKILL.md"
+    written = _undo_of(state, "skill_save", args)
+    more = {**args, "instructions": _STEPS + "4. Watch CI.\n"}
+    rewritten = _undo_of(state, "skill_save", more)
+    removed = _undo_of(state, "skill_save", {"op": "delete", "name": "release"})
+    with pytest.raises(skills.SkillRefused, match="changed since"):
+        skills.undo(rewritten)
+    skills.undo(removed)
+    assert "Watch CI" in file.read_text(encoding="utf-8")
+    skills.undo(rewritten)
+    assert "Watch CI" not in file.read_text(encoding="utf-8")
+    skills.undo(written)
+    assert find_skill(state.workspace, "release") is None
+
+
 # -- background learning --------------------------------------------------------------------
 
 
@@ -656,7 +710,9 @@ def test_a_learning_pass_applies_memories_corrections_and_a_skill(tmp_path) -> N
     # "I moved" doesn't say "lives", so it is the city that carries it.
     assert texts == ["Mete lives in Istanbul", "Mete prefers answers without emoji"]
     assert all(m.source == "noticed" for m in memory.list_memories())
-    assert changed["skill"] and find_skill(ws, "weekly-review") is not None
+    written = find_skill(ws, "weekly-review")
+    assert changed["skill"] and written is not None
+    assert skills.read_info(written, "weekly-review", "user").source == "noticed"
 
 
 def test_a_fact_the_user_did_not_say_is_not_learned() -> None:
