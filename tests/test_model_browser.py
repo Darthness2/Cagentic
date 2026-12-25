@@ -1179,20 +1179,40 @@ def test_an_ollama_that_stopped_is_started_again():
 
 def test_an_ollama_that_goes_away_mid_download_gets_the_time_to_come_back_by_itself(monkeypatch):
     # It restarts for its own update, and the old one started into that is in the update's way.
+    # That took it longer than the seven seconds it got at first.
     from cagentic.ollama_client import OllamaUnreachableError
 
     gone = OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434")
     monkeypatch.setattr(model_hub.PullManager, "_was_installed", lambda *_a: False)
+    monkeypatch.setattr(model_hub.PullManager, "COMES_BACK", 0.3)
+    monkeypatch.setattr(model_hub.PullManager, "SOON", 0.02)
     started = []
-    script = _Script([_some(40)], gone, [_some(40)], gone, gone, gone, gone, gone)
+    script = _Script([_some(40), gone], *[gone] * 200)
+    began = time.monotonic()
     manager = model_hub.PullManager(
         script,
-        retry_delays=(0, 0, 0, 0),
-        ensure_ollama=lambda: started.append(script.connections) and False,
+        retry_delays=(60.0,),
+        ensure_ollama=lambda: started.append(time.monotonic()) and False,
     )
     manager.start("llama3.2")
+    _until(lambda: started)
+    assert started[0] - began >= 0.3
+    _until(lambda: script.connections > 40)
+    assert len(started) == 1  # not again and again: somebody may have closed it on purpose
+    manager.cancel("llama3.2")
+
+
+def test_an_ollama_that_is_back_is_noticed_at_once(monkeypatch):
+    # "Ollama isn't running. If it doesn't start by itself, open it." It was opened, and the row
+    # went on saying so until the next try, up to 15 seconds later.
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    monkeypatch.setattr(model_hub.PullManager, "SOON", 0.02)
+    gone = OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434")
+    script = _Script(*[gone] * 5, [{"status": "success"}])
+    manager = model_hub.PullManager(script, retry_delays=(60.0,))
+    manager.start("llama3.2")
     _wait(manager, "llama3.2", "done")
-    assert len(started) == 1  # not after the first, and not again and again
 
 
 def test_cancel_is_immediate_and_a_new_start_is_not_overwritten_by_the_old_worker():
@@ -1553,10 +1573,11 @@ def test_small_hugging_face_files_are_handed_to_ollama_first(monkeypatch):
     # an 11 KB LICENSE, which Hugging Face serves without the redirect Ollama insists on.
     digests, asked = _hub(monkeypatch, [b"LICENSE text", b"{{ template }}", b"{}"])
     store = _Store()
-    assert pull_repair.hand_over_small_files(store, "hf.co/a/B-GGUF:IQ3_S") == 3
+    plan = pull_repair.plan("hf.co/a/B-GGUF:IQ3_S")
+    assert pull_repair.hand_over_small_files(store, plan) == 3
     assert store.blobs == digests  # and never the weights
     assert asked[0] == "https://huggingface.co/v2/a/B-GGUF/manifests/IQ3_S"
-    assert pull_repair.hand_over_small_files(store, "hf.co/a/B-GGUF:IQ3_S") == 0
+    assert pull_repair.hand_over_small_files(store, plan) == 0
 
 
 def test_a_small_file_that_fails_its_checksum_is_not_handed_over(monkeypatch):
@@ -1566,14 +1587,15 @@ def test_a_small_file_that_fails_its_checksum_is_not_handed_over(monkeypatch):
         pull_repair, "_get", lambda u, *a: real(u, *a) if "manifests" in u else b"evil"
     )
     store = _Store()
-    assert pull_repair.hand_over_small_files(store, "hf.co/a/b") == 0
+    assert pull_repair.hand_over_small_files(store, pull_repair.plan("hf.co/a/b")) == 0
     assert store.blobs == {}
 
 
-def test_library_models_never_touch_hugging_face(monkeypatch):
-    monkeypatch.setattr(pull_repair, "_get", lambda *a: pytest.fail("asked the network"))
-    assert pull_repair.hand_over_small_files(_Store(), "qwen3:8b") == 0
-    assert pull_repair.hand_over_small_files(_Store(), "someone/model:x") == 0
+def test_the_files_of_library_models_are_left_to_ollama(monkeypatch):
+    _digests, asked = _hub(monkeypatch, [b"LICENSE text"])
+    for name in ("qwen3:8b", "someone/model:x"):
+        assert pull_repair.hand_over_small_files(_Store(), pull_repair.plan(name)) == 0
+    assert [url for url in asked if "huggingface" in url or "/blobs/" in url] == []
 
 
 def test_damaged_leftovers_are_cleared_and_healthy_ones_kept(tmp_path, monkeypatch):
@@ -1613,17 +1635,29 @@ def test_the_download_goes_on_after_a_repair_but_repairs_only_once():
     assert len(repairs) == 2
 
 
-def test_preparing_runs_before_the_pull_and_cannot_break_it():
-    calls = []
+def test_a_registry_that_does_not_answer_is_asked_once_per_try(monkeypatch, tmp_path):
+    # It was asked again for the small files right after, and 30 seconds of silence became 60.
+    asked = []
 
-    def prepare(model, cancel):
-        calls.append(model)
-        raise RuntimeError("offline")
+    def get(url, *_a):
+        asked.append(url)
+        raise TimeoutError("read timed out")
 
-    manager = _manager(_Script([{"status": "success"}]), prepare=prepare)
-    manager.start("hf.co/a/b")
-    _wait(manager, "hf.co/a/b", "done")
-    assert calls == ["hf.co/a/b"]
+    monkeypatch.setattr(pull_repair, "_get", get)
+    monkeypatch.setattr(model_hub, "split_files", lambda _model: None)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    class _Pulls(_Store):
+        def list_models_detailed(self):
+            return []
+
+        def pull_stream(self, _model):
+            yield {"status": "success"}
+
+    manager = model_hub.ollama_downloads(_Pulls)
+    manager.start("hf.co/a/b", anyway=True)
+    _wait(manager, "hf.co/a/b", "done")  # and Ollama is asked all the same
+    assert asked == ["https://huggingface.co/v2/a/b/manifests/latest"]
 
 
 def test_ollama_going_away_mid_download_is_retried(monkeypatch):
@@ -1902,7 +1936,7 @@ def pulls(gateway, installed, monkeypatch):
     monkeypatch.setattr(ollama_support, "why_not", lambda *_a: "")
     monkeypatch.setattr(model_hub, "architecture", lambda _model: "")
     monkeypatch.setattr(model_hub, "split_files", lambda _model: None)
-    monkeypatch.setattr(pull_repair, "plan", lambda _model: None)
+    monkeypatch.setattr(gateway.pulls, "_plan", lambda _model: None)
     installed.names.clear()
     gateway._select_no_model()
     pulls = SimpleNamespace(gate=threading.Event(), why=None, seen=[])

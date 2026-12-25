@@ -50,6 +50,7 @@ _HF_MODEL_RX = re.compile(
 _LIBRARY_RX = re.compile(
     r"^(?:registry\.ollama\.ai/)?(?:(?P<user>[\w.-]+)/)?(?P<name>[\w.-]+)(?::(?P<tag>[\w.-]+))?$"
 )
+_HUB = "https://huggingface.co/v2/"
 _MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 _DIGEST_RX = re.compile(r"^sha256:[0-9a-f]{64}$")
 _PART_RX = re.compile(r"^(sha256-[0-9a-f]{64}-partial)-\d+$")
@@ -89,7 +90,7 @@ def plan(model: str) -> Plan | None:
     one worth explaining.
     """
     if hub := _HF_MODEL_RX.match(model or ""):
-        source, tag = f"https://huggingface.co/v2/{hub['repo']}", hub["tag"]
+        source, tag = f"{_HUB}{hub['repo']}", hub["tag"]
     elif library := _LIBRARY_RX.match(model or ""):
         source = f"https://registry.ollama.ai/v2/{library['user'] or 'library'}/{library['name']}"
         tag = library["tag"]
@@ -109,32 +110,28 @@ def plan(model: str) -> Plan | None:
         return None
 
 
-def hand_over_small_files(
-    client: Any, model: str, cancel: threading.Event | None = None, known: Plan | None = None
-) -> int:
+def hand_over_small_files(client: Any, known: Plan, cancel: threading.Event | None = None) -> int:
     """Give Ollama the small files of a Hugging Face model; how many it was missing.
 
     Best effort and safe to repeat: whatever goes wrong is logged and left for the
     download itself to report, because Ollama's error is the one worth explaining.
     """
-    if not _HF_MODEL_RX.match(model or ""):
+    if not known.source.startswith(_HUB):
         return 0
-    known = known or plan(model)
     given = 0
     try:
-        for digest, size in (known.files if known else {}).items():
+        for digest, size in known.files.items():
             if cancel is not None and cancel.is_set():
                 break
             if size > _SMALL or client.has_blob(digest):
                 continue
-            assert known is not None
             data = _get(f"{known.source}/blobs/{digest}", size)
             if hashlib.sha256(data).hexdigest() != digest.split(":", 1)[1]:
                 raise ValueError(f"{digest} did not match its checksum")
             client.put_blob(digest, data)
             given += 1
     except Exception as exc:
-        _log.warning("could not fetch the small files of %s: %s", model, exc)
+        _log.warning("could not fetch the small files at %s: %s", known.source, exc)
     return given
 
 

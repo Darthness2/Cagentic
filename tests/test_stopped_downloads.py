@@ -459,6 +459,68 @@ def test_a_download_a_terminal_is_still_at_is_neither_cleared_nor_called_unfinis
     assert app.clear_interrupted() == 1 and _names(blobs) == ["b"]
 
 
+@pytest.mark.parametrize("how", ["cancelled", "failed", "closed"])
+def test_what_ends_here_leaves_the_files_to_a_download_that_goes_on_elsewhere(blobs, process, how):
+    # Ollama has one set of files for both. The terminal's was waiting for the internet when it was
+    # cancelled in the app, so nothing moved, and it lost what it had. It ran to its end all the
+    # same, and failed then: "Ollama can't write to its models folder".
+    half = ["a-partial", "a-partial-0", "b"]
+    first = _Ollama(blobs)
+    terminal = _app(first, "its terminal")
+    terminal.start(MODEL)
+    assert first.started.wait(5)
+    close = process()
+    ollama = _Ollama(blobs)
+    app = _app(ollama)
+    app.start(MODEL)
+    assert ollama.started.wait(5)
+    if how == "cancelled":
+        app.cancel(MODEL)
+        _until(lambda: "is still downloading it" in app.list()[0]["status"])
+    elif how == "failed":
+        ollama.end = {"error": "write: no space left on device"}
+        _until(lambda: app.list()[0]["state"] == "error" and not app._tracked)
+        assert "removed" not in app.list()[0]["error"]
+    else:
+        app.stop()
+        process()()
+        app = _app(ollama)
+        assert app.list()[0]["error"].endswith("because Cagentic was closed.")
+    assert _names(blobs) == half
+    assert app.clear_interrupted() == 0 and _names(blobs) == half
+    close()  # and once nobody is at it any more, it goes
+    assert app.clear_interrupted() == 1 and _names(blobs) == ["b"]
+
+
+def test_of_two_that_would_write_one_file_only_the_later_waits(blobs, process):
+    # A model in several files. After a dropped line each saw the other one at it, and both waited.
+    first, later = pull_records.Records("its terminal"), pull_records.Records("Cagentic")
+    first.begin("m", "m", "m")
+    theirs = pull_records._signs
+    process()
+    later.begin("m", "m", "m")
+    assert later.elsewhere("m") and later.elsewhere("m", sooner=True)
+    mine, pull_records._signs = pull_records._signs, theirs
+    try:
+        assert first.elsewhere("m") and not first.elsewhere("m", sooner=True)
+    finally:
+        pull_records._signs = mine
+
+
+def test_cancel_never_deletes_a_model_that_another_cagentic_downloaded_as_well(blobs, monkeypatch):
+    ollama = _Finishing(blobs)
+    app = _app(ollama)
+    both = [True]
+    monkeypatch.setattr(app._records, "elsewhere", lambda _key, **_kw: bool(both))
+    app.start(MODEL)
+    assert ollama.started.wait(5)
+    app.cancel(MODEL)
+    both.clear()  # that one is through a moment sooner
+    ollama.go_on.set()
+    _until(lambda: app.list()[0]["state"] == "done")
+    assert "had already finished" in app.list()[0]["status"] and ollama.installed == [MODEL]
+
+
 @pytest.mark.parametrize("how", ["cancelled", "ready", "failed", "failed and dismissed"])
 def test_what_has_an_end_is_not_brought_up_at_the_next_start(blobs, process, how):
     ollama = _Ollama(blobs)
@@ -550,10 +612,13 @@ def test_a_complete_file_goes_too_unless_an_installed_model_uses_it(blobs):
 
 
 def test_a_file_that_is_still_being_written_is_left_alone(blobs, monkeypatch):
+    # And so is one that `ollama pull` has finished already, on its way to the next: without it,
+    # that download would run to its end and fail.
     seen = pull_cleanup.Unfinished(_Ollama(blobs), MODEL)
-    seen.saw(f"sha256:{NEW}")
+    seen.saw(f"sha256:{NEW}", f"sha256:{OTHER}")
     _half(blobs, NEW)
-    data = blobs / f"sha256-{NEW}-partial"
+    data, whole = blobs / f"sha256-{NEW}-partial", blobs / f"sha256-{OTHER}"
+    whole.write_bytes(b"weights")
 
     ticks = iter(range(1, 1000))
 
@@ -562,9 +627,9 @@ def test_a_file_that_is_still_being_written_is_left_alone(blobs, monkeypatch):
         os.utime(data, (now, now))
 
     monkeypatch.setattr(pull_cleanup.time, "sleep", a_terminal_goes_on)
-    assert not seen.discard() and data.exists()
+    assert not seen.discard() and data.exists() and whole.exists()
     monkeypatch.setattr(pull_cleanup.time, "sleep", lambda _s: None)
-    assert pull_cleanup.clear_interrupted() == 1 and not data.exists()
+    assert pull_cleanup.clear_interrupted() == 1 and not data.exists() and not whole.exists()
 
 
 def test_ollamas_last_words_after_a_cancel_do_not_save_the_half_model(blobs, monkeypatch):
