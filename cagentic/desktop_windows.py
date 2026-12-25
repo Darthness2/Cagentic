@@ -164,8 +164,8 @@ def teach_tray_icon(
     )
 
 
-def show_tray_icon(icon: Any, gone: threading.Event) -> None:
-    """Show the icon, and see to it that it is there. For a thread of its own, until *gone*.
+def show_tray_icon(icon: Any, gone: threading.Event) -> bool:
+    """Show the icon, and say whether it is there. For a thread of its own, until *gone*.
 
     Windows takes an icon only when the taskbar answers in time, which right after sign-in it often
     doesn't. pystray asks once and doesn't look at the answer: Cagentic ran on without an icon,
@@ -178,10 +178,13 @@ def show_tray_icon(icon: Any, gone: threading.Event) -> None:
         look = win32.NOTIFYICONDATAW(
             cbSize=ctypes.sizeof(win32.NOTIFYICONDATAW), hWnd=icon._hwnd, uFlags=0
         )
-        if win32.Shell_NotifyIcon(win32.NIM_MODIFY, look) or gone.wait(pause):
-            return
+        if win32.Shell_NotifyIcon(win32.NIM_MODIFY, look):
+            return True
+        if gone.wait(pause):
+            return False
         _log.info("the tray icon isn't there yet; trying again")
         icon._show()
+    return False
 
 
 def message_fits(text: str, room: int) -> str:

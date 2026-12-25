@@ -290,6 +290,9 @@ class Tray:
         self._on_session_end = on_session_end
         self._clicked = on_open  # what a click on the last message does (Windows)
         self._stopped = threading.Event()
+        # Messages for when Windows has taken the icon; it shows none before. None: it has.
+        self._held: list[tuple] | None = [] if sys.platform == "win32" else None
+        self._holding = threading.Lock()
         self._icon: Any = None
         self._detached = sys.platform == "darwin"
 
@@ -346,13 +349,17 @@ class Tray:
                     _log.debug("menu-bar icon left as a plain image", exc_info=True)
                 return True
             self._icon = icon = pystray.Icon("cagentic", image, "Cagentic", menu)
-            setup = None
+            setup: Callable[[Any], None] | None = None
             if sys.platform == "win32":
                 from . import desktop_windows
 
                 desktop_windows.teach_tray_icon(icon, self._on_session_end, self._message_clicked)
                 gone = self._stopped = threading.Event()
-                setup = lambda icon: desktop_windows.show_tray_icon(icon, gone)  # noqa: E731
+
+                def setup(icon: Any) -> None:
+                    if desktop_windows.show_tray_icon(icon, gone):
+                        self._came_up()
+
             threading.Thread(
                 target=icon.run, args=(setup,), name="cagentic-tray", daemon=True
             ).start()
@@ -371,6 +378,10 @@ class Tray:
     ) -> None:
         """Show a message of the system. A click on it opens the app, or does *clicked*; only on
         Windows, as nowhere else pystray would hear of it."""
+        with self._holding:
+            if self._held is not None:
+                self._held.append((message, title, clicked))
+                return
         self._clicked = clicked or self._on_open
         try:
             if self._icon is not None:
@@ -381,6 +392,13 @@ class Tray:
                 self._icon.notify(message, title)
         except Exception:
             _log.warning("could not show a message at the tray icon", exc_info=True)
+
+    def _came_up(self) -> None:
+        """Right after sign-in that takes a while, and the first reminders of the day were lost."""
+        with self._holding:
+            held, self._held = self._held, None
+        for message in held or ():
+            self.notify(*message)
 
     def _message_clicked(self) -> None:
         # Not here: the icon's window answers nobody until this returns.

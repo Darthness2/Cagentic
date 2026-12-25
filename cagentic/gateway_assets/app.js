@@ -4707,7 +4707,8 @@ function noticeRow(n){
 function paintNotices(r){
   const list=$('#noticeList'), html=r.items.map(noticeRow).join('');
   const inside=$('#noticePanel').contains(document.activeElement);
-  const fresh=notices.seen?r.items.filter(n=>n.unread&&!notices.seen.has(n.id)):[];
+  // At the start as well, for what fell due while Cagentic was closed.
+  const fresh=r.items.filter(n=>n.unread&&!(notices.seen?notices.seen.has(n.id):n.announced));
   notices.seen=new Set(r.items.map(n=>n.id)); notices.items=r.items;
   if(!r.items.length) closeNotices();
   $('#noticeWrap').hidden=!r.items.length;
@@ -4720,10 +4721,10 @@ function paintNotices(r){
   }
   if(!$('#noticePanel').classList.contains('hidden')&&r.unread) noticeAct({action:'read_all'});
   if(!fresh.length) return;
-  const what=fresh.length>1?fresh.length+' new notifications':fresh[0].title;
-  // The system has shown it already, unless that is switched off.
-  if(r.announced) $('#noticeStatus').textContent=what;
-  else toast(what,false,{label:'Show',run:openNotices});
+  // The system has shown it already, unless that is switched off or this window was in front.
+  const quiet=fresh.filter(n=>!n.announced), say=list=>list.length>1?list.length+' new notifications':list[0].title;
+  if(quiet.length) toast(say(quiet),false,{label:'Show',run:openNotices});
+  else $('#noticeStatus').textContent=say(fresh);
 }
 async function noticeAct(body){
   const seq=++notices.seq;

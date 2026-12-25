@@ -128,7 +128,9 @@ class RuntimeOptions:
     stream_sink: Any = None
     # Desktop mode only: the window that hosts the app. It is handed the
     # running gateway instead of the terminal parking on it, and owns the stop
-    # event that ends the run when the app quits.
+    # event that ends the run when the app quits. `before_gateway` gets it before
+    # it starts, because the first reminders go out in that moment.
+    before_gateway: Any = None
     on_gateway: Any = None
     stop_event: Any = None
 
@@ -3094,6 +3096,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
 
         gw = Gateway(agent, cfg, port=_configured_port(cfg, "gateway", 8700))
         gw.start_problem = " ".join(problems)
+        if args.before_gateway is not None:
+            args.before_gateway(gw)
         if not gw.start():
             ui.error(f"the gateway couldn't start: {gw.error}")
             if args.result is not None:

@@ -1908,6 +1908,16 @@ class Gateway:
         # layers, but the user would see their progress bar silently vanish.
         return self._answering() or self.pulls.active() or self.big_pulls.active()
 
+    def waiting(self) -> dict[str, dict]:
+        """What stands still until the person answers, by the id of its card in the chat."""
+        with self._perm_cv:
+            approvals = list(self._perm_pending)
+        with self._ask_cv:
+            questions = list(self._ask_pending)
+        asks = {"title": "Waiting for your OK", "body": "Cagentic asks before it goes on."}
+        wants = {"title": "Waiting for your answer", "body": "Cagentic has a question for you."}
+        return dict.fromkeys(approvals, asks) | dict.fromkeys(questions, wants)
+
     def _answering(self) -> bool:
         return self._routine_lock.locked() or self._replying()
 
@@ -2790,12 +2800,11 @@ class Gateway:
 
     def notices(self) -> dict:
         """What waits for the person: a reminder that is due, an event, a routine's result."""
-        monitor = self.proactive_monitor
-        return {
-            **proactive.board(),
-            # Whether the system showed them too. If not, the page says it when one comes.
-            "announced": monitor.enabled and monitor.desktop_notifications,
-        }
+        board = proactive.board()
+        for item in board["items"]:
+            # Whether the system showed it too. If not, the page says it when it comes.
+            item["announced"] = item["id"] not in self.proactive_monitor.for_the_page
+        return board
 
     def answer_notice(self, data: dict) -> dict:
         action = str(data.get("action") or "")

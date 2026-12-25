@@ -1029,6 +1029,7 @@ def test_desktop_mode_hands_the_window_its_gateway(tmp_path, monkeypatch):
         mode="desktop",
         model="llama3.2",
         cwd=tmp_path / "work",
+        before_gateway=lambda gw: got.update(early=gw.proactive_monitor.running),
         on_gateway=on_gateway,
         stop_event=stop,
     )
@@ -1040,6 +1041,7 @@ def test_desktop_mode_hands_the_window_its_gateway(tmp_path, monkeypatch):
     assert result["code"] == 0
     assert got["port"] >= port
     assert got["bind"] == "127.0.0.1", "loopback unless LAN mode is switched on"
+    assert got["early"] is False, "the first reminders go out in the moment it starts"
 
 
 def test_desktop_mode_is_refused_without_a_window():
@@ -1106,10 +1108,14 @@ class TrayStub:
     def __init__(self) -> None:
         self.running = True
         self.notes: list[str] = []
+        self.titles: list[str] = []
+        self.clicked = None
         self.stopped = False
 
-    def notify(self, message: str) -> None:
+    def notify(self, message: str, title: str = "Cagentic", clicked=None) -> None:
         self.notes.append(message)
+        self.titles.append(title)
+        self.clicked = clicked
 
     def stop(self) -> None:
         self.stopped = True
@@ -1385,6 +1391,7 @@ def test_a_click_on_a_message_of_the_tray_icon_does_something(tmp_path, pystrays
     icon = TrayWindow()
     desktop_windows.teach_tray_icon(icon, lambda: None, tray._message_clicked)
     tray._icon = SimpleNamespace(notify=lambda *text: did.append(text[0]))
+    tray._came_up()
     tray.notify("Hello")
     icon.send(icon.WM_NOTIFY, 0, 0x405)  # NIN_BALLOONUSERCLICK
     tray.notify("A reminder", clicked=lambda: (did.append("bell"), both.set()))
@@ -1392,6 +1399,118 @@ def test_a_click_on_a_message_of_the_tray_icon_does_something(tmp_path, pystrays
     assert both.wait(2)
     assert sorted(did) == ["A reminder", "Hello", "bell", "open"]
     assert not icon.asked, "nothing for pystray in it"
+
+
+def test_a_message_waits_until_the_icon_is_there(tmp_path, monkeypatch, pystrays_windows_side):
+    """Right after sign-in the taskbar isn't, and what was due then was never seen."""
+    from cagentic import desktop_background
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    said: list[tuple] = []
+    tray = desktop_background.Tray(tmp_path / "icon.png", lambda: None, lambda: None)
+    tray._icon = SimpleNamespace(notify=lambda *text: said.append(text))
+    tray.notify("This was due today at 8:30.", title="Call the dentist")
+    tray.notify("Cagentic 9.0.0 is available. Open it to update.")
+    assert said == []
+    tray._came_up()
+    assert [title for _text, title in said] == ["Call the dentist", "Cagentic"]
+    tray.notify("Hello")
+    assert len(said) == 3
+
+
+class WindowInUse(HideableWindow):
+    """Its page can say whether the person is looking at it."""
+
+    focused = False
+
+    def evaluate_js(self, script: str):
+        super().evaluate_js(script)
+        return self.focused if "hasFocus" in script else None
+
+
+def app_in_the_corner(tmp_path, monkeypatch, gateway) -> tuple[desktop.DesktopApp, list[str]]:
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window, app.tray = WindowInUse(), TrayStub()
+    monkeypatch.setattr(sys, "platform", "win32")
+    opened: list[str] = []
+    monkeypatch.setattr(app, "bring_forward", lambda: opened.append("window"))
+    app._before_gateway(gateway)
+    return app, opened
+
+
+def test_a_reminder_comes_from_cagentic_and_a_click_opens_the_bell(tmp_path, monkeypatch):
+    """It came from "Windows PowerShell", a click on it did nothing, and it came on top of what the
+    person was looking at anyway."""
+    from cagentic import proactive, reminders
+
+    monkeypatch.setattr(proactive, "_desktop_notify", lambda item: pytest.fail("PowerShell"))
+    monitor = proactive.ProactiveMonitor({})
+    gateway = SimpleNamespace(proactive_monitor=monitor, waiting=dict)
+    app, opened = app_in_the_corner(tmp_path, monkeypatch, gateway)
+    try:
+        reminders.add("Call the dentist", due_at=time.time() - 1)
+        monitor.look()
+        assert app.tray.titles == ["Call the dentist"] and "Reminder for" in app.tray.notes[0]
+        app.tray.clicked()
+        assert opened == ["window"] and "openNotices" in app.window.scripts[-1]
+        # Windows shows only the last of several in a row.
+        for n in range(3):
+            reminders.add(f"Thing {n}", due_at=time.time() - 1 - n)
+        monitor.look()
+        assert app.tray.titles[1:] == ["3 things are waiting"]
+        assert not monitor.for_the_page
+        app.window.focused = True
+        reminders.add("Pay the rent", due_at=time.time() - 1)
+        (seen,) = monitor.look()
+        assert len(app.tray.notes) == 2 and monitor.for_the_page == {seen["id"]}
+    finally:
+        app._stop.set()
+
+
+def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
+    """A task waited at its first command for as long as the person did something else."""
+    from cagentic.agent import Agent
+    from cagentic.gateway import Gateway
+    from cagentic.ollama_client import OllamaClient
+
+    monkeypatch.setattr(desktop, "PROMPT_LOOK", 0.02)
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "test", tmp_path)
+    gateway = Gateway(agent, {}, port=0)
+    asked: list[str] = []
+    gateway._active_emit = lambda kind, data: asked.append(data["id"])
+    app, opened = app_in_the_corner(tmp_path, monkeypatch, gateway)
+
+    def ask(answer: str, call, *args) -> None:
+        count = len(asked)
+        turn = threading.Thread(target=call, args=args, daemon=True)
+        turn.start()
+        deadline = time.monotonic() + 5
+        while len(asked) == count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)  # several looks
+        if answer:
+            gateway.deliver_answer(answer, asked[-1])
+        else:
+            gateway.deliver_permission("deny", asked[-1])
+        turn.join(5)
+        assert not turn.is_alive() and not gateway.waiting()
+
+    try:
+        ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"])
+        assert app.tray.titles == ["Waiting for your answer"]
+        app.tray.clicked()
+        assert opened == ["window"] and "openNotices" not in app.window.scripts[-1]
+        ask("", gateway._resolve, "run_bash", {"command": "ls"}, agent.state)
+        assert app.tray.titles[1:] == ["Waiting for your OK"], "once, however long it waits"
+        app.window.focused = True
+        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"])
+        app.window.focused = False
+        gateway.proactive_monitor.desktop_notifications = False
+        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"])
+        assert len(app.tray.notes) == 2
+    finally:
+        app._stop.set()
 
 
 def test_the_tray_menu_is_drawn_when_it_is_opened(pystrays_windows_side):

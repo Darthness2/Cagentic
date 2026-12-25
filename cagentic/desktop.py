@@ -54,6 +54,8 @@ APP_ID = "Cagentic.Desktop"
 OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
 WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2/"
 
+PROMPT_LOOK = 1.0  # seconds between looks for a question that nobody has seen
+
 # The page's two backgrounds, so neither the native window nor the title bar flashes a colour the
 # app never uses while the first paint is on its way. Same values as app.css --bg.
 BACKGROUND = {"dark": "#000000", "light": "#ffffff"}
@@ -1360,6 +1362,7 @@ class DesktopApp:
             # The home folder, as a launched app should: the working directory of a Start-menu
             # shortcut is the install folder, which would make the app's own files the workspace.
             cwd=Path.home(),
+            before_gateway=self._before_gateway,
             on_gateway=self._on_gateway,
             stop_event=self._stop,
             result={},
@@ -1373,6 +1376,13 @@ class DesktopApp:
             self._runtime_code = 1
         if self.gateway is None and not self._stop.is_set():
             self.splash("error", detail=(options.result or {}).get("error") or UNEXPECTED)
+
+    def _before_gateway(self, gateway: Any) -> None:
+        gateway.proactive_monitor.in_front = self.in_front
+        gateway.proactive_monitor.announce = self.announce
+        threading.Thread(
+            target=self._watch_prompts, args=(gateway,), name="cagentic-prompts", daemon=True
+        ).start()
 
     def _on_gateway(self, gateway: Any) -> None:
         # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
@@ -1427,6 +1437,47 @@ class DesktopApp:
                 _log.info("no model chosen; using installed %s", chosen)
                 self._have_page_look()
             return
+
+    # -- what the person should hear about ---------------------------------
+
+    def in_front(self) -> bool:
+        """Whether the person is looking at the window. Then the page itself says what comes up."""
+        return not self._window_hidden and self._run_js("document.hasFocus()", wait=1.0) is True
+
+    def announce(self, created: list[dict], clicked: Callable[[], None] | None = None) -> None:
+        """Show it in the corner of the screen. A click opens the bell, which has it as well.
+
+        At the tray icon on Windows: the way without one (`proactive._desktop_notify`) is a message
+        from "Windows PowerShell", and a click on that did nothing.
+        """
+        from . import proactive
+
+        if sys.platform != "win32" or self.tray is None or not self.tray.running:
+            proactive.announce(created)
+            return
+        item = created[0] if len(created) == 1 else proactive.together(created)
+        title, body = str(item["title"]), proactive.plain(str(item.get("body") or ""))
+        if not body:  # then Windows shows nothing at all
+            title, body = "Cagentic", title
+        self.tray.notify(body, title=title, clicked=clicked or self.open_notices)
+
+    def open_notices(self) -> None:
+        self.bring_forward()
+        self._run_js("lookAtNotices().then(openNotices)")
+
+    def _watch_prompts(self, gateway: Any) -> None:
+        """Say it when an approval or a question waits in a window that nobody is looking at.
+
+        A task stood still at its first command for as long as the person did something else
+        meanwhile, trusting that Cagentic was working.
+        """
+        known: set[str] = set()
+        while not self._stop.wait(PROMPT_LOOK):
+            waiting = gateway.waiting()
+            new = [waiting[prompt] for prompt in waiting if prompt not in known]
+            known = set(waiting)
+            if new and gateway.proactive_monitor.desktop_notifications and not self.in_front():
+                self.announce(new[:1], clicked=self.bring_forward)
 
     def _have_page_look(self) -> None:
         """Have the page ask again which models there are, and whether Ollama is on.

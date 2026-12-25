@@ -14,7 +14,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import personal_os, reminders, routines  # noqa: E402
+from cagentic import personal_os, proactive, reminders, routines  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -76,6 +76,36 @@ def test_the_bell_is_there_while_something_waits(gw, pg):
     until(lambda: not pg.is_visible("#noticeBtn"))
     # Nothing is left to press, so the keyboard is back where one types.
     assert pg.evaluate("document.activeElement.id") == "input"
+
+
+def test_what_the_system_did_not_show_is_said_by_the_page(gw, pg):
+    """The app's window in front: the system keeps quiet then, and the page has to know that. One
+    that fell due while Cagentic was closed was a number at the bell and nothing more."""
+    monitor, shown = gw.proactive_monitor, []
+    monitor.desktop_notifications, monitor.announce = True, shown.extend
+    looking = [False]
+    monitor.in_front = lambda: looking[0]
+    toast = pg.locator("#appToast.show")
+
+    def due(what: str) -> None:
+        reminders.add(what, due_at=time.time() - 1)
+        until(lambda: any(n["title"] == what for n in proactive.board()["items"]))
+        pg.evaluate("lookAtNotices()")
+
+    due("Call the dentist")
+    until(lambda: pg.inner_text("#noticeCount") == "1")
+    assert [item["title"] for item in shown] == ["Call the dentist"] and toast.count() == 0
+    looking[0] = True
+    due("Pay the rent")
+    sync_api.expect(toast).to_contain_text("Pay the rent")
+    assert len(shown) == 1
+    pg.reload()  # the app starts, and that is waiting
+    sync_api.expect(toast).to_contain_text("Pay the rent")
+    pg.click("#appToast .toast-act")
+    until(lambda: pg.inner_text("#noticeCount") == "")
+    pg.reload()
+    until(lambda: pg.evaluate("notices.seen !== null"))
+    assert toast.count() == 0
 
 
 def test_a_notice_answered_elsewhere_is_gone_here(gw, pg):
