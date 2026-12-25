@@ -183,10 +183,16 @@ def test_the_context_meter_only_colours_when_it_matters() -> None:
 
 
 def test_touch_layouts_keep_controls_at_least_44_pixels() -> None:
-    coarse = _CSS[_CSS.rindex("@media (pointer: coarse)") :]
+    coarse = "".join(
+        part.split("\n}\n", 1)[0] for part in _CSS.split("@media (pointer: coarse) {")[1:]
+    )
     assert ".icon-btn" in coarse
     assert ".hud-win-close" in coarse
     assert "min-width: 44px; min-height: 44px" in coarse
+    assert "--row-h: 44px" in coarse  # chats, projects and their headings
+    # A narrow window is not a finger: the smallest one showed the fewest, tallest rows.
+    narrow = _CSS.split("@media (max-width: 900px) {")[1:]
+    assert not any("44px" in part.split("\n}\n", 1)[0] for part in narrow)
 
 
 def test_explicit_themes_control_native_widgets_and_danger_contrast() -> None:

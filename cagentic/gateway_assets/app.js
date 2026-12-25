@@ -2539,7 +2539,8 @@ function waysOut({how,code,text},note){
   const other=['Try another model',()=>toggleModelMenuSoon(0,()=>regenerate(note))];
   const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:'#tn-'+dial})];
   const setup=(label,at)=>[label,()=>openSettings('models',{focus:at})];
-  if(how==='stopped') return note.previousElementSibling?.matches('.msg-row.assistant')?[]:[again];
+  // Words that did arrive have Copy and Regenerate under them. A thought alone, or nothing, does not.
+  if(how==='stopped') return note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
@@ -2974,8 +2975,8 @@ function statsRow(s){
      turn was free. */
   if(s.cost&&s.cost.spent>0) parts.push(fmtCost(s.cost.spent)+(s.cost.saved>=0.005?' (saved '+fmtCost(s.cost.saved)+')':''));
   const read=(+s.input||0)+(+s.cache_read||0);
-  if(read) facts.push('Read '+read.toLocaleString()+' tokens'+(s.cache_read?', '+(+s.cache_read).toLocaleString()+' of them from the cache':''));
-  if(out) facts.push('Wrote '+out.toLocaleString()+' tokens'+(writing>=.2?' in '+writing.toFixed(1)+' s':''));
+  if(read) facts.push('Read '+read.toLocaleString(UI_LANG)+' tokens'+(s.cache_read?', '+(+s.cache_read).toLocaleString(UI_LANG)+' of them from the cache':''));
+  if(out) facts.push('Wrote '+out.toLocaleString(UI_LANG)+' tokens'+(writing>=.2?' in '+writing.toFixed(1)+' s':''));
   if(s.load_ms>=1000) facts.push('Loading the model took '+fmtSeconds(s.load_ms));
   if(s.model) facts.push(s.model.replace(/^ollama:/,''));
   if(!parts.length) return null;
@@ -3270,7 +3271,7 @@ function showCtx(e,chatId){
 let _newProjectForChat=null;
 function showNewProjectModal(forChat=null){
   _newProjectForChat=forChat||null;
-  $('#newProjectInput').value='';
+  $('#newProjectInput').value=''; $('#newProjectOk').disabled=true;
   openDialog('#newProjectModal','#newProjectInput');
 }
 function closeNewProjectModal(){ closeDialog('#newProjectModal'); }
@@ -3377,14 +3378,17 @@ let _renameMode='chat'; // 'chat' or 'project'
 function showRename(chatId){
   _renameId=chatId; _renameMode='chat';
   const c=state.chats.find(c=>c.id===chatId);
-  $('#renameInput').value=c?c.title:'';
-  openDialog('#renameModal','#renameInput');
+  askNewName('Rename chat',c?plainTitle(c.title):'');
 }
 function showRenameProject(projectId){
   _renameId=projectId; _renameMode='project';
   const p=state.projects.find(p=>p.id===projectId);
-  $('#renameInput').value=p?p.name:'';
-  openDialog('#renameModal','#renameInput');
+  askNewName('Rename project',p?p.name:'');
+}
+// The old name is selected, so typing replaces it.
+function askNewName(title,name){
+  $('#renameTitle').textContent=title; $('#renameInput').value=name; $('#renameOk').disabled=!name.trim();
+  openDialog('#renameModal','#renameInput'); $('#renameInput').select();
 }
 function closeRename(){ closeDialog('#renameModal'); _renameId=null; _renameMode='chat'; }
 $('#renameClose').onclick=closeRename;
@@ -3403,7 +3407,10 @@ $('#renameOk').onclick=async()=>{
     renderSessions(); closeRename();
   }catch(e){ toast(e.status?e.message:'The new name could not be saved. Try again.',true); }
 };
-$('#renameInput').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#renameOk').click(); });
+$('#renameInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) $('#renameOk').click(); });
+// Without a name these buttons did nothing and didn't say why.
+$('#renameInput').addEventListener('input',e=>{ $('#renameOk').disabled=!e.target.value.trim(); });
+$('#newProjectInput').addEventListener('input',e=>{ $('#newProjectOk').disabled=!e.target.value.trim(); });
 $('#renameModal').addEventListener('click',e=>{ if(e.target.id==='renameModal') closeRename(); });
 $('#newProjectModal').addEventListener('click',e=>{ if(e.target.id==='newProjectModal') closeNewProjectModal(); });
 
@@ -3511,24 +3518,6 @@ function _highlightSnippet(text, q){
   chars.forEach((c,i)=>{ if(marked.has(i)!==on){ close(); on=marked.has(i); } piece+=c; }); close();
   return html;
 }
-function renderSearchResults(list){
-  const q=$('#chatSearch').value.trim();
-  const meta=document.createElement('div'); meta.className='search-meta';
-  meta.textContent=_searchResults.length
-    ? _searchResults.length+' chat'+(_searchResults.length===1?'':'s')+' matching "'+q+'"'
-    : 'No chats match "'+q+'"';
-  list.appendChild(meta);
-  _searchResults.forEach(r=>{
-    const el=document.createElement('button'); el.type='button';
-    el.className='search-result'+(r.id===state.currentId?' active':'');
-    if(r.id===state.currentId) el.setAttribute('aria-current','true');
-    el.innerHTML='<div class="sr-title">'+_highlightSnippet(plainTitle(r.title),q)+'</div>'+
-      // Snippets are raw message text; show words, not ``` and ** marks.
-      (r.snippet?'<div class="sr-snip">'+_highlightSnippet(plainTitle(r.snippet),q)+'</div>':'');
-    el.onclick=()=>{ clearChatSearch(); loadChat(r.id); };
-    list.appendChild(el);
-  });
-}
 function wireDisclosure(el,isOpen,label,focusKey,onToggle){
   el.setAttribute('aria-expanded',isOpen?'true':'false');
   el.setAttribute('aria-label',(isOpen?'Collapse ':'Expand ')+label);
@@ -3543,74 +3532,70 @@ function wireDisclosure(el,isOpen,label,focusKey,onToggle){
   };
 }
 let _listDay='';   // the day "Today" stood for when the list was drawn
+let _listedChat='';   // the chat whose row was last brought into view
 function renderSessions(){
   const list=$('#sessionList'); if(!list) return; list.innerHTML='';
   _listDay=new Date().toDateString();
-  // Search replaces the tree entirely while active — a filtered tree with
-  // half-empty project groups reads worse than a flat ranked list.
-  if(_searchResults!==null){ renderSearchResults(list); return; }
+  // Opening a chat shows where it is, also from the search: its project opens and its row comes
+  // into view. Once per chat, so the project can be closed again.
+  const here=state.chats.find(c=>c.id===state.currentId), found=here&&_listedChat!==here.id;
+  if(found){
+    _listedChat=here.id;
+    if(state.projects.some(p=>p.id===here.project_id)){ state._openProjectsRoot=true; state._openProjects.add(here.project_id); }
+  }
   // Build a map of project_id -> chat list
   const projChats={};
   state.projects.forEach(p=>{ projChats[p.id]=state.chats.filter(c=>c.project_id===p.id); });
   // A chat whose project was deleted still carries that id; it belongs under
   // Chats again rather than nowhere.
   const unaffiliated=state.chats.filter(c=>!c.project_id||!projChats[c.project_id]);
-  // --- Projects expandable group ---
-  const projGrp=document.createElement('div'); projGrp.className='sess-group';
-  const projHead=document.createElement('div'); projHead.className='sess-group-head'+(state._openProjectsRoot?' open':'');
-  projHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Projects</span><span class="sg-count">'+(state.projects.length||'')+'</span></button><button class="sg-add" type="button" title="New project" aria-label="New project"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg></button>';
-  wireDisclosure(projHead.querySelector('.sg-disclosure'),state._openProjectsRoot,'projects','projects-root',()=>{
-    state._openProjectsRoot=!state._openProjectsRoot; renderSessions();
-  });
-  projHead.querySelector('.sg-add').onclick=e=>{ e.stopPropagation(); showNewProjectModal(); };
-  projGrp.appendChild(projHead);
-  const projBody=document.createElement('div'); projBody.id='projectGroups';
-  projBody.className='sess-group-chats'+(state._openProjectsRoot?' open':'');
-  projHead.querySelector('.sg-disclosure').setAttribute('aria-controls',projBody.id);
+  const icon=(name,cls)=>'<svg class="ico '+cls+'" aria-hidden="true"><use href="#'+name+'"/></svg>';
+  const section=(name,key,open,toggle,extra)=>{
+    const group=document.createElement('div'); group.className='sess-group';
+    const head=document.createElement('div'); head.className='sess-group-head sess-section'+(open?' open':'');
+    head.innerHTML='<button class="sg-disclosure" type="button"><span class="sg-name">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+(extra||'');
+    const body=document.createElement('div'); body.id=key+'Body'; body.className='sess-group-chats'+(open?' open':'');
+    wireDisclosure(head.querySelector('.sg-disclosure'),open,name.toLowerCase(),key+'-root',()=>{ toggle(); renderSessions(); });
+    head.querySelector('.sg-disclosure').setAttribute('aria-controls',body.id);
+    group.append(head,body); list.appendChild(group);
+    return {head,body};
+  };
+  let chatBody=list;
   if(!state.projects.length){
-     projBody.innerHTML='<div class="empty-hint">No projects yet</div>';
+    // A heading, an arrow and "No projects yet" were three things about something not in use. One
+    // row that starts the first project is enough.
+    const add=document.createElement('button'); add.type='button'; add.className='sidebar-new-chat first-project';
+    add.innerHTML=icon('i-folder','')+'<span>New project</span>';
+    add.onclick=()=>showNewProjectModal();
+    list.appendChild(add);
   } else {
+    const {head,body}=section('Projects','projects',state._openProjectsRoot,()=>{ state._openProjectsRoot=!state._openProjectsRoot; },
+      '<button class="sg-add" type="button" title="New project" aria-label="New project">'+icon('i-plus','sm')+'</button>');
+    head.querySelector('.sg-add').onclick=e=>{ e.stopPropagation(); showNewProjectModal(); };
     state.projects.forEach((p,projectIndex)=>{
-      const chats=projChats[p.id]||[];
-      const isOpen=state._openProjects.has(p.id);
-      const pGrp=document.createElement('div'); pGrp.className='sess-group';
-      const pHead=document.createElement('div'); pHead.className='sess-group-head'+(isOpen?' open':'');
+      const chats=projChats[p.id]||[], isOpen=state._openProjects.has(p.id), name=esc(p.name);
+      const pHead=document.createElement('div'); pHead.className='sess-group-head sess-project'+(isOpen?' open':'');
       pHead.dataset.project=p.id;
-      pHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-dot" style="background:'+esc(p.color)+'"></span><span class="sg-name">'+esc(p.name)+'</span><span class="sg-count">'+chats.length+'</span></button><button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+esc(p.name)+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
+      pHead.innerHTML='<button class="sg-disclosure" type="button">'+icon('i-folder','sg-folder')+'<span class="sg-name" title="'+name+'">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+
+        '<button class="sg-new" type="button" title="New chat in this project" aria-label="New chat in '+name+'">'+icon('i-plus','sm')+'</button>'+
+        '<button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+name+'" aria-haspopup="menu" aria-expanded="false">'+icon('i-more','sm')+'</button>';
       wireDisclosure(pHead.querySelector('.sg-disclosure'),isOpen,p.name,'project-'+p.id,()=>{
         if(state._openProjects.has(p.id)) state._openProjects.delete(p.id); else state._openProjects.add(p.id);
         renderSessions();
       });
+      pHead.querySelector('.sg-new').onclick=e=>{ e.stopPropagation(); newChatInProject(p.id); };
       pHead.querySelector('.sg-menu').onclick=e=>{ e.stopPropagation(); showProjectCtx(e,p.id); };
-      pGrp.appendChild(pHead);
       const pBody=document.createElement('div'); pBody.id='projectChats'+projectIndex;
-      pBody.className='sess-group-chats'+(isOpen?' open':'');
+      pBody.className='sess-group-chats sess-in-project'+(isOpen?' open':'');
       pHead.querySelector('.sg-disclosure').setAttribute('aria-controls',pBody.id);
       chats.forEach(c=>{ pBody.appendChild(makeChatItem(c)); });
-      if(!chats.length){
-        pBody.innerHTML='<div class="empty-hint">No chats yet <button type="button" class="empty-action">New chat</button></div>';
-        pBody.querySelector('.empty-action').onclick=()=>newChatInProject(p.id);
-      }
-      pGrp.appendChild(pBody);
-      projBody.appendChild(pGrp);
+      if(!chats.length) pBody.innerHTML='<div class="empty-hint">No chats yet</div>';
+      body.append(pHead,pBody);
     });
+    chatBody=section('Chats','chats',state._openUnaffiliated!==false,()=>{ state._openUnaffiliated=state._openUnaffiliated===false; }).body;
   }
-  projGrp.appendChild(projBody);
-  list.appendChild(projGrp);
-  // --- Chats expandable group ---
-  const chatGrp=document.createElement('div'); chatGrp.className='sess-group';
-  const chatHead=document.createElement('div'); chatHead.className='sess-group-head'+(state._openUnaffiliated!==false?' open':'');
-  chatHead.innerHTML='<button class="sg-disclosure" type="button"><svg class="ico sm sg-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="sg-name">Chats</span></button>';
-  wireDisclosure(chatHead.querySelector('.sg-disclosure'),state._openUnaffiliated!==false,'chats','chats-root',()=>{
-    state._openUnaffiliated=state._openUnaffiliated===false?true:false;
-    renderSessions();
-  });
-  chatGrp.appendChild(chatHead);
-  const chatBody=document.createElement('div'); chatBody.id='unfiledChats';
-  chatBody.className='sess-group-chats'+(state._openUnaffiliated!==false?' open':'');
-  chatHead.querySelector('.sg-disclosure').setAttribute('aria-controls',chatBody.id);
   if(!unaffiliated.length){
-    chatBody.innerHTML='<div class="empty-hint">No chats yet</div>';
+    chatBody.insertAdjacentHTML('beforeend','<div class="empty-hint">No chats yet</div>');
   } else {
     // Grouped by when each chat was last used, newest first: a long history is
     // found by "that was last week" far more often than by its title.
@@ -3625,20 +3610,34 @@ function renderSessions(){
       chatBody.appendChild(makeChatItem(c));
     });
   }
-  chatGrp.appendChild(chatBody);
-  list.appendChild(chatGrp);
+  if(found) list.querySelector('.chat-item-j.active')?.scrollIntoView({block:'nearest'});
+}
+// The app speaks English on every computer, so its weekdays and months do too: on a German Windows
+// the list read "Yesterday", "Previous 7 days", "Dezember". The clock stays the computer's own.
+const UI_LANG='en';
+function daysAgo(then){
+  const day=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();
+  return Math.round((day(new Date())-day(then))/86400000);
 }
 function chatDateBucket(ts){
-  const then=new Date((+ts||0)*1000), now=new Date();
-  const day=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();
-  const days=Math.round((day(now)-day(then))/86400000);
+  const then=new Date((+ts||0)*1000), now=new Date(), days=daysAgo(then);
   if(!ts||days<=0) return 'Today';
   if(days===1) return 'Yesterday';
   if(days<=7) return 'Previous 7 days';
   if(days<=30) return 'Previous 30 days';
   return then.getFullYear()===now.getFullYear()
-    ? then.toLocaleString(undefined,{month:'long'})
-    : then.toLocaleString(undefined,{month:'long',year:'numeric'});
+    ? then.toLocaleString(UI_LANG,{month:'long'})
+    : then.toLocaleString(UI_LANG,{month:'long',year:'numeric'});
+}
+// The same for one chat, the way a mail program says it. "Previous 7 days" is a heading.
+function chatWhen(ts){
+  if(!ts) return '';
+  const then=new Date(ts*1000), days=daysAgo(then);
+  if(days<=0) return then.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+  if(days===1) return 'Yesterday';
+  if(days<7) return then.toLocaleDateString(UI_LANG,{weekday:'long'});
+  const day={month:'short',day:'numeric'};
+  return then.toLocaleDateString(UI_LANG,then.getFullYear()===new Date().getFullYear()?day:{...day,year:'numeric'});
 }
 function makeChatItem(c){
   const item=document.createElement('div'); item.className='chat-item-j'+(c.id===state.currentId?' active':'');
@@ -4891,29 +4890,6 @@ window.addEventListener('drop',e=>{
   addFiles([...e.dataTransfer.files].filter(f=>!folders.includes(f.name)));
 });
 
-// ---- CHAT SEARCH ------------------------------------------------------------
-let _searchTimer=null, _searchResults=null, _searchSeq=0;
-async function runChatSearch(q){
-  const seq=++_searchSeq; let found=null;
-  if(q.trim()) try{ found=(await api('/api/chats/search',{query:q})).results||[]; }catch(e){ found=[]; }
-  // The box has changed since: an answer that came late filled a cleared search with results.
-  if(seq!==_searchSeq) return;
-  _searchResults=found; renderSessions();
-}
-$('#chatSearch').addEventListener('input',e=>{
-  const q=e.target.value;
-  $('#chatSearchClear').classList.toggle('hidden',!q);
-  clearTimeout(_searchTimer);
-  _searchTimer=setTimeout(()=>runChatSearch(q),180);
-});
-$('#chatSearch').addEventListener('keydown',e=>{ if(e.key==='Escape'){ e.stopPropagation(); clearChatSearch(); } });
-function clearChatSearch(){
-  clearTimeout(_searchTimer); _searchSeq++;
-  $('#chatSearch').value=''; $('#chatSearchClear').classList.add('hidden');
-  _searchResults=null; renderSessions();
-}
-$('#chatSearchClear').onclick=clearChatSearch;
-
 // ---- THEME ------------------------------------------------------------------
 // Three states so "follow the OS" stays reachable after an explicit choice.
 const THEMES=['auto','dark','light'];
@@ -5185,7 +5161,7 @@ $('#newProjectOk').onclick=async()=>{
     renderSessions();
   }catch(e){ toast(e.message||'The project could not be created.',true); }
 };
-$('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#newProjectOk').click(); });
+$('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) $('#newProjectOk').click(); });
 $('#backdrop').onclick=()=>{closeSessions();};
 $('#closeSettings').onclick=closeSettings;
 $('#settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal')closeSettings();});
@@ -5202,7 +5178,7 @@ document.addEventListener('keydown',e=>{
   // Ctrl+S used to open Settings too; it means "save" everywhere else, and
   // Ctrl+, is the settings key people already know.
   if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.key==='f'){ e.preventDefault(); openSessions(); $('#chatSearch').focus(); return; }
+  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); openPalette(); return; }
   if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='b'){ e.preventDefault(); toggleSessions(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='c'){ e.preventDefault(); copyLastReply(); return; }
   // "/" from anywhere that isn't a text field puts the cursor in the composer.
@@ -5404,7 +5380,7 @@ function stFillModels(){
 function stPromptCount(){
   const ta=$('#setSysPrompt'), out=$('#sysPromptCount'); if(!ta||!out) return;
   const n=ta.value.length, full=n>=ta.maxLength;  // the box cuts a longer paste without a word
-  out.textContent=n?n.toLocaleString()+' / 8,000'+(full?'. Anything longer is cut off here.':''):'';
+  out.textContent=n?n.toLocaleString(UI_LANG)+' / 8,000'+(full?'. Anything longer is cut off here.':''):'';
 }
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
@@ -5465,10 +5441,9 @@ function stRenderKeys(){
     ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
     ['New line',send?['Enter']:['Shift','Enter']],
     ['Stop a response',['Esc']],
-    ['Search and commands',[MOD_KEY,'K']],
+    ['Search chats, models and actions',[MOD_KEY,'K']],
     ['New chat',[MOD_KEY,'Shift','O']],
     ['Switch model',[MOD_KEY,'Shift','M']],
-    ['Search chats in the sidebar',[MOD_KEY,'F']],
     ['Show or hide the sidebar',[MOD_KEY,'B']],
     ['Jump to the message box',['/']],
     ['Edit your last message',['\u2191']],
@@ -5715,7 +5690,7 @@ $('#stDeleteAll').onclick=()=>{
 // pane opens rather than on every settings read, because it talks to Ollama.
 let _tuneStatus=null, _tuneAsk=0;
 const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
-const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString();
+const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString(UI_LANG);
 // The slider stops at what the model supports; the box beside it takes any number.
 function tnStops(){
   const max=_tuneStatus&&_tuneStatus.limits&&_tuneStatus.limits.context;
@@ -5788,7 +5763,7 @@ document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
     // A number box holding something that isn't a number reads as empty; badInput tells them apart.
     if(el.validity.badInput||(el.value!==''&&!el.validity.valid)){
       const lo=+el.min, hi=+el.max, whole=el.step==='1'?'a whole number':'a number';
-      stFieldError(el,hi>=1048576?'Enter '+whole+', '+lo.toLocaleString()+' or more.':'Enter '+whole+' from '+lo+' to '+hi.toLocaleString()+'.');
+      stFieldError(el,hi>=1048576?'Enter '+whole+', '+lo.toLocaleString(UI_LANG)+' or more.':'Enter '+whole+' from '+lo+' to '+hi.toLocaleString(UI_LANG)+'.');
       return;
     }
     stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
@@ -5822,7 +5797,7 @@ function stRenderDevices(){
   $('#stDevicesRemoveAll').hidden=all.length<2;
   list.innerHTML=all.length?all.map(d=>
     '<div class="st-mem-row" data-id="'+esc(d.id)+'"><div class="st-mem-text"><span>'+esc(d.name)+'</span>'+
-    '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
+    '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(UI_LANG,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
     '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="remove" aria-label="Remove '+esc(d.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
   ).join(''):'<div class="st-mem-empty">No devices are paired with this computer.</div>';
 }
@@ -5987,11 +5962,12 @@ $('#stMemForgetAll').onclick=()=>{
   },{title:'Forget all '+n+' memor'+(n===1?'y':'ies')+'?',ok:'Forget all'});
 };
 
-// ---- COMMAND PALETTE ----------------------------------------------------------
-// Ctrl/Cmd+K: one box that finds a chat, switches model, or runs an action.
-// Titles match instantly from what the sidebar already holds; message text is
-// searched on the gateway after a short pause and merged in below.
-const pal={items:[],at:0,timer:null,seq:0};
+// ---- SEARCH -------------------------------------------------------------------
+// "Search chats" in the sidebar and Ctrl/Cmd+K: one box that finds a chat, switches model, or runs
+// an action. There were two, a box in the sidebar and this window, and they found different things.
+// Titles match instantly from what the sidebar already holds; what was said is searched on the
+// gateway after a short pause and added at the end, so nothing moves under the pointer.
+const pal={items:[],at:0,timer:null,seq:0,looking:false,go:false};
 function paletteActions(){
   const chosen=document.documentElement.dataset.theme||'auto';
   const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
@@ -6012,28 +5988,54 @@ function paletteActions(){
     {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
   ];
   mmModels().map(m=>m.spec).forEach(m=>{
-    if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelTitle(m),group:'Models',run:()=>switchModel(m)});
+    const chosen=m===state.settings.model;
+    acts.push({icon:'i-cube',label:(chosen?'':'Use ')+modelTitle(m),hint:chosen?'Selected':'',group:'Models',run:()=>{ if(!chosen) switchModel(m); }});
   });
   return acts.map(a=>({group:'Actions',...a}));
 }
 function paletteCompute(q,found){
   const needle=q.trim(), words=foldText(needle).split(/\s+/).filter(Boolean);
   const hit=text=>{ const flat=foldText(text); return words.every(w=>flat.includes(w)); };
-  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0))
-    .filter(c=>hit(plainTitle(c.title))).slice(0,needle?8:5)
-    .map(c=>({group:needle?'Chats':'Recent chats',icon:'i-chat',label:plainTitle(c.title),hint:chatDateBucket(c.updated_at),run:()=>loadChat(c.id)}));
-  const known=new Set(state.chats.filter(c=>hit(plainTitle(c.title))).map(c=>c.id));
-  const inText=(found||[]).filter(r=>!known.has(r.id)).slice(0,6)
-    .map(r=>({group:'In messages',icon:'i-search',label:plainTitle(r.title),sub:r.snippet||'',run:()=>loadChat(r.id)}));
+  const row=c=>{
+    const project=state.projects.find(p=>p.id===c.project_id);
+    return {icon:'i-chat',label:plainTitle(c.title),hint:(project?project.name+' \u00b7 ':'')+chatWhen(c.updated_at),run:()=>loadChat(c.id)};
+  };
+  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0));
   const actions=paletteActions().filter(a=>hit(a.label));
-  // With nothing typed the actions lead, since that is what Ctrl+K is reached for
-  // first; once there is a query, the chats it names come first.
-  return needle?[...chats,...inText,...actions]:[...actions.filter(a=>a.group==='Actions').slice(0,5),...chats];
+  if(!needle){
+    const [first,...rest]=actions.filter(a=>a.group==='Actions');
+    return [{...first,group:''},...chats.slice(0,6).map(c=>({group:'Recent chats',...row(c)})),...rest.slice(0,3)];
+  }
+  const titled=chats.filter(c=>hit(plainTitle(c.title))), known=new Set(titled.map(c=>c.id));
+  const said=(found||[]).filter(r=>!known.has(r.id))
+    .map(r=>({group:'In messages',...row({...r,...chats.find(c=>c.id===r.id)}),sub:r.snippet?plainTitle(r.snippet):'',run:()=>openFound(r.id,needle)}));
+  return [...titled.slice(0,40).map(c=>({group:'Chats',...row(c)})),...actions,...said];
+}
+// A chat opens at its end, and what was found is somewhere above it. It opens there instead, with the
+// paragraph lit up for a moment. The words are looked for the way sessions.snippets does it.
+async function openFound(id,q){
+  await loadChat(id);
+  if(state.currentId!==id) return;
+  const words=foldText(q).split(/\s+/).filter(Boolean), flat=el=>foldText(el.textContent).replace(/\s+/g,' ');
+  const places=[...getThread().querySelectorAll('.user-message-text, .msg-row.assistant :is(p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote)')]
+    .filter(el=>!el.closest('details,.msg-actions'));
+  let place=null;
+  for(const wanted of [words.join(' '),...[...words].sort((a,b)=>b.length-a.length)]){
+    // The last of several that hold one another is the innermost.
+    place=places.find((el,i)=>flat(el).includes(wanted)&&!(places[i+1]&&el.contains(places[i+1])&&flat(places[i+1]).includes(wanted)));
+    if(place) break;
+  }
+  if(!place) return;
+  if(place.classList.contains('folded')) place.parentElement.querySelector('.fold-btn')?.click();
+  _stick=false; place.scrollIntoView({block:'center'}); _lastTop=log.scrollTop; syncJump();
+  const lit=place.closest('.bubble')||place;
+  lit.classList.add('found'); setTimeout(()=>lit.classList.remove('found'),2500);
 }
 function paletteRender(){
   const list=$('#paletteList'), q=$('#paletteInput').value;
   if(!pal.items.length){
-    list.innerHTML='<div class="pal-empty">Nothing matches “'+esc(q.trim())+'”</div>'; return;
+    list.innerHTML='<div class="pal-empty" role="status">'+(pal.looking?'Searching your messages\u2026':'Nothing found for “'+esc(q.trim())+'”')+'</div>';
+    $('#paletteInput').removeAttribute('aria-activedescendant'); return;
   }
   pal.at=Math.max(0,Math.min(pal.at,pal.items.length-1));
   let group='', html='';
@@ -6051,15 +6053,17 @@ function paletteRender(){
 }
 function paletteUpdate(){
   const q=$('#paletteInput').value, seq=++pal.seq;
-  pal.items=paletteCompute(q); pal.at=0; paletteRender();
   clearTimeout(pal.timer);
-  if(q.trim().length<2) return;
+  pal.go=false; pal.looking=q.trim().length>1;
+  pal.items=paletteCompute(q); pal.at=0; paletteRender();
+  if(!pal.looking) return;
   pal.timer=setTimeout(async()=>{
-    try{
-      const r=await api('/api/chats/search',{query:q.trim()});
-      if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
-      const keep=pal.at; pal.items=paletteCompute(q,r.results||[]); pal.at=keep; paletteRender();
-    }catch(e){}
+    let found=[];
+    try{ found=(await api('/api/chats/search',{query:q.trim()})).results||[]; }catch(e){}
+    if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
+    const top=$('#paletteList').scrollTop;
+    pal.looking=false; pal.items=paletteCompute(q,found); paletteRender(); $('#paletteList').scrollTop=top;
+    if(pal.go) paletteRun(0);   // Enter was pressed while it was still looking
   },220);
 }
 function openPalette(){
@@ -6081,8 +6085,9 @@ $('#paletteInput').addEventListener('keydown',e=>{
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
     e.preventDefault(); if(!pal.items.length) return;
     pal.at=(pal.at+(e.key==='ArrowDown'?1:-1)+pal.items.length)%pal.items.length; paletteRender();
-  } else if(e.key==='Enter'){ e.preventDefault(); paletteRun(pal.at); }
+  } else if(e.key==='Enter'){ e.preventDefault(); if(pal.items.length) paletteRun(pal.at); else pal.go=pal.looking; }
   else if(e.key==='Tab'){ e.preventDefault(); }
+  else if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); e.stopPropagation(); closePalette(); }
 });
 $('#paletteList').addEventListener('click',e=>{ const b=e.target.closest('.pal-item'); if(b) paletteRun(+b.dataset.i); });
 $('#paletteList').addEventListener('mousemove',e=>{
@@ -6091,7 +6096,7 @@ $('#paletteList').addEventListener('mousemove',e=>{
   $('#paletteList').querySelectorAll('.pal-item').forEach(x=>{ const on=x===b; x.classList.toggle('active',on); x.setAttribute('aria-selected',on); });
 });
 $('#paletteModal').addEventListener('click',e=>{ if(e.target.id==='paletteModal') closePalette(); });
-$('#sidebarPaletteBtn').onclick=()=>openPalette();
+$('#sidebarSearchBtn').onclick=()=>openPalette();
 
 // ---- SLASH COMMANDS -----------------------------------------------------------
 // Typing "/" lists what the gateway accepts, so the commands are discoverable
@@ -6320,7 +6325,9 @@ function mbRenderRecommended(){
 
 // -- Hugging Face --
 async function mbSearchHf(){
-  const seq=++mb.seq, at=mbRead(mb.query.hf); mb.loading=true; mb.error='';
+  // The words are noted now: by the time the answer comes, more may have been typed, and what was
+  // found for "" was then kept as what "qwen" had found.
+  const seq=++mb.seq, words=mb.query.hf, at=mbRead(words); mb.loading=true; mb.error='';
   $('#mbList').innerHTML=mbSkeleton(7);
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
   const ask=async q=>(await api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(mb.sort))).results||[];
@@ -6338,8 +6345,8 @@ async function mbSearchHf(){
     // The model that was asked for by name leads. "qwen3 8b" began with a vision model and somebody's
     // variant with 200 downloads, because both were trending more than Qwen3 8B itself.
     const plain=t=>t.toLowerCase().replace(/\b(?:instruct|it|chat|gguf)\b/g,'').split(/[^a-z0-9.]+/).filter(Boolean).join(' ');
-    const asked=plain(mb.query.hf), named=m=>asked&&plain(mbRepoTitle(m))===asked;
-    mb.results=[...found.filter(named),...found.filter(m=>!named(m))]; mb.shownFor=mb.query.hf;
+    const asked=plain(words), named=m=>asked&&plain(mbRepoTitle(m))===asked;
+    mb.results=[...found.filter(named),...found.filter(m=>!named(m))]; mb.shownFor=words;
   }catch(e){
     if(seq!==mb.seq) return;
     mb.results=[]; mb.error=mbWhy(e);
@@ -6523,13 +6530,13 @@ function mbBindActions(root){
 // -- Ollama library --
 async function mbSearchLibrary(){
   // The size is no part of a family's name: "qwen3:8b" is in the list as "qwen3".
-  const seq=++mb.seq, at=mbRead(mb.query.library), q=at.name?at.name.split(':')[0]:at.hub||at.words; mb.loading=true;
+  const seq=++mb.seq, words=mb.query.library, at=mbRead(words), q=at.name?at.name.split(':')[0]:at.hub||at.words; mb.loading=true;
   if(mb.error){ mb.error=''; $('#mbList').innerHTML=mbSkeleton(7); }
   if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
   try{
     const r=await api('/api/models/library?q='+encodeURIComponent(q));
     if(seq!==mb.seq) return;
-    mb.results=r.results||[]; mb.shownFor=mb.query.library;
+    mb.results=r.results||[]; mb.shownFor=words;
   }catch(e){
     if(seq!==mb.seq) return;
     mb.results=[]; mb.error=mbWhy(e);

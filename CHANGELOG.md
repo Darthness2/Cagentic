@@ -77,6 +77,22 @@ publishes a release.
 - The context meter is a small ring until half of the window is used. "Context 23%" after one short
   question read like a warning.
 
+### Finding a chat
+
+- **One search instead of two.** "Search chats" in the sidebar and Ctrl+K open the same window. It
+  finds chats by name and by what was said in them, models and actions, and shows when each chat
+  was last used. The box in the sidebar and that window used to find different things.
+- What was found in messages is added at the end, so nothing moves under the pointer, and Enter
+  waits for it when nothing else matches.
+- **A chat found by what was said opens at that place**, lit up for a moment, instead of at its end.
+- **A row in the chat list opens wherever you click it.** Only the words reacted, with 11 pixels
+  above and below them that lit up and did nothing.
+- A project's chats are indented under it, with "New chat" one click away, and opening one from
+  the search opens its project in the list.
+- More chats fit in the list, above all in a small window, which had the tallest rows.
+- Renaming selects the old name, and a new project says what a project is for.
+- Weekdays and months are in English like the rest of the app, also on a German or Turkish computer.
+
 ### Settings
 
 - **Every section is in reach in a small window.** The list became a row that was cut off after

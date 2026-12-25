@@ -261,6 +261,22 @@ def test_a_search_typed_just_before_changing_tab_stays_in_its_own_tab(dialog: Di
     assert dialog.rows() == ["Llama 3.2 3B"]
 
 
+def test_an_answer_that_comes_while_somebody_types_is_not_kept_for_the_new_words(
+    dialog: Dialog,
+) -> None:
+    """What was found for an empty box was kept as what "qwen" had found, and coming back to the tab
+    showed that instead of searching."""
+    dialog.hold(SEARCH)
+    dialog.open("Hf")
+    dialog.wait_for_request(SEARCH)
+    dialog.page.locator("#mbSearch").press_sequentially("qwen", delay=5)
+    dialog.let_go(SEARCH)
+    dialog.page.wait_for_selector("#mbList .mb-row:not(.mb-skel)")
+    dialog.page.click("#mbTabInstalled")
+    dialog.page.click("#mbTabHf")
+    dialog.until(lambda: (SEARCH, {"q": "qwen", "sort": "trending"}) in dialog.asked, "the search")
+
+
 def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dialog) -> None:
     """The library left the last tab's rows on screen until it answered: installed models with Use
     and Delete under a library heading. Redrawn meanwhile, it read Hugging Face rows as families and
