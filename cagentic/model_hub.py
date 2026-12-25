@@ -1734,23 +1734,23 @@ def hf_files(repo: str) -> dict:
         files: list[dict] = []
         tables: list[dict] = []
         paths: list[str] = []
-        projector = False
+        projectors: list[dict] = []
         for entry in tree:
             if not isinstance(entry, dict) or entry.get("type") != "file":
                 continue
             path = str(entry.get("path") or "")
             if not path.lower().endswith(".gguf"):
                 continue
-            # Vision projectors ride along with the model; Ollama fetches the
-            # one it needs, so they aren't a choice the user makes.
-            if _is_projector(path):
-                projector = True
-                continue
-            # Hugging Face hands out the helpers too, if a tag happens to name one first.
-            paths.append(path)
             raw_lfs = entry.get("lfs")
             lfs: dict = raw_lfs if isinstance(raw_lfs, dict) else {}
             file = {"path": path, "size": int(entry.get("size") or lfs.get("size") or 0)}
+            # Vision projectors ride along with the model; Ollama fetches the
+            # one it needs, so they aren't a choice the user makes.
+            if _is_projector(path):
+                projectors.append(file)
+                continue
+            # Hugging Face hands out the helpers too, if a tag happens to name one first.
+            paths.append(path)
             if _is_table_file(path):
                 tables.append(file)
             elif not _is_helper_file(path):
@@ -1779,13 +1779,18 @@ def hf_files(repo: str) -> dict:
                 model["model"] = _own_tag(model, taken)
                 taken.add(model["model"].lower())
             model["model"] = f"hf.co/{repo}:{model['model']}"
+        # The part that reads images is fetched with each of them and loaded beside it. Without it
+        # a file "of 15.7 GB" downloaded as 19.5 (Muse Glimmer 1.5).
+        projector = _pick_projector(projectors) or {"size": 0}
+        for model in models:
+            model["size"] += projector["size"]
         quants = sorted(models, key=lambda m: (m["size"], m["label"]))
         return {
             "repo": repo,
             "url": f"https://huggingface.co/{repo}",
             "quants": quants,
             "recommended": _recommended(quants),
-            "vision": projector,
+            "vision": bool(projectors),
         }
 
     return _cached(f"files\0{repo}", fetch)

@@ -85,10 +85,31 @@ def test_files_are_grouped_by_quant_with_an_ollama_tag_each(monkeypatch):
     assert labels == ["Q2_K", "Q4_K_M", "Q8_0", "F16"]  # small → large
     assert info["recommended"] == "hf.co/someone/Model-GGUF:Q4_K_M"
     f16 = info["quants"][-1]
-    assert f16["split"] is True and f16["size"] == 16_000
-    # The vision projector is noted, not offered as a model to download.
+    # The vision projector is not offered as a model to download, but it comes along with each:
+    # Muse Glimmer 1.5 was listed with 15.7 GB and downloaded 19.5.
     assert info["vision"] is True
     assert all("mmproj" not in f for q in info["quants"] for f in q["files"])
+    assert f16["split"] is True and f16["size"] == 16_000 + 900
+    assert info["quants"][0]["size"] == 2_000 + 900
+
+
+def test_a_file_is_as_large_as_what_its_download_fetches(monkeypatch):
+    # Muse Glimmer 1.5, Dec 2026: "15.7 GB" in the list, 19.5 GB in the download bar. The part
+    # that reads images comes along, one of them, and it takes its place on the graphics card.
+    tree = _tree(
+        ("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", 15_686_273_120),
+        ("BF16/Muse-Glimmer-1.5-30B-BF16-00001-of-00002.gguf", 49_000_000_000),
+        ("BF16/Muse-Glimmer-1.5-30B-BF16-00002-of-00002.gguf", 6_000_000_000),
+        ("mmproj-F16.gguf", 3_852_786_720),
+        ("mmproj-F32.gguf", 7_700_000_000),
+    )
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+
+    small, large = model_hub.hf_files("a/Muse-Glimmer-1.5-30B-GGUF")["quants"]
+
+    assert small["size"] == 19_539_059_840
+    fetched = model_hub.split_files(large["model"])["parts"]
+    assert large["size"] == sum(part["size"] for part in fetched) == 58_852_786_720
 
 
 def test_draft_heads_are_not_quants_and_split_ones_are_recommended(monkeypatch):
