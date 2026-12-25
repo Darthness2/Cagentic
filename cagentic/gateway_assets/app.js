@@ -3190,7 +3190,18 @@ function setBootReady(ready){
   }
   syncComposerState();
 }
-function modelLabel(m){ const big=/^magnitude:(?:hf:[^/]+\/([^/]+?)(?:[-_.]gguf)?\/.*|local:(.+?):[^:]*)$/i.exec(m||''); if(big) return big[1]||big[2]; return (m||'').replace(/^(anthropic|openai|ollama):/,'').replace(/^(hf\.co|huggingface\.co)\//,''); }
+// What a model is called when the menu's list doesn't say: the gateway's rule for it
+// (model_display_name), so the header doesn't rename a model once that list arrives.
+function modelLabel(m){
+  let name=(m||'').replace(/^(anthropic|openai|ollama):/,'');
+  if(isBig(name)){
+    const hub=/^magnitude:hf:([^/]+\/[^/]+)\/./.exec(name);
+    if(!hub) return name.split(':').slice(2).join(':').replace(/:[^:]*$/,'');
+    name='hf.co/'+hub[1];
+  }
+  const repo=/^(?:hf\.co|huggingface\.co)\/[^/]+\/([^/:]+)[^/]*$/.exec(name);
+  return repo?repo[1].replace(/[-_.]gguf$/i,'')||repo[1]:name;
+}
 function setModelBadge(m){ const n=$('#msName'); if(!n) return; n.textContent=m?modelShortName(m):'Choose a model'; const sw=$('#modelSwitch'); if(sw) sw.title=m?'Model: '+m:'Switch model'; }
 async function boot(){
   setBootReady(false);
@@ -3205,6 +3216,7 @@ async function boot(){
     renderModelMenu();
     setBootReady(true);
     setCurrent(b.current); renderSessions(); setConnectionState('online');
+    loadModelCatalog();
     // Ready to type on launch, like every chat app; the skip link stays first in
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
@@ -3296,7 +3308,7 @@ function memPending(){ return [...mem.rows.values()].some(r=>r.state==='loading'
 function memWatched(){
   return !$('#modelMenu').classList.contains('hidden')||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed');
 }
-function memLabel(name){ return modelShortName(String(name).replace(/^ollama:/,'')).replace(/^(hf\.co|huggingface\.co)\//,''); }
+function memLabel(name){ return modelShortName(String(name).replace(/^ollama:/,'')); }
 function memApply(r){
   if(!r||!Array.isArray(r.models)) return;
   const before=mem.rows;
@@ -3376,10 +3388,16 @@ function modelMenuFilter(catalog,query){
   })})).filter(g=>g.models.length);
 }
 function mmSize(n){ return n>=1e9?(n/1e9).toFixed(1)+' GB':n>=1e6?Math.round(n/1e6)+' MB':''; }
+// Every model that can be chosen: one list for the menu, the settings and the command palette.
+function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.models); }
+// The name of a model where nothing beside it says more, as in the header or a message. Two files
+// of one model, or the same model from two people, share a name: then what differs goes with it.
 function modelShortName(spec){
-  const groups=(mm.catalog&&mm.catalog.groups)||[];
-  for(const g of groups){ const hit=g.models.find(m=>m.spec===spec); if(hit) return hit.name; }
-  return modelLabel(spec);
+  const all=mmModels(), own=all.find(m=>m.spec===spec), name=own?own.name:modelLabel(spec);
+  const twins=all.filter(m=>m.spec!==spec&&m.name===name);
+  if(!twins.length) return name;
+  const file=m=>m.quant||m.spec.replace(/^.*:/,''), me=own||{spec,owner:''};
+  return name+' \u00b7 '+(me.owner&&twins.some(m=>file(m)===file(me))?me.owner:file(me));
 }
 function renderModelMenu(){
   const list=$('#mmList'); if(!list) return;
@@ -4193,7 +4211,7 @@ function stFill(){
   if(sel&&sel!==active){
     sel.innerHTML='';
     (s.models&&s.models.length?s.models:[s.model]).forEach(m=>{
-      const o=document.createElement('option'); o.value=m; o.textContent=modelLabel(m); if(m===s.model) o.selected=true; sel.appendChild(o);
+      const o=document.createElement('option'); o.value=m; o.textContent=modelShortName(m); if(m===s.model) o.selected=true; sel.appendChild(o);
     });
   }
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
@@ -4802,7 +4820,7 @@ function paletteActions(){
     {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
   ];
   (state.settings.models||[]).forEach(m=>{
-    if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelLabel(m),group:'Models',run:()=>switchModel(m)});
+    if(m!==state.settings.model) acts.push({icon:'i-cube',label:'Use '+modelShortName(m),group:'Models',run:()=>switchModel(m)});
   });
   return acts.map(a=>({group:'Actions',...a}));
 }
