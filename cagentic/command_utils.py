@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import Any
 
 from . import config, tuning
@@ -64,9 +63,7 @@ def validate_config_value(key: str, value: Any) -> str | None:
     if key in _BOOLEAN_SETTINGS and not isinstance(value, bool):
         return f"{key} must be true or false"
     if key == "temperature":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return "temperature must be a number between 0 and 2"
-        if not math.isfinite(float(value)) or not 0 <= float(value) <= 2:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 2:
             return "temperature must be a number between 0 and 2"
     if key in _PORT_SETTINGS:
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
@@ -82,8 +79,7 @@ def validate_config_value(key: str, value: Any) -> str | None:
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
-            or float(value) <= 0
+            or not 0 < value <= 1e9  # a socket refuses a timeout much longer than that
         ):
             return f"{key} must be a positive number"
     if key == "ollama.num_predict" and (isinstance(value, bool) or not isinstance(value, int)):
@@ -93,15 +89,15 @@ def validate_config_value(key: str, value: Any) -> str | None:
     if key == "proactive.interval":
         if isinstance(value, bool) or not isinstance(value, int) or not 30 <= value <= 3600:
             return "proactive.interval must be an integer between 30 and 3600 seconds"
-    if key == "effort" and value not in {"low", "medium", "high"}:
+    if key == "effort" and value not in ("low", "medium", "high"):
         return "effort must be low, medium, or high"
-    if key == "shell.sandbox" and value not in {"auto", "off"}:
+    if key == "shell.sandbox" and value not in ("auto", "off"):
         return "shell.sandbox must be auto or off"
-    if key == "shell.network" and value not in {"deny", "allow"}:
+    if key == "shell.network" and value not in ("deny", "allow"):
         return "shell.network must be deny or allow"
-    if key == "shell.windows_sandbox" and value not in {"appcontainer", "off"}:
+    if key == "shell.windows_sandbox" and value not in ("appcontainer", "off"):
         return "shell.windows_sandbox must be appcontainer or off"
-    if key == "shell.session" and value not in {"auto", "off"}:
+    if key == "shell.session" and value not in ("auto", "off"):
         return "shell.session must be auto or off"
     if key == "tool_groups" and not (
         value is None

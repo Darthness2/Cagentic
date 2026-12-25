@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 import requests
 
-from cagentic import cli, command_utils, config, desktop, sessions
+from cagentic import cli, command_utils, config, desktop, sessions, tuning
 
 GETS = (
     "/api/bootstrap",
@@ -332,6 +332,30 @@ def test_a_wrong_value_opens_the_app_and_is_named(tmp_path, monkeypatch, key, va
         assert app.ask("/api/settings", {"user_name": "Sam"})[0] == 200
     with the_app(tmp_path) as app:
         assert app.gateway.start_problem == "", "the standard value is in its place"
+
+
+def test_no_setting_and_no_kind_of_value_trips_the_check_itself():
+    """`x in {"auto", "off"}` raises for a list, and that alone kept the app from opening."""
+    checked = [*command_utils._BOOLEAN_SETTINGS, *command_utils._PORT_SETTINGS]
+    checked += ["effort", "tool_groups", "host", "shell.windows_sandbox", "providers.openai"]
+    checked += tuning.BY_KEY
+    odd_numbers = (float("inf"), float("-inf"), float("nan"), 10**400)
+
+    def names(values: dict, prefix: str = "") -> None:
+        for name, value in values.items():
+            checked.append(prefix + name)
+            if isinstance(value, dict):
+                names(value, prefix + name + ".")
+
+    names(config.defaults())
+    for key in checked:
+        for value in ("text", 42, -1, True, None, [], [1, None], {}, {"a": 1}, "", *odd_numbers):
+            cfg = config.defaults()
+            config.set_value(cfg, key, value)
+            command_utils.put_right(cfg)
+            assert command_utils.put_right(cfg) == [], f"{key} = {value!r} is not put right"
+            if key in tuning.BY_KEY:
+                json.dumps(config.get_value(cfg, key), allow_nan=False)  # as it goes to Ollama
 
 
 def test_what_was_meant_is_taken_for_what_was_written():
