@@ -27,8 +27,10 @@ import os
 import re
 import threading
 import time
+from bisect import bisect_left
 from collections import Counter
 from functools import cache
+from itertools import islice
 from typing import Any, Callable
 
 import requests
@@ -88,8 +90,14 @@ _HF_TAG_QUANTS = frozenset(
         "TQ1_0", "TQ2_0", "MXFP4", "MXFP4_MOE",
     }
 )  # fmt: skip
+# What it takes as the end of a longer tag ("NEO-Q6_K_L"), asked of it in Dec 2026: these too.
+_HF_SCHEMES = _HF_TAG_QUANTS | {
+    "NVFP4", "NVFP4_MOE", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0",
+    "Q2_K_M", "Q2_K_L", "Q2_K_XL", "Q3_K_XL", "Q4_K_XL", "Q5_K_XL",
+    "Q6_K_S", "Q6_K_M", "Q6_K_L", "Q6_K_XL", "Q8_0_L", "Q8_K_XL",
+}  # fmt: skip
 # Ollama's own rule for the part after ":".
-_OLLAMA_TAG_RX = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}$")
+_OLLAMA_TAG_RX = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,79}$")
 _SHARD_RX = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.IGNORECASE)
 
 
@@ -458,8 +466,8 @@ def _is_mtp(path: str) -> bool:
     return "mtp" in re.split(r"[^a-z0-9]+", _stem(path).lower())
 
 
-def _tag_target(tag: str, paths: list[str]) -> str:
-    """Which of a repository's *paths* Hugging Face hands to Ollama for a quantization tag.
+def _tag_targets(paths: list[str]) -> Callable[[str], str]:
+    """Which of a repository's *paths* Hugging Face hands to Ollama for a tag, as a function.
 
     Asked of the real endpoint for every file of 124 repositories (Dec 2026): it takes the
     first file, in path order, whose name *ends* in the tag, whatever its folder or case. So
@@ -468,16 +476,58 @@ def _tag_target(tag: str, paths: list[str]) -> str:
     considered when there is nothing else.
     """
     paths = [p for p in paths if not _is_mtp(p)] or paths
-    ending = [p for p in sorted(paths) if _stem(p).lower().endswith(tag.lower())]
-    return ending[0] if ending and not _SHARD_RX.search(ending[0]) else ""
+    # Names read backwards and sorted, so that all with one ending lie side by side: a
+    # repository can have thousands of files, and each may need several tries.
+    names = sorted((_stem(p).lower()[::-1], p) for p in paths)
+
+    @cache
+    def target(tag: str) -> str:
+        ending = tag.lower()[::-1]
+        found = []
+        for name, path in islice(names, bisect_left(names, (ending,)), None):
+            if not name.startswith(ending):
+                break
+            found.append(path)
+        first = min(found, default="")
+        return "" if _SHARD_RX.search(first) else first
+
+    return target
 
 
-def _hf_tag(quant: str, path: str, target: Callable[[str], str]) -> str:
-    """The tag that makes Ollama download *path*; "" if none does. *target* is `_tag_target`."""
-    if (quant in _HF_TAG_QUANTS or quant.startswith("UD-")) and target(quant) == path:
+def _hf_tag(model: dict, target: Callable[[str], str]) -> str:
+    """The tag that makes Ollama download a *model* of one file; "" if none does.
+
+    *target* is from `_tag_targets`.
+    """
+    path, quant = model["files"][0], model["quant"]
+    scheme = quant.removeprefix("UD-")
+    if (quant in _HF_TAG_QUANTS or quant != scheme in _HF_SCHEMES) and target(quant) == path:
         return quant
     # At the top of a repository the whole filename is a tag too, and always that file's.
-    return path if "/" not in path and _OLLAMA_TAG_RX.match(path) else ""
+    if "/" not in path and _OLLAMA_TAG_RX.match(path):
+        return path
+    # For the rest the end of the name is one, if it ends in the quantization: the label, or
+    # as many words as it takes to have an ending no earlier file has.
+    stem = _stem(path)
+    if scheme in _HF_SCHEMES and stem.upper().endswith(quant):
+        words = [m.start() for m in re.finditer(r"[^-_.]+", stem)]
+        for tag in (model["label"], *(stem[at:] for at in reversed(words))):
+            if _OLLAMA_TAG_RX.match(tag) and target(tag) == path:
+                return tag
+    return ""
+
+
+def _own_tag(model: dict, taken: set[str]) -> str:
+    """A tag for a model Ollama can't fetch by itself, so any that isn't *taken* will do."""
+    path = re.sub(r"\.gguf$", "", model["files"][0], flags=re.IGNORECASE)
+    for text in (model["label"], path, *(f"{path}-{n}" for n in range(2, len(taken) + 3))):
+        tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", text).strip("-.")
+        while len(tag) > 80:  # Ollama's limit; the end is where the quantization is
+            tag = tag.partition("-")[2] or tag[-80:]
+        tag = tag.lstrip("-.")
+        if tag and tag.lower() not in taken:
+            return tag
+    return ""
 
 
 def architecture(model: str) -> str:
@@ -576,10 +626,10 @@ def _label(models: list[dict]) -> None:
 
 
 def _in_folder(path: str, label: str) -> str:
-    folder = path.rpartition("/")[0].rpartition("/")[2]
-    if not folder or folder.lower().endswith(label.lower()):
-        return folder or label
-    return f"{folder}/{label}"
+    folders = [f for f in path.split("/")[:-1] if f.lower() not in ("gguf", "ggufs", "models")]
+    if not folders or folders[-1].lower().endswith(label.lower()):
+        return folders[-1] if folders else label
+    return f"{folders[-1]}/{label}"
 
 
 def _pick_projector(files: list[dict]) -> dict | None:
@@ -668,25 +718,24 @@ def hf_files(repo: str) -> dict:
             files.append({"path": path, "size": int(entry.get("size") or lfs.get("size") or 0)})
         models = _without_parts(_models(files))
         _label(models)
-        target = cache(lambda tag: _tag_target(tag, paths))
+        target = _tag_targets(paths)
         for model in models:
-            first = model["files"][0]
-            # Whether Ollama fetches it by itself. It can't when the model comes in parts: those
-            # Cagentic fetches and registers, so any name Ollama accepts will do.
-            model["direct"] = not _SHARD_RX.search(first)
-            model["split"] = len(model["files"]) > 1
-            model["downloadable"] = model["direct"] or _is_complete_set(model["files"])
-            tag = (
-                _hf_tag(model["quant"], first, target)
-                if model["direct"]
-                else re.sub(r"[^A-Za-z0-9_.-]+", "-", model["label"])
-            )
-            model["model"] = f"hf.co/{repo}:{tag}" if _OLLAMA_TAG_RX.match(tag) else ""
-        # A file whose name can't be a tag can only be pulled untagged, which
-        # Ollama resolves itself — offer that only when it's unambiguous.
-        if len(models) == 1 and not models[0]["model"]:
-            models[0]["model"] = f"hf.co/{repo}"
-        quants = sorted((m for m in models if m["model"]), key=lambda m: (m["size"], m["label"]))
+            parts = model["files"]
+            sharded = bool(_SHARD_RX.search(parts[0]))
+            tag = "" if sharded else _hf_tag(model, target)
+            model["split"] = len(parts) > 1
+            # Whether Ollama can fetch it by itself. What it can't, Cagentic does: models in
+            # parts, and files in folders that no tag reaches (`split_files`).
+            model["direct"] = bool(tag)
+            model["downloadable"] = not sharded or _is_complete_set(parts)
+            model["model"] = tag
+        taken = {m["model"].lower() for m in models if m["model"]}
+        for model in models:
+            if not model["model"]:
+                model["model"] = _own_tag(model, taken)
+                taken.add(model["model"].lower())
+            model["model"] = f"hf.co/{repo}:{model['model']}"
+        quants = sorted(models, key=lambda m: (m["size"], m["label"]))
         recommended = min(
             (q for q in quants if q["downloadable"]),
             key=lambda q: (_quant_rank(q["quant"]), len(q["label"]), q["size"]),

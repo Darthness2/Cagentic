@@ -375,6 +375,72 @@ def test_a_file_that_is_not_offered_still_decides_what_a_tag_means(monkeypatch):
     assert rows["Q4_K_M"]["model"] == "hf.co/a/GLM-GGUF:GLM-5.3-Flash-Maya-Q4_K_M.gguf"
 
 
+def test_a_model_in_a_folder_is_offered_like_any_other(monkeypatch):
+    # Hugging Face takes the end of a file's name as a tag, but gives out only the first file
+    # with that ending. The others (Belluxx/base-models-lib, tracinginsights/tif1-lfm3-runs) and
+    # names it can't take at all used to be left out of the list without a word.
+    rows, _ = _rows(
+        monkeypatch,
+        "a/lib",
+        ("yi/Yi-1.5-6B-Q8_0.gguf", 6),
+        ("llama/Llama-3-8B-Q8_0.gguf", 8),
+        ("v1/gguf/model-Q4_0.gguf", 1),
+        ("v2/gguf/model-Q4_0.gguf", 2),
+        ("refused/Yi-1.5-34B-UD-Q8_K_L.gguf", 34),
+    )
+    names = {label: (q["model"].partition(":")[2], q["direct"]) for label, q in rows.items()}
+    assert names == {
+        "v1/model-Q4_0": ("Q4_0", True),
+        "v2/model-Q4_0": ("v2-model-Q4_0", False),
+        "Yi-1.5-6B-Q8_0": ("Yi-1.5-6B-Q8_0", True),
+        "Llama-3-8B-Q8_0": ("Q8_0", True),
+        "Yi-1.5-34B-UD-Q8_K_L": ("Yi-1.5-34B-UD-Q8_K_L", False),
+    }
+    assert all(q["downloadable"] for q in rows.values())
+
+
+def test_what_ollama_cannot_fetch_by_itself_cagentic_does(monkeypatch):
+    tree = [
+        {"type": "file", "path": p, "size": s, "lfs": {"oid": f"{s:064x}", "size": s}}
+        for p, s in {
+            "v1/model-Q4_0.gguf": 1,
+            "v2/model-Q4_0.gguf": 2,
+            # One part of one (3 repositories have such files): refused like any split model.
+            "Tiny-Q8_0-00001-of-00001.gguf": 3,
+        }.items()
+    ]
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+
+    def parts(tag):
+        found = model_hub.split_files(f"hf.co/a/b:{tag}")
+        return found and [part["path"] for part in found["parts"]]
+
+    by_file = {q["files"][0]: q for q in model_hub.hf_files("a/b")["quants"]}
+    assert [q["split"] for q in by_file.values()] == [False] * 3  # nothing says "1 files"
+    for path in ("v2/model-Q4_0.gguf", "Tiny-Q8_0-00001-of-00001.gguf"):
+        assert parts(by_file[path]["model"].partition(":")[2]) == [path]
+    assert parts("Q4_0") is None  # Hugging Face hands out the first one
+
+
+def test_no_download_name_is_longer_than_ollama_takes(monkeypatch):
+    # Ollama refuses a tag of more than 80 characters as an "invalid model name".
+    long = "Qwen3.8-27B-" + "Heretic-Uncensored-" * 4
+    rows, _ = _rows(
+        monkeypatch,
+        "a/b-GGUF",
+        (f"{long}NEO-MAX-Q4_K_M.gguf", 17),
+        (f"{long}LOW-MAX-Q4_K_M.gguf", 16),
+        (f"{long}LOW-MAX-Q5_K_P.gguf", 19),
+    )
+    tags = {label: q["model"].partition(":")[2] for label, q in rows.items()}
+    assert tags == {
+        "LOW-MAX-Q4_K_M": "Q4_K_M",
+        "NEO-MAX-Q4_K_M": "NEO-MAX-Q4_K_M",
+        "LOW-MAX-Q5_K_P": "LOW-MAX-Q5_K_P",
+    }
+    assert [q["direct"] for q in rows.values()] == [True, True, False]
+
+
 def test_only_a_set_with_a_missing_part_cannot_be_downloaded(monkeypatch):
     rows, recommended = _rows(
         monkeypatch,
