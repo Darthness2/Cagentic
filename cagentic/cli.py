@@ -689,6 +689,15 @@ def _activate_model(agent: Agent, cfg: dict, model_spec: str) -> None:
     agent.state.update(active_model_spec=model_spec if provider != "ollama" else model_name)
 
 
+def _agreed(question: str) -> bool:
+    """Ask before something that can't be undone. Anything but a yes is a no."""
+    try:
+        return ui.input_prompt(question, "y/N").strip().lower() in {"y", "yes"}
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
 def _change_folder(agent: Agent, cfg: dict, folder: Path) -> None:
     """Work in *folder* from now on, with the instructions and settings kept in it."""
     from .project_scope import apply_project_settings
@@ -1019,9 +1028,19 @@ def repl(
     # rather than forking a second session with the same content.
     session = resumed or sessions.make(agent.state.active_model_spec or agent.model)
 
+    turn_of: dict[str, int] = {}  # for /rewind, see _edits_by_turn
+
     def _on_turn(a):
-        if not a.state.dry_run:
+        asked = _user_message_indices(a.messages)
+        if asked and a.state.turn_index not in turn_of.values():
+            turn_of[str(a.messages[asked[-1]].get("_id") or "")] = a.state.turn_index
+        if a.state.dry_run:
+            return
+        try:
             _autosave(session, a)
+        except Exception as exc:  # a full disk: nobody heard of it until the chat was gone
+            logger.warning("could not save the chat after a turn", exc_info=True)
+            ui.warn(f"this chat can't be saved right now, so closing this window loses it: {exc}")
 
     agent.on_turn_complete = _on_turn
     agent.engine.session_id = session["id"]
@@ -1069,6 +1088,20 @@ def repl(
     retry_messages: list[dict] | None = None
     # The models in the order `/models` last showed them, which is what a number refers to.
     shown_models: list[str] | None = None
+    # And the chats, from /sessions, /resume or /search. Counted in a new list, "/delete 2" took
+    # whatever had become the second since, because the app or a save had changed the order.
+    shown_chats: list[dict] | None = None
+
+    def _saved_chat(arg: str) -> dict | None:
+        """The saved chat that *arg* names, by number or id. Says so when there is none."""
+        listed = sessions.list_all()
+        if arg.isdigit() and shown_chats and not any(s.get("id") == arg for s in listed):
+            listed = shown_chats
+        found = _resolve_session_arg(arg, listed)
+        if found is None:
+            ui.warn(_session_miss(arg, listed))
+        return found
+
     # Type-ahead: lets the user compose while the model streams. Constructed
     # once and reused; a no-op when the terminal can't support it.
     from .project_scope import command_in, render_command
@@ -2144,12 +2177,18 @@ def repl(
                     ui.code_block(identity)
                 continue
             if cmd == "clear":
+                # The saved chat is emptied with it, in the app as well.
+                if len(agent.messages) > 1 and not _agreed(
+                    "Delete everything in this chat? /new starts another one and keeps it"
+                ):
+                    ui.meta("kept")
+                    continue
                 agent.reset()
                 if not _persist_session():
                     continue
                 last_user_input = ""
                 retry_messages = None
-                ui.info("conversation history cleared and saved")
+                ui.info("this chat is empty now")
                 continue
             if cmd == "diff":
                 hist = list(agent.state.edit_history or [])
@@ -2190,7 +2229,7 @@ def repl(
                 continue
             if cmd == "rewind":
                 hist = list(agent.state.edit_history or [])
-                turns = _turn_summary(agent, hist)
+                turns = _turn_summary(agent, hist, turn_of)
                 if not arg1:
                     if not turns:
                         ui.info("(nothing to rewind — no turns in this session yet)")
@@ -2214,23 +2253,24 @@ def repl(
                 # Newest first: a later edit to the same file must be undone
                 # before an earlier one, or the earlier "before" text gets
                 # clobbered by the later restore.
-                doomed = [e for e in hist if int(e.get("turn", 0)) >= rewind_to]
+                undone = _edits_by_turn(agent, hist, turn_of)[rewind_to - 1 :]
+                doomed = [edit for edits_of_turn in undone for edit in edits_of_turn]
                 _reverted, problems = _revert_edits(list(reversed(doomed)))
                 for problem in problems:
                     ui.error(f"rewind refused: {problem}")
                 if problems:
                     ui.warn("no files were reverted; resolve the conflicts above and retry")
                     continue
-                agent.state.update(
-                    edit_history=[e for e in hist if int(e.get("turn", 0)) < rewind_to]
-                )
-                dropped = _truncate_to_turn(agent, rewind_to)
+                agent.state.update(edit_history=[e for e in hist if e not in doomed])
+                _truncate_to_turn(agent, rewind_to)
+                changed = {e.get("path") for e in doomed}
+                put_back = f"{len(changed)} file{'s' if len(changed) != 1 else ''} put back"
                 ui.info(
-                    f"rewound to before turn {rewind_to} — reverted {len(doomed)} file "
-                    f"edit(s), dropped {dropped} message(s)"
+                    f"back to before turn {rewind_to}: "
+                    f"{put_back if changed else 'no files were changed'}, "
+                    "and the chat goes on from there"
                 )
-                if not _persist_session():
-                    continue
+                _persist_session()
                 continue
             if cmd == "new":
                 title = full_arg or None
@@ -2252,12 +2292,12 @@ def repl(
                 continue
             if cmd == "resume":
                 if not arg1:
-                    _print_sessions(active_id=session.get("id"))
+                    shown_chats = _print_sessions(active_id=session.get("id"))
+                    if shown_chats:
+                        ui.meta("/resume <number> opens one")
                     continue
-                listed = sessions.list_all()
-                session_target = _resolve_session_arg(arg1, listed)
+                session_target = _saved_chat(arg1)
                 if not session_target:
-                    ui.warn(_session_miss(arg1, listed))
                     continue
                 data = sessions.load(session_target["id"])
                 if not data:
@@ -2285,7 +2325,9 @@ def repl(
                 _replay_conversation(saved_messages)
                 continue
             if cmd == "sessions":
-                _print_sessions(active_id=session.get("id"))
+                shown_chats = _print_sessions(active_id=session.get("id"))
+                if shown_chats:
+                    ui.meta("/resume <number> opens one, /delete <number> deletes it")
                 continue
             if cmd == "search":
                 query = (arg1 + (" " + arg2 if arg2 else "")).strip()
@@ -2299,8 +2341,10 @@ def repl(
                     print()
                     ui.heading("Search results")
                     print()
-                    for item in found:
-                        ui.list_item(item["title"], detail=item["id"])
+                    for row, item in enumerate(found, start=1):
+                        ui.list_item(f"{row}  {item['title']}", detail=item["id"])
+                    ui.meta("/resume <number> opens one")
+                    shown_chats = found
                 continue
             if cmd == "context":
                 # The engine's own figures, for the model actually in play. Counting the
@@ -2358,17 +2402,19 @@ def repl(
                 if not arg1:
                     ui.warn("usage: /delete <id|number>")
                     continue
-                listed = sessions.list_all()
-                session_target = _resolve_session_arg(arg1, listed)
+                session_target = _saved_chat(arg1)
                 if not session_target:
-                    ui.warn(_session_miss(arg1, listed))
                     continue
                 if session_target["id"] == session.get("id"):
                     ui.warn("can't delete the active session — use /new first")
                     continue
+                title = ui.truncate(str(session_target.get("title") or "untitled"), 40)
+                if not _agreed(f"Delete “{title}” for good?"):
+                    ui.meta("kept")
+                    continue
                 try:
                     if sessions.delete(session_target["id"]):
-                        ui.info(f"deleted {session_target['id']}")
+                        ui.info(f"deleted “{title}”")
                     else:
                         ui.warn("delete failed")
                 except OSError as exc:
@@ -2650,16 +2696,32 @@ def _user_message_indices(messages: list[dict]) -> list[int]:
     return [i for i, m in enumerate(messages) if is_turn_start(m)]
 
 
-def _turn_summary(agent: Agent, history: list[dict]) -> list[tuple[int, str, int]]:
-    """(turn number, prompt preview, edit count) for each turn this session."""
-    edits_per_turn: dict[int, int] = {}
-    for entry in history:
-        turn = int(entry.get("turn", 0))
-        edits_per_turn[turn] = edits_per_turn.get(turn, 0) + 1
+def _edits_by_turn(
+    agent: Agent, history: list[dict], turn_of: dict[str, int] | None = None
+) -> list[list[dict]]:
+    """The file edits of each turn of this chat, oldest turn first.
+
+    An edit's own number counts every turn since the program started. Taken for the turn of
+    this chat, /rewind 1 after /new put back the files of the chat before, and in a chat that
+    was taken up again it said "undone" and left every file as it was. `turn_of` has the number
+    of the turn that each message began, by the message's id."""
+    out = []
+    for position, index in enumerate(_user_message_indices(agent.messages), start=1):
+        began = str(agent.messages[index].get("_id") or "")
+        number = position if turn_of is None else turn_of.get(began)
+        out.append([e for e in history if number and int(e.get("turn", 0)) == number])
+    return out
+
+
+def _turn_summary(
+    agent: Agent, history: list[dict], turn_of: dict[str, int] | None = None
+) -> list[tuple[int, str, int]]:
+    """(turn number, prompt preview, edit count) for each turn of this chat."""
     out: list[tuple[int, str, int]] = []
+    edits = _edits_by_turn(agent, history, turn_of)
     for number, index in enumerate(_user_message_indices(agent.messages), start=1):
         preview = ui.single_line(_typed(agent.messages[index]).split("\n\n")[0])
-        out.append((number, ui.truncate(preview, 60), edits_per_turn.get(number, 0)))
+        out.append((number, ui.truncate(preview, 60), len(edits[number - 1])))
     return out
 
 

@@ -34,7 +34,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ("/save", "[title]", "force-save the current conversation"),
             ("/rename", "<new title>", "rename the current conversation"),
             ("/delete", "<id|number>", "delete a saved conversation"),
-            ("/clear", "", "wipe history (the saved session stays)"),
+            ("/clear", "", "delete what was said in this chat (/new keeps it)"),
             ("/retry", "", "regenerate the most recent reply"),
         ],
     ),

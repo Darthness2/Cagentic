@@ -196,3 +196,97 @@ def test_a_long_paste_is_shown_shortened(capsys):
     cli._replay_conversation([{"role": "user", "content": "\n".join(map(str, range(200)))}])
     out = capsys.readouterr().out
     assert "11\n" in out and "… 188 more lines" in out and "150" not in out
+
+
+class _Writer(_Client):
+    """Writes the file that is named in the message, then says so."""
+
+    def chat_stream_assembled(self, *_args, messages, **_kwargs):
+        asked = str(messages[-1]["content"])
+        answer = {"role": "assistant", "content": "done"}
+        if messages[-1]["role"] == "user" and asked.startswith("write "):
+            arguments = {"path": asked.split()[1], "content": "new\n"}
+            answer["tool_calls"] = [{"function": {"name": "write_file", "arguments": arguments}}]
+        yield "delta", "done"
+        yield "done", {"message": answer}
+
+
+def _writer(folder) -> Agent:
+    return Agent(_Writer(), "test-model", folder, yolo=True, config={})
+
+
+def test_rewind_leaves_the_files_of_another_chat_alone(folders, monkeypatch, capsys):
+    """/rewind 1 after /new put back what the chat before had changed."""
+    one, _two = folders
+    _talk(
+        _writer(one),
+        monkeypatch,
+        "write a.txt",
+        "/new",
+        "hello",
+        "write b.txt",
+        "/rewind",
+        "/rewind 1",
+    )
+    assert (one / "a.txt").exists() and not (one / "b.txt").exists()
+    out = capsys.readouterr().out
+    assert "turn 2: write b.txt" in out and "1 edit" in out
+    assert "1 file put back" in out
+
+
+def test_rewind_undoes_the_files_of_a_chat_that_was_taken_up_again(folders, monkeypatch, capsys):
+    """It said that the turn was undone, and the file stayed as the turn had left it."""
+    one, _two = folders
+    _talk(_writer(one), monkeypatch, "hello", "and more")
+    agent = _writer(one)
+    chat = cli._resume_session(agent, _again())
+    _talk(agent, monkeypatch, "write b.txt", "/rewind 3", resumed=chat)
+    assert not (one / "b.txt").exists()
+    assert _questions(chat["id"]) == ["hello", "and more"]
+
+
+def test_a_number_is_the_place_in_the_list_that_was_shown(folders, monkeypatch, capsys):
+    """The app, or a save, changes the order in between: "/delete 2" deleted another chat."""
+    one, _two = folders
+    chats = {}
+    for age, title in enumerate(("newest", "middle", "oldest")):
+        chat = chats[title] = sessions.make("test-model", title=title)
+        chat["messages"] = [{"role": "user", "content": title}]
+        chat["updated_at"] = 1_700_000_000 - age
+        sessions.save(chat, touch=False)
+
+    class Typed(_Typed):
+        def ask(self, prefix: str, default: str = "") -> str:
+            line = super().ask(prefix, default)
+            if line.startswith("/delete"):  # somebody writes in the oldest chat, in the app
+                sessions.save(chats["oldest"])
+            return line
+
+    monkeypatch.setattr(cli, "Prompt", lambda: Typed("/sessions", "/delete 2", "/quit"))
+    monkeypatch.setattr(cli.ui, "input_prompt", lambda *_a, **_k: "y")
+    assert cli.repl(_agent(one), {}) == 0
+    assert {chat["title"] for chat in sessions.list_all()} == {"newest", "oldest"}
+    assert "deleted “middle”" in capsys.readouterr().out
+
+
+def test_nothing_is_deleted_without_a_yes(folders, monkeypatch, capsys):
+    one, _two = folders
+    _talk(_agent(one), monkeypatch, "hello")
+    chat = sessions.list_all()[0]["id"]
+    questions: list[str] = []
+    for answer in ("", "n", "maybe"):
+        monkeypatch.setattr(
+            cli.ui, "input_prompt", lambda q, *_a, said=answer: questions.append(q) or said
+        )
+        _talk(_agent(one), monkeypatch, f"/delete {chat}", f"/resume {chat}", "/clear")
+    assert _questions(chat) == ["hello"]
+    assert "“hello”" in questions[0]
+
+
+def test_a_chat_that_cannot_be_saved_is_said(folders, monkeypatch, capsys):
+    def full(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cli.sessions, "save", full)
+    _talk(_agent(folders[0]), monkeypatch, "hello")
+    assert "can't be saved right now" in " ".join(capsys.readouterr().out.split())

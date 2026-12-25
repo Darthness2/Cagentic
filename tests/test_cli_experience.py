@@ -858,11 +858,13 @@ def test_clear_persists_the_empty_conversation(tmp_path, monkeypatch):
     )
     saved: list[dict] = []
     monkeypatch.setattr(cli.sessions, "save", lambda data, **_: saved.append(dict(data)))
-    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/clear", "/quit"))
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/clear", "/clear", "/quit"))
+    answers = iter(["", "y"])
+    monkeypatch.setattr(cli.ui, "input_prompt", lambda *_a, **_k: next(answers))
 
     assert cli.repl(agent, {}) == 0
-    assert saved
-    assert saved[-1]["messages"] == []
+    # Only after a yes: the saved chat is emptied as well, and nothing brings it back.
+    assert [len(chat["messages"]) for chat in saved] == [0]
 
 
 def test_tools_command_uses_grouped_renderer(tmp_path, monkeypatch):
