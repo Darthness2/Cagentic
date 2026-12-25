@@ -4936,7 +4936,7 @@ $('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.sla
 // and downloads on its own threads, so this page only polls progress — closing the dialog, or the tab, doesn't stop a download.
 const mb={
   tab:'recommended', rec:null, group:null, query:{hf:'',library:''}, sort:'trending', results:[], selected:null,
-  files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', pulls:[], pollTimer:null,
+  files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
   searchTimer:null, seq:0, shape:null, loading:false, error:'', narrowDetail:false, lastDone:new Set(),
 };
 function mbBytes(n){
@@ -4973,7 +4973,8 @@ function mbAvatar(name){
 function mbKey(name){ return (name||'').toLowerCase().replace(/:latest$/,''); }
 // Until the list of installed models has been answered once, the menu's names stand in for it:
 // guessing "nothing" offered an installed model for download.
-function mbInstalledSet(){ return new Set((mb.known?mb.installed.map(m=>m.name):state.settings.models||[]).map(mbKey)); }
+// Ollama being off uninstalls nothing either, so the names it last gave still count then.
+function mbInstalledSet(){ return new Set((mb.known?[...mb.installed.map(m=>m.name),...mb.asleep]:state.settings.models||[]).map(mbKey)); }
 function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
 function mbCaps(caps){
   const label={vision:'Vision',tools:'Tools',thinking:'Reasoning',embedding:'Embedding',gated:'Gated'};
@@ -5010,7 +5011,7 @@ function mbSelectTab(tab,{focus=true}={}){
   if(tab==='recommended') mbLoadRecommended();
   else if(tab==='hf') mbSearchHf();
   else if(tab==='library'){ $('#mbList').innerHTML=mbSkeleton(7); mbSearchLibrary(); }
-  else { mbShowInstalled(); memPoll(); }
+  else { mbShowInstalled(); mbRefreshInstalled(); memPoll(); }
   if(focus&&tab!=='recommended') search.focus();
 }
 function mbSkeleton(n){
@@ -5184,6 +5185,7 @@ function mbActionButton(model,label,opts={}){
     const broken=mb.installed.find(m=>mbKey(m.name)===mbKey(model)&&m.unsupported);
     if(broken&&mbKey(state.settings.model)!==mbKey(model)) return mbCantRun(broken.unsupported);
     const active=mbKey(state.settings.model)===mbKey(model);
+    if(!active&&!mb.ollamaUp&&!isBig(model)) return '<span class="mb-state-pill" title="Ollama isn’t running, so this model can’t be used right now.">Installed</span>';
     return active?'<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>'
       :'<button class="mb-btn" type="button" data-use="'+esc(model)+'">Use</button>';
   }
@@ -5300,14 +5302,29 @@ function mbRenderFamily(){
 
 // -- Installed --
 async function mbRefreshInstalled(){
+  mb.askedAt=Date.now();
+  const before=JSON.stringify([mb.known,mb.listError,mb.ollamaUp,mb.installed]);
   try{
-    const r=await api('/api/models/installed');
+    const r=await api('/api/models/installed'), had=mb.installed.filter(m=>!isBig(m.name)).map(m=>m.name);
+    mb.asleep=r.available?[]:mb.known?had.concat(mb.asleep):(state.settings.models||[]).filter(n=>!isBig(n));
     mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
     mb.known=true; mb.listError='';
   }catch(e){ mb.listError=mbWhy(e); } // no news about Ollama or the models: what was known stands
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
-  mbRerender();
+  // Asked again and again while the dialog is open, so only a change may redraw it.
+  if(JSON.stringify([mb.known,mb.listError,mb.ollamaUp,mb.installed])!==before) mbRerender();
 }
+function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }
+// A model can be removed in a terminal or another window, and Ollama can stop or start, while the
+// dialog is open. Asking costs a list from Ollama and one from Magnitude's own program, so it is
+// every 20 seconds; sooner while Ollama is off, because then somebody is about to start it.
+function mbLookAgain(){
+  if(!mbIsOpen()||document.hidden) return;
+  const sign=!mb.ollamaUp||(mb.tab==='installed'&&mem.available!==mb.ollamaUp);
+  if(sign||Date.now()-mb.askedAt>=20000) mbRefreshInstalled();
+}
+// Back from the terminal, or from starting Ollama.
+window.addEventListener('focus',()=>{ if(mbIsOpen()) mbRefreshInstalled(); });
 function mbShowInstalled(){
   if(mb.known){ mbRenderInstalled(); return; }
   $('#mbDetail').innerHTML='';
@@ -5353,7 +5370,7 @@ function mbRenderInstalled(){
   mbBindActions(list); memPaint();
 }
 function mbRerender(){
-  if($('#modelsModal').classList.contains('hidden')) return;
+  if(!mbIsOpen()) return;
   if(mb.tab==='installed'){ mbShowInstalled(); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
   if(mb.tab==='hf'&&mb.selected){ if(mb.files[mb.selected]) mbRenderQuants(mb.selected); else mbLoadFiles(mb.selected); }
@@ -5451,7 +5468,8 @@ async function mbPoll(){
   const running=mb.pulls.some(p=>p.state==='running');
   const badge=$('#sidebarPullBadge');
   if(badge){ badge.classList.toggle('hidden',!running); badge.textContent=running?String(mb.pulls.filter(p=>p.state==='running').length):''; }
-  if(running||!$('#modelsModal').classList.contains('hidden')) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
+  mbLookAgain();
+  if(running||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
 }
 function mbUpdateProgress(){
   for(const p of mb.pulls){

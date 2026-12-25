@@ -31,6 +31,7 @@ INSTALLED = "/api/models/installed"
 LIBRARY = "/api/models/library"
 SEARCH = "/api/models/hf/search"
 FILES = "/api/models/hf/files"
+LOADED = "/api/models/loaded"
 RECOMMENDED = "/api/models/recommended"
 PULLS = "/api/models/pulls"
 PULL = "/api/models/pull"
@@ -95,7 +96,7 @@ class Dialog:
         self.says: dict[str, Any] = {
             PULLS: {"pulls": []},
             INSTALLED: {"available": True, "reason": "", "models": [model("llama3.2:3b")]},
-            "/api/models/loaded": {"available": True, "big": False, "models": []},
+            LOADED: {"available": True, "big": False, "models": []},
             RECOMMENDED: {
                 "hardware": {"known": True, "comfortable": 14 * GB, "dedicated": True},
                 "picks": [{"model": "qwen3:8b", "title": "Qwen 3 8B", "role": "best", "caps": []}],
@@ -300,3 +301,57 @@ def test_the_installed_list_never_guesses_before_it_has_an_answer(dialog: Dialog
     dialog.page.click("#mbTabInstalled")
     dialog.page.wait_for_timeout(150)
     assert dialog.rows() == ["llama3.2:3b"]  # what was known a moment ago still is
+
+
+# -- the engine changes behind the dialog's back -----------------------------------
+
+
+def test_a_model_removed_or_added_elsewhere_is_noticed_while_the_dialog_is_open(
+    dialog: Dialog,
+) -> None:
+    """`ollama rm` in a terminal, or a delete in another window, left the model listed with Use and
+    Delete for as long as the dialog stayed open."""
+    dialog.page.clock.install()
+    dialog.open("Installed")
+    dialog.until(lambda: dialog.rows() == ["llama3.2:3b"], "the installed models")
+    dialog.says[INSTALLED] = {"available": True, "models": [model("qwen3:8b"), model("phi4:14b")]}
+    dialog.page.clock.run_for(25_000)
+    dialog.until(lambda: dialog.rows() == ["qwen3:8b", "phi4:14b"], "the new list")
+    assert dialog.page.inner_text("#mbInstalledCount") == "2"
+
+    # Coming back to the window is when it is most likely to have changed.
+    dialog.says[INSTALLED] = {"available": True, "models": [model("qwen3:8b")]}
+    dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
+    dialog.until(lambda: dialog.rows() == ["qwen3:8b"], "the new list")
+
+    dialog.page.click("#modelsClose")
+    dialog.page.clock.run_for(5_000)  # what was already on its way
+    before = len(dialog.asked)
+    dialog.page.clock.run_for(120_000)
+    dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
+    dialog.page.wait_for_timeout(100)
+    assert len(dialog.asked) == before  # closed, with nothing downloading: nothing to ask
+
+
+def test_ollama_stopped_or_started_later_is_noticed_while_the_dialog_is_open(
+    dialog: Dialog,
+) -> None:
+    dialog.page.clock.install()
+    here = dialog.says[INSTALLED]
+    dialog.says[RECOMMENDED]["picks"][0]["model"] = "llama3.2:3b"
+    dialog.open("Installed")
+    dialog.until(lambda: dialog.rows() == ["llama3.2:3b"], "the installed models")
+    dialog.says[INSTALLED] = {"available": False, "reason": "nothing there", "models": []}
+    dialog.says[LOADED] = {"available": False, "big": False, "models": []}
+    dialog.page.clock.run_for(5_000)
+    dialog.page.wait_for_selector("#mbList .mb-empty:has-text('Ollama isn’t running')")
+    assert dialog.rows() == []
+
+    # Off is not uninstalled: the model isn't offered for download again, and isn't usable either.
+    dialog.page.click("#mbTabRec")
+    foot = dialog.page.locator(".mb-pick-foot")
+    dialog.until(lambda: foot.inner_text() == "Installed", "no Download button")
+
+    dialog.says[INSTALLED] = here
+    dialog.page.clock.run_for(5_000)
+    dialog.until(lambda: foot.inner_text() == "Use", "the model can be used again")
