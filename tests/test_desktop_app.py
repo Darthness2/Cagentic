@@ -1562,40 +1562,92 @@ def test_a_source_run_does_not_take_sign_in_from_the_installed_app(monkeypatch, 
     assert bg._stored_command() == "/opt/Cagentic/Cagentic --background"
 
 
-def test_the_windows_run_value_is_repaired_ignoring_case(monkeypatch):
-    import types
+@pytest.fixture
+def registry(monkeypatch):
+    """The two registry keys that have to do with starting at sign-in: Run, and Windows' own notes
+    on which of them are off. The packaged app asks."""
 
-    from cagentic import desktop_background as bg
-
-    values: dict[str, str] = {}
-
-    class Key:
+    class Key(dict):
         def __enter__(self):
             return self
 
         def __exit__(self, *exc):
             return False
 
-    def query(key, name):
-        if name not in values:
-            raise FileNotFoundError(name)
-        return values[name], 1
+    def missing_is_an_error(func):
+        def call(key, name):
+            try:
+                return func(key, name)
+            except KeyError:
+                raise FileNotFoundError(name) from None
 
-    fake = types.SimpleNamespace(
+        return call
+
+    keys = {"Run": Key(), "StartupApproved": Key()}
+    fake = SimpleNamespace(
         HKEY_CURRENT_USER=object(),
         KEY_SET_VALUE=2,
         REG_SZ=1,
-        OpenKey=lambda *a, **k: Key(),
-        QueryValueEx=query,
-        SetValueEx=lambda key, name, _r, _t, value: values.__setitem__(name, value),
-        DeleteValue=lambda key, name: values.pop(name),
+        OpenKey=lambda _root, path, *_rest: keys[
+            "StartupApproved" if "StartupApproved" in path else "Run"
+        ],
+        QueryValueEx=missing_is_an_error(lambda key, name: (key[name], 1)),
+        SetValueEx=lambda key, name, _r, _t, value: key.__setitem__(name, value),
+        DeleteValue=missing_is_an_error(lambda key, name: key.pop(name)),
     )
     monkeypatch.setitem(sys.modules, "winreg", fake)
-    monkeypatch.setattr(bg.sys, "platform", "win32")
-    monkeypatch.setattr(bg.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
     exe = r"C:\Users\Me\AppData\Local\Programs\Cagentic\Cagentic.exe"
-    monkeypatch.setattr(bg.sys, "executable", exe)
+    monkeypatch.setattr(sys, "executable", exe)
+    return keys
 
+
+def test_start_at_sign_in_is_off_when_task_manager_says_so(registry):
+    """Task Manager leaves the entry and notes beside it that it is off. Cagentic said "on", and
+    turning it off and on again in the app didn't bring it back."""
+    from cagentic import desktop_background as bg
+
+    run, approved = registry["Run"], registry["StartupApproved"]
+    assert bg.set_autostart(True) and bg.autostart_enabled()
+    approved["Cagentic"] = bytes([2]) + bytes(11)
+    assert bg.autostart_enabled()
+    approved["Cagentic"] = bytes([3]) + bytes(3) + bytes(range(1, 9))  # since when
+    assert not bg.autostart_enabled()
+
+    run["Cagentic"] = r"C:\old\Cagentic.exe --background"
+    assert bg.repair_autostart(), "the path is put right"
+    assert not bg.autostart_enabled(), "and off stays off"
+
+    assert bg.set_autostart(True) and bg.autostart_enabled()
+    assert bg.set_autostart(False) and not bg.autostart_enabled()
+    assert not run and not approved
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' own registry")
+def test_start_at_sign_in_round_trips_in_the_real_registry(monkeypatch):
+    import winreg
+
+    from cagentic import desktop_background as bg
+
+    monkeypatch.setattr(bg, "AUTOSTART_NAME", "CagenticTest")
+    try:
+        assert not bg.autostart_enabled()
+        assert bg.set_autostart(True) and bg.autostart_enabled()
+        assert bg._stored_command() == bg._expected_command()
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, bg._APPROVED_KEY) as key:
+            winreg.SetValueEx(key, "CagenticTest", 0, winreg.REG_BINARY, bytes([3]) + bytes(11))
+        assert not bg.autostart_enabled()
+        assert bg.set_autostart(True) and bg.autostart_enabled()
+    finally:
+        assert bg.set_autostart(False)
+    assert not bg.autostart_enabled() and bg._windows_value(bg._APPROVED_KEY) is None
+
+
+def test_the_windows_run_value_is_repaired_ignoring_case(registry):
+    from cagentic import desktop_background as bg
+
+    values, exe = registry["Run"], sys.executable
     values["Cagentic"] = (
         r"C:\Users\Me\Cagentic\.venv\Scripts\pythonw.exe -m cagentic.desktop --background"
     )

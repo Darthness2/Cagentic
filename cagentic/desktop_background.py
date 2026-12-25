@@ -37,6 +37,8 @@ _log = logging.getLogger("cagentic.desktop")
 AUTOSTART_NAME = "Cagentic"
 BACKGROUND_FLAG = "--background"
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+# Task Manager and Windows' Settings leave a Run entry where it is and note here that it is off.
+_APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 LAUNCH_AGENT_LABEL = "app.cagentic.desktop"
 
 
@@ -96,16 +98,53 @@ def autostart_supported() -> bool:
     return sys.platform == "win32" or sys.platform.startswith("linux")
 
 
+def _windows_value(key_name: str) -> Any:
+    """What Windows' registry has under Cagentic's name in one of the two keys; None for nothing."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_name) as key:  # type: ignore[attr-defined]
+            return winreg.QueryValueEx(key, AUTOSTART_NAME)[0]  # type: ignore[attr-defined]
+    except OSError:
+        return None
+
+
+def _delete_windows_value(key_name: str) -> None:
+    import winreg
+
+    try:
+        with winreg.OpenKey(  # type: ignore[attr-defined]
+            winreg.HKEY_CURRENT_USER,  # type: ignore[attr-defined]
+            key_name,
+            0,
+            winreg.KEY_SET_VALUE,  # type: ignore[attr-defined]
+        ) as key:
+            winreg.DeleteValue(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
+    except FileNotFoundError:
+        pass
+
+
+def _write_run_value() -> None:
+    import winreg
+
+    with winreg.OpenKey(  # type: ignore[attr-defined]
+        winreg.HKEY_CURRENT_USER,  # type: ignore[attr-defined]
+        _RUN_KEY,
+        0,
+        winreg.KEY_SET_VALUE,  # type: ignore[attr-defined]
+    ) as key:
+        command = _windows_command_line(launch_command())
+        winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, command)  # type: ignore[attr-defined]
+
+
 def autostart_enabled() -> bool:
     if sys.platform == "win32":
-        try:
-            import winreg
-
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:  # type: ignore[attr-defined]
-                winreg.QueryValueEx(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
-            return True
-        except OSError:
+        if _windows_value(_RUN_KEY) is None:
             return False
+        # Switched off in Task Manager, it used to be shown as on, and turning it off and on again
+        # changed nothing. An odd first byte is off.
+        approved = _windows_value(_APPROVED_KEY)
+        return not (isinstance(approved, bytes) and approved and approved[0] & 1)
     if sys.platform.startswith("linux"):
         return _xdg_autostart_file().is_file()
     if sys.platform == "darwin":
@@ -117,27 +156,12 @@ def set_autostart(enabled: bool) -> bool:
     """Turn starting at sign-in on or off. True if the change took."""
     try:
         if sys.platform == "win32":
-            import winreg
-
-            with winreg.OpenKey(  # type: ignore[attr-defined]
-                winreg.HKEY_CURRENT_USER,  # type: ignore[attr-defined]
-                _RUN_KEY,
-                0,
-                winreg.KEY_SET_VALUE,  # type: ignore[attr-defined]
-            ) as key:
-                if enabled:
-                    winreg.SetValueEx(  # type: ignore[attr-defined]
-                        key,
-                        AUTOSTART_NAME,
-                        0,
-                        winreg.REG_SZ,  # type: ignore[attr-defined]
-                        _windows_command_line(launch_command()),
-                    )
-                else:
-                    try:
-                        winreg.DeleteValue(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
-                    except FileNotFoundError:
-                        pass
+            if enabled:
+                _write_run_value()
+            else:
+                _delete_windows_value(_RUN_KEY)
+            # Either way it is the person's newest word on it, and without a note it is on.
+            _delete_windows_value(_APPROVED_KEY)
             return True
         if sys.platform.startswith("linux"):
             path = _xdg_autostart_file()
@@ -174,11 +198,8 @@ def _stored_command() -> str | None:
     """What the sign-in entry launches now, in the form set_autostart writes it; None if off."""
     try:
         if sys.platform == "win32":
-            import winreg
-
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:  # type: ignore[attr-defined]
-                value, _kind = winreg.QueryValueEx(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
-            return str(value)
+            value = _windows_value(_RUN_KEY)
+            return None if value is None else str(value)
         if sys.platform.startswith("linux"):
             path = _xdg_autostart_file()
             if not path.is_file():
@@ -212,7 +233,8 @@ def repair_autostart() -> bool:
     Sign-in then starts the wrong copy or a file that is gone (a "might have been moved or
     deleted" report on Windows, Dec 2026, is what sent us looking), while the toggle still shows
     on because it only asks whether an entry exists. Only the packaged app repairs: a source checkout opened once must
-    not take sign-in away from the installed app. Off stays off; this never turns it on.
+    not take sign-in away from the installed app. Off stays off, in Task Manager as well; this
+    never turns it on.
     """
     if not getattr(sys, "frozen", False) or not autostart_supported():
         return False
@@ -226,7 +248,14 @@ def repair_autostart() -> bool:
     if same:
         return False
     _log.info("start-at-sign-in pointed at %r; pointing it at this app", stored)
-    return set_autostart(True)
+    if sys.platform != "win32":
+        return set_autostart(True)
+    try:
+        _write_run_value()
+        return True
+    except OSError:
+        _log.warning("could not repair start-at-sign-in", exc_info=True)
+        return False
 
 
 # ------------------------------------------------------------------------------ the tray ----
