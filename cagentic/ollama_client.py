@@ -6,7 +6,9 @@ import hashlib
 import ipaddress
 import json
 import logging
+import os
 import re
+import socket
 import threading
 import time
 from pathlib import Path
@@ -78,6 +80,32 @@ def _normalize_host(host: str) -> str:
     login = p.netloc.rpartition("@")[0]
     netloc = (f"{login}@" if login else "") + (f"[{name}]" if ":" in name else name)
     return f"{p.scheme}://{netloc}{f':{port}' if port else ''}{path}"
+
+
+# Windows asks a closed port three times, half a second apart, before it says "refused".
+_REFUSES_SLOWLY = os.name == "nt"
+
+
+def direct(url: str) -> str:
+    """*url* with "localhost" replaced by the address where something answers.
+
+    Windows takes "localhost" to be ::1 first. Ollama and most other local servers listen on
+    127.0.0.1 only, so every request began with two seconds of finding out that nobody is at ::1,
+    and the first message of a chat makes three before its first word.
+    """
+    at = urlparse(url)
+    if not _REFUSES_SLOWLY or at.hostname != "localhost" or at.scheme != "http":
+        return url
+    for address, written in (("127.0.0.1", "127.0.0.1"), ("::1", "[::1]")):
+        try:
+            socket.create_connection((address, at.port or 80), timeout=0.3).close()
+        except OSError:
+            continue
+        break
+    else:
+        written = "127.0.0.1"  # nobody is there now, and one address is refused sooner than two
+    login, sign, host = at.netloc.rpartition("@")
+    return at._replace(netloc=login + sign + written + host[len("localhost") :]).geturl()
 
 
 # How every "this Ollama is too old for this model" message starts; `ollama_support` reads it.
@@ -619,6 +647,9 @@ class OllamaClient:
         # unroutable 0.0.0.0 can never reach the request layer.
         self._host = _normalize_host(value)
 
+    def _url(self, path: str) -> str:
+        return direct(self.host) + path
+
     def _apply_keep_alive(self, payload: dict) -> None:
         if self.keep_alive is not None and "keep_alive" not in payload:
             payload["keep_alive"] = self.keep_alive
@@ -680,7 +711,7 @@ class OllamaClient:
         "Ollama isn't running".
         """
         try:
-            r = requests.get(f"{self.host}/api/tags", timeout=10)
+            r = requests.get(self._url("/api/tags"), timeout=10)
         except requests.ReadTimeout as e:
             raise OllamaError(f"Ollama at {self.host} is taking too long to answer.") from e
         except requests.ConnectionError as e:
@@ -724,7 +755,7 @@ class OllamaClient:
         """
         try:
             r = requests.post(
-                f"{self.host}/api/pull",
+                self._url("/api/pull"),
                 json={"model": model, "stream": True},
                 stream=True,
                 timeout=(self.connect_timeout, max(self.read_timeout, 600.0)),
@@ -762,12 +793,12 @@ class OllamaClient:
 
     def has_blob(self, digest: str) -> bool:
         """Whether Ollama already has this file (`sha256:…`) in its store."""
-        r = requests.head(f"{self.host}/api/blobs/{digest}", timeout=30)
+        r = requests.head(self._url(f"/api/blobs/{digest}"), timeout=30)
         return r.status_code == 200
 
     def put_blob(self, digest: str, data: bytes) -> None:
         """Add one file to Ollama's store; Ollama checks it against *digest*."""
-        r = requests.post(f"{self.host}/api/blobs/{digest}", data=data, timeout=60)
+        r = requests.post(self._url(f"/api/blobs/{digest}"), data=data, timeout=60)
         if r.status_code not in (200, 201):
             raise OllamaError(f"HTTP {r.status_code}: {_error_text(r.text)}")
 
@@ -787,7 +818,7 @@ class OllamaClient:
 
         try:
             r = requests.post(
-                f"{self.host}/api/blobs/{digest}",
+                self._url(f"/api/blobs/{digest}"),
                 data=chunks(),
                 timeout=(self.connect_timeout, 600.0),
             )
@@ -799,7 +830,7 @@ class OllamaClient:
     def version(self) -> tuple[int, ...]:
         """Ollama's version as numbers; (0,) when it doesn't say, as in a home-made build."""
         try:
-            r = requests.get(f"{self.host}/api/version", timeout=(self.connect_timeout, 30.0))
+            r = requests.get(self._url("/api/version"), timeout=(self.connect_timeout, 30.0))
             text = str(r.json().get("version") or "")
         except requests.ConnectionError as e:
             raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
@@ -824,7 +855,7 @@ class OllamaClient:
             return None
 
     def _folder_of(self, model: str) -> Path | None:
-        r = requests.post(f"{self.host}/api/show", json={"model": model}, timeout=30)
+        r = requests.post(self._url("/api/show"), json={"model": model}, timeout=30)
         text = str(r.json().get("modelfile") or "")
         match = re.search(r"^FROM (.+)[\\/]blobs[\\/]sha256-", text, re.MULTILINE)
         return Path(match[1].strip('"')) if match else None
@@ -850,7 +881,7 @@ class OllamaClient:
         """Register files already in Ollama's store (name -> digest) as *model*."""
         try:
             with requests.post(
-                f"{self.host}/api/create",
+                self._url("/api/create"),
                 json={"model": model, "files": files, "stream": True},
                 stream=True,
                 timeout=(self.connect_timeout, 600.0),
@@ -867,7 +898,7 @@ class OllamaClient:
     def architecture(self, model: str) -> str:
         """The kind of model an installed one is ("llama"), as its file says; "" if unknown."""
         try:
-            r = requests.post(f"{self.host}/api/show", json={"model": model}, timeout=30)
+            r = requests.post(self._url("/api/show"), json={"model": model}, timeout=30)
             return str(r.json()["model_info"]["general.architecture"])
         except (requests.RequestException, ValueError, KeyError, TypeError):
             return ""
@@ -898,7 +929,7 @@ class OllamaClient:
                 "options": dict(options),
             }
             self._apply_keep_alive(payload)
-            r = self._post_until(f"{self.host}/api/generate", payload, cancel, LOAD_CHECK_LIMIT)
+            r = self._post_until(self._url("/api/generate"), payload, cancel, LOAD_CHECK_LIMIT)
             body = r.text[:800] if r is not None else ""
             if r is None or r.status_code != 500 or _is_out_of_memory(body):
                 return None
@@ -938,7 +969,7 @@ class OllamaClient:
         """What Ollama says when asked to load *model*; "" when it loads."""
         try:
             r = requests.post(
-                f"{self.host}/api/generate",
+                self._url("/api/generate"),
                 json={
                     "model": model,
                     "prompt": "",
@@ -958,7 +989,7 @@ class OllamaClient:
         One that isn't there any more is no failure: gone is what was asked for.
         """
         try:
-            r = requests.delete(f"{self.host}/api/delete", json={"model": model}, timeout=30)
+            r = requests.delete(self._url("/api/delete"), json={"model": model}, timeout=30)
         except requests.RequestException as e:
             raise OllamaError(_explain_connection_error(self.host, e)) from e
         if r.status_code == 200:
@@ -989,7 +1020,7 @@ class OllamaClient:
         call = call or Call()
         try:
             r = call.post(
-                f"{self.host}/api/generate",
+                self._url("/api/generate"),
                 json=payload,
                 timeout=(self.connect_timeout, self.nonstream_read_timeout),
             )
@@ -1029,7 +1060,7 @@ class OllamaClient:
         (OllamaUnreachableError) and from "it is there but doesn't answer".
         """
         try:
-            r = requests.get(f"{self.host}/api/ps", timeout=timeout)
+            r = requests.get(self._url("/api/ps"), timeout=timeout)
             r.raise_for_status()
             return r.json().get("models", []) or []
         except (requests.RequestException, ValueError, AttributeError) as e:
@@ -1049,7 +1080,7 @@ class OllamaClient:
         """
         out: dict[str, Any] = {"context": 0, "layers": 0, "parameters": {}}
         try:
-            r = requests.post(f"{self.host}/api/show", json={"model": model}, timeout=5)
+            r = requests.post(self._url("/api/show"), json={"model": model}, timeout=5)
             data = r.json() if r.status_code == 200 else {}
         except (requests.RequestException, ValueError):
             return out
@@ -1106,7 +1137,7 @@ class OllamaClient:
         """
         try:
             r = requests.post(
-                f"{self.host}/api/generate",
+                self._url("/api/generate"),
                 json={"model": model, "keep_alive": 0},
                 timeout=timeout,
             )
@@ -1143,7 +1174,7 @@ class OllamaClient:
         self._apply_keep_alive(payload)
         try:
             r = requests.post(
-                f"{self.host}/api/chat",
+                self._url("/api/chat"),
                 json=payload,
                 # Non-streaming: the read timeout is the whole-response
                 # budget, so it has to be generous on slow models / big
@@ -1201,7 +1232,7 @@ class OllamaClient:
         # A model with no reasoning switch can refuse the field itself.
         for attempt in ({**payload, "think": False}, payload):
             r = hang_up.post(
-                f"{self.host}/api/chat",
+                self._url("/api/chat"),
                 json=attempt,
                 timeout=(self.connect_timeout, self.nonstream_read_timeout),
             )
@@ -1245,7 +1276,7 @@ class OllamaClient:
         began = answering = False
         try:
             with hang_up.post(
-                f"{self.host}/api/chat",
+                self._url("/api/chat"),
                 json=payload,
                 # (connect, read): the read timeout is the max gap BETWEEN
                 # streamed chunks — not the whole-response budget. As long as
