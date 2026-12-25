@@ -22,28 +22,25 @@ The trades made here:
   * **What can't chat is explained, not offered.** An embedding model, or a file this Ollama can't
     run, gets no number, and naming it gets a sentence. It used to be a choice like any other
     whose every message failed.
-  * **A download is the app's own** (`model_hub.PullManager`), with the same checks before it, the
-    same retries and nothing left behind when it is stopped. Only the progress line is new.
+  * **A model that isn't here is a download away**, which is `terminal_models`' part.
 """
 
 from __future__ import annotations
 
-import contextlib
 import difflib
-import signal
 import sys
-import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import hardware, local_models, magnitude, model_hub, ollama_support, ui
+from . import hardware, local_models, magnitude, model_hub, ollama_support, terminal_models, ui
 from .model_hub import clean_model_name
 from .model_memory import model_key
 from .ollama_client import OllamaError, can_chat
 from .providers import build_client, parse_model
+from .terminal_models import display_name, size_text
 
 _LIST = "/models shows what there is"
 LOCAL = "On this computer"
@@ -83,20 +80,6 @@ class Unusable(Exception):
         self.missing = missing
         self.in_chat = in_chat
         self.outside = outside or in_chat
-
-
-def display_name(spec: str) -> str:
-    """What the app calls a model: "Qwen3-0.6B" for `hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M`."""
-    from .gateway import model_display_name
-
-    return model_display_name(spec)[0]
-
-
-def size_text(size: float) -> str:
-    """A download's size the way the app's model menu writes it (`mmSize` in app.js)."""
-    if size >= 1e9:
-        return f"{size / 1e9:.1f} GB"
-    return f"{size / 1e6:.0f} MB" if size >= 1e6 else ""
 
 
 def same(spec: str, other: str) -> bool:
@@ -483,131 +466,6 @@ def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> M
     return Model(spec, parse_model(spec)[1], group=label)
 
 
-# --------------------------------------------------------------------- downloading ----
-
-
-def _pulls(client: Any) -> model_hub.PullManager:
-    """The app's downloads, for the Ollama of *client* (compare `Gateway.pulls`)."""
-    from . import pull_cleanup, pull_repair, split_models
-
-    def check(name: str) -> str:
-        kind = model_hub.architecture(name)
-        return ollama_support.why_not(client, kind) if kind else ""
-
-    def load_check(name: str) -> str | None:
-        problem = client.load_check(name)
-        ollama_support.remember_failure(client, name, problem)
-        return problem
-
-    return model_hub.PullManager(
-        lambda: client,
-        ensure_ollama=lambda: wake_ollama(client)[1] is None,
-        load_check=load_check,
-        check=check,
-        prepare=lambda name, cancel: pull_repair.hand_over_small_files(client, name, cancel),
-        repair=lambda: pull_repair.clear_damaged_leftovers(str(client.host)),
-        track=lambda name: pull_cleanup.Unfinished(client, name),
-        split=lambda name, cancel: split_models.pull(client, name, cancel),
-    )
-
-
-def _progress(row: dict, samples: list[tuple[float, int]]) -> str:
-    """ "qwen3:8b  42%  2.2 of 5.2 GB  about 3 min left", or what Ollama is doing instead."""
-    name, done, total = display_name(row["model"]), row["completed"], row["total"]
-    if not total or not row["status"].startswith("Downloading"):
-        return f"{name}: {row['status'].rstrip('…')}"
-    unit, letters = (1e9, "GB") if total >= 1e9 else (1e6, "MB")
-    text = f"{name}  {done / total:.0%}  {done / unit:.1f} of {total / unit:.1f} {letters}"
-    now = time.monotonic()
-    samples[:] = [s for s in samples if now - s[0] < 15] + [(now, done)]
-    began, was = samples[0]
-    span = now - began
-    if span > 3 and done > was:
-        left = (total - done) * span / (done - was)
-        short = f"{max(5, 5 * round(left / 5))} s"
-        text += f"  about {short if left < 90 else f'{left / 60:.0f} min'} left"
-    return text
-
-
-@contextlib.contextmanager
-def _closing_is_ctrl_c() -> Iterator[None]:
-    """Closing the terminal window stops what runs here the way Ctrl+C does, tidying up included."""
-
-    def stop(*_: Any) -> None:
-        raise KeyboardInterrupt
-
-    before = {}
-    if threading.current_thread() is threading.main_thread():
-        for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
-            if number := getattr(signal, name, None):
-                before[number] = signal.signal(number, stop)
-    try:
-        yield
-    finally:
-        for number, handler in before.items():
-            signal.signal(number, handler)
-
-
-def download(name: str, client: Any) -> bool:
-    """Fetch a model from Ollama's library or Hugging Face, showing how far it is.
-
-    Ctrl+C stops it, and as in the app nothing half-finished stays on the disk. Answers whether
-    the model can be used now, and has said so when it can't.
-    """
-    from . import desktop
-
-    pulls = _pulls(client)
-    others = set(threading.enumerate())
-    try:
-        if not desktop.SingleInstance(lambda: None).signal_existing_quietly():
-            # The app does this when it runs: clear what a download that was cut off left.
-            pulls.clear_interrupted()
-        row = pulls.start(name)
-    except ValueError as exc:
-        ui.warn(str(exc))
-        return False
-    worker = next((t for t in threading.enumerate() if t not in others), None)
-    model = row["model"]
-    samples: list[tuple[float, int]] = []
-    told = 0  # without a moving line, one is printed for every tenth
-
-    def look() -> dict:
-        return next(r for r in pulls.list() if r["model"] == model)
-
-    ui.meta("Ctrl+C stops the download")
-    try:
-        with _closing_is_ctrl_c(), ui.Spinner(f"{display_name(model)}: starting") as spinner:
-            while (row := look())["state"] == "running":
-                spinner.set_label(_progress(row, samples))
-                tenth = int(10 * row["completed"] / row["total"]) if row["total"] else 0
-                if tenth > told and not ui.motion_enabled():
-                    told = tenth
-                    ui.meta(_progress(row, samples))
-                time.sleep(0.2)
-    except KeyboardInterrupt:
-        pulls.cancel(model)
-        with ui.Spinner("stopping, and removing what had arrived"):
-            if worker is not None:
-                worker.join(15.0)
-        ui.warn("Download stopped." + look()["status"].removeprefix("Cancelled").lstrip("."))
-        return False
-    if row["state"] != "done":
-        ui.error(row["error"] or "The download didn't finish.")
-        return False
-    if row["warning"]:
-        ui.error(f"{display_name(model)} is here, but it can't be used. {row['warning']}")
-        ui.meta(f"delete it with: ollama rm {model}")
-        return False
-    ui.info(f"{display_name(model)} is ready.")
-    return True
-
-
-def offer_download(name: str, client: Any) -> bool:
-    """Ask whether to fetch *name*, and do. Answers whether it can be used now."""
-    answer = ui.input_prompt(f"Download {name} now?", "y/N").strip().casefold()
-    return answer in ("y", "yes") and download(name, client)
-
-
 # ------------------------------------------------------------------------ choosing ----
 
 
@@ -689,7 +547,11 @@ def choose(
             elif not missing and exc.outside:
                 ui.meta(exc.outside)
         # Asked for a download, a name is an answer. Asked for a model, it may be a slip.
-        if missing and (download if offers else offer_download)(missing, client):
+        if missing and (
+            terminal_models.engines(cfg).download(missing)
+            if offers
+            else terminal_models.offer_download(missing, cfg)
+        ):
             return resolve(missing, cfg, client=client)
 
 

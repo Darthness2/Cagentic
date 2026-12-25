@@ -10,7 +10,17 @@ from __future__ import annotations
 
 import pytest
 
-from cagentic import cli, config, local_models, magnitude, model_choice, ollama_support, ui
+from cagentic import (
+    cli,
+    config,
+    local_models,
+    magnitude,
+    model_choice,
+    model_hub,
+    ollama_support,
+    terminal_models,
+    ui,
+)
 from cagentic.agent import Agent
 from cagentic.ollama_client import OllamaClient, OllamaError
 
@@ -263,6 +273,123 @@ def test_a_first_start_with_several_models_suggests_the_best_one(ollama, answers
     asked = answers("")
     assert model_choice.prepare({}, ask=True) == ("qwen3:8b", True)
     assert asked == [("Number or name", "2")]
+
+
+# -- downloading -----------------------------------------------------------------------------
+
+
+class Registry:
+    """What the fake Ollama says while it downloads: `(bytes so far, bytes in all)`, or a failure
+    to raise. When it is through, the model is installed."""
+
+    def __init__(self, ollama: Ollama) -> None:
+        self.steps: list = [(1 * GB, 5 * GB), (5 * GB, 5 * GB)]
+        self._ollama = ollama
+
+    def pull_stream(self, name: str):
+        while self.steps:
+            step = self.steps.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            yield {
+                "status": "pulling",
+                "digest": "sha256:a",
+                "completed": step[0],
+                "total": step[1],
+            }
+        self._ollama.models.append(tag(name))
+        yield {"status": "success"}
+
+    def list_models_detailed(self) -> list[dict]:
+        return self._ollama.rows()
+
+
+@pytest.fixture()
+def registry(ollama, monkeypatch):
+    """The terminal's downloads, by the app's downloader, from a registry that a test fills."""
+    fake = Registry(ollama)
+    monkeypatch.setattr(
+        model_hub,
+        "ollama_downloads",
+        lambda _client, **_kw: model_hub.PullManager(lambda: fake, retry_delays=(0.05,)),
+    )
+    monkeypatch.setattr(terminal_models._Line, "EVERY", 0.001)
+    yield fake
+    terminal_models.close()
+
+
+def test_a_model_that_is_not_here_can_be_downloaded_from_the_chat(
+    chat, ollama, registry, answers
+) -> None:
+    """The yes to "Download qwen3:8b now?" ended the program: "unexpected TypeError:
+    PullManager.__init__() got an unexpected keyword argument 'prepare'". The terminal built a
+    downloader of its own, for one that has changed since."""
+    ollama.models = [tag("llama3.2:3b")]
+    asked = answers("y")
+    said, agent = chat("/model qwen3:8b", model="llama3.2:3b")
+    assert asked == [("Download qwen3:8b now?", "y/N")]
+    assert "qwen3:8b is ready" in said
+    assert agent.model == config.load()["model"] == "qwen3:8b"
+
+
+def test_ctrl_c_stops_a_download_and_says_what_is_left_of_it(
+    chat, ollama, registry, answers, monkeypatch
+) -> None:
+    ollama.models = [tag("llama3.2:3b")]
+    registry.steps = [(1 * GB, 5 * GB)] * 100_000
+    answers("y")
+
+    def interrupted(*_a) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(terminal_models._Line, "show", interrupted)
+    said, agent = chat("/model qwen3:8b", model="llama3.2:3b")
+    assert "Stopped downloading qwen3:8b." in said
+    assert agent.model == "llama3.2:3b"
+    assert terminal_models._engines is not None
+    assert not terminal_models._engines.pulls.active()
+
+
+def test_a_download_that_waits_says_what_for_and_goes_on(registry, capsys) -> None:
+    """The line itself has room for "waiting for the connection" and no more."""
+    offline = OllamaError("dial tcp: lookup registry.ollama.ai: no such host")
+    registry.steps = [(1 * GB, 5 * GB), offline, offline, offline, (5 * GB, 5 * GB)]
+    assert terminal_models.engines({}).download("qwen3:8b")
+    said = " ".join(capsys.readouterr().out.split())
+    assert said.count("What has arrived is kept, and the download goes on") == 1
+    assert said.endswith("qwen3:8b is ready.")
+
+
+@pytest.mark.parametrize(
+    ("row", "text"),
+    [
+        ({"status": "Starting download…"}, "Starting download"),
+        ({"rate": 38e6, "eta": 79}, "42% · 2.2 of 5.2 GB · 38 MB/s · about 1 min left"),
+        ({"rate": 38e6, "eta": 12}, "42% · 2.2 of 5.2 GB · 38 MB/s · less than a minute left"),
+        ({"rate": 1e6, "eta": 8000}, "42% · 2.2 of 5.2 GB · 1 MB/s · about 2 h 10 min left"),
+        ({}, "42% · 2.2 of 5.2 GB"),
+        ({"completed": 440e6}, "8% · 440 MB of 5.2 GB"),
+        ({"stalled": 4}, "42% · 2.2 of 5.2 GB · waiting for the connection"),
+        (
+            {"status": "No internet. Trying again in 5s…", "waiting": True, "rate": 38e6},
+            "42% · 2.2 of 5.2 GB · waiting for the connection",
+        ),
+        (
+            {"status": "No internet. Trying again…", "waiting": True, "total": 0},
+            "waiting for the connection",
+        ),
+        (
+            {"completed": 5.2e9, "status": "Downloaded. Checking the files…"},
+            "Downloaded. Checking the files",
+        ),
+    ],
+)
+def test_the_line_of_a_download(row: dict, text: str) -> None:
+    """It had neither the speed nor a word about a line that is gone."""
+    whole = {"status": "Downloading…", "completed": 2.2e9, "total": 5.2e9, "waiting": False}
+    assert (
+        terminal_models.progress({**whole, "rate": None, "eta": None, "stalled": 0, **row}) == text
+    )
 
 
 # -- models that can't chat --------------------------------------------------------------------

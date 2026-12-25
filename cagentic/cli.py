@@ -29,6 +29,7 @@ from . import (
     config,
     model_choice,
     sessions,
+    terminal_models,
     ui,
 )
 from . import diff as _diff
@@ -891,9 +892,8 @@ def repl(
         return None
 
     def _download_for(name: str, ollama: Any) -> model_choice.Model | None:
-        ollama = ollama or _build_client(cfg, "ollama")
         try:
-            if model_choice.offer_download(name, ollama):
+            if terminal_models.offer_download(name, cfg):
                 return model_choice.resolve(name, cfg, client=ollama)
         except model_choice.Unusable as exc:
             ui.warn(str(exc))
@@ -3022,6 +3022,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
             "models": None if args.dry_run else _free_used_models,
             "replies": getattr(gateway, "end_replies", None),
             "gateway": getattr(gateway, "stop", None),  # it ends our Magnitude, too
+            "downloads": terminal_models.close,
             "Magnitude": None if gateway else magnitude.engine.stop,
             "MCP servers": getattr(agent.state.mcp, "shutdown", None),
             "browser bridge": getattr(agent.state.browser, "stop", None),
@@ -3243,6 +3244,13 @@ def _run_terminal(options: RuntimeOptions) -> int:
     A chat used to open on any name at all, installed or not, and then every message failed. When
     nothing was running the program waited ten seconds, said "Is `ollama serve` running?" and quit.
     """
+    try:
+        return _choose_and_run(options)
+    finally:
+        terminal_models.close()
+
+
+def _choose_and_run(options: RuntimeOptions) -> int:
     if options.host:
         # Everything that talks to Ollama reads the variable before the settings, so on a computer
         # that has one, --host did nothing.
