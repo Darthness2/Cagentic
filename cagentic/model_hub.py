@@ -1270,6 +1270,7 @@ class PullManager:
     `check` says why a model can't run here ("" if it can), before gigabytes are spent on
     finding out; `start(anyway=True)` skips it.
     `track` returns the `pull_cleanup.Unfinished` that notes a download's files.
+    `on_ready` is told the name of a model that can be used now, just before its row says so.
     `ollama_downloads` puts all of these together for a real Ollama.
     """
 
@@ -1303,9 +1304,11 @@ class PullManager:
         split: Callable[[str, threading.Event], Any] | None = None,
         check: Callable[[str], str] | None = None,
         track: Callable[[str], Any] | None = None,
+        on_ready: Callable[[str], None] | None = None,
     ) -> None:
         self._client_factory = client_factory
         self._on_change = on_change
+        self._on_ready = on_ready
         self._ensure_ollama = ensure_ollama
         # After a download: can Ollama actually start it? (None = yes, else why not.) It is
         # given the cancel event, because loading a big model can take longer than anyone waits.
@@ -1632,6 +1635,11 @@ class PullManager:
                 warning = self._load_check(run.model, run.cancel) or ""
             except Exception:
                 _log.debug("load check after pull failed", exc_info=True)
+        if self._on_ready is not None and not warning and not run.cancel.is_set():
+            try:
+                self._on_ready(run.model)
+            except Exception:
+                _log.warning("%s is ready, but nobody could be told", run.model, exc_info=True)
         self._update(
             run,
             state="done",
@@ -1917,6 +1925,7 @@ def ollama_downloads(
     client: Callable[[], Any],
     *,
     on_change: Callable[[], None] | None = None,
+    on_ready: Callable[[str], None] | None = None,
     ensure_ollama: Callable[[], bool] | None = None,
     may_load: Callable[[Any, str], bool] | None = None,
 ) -> PullManager:
@@ -1954,6 +1963,7 @@ def ollama_downloads(
     return PullManager(
         client,
         on_change,
+        on_ready=on_ready,
         ensure_ollama=ensure_ollama,
         load_check=runs,
         check=lambda name: ollama_support.why_not(client(), architecture(name)),

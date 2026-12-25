@@ -673,6 +673,7 @@ class Gateway:
         self.pulls = model_hub.ollama_downloads(
             lambda: _build_client(self.config, "ollama"),
             on_change=self._refresh_model_list,
+            on_ready=self._choose_if_first,
             ensure_ollama=self._ensure_ollama_running,
             may_load=self._can_load_beside,
         )
@@ -684,7 +685,7 @@ class Gateway:
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
         self.big_pulls = local_models.Downloads(
-            on_change=self._refresh_model_list, fallback=self._pull_with_ollama
+            on_change=self._big_model_ready, fallback=self._pull_with_ollama
         )
         self.big_memory = local_models.Memory(make_room=lambda: self._make_room("magnitude"))
 
@@ -2371,6 +2372,26 @@ class Gateway:
                 return True
         return False
 
+    def _choose_if_first(self, model: str) -> None:
+        """A model has been downloaded and runs. With none chosen at all, it is what the app was
+        waiting for, unless it can't chat, or chats somewhere else than on this computer.
+
+        Chosen, not loaded: the download may have ended while the person was playing a game.
+        """
+        if self._model_spec:
+            return
+        key = model_hub.pull_key(model)
+        for m in _build_client(self.config, "ollama").list_models_detailed():
+            if model_hub.pull_key(m["name"]) == key and can_chat(m) and not m.get("remote_host"):
+                self.choose_first_model(m["name"])
+
+    def _big_model_ready(self) -> None:
+        """The same for Magnitude, which says that something was downloaded, but not what."""
+        self._refresh_model_list()
+        ready = [p for p in self.big_pulls.list() if p["state"] == "done" and not p["warning"]]
+        if ready and not self._model_spec:
+            self.choose_first_model(max(ready, key=lambda p: p["finished"])["model"])
+
     def _ollama_client(self) -> Any:
         """The chat's own client when it is on Ollama, so a load uses the exact options the next
         message will (a context length given on the command line isn't in the config)."""
@@ -2561,6 +2582,13 @@ class Gateway:
                 self._use_chosen_model()
         self.config["model"] = ""
         self._persist_command_config()
+
+    def choose_first_model(self, spec: str) -> bool:
+        """Choose *spec* if there is no model yet. Whoever asked for one meanwhile was first."""
+        with self._model_lock:
+            if self._model_spec or not spec:
+                return False
+            return not self.set_model(spec).get("error")
 
     def _model_for_chat(self, spec: str) -> str:
         """A saved chat's own model, or the selected one if its model has been deleted."""

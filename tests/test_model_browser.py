@@ -1870,6 +1870,73 @@ def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, ins
     assert "error" not in gateway.set_model("qwen3:8b")
 
 
+@pytest.fixture
+def pulls(gateway, installed, monkeypatch):
+    """The gateway's own downloads, from an Ollama that installs whatever it is asked for."""
+    from cagentic import ollama_support
+
+    def pull(_self, model):
+        yield {"status": "pulling manifest"}
+        pulls.gate.wait(5)
+        installed.names.append(model)
+        yield {"status": "success"}
+
+    monkeypatch.setattr(OllamaClient, "pull_stream", pull)
+    monkeypatch.setattr(OllamaClient, "models_folder", lambda _self: None)
+    monkeypatch.setattr(OllamaClient, "architecture", lambda _self, _model: "")
+    monkeypatch.setattr(OllamaClient, "version", lambda _self: (0, 40, 25))
+    monkeypatch.setattr(OllamaClient, "load_check", lambda _self, _model, _cancel=None: pulls.why)
+    monkeypatch.setattr(ollama_support, "why_not", lambda *_a: "")
+    monkeypatch.setattr(model_hub, "architecture", lambda _model: "")
+    monkeypatch.setattr(model_hub, "split_files", lambda _model: None)
+    monkeypatch.setattr(pull_repair, "plan", lambda _model: None)
+    installed.names.clear()
+    gateway._select_no_model()
+    pulls = SimpleNamespace(gate=threading.Event(), why=None, seen=[])
+    real = gateway.pulls._update
+
+    def update(run, **changes):
+        real(run, **changes)
+        if changes.get("state") == "done":
+            pulls.seen.append(gateway._model_spec)
+
+    monkeypatch.setattr(gateway.pulls, "_update", update)
+    return pulls
+
+
+def test_the_first_model_is_chosen_when_its_download_is_ready(gateway, pulls):
+    # The home screen offers a first model, and nobody should have to choose it a second time.
+    gateway.start_pull("phi4:14b", "Phi 4")
+    pulls.gate.set()
+    _until(lambda: gateway.list_pulls()[0]["state"] == "done")
+    assert pulls.seen == ["phi4:14b"]  # by the time the page asks what is chosen, it is
+    assert gateway._model_spec == gateway.config["model"] == gateway.agent.model == "phi4:14b"
+    # The second one is only ready.
+    gateway.start_pull("qwen3:8b")
+    _until(lambda: [r["state"] for r in gateway.list_pulls()] == ["done", "done"])
+    assert gateway._model_spec == "phi4:14b"
+
+
+def test_a_choice_made_during_the_first_download_stands(gateway, pulls, installed):
+    gateway.start_pull("phi4:14b")
+    installed.names.append("qwen3:8b")
+    gateway.set_model("qwen3:8b")
+    pulls.gate.set()
+    _until(lambda: gateway.list_pulls()[0]["state"] == "done")
+    assert gateway._model_spec == "qwen3:8b"
+
+
+@pytest.mark.parametrize("name", ["nomic-embed-text:latest", "glm-5:cloud", "hf.co/a/b:Q4"])
+def test_what_cannot_chat_here_is_never_chosen_by_itself(gateway, pulls, name):
+    # An embedding model, one that would send the first message to a company, and one that
+    # Ollama turns out not to run.
+    pulls.why = "Ollama can't run this model yet." if name.startswith("hf.co/") else None
+    gateway.start_pull(name)
+    pulls.gate.set()
+    _until(lambda: gateway.list_pulls()[0]["state"] == "done")
+    assert gateway._model_spec == gateway.config["model"] == ""
+
+
 def test_a_chat_whose_model_was_deleted_opens_with_the_selected_one(gateway, installed):
     from cagentic import sessions
 
