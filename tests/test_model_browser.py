@@ -1150,6 +1150,9 @@ def test_the_last_byte_is_a_hundred_percent_and_what_follows_has_a_name():
         "Downloaded. Making sure it runs…",
     }
     assert {(r["completed"], r["total"], r["stalled"]) for r in after} == {(100, 100, 0)}
+    # It is installed before it is tried out, so nobody has to wait for that to choose it.
+    assert [r["usable"] for r in after] == ["runs" in r["status"] for r in after]
+    assert manager.list()[0]["usable"]
 
 
 def test_a_stream_that_ends_without_success_is_not_called_ready():
@@ -1260,7 +1263,7 @@ def test_cancel_during_the_check_skips_the_check_because_the_model_is_there():
     assert refreshed.is_set()  # installed is installed: the model list doesn't wait for the check
     assert manager.cancel("phi4")
     entry = manager.list()[0]
-    assert (entry["state"], entry["status"]) == ("done", "Ready to use")
+    assert (entry["state"], entry["status"], entry["usable"]) == ("done", "Ready to use", True)
     assert stopped.wait(5)  # and Ollama doesn't go on loading it for nobody
     assert manager.list()[0]["warning"] == ""
 

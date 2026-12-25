@@ -1488,6 +1488,9 @@ class PullManager:
         """
         entry, run = self._pulls[key], self._runs[key]
         row: dict[str, Any] = {**entry, "rate": None, "eta": None, "stalled": 0, "waiting": False}
+        # Installed, so it can be chosen, also while it is still being tried out.
+        ready = entry["state"] == "done" or entry["state"] == "running" and run.installed
+        row["usable"] = ready and not entry["warning"]
         if entry["state"] != "running" or run.at == BUSY:
             return row
         figures = run.meter.figures(row["completed"], row["total"] if run.whole else 0)
