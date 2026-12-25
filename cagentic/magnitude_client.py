@@ -173,10 +173,9 @@ class MagnitudeClient(OpenAIClient):
         for tc in raw:
             fn = tc.get("function") or {}
             args = fn.get("arguments") or "{}"
-            try:
+            # What can't be read stays as it came: the engine answers such a call without running it.
+            with contextlib.suppress(json.JSONDecodeError):
                 args = json.loads(args) if isinstance(args, str) else args
-            except json.JSONDecodeError:
-                args = {}
             calls.append(
                 {
                     "id": tc.get("id") or _make_call_id(),

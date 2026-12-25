@@ -47,7 +47,7 @@ from .services.transcript import record as record_transcript
 from .state import AppState
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import label_pair
-from .tools import ToolContext, all_tool_schemas, dispatch
+from .tools import TOOL_ALIASES, ToolContext, _all_tools, all_tool_schemas, dispatch
 
 _log = logging.getLogger(__name__)
 
@@ -253,7 +253,56 @@ def _strip_fakes(text: str) -> tuple[bool, str]:
     return had, out
 
 
+class _Unreadable(dict):
+    """The arguments of a call that didn't come as an object: it is answered, never run."""
+
+
+def _call_arguments(raw: Any) -> dict:
+    """What a model sent as a tool's arguments, as the object every tool takes.
+
+    Nothing at all ("" or null) is how some models call a tool that needs none. Anything else
+    that isn't an object used to go on as it was: a list of paths ended the turn, was saved
+    with the chat, and then neither that chat nor the app would open again.
+    """
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            return _Unreadable()
+    if raw is None or raw == []:
+        return {}
+    return raw if isinstance(raw, dict) else _Unreadable()
+
+
+def _tidy_calls(message: dict) -> dict:
+    """The message with every tool call in the one shape the rest of the program reads."""
+    calls = []
+    for call in message.get("tool_calls") or []:
+        call = call if isinstance(call, dict) else {}
+        function = call.get("function")
+        function = function if isinstance(function, dict) else {}
+        # Some builds of gpt-oss leave their template's marker on the name:
+        # "read_file<|channel|>commentary".
+        name = str(function.get("name") or "").split("<|")[0].strip()
+        arguments = _call_arguments(function.get("arguments"))
+        calls.append({**call, "function": {**function, "name": name, "arguments": arguments}})
+    return {**message, "tool_calls": calls} if calls else message
+
+
+def _cannot_run(name: str, args: dict) -> str:
+    """Why this call can't be run whatever the permissions say, or ""."""
+    if name not in (known := _all_tools()) and TOOL_ALIASES.get(name.lower()) not in known:
+        # Said as what it is. It used to come back as "permission denied", which reads as if
+        # the person had refused a tool that doesn't exist.
+        return dispatch(name, {}, None)  # type: ignore[arg-type]
+    if isinstance(args, _Unreadable):
+        return "ERROR: the arguments have to be one JSON object. Nothing was run; call it again."
+    return ""
+
+
 def _summarize_args(name: str, args: dict) -> str:
+    if not isinstance(args, dict):
+        return ""  # a chat saved before arguments were checked
     if name in ("read_file", "write_file", "edit_file"):
         return str(args.get("path", ""))
     if name == "list_dir":
@@ -963,6 +1012,28 @@ class StreamingToolExecutor:
             task_id=tid,
         )
 
+        def failed(err: str) -> Message:
+            return Message(
+                "tool_result",
+                {
+                    "id": tid,
+                    "name": name,
+                    "label": _labels[0],
+                    "label_plural": _labels[1],
+                    "result": err,
+                    "ok": False,
+                    "first_line": err.splitlines()[0],
+                    "role": role,
+                },
+                task_id=tid,
+            )
+
+        # Before the hook and the approval prompt: nobody should be asked about a call that
+        # can't run whatever the answer is.
+        if problem := _cannot_run(name, args):
+            yield failed(problem)
+            return
+
         cfg = getattr(self.engine, "config", None)
         payload = {
             "event": "PreToolUse",
@@ -975,22 +1046,8 @@ class StreamingToolExecutor:
             # Checked before can_use_tool on purpose: a hook that blocks a
             # command should not first make the user answer an approval prompt
             # for something that was never going to run.
-            err = f"ERROR: blocked by hook ({note})"
             yield Message("tool_denied", {"id": tid, "name": name, "reason": note}, task_id=tid)
-            yield Message(
-                "tool_result",
-                {
-                    "id": tid,
-                    "name": name,
-                    "label": _labels[0],
-                    "label_plural": _labels[1],
-                    "result": err,
-                    "ok": False,
-                    "first_line": err,
-                    "role": role,
-                },
-                task_id=tid,
-            )
+            yield failed(f"ERROR: blocked by hook ({note})")
             return
 
         allowed, reason = can_use_tool(
@@ -1001,22 +1058,8 @@ class StreamingToolExecutor:
             messages=getattr(self.engine, "messages", None),
         )
         if not allowed:
-            err = f"ERROR: permission denied ({reason})"
             yield Message("tool_denied", {"id": tid, "name": name, "reason": reason}, task_id=tid)
-            yield Message(
-                "tool_result",
-                {
-                    "id": tid,
-                    "name": name,
-                    "label": _labels[0],
-                    "label_plural": _labels[1],
-                    "result": err,
-                    "ok": False,
-                    "first_line": err,
-                    "role": role,
-                },
-                task_id=tid,
-            )
+            yield failed(f"ERROR: permission denied ({reason})")
             return
 
         ctx = ToolContext(
@@ -1378,7 +1421,7 @@ class QueryEngine:
         ):
             messages = [{"role": "system", "content": self._system_content()}] + list(messages)
         self.maybe_learn(ending=True)
-        self.messages = [_separate_reasoning(m) for m in messages]
+        self.messages = [_tidy_calls(_separate_reasoning(m)) for m in messages]
         # What was already said in a loaded chat was learned from (or not) when
         # it happened; only what comes next is new.
         self.learner.restart(self.messages)
@@ -1780,6 +1823,7 @@ class QueryEngine:
                 msg["thinking"] = thinking
                 if thought_ms:
                     msg["thinking_ms"] = thought_ms
+            msg = _tidy_calls(msg)
             self.messages.append(msg)
 
             self._record_transcript(
@@ -1947,22 +1991,9 @@ class QueryEngine:
             return None
 
     def _extract_calls(self, msg: dict, content: str):
-        native = msg.get("tool_calls") or []
+        native = [call["function"] for call in msg.get("tool_calls") or []]
         if native:
-            calls: list[tuple[str, dict, str]] = []
-            for c in native:
-                fn = c.get("function", {}) or {}
-                name = fn.get("name", "")
-                raw = fn.get("arguments", {})
-                if isinstance(raw, str):
-                    try:
-                        args = json.loads(raw) if raw else {}
-                    except json.JSONDecodeError:
-                        args = {}
-                else:
-                    args = raw or {}
-                calls.append((name, args, "tool"))
-            return calls, content
+            return [(fn["name"], fn["arguments"], "tool") for fn in native], content
         if not content:
             return [], content
         ext = _extract_tool_call(content)

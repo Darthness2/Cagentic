@@ -221,7 +221,7 @@ class OpenAIClient:
             try:
                 args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
             except json.JSONDecodeError:
-                args = {}
+                args = args_raw  # not {}: the engine answers a call it can't read, unrun
             tcs.append(
                 {
                     "id": tc.get("id"),
@@ -325,7 +325,7 @@ class OpenAIClient:
             try:
                 args = json.loads(args_str) if args_str else {}
             except json.JSONDecodeError:
-                args = {}
+                args = args_str  # not {}: the engine answers a call it can't read, unrun
             tcs.append(
                 {
                     "id": tc.get("id") or _make_call_id(),

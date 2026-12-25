@@ -507,7 +507,7 @@ class AnthropicClient:
             try:
                 args = json.loads(tb["input_str"]) if tb["input_str"] else {}
             except json.JSONDecodeError:
-                args = {}
+                args = tb["input_str"]  # not {}: the engine answers a call it can't read, unrun
             tcs.append(
                 {
                     "id": cid,
