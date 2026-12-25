@@ -1651,16 +1651,22 @@ class Gateway:
                 return {"error": "chat is busy in another request"}
         data = sessions.load(chat_id)
         if not data:
-            return {"error": f"chat {chat_id} not found"}
+            return {"error": "It has been deleted."}
         if data.get("project") is not None:
             try:
                 data["project"] = self.validate_project(data["project"])
             except WorkspaceError as exc:
-                return {"error": f"cannot load chat project: {exc}"}
+                folder = (data["project"] or {}).get("value")
+                return {
+                    "error": f"Its folder can't be used: {folder} ({exc}). Put the folder back, "
+                    "then open the chat again."
+                }
         chat_model = self._model_for_chat(data.get("model") or "")
         model_error = self._activate_model(chat_model) if chat_model else None
         if model_error:
-            return {"error": f"cannot load chat model: {model_error}"}
+            # Its provider has no key any more. The selected model stays, as for a chat whose model
+            # was deleted: refusing here locked every chat ever made with that provider.
+            _log.warning("chat %s opens with the selected model: %s", chat_id, model_error)
         with self._chat_lock:
             self.session = data
             self.engine.load_messages(data.get("messages", []))

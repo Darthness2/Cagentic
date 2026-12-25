@@ -590,6 +590,31 @@ def test_the_first_words_make_a_readable_name(message, title):
     assert sessions.derive_title([{"role": "user", "content": message}]) == title
 
 
+# -- when something a chat used is gone ----------------------------------------------
+
+
+def test_a_chat_made_with_a_provider_that_has_no_key_any_more_still_opens(home, monkeypatch):
+    """Removing the key locked every chat ever made with it."""
+
+    def build(_cfg, provider):
+        if provider == "openai":
+            raise RuntimeError("OPENAI_API_KEY not set")
+        return ScriptedClient()
+
+    monkeypatch.setattr(gateway_module, "_build_client", build)
+    session = sessions.make("openai:gpt-9", title="Cloud")
+    session["messages"] = [user("hi"), {"role": "assistant", "content": "hello"}]
+    sessions.save(session)
+    gw = make_gateway(home)
+    gw._model_for_chat = lambda spec: spec  # type: ignore[method-assign]
+
+    shown = gw.load_chat(session["id"])
+    assert [m["content"] for m in shown["messages"]] == ["hi", "hello"]
+    assert shown["model"] == "test-model"
+    say(gw, "still there?")
+    assert said(session["id"])[-1] == "re: still there?"
+
+
 # -- damaged and foreign records -----------------------------------------------------
 
 

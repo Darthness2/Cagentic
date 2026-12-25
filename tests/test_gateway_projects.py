@@ -259,7 +259,7 @@ def test_missing_folder_project_load_does_not_switch_session(tmp_path, monkeypat
     current_id = gw.new_chat()["id"]
     folder.rmdir()
     result = gw.load_chat(folder_id)
-    assert "cannot load chat project" in result["error"]
+    assert "folder" in result["error"] and str(folder) in result["error"]
     assert gw.session["id"] == current_id
 
 

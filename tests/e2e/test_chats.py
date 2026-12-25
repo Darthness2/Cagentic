@@ -158,3 +158,18 @@ def test_a_question_typed_while_the_new_chat_opens_goes_into_it(app, window):
     page.click(".ci-title:has-text('About one')")
     until(lambda: page.locator(".user-message-text").all_inner_texts(), ["one"])
     assert page.input_value("#input") == ""
+
+
+def test_a_chat_that_cannot_be_opened_says_why(app, window):
+    page = window()
+    say(page, "one")
+    page.click("#sidebarNewChatBtn")
+    say(page, "two")
+    gone = next(c["id"] for c in sessions.list_all() if c["title"] == "About one")
+    sessions.delete(gone)  # in the terminal
+
+    page.click(".ci-title:has-text('About one')")
+    note = page.wait_for_selector(".note-row.err")
+    assert note.inner_text() == "That chat could not be opened. It has been deleted."
+    assert listed(page) == ["About two"]
+    assert page.inner_text("#gatewayStatusText") == ""

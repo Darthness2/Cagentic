@@ -3243,7 +3243,11 @@ async function api(path,body){
 }
 function requireCurrent(result){
   const current=result&&result.current;
-  if(!current||current.error) throw new Error((current&&current.error)||'The gateway returned an incomplete chat.');
+  if(!current||current.error){
+    const error=new Error((current&&current.error)||'The gateway returned an incomplete chat.');
+    if(current) error.status=409;   // it answered, and said why not
+    throw error;
+  }
   return current;
 }
 function setBootReady(ready){
@@ -3406,14 +3410,20 @@ async function loadChat(id){
   try{
     const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); if(current.model){state.settings.model=current.model;setModelBadge(current.model);renderModelMenu();} closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
-  }catch(e){ setConnectionState('offline'); addNote('That chat could not be opened. Try again.',true); }
+  }catch(e){ await switchFailed('That chat could not be opened.',e); }
 }
 async function deleteChat(id){
   if(!state.bootReady) return;
   try{
     const r=await api('/api/chats/delete',{id}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects; setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
-  }catch(e){ setConnectionState('offline'); addNote('The chat could not be deleted. Try again.',true); }
+  }catch(e){ await switchFailed('The chat could not be deleted.',e); }
+}
+// The gateway's own reason, when it gave one. A missing folder or a chat deleted in the terminal
+// used to read "Try again", with "Cagentic isn't responding" in the corner.
+async function switchFailed(what,e){
+  if(!e||!e.status){ setConnectionState('offline'); addNote(what+' Try again.',true); return; }
+  await refreshChats(); addNote(what+' '+e.message,true);
 }
 async function refreshChats(){
   try{
