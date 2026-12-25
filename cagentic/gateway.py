@@ -124,6 +124,8 @@ LAN_PAUSED = (
 
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
+# How many seconds a new chat's first reply waits for the chat's name.
+TITLE_PATIENCE = 5.0
 CANNOT_SEE = (
     "{name} can't see pictures, so it only knows that you attached one. "
     "Choose a model that can to ask about it."
@@ -695,6 +697,7 @@ class Gateway:
         # The call each turn is on, so that Stop can hang up on it: by the id of its engine, and
         # of the `emit` it talks to the page through.
         self._calls: dict[int, hang_up.Call] = {}
+        self._slow_to_name: set[str] = set()  # models that aren't asked for a chat's name
         # The open chat's turn is waiting for its model to be loaded, so nothing is asked yet.
         self._waiting = False
         # Held while a scheduled routine runs; separate from the turn lock so a
@@ -1853,24 +1856,33 @@ class Gateway:
         Mete's call (Dec 21): the title used to be written after the reply, and
         before the stream ended, so on a large local model a finished reply kept
         Stop up for minutes. Now it comes first, from the user's message alone.
+        It is no reason to wait long for an answer, though: a model that needs more than
+        TITLE_PATIENCE is hung up on, and its chats are named by their first words from then on.
         Not every client's request can be hung up on, so it runs on its own thread while
         this waits for Stop: New chat still answers at once.
         Returns False when the turn was stopped while waiting.
         """
         result: dict[str, str] = {}
-        client, model = engine.client, engine.model
+        client, model, spec = engine.client, engine.model, self._spec_of(engine)
+        # An attachment by its name. Its whole path ended up in the sidebar.
+        message = re.sub(rf'@"?{re.escape(UPLOAD_DIR)}/[^/\s]+/([^\s"]+)"?', r"\1", message)
         first = [{"role": "user", "content": message}]
+        asking = hang_up.Call()
 
         def work() -> None:
-            with hang_up.on(call):
+            with hang_up.on(asking):
                 result["title"] = self._ask_title(client, model, first)
 
         worker = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
-        worker.start()
-        while worker.is_alive():
-            if call.ended:
-                return False
+        if spec not in self._slow_to_name:
+            worker.start()
+        patience = time.monotonic() + TITLE_PATIENCE
+        while worker.is_alive() and not call.ended:
+            if time.monotonic() > patience:
+                self._slow_to_name.add(spec)
+                break
             worker.join(0.1)
+        asking.hang_up()
         if call.ended:
             return False
         title = result.get("title") or sessions.derive_title(first)

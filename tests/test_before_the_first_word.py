@@ -473,6 +473,40 @@ def test_a_server_that_does_not_say_what_is_loaded_is_simply_asked(gw, ollama, m
     assert turn.text("delta") == "Hello there."
 
 
+# -- the name of a new chat ------------------------------------------------------------------
+
+
+def _named(ollama) -> int:
+    return sum("short title" in str(b.get("messages")) for _, b in ollama.asked)
+
+
+def test_a_slow_model_does_not_hold_the_reply_up_with_a_name(gw, ollama, monkeypatch) -> None:
+    # The name comes before the reply and took as long as it took: a whole request of waiting
+    # more, for a line in the sidebar.
+    monkeypatch.setattr(gateway_module, "TITLE_PATIENCE", 0.2)
+    ollama.can_answer.clear()
+    turn = Turn(gw, "What is a comet?")
+    _until(lambda: ollama.hung_up == ["/api/chat"])
+    ollama.can_answer.set()
+    assert turn.ends_within(5)
+    assert turn.text("delta") == "Hello there."
+    assert dict(turn.events)["chat_titled"]["title"] == "What is a comet?"
+
+    # It would only be the same again: the next chat doesn't wait for one at all.
+    gw.new_chat()
+    assert Turn(gw, "And a star?").ends_within(5)
+    assert gw.session["title"] == "And a star?"
+    assert _named(ollama) == 1
+
+
+def test_an_attachment_is_in_the_name_without_its_path(gw, ollama) -> None:
+    gw.session["id"] = "abc"
+    asked = 'What is @.cagentic/uploads/abc/cat.png and @".cagentic/uploads/abc/dog.png"?'
+    assert Turn(gw, asked).ends_within(5)
+    [ask] = [b for _, b in ollama.asked if "short title" in str(b.get("messages"))]
+    assert "What is cat.png and dog.png?" in ask["messages"][-1]["content"]
+
+
 # -- a model that can't do everything ---------------------------------------------------------
 
 
