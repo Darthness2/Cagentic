@@ -142,6 +142,23 @@ class TestRevertEdits(unittest.TestCase):
         self.assertIn("changed after Cagentic's edit", problems[0])
         self.assertEqual(_read_text_robust(self.root / "a.py"), "hand-edited by me\n")
 
+    def test_one_conflict_leaves_every_file_alone(self) -> None:
+        """/rewind says "no files were reverted". It had put back the ones before the conflict,
+        and those then counted as changed by the user on every later try."""
+        one, two = self.root / "one.py", self.root / "two.py"
+        one.write_bytes(b"theirs\n")
+        two.write_bytes(b"b\n")
+        entries = [
+            {"path": str(two), "before": "a\n", "after": "b\n", "op": "edit"},
+            {"path": str(one), "before": "a\n", "after": "b\n", "op": "edit"},
+        ]
+        reverted, problems = _revert_edits(entries)
+        self.assertEqual((reverted, len(problems)), (0, 1))
+        self.assertEqual(two.read_bytes(), b"b\n")
+        one.write_bytes(b"b\n")
+        self.assertEqual(_revert_edits(entries), (2, []))
+        self.assertEqual((one.read_bytes(), two.read_bytes()), (b"a\n", b"a\n"))
+
     def test_reports_a_vanished_file_instead_of_recreating_it(self) -> None:
         (self.root / "a.py").write_bytes("one\n".encode())
         mark_file_seen(self.ctx, self.root / "a.py")
