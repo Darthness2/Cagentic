@@ -36,7 +36,9 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import hardware, magnitude, model_hub
-from .magnitude_client import PREFIX
+from .magnitude_client import PREFIX, MagnitudeClient
+from .model_memory import seconds_left
+from .ollama_client import OllamaClient, model_key
 
 _log = logging.getLogger(__name__)
 
@@ -537,6 +539,24 @@ class Memory:
                     state = "error" if op["state"] == "error" else "loading"
                     rows[model] = _row(model, state, op["error"])
         return list(rows.values())
+
+
+def in_memory(client: Any, model: str) -> bool:
+    """Can *model* answer now, without being loaded first? A cloud model always can."""
+    if isinstance(client, MagnitudeClient):
+        try:
+            rows = magnitude.engine.rows()
+        except magnitude.MagnitudeError:
+            return False
+        return any(m["id"] == model and m["state"] == "loaded" for m in rows)
+    if not isinstance(client, OllamaClient) or re.search(r"[:-]cloud$", model):
+        return True
+    for m in client.loaded_models():
+        if model_key(str(m.get("name") or "")) == model_key(model):
+            # One that is overdue is being freed; one with other options would load again.
+            staying = (seconds_left(m.get("expires_at")) or 0) > 1
+            return staying and not client.loads_again(m)
+    return False
 
 
 def _row(model: str, state: str, error: str) -> dict:

@@ -15,8 +15,22 @@ import requests
 
 from . import hang_up
 from .hang_up import Call
+from .tuning import MEMORY_OPTIONS
 
 _log = logging.getLogger(__name__)
+
+# The memory options each model was last asked for with, by server and name. /api/ps tells only
+# the context length, and any of them being different makes Ollama load the model again.
+_LAST_ASKED: dict[tuple[str, str], dict[str, Any]] = {}
+# The longest context a model file allows, by digest: too much to ask at every look.
+_LONGEST: dict[str, int] = {}
+
+
+def model_key(name: str) -> str:
+    """One key per model: `/api/ps` says `qwen3:latest` where a person says `qwen3`."""
+    name = (name or "").strip().lower().removeprefix("https://")
+    name = name.removeprefix("registry.ollama.ai/").removeprefix("library/")
+    return name.removesuffix(":latest")
 
 
 def _is_apple_silicon() -> bool:
@@ -472,6 +486,29 @@ class OllamaClient:
         # reasonable cap on cloud providers.
         if isinstance(self.num_predict, int) and self.num_predict > 0 and opts is not None:
             opts.setdefault("num_predict", self.num_predict)
+        asked = payload.get("options") or {}
+        _LAST_ASKED[self.host, model_key(str(payload.get("model")))] = {
+            name: asked[name] for name in MEMORY_OPTIONS if name in asked
+        }
+
+    def loads_again(self, m: dict) -> bool:
+        """Whether our next message makes Ollama load a model again that is in memory (*m*, from
+        `loaded_models`), because it has other memory options. False when that can't be told."""
+        name = str(m.get("name") or "")
+        wanted: dict[str, Any] = {"num_ctx": self.num_ctx} if self.num_ctx else {}
+        wanted.update(self.load_options)
+        if _LAST_ASKED.get((self.host, model_key(name)), wanted) != wanted:
+            return True
+        loaded = int(m.get("context_length") or 0)
+        if not loaded or not self.num_ctx or loaded == self.num_ctx:
+            return False
+        if loaded > self.num_ctx:
+            return True
+        # Ollama doesn't go beyond what the model was made for, so a shorter one can be right.
+        digest = str(m.get("digest") or name)
+        longest = _LONGEST.get(digest) or self.model_limits(name)["context"]
+        _LONGEST[digest] = longest
+        return bool(longest) and loaded != min(self.num_ctx, longest)
 
     def list_models(self) -> list[str]:
         """The names of the models that can chat, as the other clients list theirs."""

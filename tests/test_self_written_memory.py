@@ -416,6 +416,47 @@ def test_learning_does_not_overwrite_a_skill_the_user_wrote(tmp_path) -> None:
     assert mine.read_text(encoding="utf-8") == "my review"
 
 
+def test_learning_never_loads_a_model(monkeypatch) -> None:
+    # New chat, or opening another one, is when the pass runs. A model that had left memory came
+    # back for it, seconds after Unload was pressed: minutes of disk and 36 GB for nothing asked.
+    from cagentic import magnitude, ollama_client
+    from cagentic.magnitude_client import MagnitudeClient
+    from cagentic.ollama_client import OllamaClient
+
+    asked: list[str] = []
+    monkeypatch.setattr(ollama_client, "_LAST_ASKED", {})
+    monkeypatch.setattr(OllamaClient, "chat", lambda self, model, **kw: asked.append(model) or {})
+    monkeypatch.setattr(MagnitudeClient, "chat", OllamaClient.chat)
+    chat = [{"role": "user", "content": "I have a dog called Rex"}]
+
+    def learned_with(client, model: str) -> bool:
+        asked.clear()
+        learn.learn(client, model, chat, user_name="Mete", workspace=None)
+        return asked == [model]
+
+    inside: list[dict] = []
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda self, **kw: inside)
+    ollama = OllamaClient(num_ctx=4096)
+    later, past = "2100-01-01T00:00:00Z", "2020-01-01T00:00:00Z"
+    entry = {"name": "Qwen3:latest", "context_length": 4096, "expires_at": later}
+    assert not learned_with(ollama, "qwen3")
+    inside[:] = [entry]
+    assert learned_with(ollama, "qwen3")
+    assert not learned_with(ollama, "llama3")
+    inside[:] = [{**entry, "expires_at": past}]  # Unload was pressed: it is on its way out
+    assert not learned_with(ollama, "qwen3")
+    inside[:] = [{**entry, "context_length": 8192}]  # a dial was moved: it would load again
+    assert not learned_with(ollama, "qwen3")
+    assert learned_with(ollama, "gpt-oss:120b-cloud")  # never in this computer's memory
+
+    rows = [{"id": "big", "state": "installed"}]
+    monkeypatch.setattr(magnitude.engine, "rows", lambda: rows)
+    big = MagnitudeClient("http://127.0.0.1:1")
+    assert not learned_with(big, "big")
+    rows[0]["state"] = "loaded"
+    assert learned_with(big, "big")
+
+
 def test_prose_instead_of_json_learns_nothing_and_does_not_raise() -> None:
     assert (
         learn.learn(
