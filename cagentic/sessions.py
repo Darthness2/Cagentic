@@ -338,6 +338,7 @@ def list_all() -> list[dict]:
                 "model": data.get("model", "?"),
                 "project_id": data.get("project_id", ""),
                 "project": data.get("project"),
+                "workspace": str(data.get("workspace") or ""),
                 "updated_at": data["updated_at"],
                 "turns": sum(1 for m in data["messages"] if m.get("role") == "user"),
             }

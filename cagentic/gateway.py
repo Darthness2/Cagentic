@@ -797,6 +797,8 @@ class Gateway:
         # Holds a chosen model together with its client, and with the start and end of a reply.
         self._model_lock = threading.RLock()
         self._default_workspace = agent.state.workspace.resolve()
+        # Where the open chat began, to see that it was moved, and the folder it should have.
+        self._opened_in, self._missing_folder = self._default_workspace, ""
         self.workspace_policy = WorkspacePolicy.from_config(config, self._default_workspace)
         self.proactive_monitor = proactive.ProactiveMonitor(
             config,
@@ -1513,10 +1515,21 @@ class Gateway:
                 return
             self.session["model"] = self._model_spec
             self.session["messages"] = messages
+            self._note_folder()
             sessions.save(self.session, touch=mark[0] != self._saved_mark[0])
             if self.session["messages"] is not messages:
                 _load(self.engine, self.session["messages"])  # somebody else added to it
             self._saved_mark = self._chat_mark()
+
+    def _note_folder(self) -> None:
+        """Keep where the open chat was moved to ("use my site folder"), for when it is opened again.
+
+        It was forgotten as soon as another chat was opened: the next "make the header blue" was
+        done in the usual folder, where the file isn't."""
+        at = self.agent.state.workspace
+        if at != self._opened_in:
+            self._opened_in, self._missing_folder = at, ""
+            self.session["workspace"] = "" if at == self._default_workspace else str(at)
 
     def _save_actor(self, actor: dict, *, mid_turn: bool = False) -> None:
         """_save_current for a chat that is answered without being the open one."""
@@ -1568,10 +1581,7 @@ class Gateway:
                 return
             self.session = newer
             _load(self.engine, newer["messages"])
-            try:
-                self._activate_session_project()
-            except WorkspaceError:
-                _log.warning("the open chat's folder is gone", exc_info=True)
+            self._activate_session_project(needed=False)
             self._saved_mark = self._chat_mark()
 
     def _flush(self) -> None:
@@ -1925,15 +1935,14 @@ class Gateway:
         wrote, and only pictures: this is not a way to read the workspace."""
         from .tools import PathEscapeError, _resolve_contained
 
-        workspace = self.agent.state.workspace
         kind = _PICTURE_TYPES.get(Path(path).suffix.lower())
-        try:
-            target = _resolve_contained(path, workspace)
-            uploads = _resolve_contained(UPLOAD_DIR, workspace)
-            if kind and target.is_relative_to(uploads):
-                return target.read_bytes(), kind
-        except (PathEscapeError, OSError, ValueError):
-            pass
+        # The usual folder too: it was sent before the chat was moved to another one.
+        for workspace in (self.agent.state.workspace, self._default_workspace):
+            with contextlib.suppress(PathEscapeError, OSError, ValueError):
+                target = _resolve_contained(path, workspace)
+                uploads = _resolve_contained(UPLOAD_DIR, workspace)
+                if kind and target.is_relative_to(uploads):
+                    return target.read_bytes(), kind
         return None
 
     def context_status(self) -> dict:
@@ -1948,6 +1957,15 @@ class Gateway:
             "model": self._model_spec,
             "messages": self.render_messages(self.engine.messages),
         }
+        if self._missing_folder and current["messages"]:
+            current["messages"][-1].setdefault("notes", []).append(
+                {
+                    "kind": "warn",
+                    "text": f"This chat belongs to the folder {self._missing_folder}, which can't "
+                    f"be opened. Cagentic works in {self.agent.state.workspace} instead. To use "
+                    "another folder, ask for it here.",
+                }
+            )
         if self.session.get("project") is not None:
             current["project"] = self.session["project"]
         # So a client can show which profile and approval mode this chat is on without
@@ -2011,16 +2029,34 @@ class Gateway:
             self._activate_session_project()
         return requested
 
-    def _activate_session_project(self) -> None:
-        project = self.session.get("project")
-        workspace = self._default_workspace
-        repository = None
-        boundary = None
-        if project and project.get("kind") == "gatewayFolder":
-            workspace = self.workspace_policy.validate(project.get("value"))
-            boundary = workspace
-        elif project and project.get("kind") == "repository":
+    def _activate_session_project(self, needed: bool = True) -> None:
+        """Work where the open chat works: in its project's folder, in the one it was moved to, or
+        in the usual one.
+
+        `needed` is for a client that names the folder: it must not get another one. The page opens
+        the chat all the same and says which folder is missing. It refused to, and nothing in that
+        chat could be read any more.
+        """
+        pinned = self.session.get("project")
+        project = pinned if isinstance(pinned, dict) else {}
+        workspace, repository = self._default_workspace, None
+        boundary, missing = None, ""
+        if project.get("kind") == "gatewayFolder":
+            try:
+                workspace = boundary = self.workspace_policy.validate(project.get("value"))
+            except WorkspaceError:
+                if needed:
+                    raise
+                missing = str(project.get("value") or "")
+        elif project.get("kind") == "repository":
             repository = project.get("value")
+        moved = str(self.session.get("workspace") or "")
+        if moved and boundary is None:
+            if os.path.isdir(moved):
+                workspace, missing = Path(moved), ""
+            else:
+                missing = missing or moved
+        self._opened_in, self._missing_folder = workspace, missing
         self.agent.state.update(
             workspace=workspace,
             default_repository=repository,
@@ -2039,7 +2075,7 @@ class Gateway:
         project = projects.load(session.get("project_id") or "") or {}
         context = [project.get("context") or ""]
         pinned = session.get("project") or {}
-        if pinned.get("kind") == "gatewayFolder":
+        if pinned.get("kind") == "gatewayFolder" and engine.state.workspace_boundary:
             context.append(
                 f"Pinned gateway folder project: {pinned.get('value')}. Use it as the working "
                 "directory."
@@ -2101,14 +2137,8 @@ class Gateway:
         if not data:
             return {"error": "It has been deleted."}
         if data.get("project") is not None:
-            try:
+            with contextlib.suppress(WorkspaceError):  # see _activate_session_project
                 data["project"] = self.validate_project(data["project"])
-            except WorkspaceError as exc:
-                folder = (data["project"] or {}).get("value")
-                return {
-                    "error": f"Its folder can't be used: {folder} ({exc}). Put the folder back, "
-                    "then open the chat again."
-                }
         chat_model = self._model_for_chat(data.get("model") or "")
         model_error = self._activate_model(chat_model) if chat_model else None
         if model_error:
@@ -2119,7 +2149,7 @@ class Gateway:
             self.session = data
             _load(self.engine, data.get("messages", []))
             self.engine.session_id = self.session["id"]
-            self._activate_session_project()
+            self._activate_session_project(needed=False)
             self._saved_mark = self._chat_mark()
         return self.current_chat()
 
@@ -3777,9 +3807,12 @@ class Gateway:
         }
 
     def _upload_folders(self) -> list[Path]:
-        """Where chats kept their attachments: in the workspace and in each project's folder."""
+        """Where chats kept their attachments: in the workspace, in each project's folder, and in
+        the folders they were moved to."""
         folders = {self._default_workspace, self.agent.state.workspace}
         for entry in sessions.list_all():
+            if entry.get("workspace"):
+                folders.add(Path(entry["workspace"]))
             project = entry.get("project") or {}
             if project.get("kind") == "gatewayFolder":
                 with contextlib.suppress(WorkspaceError):
@@ -4029,7 +4062,8 @@ class Gateway:
     def set_workspace(self, path: object) -> dict:
         p = self.workspace_policy.validate(path)
         self._default_workspace = p
-        self._activate_session_project()
+        self.session.pop("workspace", None)
+        self._activate_session_project(needed=False)
         try:
             self.engine.refresh_system_prompt()
         except Exception:
