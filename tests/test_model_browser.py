@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cagentic import model_hub, pull_repair
+from cagentic import model_hub, pull_progress, pull_repair
 from cagentic.ollama_client import OllamaClient, OllamaError
 
 
@@ -737,6 +737,96 @@ def test_invalid_model_names_are_refused(name):
     manager = model_hub.PullManager(lambda: _FakeClient([]))
     with pytest.raises(ValueError):
         manager.start(name)
+
+
+# ----------------------------------------------- how fast, how long, and is it moving --
+# "12 MB/s" for the first second of a continued download on a 1 MB/s line, "1 MB/s" whatever
+# the speed after a retry, and "Downloading…" for ever while nothing came in (Dec 2026).
+
+MB = 1_000_000
+
+
+class _Line:
+    """A download seen by a meter, on a clock the test moves."""
+
+    def __init__(self, here=0, total=100 * MB):
+        self.now, self.completed, self.total = 1000.0, here, total
+        self.meter = pull_progress.Meter(clock=lambda: self.now)
+        self.meter.count(here)
+
+    def run(self, seconds, speed, step=0.25):
+        """Every quarter of a second a little more arrives; returns the figures at the end."""
+        for _ in range(round(seconds / step)):
+            self.now += step
+            if speed:
+                self.completed += round(speed * step)
+                self.meter.count(self.completed)
+        return self.look()
+
+    def look(self):
+        return self.meter.figures(self.completed, self.total)
+
+
+def test_the_speed_is_what_came_in_lately_not_what_was_here_already():
+    line = _Line(here=60 * MB)
+    assert line.look() == {"rate": None, "eta": None, "stalled": 0}
+    assert line.run(2, 1 * MB)["eta"] is None  # too soon: a slow first second would say hours
+    figures = line.run(5, 1 * MB)
+    assert figures["rate"] == pytest.approx(1 * MB, rel=0.05)
+    assert figures["eta"] == pytest.approx(33, abs=1) and figures["stalled"] == 0
+    # A line that gets slower is slower within seconds, and a slow one is not rounded up.
+    assert line.run(10, 0.3 * MB)["rate"] == pytest.approx(0.3 * MB, rel=0.05)
+
+
+def test_the_time_left_does_not_jump_with_every_gust():
+    line = _Line(total=2_000 * MB)
+    line.run(60, 10 * MB)
+    before = line.look()["eta"]
+    after = line.run(3, 2 * MB)["eta"]  # three slow seconds are not five times the wait
+    assert before < after < before * 1.1
+
+
+def test_a_download_that_gets_nothing_grows_older_by_itself():
+    line = _Line()
+    line.run(20, 2 * MB)
+    line.now += 2
+    assert line.look()["stalled"] == 0  # a breath, not a standstill
+    line.now += 13
+    assert line.look() == {"rate": 0, "eta": None, "stalled": 15}
+
+
+def test_after_a_break_the_speed_starts_over():
+    line = _Line(total=1_000 * MB)
+    line.run(20, 2 * MB)
+    line.now += 3600  # the internet was gone, or the computer slept
+    figures = line.run(4, 5 * MB)
+    assert figures["rate"] == pytest.approx(5 * MB, rel=0.1) and figures["stalled"] == 0
+    # The same when the download was begun again and tells anew what is here.
+    line.meter.fresh()
+    line.now += 30
+    assert line.look()["rate"] is None and line.look()["stalled"] == 30
+    line.meter.count(0)
+    line.completed = 0
+    assert line.run(4, 1 * MB)["rate"] == pytest.approx(1 * MB, rel=0.1)
+
+
+def test_a_piece_that_is_thrown_away_changes_the_time_left_and_not_the_speed():
+    line = _Line()
+    before = line.run(10, 2 * MB)
+    line.completed -= 15 * MB  # Ollama fetches a piece again whose connection was reset
+    line.meter.count(line.completed)
+    after = line.look()
+    assert after["rate"] == before["rate"] and after["stalled"] == 0
+    assert after["eta"] == pytest.approx(before["eta"] + 7.5, abs=1)
+    assert line.run(4, 2 * MB)["rate"] == pytest.approx(2 * MB, rel=0.05)
+
+
+def test_no_time_left_is_told_when_the_end_is_not_known():
+    line = _Line(total=0)
+    assert line.run(10, 1 * MB)["eta"] is None
+    line = _Line(here=90 * MB)
+    line.run(10, 1 * MB)
+    assert line.look()["eta"] is None  # everything is here
 
 
 # ----------------------------------------------- downloads that go wrong --
